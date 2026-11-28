@@ -1358,7 +1358,7 @@ async def test_attachment_evidence_publication_denies_substituted_record(field, 
 @pytest.mark.parametrize("scenario", [
     "ordinary", "stream", "disabled", "changed_query", "revoked",
     "role_changed", "expired", "exhausted", "real_ordinary", "real_stream",
-    "real_stopword",
+    "real_stopword", "real_revoked_after_kernel", "real_replay",
 ])
 async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp_path, scenario):
     from ai_karen_engine.config import runtime as runtime_config
@@ -1453,11 +1453,13 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
             "__pycache__", ".karen-manual-enabled", ".karen-manual-disabled",
         ))
         monkeypatch.setattr(kernel_module, "_CANONICAL_PLUGIN_ROOT", root)
-        service.kernel = kernel_module.PluginKernel(
-            root, audit_sink=lambda event: audit_codes.append(
-                (event["status"], event.get("error_code"))
-            ),
-        )
+        def record_audit(event):
+            audit_codes.append((event["status"], event.get("error_code")))
+            if scenario == "real_revoked_after_kernel" and event["status"] == "success":
+                # Kernel success must not authorize later host publication.
+                issuer.revalidate_session_identity.return_value = None
+
+        service.kernel = kernel_module.PluginKernel(root, audit_sink=record_audit)
         await service.kernel.initialize()
         assert await service.kernel.enable("content-intelligence")
     else:
@@ -1504,7 +1506,15 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
             assert meter.model_calls == 0
             assert service.kernel.active_executions() == {}
             return
-        if scenario in {"ordinary", "real_ordinary"}:
+        if scenario == "real_revoked_after_kernel":
+            with pytest.raises(PermissionError):
+                await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
+            assert audit_codes == [("success", None)]
+            assert meter.tool_calls == 1
+            assert meter.model_calls == 0
+            assert service.kernel.active_executions() == {}
+            return
+        if scenario in {"ordinary", "real_ordinary", "real_replay"}:
             result = await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
             answer, metadata = await runtime._compose_direct_capability_answer(
                 request, decision, plan, meter, result, result.normalized_metadata(),
@@ -1526,6 +1536,13 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
         if real_kernel:
             assert audit_codes == [("success", None)]
             assert service.kernel.active_executions() == {}
+            if scenario == "real_replay":
+                with pytest.raises(PermissionError, match="content_source_execution_denied"):
+                    await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
+                assert audit_codes == [("success", None), ("failed", "budget_exhausted")]
+                assert meter.tool_calls == 1
+                assert meter.model_calls == 0
+                assert service.kernel.active_executions() == {}
         else:
             assert len(calls) == 1
     except PermissionError:
