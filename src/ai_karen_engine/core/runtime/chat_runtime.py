@@ -1324,18 +1324,6 @@ class ChatRuntime:
             ),
         )
 
-        self._emitter.emit(
-            RuntimeEventType.REQUEST_COMPLETED,
-            latency_ms=latency_ms,
-            provider=provider_meta.get("actual_provider"),
-            model=provider_meta.get("actual_model"),
-            runtime_engine=provider_meta.get("runtime_engine"),
-            response_source=provider_meta.get("response_source"),
-            fallback_level=provider_meta.get("fallback_level", 0),
-            degraded_mode=provider_meta.get("degraded_mode", False),
-            memory_recall_count=memory_recall_meta.get("memory_recall_count", 0),
-        )
-
         if (
             decision.intent == ATTACHED_DOCUMENT_INTENT
             and not await self._private_evidence_authorized(request, plan, meter)
@@ -1352,6 +1340,19 @@ class ChatRuntime:
                     extra={"error_code": "CHAT_ATTACHMENT_SESSION_DENIED"},
                 ),
             )
+
+        self._emitter.emit(
+            RuntimeEventType.REQUEST_COMPLETED,
+            latency_ms=latency_ms,
+            provider=provider_meta.get("actual_provider"),
+            model=provider_meta.get("actual_model"),
+            runtime_engine=provider_meta.get("runtime_engine"),
+            response_source=provider_meta.get("response_source"),
+            fallback_level=provider_meta.get("fallback_level", 0),
+            degraded_mode=provider_meta.get("degraded_mode", False),
+            memory_recall_count=memory_recall_meta.get("memory_recall_count", 0),
+        )
+
         result = self._build_result(
             request,
             decision,
