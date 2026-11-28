@@ -105,6 +105,10 @@ class ArtifactStore(Repository):
     async def upload(self, request: ArtifactUploadRequest) -> RepositoryResult[Artifact]:
         """Store an artifact and return its metadata."""
 
+    async def reserved_text_storage_ready(self) -> bool:
+        """Observe private bucket reachability, not write authorization."""
+        return False
+
     async def upload_reserved_text(
         self, request: ArtifactUploadRequest, *, session_id: str, lease_token: str,
         before_write: Callable[[], Awaitable[None]] | None = None,

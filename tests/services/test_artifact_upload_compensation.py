@@ -265,3 +265,41 @@ async def test_reserved_writer_rechecks_host_after_spending_claim(monkeypatch):
         )
     assert not bucket.uploads
     ledger.reconcile_verified_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata,expected", [
+    ({"id": "artifacts", "public": False}, True),
+    ({"id": "artifacts", "public": True}, False),
+    ({"id": "different", "public": False}, False),
+    ({"id": "artifacts"}, False),
+    (None, False),
+])
+async def test_reserved_storage_readiness_observes_private_bucket_without_writes(metadata, expected):
+    from unittest.mock import Mock
+
+    store, bucket = make_store(Session())
+    store._storage.url = "https://storage.example.test"
+    bucket.create_signed_url = Mock()
+    store._storage.storage.get_bucket = Mock(return_value=metadata)
+    assert await store.reserved_text_storage_ready() is expected
+    store._storage.storage.get_bucket.assert_called_once_with("artifacts")
+    bucket.create_signed_url.assert_not_called()
+    assert bucket.uploads == []
+    assert bucket.removals == []
+
+
+@pytest.mark.asyncio
+async def test_reserved_storage_readiness_denies_insecure_origin_and_remote_failure():
+    from unittest.mock import Mock
+
+    store, bucket = make_store(Session())
+    store._storage.url = "http://storage.example.test"
+    bucket.create_signed_url = Mock()
+    store._storage.storage.get_bucket = Mock(side_effect=RuntimeError("private credential"))
+    assert await store.reserved_text_storage_ready() is False
+    store._storage.storage.get_bucket.assert_not_called()
+    store._storage.url = "https://storage.example.test"
+    assert await store.reserved_text_storage_ready() is False
+    store._storage.storage.get_bucket.assert_called_once_with("artifacts")
+    assert bucket.uploads == []

@@ -72,6 +72,19 @@ async def test_upload_session_migration_rls_and_repository_contract(monkeypatch)
             ))).one()
             assert tuple(role) == (False, False)
 
+        assert await repo.runtime_ready() is True
+        async with factory() as db:
+            await db.execute(text("SET LOCAL ROLE ckgen_artifact_rls_actor"))
+
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def restricted():
+                yield db
+
+            assert await UploadSessionRepository(restricted).runtime_ready() is False
+            await db.rollback()
+
         first = await repo.create_or_get(
             tenant_id=tenant, owner_user_id=owner, destination_id="explorer",
             recipe="store_only", idempotency_key_hash=key,

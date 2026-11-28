@@ -496,6 +496,53 @@ class SupabaseArtifactStore(ArtifactStore):
             logger.error("ArtifactStore health check failed: %s", exc)
             return RepositoryResult(success=False, error=str(exc))
 
+    async def reserved_text_storage_ready(self) -> bool:
+        """Read the canonical private bucket metadata without creating objects.
+
+        This observes current remote reachability and privacy only. It cannot
+        prove upload or signed readback permission for a future artifact.
+        """
+        try:
+            origin = getattr(self._storage, "url", None)
+            if not isinstance(origin, str):
+                return False
+            parsed = urlsplit(origin)
+            if (
+                parsed.scheme != "https" or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+            ):
+                return False
+            policy = getattr(self._storage, "storage_tls_policy", None)
+            if policy is not None:
+                if not isinstance(policy, StorageTLSPolicy):
+                    return False
+                policy.verify_for_origin(origin)
+            storage = self._storage.storage
+            bucket = self._bucket()
+            get_bucket = getattr(storage, "get_bucket", None)
+            if not all(callable(method) for method in (
+                get_bucket, getattr(bucket, "upload", None),
+                getattr(bucket, "create_signed_url", None),
+            )):
+                return False
+            async with asyncio.timeout(
+                ArtifactStorageConfig.from_environment().signed_range_total_timeout_seconds
+            ):
+                metadata = await asyncio.to_thread(get_bucket, "artifacts")
+            if isinstance(metadata, dict):
+                return metadata.get("id") == "artifacts" and metadata.get("public") is False
+            return (
+                getattr(metadata, "id", None) == "artifacts"
+                and getattr(metadata, "public", None) is False
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Reserved Storage readiness unavailable",
+                           extra={"error_type": type(exc).__name__})
+            return False
+
     @instrument_repository(operation="upload", repository="SupabaseArtifactStore")
     async def upload(self, request: ArtifactUploadRequest) -> RepositoryResult[Artifact]:
         """Publish canonical metadata only after an object upload succeeds.

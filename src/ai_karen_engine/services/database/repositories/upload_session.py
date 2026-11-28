@@ -49,6 +49,48 @@ class UploadSessionRepository:
     def __init__(self, session_factory: Callable[[], AsyncSession]) -> None:
         self._session_factory = session_factory
 
+    async def runtime_ready(self) -> bool:
+        """Read-only schema and server-role preflight, never a write grant.
+
+        The ledger has FORCE RLS and deliberately no client policies. Check
+        the actual connection's authority, not environment role names.
+        No rows, secrets or tenant data are returned.
+        """
+        async with self._session_factory() as session:
+            result = await session.execute(text("""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_class AS ledger
+                    JOIN pg_class AS files
+                      ON files.oid = to_regclass('public.files')
+                    JOIN pg_attribute AS tenant
+                      ON tenant.attrelid = ledger.oid
+                     AND tenant.attname = 'tenant_id'
+                     AND NOT tenant.attisdropped
+                    JOIN pg_index AS binding
+                      ON binding.indrelid = ledger.oid
+                     AND binding.indexrelid =
+                         to_regclass('public.artifact_upload_sessions_artifact_unique_idx')
+                    WHERE ledger.oid = to_regclass('public.artifact_upload_sessions')
+                      AND ledger.relrowsecurity AND ledger.relforcerowsecurity
+                      AND tenant.atttypid = 'uuid'::regtype
+                      AND binding.indisunique AND binding.indisvalid AND binding.indisready
+                      AND current_user NOT IN ('anon', 'authenticated', 'service_role')
+                      AND has_schema_privilege('public', 'USAGE')
+                      AND has_table_privilege(ledger.oid, 'SELECT')
+                      AND has_table_privilege(ledger.oid, 'INSERT')
+                      AND has_table_privilege(ledger.oid, 'UPDATE')
+                      AND NOT row_security_active(ledger.oid)
+                      AND has_table_privilege(files.oid, 'SELECT')
+                      AND has_table_privilege(files.oid, 'INSERT')
+                      AND NOT row_security_active(files.oid)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM pg_policy WHERE polrelid = ledger.oid
+                      )
+                )
+            """))
+            return result.scalar_one_or_none() is True
+
     @staticmethod
     def _identity(tenant_id: str, owner_user_id: str) -> dict[str, str]:
         try:
