@@ -1565,6 +1565,9 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
     (False, "foreign_source"), (True, "foreign_source"),
     (False, "write_denied"), (True, "write_denied"),
     (False, "late_revoked"),
+    (False, "disabled"), (True, "disabled"),
+    (False, "missing_selection"), (True, "missing_selection"),
+    (False, "approval_override"), (True, "approval_override"),
 ])
 async def test_document_chat_entrypoints_preserve_private_turn_authority(
     monkeypatch, tmp_path, stream, scenario,
@@ -1589,6 +1592,11 @@ async def test_document_chat_entrypoints_preserve_private_turn_authority(
     request.context = ctx
     command = "Search my attached documents for: owner"
     request.messages = [{"role": "user", "content": command}]
+    early_denial = scenario in {"disabled", "missing_selection", "approval_override"}
+    if scenario == "missing_selection":
+        request.attachment_references = []
+    if scenario == "approval_override":
+        request.metadata["approval_id"] = "untrusted-approval"
     issuer = await auth_service.get_auth_service()
     record = verified(ctx)
     if scenario == "foreign_source":
@@ -1641,6 +1649,7 @@ async def test_document_chat_entrypoints_preserve_private_turn_authority(
     monkeypatch.setattr(runtime, "_apply_selected_model_settings", lambda *_: None)
     monkeypatch.setattr(runtime, "_prepare_conversation_continuation", AsyncMock())
     monkeypatch.setattr(runtime, "_resolve_gate", AsyncMock(return_value=None))
+    monkeypatch.setattr(runtime, "_resolve_human_approval_gate", forbidden)
     monkeypatch.setattr(runtime, "_record_learning_decision", AsyncMock(return_value=None))
     monkeypatch.setattr(runtime, "_record_trajectory_completion", AsyncMock())
     async def record_outcome(*args, **kwargs):
@@ -1654,7 +1663,10 @@ async def test_document_chat_entrypoints_preserve_private_turn_authority(
     monkeypatch.setattr(runtime, "_run_simple", forbidden)
     monkeypatch.setattr(runtime, "_run_simple_stream", forbidden)
     monkeypatch.setattr(chat_module, "build_runtime_fallback", forbidden)
-    monkeypatch.setattr(get_runtime_settings().features, "enable_chat_document_operations", True)
+    monkeypatch.setattr(
+        get_runtime_settings().features,
+        "enable_chat_document_operations", scenario != "disabled",
+    )
 
     service = PluginService()
     service.kernel = await _real_document_kernel(monkeypatch, tmp_path, audit)
@@ -1682,6 +1694,15 @@ async def test_document_chat_entrypoints_preserve_private_turn_authority(
             assert result.status.value == ("ok" if scenario == "success" else "error")
             if scenario == "success":
                 assert terminal["transcript_persistence_status"] == "persisted"
+        if early_denial:
+            assert terminal["error_code"] == "CHAT_ATTACHMENT_ADMISSION_DENIED"
+            assert BODY not in body
+            assert reader.calls == []
+            assert audit_codes == []
+            assert writes == []
+            assert "_runtime_model_authority" not in vars(ctx)
+            repository.add_completed_turn.assert_not_awaited()
+            return
         assert len(reader.calls) == 1
         plan, meter = vars(ctx)["_runtime_model_authority"]
         assert ctx.original_runtime_model_plan(meter) is plan
