@@ -159,3 +159,46 @@ def test_legacy_startup_and_lifespan_cannot_degrade_around_hold(monkeypatch) -> 
     initialize.assert_not_awaited()
     cleanup.assert_not_awaited()
     assert not hasattr(app.state, "settings")
+
+
+def test_legacy_registered_startup_callbacks_recheck_hold_and_resolve_settings(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import pytest
+    from fastapi import FastAPI
+    from ai_karen_engine.config.database import DatabaseRecoveryHold
+    from ai_karen_engine.server import startup
+
+    bootstrap = AsyncMock()
+    initialize = AsyncMock()
+    monkeypatch.setattr(startup, "run_canonical_runtime_bootstrap", bootstrap)
+    for name in ("init_database", "init_crawl4ai_service", "ensure_core_services_initialized"):
+        monkeypatch.setattr(startup, name, initialize)
+    monkeypatch.setenv("KAREN_DATABASE_RECOVERY_MODE", "normal")
+    app = FastAPI()
+    settings = SimpleNamespace(environment="development")
+    app.state.settings = settings
+    startup.register_startup_tasks(app)
+    callbacks = app.router.on_startup
+    assert len(callbacks) == 4
+    provider_callback = next(cb for cb in callbacks if cb.__name__ == "_init_llm_providers")
+    asyncio.run(provider_callback())
+    bootstrap.assert_awaited_once_with(settings, app)
+    bootstrap.reset_mock()
+
+    monkeypatch.setenv("KAREN_DATABASE_RECOVERY_MODE", "hold")
+    held_app = FastAPI()
+    with pytest.raises(DatabaseRecoveryHold):
+        startup.register_startup_tasks(held_app)
+    assert not held_app.router.on_startup
+
+    async def attempt():
+        for callback in callbacks:
+            with pytest.raises(DatabaseRecoveryHold):
+                await callback()
+
+    asyncio.run(attempt())
+    bootstrap.assert_not_awaited()
+    initialize.assert_not_awaited()

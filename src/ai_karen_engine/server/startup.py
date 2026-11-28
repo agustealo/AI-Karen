@@ -421,7 +421,7 @@ async def run_canonical_runtime_bootstrap(settings: Any, app: Optional[FastAPI] 
         # 10. RuntimeCapabilitiesSnapshot
         try:
             available_providers = registry.get_available_providers()
-            available_models: List[str] = []
+            available_models: list[str] = []
             for provider_id in available_providers:
                 try:
                     available_models.extend(
@@ -430,7 +430,7 @@ async def run_canonical_runtime_bootstrap(settings: Any, app: Optional[FastAPI] 
                 except Exception:
                     pass
 
-            available_plugins: List[str] = []
+            available_plugins: list[str] = []
             try:
                 await initialize_extension_kernel(settings)
                 from ai_karen_engine.services.plugin_service import get_plugin_service
@@ -1144,6 +1144,7 @@ def create_lifespan_with_extensions(settings: Any):
 
 def register_startup_tasks(app: FastAPI) -> None:
     """Register startup tasks for LLM providers and services with extension recovery integration."""
+    require_database_recovery_not_held()
     app.state.database_available = False
     app.state.crawl4ai_available = False
     app.state.crawl4ai_health = {
@@ -1155,23 +1156,27 @@ def register_startup_tasks(app: FastAPI) -> None:
     @app.on_event("startup")
     async def _init_database_config() -> None:
         """Initialize database configuration with enhanced settings."""
+        require_database_recovery_not_held()
         await init_database(app)
 
     @app.on_event("startup")
     async def _init_crawl4ai() -> None:
         """Initialize Crawl4AI diagnostics without blocking browser startup."""
+        require_database_recovery_not_held()
         await init_crawl4ai_service(app)
 
     @app.on_event("startup")
     async def _init_llm_providers() -> None:
+        require_database_recovery_not_held()
         try:
-            await run_canonical_runtime_bootstrap(settings, app)
+            await run_canonical_runtime_bootstrap(_get_app_settings(app), app)
         except Exception as e:
             logger.warning("Canonical runtime bootstrap skipped: %s", e)
 
     @app.on_event("startup")
     async def _init_memory_service() -> None:
         """Initialize memory service with proper error handling."""
+        require_database_recovery_not_held()
         try:
             enable_memory = os.getenv("KARI_ENABLE_MEMORY_SERVICE", "true").lower() in (
                 "1",
