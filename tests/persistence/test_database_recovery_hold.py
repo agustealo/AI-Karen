@@ -202,3 +202,89 @@ def test_legacy_registered_startup_callbacks_recheck_hold_and_resolve_settings(m
     asyncio.run(attempt())
     bootstrap.assert_not_awaited()
     initialize.assert_not_awaited()
+
+
+def test_extension_pool_hold_denies_new_and_cached_connections(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    import pytest
+    from sqlalchemy import create_engine, text
+    from ai_karen_engine.config.database import DatabaseRecoveryHold
+    from ai_karen_engine.extensions.platform.core.registry import database_service as owner
+
+    sync = create_engine("sqlite://")
+    delegate = SimpleNamespace(sync_engine=sync, dispose=AsyncMock())
+    create = Mock(return_value=delegate)
+    monkeypatch.setattr(owner, "create_async_engine", create)
+    monkeypatch.setattr(owner, "sessionmaker", Mock())
+    monkeypatch.setenv("KAREN_DATABASE_RECOVERY_MODE", "normal")
+    service = owner.ExtensionDatabaseService("postgresql+asyncpg://test")
+    with sync.connect() as connection:
+        assert connection.execute(text("SELECT 1")).scalar() == 1
+    monkeypatch.setenv("KAREN_DATABASE_RECOVERY_MODE", "hold")
+    try:
+        with pytest.raises(DatabaseRecoveryHold):
+            owner.ExtensionDatabaseService("postgresql+asyncpg://test")
+        create.assert_called_once()
+        with pytest.raises(DatabaseRecoveryHold):
+            asyncio.run(service.initialize())
+        with pytest.raises(DatabaseRecoveryHold), sync.connect():
+            pytest.fail("held cached extension pool checked out")
+        asyncio.run(service.close())
+        delegate.dispose.assert_awaited_once()
+    finally:
+        sync.dispose()
+
+
+def test_service_isolated_pool_hold_preserves_cleanup_and_denies_cached_checkout(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    import pytest
+    from sqlalchemy import create_engine, text
+    from ai_karen_engine.config.database import DatabaseRecoveryHold
+    from server import service_isolated_database as owner
+
+    sync = create_engine("sqlite://")
+    async_sync = create_engine("sqlite://")
+    delegate = SimpleNamespace(sync_engine=async_sync, dispose=AsyncMock())
+    create = Mock(return_value=sync)
+    create_async = Mock(return_value=delegate)
+    monkeypatch.setattr(owner, "create_engine", create)
+    monkeypatch.setattr(owner, "create_async_engine", create_async)
+    monkeypatch.setattr(owner, "async_sessionmaker", Mock())
+    kind = owner.ServiceType.DEFAULT
+    config = {kind: dict(pool_size=2, max_overflow=1, pool_recycle=60, pool_pre_ping=True)}
+    monkeypatch.setenv("KAREN_DATABASE_RECOVERY_MODE", "normal")
+    manager = owner.ServiceIsolatedDatabaseManager("postgresql://test", config)
+    asyncio.run(manager._create_service_engines(kind))
+    asyncio.run(manager._create_service_session_factories(kind))
+    with manager.get_session_scope(kind) as session:
+        assert session.execute(text("SELECT 1")).scalar() == 1
+    with async_sync.connect() as connection:
+        assert connection.execute(text("SELECT 1")).scalar() == 1
+    monkeypatch.setenv("KAREN_DATABASE_RECOVERY_MODE", "hold")
+    try:
+        with pytest.raises(DatabaseRecoveryHold):
+            owner.ServiceIsolatedDatabaseManager("postgresql://test", config)
+        with pytest.raises(DatabaseRecoveryHold):
+            asyncio.run(manager.initialize())
+        with pytest.raises(DatabaseRecoveryHold):
+            asyncio.run(manager._create_service_engines(kind))
+        with pytest.raises(DatabaseRecoveryHold), manager.get_session_scope(kind):
+            pytest.fail("held session scope yielded")
+        for cached in (sync, async_sync):
+            with pytest.raises(DatabaseRecoveryHold), cached.connect():
+                pytest.fail("held cached service pool checked out")
+        with pytest.raises(DatabaseRecoveryHold):
+            asyncio.run(owner.initialize_service_isolated_database("postgresql://test", config))
+        create.assert_called_once()
+        create_async.assert_called_once()
+        asyncio.run(manager.close())
+        delegate.dispose.assert_awaited_once()
+    finally:
+        sync.dispose()
+        async_sync.dispose()
