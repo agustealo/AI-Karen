@@ -361,6 +361,7 @@ class ChatRuntime:
                     or decision.is_graph_required
                     or decision.memory_recall_required or decision.memory_write_allowed
                     or decision.requires_human_gate or decision.reasoning_modes
+                    or request.metadata.get("approval_id")
                     or plan.budget.max_model_calls != 0 or plan.budget.max_tool_calls != 1
                     or set(plan.allowed_plugins) != {ATTACHED_DOCUMENT_INTENT}
                     or set(plan.allowed_capabilities) != {ATTACHED_DOCUMENT_INTENT, "data:read"}
@@ -694,7 +695,12 @@ class ChatRuntime:
         )
 
         plan = self._build_authorized_plan(request, decision)
-        approval_gate = await self._resolve_human_approval_gate(request, decision)
+        # Explicit private document operations have no approval-based fallback.
+        # A denied policy cannot be converted into an actionable approval.
+        approval_gate = (
+            None if decision.intent == ATTACHED_DOCUMENT_INTENT
+            else await self._resolve_human_approval_gate(request, decision)
+        )
         if approval_gate is not None:
             self._emitter.emit(
                 RuntimeEventType.REQUEST_FAILED,
@@ -721,11 +727,11 @@ class ChatRuntime:
                 ),
             )
         meter = ExecutionBudgetMeter(plan.budget)
-        request.context.bind_runtime_model_authority(plan, meter)
-        meter.start()
         try:
             if decision.intent == ATTACHED_DOCUMENT_INTENT:
                 self._require_supported_attachment_execution(request, decision, plan)
+            request.context.bind_runtime_model_authority(plan, meter)
+            meter.start()
             await self._admit_attachments(request, plan, meter)
             self._require_supported_attachment_execution(request, decision, plan)
         except AttachmentAdmissionDenied:
@@ -1525,7 +1531,12 @@ class ChatRuntime:
             return
         await self._record_user_behavior_observation(request, decision)
         plan = self._build_authorized_plan(request, decision)
-        approval_gate = await self._resolve_human_approval_gate(request, decision)
+        # Explicit private document operations have no approval-based fallback.
+        # A denied policy cannot be converted into an actionable approval.
+        approval_gate = (
+            None if decision.intent == ATTACHED_DOCUMENT_INTENT
+            else await self._resolve_human_approval_gate(request, decision)
+        )
         if approval_gate is not None:
             approval_metadata = {
                 "approval_id": approval_gate.approval_id,
@@ -1566,11 +1577,11 @@ class ChatRuntime:
             )
             return
         meter = ExecutionBudgetMeter(plan.budget)
-        request.context.bind_runtime_model_authority(plan, meter)
-        meter.start()
         try:
             if decision.intent == ATTACHED_DOCUMENT_INTENT:
                 self._require_supported_attachment_execution(request, decision, plan)
+            request.context.bind_runtime_model_authority(plan, meter)
+            meter.start()
             await self._admit_attachments(request, plan, meter)
             self._require_supported_attachment_execution(request, decision, plan)
         except AttachmentAdmissionDenied:
