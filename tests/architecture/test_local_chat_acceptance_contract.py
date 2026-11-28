@@ -366,7 +366,8 @@ def test_task_continuity_reuses_approved_canonical_browser_and_receipt_contract(
     assert 'expectVerifiedExecutionReceipt(page, id!, clarification)' in branch
     assert 'expectVerifiedExecutionReceipt(page, id!, answer)' in branch
     assert "observedRunRequests.length - initialRunCount).toBe(2)" in branch
-    assert 'taskContinuationProof = { answer, receipt };' in branch
+    assert 'taskContinuationProof = { clarification, clarificationReceipt, answer, receipt };' in branch
+    assert "firstReceipt.runtimeRequestId, clarificationReceipt.runtimeRequestId, receipt.runtimeRequestId" in branch
     replay = source.split("if (!taskContinuationProof)", 1)[1].split("if (approvedSpecialist)", 1)[0]
     assert "expectVerifiedExecutionReceipt(page, id!, taskContinuationProof.answer)" in replay
     assert ".toEqual(taskContinuationProof.receipt)" in replay
@@ -404,9 +405,25 @@ def test_research_continuity_requires_attested_grounded_turns_and_exact_citation
     branch = source.split("if (researchContinuityAcceptance) {", 1)[1].split("// Synthetic, inert task.", 1)[0]
     assert 'runPersonalTurn(handoff, true)' in branch
     assert 'runPersonalTurn("Write a full research paper.", true)' in branch
-    assert "paper.runtimeRequestId !== first.runtimeRequestId" in branch
-    assert "paper.assistantId !== first.assistantId" in branch
+    assert "firstReceipt.runtimeRequestId, first.runtimeRequestId, paper.runtimeRequestId" in branch
+    assert "firstReceipt.assistantId, first.assistantId, paper.assistantId" in branch
     assert "observedRunRequests.length - initialRunCount).toBe(2)" in branch
     replay = source.split("if (!researchProof)", 1)[1].split("if (approvedSpecialist)", 1)[0]
     assert ".toEqual(first)" in replay and ".toEqual(paper)" in replay
     assert replay.index(".toEqual(paper)") < replay.index("Task reload must not resubmit inference")
+
+
+def test_kiq_task_and_research_require_approved_local_executor_attribution() -> None:
+    source = SPEC.read_text(encoding="utf-8")
+    guard = source.split("if (taskContinuityAcceptance && (", 1)[1].split(")) throw", 1)[0]
+    assert "!validApprovedLocalExecutor(taskExecutor)" in guard
+    for key in ("PROVIDER", "MODEL", "ENGINE"):
+        assert f"KAREN_TASK_CONTINUITY_{key}" in source
+    ordinary = source.split("async function expectVerifiedExecutionReceipt(", 1)[1].split("type ResearchTurnProof", 1)[0]
+    assert "taskContinuityAcceptance && (" in ordinary
+    assert "matchesApprovedLocalExecutorReceipt(metadata, taskExecutor)" in ordinary
+    assert '["provider_runtime", "openai_compatible_engine", "model"].includes(responseSource)' in ordinary
+    research = source.split("async function expectResearchTurnProof(", 1)[1].split("async function readFreshSpecialistEvidence(", 1)[0]
+    assert "matchesApprovedLocalExecutorReceipt(metadata, taskExecutor)" in research
+    assert "expect(replayedReceipt).toEqual(firstReceipt)" in source
+    assert "expectVerifiedExecutionReceipt(page, id!, taskContinuationProof.clarification)" in source
