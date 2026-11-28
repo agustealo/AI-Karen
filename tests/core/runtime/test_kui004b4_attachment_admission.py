@@ -1358,6 +1358,7 @@ async def test_attachment_evidence_publication_denies_substituted_record(field, 
 @pytest.mark.parametrize("scenario", [
     "ordinary", "stream", "disabled", "changed_query", "revoked",
     "role_changed", "expired", "exhausted", "real_ordinary", "real_stream",
+    "real_stopword",
 ])
 async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp_path, scenario):
     from ai_karen_engine.config import runtime as runtime_config
@@ -1369,7 +1370,10 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
     ctx = request.context
     ctx.roles = ["admin"]
     ctx.authenticated_user.roles = ["admin"]
-    request.messages = [{"role": "user", "content": "Search my attached documents for: document"}]
+    # "document" is a deliberately ignored engine stopword, not a valid
+    # positive lexical search. Exercise that rejection separately.
+    query = "document" if scenario == "real_stopword" else "owner"
+    request.messages = [{"role": "user", "content": f"Search my attached documents for: {query}"}]
     policy = RuntimePolicyEnforcer()
     # Reuse the fixture's authenticated session, but a fresh request context
     # is necessary because the prior policy decision cannot be rebound.
@@ -1382,7 +1386,7 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
         action="content-intelligence",
         requested_capabilities=["content-intelligence", "data:read"],
         attachment_references=request.attachment_references,
-        document_operation={"operation": "search", "query": "document"},
+        document_operation={"operation": "search", "query": query},
         execution_topology={"plugin_candidates": ["content-intelligence"], "tool_requirements": []},
         max_model_calls=0,
     ))
@@ -1407,6 +1411,7 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
         ))
     service = PluginService()
     calls = []
+    audit_codes = []
 
     class ControlledKernel:
         def get_record(self, plugin):
@@ -1448,7 +1453,11 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
             "__pycache__", ".karen-manual-enabled", ".karen-manual-disabled",
         ))
         monkeypatch.setattr(kernel_module, "_CANONICAL_PLUGIN_ROOT", root)
-        service.kernel = kernel_module.PluginKernel(root)
+        service.kernel = kernel_module.PluginKernel(
+            root, audit_sink=lambda event: audit_codes.append(
+                (event["status"], event.get("error_code"))
+            ),
+        )
         await service.kernel.initialize()
         assert await service.kernel.enable("content-intelligence")
     else:
@@ -1487,6 +1496,14 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
         return
 
     try:
+        if scenario == "real_stopword":
+            with pytest.raises(PermissionError, match="content_source_execution_denied"):
+                await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
+            assert audit_codes == [("failed", "execution_error")]
+            assert meter.tool_calls == 1
+            assert meter.model_calls == 0
+            assert service.kernel.active_executions() == {}
+            return
         if scenario in {"ordinary", "real_ordinary"}:
             result = await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
             answer, metadata = await runtime._compose_direct_capability_answer(
@@ -1507,9 +1524,14 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
         assert meter.tool_calls == 1
         assert meter.model_calls == 0
         if real_kernel:
+            assert audit_codes == [("success", None)]
             assert service.kernel.active_executions() == {}
         else:
             assert len(calls) == 1
+    except PermissionError:
+        if real_kernel:
+            pytest.fail(f"Real kernel rejected admitted operation: {audit_codes!r}")
+        raise
     finally:
         if real_kernel:
             await service.kernel.cleanup()
