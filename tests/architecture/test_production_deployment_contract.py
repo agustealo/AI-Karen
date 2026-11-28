@@ -187,6 +187,7 @@ def test_training_worker_is_opt_in_and_uses_api_model_registry_mount() -> None:
     assert "profiles:" in worker
     assert "      - training-worker" in worker
     assert 'KAREN_TRAINING_WORKER_TENANT: "${KAREN_TRAINING_WORKER_TENANT:-}"' in worker
+    assert 'KAREN_DATABASE_RECOVERY_MODE: "${KAREN_DATABASE_RECOVERY_MODE-normal}"' in worker
     assert "./models:/app/models:rw" in worker
     assert "./models:/app/models:rw" in api
     assert "ai_karen_engine.core.intelligence.ml.training.worker_service" in worker

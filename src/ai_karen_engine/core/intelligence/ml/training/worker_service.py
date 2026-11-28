@@ -11,6 +11,10 @@ import importlib
 import os
 from uuid import uuid4
 
+from ai_karen_engine.config.database import (
+    DatabaseRecoveryHold,
+    require_database_recovery_not_held,
+)
 from ai_karen_engine.core.intelligence.ml.training.job_ledger import TrainingJobLedger
 from ai_karen_engine.core.intelligence.ml.training.job_worker import TrainingJobWorker
 
@@ -18,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 async def serve(*, tenant_id: str, poll_seconds: float = 5.0) -> None:
+    require_database_recovery_not_held()
     if not tenant_id or tenant_id == "default":
         raise ValueError("Explicit tenant identity required")
     if poll_seconds < 1:
@@ -45,15 +50,19 @@ async def serve(*, tenant_id: str, poll_seconds: float = 5.0) -> None:
     }
     async def heartbeat() -> None:
         while True:
+            require_database_recovery_not_held()
             ledger.worker_heartbeat(tenant_id=tenant_id, worker_id=worker_id, capabilities=capabilities)
             await asyncio.sleep(20)
     ticker = asyncio.create_task(heartbeat())
     try:
         while True:
+            require_database_recovery_not_held()
             job_id = ledger.next_queued(tenant_id=tenant_id)
             if job_id:
                 try:
                     await worker.run_claimed(job_id, tenant_id=tenant_id)
+                except DatabaseRecoveryHold:
+                    raise
                 except (RuntimeError, ValueError):
                     logger.exception("Training dispatch failed job_id=%s", job_id)
                     # Another worker may have claimed the job, or the lease may
