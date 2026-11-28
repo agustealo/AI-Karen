@@ -1559,8 +1559,13 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "stream"])
-@pytest.mark.parametrize("scenario", ["success", "revoked", "foreign_source", "write_denied"])
+@pytest.mark.parametrize("stream,scenario", [
+    (False, "success"), (True, "success"),
+    (False, "revoked"), (True, "revoked"),
+    (False, "foreign_source"), (True, "foreign_source"),
+    (False, "write_denied"), (True, "write_denied"),
+    (False, "late_revoked"),
+])
 async def test_document_chat_entrypoints_preserve_private_turn_authority(
     monkeypatch, tmp_path, stream, scenario,
 ):
@@ -1638,7 +1643,12 @@ async def test_document_chat_entrypoints_preserve_private_turn_authority(
     monkeypatch.setattr(runtime, "_resolve_gate", AsyncMock(return_value=None))
     monkeypatch.setattr(runtime, "_record_learning_decision", AsyncMock(return_value=None))
     monkeypatch.setattr(runtime, "_record_trajectory_completion", AsyncMock())
-    monkeypatch.setattr(runtime, "_record_execution_outcome", AsyncMock())
+    async def record_outcome(*args, **kwargs):
+        if scenario == "late_revoked":
+            assert len(writes) == 1
+            issuer.revalidate_session_identity.return_value = None
+
+    monkeypatch.setattr(runtime, "_record_execution_outcome", AsyncMock(side_effect=record_outcome))
     monkeypatch.setattr(runtime, "_persist_memory", forbidden)
     monkeypatch.setattr(runtime, "_consume_resolved_memory", forbidden)
     monkeypatch.setattr(runtime, "_run_simple", forbidden)
@@ -1684,6 +1694,16 @@ async def test_document_chat_entrypoints_preserve_private_turn_authority(
             assert writes == [(command, body)]
             assert terminal.get("actual_provider") is None
             assert terminal.get("actual_model") is None
+        elif scenario == "late_revoked":
+            from ai_karen_engine.core.runtime.chat_runtime import RuntimeEventType
+
+            # Persistence was legitimately committed before revocation, but
+            # the final ordinary publication and its success event must fail.
+            assert len(writes) == 1
+            assert BODY not in body
+            assert terminal["error_code"] == "CHAT_ATTACHMENT_SESSION_DENIED"
+            assert RuntimeEventType.REQUEST_COMPLETED not in events
+            assert RuntimeEventType.REQUEST_FAILED in events
         else:
             assert not writes
             # Stream bytes may already have been authorized and emitted before
@@ -1691,7 +1711,7 @@ async def test_document_chat_entrypoints_preserve_private_turn_authority(
             if scenario != "write_denied" or not stream:
                 assert BODY not in body
         assert repository.add_completed_turn.await_count == (
-            1 if scenario in {"success", "write_denied"} else 0
+            1 if scenario in {"success", "write_denied", "late_revoked"} else 0
         )
     finally:
         await service.kernel.cleanup()
