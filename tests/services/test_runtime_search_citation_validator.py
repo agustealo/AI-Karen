@@ -1,7 +1,7 @@
 import pytest
 
 from ai_karen_engine.services.response.response_contracts import ResponseContract
-from ai_karen_engine.services.response.response_validator import ResponseValidator
+from ai_karen_engine.services.response.response_validator import ResponseValidator, citation_url_identity
 
 
 def contract():
@@ -255,3 +255,12 @@ def test_verified_citation_identity_count_is_bounded():
     assert not result.valid
     assert result.reason == "citation_limit_exceeded"
     assert result.verified_citation_urls == ()
+
+
+@pytest.mark.parametrize("value", [None, 17, [], {}, True, b"https://example.org/history"])
+def test_shared_citation_identity_rejects_non_string_values(value):
+    assert citation_url_identity(value) is None
+
+
+def test_shared_citation_identity_preserves_exact_source_bytes_after_scheme():
+    assert citation_url_identity("HTTPS://example.org/history?x=1#page") == "https://example.org/history?x=1#page"
