@@ -1354,6 +1354,23 @@ async def test_attachment_evidence_publication_denies_substituted_record(field, 
     assert context.runtime_attachment_evidence() == (record,)
 
 
+async def _real_document_kernel(monkeypatch, tmp_path, audit_sink):
+    """Load the actual package without modifying installed lifecycle state."""
+    import shutil
+    from ai_karen_engine.extensions import plugin_kernel as kernel_module
+
+    root = tmp_path / "plugins"
+    source = kernel_module.PluginKernel.canonical_extensions_root() / "content-intelligence"
+    shutil.copytree(source, root / "content-intelligence", ignore=shutil.ignore_patterns(
+        "__pycache__", ".karen-manual-enabled", ".karen-manual-disabled",
+    ))
+    monkeypatch.setattr(kernel_module, "_CANONICAL_PLUGIN_ROOT", root)
+    kernel = kernel_module.PluginKernel(root, audit_sink=audit_sink)
+    await kernel.initialize()
+    assert await kernel.enable("content-intelligence")
+    return kernel
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", [
     "ordinary", "stream", "disabled", "changed_query", "revoked",
@@ -1442,26 +1459,13 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
 
     issuer = await auth_service.get_auth_service()
     if real_kernel:
-        import shutil
-        from ai_karen_engine.extensions import plugin_kernel as kernel_module
-
-        # Use the genuine package in a disposable built-in root. Never write
-        # lifecycle markers into the checked-out or running plugin directory.
-        root = tmp_path / "plugins"
-        source = kernel_module.PluginKernel.canonical_extensions_root() / "content-intelligence"
-        shutil.copytree(source, root / "content-intelligence", ignore=shutil.ignore_patterns(
-            "__pycache__", ".karen-manual-enabled", ".karen-manual-disabled",
-        ))
-        monkeypatch.setattr(kernel_module, "_CANONICAL_PLUGIN_ROOT", root)
         def record_audit(event):
             audit_codes.append((event["status"], event.get("error_code")))
             if scenario == "real_revoked_after_kernel" and event["status"] == "success":
                 # Kernel success must not authorize later host publication.
                 issuer.revalidate_session_identity.return_value = None
 
-        service.kernel = kernel_module.PluginKernel(root, audit_sink=record_audit)
-        await service.kernel.initialize()
-        assert await service.kernel.enable("content-intelligence")
+        service.kernel = await _real_document_kernel(monkeypatch, tmp_path, record_audit)
     else:
         service.kernel = ControlledKernel()
     service.initialized = True
@@ -1552,3 +1556,142 @@ async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp
     finally:
         if real_kernel:
             await service.kernel.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "stream"])
+@pytest.mark.parametrize("scenario", ["success", "revoked", "foreign_source", "write_denied"])
+async def test_document_chat_entrypoints_preserve_private_turn_authority(
+    monkeypatch, tmp_path, stream, scenario,
+):
+    """Real decision pipeline, admission, kernel and transcript gateway.
+
+    The artifact reader, durable account readback, transcript repository and
+    unrelated telemetry persistence are controlled seams, not database proof.
+    """
+    from ai_karen_engine.config.runtime import get_runtime_settings
+    from ai_karen_engine.core.cortex.executive import CortexExecutionDecider
+    from ai_karen_engine.core.runtime import chat_runtime as chat_module
+    from ai_karen_engine.core.runtime import direct_capability_executor as direct_module
+    from ai_karen_engine.core.runtime.conversation_runtime_gateway import ConversationRuntimeGateway
+    from ai_karen_engine.core.runtime.decision_pipeline import RuntimeDecisionPipeline
+    from ai_karen_engine.services.plugin_service import PluginService
+
+    request, _, _ = await authority(bind=False)
+    # Fresh execution identity: the real pipeline must issue its own policy.
+    ctx = replace(request.context, roles=["admin"], permissions=["data:read"])
+    ctx.authenticated_user.roles = ["admin"]
+    request.context = ctx
+    command = "Search my attached documents for: owner"
+    request.messages = [{"role": "user", "content": command}]
+    issuer = await auth_service.get_auth_service()
+    record = verified(ctx)
+    if scenario == "foreign_source":
+        record = replace(record, user_id=str(uuid.uuid4()))
+    reader = BoundedReader({SOURCE: record})
+    runtime = runtime_with_reader(monkeypatch, reader)
+    audit_codes = []
+    events = []
+    writes = []
+
+    def audit(event):
+        audit_codes.append((event["status"], event.get("error_code")))
+        if scenario == "revoked" and event["status"] == "success":
+            issuer.revalidate_session_identity.return_value = None
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Document execution must not invoke models, fallback or semantic memory")
+
+    async def add_turn(user_message, assistant_message, *, private_execution, run_lease):
+        assert private_execution is ctx
+        assert run_lease is None
+        assert ctx.has_runtime_attachment_scope()
+        assert user_message.content == command
+        assert BODY in assistant_message.content
+        assert user_message.tenant_id == assistant_message.tenant_id == ctx.tenant_id
+        assert user_message.conversation_id == assistant_message.conversation_id == ctx.conversation_id
+        assert assistant_message.metadata["answer_composition_status"] == "source_observation"
+        assert "document_operation_digest" not in assistant_message.metadata
+        assert BODY not in repr(assistant_message.metadata)
+        if scenario == "write_denied":
+            return RepositoryResult(success=False, error="attachment_session_denied")
+        writes.append((user_message.content, assistant_message.content))
+        return RepositoryResult(success=True, data=2)
+
+    repository = SimpleNamespace(
+        get_conversation=AsyncMock(return_value=RepositoryResult(
+            success=True, data=SimpleNamespace(user_id=ctx.user_id, metadata={}),
+        )),
+        add_completed_turn=AsyncMock(side_effect=add_turn),
+    )
+    runtime._conversation_gateway = ConversationRuntimeGateway(repository)
+    runtime._emitter = SimpleNamespace(emit=lambda event, **kwargs: events.append(event))
+    trajectory = SimpleNamespace(trajectory_id=str(uuid.uuid4()), metadata={})
+    runtime._trajectory_recorder = SimpleNamespace(start=lambda: trajectory)
+    runtime._composition = SimpleNamespace(
+        cortex=RuntimeDecisionPipeline(cortex=CortexExecutionDecider(force_graph=False)),
+        expression_gateway=SimpleNamespace(generate=forbidden, stream=forbidden),
+    )
+    monkeypatch.setattr(runtime, "_bind_observability_context", lambda *_: None)
+    monkeypatch.setattr(runtime, "_apply_selected_model_settings", lambda *_: None)
+    monkeypatch.setattr(runtime, "_prepare_conversation_continuation", AsyncMock())
+    monkeypatch.setattr(runtime, "_resolve_gate", AsyncMock(return_value=None))
+    monkeypatch.setattr(runtime, "_record_learning_decision", AsyncMock(return_value=None))
+    monkeypatch.setattr(runtime, "_record_trajectory_completion", AsyncMock())
+    monkeypatch.setattr(runtime, "_record_execution_outcome", AsyncMock())
+    monkeypatch.setattr(runtime, "_persist_memory", forbidden)
+    monkeypatch.setattr(runtime, "_consume_resolved_memory", forbidden)
+    monkeypatch.setattr(runtime, "_run_simple", forbidden)
+    monkeypatch.setattr(runtime, "_run_simple_stream", forbidden)
+    monkeypatch.setattr(chat_module, "build_runtime_fallback", forbidden)
+    monkeypatch.setattr(get_runtime_settings().features, "enable_chat_document_operations", True)
+
+    service = PluginService()
+    service.kernel = await _real_document_kernel(monkeypatch, tmp_path, audit)
+    service.initialized = True
+    monkeypatch.setattr(direct_module, "get_plugin_service", lambda: service)
+    executor = direct_module.DirectCapabilityExecutor()
+    monkeypatch.setattr(chat_module, "get_direct_capability_executor", lambda: executor)
+    try:
+        if stream:
+            chunks = [chunk async for chunk in runtime.execute_stream(request)]
+            assert chunks[-1].type.value == "complete"
+            body = "".join(chunk.content for chunk in chunks if chunk.type.value == "content")
+            terminal = chunks[-1].metadata
+            assert sum(chunk.type.value == "complete" for chunk in chunks) == 1
+            if scenario == "success":
+                assert not any(chunk.type.value == "error" for chunk in chunks)
+                assert terminal["transcript_persistence_status"] == "persisted"
+            else:
+                assert any(chunk.type.value == "error" for chunk in chunks)
+                assert terminal["status"] == "error"
+        else:
+            result = await runtime.execute(request)
+            body = result.answer
+            terminal = result.metadata.to_dict()
+            assert result.status.value == ("ok" if scenario == "success" else "error")
+            if scenario == "success":
+                assert terminal["transcript_persistence_status"] == "persisted"
+        assert len(reader.calls) == 1
+        plan, meter = vars(ctx)["_runtime_model_authority"]
+        assert ctx.original_runtime_model_plan(meter) is plan
+        assert meter.model_calls == 0
+        assert meter.tool_calls == (0 if scenario == "foreign_source" else 1)
+        assert audit_codes == ([] if scenario == "foreign_source" else [("success", None)])
+        assert service.kernel.active_executions() == {}
+        if scenario == "success":
+            assert BODY in body
+            assert writes == [(command, body)]
+            assert terminal.get("actual_provider") is None
+            assert terminal.get("actual_model") is None
+        else:
+            assert not writes
+            # Stream bytes may already have been authorized and emitted before
+            # later transcript denial; its terminal receipt must remain failed.
+            if scenario != "write_denied" or not stream:
+                assert BODY not in body
+        assert repository.add_completed_turn.await_count == (
+            1 if scenario in {"success", "write_denied"} else 0
+        )
+    finally:
+        await service.kernel.cleanup()
