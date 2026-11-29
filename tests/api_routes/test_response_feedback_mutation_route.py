@@ -1,0 +1,97 @@
+"""Strict authenticated feedback transport and safe receipt/error mapping."""
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from ai_karen_engine.api_routes.chat import runtime as ingress
+from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackConflict
+from ai_karen_engine.core.runtime.response_feedback_mutation import ResponseFeedbackMutation
+from ai_karen_engine.persistence.repositories.response_feedback_repository import (
+    FeedbackReceipt, FeedbackUnavailable,
+)
+
+
+def payload():
+    return {
+        "conversation_id": str(uuid4()), "assistant_message_id": str(uuid4()),
+        "idempotency_key": str(uuid4()), "expected_revision": 0, "rating": None,
+    }
+
+
+@pytest.mark.parametrize("extra", [
+    {"tenant_id": "foreign"}, {"user_id": "foreign"}, {"committed": True},
+    {"expected_revision": True}, {"expected_revision": "0"},
+    {"expected_revision": 9007199254740991}, {"rating": "other"},
+    {"conversation_id": "x" * 36},
+])
+def test_invalid_feedback_payload(extra):
+    with pytest.raises(ValidationError):
+        ingress.ResponseFeedbackMutationRequest(**(payload() | extra))
+
+
+def test_clear_must_be_explicit():
+    data = payload()
+    del data["rating"]
+    with pytest.raises(ValidationError):
+        ingress.ResponseFeedbackMutationRequest(**data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,status", [
+    (None, 200), (FeedbackConflict("secret"), 409),
+    (FeedbackUnavailable("secret"), 404), (PermissionError("secret"), 403),
+    (RuntimeError("secret"), 503), (ValueError("secret"), 422),
+])
+async def test_feedback_receipt_and_errors(monkeypatch, failure, status):
+    monkeypatch.setattr(ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=True,
+                                 enable_response_feedback_mutations=True),
+    ))
+    context = SimpleNamespace(require_authenticated_user=Mock())
+    monkeypatch.setattr(ingress, "_execution_context", Mock(return_value=context))
+    execute = AsyncMock(return_value=FeedbackReceipt(None, 1), side_effect=failure)
+    monkeypatch.setattr(ResponseFeedbackMutation, "execute", execute)
+    request = ingress.ResponseFeedbackMutationRequest(**payload())
+    if failure is None:
+        response = await ingress.mutate_ag_ui_response_feedback(request, user={})
+        body = json.loads(response.body)
+        assert response.status_code == 200
+        assert body["committed"] is True
+        assert body["receipt"] == {
+            "idempotency_key": request.idempotency_key, "conversation_id": request.conversation_id,
+            "assistant_message_id": request.assistant_message_id, "rating": None, "revision": 1,
+        }
+        assert response.headers["cache-control"] == "private, no-store"
+        assert execute.await_args.kwargs["context"] is context
+    else:
+        with pytest.raises(HTTPException) as caught:
+            await ingress.mutate_ag_ui_response_feedback(request, user={})
+        assert caught.value.status_code == status
+        assert "secret" not in str(caught.value.detail)
+        assert caught.value.headers["Cache-Control"] == "private, no-store"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_denied_never_executes(monkeypatch, enabled):
+    monkeypatch.setattr(ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=True,
+                                 enable_response_feedback_mutations=enabled),
+    ))
+    factory = Mock(side_effect=PermissionError("revoked"))
+    execute = AsyncMock()
+    monkeypatch.setattr(ingress, "_execution_context", factory)
+    monkeypatch.setattr(ResponseFeedbackMutation, "execute", execute)
+    with pytest.raises(HTTPException) as caught:
+        await ingress.mutate_ag_ui_response_feedback(
+            ingress.ResponseFeedbackMutationRequest(**payload()), user={},
+        )
+    assert caught.value.status_code == (401 if enabled else 404)
+    execute.assert_not_awaited()
+    if not enabled:
+        factory.assert_not_called()

@@ -14,6 +14,17 @@ from ai_karen_engine.persistence.repositories.response_feedback_repository impor
 MODULE = "ai_karen_engine.core.runtime.response_feedback_mutation"
 
 
+@pytest.fixture(autouse=True)
+def enabled_feedback(monkeypatch):
+    from types import SimpleNamespace
+    from ai_karen_engine.core.runtime import response_feedback_mutation
+
+    monkeypatch.setattr(response_feedback_mutation, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=True,
+                                 enable_response_feedback_mutations=True),
+    ))
+
+
 def inputs():
     tenant, user, conversation, message, key = (str(uuid4()) for _ in range(5))
     principal = UserData(user_id=user, tenant_id=tenant, roles=["user"], permissions=[])

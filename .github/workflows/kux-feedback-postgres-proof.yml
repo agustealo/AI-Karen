@@ -7,6 +7,9 @@ on:
       - "src/ai_karen_engine/persistence/repositories/response_feedback_repository.py"
       - "tests/integration/test_response_feedback_postgres.py"
       - "tests/core/runtime/test_response_feedback*.py"
+      - "tests/api_routes/test_response_feedback_mutation_route.py"
+      - "src/ai_karen_engine/api_routes/chat/runtime.py"
+      - "src/ai_karen_engine/config/runtime.py"
       - "src/ai_karen_engine/core/runtime/response_feedback*.py"
       - "src/ai_karen_engine/core/runtime/chat_runtime_contract.py"
       - "src/ai_karen_engine/core/runtime/policy/runtime_policy.py"
@@ -58,5 +61,5 @@ jobs:
           PY
       - name: Execute feedback contract and live schema tests
         run: |
-          pytest tests/core/runtime/test_response_feedback_contract.py tests/core/runtime/test_response_feedback_repository.py tests/core/runtime/test_response_feedback_mutation.py -q
+          pytest tests/core/runtime/test_response_feedback_contract.py tests/core/runtime/test_response_feedback_repository.py tests/core/runtime/test_response_feedback_mutation.py tests/api_routes/test_response_feedback_mutation_route.py -q
           pytest tests/integration/test_response_feedback_postgres.py -q -rs

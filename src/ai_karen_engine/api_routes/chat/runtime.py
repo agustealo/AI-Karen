@@ -1342,6 +1342,82 @@ async def mutate_ag_ui_authorized_pin(
     )
 
 
+class ResponseFeedbackMutationRequest(BaseModel):
+    """Untrusted logical rating request; never an identity or receipt grant."""
+
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: StrictStr = Field(min_length=36, max_length=36)
+    assistant_message_id: StrictStr = Field(min_length=36, max_length=36)
+    idempotency_key: StrictStr = Field(min_length=36, max_length=36)
+    expected_revision: StrictInt = Field(ge=0, lt=9007199254740991)
+    rating: Literal["helpful", "not_helpful"] | None
+
+    @field_validator("conversation_id", "assistant_message_id", "idempotency_key")
+    @classmethod
+    def validate_identity(cls, value: str) -> str:
+        if str(uuid.UUID(value)) != value:
+            raise ValueError("Canonical UUID required")
+        return value
+
+
+@router.post("/chat/ag-ui/feedback/mutations")
+async def mutate_ag_ui_response_feedback(
+    mutation: ResponseFeedbackMutationRequest,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Translate authenticated transport to a committed owner-feedback receipt."""
+    from ai_karen_engine.core.runtime.response_feedback_contract import (
+        FeedbackConflict, FeedbackMutation,
+    )
+    from ai_karen_engine.core.runtime.response_feedback_mutation import ResponseFeedbackMutation
+    from ai_karen_engine.persistence.repositories.response_feedback_repository import FeedbackUnavailable
+
+    correlation_id = str(uuid.uuid4())
+    headers = {"Cache-Control": "private, no-store", "X-Correlation-Id": correlation_id}
+    if not ResponseFeedbackMutation.mutations_enabled(get_runtime_settings().features):
+        raise HTTPException(status_code=404, detail="Feedback unavailable", headers=headers)
+    try:
+        context = _execution_context(
+            user=user, session_id=correlation_id, conversation_id=mutation.conversation_id,
+            request_id=correlation_id, correlation_id=correlation_id,
+        )
+        context.require_authenticated_user()
+    except (PermissionError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=401, detail="Authentication required", headers=headers) from exc
+    try:
+        request = FeedbackMutation(**mutation.model_dump())
+        receipt = await ResponseFeedbackMutation().execute(context=context, mutation=request)
+    except FeedbackConflict as exc:
+        raise HTTPException(status_code=409, detail="Feedback conflict", headers=headers) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Feedback denied", headers=headers) from exc
+    except FeedbackUnavailable as exc:
+        raise HTTPException(status_code=404, detail="Feedback source unavailable", headers=headers) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid feedback mutation", headers=headers) from exc
+    except Exception as exc:
+        logger.error("feedback_mutation_failed", extra={
+            "event": "feedback_mutation_failed", "correlation_id": correlation_id,
+            "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Feedback temporarily unavailable", headers=headers) from exc
+    logger.info("feedback_mutation_committed", extra={
+        "event": "feedback_mutation_committed", "correlation_id": correlation_id,
+        "revision": receipt.revision,
+    })
+    return JSONResponse(status_code=200, content={
+        "schema_version": 1,
+        "committed": True,
+        "receipt": {
+            "idempotency_key": mutation.idempotency_key,
+            "conversation_id": mutation.conversation_id,
+            "assistant_message_id": mutation.assistant_message_id,
+            "rating": receipt.rating,
+            "revision": receipt.revision,
+        },
+    }, headers=headers)
+
+
 @router.get("/chat/ag-ui/threads/{thread_id}/history")
 async def get_ag_ui_owned_history(
     thread_id: str,

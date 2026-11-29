@@ -200,6 +200,8 @@ class FeatureFlags:
     enable_communications_invalidation_wait: bool = False
     # KUI-002D3B2B: mutation transport remains opt-in after authenticated acceptance.
     enable_presentation_pin_mutations: bool = False
+    # KUX-04B2B: opt-in until signed-in feedback acceptance is certified.
+    enable_response_feedback_mutations: bool = False
     # KGUI-CARD-STUDIO-01C: opt-in authenticated template CRUD, no publication.
     enable_card_studio_crud: bool = False
     # CK-07E0: gated journal of actual projected events; no model reattachment.
@@ -522,6 +524,13 @@ class RuntimeSettings:
         if env_pin_mutations is not None:
             self.features.enable_presentation_pin_mutations = as_bool(env_pin_mutations)
 
+        env_feedback = env("KARI_ENABLE_RESPONSE_FEEDBACK_MUTATIONS")
+        if env_feedback is not None:
+            normalized = env_feedback.strip().lower()
+            if normalized not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
+                raise ValueError("KARI_ENABLE_RESPONSE_FEEDBACK_MUTATIONS must be a boolean")
+            self.features.enable_response_feedback_mutations = normalized in {"1", "true", "yes", "on"}
+
         env_card_studio = env("KARI_ENABLE_CARD_STUDIO_CRUD")
         if env_card_studio is not None:
             normalized = env_card_studio.strip().lower()
@@ -678,6 +687,14 @@ class RuntimeSettings:
             and self.features.enable_ag_ui_durable_runs
         ):
             issues.append("Presentation pin mutations require AG-UI bridge and durable runs")
+
+        if not isinstance(self.features.enable_response_feedback_mutations, bool):
+            issues.append("Response feedback mutation flag must be boolean")
+        if self.features.enable_response_feedback_mutations and not (
+            self.features.enable_ag_ui_bridge
+            and self.features.enable_ag_ui_durable_runs
+        ):
+            issues.append("Response feedback mutations require AG-UI bridge and durable runs")
 
         if self.features.enable_ag_ui_event_journal and not (
             self.features.enable_ag_ui_bridge

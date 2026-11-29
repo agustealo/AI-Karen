@@ -5,6 +5,7 @@ operation inside the canonical transaction; persistence verifies the source.
 """
 from __future__ import annotations
 
+from ai_karen_engine.config.runtime import get_runtime_settings
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
 from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
 from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackMutation
@@ -18,9 +19,22 @@ from ai_karen_engine.persistence.repositories.response_feedback_repository impor
 class ResponseFeedbackMutation:
     """Coordinate a single owner-scoped write, returning only committed receipts."""
 
+    @staticmethod
+    def mutations_enabled(features: object) -> bool:
+        return all(
+            getattr(features, name, False) is True
+            for name in (
+                "enable_ag_ui_bridge",
+                "enable_ag_ui_durable_runs",
+                "enable_response_feedback_mutations",
+            )
+        )
+
     async def execute(
         self, *, context: ChatExecutionContext, mutation: FeedbackMutation,
     ) -> FeedbackReceipt:
+        if not self.mutations_enabled(get_runtime_settings().features):
+            raise PermissionError("feedback_mutations_disabled")
         if not isinstance(context, ChatExecutionContext):
             raise PermissionError("feedback_context_required")
         principal = context.require_authenticated_user()
