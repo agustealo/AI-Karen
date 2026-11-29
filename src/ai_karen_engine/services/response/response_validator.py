@@ -9,7 +9,7 @@ from typing import Optional, List, Any, cast
 from hashlib import sha256
 
 from .response_contracts import (
-    PremiseAssessmentInput,
+    PremiseAssessmentInput, PremiseAssessmentProposal,
     ResearchAssessmentInput, ResearchAssessmentLabel, ResearchAssessmentProposal,
     ResearchPassage, ResearchProseUnit, ResearchUnitJudgment,
 )
@@ -153,7 +153,7 @@ class ResponseValidator:
     @staticmethod
     def parse_premise_assessment(
         raw: str, binding: PremiseAssessmentInput,
-    ) -> ResearchUnitJudgment | None:
+    ) -> PremiseAssessmentProposal | None:
         """Return a conditional judgment proposal, never an execution receipt."""
         if (
             type(raw) is not str or not raw or len(raw) > 65536
@@ -176,7 +176,7 @@ class ResponseValidator:
             or len(payload["evidence_refs"]) > len(binding.premises)
         ):
             return None
-        refs: list[tuple[str, str]] = []
+        refs: list[tuple[int, str]] = []
         for ref in payload["evidence_refs"]:
             if (
                 type(ref) is not dict
@@ -188,14 +188,14 @@ class ResponseValidator:
                 return None
             ordinal = ref["ordinal"]
             expected = sha256(binding.premises[ordinal].encode("utf-8")).hexdigest()
-            identity = (str(ordinal), expected)
+            identity = (ordinal, expected)
             if ref["content_sha256"] != expected or identity in refs:
                 return None
             refs.append(identity)
         if payload["label"] != "insufficient_evidence" and not refs:
             return None
-        return ResearchUnitJudgment(
-            ordinal=0, label=cast(ResearchAssessmentLabel, payload["label"]),
+        return PremiseAssessmentProposal(
+            input_sha256=digest, label=cast(ResearchAssessmentLabel, payload["label"]),
             evidence_refs=tuple(refs),
         )
 
