@@ -7,7 +7,8 @@ import { AUTH_INVALIDATED_EVENT, AUTH_USER_UPDATED_EVENT } from "@/lib/auth-even
 import { readFeedback, submitFeedback, type FeedbackState, type FeedbackRating } from "@/lib/response-feedback-api";
 
 type Props = { conversationId: string; messageId: string; tenantId: string; userId: string };
-type View = { kind: "loading" | "saving" | "reconciling" | "unavailable" }
+type View = { kind: "loading" | "unavailable" }
+  | { kind: "saving" | "reconciling"; state: FeedbackState }
   | { kind: "ready"; state: FeedbackState; notice?: string };
 
 export function KarenResponseFeedback({ conversationId, messageId, tenantId, userId }: Props) {
@@ -66,7 +67,8 @@ export function KarenResponseFeedback({ conversationId, messageId, tenantId, use
     active.current = controller;
     const current = () => live.current && active.current === controller &&
       !controller.signal.aborted && isCurrentApiPrincipalScope(scope);
-    setView({ kind: "saving" });
+    const lastVerified = view.state;
+    setView({ kind: "saving", state: lastVerified });
     let committed = false;
     let conflict = false;
     try {
@@ -85,7 +87,7 @@ export function KarenResponseFeedback({ conversationId, messageId, tenantId, use
         if (live.current && active.current === controller) invalidate();
         return;
       }
-      setView({ kind: "reconciling" });
+      setView({ kind: "reconciling", state: lastVerified });
       const state = await readFeedback(target, scope, controller.signal);
       if (!current()) {
         if (live.current && active.current === controller) invalidate();
@@ -109,21 +111,30 @@ export function KarenResponseFeedback({ conversationId, messageId, tenantId, use
   // Do not display controls before successful backend eligibility/readback.
   if (view.kind === "unavailable") return <button type="button" onClick={() => void refresh()}
     className="min-h-9 rounded px-2 text-xs text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring">Check feedback access</button>;
-  if (view.kind !== "ready") return <span role="status" className="text-xs text-muted-foreground">
-    {view.kind === "loading" ? "Checking feedback…" : view.kind === "saving" ? "Saving feedback…" : "Checking current feedback…"}
-  </span>;
-  const disabled = view.state.revision >= Number.MAX_SAFE_INTEGER;
-  return <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Response feedback">
-    <button type="button" aria-label="Helpful" aria-pressed={view.state.rating === "helpful"}
-      disabled={disabled} onClick={() => void rate("helpful")}
-      className="inline-flex min-h-9 min-w-9 items-center justify-center rounded hover:bg-muted aria-pressed:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
-      <ThumbsUp aria-hidden="true" className="h-4 w-4" />
-    </button>
-    <button type="button" aria-label="Not helpful" aria-pressed={view.state.rating === "not_helpful"}
-      disabled={disabled} onClick={() => void rate("not_helpful")}
-      className="inline-flex min-h-9 min-w-9 items-center justify-center rounded hover:bg-muted aria-pressed:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
-      <ThumbsDown aria-hidden="true" className="h-4 w-4" />
-    </button>
-    {view.notice && <span role="status" className="text-xs text-muted-foreground">{view.notice}</span>}
+  if (view.kind === "loading") return <span role="status" className="text-xs text-muted-foreground">Checking feedback…</span>;
+  // Keep the same native buttons mounted through a write and its readback.
+  // aria-disabled preserves keyboard focus; rate() still rejects every
+  // activation while a request is in flight. Display only the last verified
+  // rating, never the requested (uncommitted) rating.
+  if (!("state" in view)) return null;
+  const busy = view.kind !== "ready";
+  const disabled = busy || view.state.revision >= Number.MAX_SAFE_INTEGER;
+  const notice = view.kind === "saving" ? "Saving feedback…" :
+    view.kind === "reconciling" ? "Checking current feedback…" :
+    view.kind === "ready" ? view.notice : undefined;
+  return <div className="flex flex-wrap items-center gap-1">
+    <div role="group" aria-label="Response feedback" className="flex items-center gap-1" aria-busy={busy}>
+      <button type="button" aria-label="Helpful" aria-pressed={view.state.rating === "helpful"}
+        aria-disabled={disabled} onClick={() => { if (!disabled) void rate("helpful"); }}
+        className="inline-flex min-h-9 min-w-9 items-center justify-center rounded hover:bg-muted aria-pressed:bg-muted focus-visible:outline-2 focus-visible:outline-ring aria-disabled:opacity-50">
+        <ThumbsUp aria-hidden="true" className="h-4 w-4" />
+      </button>
+      <button type="button" aria-label="Not helpful" aria-pressed={view.state.rating === "not_helpful"}
+        aria-disabled={disabled} onClick={() => { if (!disabled) void rate("not_helpful"); }}
+        className="inline-flex min-h-9 min-w-9 items-center justify-center rounded hover:bg-muted aria-pressed:bg-muted focus-visible:outline-2 focus-visible:outline-ring aria-disabled:opacity-50">
+        <ThumbsDown aria-hidden="true" className="h-4 w-4" />
+      </button>
+    </div>
+    <span role="status" aria-atomic="true" className="text-xs text-muted-foreground">{notice}</span>
   </div>;
 }

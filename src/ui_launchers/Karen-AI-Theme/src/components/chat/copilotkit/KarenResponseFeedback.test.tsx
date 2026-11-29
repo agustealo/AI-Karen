@@ -59,6 +59,46 @@ describe("governed response feedback controls", () => {
     expect(await screen.findByText("Feedback saved.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Helpful" }).getAttribute("aria-pressed")).toBe("true");
   });
+  it("keeps the focused rating button mounted and blocks activation during save and readback", async () => {
+    const button = await ready();
+    const mutation = deferred<typeof receipt>();
+    const readback = deferred<ReturnType<typeof state>>();
+    vi.mocked(submitFeedback).mockReturnValueOnce(mutation.promise);
+    vi.mocked(readFeedback).mockReturnValueOnce(readback.promise);
+    button.focus();
+    fireEvent.click(button);
+    expect(screen.getByRole("button", { name: "Helpful" })).toBe(button);
+    expect(document.activeElement).toBe(button);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "Not helpful" }));
+    expect(submitFeedback).toHaveBeenCalledTimes(1);
+    await act(async () => mutation.resolve(receipt));
+    expect(screen.getByText("Checking current feedback…")).toBeTruthy();
+    expect(document.activeElement).toBe(button);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(button);
+    expect(submitFeedback).toHaveBeenCalledTimes(1);
+    await act(async () => readback.resolve(state(1, "helpful")));
+    expect(screen.getByText("Feedback saved.")).toBeTruthy();
+    expect(document.activeElement).toBe(button);
+    expect(button.getAttribute("aria-disabled")).toBe("false");
+    expect(button.getAttribute("aria-pressed")).toBe("true");
+  });
+  it("does not steal focus when feedback reconciliation finishes", async () => {
+    const pending = deferred<typeof receipt>();
+    vi.mocked(readFeedback).mockResolvedValueOnce(state(0, null)).mockResolvedValueOnce(state(1, "helpful"));
+    vi.mocked(submitFeedback).mockReturnValueOnce(pending.promise);
+    render(<><KarenResponseFeedback {...props} /><button type="button">Other action</button></>);
+    const button = await screen.findByRole("button", { name: "Helpful" });
+    button.focus();
+    fireEvent.click(button);
+    const other = screen.getByRole("button", { name: "Other action" });
+    other.focus();
+    await act(async () => pending.resolve(receipt));
+    expect(screen.getByText("Feedback saved.")).toBeTruthy();
+    expect(document.activeElement).toBe(other);
+  });
   it("clears an existing rating with its current revision", async () => {
     const button = await ready(2, "helpful");
     vi.mocked(submitFeedback).mockResolvedValueOnce({ ...receipt, rating: null, revision: 3 });
