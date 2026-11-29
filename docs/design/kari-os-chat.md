@@ -117,3 +117,14 @@ Before enabling pin/unpin: resolve canonical persistent ownership, versioned pin
 
 The existing `src/ai_karen_engine/api_routes/artifacts.py` and `services/database/repositories/artifact_store.py` handle file-like artifact upload/download, archive and purge. They do **not** establish that a saved `karen.presentation.v1` envelope is an uploaded file artifact or grant cross-conversation restoration. Do not coerce verified cards into blob uploads merely to reuse the word “artifact”. The identity and authorization check for pinning a generated card must remain anchored to the canonical conversation/message and its admitted saved presentation, and only the **reference** belongs in a governed pin-record repository. Confirm whether an existing user-scoped preference or workspace persistence repository can own pin records before adding a new table.
 
+
+
+## KUX: assistant message action consolidation
+
+Status: source candidate; exact-head CI, independent review and real signed-in browser acceptance remain open.
+
+- Use the pinned CopilotKit 1.79.1 `additionalToolbarItems` extension point in `KarenCopilotVerifiedHistory` rather than duplicating copy or changing message execution. Reuse `KarenBrowserSpeechPlayback` and `KarenVerifiedReceipts` with compact presentation. No new runtime, inference, speech owner, or persistence.
+- The normal text toolbar holds native copy, opt-in speech and response details only when a validated message-bound receipt exists. Textless, running-latest and explicitly hidden toolbars retain a separate unbordered receipt disclosure. Fallback/degradation evidence is visible without opening details; integrity, citations and presentations remain distinct.
+- No new feedback, regeneration, pause, export or branch actions are claimed. Model identifiers remain exact; do not infer local/remote processing or friendly names from provider strings. Existing model registry labels can be evaluated separately.
+- Regression coverage: rich-history toolbar integration, no duplicate receipt, receipt-only and streaming eligibility, fallback disclosure, existing speech lifecycle and backend-attested replay validation. Tests authored, not executed in the editing environment.
+- Required acceptance: actual SDK integration, copy and speech including failure/cancellation, keyboard and focus, light/dark and 390/768/1024/1440/1920px, sanitized authenticated before/after captures. Do not mark release accepted until the exact revision passes required gates.

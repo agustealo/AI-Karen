@@ -295,7 +295,8 @@ describe("CopilotKit consumer session adapter", () => {
     const hits = Array.from({ length: 20 }, (_, i) =>
       searchHit(`00000000-0000-4000-8000-${(20-i).toString().padStart(12, "0")}`, `Result ${i}`));
     state.search.mockResolvedValueOnce({ hits, has_more: true })
-      .mockResolvedValueOnce({ hits: [searchHit(SECOND, "Final page")], has_more: false });
+      .mockResolvedValueOnce({ hits: [{ ...searchHit(SECOND, "Final page"),
+        updated_at: "2026-11-28T12:00:00.123455" }], has_more: false });
     render(<KarenCopilotConsumerChat />);
     fireEvent.change(screen.getByRole("searchbox", { name: "Recover an existing conversation" }), { target: { value: "needle" } });
     fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
@@ -307,6 +308,20 @@ describe("CopilotKit consumer session adapter", () => {
     });
     expect(screen.queryByText("Result 0")).toBeNull();
     expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
+  });
+
+  it("rejects a page that repeats or moves ahead of the exact microsecond cursor", async () => {
+    const hits = Array.from({ length: 20 }, (_, i) =>
+      searchHit(`00000000-0000-4000-8000-${(20-i).toString().padStart(12, "0")}`, `Result ${i}`));
+    state.search.mockResolvedValueOnce({ hits, has_more: true })
+      .mockResolvedValueOnce({ hits: [searchHit(SECOND, "Wrong page")], has_more: false });
+    render(<KarenCopilotConsumerChat />);
+    fireEvent.change(screen.getByRole("searchbox", { name: "Recover an existing conversation" }), { target: { value: "needle" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(await screen.findByRole("button", { name: "Next page" }));
+    expect(await screen.findByText("Conversation search is unavailable. Retry using Search.")).not.toBeNull();
+    expect(screen.queryByText("Wrong page")).toBeNull();
+    expect(state.loadSession).not.toHaveBeenCalled();
   });
 
   it("withholds results after the captured principal is no longer current", async () => {

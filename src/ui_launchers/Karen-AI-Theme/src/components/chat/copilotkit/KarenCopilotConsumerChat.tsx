@@ -31,7 +31,13 @@ const SEARCH_LIMIT = 20;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CURSOR_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?$/;
 
-function readSearchPage(value: unknown): SearchPage {
+// Preserve PostgreSQL's microsecond cursor precision without Date truncation.
+function searchOrderKey(hit: SearchHit): string {
+  const [seconds, fraction = ""] = hit.updated_at.split(".");
+  return seconds + "." + fraction.padEnd(6, "0") + ":" + hit.conversation_id.toLowerCase();
+}
+
+function readSearchPage(value: unknown, before?: SearchHit): SearchPage {
   if (!value || typeof value !== "object") throw new Error("Invalid search response");
   const page = value as Partial<SearchPage>;
   if (!Array.isArray(page.hits) || page.hits.length > SEARCH_LIMIT ||
@@ -58,6 +64,12 @@ function readSearchPage(value: unknown): SearchPage {
       excerpt: hit.excerpt, message_id: hit.message_id,
     };
   });
+  let previous = before ? searchOrderKey(before) : null;
+  for (const hit of hits) {
+    const key = searchOrderKey(hit);
+    if (previous !== null && key >= previous) throw new Error("Invalid search result order");
+    previous = key;
+  }
   return { hits, has_more: page.has_more };
 }
 
@@ -88,12 +100,15 @@ function ConversationDiscovery({
   };
   useLayoutEffect(() => {
     live.current = true;
+    setQuery("");
     setResult(null);
     setLoading(false);
     setError(false);
     return () => { live.current = false; invalidate(); };
   }, [user?.tenant_id, user?.user_id, isAuthenticated]);
 
+  const principalAvailable = !!(isAuthenticated && user &&
+    captureApiPrincipalScope(user.tenant_id, user.user_id));
   const needle = query.trim();
   const page = result && isAuthenticated && user?.tenant_id === result.scope.tenant_id &&
     user?.user_id === result.scope.user_id && isCurrentApiPrincipalScope(result.scope)
@@ -117,11 +132,9 @@ function ConversationDiscovery({
           before_conversation_id: cursor.conversation_id } : {}),
       }, { signal: controller.signal }, scope);
       if (!current()) return;
-      const next = readSearchPage(response);
-      if (cursor && next.hits.some(hit =>
-        hit.conversation_id === cursor.conversation_id ||
-        hit.updated_at > cursor.updated_at)) {
-        throw new Error("Invalid search cursor response");
+      const next = readSearchPage(response, cursor);
+      if (cursor && next.hits.some(hit => hit.conversation_id.toLowerCase() === cursor.conversation_id.toLowerCase())) {
+        throw new Error("Repeated search cursor identity");
       }
       setResult({ scope, page: next });
     } catch {
@@ -154,7 +167,7 @@ function ConversationDiscovery({
             aria-describedby={inputId + "-scope"}
             placeholder="Search conversations and messages"
             className="h-11 min-w-0 flex-1 rounded-xl border border-input bg-background px-3 text-base focus-visible:outline-2 focus-visible:outline-ring" />
-          <button type="submit" disabled={disabled || loading || !needle}
+          <button type="submit" disabled={disabled || loading || !needle || !principalAvailable}
             className="min-h-11 rounded-lg border border-input px-3 text-sm font-medium disabled:opacity-50">
             Search
           </button>
@@ -165,7 +178,9 @@ function ConversationDiscovery({
       </p>
       <div role="group" aria-label={groupLabel} aria-busy={loading}
         className="max-h-48 overflow-y-auto">
-        {!needle ? (
+        {!principalAvailable ? (
+          <p role="status" className="py-3 text-sm text-muted-foreground">Verify your account before searching conversations.</p>
+        ) : !needle ? (
           <>
             <p className="py-1 text-xs text-muted-foreground">Recently loaded conversations</p>
             {sessions.map(session => (
