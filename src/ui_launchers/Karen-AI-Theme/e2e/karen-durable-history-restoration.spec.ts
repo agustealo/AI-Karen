@@ -1,4 +1,5 @@
-import { expect, test, type Page, type Locator } from "@playwright/test";
+import type { Page, Locator } from "@playwright/test";
+import { expect, test } from "./fixtures/verified-search-deployment";
 import { randomUUID } from "node:crypto";
 
 // This test enters real credentials and reads persisted user content.

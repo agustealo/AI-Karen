@@ -144,11 +144,20 @@ jobs:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
         run: |
           set -euo pipefail
-          npx playwright test e2e/karen-durable-history-restoration.spec.ts \
+          # Browser assertion output can contain the approved user's saved
+          # messages or login state. Keep it private even on failure.
+          umask 077
+          private_log="$(mktemp "$RUNNER_TEMP/karen-history-acceptance.XXXXXX")"
+          trap 'rm -f -- "$private_log"' EXIT
+          if ! npx playwright test e2e/karen-durable-history-restoration.spec.ts \
             --config=e2e/playwright.config.ts \
             --project=chromium \
             --reporter=list \
-            --retries=0
+            --retries=0 >"$private_log" 2>&1; then
+            echo "::error::Protected history browser acceptance failed (private diagnostics suppressed)"
+            exit 1
+          fi
+          echo "Protected history browser acceptance passed."
 
       - name: Reattest deployment and reviewed main after history acceptance
         working-directory: .

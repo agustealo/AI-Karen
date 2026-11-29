@@ -97,7 +97,19 @@ def test_history_dispatch_attests_exact_revision_before_and_after_search() -> No
         assert "VERCEL_AUTOMATION_BYPASS_SECRET" not in block
         assert "VERCEL_TOKEN" not in block
     assert "upload-artifact" not in job
+    assert "umask 077" in job
+    assert 'trap \'rm -f -- "$private_log"\' EXIT' in job
+    assert '>"$private_log" 2>&1' in job
+    assert "private diagnostics suppressed" in job
+    assert 'cat "$private_log"' not in job
     source = E2E_PATH.read_text(encoding="utf-8")
+    assert 'from "./fixtures/verified-search-deployment"' in source
+    fixture = (E2E_PATH.parent / "fixtures/verified-search-deployment.ts").read_text(encoding="utf-8")
+    assert "process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED !== 'true'" in fixture
+    config = (E2E_PATH.parent / "playwright.config.ts").read_text(encoding="utf-8")
+    assert "const historyAcceptance = process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED === 'true';" in config
+    assert "generatedDocumentAcceptance || historyAcceptance" in config
+    assert "preserveOutput: privateLifecycleAcceptance ? 'never' : 'always'" in config
     assert "page.route(" not in source
     assert "route.fulfill(" not in source
     assert 'response.request().method() === "POST"' in source
