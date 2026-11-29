@@ -156,8 +156,28 @@ describe("KUX assistant action consolidation", () => {
     }
     expect(screen.getAllByTestId("copilot-assistant-toolbar")).toHaveLength(1);
     expect(screen.getAllByTestId("karen-restored-execution-receipt")).toHaveLength(1);
+    expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 source" }));
     expect(screen.getByRole("link", { name: "https://example.com/source" }).getAttribute("href"))
       .toBe("https://example.com/source");
+  });
+
+  it("discloses only the exact saved URLs, retains distinct queries and collapses without fetching", () => {
+    const urls = ["https://example.org/path?item=1#ref", "https://example.org/path?item=2"];
+    renderAssistant([{ type: "CUSTOM", name: "karen.verified_citations.v1",
+      messageId: "assistant-1", value: { urls } }]);
+    const trigger = screen.getByRole("button", { name: "Show 2 sources" });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const links = screen.getAllByRole("link");
+    expect(links.map(link => link.getAttribute("href"))).toEqual(urls);
+    expect(links.map(link => link.getAttribute("aria-label"))).toEqual(urls);
+    expect(links.every(link => link.getAttribute("rel") === "noopener noreferrer")).toBe(true);
+    expect(screen.getByText(/Current availability is not verified/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Hide 2 sources" }));
+    expect(screen.queryByRole("link")).toBeNull();
   });
 
   it("mounts one SDK toolbar with compact speech and receipt, without duplicate evidence", () => {

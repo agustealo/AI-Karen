@@ -1,5 +1,7 @@
 "use client";
 
+import SourceList from "@/components/chat/SourceList";
+
 /**
  * CopilotKit v2 assistant-message slot for backend-attested saved CUSTOM events.
  * CopilotKit owns text/toolbar/scroll/composer; existing Karen presentation
@@ -563,15 +565,8 @@ function KarenCopilotResponseContent(props: ComponentProps<typeof CopilotChatToo
           {part.type === "presentation" &&
             <KarenSafePresentation data={part.value} />}
           {part.type === "citations" &&
-            <section aria-label="Previously verified citations" className="my-3 rounded-xl border border-border/70 p-3">
-              <h3 className="font-semibold text-sm">Previously verified citations</h3>
-              <p className="text-xs text-muted-foreground">Historical fetched sources. Current availability is not verified.</p>
-              <ul className="space-y-1 mt-2">
-                {part.value.urls.map(url => <li key={url}>
-                  <a href={url} target="_blank" rel="noopener noreferrer"
-                    className="break-all underline text-sm">{url}</a>
-                </li>)}
-              </ul>
+            <section aria-label="Previously verified citations">
+              <SourceList verifiedUrls={part.value.urls} />
             </section>}
           {part.type === "attachment_history" &&
             <HistoricalAttachments count={part.value.attachment_count} messageId={props.message.id} />}

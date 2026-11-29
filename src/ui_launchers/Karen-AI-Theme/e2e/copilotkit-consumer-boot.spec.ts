@@ -322,7 +322,12 @@ async function expectResearchTurnProof(
     .getByTestId("karen-copilot-assistant-message").nth(assistantIndex);
   await expect(bubble).toBeVisible();
   await expectRenderedResearchAnswer(bubble, exactProof.answer);
-  const links = bubble.getByRole("region", { name: "Previously verified citations", exact: true }).getByRole("link");
+  const region = bubble.getByRole("region", { name: "Previously verified citations", exact: true });
+  const toggle = region.getByRole("button", { name: /^(Show|Hide) \d+ sources?$/ });
+  await expect(toggle).toBeVisible({ timeout: 30_000 });
+  if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  const links = region.getByRole("link");
   await expect.poll(() => links.evaluateAll(nodes => nodes.map(node => node.getAttribute("href"))),
     { timeout: 30_000, message: "Visible citations must match the exact assistant-bound saved URLs" }).toEqual(exactProof.urls);
   return exactProof;
