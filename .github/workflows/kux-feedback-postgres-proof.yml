@@ -6,6 +6,12 @@ on:
       - "supabase/migrations/*response_feedback.sql"
       - "src/ai_karen_engine/persistence/repositories/response_feedback_repository.py"
       - "tests/integration/test_response_feedback_postgres.py"
+      - "tests/core/runtime/test_response_feedback*.py"
+      - "src/ai_karen_engine/core/runtime/response_feedback*.py"
+      - "src/ai_karen_engine/core/runtime/chat_runtime_contract.py"
+      - "src/ai_karen_engine/core/runtime/policy/runtime_policy.py"
+      - "src/ai_karen_engine/auth/rbac_middleware.py"
+      - "config_assets/permissions.json"
       - ".github/workflows/kux-feedback-postgres-proof.yml"
   workflow_dispatch:
 permissions:
@@ -52,5 +58,5 @@ jobs:
           PY
       - name: Execute feedback contract and live schema tests
         run: |
-          pytest tests/core/runtime/test_response_feedback_contract.py tests/core/runtime/test_response_feedback_repository.py -q
+          pytest tests/core/runtime/test_response_feedback_contract.py tests/core/runtime/test_response_feedback_repository.py tests/core/runtime/test_response_feedback_mutation.py -q
           pytest tests/integration/test_response_feedback_postgres.py -q -rs

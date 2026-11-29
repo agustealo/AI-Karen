@@ -1,0 +1,94 @@
+"""Feedback coordination: ordering, denial and committed-receipt boundary."""
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+import pytest
+
+from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackMutation
+from ai_karen_engine.core.runtime.response_feedback_mutation import ResponseFeedbackMutation
+from ai_karen_engine.persistence.repositories.response_feedback_repository import FeedbackReceipt
+
+MODULE = "ai_karen_engine.core.runtime.response_feedback_mutation"
+
+
+def inputs():
+    tenant, user, conversation, message, key = (str(uuid4()) for _ in range(5))
+    principal = UserData(user_id=user, tenant_id=tenant, roles=["user"], permissions=[])
+    context = ChatExecutionContext(
+        user_id=user, tenant_id=tenant, authenticated_user=principal,
+        request_id=str(uuid4()), correlation_id=str(uuid4()),
+    )
+    return context, FeedbackMutation(conversation, message, key, 0, "helpful")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "policy", "repository", "commit"])
+async def test_feedback_transaction_boundary(failure):
+    context, mutation = inputs()
+    events = []
+    session = object()
+    expected = FeedbackReceipt("helpful", 1)
+
+    @asynccontextmanager
+    async def transaction(tenant_id, *, user_id):
+        assert (tenant_id, user_id) == (context.tenant_id, context.user_id)
+        events.append("begin")
+        try:
+            yield session
+            if failure == "commit":
+                raise RuntimeError("commit failed")
+            events.append("commit")
+        except BaseException:
+            events.append("rollback")
+            raise
+
+    async def admit(*, context, db_session):
+        assert db_session is session
+        events.append("policy")
+        if failure == "policy":
+            raise PermissionError("denied")
+
+    async def persist(db_session, **kwargs):
+        assert db_session is session
+        assert kwargs == {
+            "tenant_id": context.tenant_id, "user_id": context.user_id,
+            "mutation": mutation,
+        }
+        events.append("repository")
+        if failure == "repository":
+            raise RuntimeError("repository failed")
+        return expected
+
+    with (
+        patch(MODULE + ".async_transaction_scope", transaction),
+        patch(MODULE + ".RuntimePolicyEnforcer.authorize_response_feedback_write",
+              new=AsyncMock(side_effect=admit)),
+        patch(MODULE + ".ResponseFeedbackRepository.mutate",
+              new=AsyncMock(side_effect=persist)) as write,
+    ):
+        operation = ResponseFeedbackMutation().execute(context=context, mutation=mutation)
+        if failure is None:
+            assert await operation is expected
+            assert events == ["begin", "policy", "repository", "commit"]
+        else:
+            with pytest.raises(PermissionError if failure == "policy" else RuntimeError):
+                await operation
+            assert events[-1] == "rollback"
+            if failure == "policy":
+                write.assert_not_awaited()
+                assert events == ["begin", "policy", "rollback"]
+            else:
+                assert events == ["begin", "policy", "repository", "rollback"]
+
+
+@pytest.mark.asyncio
+async def test_feedback_forged_principal_never_opens_transaction():
+    context, mutation = inputs()
+    context.user_id = str(uuid4())
+    with patch(MODULE + ".async_transaction_scope") as transaction:
+        with pytest.raises(PermissionError):
+            await ResponseFeedbackMutation().execute(context=context, mutation=mutation)
+        transaction.assert_not_called()
