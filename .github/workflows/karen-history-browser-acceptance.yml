@@ -136,7 +136,7 @@ jobs:
       - name: Install Chromium and system dependencies
         run: npx playwright install --with-deps chromium
 
-      - name: Prove live authenticated message discovery and conversation restoration
+      - name: Prove live authenticated conversation restoration
         shell: bash
         env:
           KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
