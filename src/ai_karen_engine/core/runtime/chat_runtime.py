@@ -5229,9 +5229,9 @@ class ChatRuntime:
         """Compose verified search and direct observations through the model gateway."""
         from ai_karen_engine.services.response.response_contracts import ResponseContract
         from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
-        from ai_karen_engine.services.response.response_validator import ResponseValidator
-
-        from urllib.parse import urlsplit
+        from ai_karen_engine.services.response.response_validator import (
+            ResponseValidator, citation_url_identity,
+        )
 
         sources = []
         # Fetched-page text, including inline excerpts, is model-visible only
@@ -5266,9 +5266,11 @@ class ChatRuntime:
         for item in retrieved.sources:
             if not isinstance(item, dict) or item.get("evidence_level") != "fetched_page":
                 continue
-            url = str(item.get("url") or "")
-            parsed = urlsplit(url)
-            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            url = item.get("url")
+            # Apply the same exact fetched-URL admission before any scoped read,
+            # prompt construction or model budget use. Keep the original URL
+            # for article lookup rather than rewriting its stored identity.
+            if not isinstance(url, str) or citation_url_identity(url) is None:
                 continue
             article_id = item.get("article_id")
             if article_id is not None:
@@ -5292,7 +5294,7 @@ class ChatRuntime:
                         execution_context=request.context, article_id=article_id,
                         source_url=url,
                     )
-                    if not scoped_text:
+                    if not isinstance(scoped_text, str):
                         continue
                     passage = scoped_text[:1000]
                 except (PermissionError, ValueError):
@@ -5304,8 +5306,14 @@ class ChatRuntime:
                     })
                     continue
             else:
-                passage = str(item.get("content") or item.get("markdown") or "")[:1000]
-            if passage:
+                # Only actual text can represent a fetched excerpt. Never
+                # stringify structured provider metadata into model evidence.
+                passage = next(
+                    (value[:1000] for key in ("content", "markdown")
+                     if isinstance((value := item.get(key)), str) and value[:1000].strip()),
+                    "",
+                )
+            if passage.strip():
                 sources.append({"url": url, "content": passage, "evidence_level": "fetched_page"})
             if len(sources) >= 4:
                 break

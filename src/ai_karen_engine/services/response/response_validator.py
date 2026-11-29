@@ -34,7 +34,7 @@ DEBUG_PREFIX_PATTERNS = [
 _HTTP_CITATION = re.compile(r"https?://[^\s)\]>]+", re.IGNORECASE)
 
 
-def _citation_url_identity(value: str) -> Optional[str]:
+def citation_url_identity(value: Any) -> Optional[str]:
     """Return exact fetched URL identity, normalizing only scheme case.
 
     Do not collapse path slashes, query strings or fragments; those may
@@ -42,7 +42,7 @@ def _citation_url_identity(value: str) -> Optional[str]:
     letting malformed tool data throw or silently change the destination.
     """
     if (
-        not value or len(value) > 2000
+        not isinstance(value, str) or not value or len(value) > 2000
         or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == chr(92)
                for ch in value)
     ):
@@ -92,7 +92,7 @@ class ResponseValidator:
                         return
                     for key, item in value.items():
                         if key in {"url", "canonical_url", "final_url"} and isinstance(item, str):
-                            identity = _citation_url_identity(item)
+                            identity = citation_url_identity(item)
                             if identity is not None:
                                 allowed.add(identity)
                         else:
@@ -109,9 +109,9 @@ class ResponseValidator:
             for url in cited:
                 # Prefer the exact URL. Only sentence punctuation may be
                 # removed, and only when the resulting URL is authorized.
-                identity = _citation_url_identity(url)
+                identity = citation_url_identity(url)
                 if identity is None or identity not in allowed:
-                    identity = _citation_url_identity(url.rstrip(".,;"))
+                    identity = citation_url_identity(url.rstrip(".,;"))
                 if identity is None or identity not in allowed:
                     return ValidationResult(valid=False, reason="unverified_citation_url")
                 verified_citations[identity] = None
