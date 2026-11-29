@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { POST } from "@/app/api/chat/ag-ui/feedback/mutations/route";
+import { GET as getCapability } from "@/app/api/chat/ag-ui/feedback/capabilities/route";
 import { GET } from "@/app/api/chat/ag-ui/feedback/[conversationId]/[assistantMessageId]/route";
 
 const conversationId = "44444444-4444-4444-8444-444444444444";
@@ -129,5 +130,67 @@ describe("authenticated feedback transport", () => {
     expect((await readback("?user_id=forged")).status).toBe(422);
     expect((await readback("", "invalid")).status).toBe(422);
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("authenticated feedback capability transport", () => {
+  const capabilityRequest = (suffix = "") =>
+    new NextRequest("http://localhost:3000" + base + "/capabilities" + suffix, { headers });
+
+  it.each([true, false])("forwards backend feature eligibility %s without granting authority", async enabled => {
+    const payload = { schema_version: 1, mutation_enabled: enabled };
+    const spy = vi.fn().mockResolvedValue(new Response(JSON.stringify(payload), {
+      status: 200, headers: { "content-type": "application/json", "x-correlation-id": "capability-proof" },
+    }));
+    vi.stubGlobal("fetch", spy);
+    const result = await getCapability(capabilityRequest());
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual(payload);
+    expect(result.headers.get("cache-control")).toBe("private, no-store");
+    expect(result.headers.get("x-correlation-id")).toBe("capability-proof");
+    expect(spy).toHaveBeenCalledTimes(1);
+    const [url, init] = spy.mock.calls[0] as [string, RequestInit];
+    expect(new URL(url).pathname).toBe(base + "/capabilities");
+    expect(init.method).toBe("GET");
+    expect(init.redirect).toBe("manual");
+    expect(init.cache).toBe("no-store");
+    expect(new Headers(init.headers).get("authorization")).toBe(headers.authorization);
+    expect(new Headers(init.headers).get("cookie")).toContain("kari_session=opaque-session");
+    expect(new Headers(init.headers).get("cookie")).not.toContain("_vercel_jwt");
+  });
+
+  it.each([401, 403, 404, 503])("preserves backend denial or unavailability %i without replay", async status => {
+    const spy = vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: "Rejected" }), {
+      status, headers: { "content-type": "application/json" },
+    }));
+    vi.stubGlobal("fetch", spy);
+    const result = await getCapability(capabilityRequest());
+    expect(result.status).toBe(status);
+    expect(await result.json()).toEqual({ detail: "Rejected" });
+    expect(result.headers.get("cache-control")).toBe("private, no-store");
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["?tenant_id=foreign", "?user_id=foreign", "?mutation_enabled=true"])(
+    "rejects capability query injection %s before dispatch", async suffix => {
+      const spy = vi.fn();
+      vi.stubGlobal("fetch", spy);
+      const result = await getCapability(capabilityRequest(suffix));
+      expect(result.status).toBe(422);
+      expect(result.headers.get("cache-control")).toBe("private, no-store");
+      expect(spy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not retry transport failure or follow upstream redirects", async () => {
+    const spy = vi.fn().mockRejectedValueOnce(new Error("ECONNRESET")).mockResolvedValueOnce(
+      new Response(null, { status: 307, headers: { location: "https://untrusted.example/" } }),
+    );
+    vi.stubGlobal("fetch", spy);
+    expect((await getCapability(capabilityRequest())).status).toBe(502);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect((await getCapability(capabilityRequest())).status).toBe(502);
+    expect(spy).toHaveBeenCalledTimes(2);
   });
 });
