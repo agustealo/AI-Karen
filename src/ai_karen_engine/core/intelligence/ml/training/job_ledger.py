@@ -14,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from ai_karen_engine.config.config_manager import get_ml_registry_dir
+from ai_karen_engine.config.database import require_database_recovery_not_held
 from ai_karen_engine.core.intelligence.ml.training.contracts import TrainingJob, TrainingJobStatus
 
 
@@ -208,6 +209,7 @@ class TrainingJobLedger:
 
     def claim(self, job_id: str, *, tenant_id: str, ttl_seconds: int = 300) -> str | None:
         """Atomically take a queued job. The opaque token fences competing workers."""
+        require_database_recovery_not_held()
         if not tenant_id or tenant_id == "default" or not 30 <= ttl_seconds <= 3600:
             raise ValueError("Invalid tenant scope or lease duration")
         token = uuid4().hex

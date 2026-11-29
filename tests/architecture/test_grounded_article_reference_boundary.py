@@ -25,7 +25,10 @@ def test_grounded_synthesis_keeps_article_reference_resolution_authorized():
     assert "execution_context=request.context" in code
     assert "scoped_text[:1000]" in code
     assert "if article_id is not None:" in code
-    assert "if not scoped_text:" in code
+    assert "if not isinstance(scoped_text, str):" in code
+    assert "if passage.strip():" in code
+    assert code.index("citation_url_identity(url)") < code.index("article_service.read_for_chat(")
+    assert code.index("if passage.strip():") < code.index("await meter.consume_model_call()")
     assert "if not (" in code
     assert "continue" in code
     assert "request.metadata.get(\"article_id\")" not in code

@@ -13,7 +13,7 @@ Key features:
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta
 from typing import Dict, Any, Optional, AsyncGenerator
 from enum import Enum
@@ -22,6 +22,9 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import QueuePool
+
+from ai_karen_engine.config.database import DatabaseRecoveryHold, require_database_recovery_not_held
+from ai_karen_engine.persistence.postgres.engine import attach_recovery_checkout_guard
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +52,7 @@ class ServiceIsolatedDatabaseManager:
     """
     
     def __init__(self, database_url: str, service_pool_configs: Dict[ServiceType, Dict[str, Any]]):
+        require_database_recovery_not_held()
         self.database_url = database_url
         self.service_pool_configs = service_pool_configs
         
@@ -64,6 +68,7 @@ class ServiceIsolatedDatabaseManager:
         
     async def initialize(self) -> bool:
         """Initialize all service-specific connection pools"""
+        require_database_recovery_not_held()
         try:
             logger.info("Initializing service-isolated database manager")
             
@@ -88,12 +93,15 @@ class ServiceIsolatedDatabaseManager:
             )
             return True
             
+        except DatabaseRecoveryHold:
+            raise
         except Exception as e:
             logger.error(f"Failed to initialize service-isolated database manager: {e}")
             return False
     
     async def _create_service_engines(self, service_type: ServiceType):
         """Create engines for a specific service type"""
+        require_database_recovery_not_held()
         config = self.service_pool_configs.get(service_type, self.service_pool_configs[ServiceType.DEFAULT])
         
         # Create synchronous engine
@@ -106,6 +114,7 @@ class ServiceIsolatedDatabaseManager:
             pool_pre_ping=config["pool_pre_ping"],
             pool_timeout=config.get("pool_timeout", 30),
             echo=False,  # Disable echo to reduce noise
+            query_cache_size=0 if service_type == ServiceType.AUTHENTICATION else 100,
         )
         
         # Create async engine
@@ -120,17 +129,18 @@ class ServiceIsolatedDatabaseManager:
             echo=False,
         )
         
+        attach_recovery_checkout_guard(self.engines[service_type])
+        attach_recovery_checkout_guard(self.async_engines[service_type].sync_engine)
         logger.debug(f"Created engines for {service_type.value} service with pool_size={config['pool_size']}")
     
     async def _create_service_session_factories(self, service_type: ServiceType):
         """Create session factories for a specific service type"""
+        require_database_recovery_not_held()
         # Sync session factory
         self.session_factories[service_type] = sessionmaker(
             autocommit=False,
             autoflush=False,
             bind=self.engines[service_type],
-            # Disable query caching for authentication service to prevent stale data
-            query_cache_size=0 if service_type == ServiceType.AUTHENTICATION else 100
         )
         
         # Async session factory
@@ -145,6 +155,7 @@ class ServiceIsolatedDatabaseManager:
     
     async def _test_service_connection(self, service_type: ServiceType) -> bool:
         """Test connection for a specific service"""
+        require_database_recovery_not_held()
         try:
             # Test sync connection
             with self.get_session_scope(service_type) as session:
@@ -158,14 +169,17 @@ class ServiceIsolatedDatabaseManager:
             self._connection_failures[service_type] = 0
             return True
             
+        except DatabaseRecoveryHold:
+            raise
         except Exception as e:
             logger.error(f"{service_type.value} service connection test failed: {e}")
             self._connection_failures[service_type] = self._connection_failures.get(service_type, 0) + 1
             return False
     
-    @asynccontextmanager
+    @contextmanager
     def get_session_scope(self, service_type: ServiceType):
         """Get session scope for specific service type"""
+        require_database_recovery_not_held()
         if service_type not in self.session_factories:
             raise ValueError(f"Service type {service_type.value} not initialized")
         
@@ -184,6 +198,7 @@ class ServiceIsolatedDatabaseManager:
     @asynccontextmanager
     async def get_async_session_scope(self, service_type: ServiceType) -> AsyncGenerator[AsyncSession, None]:
         """Get async session scope for specific service type"""
+        require_database_recovery_not_held()
         if service_type not in self.async_session_factories:
             raise ValueError(f"Service type {service_type.value} not initialized")
         
@@ -199,10 +214,12 @@ class ServiceIsolatedDatabaseManager:
     
     def get_service_engine(self, service_type: ServiceType):
         """Get engine for specific service type"""
+        require_database_recovery_not_held()
         return self.engines.get(service_type)
     
     def get_service_async_engine(self, service_type: ServiceType):
         """Get async engine for specific service type"""
+        require_database_recovery_not_held()
         return self.async_engines.get(service_type)
     
     def get_pool_metrics(self, service_type: ServiceType) -> Dict[str, Any]:
@@ -462,6 +479,7 @@ def get_optimized_usage_service() -> Optional[OptimizedUsageService]:
 async def initialize_service_isolated_database(database_url: str, service_pool_configs: Dict[ServiceType, Dict[str, Any]]) -> bool:
     """Initialize the service-isolated database system"""
     global _service_isolated_db_manager, _optimized_usage_service
+    require_database_recovery_not_held()
     
     try:
         # Initialize database manager
@@ -476,6 +494,8 @@ async def initialize_service_isolated_database(database_url: str, service_pool_c
         logger.info("Service-isolated database system initialized successfully")
         return True
         
+    except DatabaseRecoveryHold:
+        raise
     except Exception as e:
         logger.error(f"Failed to initialize service-isolated database: {e}")
         return False
