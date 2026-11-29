@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlparse
@@ -18,9 +19,9 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackConflict, FeedbackMutation
+from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackConflict, FeedbackMutation, FeedbackTarget
 from ai_karen_engine.persistence.repositories.response_feedback_repository import (
-    FeedbackReceipt, FeedbackUnavailable, ResponseFeedbackRepository,
+    FeedbackReceipt, FeedbackState, FeedbackUnavailable, ResponseFeedbackRepository,
 )
 from ai_karen_engine.services.database.repositories.conversation_repository import (
     Message, canonical_message_digest,
@@ -157,7 +158,8 @@ async def test_feedback_schema_owner_isolation_and_deletion():
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         first = FeedbackMutation(str(thread), str(response), str(uuid4()), 0, "helpful")
 
-        async def mutate(request, principal=owner):
+        @asynccontextmanager
+        async def scoped_session(principal):
             async with sessions.begin() as session:
                 await session.execute(text(f'SET LOCAL ROLE "{backend}"'))
                 await session.execute(text("SET LOCAL lock_timeout = '5s'"))
@@ -165,16 +167,35 @@ async def test_feedback_schema_owner_isolation_and_deletion():
                                       {"tenant": str(tenant)})
                 await session.execute(text("SELECT set_config('app.current_user_id',:owner,true)"),
                                       {"owner": str(principal)})
-                result = await ResponseFeedbackRepository().mutate(
+                yield session
+
+        async def mutate(request, principal=owner):
+            async with scoped_session(principal) as session:
+                return await ResponseFeedbackRepository().mutate(
                     session, tenant_id=str(tenant), user_id=str(principal), mutation=request,
                 )
-            return result
+
+        target = FeedbackTarget(str(thread), str(response))
+
+        async def read_current(principal=owner):
+            async with scoped_session(principal) as session:
+                return await ResponseFeedbackRepository().read_current(
+                    session, tenant_id=str(tenant), user_id=str(principal), target=target,
+                )
 
         try:
+            assert await read_current() == FeedbackState(None, 0)
+            assert await conn.fetchval("SELECT count(*) FROM response_feedback") == 0
+            assert await conn.fetchval("SELECT count(*) FROM response_feedback_mutation_receipts") == 0
+            with pytest.raises(FeedbackUnavailable):
+                await read_current(foreign)
             assert await asyncio.gather(mutate(first), mutate(first)) == [
                 FeedbackReceipt("helpful", 1), FeedbackReceipt("helpful", 1),
             ]
             assert await conn.fetchval("SELECT count(*) FROM response_feedback_mutation_receipts") == 1
+            assert await read_current() == FeedbackState("helpful", 1)
+            with pytest.raises(FeedbackUnavailable):
+                await read_current(foreign)
             with pytest.raises(FeedbackConflict):
                 await mutate(replace(first, rating="not_helpful"))
             with pytest.raises(FeedbackUnavailable):
@@ -185,6 +206,8 @@ async def test_feedback_schema_owner_isolation_and_deletion():
             assert sum(isinstance(item, FeedbackReceipt) for item in outcomes) == 1
             assert sum(isinstance(item, FeedbackConflict) for item in outcomes) == 1
             assert await conn.fetchval("SELECT revision FROM response_feedback") == 2
+            winner = next(item for item in outcomes if isinstance(item, FeedbackReceipt))
+            assert await read_current() == FeedbackState(winner.rating, 2)
             # A real database permission failure after the rating update must
             # roll back the earlier update and leave no receipt.
             await conn.execute(f'REVOKE INSERT ON public.response_feedback_mutation_receipts FROM "{backend}"')
@@ -194,16 +217,26 @@ async def test_feedback_schema_owner_isolation_and_deletion():
                 await mutate(retry)
             assert await conn.fetchval("SELECT revision FROM response_feedback") == 2
             assert await conn.fetchval("SELECT count(*) FROM response_feedback_mutation_receipts") == 2
+            assert await read_current() == FeedbackState(winner.rating, 2)
             await conn.execute(f'GRANT INSERT ON public.response_feedback_mutation_receipts TO "{backend}"')
-            assert await mutate(retry) == FeedbackReceipt(None, 3)
+            written, observed = await asyncio.gather(mutate(retry), read_current())
+            assert written == FeedbackReceipt(None, 3)
+            assert observed in (FeedbackState(winner.rating, 2), FeedbackState(None, 3))
+            assert await read_current() == FeedbackState(None, 3)
             # New physical connection pool and repository, same durable receipt.
             await engine.dispose()
             assert await mutate(first) == FeedbackReceipt("helpful", 1)
+            assert await read_current() == FeedbackState(None, 3)
             assert await conn.fetchval("SELECT revision FROM response_feedback") == 3
+            assert await conn.fetchval("SELECT count(*) FROM response_feedback_mutation_receipts") == 3
             await conn.execute("UPDATE messages SET content='tampered' WHERE message_id=$1", response)
             with pytest.raises(FeedbackUnavailable):
                 await mutate(retry)
+            with pytest.raises(FeedbackUnavailable):
+                await read_current()
             await conn.execute("DELETE FROM messages WHERE message_id=$1", response)
+            with pytest.raises(FeedbackUnavailable):
+                await read_current()
             with pytest.raises(FeedbackUnavailable):
                 await mutate(retry)
             assert await conn.fetchval("SELECT count(*) FROM response_feedback") == 0

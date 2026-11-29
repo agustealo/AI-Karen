@@ -7,9 +7,9 @@ import pytest
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
-from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackMutation
+from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackMutation, FeedbackTarget
 from ai_karen_engine.core.runtime.response_feedback_mutation import ResponseFeedbackMutation
-from ai_karen_engine.persistence.repositories.response_feedback_repository import FeedbackReceipt
+from ai_karen_engine.persistence.repositories.response_feedback_repository import FeedbackReceipt, FeedbackState
 
 MODULE = "ai_karen_engine.core.runtime.response_feedback_mutation"
 
@@ -103,3 +103,48 @@ async def test_feedback_forged_principal_never_opens_transaction():
         with pytest.raises(PermissionError):
             await ResponseFeedbackMutation().execute(context=context, mutation=mutation)
         transaction.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", [False, True])
+async def test_readback_revalidates_inside_transaction(denied):
+    context, mutation = inputs()
+    target = FeedbackTarget(mutation.conversation_id, mutation.assistant_message_id)
+    events = []
+    session = object()
+
+    @asynccontextmanager
+    async def transaction(tenant_id, *, user_id):
+        assert (tenant_id, user_id) == (context.tenant_id, context.user_id)
+        events.append("begin")
+        yield session
+        events.append("end")
+
+    async def authorize(*, context, db_session):
+        assert db_session is session
+        events.append("authorize")
+        if denied:
+            raise PermissionError("revoked")
+
+    async def read(db_session, **kwargs):
+        assert db_session is session
+        assert kwargs["target"] is target
+        events.append("read")
+        return FeedbackState(None, 3)
+
+    with (
+        patch(MODULE + ".async_transaction_scope", transaction),
+        patch(MODULE + ".RuntimePolicyEnforcer.authorize_response_feedback_write",
+              new=AsyncMock(side_effect=authorize)),
+        patch(MODULE + ".ResponseFeedbackRepository.read_current",
+              new=AsyncMock(side_effect=read)) as lookup,
+    ):
+        operation = ResponseFeedbackMutation().read_current(context=context, target=target)
+        if denied:
+            with pytest.raises(PermissionError):
+                await operation
+            lookup.assert_not_awaited()
+            assert events == ["begin", "authorize"]
+        else:
+            assert await operation == FeedbackState(None, 3)
+            assert events == ["begin", "authorize", "read", "end"]

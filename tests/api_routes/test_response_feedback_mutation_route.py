@@ -12,7 +12,7 @@ from ai_karen_engine.api_routes.chat import runtime as ingress
 from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackConflict
 from ai_karen_engine.core.runtime.response_feedback_mutation import ResponseFeedbackMutation
 from ai_karen_engine.persistence.repositories.response_feedback_repository import (
-    FeedbackReceipt, FeedbackUnavailable,
+    FeedbackReceipt, FeedbackState, FeedbackUnavailable,
 )
 
 
@@ -95,3 +95,72 @@ async def test_denied_never_executes(monkeypatch, enabled):
     execute.assert_not_awaited()
     if not enabled:
         factory.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [FeedbackState(None, 0), FeedbackState(None, 3), FeedbackState("helpful", 2)])
+async def test_readback_returns_current_state_not_receipt(monkeypatch, state):
+    monkeypatch.setattr(ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=True,
+                                 enable_response_feedback_mutations=True),
+    ))
+    context = SimpleNamespace(require_authenticated_user=Mock())
+    monkeypatch.setattr(ingress, "_execution_context", Mock(return_value=context))
+    read = AsyncMock(return_value=state)
+    monkeypatch.setattr(ResponseFeedbackMutation, "read_current", read)
+    data = payload()
+    response = await ingress.get_ag_ui_response_feedback(
+        data["conversation_id"], data["assistant_message_id"], user={},
+    )
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, no-store"
+    assert json.loads(response.body) == {
+        "schema_version": 1, "conversation_id": data["conversation_id"],
+        "assistant_message_id": data["assistant_message_id"],
+        "rating": state.rating, "revision": state.revision,
+    }
+    assert read.await_args.kwargs["context"] is context
+    assert read.await_args.kwargs["target"].assistant_message_id == data["assistant_message_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,status", [
+    (PermissionError("secret"), 403), (FeedbackUnavailable("secret"), 404),
+    (RuntimeError("secret"), 503),
+])
+async def test_readback_fails_closed(monkeypatch, failure, status):
+    monkeypatch.setattr(ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=True,
+                                 enable_response_feedback_mutations=True),
+    ))
+    monkeypatch.setattr(ingress, "_execution_context", Mock(
+        return_value=SimpleNamespace(require_authenticated_user=Mock()),
+    ))
+    monkeypatch.setattr(ResponseFeedbackMutation, "read_current", AsyncMock(side_effect=failure))
+    data = payload()
+    with pytest.raises(HTTPException) as caught:
+        await ingress.get_ag_ui_response_feedback(
+            data["conversation_id"], data["assistant_message_id"], user={},
+        )
+    assert caught.value.status_code == status
+    assert "secret" not in caught.value.detail
+    assert caught.value.headers["Cache-Control"] == "private, no-store"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled,valid,expected", [(False, True, 404), (True, False, 422), (True, True, 401)])
+async def test_readback_rejects_before_repository(monkeypatch, enabled, valid, expected):
+    monkeypatch.setattr(ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=True,
+                                 enable_response_feedback_mutations=enabled),
+    ))
+    monkeypatch.setattr(ingress, "_execution_context", Mock(side_effect=PermissionError("revoked")))
+    read = AsyncMock()
+    monkeypatch.setattr(ResponseFeedbackMutation, "read_current", read)
+    data = payload()
+    with pytest.raises(HTTPException) as caught:
+        await ingress.get_ag_ui_response_feedback(
+            data["conversation_id"] if valid else "invalid", data["assistant_message_id"], user={},
+        )
+    assert caught.value.status_code == expected
+    read.assert_not_awaited()
