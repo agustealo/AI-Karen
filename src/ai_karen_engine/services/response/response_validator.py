@@ -33,6 +33,14 @@ DEBUG_PREFIX_PATTERNS = [
 # lowercase-only scanner could miss a second, unauthorized link.
 _HTTP_CITATION = re.compile(r"https?://[^\s)\]>]+", re.IGNORECASE)
 
+# Narrow, explicit inline quotation followed by a bare parenthesized URL.
+# This is not a general Markdown quotation parser or semantic verifier.
+_ADJACENT_QUOTATION = re.compile(
+    r'(?:"(?P<straight>[^"\r\n]+)"|“(?P<curly>[^”\r\n]+)”)[ \t]*'
+    r'\((?P<url>https?://[^\s)\]>]+)\)',
+    re.IGNORECASE,
+)
+
 
 def citation_url_identity(value: Any) -> Optional[str]:
     """Return exact fetched URL identity, normalizing only scheme case.
@@ -79,6 +87,9 @@ class ResponseValidator:
         # Citation URLs must be backed by authorized tool evidence.
         if getattr(contract, "purpose", None) == "tool_synthesis" and getattr(contract, "requires_live_data", False):
             allowed: set[str] = set()
+            check_quotations = getattr(contract, "intent", None) == "search.general"
+            passages: dict[str, list[str]] = {}
+
             def collect(value: Any) -> None:
                 if isinstance(value, dict):
                     # Discovery links are not fetched evidence and cannot
@@ -90,6 +101,14 @@ class ResponseValidator:
                             if key not in {"url", "canonical_url", "final_url"}:
                                 collect(item)
                         return
+                    if check_quotations:
+                        # Runtime passes only the admitted, model-visible excerpt
+                        # as content. Titles, nested metadata and other sources
+                        # cannot substantiate words attributed to this URL.
+                        identity = citation_url_identity(value.get("url"))
+                        content = value.get("content")
+                        if identity is not None and isinstance(content, str) and content.strip():
+                            passages.setdefault(identity, []).append(" ".join(content.split()))
                     for key, item in value.items():
                         if key in {"url", "canonical_url", "final_url"} and isinstance(item, str):
                             identity = citation_url_identity(item)
@@ -106,6 +125,7 @@ class ResponseValidator:
             cited = _HTTP_CITATION.findall(text)
             if not cited:
                 return ValidationResult(valid=False, reason="missing_evidence_citation")
+            citation_identities: dict[str, str] = {}
             for url in cited:
                 # Prefer the exact URL. Only sentence punctuation may be
                 # removed, and only when the resulting URL is authorized.
@@ -115,8 +135,26 @@ class ResponseValidator:
                 if identity is None or identity not in allowed:
                     return ValidationResult(valid=False, reason="unverified_citation_url")
                 verified_citations[identity] = None
+                citation_identities[url] = identity
                 if len(verified_citations) > 50:
                     return ValidationResult(valid=False, reason="citation_limit_exceeded")
+
+            if check_quotations:
+                for match in _ADJACENT_QUOTATION.finditer(text):
+                    quote = " ".join((match["straight"] or match["curly"]).split())
+                    # Whitespace may differ after extraction, but case, words,
+                    # punctuation and token boundaries must remain intact.
+                    # Never assemble a quotation across separate excerpts.
+                    if not quote:
+                        return ValidationResult(valid=False, reason="unverified_source_quotation")
+                    pattern = re.escape(quote)
+                    if re.match(r"\w", quote[0]):
+                        pattern = r"(?<!\w)" + pattern
+                    if re.match(r"\w", quote[-1]):
+                        pattern += r"(?!\w)"
+                    identity = citation_identities.get(match["url"], "")
+                    if not any(re.search(pattern, passage) for passage in passages.get(identity, ())):
+                        return ValidationResult(valid=False, reason="unverified_source_quotation")
 
         # 1. Check for debug/provider prefixes
         if getattr(contract, "disallow_debug_prefixes", True):
