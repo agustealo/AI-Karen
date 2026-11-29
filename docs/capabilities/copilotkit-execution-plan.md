@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-28: KIQ-A03E2A verification authority precondition
+
+- **KCON-210 / KCON-750, SOURCE_CANDIDATE:** Existing core Verifier strategy passed a list of ReasoningEvidence as the response string to the Soft Reasoning heuristic scorer; failure could aggregate to completed without semantic proof. Replace the incompatible adapter call with explicit typed abstention, no invented contradiction or confidence, no model/tool reservation. Preserve Soft Reasoning's existing heuristic owner and ordinary authorized reasoning-to-model policy. Version the strategy v2; test direct and canonical executor abstention with attempted caller metadata forgery. Live claim entailment requires candidate-bound policy and an evaluated semantic verifier, not this pre-generation strategy. Fresh CI and live acceptance pending.
+
 ### 2026-11-28: KIQ-A03D1 claim-specific research prompt policy
 
 - **KCON-750, SOURCE_CANDIDATE:** Extend the existing ResponsePromptBuilder for authorized live general-search synthesis only. Require claim-adjacent source attribution, passage-bounded facts and quotations, faithful precision and qualifications, explicit disagreement and evidence gaps. Preserve ordinary chat, measurement synthesis, original budget and receipt semantics. Tests cover system/user separation, fallback serialization and mode isolation. This is prompt policy, not claim-level semantic validation; deterministic evidence correspondence, independent retrieval and real model acceptance remain outstanding.
