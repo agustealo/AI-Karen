@@ -5453,6 +5453,15 @@ class ChatRuntime:
                     "reason": verdict.reason,
                 })
                 return None
+            if research_paper and "verification" in getattr(decision, "reasoning_modes", ()):
+                # Selected assessment is part of this same execution. Do not
+                # deliver a rejected or unassessed candidate as its outcome.
+                assessment = await self._assess_grounded_research_candidate(
+                    request, decision, plan, meter, result,
+                    verdict.research_assessment_input,
+                )
+                if assessment is None:
+                    return None
             return answer, {
                 "actual_provider": result.provider, "actual_model": result.model,
                 "runtime_engine": result.runtime_engine or result.engine_id,
@@ -5474,6 +5483,90 @@ class ChatRuntime:
                 "error_type": type(exc).__name__,
             })
             return None
+
+    async def _assess_grounded_research_candidate(
+        self, request, decision, plan, meter, candidate, binding,
+    ):
+        """Assess a generated paper using the original issuer-bound budget.
+
+        The response contract owns proposal parsing, the gateway owns model
+        execution, and RuntimePolicy owns permission. A supported proposal
+        is not an independent verification or durable quality receipt.
+        """
+        from ai_karen_engine.core.expression.contracts import ExpressionTask
+        from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
+        from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
+        from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+        from ai_karen_engine.services.response.response_contracts import ResearchAssessmentInput
+        from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        context = request.context
+        if not (
+            isinstance(context, ChatExecutionContext)
+            and isinstance(binding, ResearchAssessmentInput)
+            and binding.units
+            and binding.answer_sha256 == hashlib.sha256(candidate.text.strip().encode("utf-8")).hexdigest()
+            and decision.intent == "search.general"
+            and decision.topology is ExecutionTopology.DIRECT
+            and plan.topology is ExecutionTopology.DIRECT
+            and set(decision.reasoning_modes) == {"verification"}
+            and set(plan.reasoning_modes) == {"verification"}
+            and not decision.is_graph_required
+            and not decision.requires_human_gate
+            and not plan.approval_requirements
+            and getattr(decision.risk_level, "value", decision.risk_level) in {"low", "medium"}
+            and decision.policy_decision_id == plan.policy_decision_id
+            and context.original_runtime_model_plan(meter) is plan
+            and self._composition.runtime_policy.verifies_chat_model_policy(context=context, plan=plan)
+        ):
+            return None
+        if not await meter.consume_reasoning_step():
+            return None
+        admission = GovernedToolModelAdmission(
+            plan=plan, meter=meter, user_id=context.user_id,
+            tenant_id=context.tenant_id, session_id=context.session_id,
+            policy_decision_id=plan.policy_decision_id,
+            request_id=context.request_id, correlation_id=context.correlation_id,
+            authenticated_context=context,
+        )
+        task = ExpressionTask(
+            task_id=f"research_assessment_{context.correlation_id}",
+            kind="chat",
+            messages=ResponsePromptBuilder.build_research_assessment_messages(binding),
+            response_mode="text",
+            required_capabilities=list(decision.required_capabilities),
+            forbidden_capabilities=list(decision.forbidden_capabilities),
+            preferred_provider=candidate.provider, preferred_model=candidate.model,
+            max_tokens=self._resolve_chat_generation_max_tokens(request, plan),
+            temperature=0, timeout_ms=decision.time_budget_ms,
+            correlation_id=context.correlation_id, request_id=context.request_id,
+            metadata={"execution_mode": "research_assessment"},
+            execution_admission=admission,
+            remaining_execution_ms=meter.remaining_duration_ms,
+            authorize_external_engine_attempt=ChatRuntime._external_engine_attempt_guard(self, request, plan),
+        )
+        # The governed endpoint charges the actual transport. Never reserve a
+        # second initial call here or create a fresh execution meter.
+        calls_before = meter.model_calls
+        result = await self._composition.expression_gateway.generate(task)
+        if not (
+            await meter.check_duration()
+            and context.original_runtime_model_plan(meter) is plan
+            and meter.model_calls > calls_before
+            and result.task_id == task.task_id
+            and result.provider == candidate.provider
+            and result.model == candidate.model
+            and result.response_source in MODEL_GENERATION_RESPONSE_SOURCES
+            and result.degraded is False
+            and result.metadata.get("fallback_level") == 0
+            and result.metadata.get("output_truncated") is not True
+        ):
+            return None
+        proposal = ResponseValidator.parse_research_assessment(result.text, binding)
+        if proposal is None or any(row.label != "supported" for row in proposal.judgments):
+            return None
+        return proposal
 
     @staticmethod
     def _resolve_chat_generation_max_tokens(

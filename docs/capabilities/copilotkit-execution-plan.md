@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-28: KIQ-A03E2B4C bounded post-generation research assessment
+
+- **KCON-750, SOURCE_CANDIDATE:** Extend the existing dependency-bound #1436. CORTEX requests verification only for a verified, direct low/medium-risk research continuation with an adequate existing budget; no topology change or quota increase. RuntimePolicy authorizes the mode through its existing issuance path. ChatRuntime assesses the validated candidate through the existing ExpressionGateway and GovernedToolModelAdmission with original plan/meter, actual candidate provider/model, exact evidence binding, and one reasoning step. A malformed, contradictory, insufficient, fallback or uncharged proposal cannot publish the candidate; existing retrieved-evidence fallback remains. A supported proposal does not establish independent correctness. No new runtime/store or OPE receipt. Requires #1439 issuer hardening, #1432 reconciliation, CORTEX/policy/runtime CI and independently labeled live assessment acceptance. The unrelated pre-generation Ollama durable completion regression is not resolved by this research-specific path.
+
 ### 2026-11-28: KIQ-A03E2B3 structured semantic assessment proposal contract
 
 - **KCON-750, SOURCE_CANDIDATE:** Extend #1436's exact input binding with canonical response prompt construction and strict JSON verdict admission. Whole-input digest binds answer identity, ordered units and exact source bytes; reject unknown/duplicate keys, omitted/reordered/duplicate units, foreign or edited excerpt references, invalid labels and forged authority. Preserve supported/contradicted/insufficient_evidence as model-proposed judgments only, never an independent correctness receipt. No invocation or authorization added. Existing durable Ollama proof currently rejects verifier v2 abstention (run 46211749503); do not relax that gate. A governed candidate-after-generation execution path and independently labeled live evaluator acceptance are still required. Tests reuse canonical validator suite; fresh main-targeted CI pending.
