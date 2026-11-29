@@ -59,7 +59,7 @@ def _runtime(*, status: str = "abstained", modes: list[str] | None = None,
         }
 
     runtime._run_simple = AsyncMock(side_effect=generate)
-    async def assess(request, decision, plan, meter, received_candidate, binding):
+    async def assess(request, decision, plan, meter, received_candidate, binding, *, execution_evidence=None):
         from ai_karen_engine.services.response.response_contracts import PremiseAssessmentProposal
 
         assert received_candidate is candidate
@@ -322,7 +322,7 @@ async def test_verification_delivery_requires_bound_supported_assessment(label, 
     runtime = _runtime()
     request, decision, plan, meter = _inputs()
 
-    async def assess(req, dec, authorized, budget, candidate, binding):
+    async def assess(req, dec, authorized, budget, candidate, binding, *, execution_evidence=None):
         assert (req, dec, authorized, budget) == (request, decision, plan, meter)
         assert binding.candidate == candidate.text
         assert binding.premises == (request.messages[-1]["content"],)
@@ -372,7 +372,7 @@ async def test_verification_stream_cancellation_never_releases_candidate():
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
-    async def assess(*args):
+    async def assess(*args, **kwargs):
         started.set()
         try:
             await asyncio.Future()

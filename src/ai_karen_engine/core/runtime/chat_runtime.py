@@ -6545,6 +6545,7 @@ class ChatRuntime:
         from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
 
         proposal = None
+        execution_evidence: Dict[str, Any] = {}
         latest = next(
             (msg.get("content") for msg in reversed(request.messages)
              if msg.get("role") == "user"),
@@ -6573,6 +6574,7 @@ class ChatRuntime:
             binding = PremiseAssessmentInput(text, (latest,))
             proposal = await self._assess_premise_candidate(
                 request, decision, plan, meter, candidate, binding,
+                execution_evidence=execution_evidence,
             )
             if proposal is not None and proposal.input_sha256 != binding.input_sha256:
                 logger.warning("assessment_rejected:input_binding", extra={"stage": "input_binding", "assessment_kind": "premise"})
@@ -6586,6 +6588,8 @@ class ChatRuntime:
         if proposal is not None and proposal.label == "supported":
             meta["premise_assessment_candidate_sha256"] = binding.answer_sha256
             meta["premise_assessment_input_sha256"] = binding.input_sha256
+            if execution_evidence:
+                meta["premise_assessment_execution"] = execution_evidence
             return text, meta
 
         # Never persist or deliver a rejected candidate as an assessed answer.
