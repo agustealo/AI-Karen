@@ -1334,7 +1334,27 @@ describe("verified history feedback presentation boundary", () => {
     expect(screen.getByRole("button", { name: "Helpful" }).getAttribute("aria-pressed")).toBe("true");
     view.rerender(mount(false));
     expect(screen.queryByRole("button", { name: "Helpful" })).toBeNull();
-    expect(backend.feedbackRead.mock.calls[0][2].aborted).toBe(true);
+    // Completed reads release their controller; revocation must cancel only
+    // work still in flight, not retroactively abort a settled request.
+    expect(backend.feedbackRead).toHaveBeenCalledTimes(1);
+    expect(backend.feedbackSubmit).not.toHaveBeenCalled();
+  });
+
+  it("aborts pending response readback on revocation and ignores its late result", async () => {
+    backend.fetchConversation.mockResolvedValueOnce(snapshot(true, false));
+    let resolve!: (value: unknown) => void;
+    backend.feedbackRead.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    const view = render(mount(true));
+    await screen.findByText("Checking feedback…");
+    const signal = backend.feedbackRead.mock.calls[0][2] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    view.rerender(mount(false));
+    expect(signal.aborted).toBe(true);
+    await act(async () => resolve({ schema_version: 1, conversation_id: CONVERSATION_A,
+      assistant_message_id: message.id, rating: "helpful", revision: 1 }));
+    expect(screen.queryByRole("button", { name: "Helpful" })).toBeNull();
+    expect(screen.queryByText("Checking feedback…")).toBeNull();
+    expect(backend.feedbackRead).toHaveBeenCalledTimes(1);
     expect(backend.feedbackSubmit).not.toHaveBeenCalled();
   });
 });
