@@ -159,22 +159,35 @@ class ResponseValidator:
             type(raw) is not str or not raw or len(raw) > 65536
             or type(binding) is not PremiseAssessmentInput
         ):
+            logger.warning("premise_assessment_rejected:invalid_input")
             return None
         try:
             payload = json.loads(raw, object_pairs_hook=_unique_json_object)
             digest = binding.input_sha256
         except (ValueError, TypeError, RecursionError):
+            logger.warning("premise_assessment_rejected:invalid_json_or_binding")
             return None
         if (
             type(payload) is not dict
             or set(payload) != {"schema_version", "input_sha256", "label", "evidence_refs"}
             or payload["schema_version"] != "premise_assessment_v1"
-            or payload["input_sha256"] != digest
-            or type(payload["label"]) is not str
+        ):
+            logger.warning("premise_assessment_rejected:schema_mismatch")
+            return None
+        if payload["input_sha256"] != digest:
+            logger.warning("premise_assessment_rejected:input_digest_mismatch")
+            return None
+        if (
+            type(payload["label"]) is not str
             or payload["label"] not in {"supported", "contradicted", "insufficient_evidence"}
-            or type(payload["evidence_refs"]) is not list
+        ):
+            logger.warning("premise_assessment_rejected:invalid_label")
+            return None
+        if (
+            type(payload["evidence_refs"]) is not list
             or len(payload["evidence_refs"]) > len(binding.premises)
         ):
+            logger.warning("premise_assessment_rejected:invalid_reference_collection")
             return None
         refs: list[tuple[int, str]] = []
         for ref in payload["evidence_refs"]:
@@ -185,14 +198,20 @@ class ResponseValidator:
                 or not 0 <= ref["ordinal"] < len(binding.premises)
                 or type(ref["content_sha256"]) is not str
             ):
+                logger.warning("premise_assessment_rejected:invalid_reference_identity")
                 return None
             ordinal = ref["ordinal"]
             expected = sha256(binding.premises[ordinal].encode("utf-8")).hexdigest()
             identity = (ordinal, expected)
-            if ref["content_sha256"] != expected or identity in refs:
+            if ref["content_sha256"] != expected:
+                logger.warning("premise_assessment_rejected:reference_digest_mismatch")
+                return None
+            if identity in refs:
+                logger.warning("premise_assessment_rejected:duplicate_reference")
                 return None
             refs.append(identity)
         if payload["label"] != "insufficient_evidence" and not refs:
+            logger.warning("premise_assessment_rejected:missing_required_evidence")
             return None
         return PremiseAssessmentProposal(
             input_sha256=digest, label=cast(ResearchAssessmentLabel, payload["label"]),
