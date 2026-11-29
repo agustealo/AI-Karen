@@ -10,6 +10,7 @@ import {
   CopilotChatUserMessage,
 } from "@copilotkit/react-core/v2";
 import { useAuth } from "@/lib/useAuth";
+import { KarenResponseFeedback } from "./KarenResponseFeedback";
 import { KarenBrowserSpeechPlayback } from "@/components/chat/KarenBrowserSpeechPlayback";
 import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
 import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope } from "@/lib/api";
@@ -273,14 +274,17 @@ export function parseKarenVerifiedHistory(
 
 const VerifiedHistoryContext = createContext<VerifiedHistoryParts>(new Map());
 const VerifiedHistoryThreadContext = createContext<string | null>(null);
+const FeedbackControlsContext = createContext(false);
 
 export function KarenVerifiedHistoryProvider({
-  parts, children, conversationId = null,
-}: { parts: VerifiedHistoryParts; children: ReactNode; conversationId?: string | null }) {
+  parts, children, conversationId = null, feedbackControlsEnabled = false,
+}: { parts: VerifiedHistoryParts; children: ReactNode; conversationId?: string | null; feedbackControlsEnabled?: boolean }) {
   return (
     <VerifiedHistoryThreadContext.Provider value={conversationId}>
       <VerifiedHistoryContext.Provider value={parts}>
-        {children}
+        <FeedbackControlsContext.Provider value={feedbackControlsEnabled}>
+          {children}
+        </FeedbackControlsContext.Provider>
       </VerifiedHistoryContext.Provider>
     </VerifiedHistoryThreadContext.Provider>
   );
@@ -540,6 +544,9 @@ export function KarenCopilotAssistantMessage(
   props: ComponentProps<typeof CopilotChatAssistantMessage>,
 ) {
   const parts = useContext(VerifiedHistoryContext).get(props.message.id) || [];
+  const feedbackEnabled = useContext(FeedbackControlsContext);
+  const threadId = useContext(VerifiedHistoryThreadContext);
+  const { user, isAuthenticated, isLoading } = useAuth();
   const receiptPart = parts.find(part => part.type === "receipt");
   const receipt = receiptPart?.type === "receipt" ? receiptPart.value : null;
   // Retain receipt access when the pinned SDK hides its text action toolbar.
@@ -559,6 +566,9 @@ export function KarenCopilotAssistantMessage(
       <CopilotChatAssistantMessage {...props} additionalToolbarItems={<>
         {props.additionalToolbarItems}
         <KarenBrowserSpeechPlayback key={props.message.id} message={props.message} compact />
+        {feedbackEnabled && receipt && toolbarShows && threadId && isAuthenticated && !isLoading && user?.tenant_id && user?.user_id &&
+          <KarenResponseFeedback key={JSON.stringify([threadId, props.message.id, user.tenant_id, user.user_id])}
+            conversationId={threadId} messageId={props.message.id} tenantId={user.tenant_id} userId={user.user_id} />}
         {receipt && toolbarShows && <div data-testid="karen-copilot-verified-part">
           <KarenRestoredExecutionReceipt data={receipt} compact />
         </div>}
