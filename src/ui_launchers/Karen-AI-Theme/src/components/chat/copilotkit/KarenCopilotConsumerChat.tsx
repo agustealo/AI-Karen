@@ -197,22 +197,24 @@ export function KarenCopilotConsumerChat({
                   value={query}
                   onChange={event => setQuery(event.target.value)}
                   placeholder="Search saved conversation titles"
+                  aria-describedby="karen-recover-search-scope"
                   className="h-11 w-full rounded-xl border border-input bg-background px-3 text-base focus-visible:outline-2 focus-visible:outline-ring"
                 />
+                <p id="karen-recover-search-scope" className="text-xs text-muted-foreground">Only titles in the loaded list are searched, not message contents or other history pages.</p>
                 <div role="group" aria-label="Saved conversations" className="max-h-48 overflow-y-auto">
                   {matchingSessions.map(session => (
                     <button
                       type="button"
                       key={session.id}
                       disabled={navigationBusy || runBusy}
-                      onClick={() => void performNavigation(async () => loadSession(session.id))}
+                      onClick={() => void performNavigation(async () => loadSession(session.id, { canonicalOnly: true }))}
                       className="block min-h-11 w-full truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
                     >
                       {session.title || "Untitled conversation"}
                     </button>
                   ))}
                   {matchingSessions.length === 0 && (
-                    <p className="py-3 text-sm text-muted-foreground">No matching conversations.</p>
+                    <p className="py-3 text-sm text-muted-foreground">No matching titles in the loaded list.</p>
                   )}
                 </div>
               </div>
@@ -329,16 +331,18 @@ export function KarenCopilotConsumerChat({
             <input id="karen-copilot-history-search" ref={inputRef} type="search"
               value={query} onChange={event => setQuery(event.target.value)}
               placeholder="Search conversation titles"
+              aria-describedby="karen-copilot-history-search-scope"
               className="h-11 w-full rounded-xl border border-input bg-background pl-10 pr-3 text-base outline-offset-2 focus-visible:outline-2 focus-visible:outline-ring" />
           </div>
+          <p id="karen-copilot-history-search-scope" className="mt-2 text-xs text-muted-foreground">Only titles in the loaded list are searched, not message contents or other history pages.</p>
           <div role="group" aria-label="Matching conversations" className="mt-2 max-h-48 overflow-y-auto">
             {matchingSessions.length === 0 ? (
-              <p className="py-3 text-sm text-muted-foreground">No matching conversations.</p>
+              <p className="py-3 text-sm text-muted-foreground">No matching titles in the loaded list.</p>
             ) : matchingSessions.map(session => (
               <button type="button" key={session.id} disabled={navigationBusy || runBusy}
                 data-conversation-id={session.id}
                 aria-current={session.id === currentSession.id ? "page" : undefined}
-                onClick={() => void performNavigation(() => loadSession(session.id))}
+                onClick={() => void performNavigation(() => loadSession(session.id, { canonicalOnly: true }))}
                 className="block min-h-11 w-full truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
                 {session.title || "Untitled conversation"}
               </button>
