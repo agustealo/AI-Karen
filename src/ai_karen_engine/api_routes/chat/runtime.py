@@ -1418,6 +1418,53 @@ async def mutate_ag_ui_response_feedback(
     }, headers=headers)
 
 
+@router.get("/chat/ag-ui/feedback/{conversation_id}/{assistant_message_id}")
+async def get_ag_ui_response_feedback(
+    conversation_id: str, assistant_message_id: str,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Read current owner feedback; a historical mutation receipt is not state."""
+    from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackTarget
+    from ai_karen_engine.core.runtime.response_feedback_mutation import ResponseFeedbackMutation
+    from ai_karen_engine.persistence.repositories.response_feedback_repository import FeedbackUnavailable
+
+    correlation_id = str(uuid.uuid4())
+    headers = {"Cache-Control": "private, no-store", "X-Correlation-Id": correlation_id}
+    if not ResponseFeedbackMutation.mutations_enabled(get_runtime_settings().features):
+        raise HTTPException(status_code=404, detail="Feedback unavailable", headers=headers)
+    try:
+        target = FeedbackTarget(conversation_id, assistant_message_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid feedback target", headers=headers) from exc
+    try:
+        context = _execution_context(
+            user=user, session_id=correlation_id, conversation_id=conversation_id,
+            request_id=correlation_id, correlation_id=correlation_id,
+        )
+        context.require_authenticated_user()
+    except (PermissionError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=401, detail="Authentication required", headers=headers) from exc
+    try:
+        state = await ResponseFeedbackMutation().read_current(context=context, target=target)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Feedback denied", headers=headers) from exc
+    except FeedbackUnavailable as exc:
+        raise HTTPException(status_code=404, detail="Feedback source unavailable", headers=headers) from exc
+    except Exception as exc:
+        logger.error("feedback_read_failed", extra={
+            "event": "feedback_read_failed", "correlation_id": correlation_id,
+            "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Feedback temporarily unavailable", headers=headers) from exc
+    return JSONResponse(status_code=200, content={
+        "schema_version": 1,
+        "conversation_id": conversation_id,
+        "assistant_message_id": assistant_message_id,
+        "rating": state.rating,
+        "revision": state.revision,
+    }, headers=headers)
+
+
 @router.get("/chat/ag-ui/threads/{thread_id}/history")
 async def get_ag_ui_owned_history(
     thread_id: str,

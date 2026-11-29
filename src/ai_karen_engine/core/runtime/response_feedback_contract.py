@@ -26,6 +26,20 @@ def _canonical_uuid(value: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class FeedbackTarget:
+    conversation_id: str
+    assistant_message_id: str
+
+    def __post_init__(self) -> None:
+        _canonical_uuid(self.conversation_id)
+        _canonical_uuid(self.assistant_message_id)
+
+    def validate_scope(self, *, tenant_id: str, user_id: str) -> None:
+        _canonical_uuid(tenant_id)
+        _canonical_uuid(user_id)
+
+
+@dataclass(frozen=True, slots=True)
 class FeedbackMutation:
     conversation_id: str
     assistant_message_id: str

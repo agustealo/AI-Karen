@@ -8,10 +8,10 @@ from __future__ import annotations
 from ai_karen_engine.config.runtime import get_runtime_settings
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
 from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
-from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackMutation
+from ai_karen_engine.core.runtime.response_feedback_contract import FeedbackMutation, FeedbackTarget
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 from ai_karen_engine.persistence.repositories.response_feedback_repository import (
-    FeedbackReceipt,
+    FeedbackReceipt, FeedbackState,
     ResponseFeedbackRepository,
 )
 
@@ -29,6 +29,36 @@ class ResponseFeedbackMutation:
                 "enable_response_feedback_mutations",
             )
         )
+
+    async def read_current(
+        self, *, context: ChatExecutionContext, target: FeedbackTarget,
+    ) -> FeedbackState:
+        """Read state for the same owner eligible to mutate this exact response."""
+        if not self.mutations_enabled(get_runtime_settings().features):
+            raise PermissionError("feedback_mutations_disabled")
+        if not isinstance(context, ChatExecutionContext):
+            raise PermissionError("feedback_context_required")
+        principal = context.require_authenticated_user()
+        if not context.request_id or not context.correlation_id:
+            raise PermissionError("feedback_context_incomplete")
+        if type(target) is not FeedbackTarget:
+            raise ValueError("feedback_target_required")
+        tenant_id, user_id = str(context.tenant_id), str(context.user_id)
+        target.validate_scope(tenant_id=tenant_id, user_id=user_id)
+        async with async_transaction_scope(tenant_id, user_id=user_id) as session:
+            await RuntimePolicyEnforcer.authorize_response_feedback_write(
+                context=context, db_session=session,
+            )
+            if (
+                context.require_authenticated_user() is not principal
+                or str(context.tenant_id) != tenant_id
+                or str(context.user_id) != user_id
+            ):
+                raise PermissionError("feedback_context_changed")
+            state = await ResponseFeedbackRepository().read_current(
+                session, tenant_id=tenant_id, user_id=user_id, target=target,
+            )
+        return state
 
     async def execute(
         self, *, context: ChatExecutionContext, mutation: FeedbackMutation,

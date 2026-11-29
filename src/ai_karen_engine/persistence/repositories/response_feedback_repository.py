@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_karen_engine.core.runtime.response_feedback_contract import (
-    FeedbackConflict, FeedbackMutation, Rating,
+    FeedbackConflict, FeedbackMutation, FeedbackTarget, Rating,
 )
 from ai_karen_engine.services.database.repositories.postgres_conversation_repository import (
     PostgresConversationRepository,
@@ -25,12 +25,48 @@ class FeedbackReceipt:
     revision: int
 
 
+@dataclass(frozen=True, slots=True)
+class FeedbackState:
+    rating: Rating | None
+    revision: int
+
+
 class FeedbackUnavailable(RuntimeError):
     """Exact response evidence is missing or no longer valid."""
 
 
 class ResponseFeedbackRepository:
     """One SQL owner for rating CAS and mutation receipts; no learning writes."""
+
+    async def read_current(
+        self, session: AsyncSession, *, tenant_id: str, user_id: str,
+        target: FeedbackTarget,
+    ) -> FeedbackState:
+        """Read current state only after locking and verifying the exact response."""
+        target.validate_scope(tenant_id=tenant_id, user_id=user_id)
+        proof = await PostgresConversationRepository.lock_verified_feedback_response(
+            session, tenant_id=tenant_id, user_id=user_id,
+            conversation_id=target.conversation_id,
+            assistant_message_id=target.assistant_message_id,
+        )
+        if proof is None:
+            raise FeedbackUnavailable("feedback_response_unverified")
+        execution, response_digest = proof
+        row = (await session.execute(text("""
+            SELECT rating, revision, execution_id::text AS execution_id, response_digest
+            FROM public.response_feedback
+            WHERE tenant_id = CAST(:tenant AS uuid) AND user_id = CAST(:owner AS uuid)
+              AND conversation_id = CAST(:conversation AS uuid)
+              AND assistant_message_id = CAST(:message AS uuid)
+        """), {
+            "tenant": tenant_id, "owner": user_id,
+            "conversation": target.conversation_id, "message": target.assistant_message_id,
+        })).mappings().one_or_none()
+        if row is None:
+            return FeedbackState(None, 0)
+        if row["execution_id"] != execution or row["response_digest"] != response_digest:
+            raise FeedbackUnavailable("feedback_response_unverified")
+        return FeedbackState(cast(Rating | None, row["rating"]), row["revision"])
 
     async def mutate(
         self, session: AsyncSession, *, tenant_id: str, user_id: str,
