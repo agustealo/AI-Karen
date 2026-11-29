@@ -172,6 +172,11 @@ A held worker rejects initialization and new dispatch; the SQLite job ledger
 rejects new claims, including direct callers. This does not revoke active
 training leases or cancel already executing training threads. Drain those
 workers before recovery and reconcile derived model artifacts separately.
+The extension registry and service-isolated compatibility pools reuse the
+canonical checkout listener; held construction, initialization and new
+checkouts deny even through retained engine references. Pool disposal remains
+available during hold. This does not certify every external database client
+or terminate connections that were checked out before the hold.
 The default normal preserves existing non-recovery deployments; the absence
 of a hold is not proof that a database has been safely recovered. This is not
 a live distributed kill switch: stop/drain all processes, fence credentials

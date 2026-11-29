@@ -40,6 +40,13 @@ def _guard_recovery_checkout(dbapi_connection, connection_record, connection_pro
     require_database_recovery_not_held()
 
 
+def attach_recovery_checkout_guard(engine) -> None:
+    """Register the shared hold on a SQLAlchemy synchronous engine or async delegate."""
+    require_database_recovery_not_held()
+    if not event.contains(engine, "checkout", _guard_recovery_checkout):
+        event.listen(engine, "checkout", _guard_recovery_checkout)
+
+
 @dataclass
 class ConnectionPoolMetrics:
     pool_size: int = 0
@@ -116,8 +123,8 @@ class PostgresEngine:
             hide_parameters=True,
         )
 
-        event.listen(self._engine, "checkout", _guard_recovery_checkout)
-        event.listen(self._async_engine.sync_engine, "checkout", _guard_recovery_checkout)
+        attach_recovery_checkout_guard(self._engine)
+        attach_recovery_checkout_guard(self._async_engine.sync_engine)
 
         self._session_factory = sessionmaker(
             autocommit=False,
@@ -376,6 +383,7 @@ def refresh_postgres_engine() -> PostgresEngine:
 
 __all__ = [
     "PostgresEngine",
+    "attach_recovery_checkout_guard",
     "ConnectionPoolMetrics",
     "DatabaseHealthStatus",
     "get_postgres_engine",
