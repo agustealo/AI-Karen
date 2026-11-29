@@ -5493,13 +5493,32 @@ class ChatRuntime:
         execution, and RuntimePolicy owns permission. A supported proposal
         is not an independent verification or durable quality receipt.
         """
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        result = await self._execute_governed_research_assessment(
+            request, decision, plan, meter, candidate, binding,
+        )
+        if result is None:
+            return None
+        proposal = ResponseValidator.parse_research_assessment(result.text, binding)
+        if proposal is None or any(row.label != "supported" for row in proposal.judgments):
+            return None
+        return proposal
+
+    async def _execute_governed_research_assessment(
+        self, request, decision, plan, meter, candidate, binding,
+    ):
+        """Execute the research assessor on the original authorized meter.
+
+        Keep the research-specific admission checks here as well: an internal
+        caller must not bypass the candidate or topology boundary.
+        """
         from ai_karen_engine.core.expression.contracts import ExpressionTask
         from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
         from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
         from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
         from ai_karen_engine.services.response.response_contracts import ResearchAssessmentInput
         from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
-        from ai_karen_engine.services.response.response_validator import ResponseValidator
 
         context = request.context
         if not (
@@ -5563,10 +5582,7 @@ class ChatRuntime:
             and result.metadata.get("output_truncated") is not True
         ):
             return None
-        proposal = ResponseValidator.parse_research_assessment(result.text, binding)
-        if proposal is None or any(row.label != "supported" for row in proposal.judgments):
-            return None
-        return proposal
+        return result
 
     @staticmethod
     def _resolve_chat_generation_max_tokens(
