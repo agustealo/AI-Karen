@@ -90,7 +90,8 @@ def _inputs(*, preferred: bool = True, risk: str = "low"):
         topology=ExecutionTopology.REASONING,
         reasoning_modes=["verification"],
     )
-    meter = object()
+    # Mocked generation and assessment do not reserve actual transport calls.
+    meter = SimpleNamespace(model_calls=0)
     return request, decision, plan, meter
 
 
