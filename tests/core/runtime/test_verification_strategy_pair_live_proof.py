@@ -171,6 +171,7 @@ def _observed(*, verification: bool = False):
     }
     if verification:
         metadata.update({
+            "premise_assessment_status": "supported",
             "reasoning_generation_mode": "model_after_authorized_reasoning",
             "reasoning_activation": "core_defaults",
             "reasoning_status": "abstained",
@@ -182,7 +183,7 @@ def _observed(*, verification: bool = False):
             "reasoning_modes": ["verification"],
         })
     meter = SimpleNamespace(
-        model_calls=1,
+        model_calls=2 if verification else 1,
         reasoning_steps=1 if verification else 0,
         exhausted=False,
     )
@@ -302,4 +303,20 @@ def test_b2c1_live_receipt_rejects_hidden_fallback_provenance(
     else:
         payload["metadata"][field] = value
     with pytest.raises(LiveStrategyProofError, match="gateway_degraded_or_fallback"):
+        require_gateway_receipt(**payload)
+
+
+@pytest.mark.parametrize("verification,calls", [(True, 1), (True, 3), (False, 2), (False, 0)])
+def test_strategy_specific_model_call_accounting(verification, calls):
+    payload = _observed(verification=verification)
+    payload["meter"].model_calls = calls
+    with pytest.raises(LiveStrategyProofError, match="gateway_model_budget_mismatch"):
+        require_gateway_receipt(**payload)
+
+
+@pytest.mark.parametrize("status", [None, "unavailable", "contradicted", "insufficient_evidence"])
+def test_verification_requires_supported_delivery(status):
+    payload = _observed(verification=True)
+    payload["metadata"]["premise_assessment_status"] = status
+    with pytest.raises(LiveStrategyProofError, match="premise_assessment_delivery_unverified"):
         require_gateway_receipt(**payload)

@@ -41,7 +41,6 @@ from ai_karen_engine.core.runtime.execution_decision import (
 )
 from ai_karen_engine.core.runtime.policy import (
     PolicyEvaluationRequest,
-    RuntimePolicyEnforcer,
 )
 
 
@@ -175,9 +174,11 @@ def require_gateway_receipt(
         or bool(provenance.degradation_reason)
     ):
         raise LiveStrategyProofError("gateway_degraded_or_fallback")
-    if meter.model_calls != 1 or meter.exhausted:
+    if meter.model_calls != (2 if verification else 1) or meter.exhausted:
         raise LiveStrategyProofError("gateway_model_budget_mismatch")
     if verification:
+        if metadata.get("premise_assessment_status") != "supported":
+            raise LiveStrategyProofError("premise_assessment_delivery_unverified")
         if not (
             metadata.get("reasoning_generation_mode")
             == "model_after_authorized_reasoning"
@@ -228,7 +229,7 @@ async def run_pair(
         is_verified=True,
     )
     runtime = get_chat_runtime()
-    enforcer = RuntimePolicyEnforcer()
+    enforcer = runtime._composition.runtime_policy
     session = f"kcog-b2b2-{uuid.uuid4().hex}"
     statement = (
         "In one concise sentence, describe the purpose of a lighthouse "
@@ -295,6 +296,8 @@ async def run_pair(
         )
         runtime._bind_observability_context(context)
         meter = ExecutionBudgetMeter(plan.budget)
+        enforcer.bind_chat_model_policy(context=context, decision=policy)
+        context.bind_runtime_model_authority(plan, meter)
         meter.start()
         started = time.perf_counter()
         if action == "respond_direct":
@@ -431,6 +434,7 @@ def main() -> int:
             "gateway_degraded_or_fallback",
             "gateway_model_budget_mismatch",
             "verifier_execution_receipt_missing",
+            "premise_assessment_delivery_unverified",
             "direct_path_executed_unrequested_reasoning",
             "nonpersisted_strategy_receipt_was_promoted",
             "independent_strategy_execution_not_equivalent",
