@@ -173,10 +173,18 @@ class PremiseAssessmentInput:
             },
             "required": ["schema_version", "input_sha256", "label", "evidence_refs"],
             "additionalProperties": False,
-            "allOf": [{
-                "if": {"properties": {"label": {"enum": ["supported", "contradicted"]}}},
-                "then": {"properties": {"evidence_refs": {"minItems": 1}}},
-            }],
+            # Explicit alternatives avoid relying on provider support for
+            # if/then conditional grammars. The strict parser still checks
+            # every reference and requires evidence for decisive judgments.
+            "anyOf": [
+                {
+                    "properties": {
+                        "label": {"enum": ["supported", "contradicted"]},
+                        "evidence_refs": {"minItems": 1},
+                    },
+                },
+                {"properties": {"label": {"const": "insufficient_evidence"}}},
+            ],
         }
 
 
