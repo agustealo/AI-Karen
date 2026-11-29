@@ -153,6 +153,50 @@ def verify_completed_attachment_receipt(
         return False
 
 
+@dataclass(frozen=True)
+class ConversationTextSearchQuery:
+    """Internal lexical discovery contract for ordinary owned history."""
+
+    tenant_id: str
+    user_id: str
+    text: str
+    limit: int = 20
+    before_updated_at: Optional[datetime] = None
+    before_conversation_id: Optional[str] = None
+
+    def validate(self) -> None:
+        uuid.UUID(self.tenant_id)
+        uuid.UUID(self.user_id)
+        if not isinstance(self.text, str) or not self.text.strip() or len(self.text) > 160:
+            raise ValueError("invalid_conversation_search_text")
+        if "\x00" in self.text:
+            raise ValueError("invalid_conversation_search_text")
+        if type(self.limit) is not int or not 1 <= self.limit <= 50:
+            raise ValueError("invalid_conversation_search_limit")
+        if (self.before_updated_at is None) != (self.before_conversation_id is None):
+            raise ValueError("incomplete_conversation_search_cursor")
+        if self.before_updated_at is not None:
+            if not isinstance(self.before_updated_at, datetime) or self.before_updated_at.tzinfo is not None:
+                raise ValueError("invalid_conversation_search_cursor")
+            uuid.UUID(self.before_conversation_id)
+
+
+@dataclass(frozen=True)
+class ConversationTextSearchHit:
+    conversation_id: str
+    title: str
+    updated_at: datetime
+    match_kind: str
+    excerpt: str
+    message_id: Optional[str]
+
+
+@dataclass(frozen=True)
+class ConversationTextSearchPage:
+    hits: tuple[ConversationTextSearchHit, ...]
+    has_more: bool
+
+
 @dataclass
 class ConversationQuery:
     """Query parameters for conversations."""

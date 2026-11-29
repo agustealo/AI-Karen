@@ -12,7 +12,9 @@ from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionCont
 from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
     ConversationRuntimeGateway,
 )
-from ai_karen_engine.services.database.repositories.conversation_repository import Message
+from ai_karen_engine.services.database.repositories.conversation_repository import (
+    ConversationTextSearchQuery, Message,
+)
 from ai_karen_engine.services.database.repositories.postgres_conversation_repository import (
     PostgresConversationRepository,
 )
@@ -386,6 +388,67 @@ async def test_real_postgres_rejects_cross_tenant_transcript_read_append_and_rep
     async with engine.begin() as connection:
         await connection.execute(text("DROP TRIGGER reject_atomic_assistant_trigger ON messages"))
         await connection.execute(text("DROP FUNCTION reject_atomic_assistant()"))
+
+    # KSR-01A: actual SQL, including a match outside the recent message window.
+    old_id, title_id, foreign_id, private_id, inactive_id, system_id = [
+        str(uuid.uuid4()) for _ in range(6)
+    ]
+    literal = "Wa a gwaan? 100%_"
+    async with engine.begin() as connection:
+        for cid, uid, tid, title, metadata, active in (
+            (old_id, user_a, tenant_a, "Older thread", '{}', True),
+            (title_id, user_a, tenant_a, literal, '{}', True),
+            (foreign_id, user_b, tenant_a, literal, '{}', True),
+            (private_id, user_a, tenant_a, literal, '{"persona_scope_id":"private"}', True),
+            (inactive_id, user_a, tenant_a, literal, '{}', False),
+            (system_id, user_a, tenant_a, "Internal message", '{}', True),
+        ):
+            await connection.execute(text("""
+                INSERT INTO conversations
+                    (conversation_id, user_id, tenant_id, title, conversation_metadata, is_active,
+                     created_at, updated_at)
+                VALUES (:cid, :uid, :tid, :title, CAST(:metadata AS jsonb), :active,
+                        TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01')
+            """), {"cid": cid, "uid": uid, "tid": tid, "title": title,
+                   "metadata": metadata, "active": active})
+        old_message_id = str(uuid.uuid4())
+        await connection.execute(text("""
+            INSERT INTO messages (message_id, conversation_id, role, content, created_at)
+            VALUES (:mid, :cid, 'user', :body, TIMESTAMP '2020-01-01')
+        """), {"mid": old_message_id, "cid": old_id, "body": "x" * 300 + literal + " suffix"})
+        for _ in range(120):
+            await connection.execute(text("""
+                INSERT INTO messages (message_id, conversation_id, role, content, created_at)
+                VALUES (:mid, :cid, 'assistant', 'unrelated', TIMESTAMP '2021-01-01')
+            """), {"mid": str(uuid.uuid4()), "cid": old_id})
+        await connection.execute(text("""
+            INSERT INTO messages (message_id, conversation_id, role, content)
+            VALUES (:mid, :cid, 'system', :body)
+        """), {"mid": str(uuid.uuid4()), "cid": system_id, "body": literal})
+    query = ConversationTextSearchQuery(tenant_id=tenant_a, user_id=user_a, text=literal, limit=1)
+    first = await repository.search_owned_text(query)
+    assert first.success and first.data.has_more
+    hit = first.data.hits[0]
+    second = await repository.search_owned_text(ConversationTextSearchQuery(
+        tenant_id=tenant_a, user_id=user_a, text=literal, limit=1,
+        before_updated_at=hit.updated_at, before_conversation_id=hit.conversation_id,
+    ))
+    assert second.success and not second.data.has_more
+    hits = {row.conversation_id: row for row in (*first.data.hits, *second.data.hits)}
+    assert set(hits) == {old_id, title_id}
+    assert hits[old_id].message_id == old_message_id
+    assert hits[old_id].match_kind == "message" and literal in hits[old_id].excerpt
+    assert len(hits[old_id].excerpt) <= 240
+    assert hits[title_id].match_kind == "title" and hits[title_id].message_id is None
+    denied = await repository.search_owned_text(ConversationTextSearchQuery(
+        tenant_id=tenant_b, user_id=user_a, text=literal,
+    ))
+    assert denied.success and not denied.data.hits
+    async with engine.begin() as connection:
+        await connection.execute(text("DELETE FROM conversations WHERE conversation_id = :cid"), {"cid": old_id})
+    after_delete = await repository.search_owned_text(query)
+    assert after_delete.success and [row.conversation_id for row in after_delete.data.hits] == [title_id]
+    assert not after_delete.data.has_more
 
     async with engine.begin() as connection:
         await connection.execute(text("DROP TABLE IF EXISTS messages CASCADE"))
