@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const backend = vi.hoisted(() => ({
   fetchConversation: vi.fn(),
+  feedbackRead: vi.fn(),
+  feedbackSubmit: vi.fn(),
   agent: { threadId: "", setMessages: vi.fn(), subscribe: vi.fn() },
   callbacks: null as null | { onRunFinalized: () => void; onRunFailed: () => void },
   unsubscribe: vi.fn(),
@@ -12,7 +14,7 @@ const backend = vi.hoisted(() => ({
 }));
 
 vi.mock("@copilotkit/react-core/v2", () => ({
-  CopilotChatAssistantMessage: () => null,
+  CopilotChatAssistantMessage: ({ additionalToolbarItems }: { additionalToolbarItems?: React.ReactNode }) => <>{additionalToolbarItems}</>,
   CopilotChatUserMessage: () => null,
   useAgent: (options: {agentId: string;runtimeAgentId: string;threadId: string}) => {
     backend.agentOptions.push(options);
@@ -22,7 +24,12 @@ vi.mock("@copilotkit/react-core/v2", () => ({
 
 vi.mock("@/lib/api", () => ({
   apiClient: { get: backend.fetchConversation },
+  captureApiPrincipalScope: () => ({ tenant_id: "tenant", user_id: "owner", revision: 1 }),
+  isCurrentApiPrincipalScope: () => true,
 }));
+
+vi.mock("@/lib/useAuth", () => ({ useAuth: () => ({ user: { tenant_id: "tenant", user_id: "owner" }, isAuthenticated: true, isLoading: false }) }));
+vi.mock("@/lib/response-feedback-api", () => ({ readFeedback: backend.feedbackRead, submitFeedback: backend.feedbackSubmit }));
 
 import {
   KarenCopilotHistoryGate,
@@ -42,6 +49,8 @@ beforeEach(() => {
   backend.agentOptions.length = 0;
   backend.agent.threadId = "";
   backend.fetchConversation.mockReset();
+  backend.feedbackRead.mockReset();
+  backend.feedbackSubmit.mockReset();
   backend.agent.setMessages.mockReset();
   backend.callbacks = null;
   backend.unsubscribe.mockReset();
@@ -1278,5 +1287,54 @@ describe("owned attachment protocol capability", () => {
       <AttachmentCapabilityConsumer />
     </KarenCopilotHistoryGate>);
     await waitFor(() => expect(screen.getByTestId("attachment-capability").textContent).toBe("false"));
+  });
+});
+
+
+describe("verified history feedback presentation boundary", () => {
+  const message = { id: "22222222-2222-5222-8222-222222222222", role: "assistant" as const, content: "Saved answer" };
+  function snapshot(receipt: boolean, recovery: boolean) {
+    return {
+      threadId: CONVERSATION_A, messages: [message],
+      replayEvents: receipt ? [{ type: "CUSTOM", name: "karen.execution_receipt.v1", messageId: message.id,
+        value: { actual_provider: "local", actual_model: "verified-model", response_source: "local_inference" } }] : [],
+      recovery_run: recovery ? { runId: "old-run", submissionId: "old-turn", status: "interrupted" } : null,
+    };
+  }
+  function mount(enabled: boolean) {
+    return <KarenCopilotHistoryGate conversationId={CONVERSATION_A} feedbackControlsEnabled={enabled}>
+      <div data-testid="feedback-history-ready">
+        <KarenCopilotAssistantMessage message={message} />
+      </div>
+    </KarenCopilotHistoryGate>;
+  }
+  it.each([
+    { enabled: false, receipt: true, recovery: false },
+    { enabled: true, receipt: false, recovery: false },
+    { enabled: true, receipt: true, recovery: true },
+  ])("suppresses response readback before eligibility: %j", async ({ enabled, receipt, recovery }) => {
+    backend.fetchConversation.mockResolvedValueOnce(snapshot(receipt, recovery));
+    render(mount(enabled));
+    await screen.findByTestId("feedback-history-ready");
+    expect(backend.feedbackRead).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Helpful" })).toBeNull();
+  });
+  it("requires per-response readback before showing ratings and removes them when feature admission is revoked", async () => {
+    backend.fetchConversation.mockResolvedValueOnce(snapshot(true, false));
+    let resolve!: (value: unknown) => void;
+    backend.feedbackRead.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    const view = render(mount(true));
+    await screen.findByText("Checking feedback…");
+    expect(screen.queryByRole("button", { name: "Helpful" })).toBeNull();
+    expect(backend.feedbackRead.mock.calls[0][0]).toEqual({
+      conversation_id: CONVERSATION_A, assistant_message_id: message.id,
+    });
+    await act(async () => resolve({ schema_version: 1, conversation_id: CONVERSATION_A,
+      assistant_message_id: message.id, rating: "helpful", revision: 1 }));
+    expect(screen.getByRole("button", { name: "Helpful" }).getAttribute("aria-pressed")).toBe("true");
+    view.rerender(mount(false));
+    expect(screen.queryByRole("button", { name: "Helpful" })).toBeNull();
+    expect(backend.feedbackRead.mock.calls[0][2].aborted).toBe(true);
+    expect(backend.feedbackSubmit).not.toHaveBeenCalled();
   });
 });
