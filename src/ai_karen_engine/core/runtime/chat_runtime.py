@@ -5624,18 +5624,32 @@ class ChatRuntime:
             messages = ResponsePromptBuilder.build_premise_assessment_messages(binding)
         else:
             return None
-        if not (
-            isinstance(context, ChatExecutionContext)
-            and set(decision.reasoning_modes) == {"verification"}
-            and set(plan.reasoning_modes) == {"verification"}
-            and not decision.requires_human_gate
-            and not plan.approval_requirements
-            and getattr(decision.risk_level, "value", decision.risk_level) in {"low", "medium"}
-            and decision.policy_decision_id == plan.policy_decision_id
-            and context.original_runtime_model_plan(meter) is plan
-            and self._composition.runtime_policy.verifies_chat_model_policy(context=context, plan=plan)
-        ):
-            logger.warning("assessment_rejected:policy_scope", extra={"stage": "policy_scope", "assessment_kind": mode})
+        # Preserve short-circuit authorization semantics and emit only fixed
+        # rejection codes, including when the smoke formatter drops extras.
+        policy_rejection = None
+        if not isinstance(context, ChatExecutionContext):
+            policy_rejection = "context_type"
+        elif set(decision.reasoning_modes) != {"verification"}:
+            policy_rejection = "decision_modes"
+        elif set(plan.reasoning_modes) != {"verification"}:
+            policy_rejection = "plan_modes"
+        elif decision.requires_human_gate:
+            policy_rejection = "human_gate"
+        elif plan.approval_requirements:
+            policy_rejection = "approval_required"
+        elif getattr(decision.risk_level, "value", decision.risk_level) not in {"low", "medium"}:
+            policy_rejection = "risk_scope"
+        elif decision.policy_decision_id != plan.policy_decision_id:
+            policy_rejection = "decision_identity"
+        elif context.original_runtime_model_plan(meter) is not plan:
+            policy_rejection = "original_plan"
+        elif not self._composition.runtime_policy.verifies_chat_model_policy(context=context, plan=plan):
+            policy_rejection = "issuer_verification"
+        if policy_rejection is not None:
+            logger.warning(
+                "assessment_rejected:policy_scope:%s", policy_rejection,
+                extra={"stage": "policy_scope", "assessment_kind": mode, "predicate": policy_rejection},
+            )
             return None
         if not await meter.consume_reasoning_step():
             logger.warning("assessment_rejected:reasoning_budget", extra={"stage": "reasoning_budget", "assessment_kind": mode})
