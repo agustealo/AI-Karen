@@ -955,6 +955,7 @@ class ChatRuntime:
                     if ChatRuntime._attachment_restriction_required(request)
                     or decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY
                     or isinstance(exc, AttachmentAdmissionDenied)
+                    or self._requires_candidate_assessment(decision)
                     or str(exc) == "memory_source_revoked_or_unverifiable"
                     else await build_runtime_fallback(
                         runtime=self,
@@ -1916,6 +1917,7 @@ class ChatRuntime:
                 # delivered to the client by a different provider/model.
                 if (
                     _stream_fallback_allowed(streamed_text)
+                    and not self._requires_candidate_assessment(decision)
                     and decision.intent != GENERATED_TEXT_ARTIFACT_CAPABILITY
                     and not ChatRuntime._attachment_restriction_required(request)
                     and not isinstance(exc, AttachmentAdmissionDenied)
@@ -6483,6 +6485,68 @@ class ChatRuntime:
         result["reasoning_generation_mode"] = "model_after_authorized_reasoning"
         return result
 
+    @staticmethod
+    def _requires_candidate_assessment(decision: ExecutionDecision) -> bool:
+        return (
+            decision.topology is ExecutionTopology.REASONING
+            and "verification" in decision.reasoning_modes
+        )
+
+    async def _resolve_assessed_delivery(
+        self, request, decision, plan, meter, text, generation_meta, reasoning_meta,
+    ):
+        """Hold the exact candidate until a conditional judgment is admitted."""
+        from types import SimpleNamespace
+        from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+        proposal = None
+        latest = next(
+            (msg.get("content") for msg in reversed(request.messages)
+             if msg.get("role") == "user"),
+            None,
+        )
+        if (
+            type(text) is str and text.strip()
+            and type(latest) is str and latest.strip()
+            and generation_meta.get("degraded_mode") is False
+            and generation_meta.get("fallback_level") == 0
+            and generation_meta.get("output_truncated") is not True
+            and generation_meta.get("response_source") in
+                MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+            and generation_meta.get("actual_provider")
+            and generation_meta.get("actual_model")
+        ):
+            binding = PremiseAssessmentInput(text, (latest,))
+            candidate = SimpleNamespace(
+                text=text, provider=generation_meta["actual_provider"],
+                model=generation_meta["actual_model"],
+            )
+            proposal = await self._assess_premise_candidate(
+                request, decision, plan, meter, candidate, binding,
+            )
+            if proposal is not None and proposal.input_sha256 != binding.input_sha256:
+                proposal = None
+        meta = self._combine_reasoning_and_generation_receipts(
+            reasoning_meta, generation_meta,
+        )
+        meta["premise_assessment_status"] = proposal.label if proposal else "unavailable"
+        if proposal is not None and proposal.label == "supported":
+            return text, meta
+
+        # Never persist or deliver a rejected candidate as an assessed answer.
+        # Preflight status remains separate from the semantic judgment.
+        meta.update(
+            degraded_mode=True,
+            degradation_reason="premise_assessment_not_supported",
+            actual_provider=None,
+            actual_model=None,
+            actual_target=None,
+            response_source="reasoning",
+        )
+        meta.pop("provenance", None)
+        return "I could not establish that the answer follows from the supplied premises.", meta
+
     async def _run_reasoning_with_model_synthesis(
         self,
         request: ChatExecutionRequest,
@@ -6508,6 +6572,10 @@ class ChatRuntime:
                 plan, reasoning_meta
             ),
         )
+        if self._requires_candidate_assessment(decision):
+            return await self._resolve_assessed_delivery(
+                request, decision, plan, meter, text, generation_meta, reasoning_meta,
+            )
         return text, self._combine_reasoning_and_generation_receipts(
             reasoning_meta, generation_meta
         )
@@ -6742,6 +6810,24 @@ class ChatRuntime:
         meter: ExecutionBudgetMeter,
         _meta: Optional[Dict[str, Any]] = None,
     ) -> AsyncIterator[ChatStreamChunk]:
+        if self._requires_candidate_assessment(decision):
+            text, meta = await self._run_reasoning_with_model_synthesis(
+                request, decision, plan, meter,
+            )
+            if _meta is not None:
+                _meta.update(meta)
+            yield ChatStreamChunk(
+                type="content", content=text,
+                correlation_id=request.context.correlation_id,
+                metadata={
+                    "execution_mode": "reasoning",
+                    "response_source": meta.get("response_source"),
+                    "actual_provider": meta.get("actual_provider"),
+                    "actual_model": meta.get("actual_model"),
+                },
+            )
+            return
+
         text, reasoning_meta = await self._run_reasoning(
             request, decision, plan, meter,
         )
