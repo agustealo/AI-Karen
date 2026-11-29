@@ -83,7 +83,7 @@ function ConversationDiscovery({
   inputId: string;
   label: string;
   groupLabel: string;
-  inputRef?: RefObject<HTMLInputElement | null>;
+  inputRef?: RefObject<HTMLInputElement>;
   onOpen: (id: string) => void;
 }) {
   const { user, isAuthenticated } = useAuth();

@@ -140,7 +140,7 @@ describe("CopilotKit consumer session adapter", () => {
       target: { value: "saved" },
     });
     expect(screen.queryByRole("button", { name: "Other conversation" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
     fireEvent.click(await screen.findByRole("button", { name: /Saved conversation Title match/ }));
     await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(FIRST, { canonicalOnly: true }));
     expect(state.createNewSession).not.toHaveBeenCalled();
@@ -233,7 +233,7 @@ describe("CopilotKit consumer session adapter", () => {
     state.search.mockResolvedValue({ hits: [searchHit(SECOND, "Research Beta")], has_more: false });
     fireEvent.change(search, { target: { value: "beta" } });
     expect(screen.queryByRole("button", { name: "Project Alpha" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
     fireEvent.click(await screen.findByRole("button", { name: /Research Beta Title match/ }));
     await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(SECOND, { canonicalOnly: true }));
     expect(screen.queryByRole("searchbox")).toBeNull();
@@ -251,7 +251,7 @@ describe("CopilotKit consumer session adapter", () => {
     fireEvent.click(screen.getByRole("button", { name: "Find conversations" }));
     fireEvent.change(screen.getByRole("searchbox", { name: "Find a conversation" }), { target: { value: "Wa a gwaan?" } });
     expect(state.search).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
     expect(await screen.findByText("Wa a gwaan?")).not.toBeNull();
     expect(state.search).toHaveBeenCalledWith("/api/conversations/search",
       { text: "Wa a gwaan?", limit: 20 }, { signal: expect.any(AbortSignal) },
@@ -265,10 +265,10 @@ describe("CopilotKit consumer session adapter", () => {
     render(<KarenCopilotConsumerChat />);
     const search = screen.getByRole("searchbox", { name: "Recover an existing conversation" });
     fireEvent.change(search, { target: { value: "older conversation" } });
-    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
     expect(await screen.findByText("No matching eligible conversations.")).not.toBeNull();
     state.search.mockRejectedValue(new Error("private backend detail"));
-    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
     expect(await screen.findByText("Conversation search is unavailable. Retry using Search.")).not.toBeNull();
     expect(screen.queryByText("No matching eligible conversations.")).toBeNull();
     expect(screen.queryByText("private backend detail")).toBeNull();
@@ -283,7 +283,7 @@ describe("CopilotKit consumer session adapter", () => {
     fireEvent.click(screen.getByRole("button", { name: "Find conversations" }));
     const search = screen.getByRole("searchbox", { name: "Find a conversation" });
     fireEvent.change(search, { target: { value: "old" } });
-    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
     fireEvent.change(search, { target: { value: "new" } });
     expect(state.search.mock.calls[0][2].signal.aborted).toBe(true);
     await act(async () => finish({ hits: [searchHit(SECOND, "Stale result")], has_more: false }));
@@ -299,7 +299,7 @@ describe("CopilotKit consumer session adapter", () => {
         updated_at: "2026-11-28T12:00:00.123455" }], has_more: false });
     render(<KarenCopilotConsumerChat />);
     fireEvent.change(screen.getByRole("searchbox", { name: "Recover an existing conversation" }), { target: { value: "needle" } });
-    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Next page" }));
     expect(await screen.findByText("Final page")).not.toBeNull();
     expect(state.search.mock.calls[1][1]).toEqual({
@@ -317,7 +317,7 @@ describe("CopilotKit consumer session adapter", () => {
       .mockResolvedValueOnce({ hits: [searchHit(SECOND, "Wrong page")], has_more: false });
     render(<KarenCopilotConsumerChat />);
     fireEvent.change(screen.getByRole("searchbox", { name: "Recover an existing conversation" }), { target: { value: "needle" } });
-    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Next page" }));
     expect(await screen.findByText("Conversation search is unavailable. Retry using Search.")).not.toBeNull();
     expect(screen.queryByText("Wrong page")).toBeNull();
@@ -329,7 +329,7 @@ describe("CopilotKit consumer session adapter", () => {
     state.search.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     render(<KarenCopilotConsumerChat />);
     fireEvent.change(screen.getByRole("searchbox", { name: "Recover an existing conversation" }), { target: { value: "private" } });
-    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
     state.scopeCurrent = false;
     await act(async () => finish({ hits: [searchHit(SECOND, "Private result")], has_more: false }));
     expect(screen.queryByText("Private result")).toBeNull();
