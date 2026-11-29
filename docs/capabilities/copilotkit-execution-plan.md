@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-28: KIQ-A03D1 claim-specific research prompt policy
+
+- **KCON-750, SOURCE_CANDIDATE:** Extend the existing ResponsePromptBuilder for authorized live general-search synthesis only. Require claim-adjacent source attribution, passage-bounded facts and quotations, faithful precision and qualifications, explicit disagreement and evidence gaps. Preserve ordinary chat, measurement synthesis, original budget and receipt semantics. Tests cover system/user separation, fallback serialization and mode isolation. This is prompt policy, not claim-level semantic validation; deterministic evidence correspondence, independent retrieval and real model acceptance remain outstanding.
+
 ### 2026-11-24: KIS-UX-02B governed general search, PR #1292
 
 - **KCON-213 / KCON-260 / KCON-750, SOURCE_CANDIDATE:** Reuses ChatRuntime and CORTEX admission for typed general-search retrieval options in HTTP/SSE; propagates the original authorized plan and cumulative execution meter through primary retrieval and eligible Intelligent Search fallback. Source-matched supporting citations in the three synchronized plugin UI distributions are not claim-level verification. Unsupported specialized/crawl options retain the existing plugin path; runtime denial does not trigger a UI retry. No new orchestrator or provider registry.
