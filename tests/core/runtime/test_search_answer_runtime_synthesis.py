@@ -606,19 +606,19 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(outcome)
         if outcome != "uncharged":
             assert await meter.reserve_model_execution()
         payload = json.loads(task.messages[-1]["content"])
-        assert task.response_schema == binding.assessor_response_schema()
+        assert task.response_schema == binding.to_response_schema()
         schema = task.response_schema
         assert schema["additionalProperties"] is False
-        assert schema["properties"]["input_sha256"]["enum"] == [binding.input_sha256]
+        assert schema["properties"]["input_sha256"]["const"] == binding.input_sha256
         assert schema["properties"]["label"]["enum"] == [
             "supported", "contradicted", "insufficient_evidence",
         ]
         refs = schema["properties"]["evidence_refs"]
         assert refs["maxItems"] == 1
-        assert refs["items"]["properties"]["ordinal"]["enum"] == [0]
-        assert refs["items"]["properties"]["content_sha256"]["enum"] == [
-            hashlib.sha256(binding.premises[0].encode("utf-8")).hexdigest(),
-        ]
+        assert refs["items"]["properties"]["ordinal"]["const"] == 0
+        assert refs["items"]["properties"]["content_sha256"]["const"] == (
+            hashlib.sha256(binding.premises[0].encode("utf-8")).hexdigest()
+        )
         proposal = {
             "schema_version": payload["schema_version"],
             "input_sha256": payload["input_sha256"],
