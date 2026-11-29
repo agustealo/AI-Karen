@@ -5708,6 +5708,7 @@ class ChatRuntime:
             temperature=0, timeout_ms=decision.time_budget_ms,
             correlation_id=context.correlation_id, request_id=context.request_id,
             metadata={"execution_mode": mode},
+            response_schema=binding.to_response_schema() if type(binding) is PremiseAssessmentInput else None,
             execution_admission=admission,
             remaining_execution_ms=meter.remaining_duration_ms,
             authorize_external_engine_attempt=ChatRuntime._external_engine_attempt_guard(self, request, plan),
