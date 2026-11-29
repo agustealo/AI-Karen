@@ -203,12 +203,16 @@ function ConversationDiscovery({
           ) : page.hits.map(hit => (
             <button key={hit.conversation_id} type="button" disabled={disabled}
               data-conversation-id={hit.conversation_id}
+              aria-labelledby={inputId + "-" + hit.conversation_id + "-title " + inputId + "-" + hit.conversation_id + "-kind"}
+              aria-describedby={hit.excerpt && hit.excerpt !== hit.title ? inputId + "-" + hit.conversation_id + "-excerpt" : undefined}
               aria-current={hit.conversation_id === currentId ? "page" : undefined}
               onClick={() => openResult(hit.conversation_id)}
               className="block min-h-11 w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted">
-              <span className="block truncate font-medium">{hit.title || "Untitled conversation"}</span>
-              <span className="block text-xs text-muted-foreground">{hit.match_kind === "title" ? "Title match" : "Message match"}</span>
-              <span className="block break-words whitespace-pre-wrap text-xs">{hit.excerpt}</span>
+              <span id={inputId + "-" + hit.conversation_id + "-title"} className="block truncate font-medium">{hit.title || "Untitled conversation"}</span>
+              <span id={inputId + "-" + hit.conversation_id + "-kind"} className="block text-xs text-muted-foreground">{hit.match_kind === "title" ? "Title match" : "Message match"}</span>
+              {hit.excerpt && hit.excerpt !== hit.title && (
+                <span id={inputId + "-" + hit.conversation_id + "-excerpt"} className="block break-words whitespace-pre-wrap text-xs">{hit.excerpt}</span>
+              )}
             </button>
           ))
         ) : (

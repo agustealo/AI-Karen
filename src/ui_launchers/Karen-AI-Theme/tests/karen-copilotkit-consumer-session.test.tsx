@@ -256,7 +256,11 @@ describe("CopilotKit consumer session adapter", () => {
     expect(state.search).toHaveBeenCalledWith("/api/conversations/search",
       { text: "Wa a gwaan?", limit: 20 }, { signal: expect.any(AbortSignal) },
       { tenant_id: "tenant-a", user_id: "user-a", revision: 1 });
-    fireEvent.click(screen.getByRole("button", { name: /Older thread Message match/ }));
+    const resultButton = screen.getByRole("button", { name: "Older thread Message match" });
+    const descriptionId = resultButton.getAttribute("aria-describedby");
+    expect(descriptionId).toBeTruthy();
+    expect(document.getElementById(descriptionId!)?.textContent).toBe("Wa a gwaan?");
+    fireEvent.click(resultButton);
     await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(SECOND, { canonicalOnly: true }));
     expect(state.createNewSession).not.toHaveBeenCalled();
   });
@@ -301,7 +305,10 @@ describe("CopilotKit consumer session adapter", () => {
     fireEvent.change(screen.getByRole("searchbox", { name: "Recover an existing conversation" }), { target: { value: "needle" } });
     fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Next page" }));
-    expect(await screen.findByText("Final page")).not.toBeNull();
+    const finalResult = await screen.findByRole("button", { name: "Final page Title match" });
+    expect(finalResult.getAttribute("data-conversation-id")).toBe(SECOND);
+    expect(screen.getAllByText("Final page")).toHaveLength(1);
+    expect(finalResult.hasAttribute("aria-describedby")).toBe(false);
     expect(state.search.mock.calls[1][1]).toEqual({
       text: "needle", limit: 20, before_updated_at: hits[19].updated_at,
       before_conversation_id: hits[19].conversation_id,
