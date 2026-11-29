@@ -9,6 +9,7 @@ from typing import Optional, List, Any, cast
 from hashlib import sha256
 
 from .response_contracts import (
+    PremiseAssessmentInput,
     ResearchAssessmentInput, ResearchAssessmentLabel, ResearchAssessmentProposal,
     ResearchPassage, ResearchProseUnit, ResearchUnitJudgment,
 )
@@ -148,6 +149,55 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 class ResponseValidator:
     """Validates LLM responses against generic quality and format contracts."""
+
+    @staticmethod
+    def parse_premise_assessment(
+        raw: str, binding: PremiseAssessmentInput,
+    ) -> ResearchUnitJudgment | None:
+        """Return a conditional judgment proposal, never an execution receipt."""
+        if (
+            type(raw) is not str or not raw or len(raw) > 65536
+            or type(binding) is not PremiseAssessmentInput
+        ):
+            return None
+        try:
+            payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+            digest = binding.input_sha256
+        except (ValueError, TypeError, RecursionError):
+            return None
+        if (
+            type(payload) is not dict
+            or set(payload) != {"schema_version", "input_sha256", "label", "evidence_refs"}
+            or payload["schema_version"] != "premise_assessment_v1"
+            or payload["input_sha256"] != digest
+            or type(payload["label"]) is not str
+            or payload["label"] not in {"supported", "contradicted", "insufficient_evidence"}
+            or type(payload["evidence_refs"]) is not list
+            or len(payload["evidence_refs"]) > len(binding.premises)
+        ):
+            return None
+        refs: list[tuple[str, str]] = []
+        for ref in payload["evidence_refs"]:
+            if (
+                type(ref) is not dict
+                or set(ref) != {"ordinal", "content_sha256"}
+                or type(ref["ordinal"]) is not int
+                or not 0 <= ref["ordinal"] < len(binding.premises)
+                or type(ref["content_sha256"]) is not str
+            ):
+                return None
+            ordinal = ref["ordinal"]
+            expected = sha256(binding.premises[ordinal].encode("utf-8")).hexdigest()
+            identity = (str(ordinal), expected)
+            if ref["content_sha256"] != expected or identity in refs:
+                return None
+            refs.append(identity)
+        if payload["label"] != "insufficient_evidence" and not refs:
+            return None
+        return ResearchUnitJudgment(
+            ordinal=0, label=cast(ResearchAssessmentLabel, payload["label"]),
+            evidence_refs=tuple(refs),
+        )
 
     @staticmethod
     def parse_research_assessment(
