@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from hashlib import sha256
+import json
 from typing import Any, Literal
 
 ResponsePurpose = Literal[
@@ -45,6 +46,50 @@ class ResearchAssessmentInput:
 
     answer_sha256: str
     units: tuple[ResearchProseUnit, ...] = field(repr=False)
+
+    def to_assessor_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": "research_assessment_v1",
+            "answer_sha256": self.answer_sha256,
+            "units": [
+                {
+                    "ordinal": unit.ordinal,
+                    "text": unit.text,
+                    "passages": [
+                        {"url": passage.url, "content_sha256": passage.content_sha256,
+                         "content": passage.content}
+                        for passage in unit.passages
+                    ],
+                }
+                for unit in self.units
+            ],
+        }
+
+    @property
+    def input_sha256(self) -> str:
+        encoded = json.dumps(
+            self.to_assessor_payload(), sort_keys=True,
+            separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")
+        return sha256(encoded).hexdigest()
+
+
+ResearchAssessmentLabel = Literal["supported", "contradicted", "insufficient_evidence"]
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchUnitJudgment:
+    ordinal: int
+    label: ResearchAssessmentLabel
+    evidence_refs: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchAssessmentProposal:
+    """Schema-valid model judgment, not a verified or authorized receipt."""
+
+    input_sha256: str
+    judgments: tuple[ResearchUnitJudgment, ...]
 
 
 @dataclass(slots=True)

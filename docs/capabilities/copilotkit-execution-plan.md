@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-28: KIQ-A03E2B3 structured semantic assessment proposal contract
+
+- **KCON-750, SOURCE_CANDIDATE:** Extend #1436's exact input binding with canonical response prompt construction and strict JSON verdict admission. Whole-input digest binds answer identity, ordered units and exact source bytes; reject unknown/duplicate keys, omitted/reordered/duplicate units, foreign or edited excerpt references, invalid labels and forged authority. Preserve supported/contradicted/insufficient_evidence as model-proposed judgments only, never an independent correctness receipt. No invocation or authorization added. Existing durable Ollama proof currently rejects verifier v2 abstention (run 46211749503); do not relax that gate. A governed candidate-after-generation execution path and independently labeled live evaluator acceptance are still required. Tests reuse canonical validator suite; fresh main-targeted CI pending.
+
 ### 2026-11-28: KIQ-A03E2B2 candidate-bound assessment inputs
 
 - **KCON-750, SOURCE_CANDIDATE:** Reuse the existing research paragraph coverage gate to construct immutable in-process assessment inputs: exact answer SHA-256 (including headings), ordered prose units, and exact admitted excerpt bytes and hashes for every cited URL in each unit. Reject secondary citation markers lacking a direct admitted passage. Preserve prior quotation/numeric checks and withhold the whole binding on any failure; ordinary search and chat receive no binding. Not a claim extractor, entailment verdict, independent fetch receipt, persisted evidence, or authorization to invoke another model. No new service, model invocation, policy permission or storage. Existing validator suite covers answer and passage mutation, cross-source association and rejected-output isolation. Depends on #1432; fresh main-targeted CI and actual evaluator acceptance pending.

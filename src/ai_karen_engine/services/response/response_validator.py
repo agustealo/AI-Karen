@@ -1,13 +1,17 @@
 """Generic response validator for LLM completions."""
 
 import re
+import json
 from urllib.parse import urlsplit
 import logging
 from dataclasses import dataclass
-from typing import Optional, List, Any
+from typing import Optional, List, Any, cast
 from hashlib import sha256
 
-from .response_contracts import ResearchAssessmentInput, ResearchPassage, ResearchProseUnit
+from .response_contracts import (
+    ResearchAssessmentInput, ResearchAssessmentLabel, ResearchAssessmentProposal,
+    ResearchPassage, ResearchProseUnit, ResearchUnitJudgment,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,8 +129,84 @@ def citation_url_identity(value: Any) -> Optional[str]:
     return parsed.scheme + value[value.index(":"):]
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate_assessment_key")
+        result[key] = value
+    return result
+
+
 class ResponseValidator:
     """Validates LLM responses against generic quality and format contracts."""
+
+    @staticmethod
+    def parse_research_assessment(
+        raw: str, binding: ResearchAssessmentInput,
+    ) -> ResearchAssessmentProposal | None:
+        """Admit only a complete, exact-input-bound judgment proposal.
+
+        Structural validity is not semantic accuracy. The caller must
+        separately establish execution authorization, observed model identity,
+        and evaluator quality before using any proposal as evidence.
+        """
+        if (
+            not isinstance(raw, str) or not raw or len(raw) > 65536
+            or not isinstance(binding, ResearchAssessmentInput)
+            or not binding.units
+        ):
+            return None
+        try:
+            payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+        except (ValueError, TypeError, RecursionError):
+            return None
+        if (
+            type(payload) is not dict
+            or set(payload) != {"schema_version", "input_sha256", "judgments"}
+            or payload["schema_version"] != "research_assessment_v1"
+            or payload["input_sha256"] != binding.input_sha256
+            or type(payload["judgments"]) is not list
+            or len(payload["judgments"]) != len(binding.units)
+        ):
+            return None
+        judgments: list[ResearchUnitJudgment] = []
+        for unit, row in zip(binding.units, payload["judgments"]):
+            if (
+                type(row) is not dict
+                or set(row) != {"ordinal", "label", "evidence_refs"}
+                or type(row["ordinal"]) is not int
+                or row["ordinal"] != unit.ordinal
+                or type(row["label"]) is not str
+                or row["label"] not in {"supported", "contradicted", "insufficient_evidence"}
+                or type(row["evidence_refs"]) is not list
+            ):
+                return None
+            allowed = {(p.url, p.content_sha256) for p in unit.passages}
+            refs: list[tuple[str, str]] = []
+            if len(row["evidence_refs"]) > len(allowed):
+                return None
+            for ref in row["evidence_refs"]:
+                if (
+                    type(ref) is not dict or set(ref) != {"url", "content_sha256"}
+                    or type(ref["url"]) is not str
+                    or type(ref["content_sha256"]) is not str
+                ):
+                    return None
+                identity = (ref["url"], ref["content_sha256"])
+                if identity not in allowed or identity in refs:
+                    return None
+                refs.append(identity)
+            if row["label"] != "insufficient_evidence" and not refs:
+                return None
+            judgments.append(ResearchUnitJudgment(
+                ordinal=unit.ordinal, label=cast(ResearchAssessmentLabel, row["label"]),
+                evidence_refs=tuple(refs),
+            ))
+        return ResearchAssessmentProposal(
+            input_sha256=binding.input_sha256, judgments=tuple(judgments),
+        )
+
 
     def validate(self, text: str, contract: Any) -> ValidationResult:
         """
