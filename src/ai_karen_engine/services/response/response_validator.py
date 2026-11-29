@@ -33,6 +33,28 @@ DEBUG_PREFIX_PATTERNS = [
 # lowercase-only scanner could miss a second, unauthorized link.
 _HTTP_CITATION = re.compile(r"https?://[^\s)\]>]+", re.IGNORECASE)
 
+# Narrow, explicit inline quotation followed by a bare parenthesized URL.
+# This is not a general Markdown quotation parser or semantic verifier.
+_ADJACENT_QUOTATION = re.compile(
+    r'(?:"(?P<straight>[^"\r\n]+)"|“(?P<curly>[^”\r\n]+)”)[ \t]*'
+    r'\((?P<url>https?://[^\s)\]>]+)\)',
+    re.IGNORECASE,
+)
+
+# Exact signed integer/decimal/grouped-number or percentage literals. Exclude
+# word, date-range, URL-path and numeric-fragment boundaries. This deliberately
+# does not parse units, arithmetic, spelled-out numbers or date formats.
+_NUMERIC_LITERAL = (
+    r"(?<![\w.,+\-−–—/:])"
+    r"[+\-−]?[0-9]+(?:[.,][0-9]+)*(?:[ \t]*%)?"
+    r"(?![\w%+\-−–—/:]|[.,][0-9])"
+)
+_SOURCE_NUMBER = re.compile(_NUMERIC_LITERAL)
+_ADJACENT_NUMBER = re.compile(
+    rf"(?P<number>{_NUMERIC_LITERAL})[ \t]+\((?P<url>https?://[^\s)\]>]+)\)",
+    re.IGNORECASE,
+)
+
 
 def citation_url_identity(value: Any) -> Optional[str]:
     """Return exact fetched URL identity, normalizing only scheme case.
@@ -79,6 +101,24 @@ class ResponseValidator:
         # Citation URLs must be backed by authorized tool evidence.
         if getattr(contract, "purpose", None) == "tool_synthesis" and getattr(contract, "requires_live_data", False):
             allowed: set[str] = set()
+            check_correspondence = getattr(contract, "intent", None) == "search.general"
+            passages: dict[str, list[str]] = {}
+            tool_results = getattr(contract, "tool_results", [])
+            if check_correspondence and isinstance(tool_results, list):
+                # The runtime supplies a flat sources list of admitted excerpts.
+                # Do not use arbitrary nested metadata as passage authority.
+                for result in tool_results:
+                    records = result.get("sources") if isinstance(result, dict) else None
+                    if not isinstance(records, list):
+                        continue
+                    for record in records:
+                        if not isinstance(record, dict) or record.get("evidence_level") != "fetched_page":
+                            continue
+                        identity = citation_url_identity(record.get("url"))
+                        content = record.get("content")
+                        if identity is not None and isinstance(content, str) and content.strip():
+                            passages.setdefault(identity, []).append(" ".join(content.split()))
+
             def collect(value: Any) -> None:
                 if isinstance(value, dict):
                     # Discovery links are not fetched evidence and cannot
@@ -100,12 +140,13 @@ class ResponseValidator:
                 elif isinstance(value, list):
                     for item in value:
                         collect(item)
-            collect(getattr(contract, "tool_results", []))
+            collect(tool_results)
             if not allowed:
                 return ValidationResult(valid=False, reason="missing_authorized_source_evidence")
             cited = _HTTP_CITATION.findall(text)
             if not cited:
                 return ValidationResult(valid=False, reason="missing_evidence_citation")
+            citation_identities: dict[str, str] = {}
             for url in cited:
                 # Prefer the exact URL. Only sentence punctuation may be
                 # removed, and only when the resulting URL is authorized.
@@ -115,8 +156,42 @@ class ResponseValidator:
                 if identity is None or identity not in allowed:
                     return ValidationResult(valid=False, reason="unverified_citation_url")
                 verified_citations[identity] = None
+                citation_identities[url] = identity
                 if len(verified_citations) > 50:
                     return ValidationResult(valid=False, reason="citation_limit_exceeded")
+
+            if check_correspondence:
+                for match in _ADJACENT_QUOTATION.finditer(text):
+                    quote = " ".join((match["straight"] or match["curly"]).split())
+                    # Whitespace may differ after extraction, but case, words,
+                    # punctuation and token boundaries must remain intact.
+                    # Never assemble a quotation across separate excerpts.
+                    if not quote:
+                        return ValidationResult(valid=False, reason="unverified_source_quotation")
+                    pattern = re.escape(quote)
+                    if re.match(r"\w", quote[0]):
+                        pattern = r"(?<!\w)" + pattern
+                    if re.match(r"\w", quote[-1]):
+                        pattern += r"(?!\w)"
+                    identity = citation_identities.get(match["url"], "")
+                    if not any(re.search(pattern, passage) for passage in passages.get(identity, ())):
+                        return ValidationResult(valid=False, reason="unverified_source_quotation")
+
+                # Only inspect explicit terminal numeric literals directly
+                # followed by a parenthesized source citation. Numeric presence
+                # is necessary for this format, not proof of meaning or units.
+                numeric_by_source: dict[str, set[str]] = {}
+                for match in _ADJACENT_NUMBER.finditer(text):
+                    identity = citation_identities.get(match["url"], "")
+                    if identity not in numeric_by_source:
+                        numeric_by_source[identity] = {
+                            token.group().replace(" ", "").replace("\t", "")
+                            for passage in passages.get(identity, ())
+                            for token in _SOURCE_NUMBER.finditer(_HTTP_CITATION.sub(" ", passage))
+                        }
+                    literal = match["number"].replace(" ", "").replace("\t", "")
+                    if literal not in numeric_by_source[identity]:
+                        return ValidationResult(valid=False, reason="unverified_source_number")
 
         # 1. Check for debug/provider prefixes
         if getattr(contract, "disallow_debug_prefixes", True):
