@@ -525,3 +525,56 @@ async def test_invalid_retry_identity_never_opens_transaction(monkeypatch, ident
             tenant_id=TENANT, user_id=OWNER, conversation_id=THREAD,
             submission_id=identity, submitted_text="retained", attachment_references=refs,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, 1, 2])
+async def test_exact_completed_response_lock_rejects_ambiguous_targets(count):
+    message_id = str(uuid.uuid4())
+    rows = [
+        {
+            "execution_id": str(uuid.uuid4()),
+            "request_id": "request",
+            "assistant_message_digest": "a" * 64,
+        }
+        for _ in range(count)
+    ]
+
+    class ScopedSession:
+        async def execute(self, statement, parameters):
+            sql = str(statement)
+            assert "FOR UPDATE OF r" in sql
+            assert "LIMIT 2" in sql
+            assert "r.assistant_message_id = CAST(:message AS uuid)" in sql
+            assert "r.tenant_id = CAST(:tenant AS uuid)" in sql
+            assert "r.user_id = CAST(:owner AS uuid)" in sql
+            assert "r.conversation_id = CAST(:conversation AS uuid)" in sql
+            assert "r.status = 'completed'" in sql
+            assert "r.terminal_at IS NOT NULL" in sql
+            assert "JOIN messages u" in sql and "JOIN messages a" in sql
+            assert parameters == {
+                "tenant": TENANT, "owner": OWNER,
+                "conversation": THREAD, "message": message_id,
+            }
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: rows))
+
+    result = await repository.SqlChatRunRepository().lock_exact_completed_response(
+        tenant_id=TENANT, user_id=OWNER, conversation_id=THREAD,
+        assistant_message_id=message_id, db_session=ScopedSession(),
+    )
+    assert result == (
+        (rows[0]["execution_id"], "request", "a" * 64) if count == 1 else None
+    )
+
+
+@pytest.mark.asyncio
+async def test_exact_completed_response_invalid_identity_never_executes_sql():
+    class Unreachable:
+        async def execute(self, *args):
+            raise AssertionError("invalid identity reached SQL")
+
+    with pytest.raises(ValueError):
+        await repository.SqlChatRunRepository().lock_exact_completed_response(
+            tenant_id=TENANT, user_id=OWNER, conversation_id=THREAD,
+            assistant_message_id="not-a-uuid", db_session=Unreachable(),
+        )

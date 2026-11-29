@@ -1021,6 +1021,50 @@ class SqlChatRunRepository:
                 for row in rows
             }
 
+    async def lock_exact_completed_response(
+        self, *, tenant_id: str, user_id: str, conversation_id: str,
+        assistant_message_id: str, db_session: AsyncSession,
+    ) -> tuple[str, str, str] | None:
+        """Lock one unambiguous run in the caller's owner-scoped transaction.
+
+        Returns execution ID, request ID and saved digest, not authorization
+        to mutate. The caller must subsequently lock the conversation and
+        transcript pair and revalidate their identity and canonical digest.
+        Unlike history replay, this lookup has no transcript page limit.
+        """
+        scope = {
+            "tenant": _uuid(tenant_id),
+            "owner": _uuid(user_id),
+            "conversation": _uuid(conversation_id),
+            "message": _uuid(assistant_message_id),
+        }
+        result = await db_session.execute(
+            text(f"""
+                SELECT r.execution_id::text AS execution_id,
+                       r.request_id, r.assistant_message_digest
+                FROM public.runtime_chat_runs r
+                WHERE r.tenant_id = CAST(:tenant AS uuid)
+                  AND r.user_id = CAST(:owner AS uuid)
+                  AND r.conversation_id = CAST(:conversation AS uuid)
+                  AND r.assistant_message_id = CAST(:message AS uuid)
+                  AND r.status = 'completed'
+                  AND r.terminal_at IS NOT NULL
+                  AND {_COMMITTED_TRANSCRIPT_EXISTS}
+                ORDER BY r.execution_id
+                LIMIT 2
+                FOR UPDATE OF r
+            """),
+            scope,
+        )
+        rows = result.mappings().all()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        return (
+            str(row["execution_id"]), str(row["request_id"]),
+            str(row["assistant_message_digest"]),
+        )
+
     async def completed(self, lease: ChatRunLease) -> bool:
         """Check terminal status while upstream finishes post-commit telemetry."""
         async with async_transaction_scope(
