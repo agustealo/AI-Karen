@@ -51,6 +51,23 @@ function sameTarget(a: FeedbackTarget, b: FeedbackTarget): boolean {
   return a.conversation_id === b.conversation_id && a.assistant_message_id === b.assistant_message_id;
 }
 
+const capabilitySchema = z.object({
+  schema_version: z.literal(1),
+  mutation_enabled: z.boolean(),
+}).strict();
+
+/** An authenticated feature hint, not a grant of response-specific access. */
+export async function readFeedbackCapability(
+  scope: ApiPrincipalScope, signal: AbortSignal,
+): Promise<boolean> {
+  assertActive(scope, signal);
+  const raw = await apiClient.readResponseFeedbackCapabilities(scope, signal);
+  assertActive(scope, signal);
+  const parsed = capabilitySchema.safeParse(raw);
+  if (!parsed.success) throw new FeedbackProtocolError("Feedback capability was not verified.");
+  return parsed.data.mutation_enabled;
+}
+
 /** No local state or receipt replay is used to infer the current rating. */
 export async function readFeedback(
   target: FeedbackTarget, scope: ApiPrincipalScope, signal: AbortSignal,

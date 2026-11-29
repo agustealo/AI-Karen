@@ -966,6 +966,19 @@ class ApiClient {
     return this.request<T>(endpoint, {}, false, 'json', principalScope);
   }
 
+  /** Global feedback feature hint, never authorization for an individual response. */
+  async readResponseFeedbackCapabilities(
+    principalScope: ApiPrincipalScope, signal: AbortSignal,
+  ): Promise<unknown> {
+    if (!this.isBrowser() || !principalScope || !signal) {
+      throw new Error('Authenticated feedback capability request required');
+    }
+    return this.request<unknown>(
+      '/api/chat/ag-ui/feedback/capabilities',
+      { method: 'GET', signal }, false, 'json', principalScope, true, 4096,
+    );
+  }
+
   /** Feedback readback: explicit principal, bounded response, no automatic replay. */
   async readResponseFeedback(
     conversationId: string, assistantMessageId: string,

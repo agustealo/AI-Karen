@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import apiClient, { isCurrentApiPrincipalScope } from "@/lib/api";
-import { readFeedback, submitFeedback } from "./response-feedback-api";
+import { readFeedback, submitFeedback, readFeedbackCapability } from "./response-feedback-api";
 
 vi.mock("@/lib/api", () => ({
-  default: { readResponseFeedback: vi.fn(), post: vi.fn() },
+  default: { readResponseFeedback: vi.fn(), readResponseFeedbackCapabilities: vi.fn(), post: vi.fn() },
   isCurrentApiPrincipalScope: vi.fn(),
 }));
 
@@ -93,5 +93,46 @@ describe("response feedback API contract", () => {
       return state;
     });
     await expect(readFeedback(target, scope, controller.signal)).rejects.toThrow("scope changed");
+  });
+});
+
+
+describe("authenticated feedback feature discovery", () => {
+  it.each([true, false])("returns strict backend eligibility %s", async enabled => {
+    const signal = new AbortController().signal;
+    vi.mocked(apiClient.readResponseFeedbackCapabilities).mockResolvedValue({
+      schema_version: 1, mutation_enabled: enabled,
+    });
+    await expect(readFeedbackCapability(scope, signal)).resolves.toBe(enabled);
+    expect(apiClient.readResponseFeedbackCapabilities).toHaveBeenCalledExactlyOnceWith(scope, signal);
+    expect(apiClient.post).not.toHaveBeenCalled();
+  });
+  it.each([
+    { schema_version: 2, mutation_enabled: true },
+    { schema_version: 1, mutation_enabled: "true" },
+    { schema_version: 1 },
+    { schema_version: 1, mutation_enabled: true, permission: "admin" },
+    null,
+  ])("rejects invalid capability %j", async raw => {
+    vi.mocked(apiClient.readResponseFeedbackCapabilities).mockResolvedValue(raw);
+    await expect(readFeedbackCapability(scope, new AbortController().signal)).rejects.toThrow("not verified");
+  });
+  it("rejects a late capability after principal change", async () => {
+    vi.mocked(apiClient.readResponseFeedbackCapabilities).mockImplementation(async () => {
+      vi.mocked(isCurrentApiPrincipalScope).mockReturnValue(false);
+      return { schema_version: 1, mutation_enabled: true };
+    });
+    await expect(readFeedbackCapability(scope, new AbortController().signal)).rejects.toThrow("scope changed");
+  });
+  it("rejects aborted discovery before dispatch", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(readFeedbackCapability(scope, controller.signal)).rejects.toThrow("scope changed");
+    expect(apiClient.readResponseFeedbackCapabilities).not.toHaveBeenCalled();
+  });
+  it("propagates denied or unavailable discovery without retry", async () => {
+    vi.mocked(apiClient.readResponseFeedbackCapabilities).mockRejectedValue(new Error("unavailable"));
+    await expect(readFeedbackCapability(scope, new AbortController().signal)).rejects.toThrow("unavailable");
+    expect(apiClient.readResponseFeedbackCapabilities).toHaveBeenCalledTimes(1);
   });
 });
