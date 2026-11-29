@@ -383,7 +383,12 @@ export function KarenCopilotUserMessage(
       >
         {speaker}
       </p>
-      <CopilotChatUserMessage {...props} />
+      {/* Native edit/branch callbacks are not a Karen conversation mutation
+          contract. Keep the saved message immutable until one is verified. */}
+      <CopilotChatUserMessage {...props}
+        onEditMessage={undefined} editButton={undefined}
+        onSwitchToBranch={undefined} branchNavigation={undefined}
+        branchIndex={undefined} numberOfBranches={undefined} />
     </div>
   );
 }
@@ -601,7 +606,15 @@ export function KarenCopilotAssistantMessage(
       >
         Karen
       </p>
-      <CopilotChatAssistantMessage {...props} toolCallsView={KarenCopilotResponseContent} additionalToolbarItems={<>
+      {/* Native optional buttons render when a callback OR slot is supplied.
+          Neither is an authorized mutation/feedback contract. Speech stays
+          with Karen's existing authenticated preference and playback owner. */}
+      <CopilotChatAssistantMessage {...props}
+        onRegenerate={undefined} regenerateButton={undefined}
+        onThumbsUp={undefined} thumbsUpButton={undefined}
+        onThumbsDown={undefined} thumbsDownButton={undefined}
+        onReadAloud={undefined} readAloudButton={undefined}
+        toolCallsView={KarenCopilotResponseContent} additionalToolbarItems={<>
         {props.additionalToolbarItems}
         <KarenBrowserSpeechPlayback key={props.message.id} message={props.message} compact />
         {receipt && toolbarShows && <div data-testid="karen-copilot-verified-part">

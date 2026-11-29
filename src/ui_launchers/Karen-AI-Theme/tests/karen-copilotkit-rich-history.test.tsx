@@ -5,6 +5,7 @@ import type { ComponentProps } from "react";
 
 const currentAccount = vi.hoisted(() => ({ fullName: "Zeus" as string | null }));
 const attachmentRead = vi.hoisted(() => vi.fn());
+const nativeProps = vi.hoisted(() => ({ assistant: vi.fn(), user: vi.fn() }));
 vi.mock("@/lib/api", () => ({
   apiClient: { readHistoricalAttachmentText: attachmentRead },
   captureApiPrincipalScope: (tenant_id: string, user_id: string) => ({ tenant_id, user_id, revision: 1 }),
@@ -25,18 +26,24 @@ vi.mock("@/lib/useAuth", () => ({
 
 vi.mock("@copilotkit/react-core/v2", () => ({
   CopilotChatToolCallsView: () => <div data-testid="sdk-native-tool-calls" />,
-  CopilotChatAssistantMessage: ({ message, additionalToolbarItems, isRunning, isLatest, toolbarVisible, toolCallsView: ToolCallsView }: {
+  CopilotChatAssistantMessage: ({ message, additionalToolbarItems, isRunning, isLatest, toolbarVisible, toolCallsView: ToolCallsView, ...rest }: {
     message: { id: string; content: string }; additionalToolbarItems?: React.ReactNode;
     isRunning?: boolean; isLatest?: boolean; toolbarVisible?: boolean;
     toolCallsView?: React.ComponentType<{ message: { id: string; content: string } }>;
-  }) => <>
+    [key: string]: unknown;
+  }) => {
+    nativeProps.assistant(rest);
+    return <>
     <div data-testid="sdk-default-assistant">{message.content}</div>
     {ToolCallsView && <ToolCallsView message={message} />}
     {toolbarVisible !== false && message.content.trim() && !(isRunning && isLatest) &&
       <div data-testid="copilot-assistant-toolbar"><button type="button">Copy</button>{additionalToolbarItems}</div>}
-  </>,
-  CopilotChatUserMessage: ({ message }: { message: { id: string; content: string } }) =>
-    <div data-testid="sdk-default-user">{message.content}</div>,
+  </>;
+  },
+  CopilotChatUserMessage: ({ message, ...rest }: { message: { id: string; content: string }; [key: string]: unknown }) => {
+    nativeProps.user(rest);
+    return <div data-testid="sdk-default-user">{message.content}</div>;
+  },
 }));
 
 import {
@@ -53,6 +60,8 @@ import {
 
 afterEach(() => {
   cleanup();
+  nativeProps.assistant.mockClear();
+  nativeProps.user.mockClear();
   currentAccount.fullName = "Zeus";
   vi.restoreAllMocks();
 });
@@ -131,6 +140,53 @@ describe("KCON-140: native CopilotKit speaker attribution", () => {
   it("retains SDK slot statics rather than replacing native toolbars or branch semantics", () => {
     expect(KarenCopilotUserSlot).toBe(KarenCopilotUserMessage);
     expect(KarenCopilotAssistantSlot).toBe(KarenCopilotAssistantMessage);
+  });
+});
+
+describe("KUX-04: explicit native action boundary", () => {
+  it("does not forward ungoverned native regeneration, feedback or duplicate speech controls", () => {
+    const callback = vi.fn();
+    const slot = () => <button type="button" onClick={callback}>Ungoverned action</button>;
+    const supplied = {
+      onRegenerate: callback, regenerateButton: slot,
+      onThumbsUp: callback, thumbsUpButton: slot,
+      onThumbsDown: callback, thumbsDownButton: slot,
+      onReadAloud: callback, readAloudButton: slot,
+    };
+    render(
+      <KarenVerifiedHistoryProvider parts={parseKarenVerifiedHistory([receiptEvent], messages)}>
+        <KarenCopilotAssistantMessage {...({
+          message: { id: "assistant-1", role: "assistant", content: "Immutable saved answer" },
+          ...supplied,
+        } as unknown as ComponentProps<typeof CopilotChatAssistantMessage>)} />
+      </KarenVerifiedHistoryProvider>,
+    );
+    const forwarded = nativeProps.assistant.mock.calls.at(-1)?.[0];
+    expect(forwarded).toBeDefined();
+    for (const key of Object.keys(supplied)) expect(forwarded[key]).toBeUndefined();
+    expect(screen.getByTestId("sdk-default-assistant").textContent).toBe("Immutable saved answer");
+    expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Read Karen's reply aloud" })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Response details" })).toBeTruthy();
+    expect(callback).not.toHaveBeenCalled();
+  });
+
+  it("does not forward native edit or invented branch navigation for an existing user message", () => {
+    const callback = vi.fn();
+    const slot = () => <button type="button" onClick={callback}>Ungoverned edit</button>;
+    const supplied = {
+      onEditMessage: callback, editButton: slot, onSwitchToBranch: callback,
+      branchNavigation: slot, branchIndex: 0, numberOfBranches: 3,
+    };
+    render(<KarenCopilotUserMessage {...({
+      message: { id: "user-1", role: "user", content: "Immutable saved question" },
+      ...supplied,
+    } as unknown as ComponentProps<typeof CopilotChatUserMessage>)} />);
+    const forwarded = nativeProps.user.mock.calls.at(-1)?.[0];
+    expect(forwarded).toBeDefined();
+    for (const key of Object.keys(supplied)) expect(forwarded[key]).toBeUndefined();
+    expect(screen.getByTestId("sdk-default-user").textContent).toBe("Immutable saved question");
+    expect(callback).not.toHaveBeenCalled();
   });
 });
 
