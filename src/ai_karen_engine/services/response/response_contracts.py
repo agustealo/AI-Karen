@@ -180,6 +180,38 @@ class PremiseAssessmentInput:
         }
 
 
+    def assessor_response_schema(self) -> dict[str, Any]:
+        """Host-owned JSON constraint; the validator remains authoritative."""
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["schema_version", "input_sha256", "label", "evidence_refs"],
+            "properties": {
+                "schema_version": {"type": "string", "enum": ["premise_assessment_v1"]},
+                "input_sha256": {"type": "string", "enum": [self.input_sha256]},
+                "label": {"type": "string", "enum": [
+                    "supported", "contradicted", "insufficient_evidence",
+                ]},
+                "evidence_refs": {
+                    "type": "array",
+                    "maxItems": len(self.premises),
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["ordinal", "content_sha256"],
+                        "properties": {
+                            "ordinal": {"type": "integer", "enum": list(range(len(self.premises)))},
+                            "content_sha256": {"type": "string", "enum": [
+                                sha256(premise.encode("utf-8")).hexdigest()
+                                for premise in self.premises
+                            ]},
+                        },
+                    },
+                },
+            },
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class PremiseAssessmentProposal:
     """Exact-input-bound conditional judgment, not an execution receipt."""
