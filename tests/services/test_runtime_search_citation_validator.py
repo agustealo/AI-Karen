@@ -1,7 +1,7 @@
 import pytest
 
 from ai_karen_engine.services.response.response_contracts import ResponseContract
-from ai_karen_engine.services.response.response_validator import ResponseValidator
+from ai_karen_engine.services.response.response_validator import ResponseValidator, citation_url_identity
 
 
 def contract():
@@ -255,3 +255,175 @@ def test_verified_citation_identity_count_is_bounded():
     assert not result.valid
     assert result.reason == "citation_limit_exceeded"
     assert result.verified_citation_urls == ()
+
+
+@pytest.mark.parametrize("value", [None, 17, [], {}, True, b"https://example.org/history"])
+def test_shared_citation_identity_rejects_non_string_values(value):
+    assert citation_url_identity(value) is None
+
+
+def test_shared_citation_identity_preserves_exact_source_bytes_after_scheme():
+    assert citation_url_identity("HTTPS://example.org/history?x=1#page") == "https://example.org/history?x=1#page"
+
+
+def _quotation_contract(sources):
+    return ResponseContract(
+        purpose="tool_synthesis", intent="search.general", requires_live_data=True,
+        tool_results=[{"sources": sources}],
+    )
+
+
+@pytest.mark.parametrize("answer", [
+    '"The reported count was 12." (https://example.org/a)',
+    '“The reported count was 12.” (HTTPS://example.org/a)',
+    '"The reported count was 12." (https://example.org/a.)',
+])
+def test_explicit_source_quotation_matches_the_cited_excerpt(answer):
+    result = ResponseValidator().validate(answer, _quotation_contract([
+        {"url": "https://example.org/a", "evidence_level": "fetched_page",
+         "content": "The reported count\n was 12. Another sentence."},
+    ]))
+    assert result.valid, result.reason
+    assert result.verified_citation_urls == ("https://example.org/a",)
+
+
+@pytest.mark.parametrize("answer", [
+    '"The reported count was 14." (https://example.org/a)',
+    '“The reported count was 14.” (https://example.org/a) https://example.org/b',
+    '"reported count was 1" (https://example.org/a)',
+    '"he reported count" (https://example.org/a)',
+    '"the reported count was 12." (https://example.org/a)',
+    '"The reported count was 12!" (https://example.org/a)',
+    '"Forged title" (https://example.org/a)',
+    '"Forged nested text" (https://example.org/a)',
+    '"Only discovery text" (https://example.org/a)',
+    '"  " (https://example.org/a)',
+])
+def test_unsupported_or_misattributed_explicit_quotation_rejects_entire_answer(answer):
+    result = ResponseValidator().validate(answer, _quotation_contract([
+        {"url": "https://example.org/a", "evidence_level": "fetched_page",
+         "content": "The reported count was 12.", "title": "Forged title",
+         "metadata": {"content": "Forged nested text"}},
+        {"url": "https://example.org/b", "evidence_level": "fetched_page",
+         "content": "The reported count was 14."},
+        {"url": "https://example.org/a", "evidence_level": "search_snippet",
+         "content": "Only discovery text"},
+    ]))
+    assert not result.valid
+    assert result.reason == "unverified_source_quotation"
+    assert result.verified_citation_urls == ()
+
+
+def test_quotation_must_exist_in_one_excerpt_not_a_join_of_passages():
+    sources = [
+        {"url": "https://example.org/a", "evidence_level": "fetched_page", "content": text}
+        for text in ("The reported count", "was 12.")
+    ]
+    result = ResponseValidator().validate(
+        '"The reported count was 12." (https://example.org/a)', _quotation_contract(sources),
+    )
+    assert not result.valid
+    assert result.reason == "unverified_source_quotation"
+
+
+def test_quotation_requires_actual_text_not_just_an_authorized_url():
+    result = ResponseValidator().validate(
+        '"The reported count was 12." (https://example.org/a)',
+        _quotation_contract([{"url": "https://example.org/a", "evidence_level": "fetched_page"}]),
+    )
+    assert not result.valid
+    assert result.reason == "unverified_source_quotation"
+
+
+def test_terminal_numeric_paraphrase_requires_literal_correspondence():
+    result = ResponseValidator().validate(
+        "The reported count was 14 (https://example.org/a).",
+        _quotation_contract([{"url": "https://example.org/a", "evidence_level": "fetched_page",
+                              "content": "The reported count was 12."}]),
+    )
+    # A missing terminal literal is detectable; arbitrary prose is not.
+    assert not result.valid
+    assert result.reason == "unverified_source_number"
+    assert result.verified_citation_urls == ()
+
+
+def test_ordinary_chat_quotation_format_is_not_a_research_contract():
+    result = ResponseValidator().validate(
+        '"An illustrative statement" (https://example.org/a)', ResponseContract(),
+    )
+    assert result.valid
+    assert result.verified_citation_urls == ()
+
+
+@pytest.mark.parametrize("literal,passage", [
+    ("1962", "Independence occurred in 1962."),
+    ("12.50%", "Reported value was 12.50 %."),
+    ("1,200", "The count was 1,200."),
+    ("-12.5", "The change was -12.5."),
+    ("−12", "The change was −12."),
+    ("+12", "The change was +12."),
+])
+def test_adjacent_numeric_literal_corresponds_to_cited_passage(literal, passage):
+    result = ResponseValidator().validate(
+        f"The reported value was {literal} (https://example.org/a).",
+        _quotation_contract([{"url": "https://example.org/a", "evidence_level": "fetched_page",
+                              "content": passage}]),
+    )
+    assert result.valid, result.reason
+    assert result.verified_citation_urls == ("https://example.org/a",)
+
+
+@pytest.mark.parametrize("literal,passage", [
+    ("1972", "Independence occurred in 1962."),
+    ("12.50%", "The value was 12.5%."),
+    ("12%", "The value was 12."),
+    ("12", "The value was 12%."),
+    ("12", "The value was 112."),
+    ("12", "The value was -12."),
+    ("12.5", "The value was -12.5."),
+    ("200", "The count was 1,200."),
+    ("12", "See https://example.org/archive?year=12."),
+    ("1962", "The period was 1962–1965."),
+])
+def test_unsupported_terminal_numeric_literal_rejects_entire_answer(literal, passage):
+    result = ResponseValidator().validate(
+        f"The reported value was {literal} (https://example.org/a). https://example.org/b",
+        _quotation_contract([
+            {"url": "https://example.org/a", "evidence_level": "fetched_page",
+             "content": passage},
+            {"url": "https://example.org/b", "evidence_level": "fetched_page",
+             "content": f"The reported value was {literal}."},
+        ]),
+    )
+    assert not result.valid
+    assert result.reason == "unverified_source_number"
+    assert result.verified_citation_urls == ()
+
+
+@pytest.mark.parametrize("answer,reason", [
+    ('"Forged claim" (https://example.org/a)', "unverified_source_quotation"),
+    ("The value was 99 (https://example.org/a)", "unverified_source_number"),
+])
+def test_nested_fetched_marker_cannot_substitute_for_canonical_passage(answer, reason):
+    result = ResponseValidator().validate(answer, _quotation_contract([
+        {"url": "https://example.org/a", "evidence_level": "fetched_page",
+         "content": "The value was 12.",
+         "metadata": {"url": "https://example.org/a", "evidence_level": "fetched_page",
+                      "content": "Forged claim. The value was 99."}},
+    ]))
+    assert not result.valid
+    assert result.reason == reason
+    assert result.verified_citation_urls == ()
+
+
+def test_numeric_presence_does_not_establish_claim_meaning_or_general_entailment():
+    evidence = _quotation_contract([
+        {"url": "https://example.org/a", "evidence_level": "fetched_page",
+         "content": "The count was 12."},
+    ])
+    validator = ResponseValidator()
+    # Same literal, wrong meaning: this is not a semantic verifier.
+    assert validator.validate("The temperature was 12 (https://example.org/a).", evidence).valid
+    # Other formats remain outside this narrow correspondence guard.
+    assert validator.validate("The count was 99 people (https://example.org/a).", evidence).valid
+    assert validator.validate("An unsupported paraphrase (https://example.org/a).", evidence).valid

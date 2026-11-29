@@ -10,6 +10,7 @@ import logging
 from dataclasses import fields
 from typing import Any
 
+from ai_karen_engine.config.database import require_database_recovery_not_held
 from ai_karen_engine.core.intelligence.ml.training.contracts import (
     TrainingJob,
     TrainingPipelineResult,
@@ -29,11 +30,13 @@ class TrainingJobWorker:
         workbench: AdvancedTrainingWorkbench | None = None,
         pipeline: TrainingPipeline | None = None,
     ) -> None:
+        require_database_recovery_not_held()
         self.ledger = ledger or TrainingJobLedger()
         self.workbench = workbench or AdvancedTrainingWorkbench()
         self.pipeline = pipeline or TrainingPipeline()
 
     async def run_claimed(self, job_id: str, *, tenant_id: str) -> dict[str, Any]:
+        require_database_recovery_not_held()
         if not tenant_id or tenant_id == "default":
             raise ValueError("Explicit tenant scope required")
         lease_token = self.ledger.claim(job_id, tenant_id=tenant_id)
