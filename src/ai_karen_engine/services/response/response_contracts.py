@@ -138,6 +138,48 @@ class PremiseAssessmentInput:
         return sha256(encoded).hexdigest()
 
 
+    def to_response_schema(self) -> dict[str, Any]:
+        """Constrain generation to this input; the validator remains authoritative."""
+        references = [
+            {
+                "type": "object",
+                "properties": {
+                    "ordinal": {"type": "integer", "const": ordinal},
+                    "content_sha256": {
+                        "type": "string",
+                        "const": sha256(premise.encode("utf-8")).hexdigest(),
+                    },
+                },
+                "required": ["ordinal", "content_sha256"],
+                "additionalProperties": False,
+            }
+            for ordinal, premise in enumerate(self.premises)
+        ]
+        return {
+            "type": "object",
+            "properties": {
+                "schema_version": {"type": "string", "const": "premise_assessment_v1"},
+                "input_sha256": {"type": "string", "const": self.input_sha256},
+                "label": {
+                    "type": "string",
+                    "enum": ["supported", "contradicted", "insufficient_evidence"],
+                },
+                "evidence_refs": {
+                    "type": "array",
+                    "items": references[0] if len(references) == 1 else {"anyOf": references},
+                    "maxItems": len(references),
+                    "uniqueItems": True,
+                },
+            },
+            "required": ["schema_version", "input_sha256", "label", "evidence_refs"],
+            "additionalProperties": False,
+            "allOf": [{
+                "if": {"properties": {"label": {"enum": ["supported", "contradicted"]}}},
+                "then": {"properties": {"evidence_refs": {"minItems": 1}}},
+            }],
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class PremiseAssessmentProposal:
     """Exact-input-bound conditional judgment, not an execution receipt."""
