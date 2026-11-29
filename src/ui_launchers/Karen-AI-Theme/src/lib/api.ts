@@ -966,6 +966,22 @@ class ApiClient {
     return this.request<T>(endpoint, {}, false, 'json', principalScope);
   }
 
+  /** Feedback readback: explicit principal, bounded response, no automatic replay. */
+  async readResponseFeedback(
+    conversationId: string, assistantMessageId: string,
+    principalScope: ApiPrincipalScope, signal: AbortSignal,
+  ): Promise<unknown> {
+    const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+    if (!this.isBrowser() || !principalScope || !signal ||
+        !uuid.test(conversationId) || !uuid.test(assistantMessageId)) {
+      throw new Error('Invalid response feedback request');
+    }
+    return this.request<unknown>(
+      '/api/chat/ag-ui/feedback/' + conversationId + '/' + assistantMessageId,
+      { method: 'GET', signal }, false, 'json', principalScope, true, 4096,
+    );
+  }
+
   /** Explicit private read: no refresh/retry/fallback, and fence the original principal. */
   async readHistoricalAttachmentText(
     threadId: string, messageId: string, ordinal: number,
