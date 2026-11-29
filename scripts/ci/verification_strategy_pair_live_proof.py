@@ -240,10 +240,18 @@ async def run_pair(
     )
     observed: list[MeasuredPath] = []
 
-    for action, stream in (
-        ("respond_direct", False),
-        ("verify_then_respond", False),
-        ("verify_then_respond", True),
+    # Synthetic labeled inputs isolate assessor quality from candidate generation.
+    # They are never delivered, persisted, or counted as generated candidates.
+    calibration_cases = (
+        ("direct_support", "All A are B. X is A.", "X is B.", "supported"),
+        ("explicit_conflict", "X is B.", "X is not B.", "contradicted"),
+        ("missing_information", "X is A.", "X is B.", "insufficient_evidence"),
+    )
+    for action, stream, calibration in (
+        *(("verify_then_respond", False, case) for case in calibration_cases),
+        ("respond_direct", False, None),
+        ("verify_then_respond", False, None),
+        ("verify_then_respond", True, None),
     ):
         context = ChatExecutionContext(
             user_id=user_id,
@@ -288,7 +296,7 @@ async def run_pair(
             token_budget=4096,
         )
         request = ChatExecutionRequest(
-            messages=[{"role": "user", "content": statement}],
+            messages=[{"role": "user", "content": calibration[1] if calibration else statement}],
             context=context,
             preferred_provider=provider,
             preferred_model=model,
@@ -302,6 +310,32 @@ async def run_pair(
         enforcer.bind_chat_model_policy(context=context, decision=policy)
         context.bind_runtime_model_authority(plan, meter)
         meter.start()
+        if calibration is not None:
+            from ai_karen_engine.core.expression.contracts import ExpressionResult
+            from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+            case_id, premise, candidate_text, expected = calibration
+            # This fixture is input data only, not a provider execution receipt.
+            candidate = ExpressionResult(
+                task_id=f"fixture_{context.correlation_id}", text=candidate_text,
+                provider=provider, model=model, engine_id="fixture",
+                engine_mode="fixture", runtime_engine=None, response_source="fixture",
+                attempts=[], skipped=[], latency_ms=0.0,
+            )
+            binding = PremiseAssessmentInput(candidate_text, (premise,))
+            # Use the canonical authorized assessor; only its real call is charged.
+            proposal = await runtime._assess_premise_candidate(
+                request, decision, plan, meter, candidate, binding,
+            )
+            actual = proposal.label if proposal is not None else "unavailable"
+            print(json.dumps({"semantic_calibration": {
+                "case_id": case_id, "expected": expected, "actual": actual,
+                "model_calls": meter.model_calls,
+                "matches": actual == expected and meter.model_calls == 1,
+                "scope": "synthetic_candidate_live_assessor_observation",
+            }}, sort_keys=True), file=sys.stderr)
+            # Calibration observations never substitute for the existing pair gate.
+            continue
         started = time.perf_counter()
         if action == "respond_direct":
             text, metadata = await runtime._run_simple(
