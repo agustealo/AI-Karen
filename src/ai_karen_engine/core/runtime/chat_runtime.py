@@ -6540,6 +6540,8 @@ class ChatRuntime:
         )
         meta["premise_assessment_status"] = proposal.label if proposal else "unavailable"
         if proposal is not None and proposal.label == "supported":
+            meta["premise_assessment_candidate_sha256"] = binding.answer_sha256
+            meta["premise_assessment_input_sha256"] = binding.input_sha256
             return text, meta
 
         # Never persist or deliver a rejected candidate as an assessed answer.
@@ -8535,6 +8537,43 @@ class ChatRuntime:
             "ope_eligible": False,
         }
 
+    @staticmethod
+    def _inspect_premise_assessment_delivery(
+        decision, provider_meta, *, text, success, transcript_status,
+    ) -> Optional[Dict[str, Any]]:
+        """Observe a bound delivery; do not claim independent verification."""
+        if not ChatRuntime._requires_candidate_assessment(decision):
+            return None
+        if (
+            not success
+            or transcript_status not in {"persisted", "already_persisted"}
+            or provider_meta.get("premise_assessment_status") != "supported"
+            or provider_meta.get("degraded_mode") is not False
+            or provider_meta.get("fallback_level") != 0
+            or not isinstance(text, str) or not text.strip()
+            or not decision.policy_decision_id
+        ):
+            return None
+        candidate_digest = provider_meta.get("premise_assessment_candidate_sha256")
+        input_digest = provider_meta.get("premise_assessment_input_sha256")
+        if (
+            candidate_digest != hashlib.sha256(text.encode("utf-8")).hexdigest()
+            or not isinstance(input_digest, str)
+            or len(input_digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in input_digest)
+        ):
+            return None
+        return {
+            "schema_version": "premise_assessment_delivery_v1",
+            "policy_decision_id": decision.policy_decision_id,
+            "candidate_sha256": candidate_digest,
+            "input_sha256": input_digest,
+            "assessment_status": "supported",
+            "transcript_durable": True,
+            "independent_verification_proven": False,
+            "assessment_execution_receipt_proven": False,
+        }
+
     async def _record_execution_outcome(
         self,
         trajectory_id: Optional[str],
@@ -8596,6 +8635,11 @@ class ChatRuntime:
             observed_model_calls=observed_model_calls,
             correlation_id=get_correlation_context().correlation_id,
         )
+        # Record delivery binding separately from model-execution proof.
+        assessment_delivery = self._inspect_premise_assessment_delivery(
+            decision, provider_meta or {}, text=text, success=success,
+            transcript_status=transcript_status,
+        )
         # Link observed execution to the original persisted *strategy*
         # decision, but only when the selected execution's typed provider
         # and durable-transcript evidence passed inspection. A planned
@@ -8649,6 +8693,10 @@ class ChatRuntime:
                 **(
                     {"selected_strategy_execution": observed_strategy}
                     if observed_strategy is not None else {}
+                ),
+                **(
+                    {"premise_assessment_delivery": assessment_delivery}
+                    if assessment_delivery is not None else {}
                 ),
                 # Operational learning derives from this append-only outcome
                 # evidence, not transient process-local counters. Attribution
