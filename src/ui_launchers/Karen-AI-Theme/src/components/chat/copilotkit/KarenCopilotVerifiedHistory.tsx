@@ -7,6 +7,7 @@
  */
 import {
   CopilotChatAssistantMessage,
+  CopilotChatToolCallsView,
   CopilotChatUserMessage,
 } from "@copilotkit/react-core/v2";
 import { useAuth } from "@/lib/useAuth";
@@ -25,6 +26,7 @@ import {
 } from "@/components/chat/KarenPresentationRegistry";
 import { KarenSafePresentation } from "@/components/chat/KarenSafePresentation";
 import {
+  KarenExecutionNotice,
   KarenResponseIntegrity,
   KarenRestoredExecutionReceipt,
 } from "@/components/chat/KarenVerifiedReceipts";
@@ -535,22 +537,28 @@ function HistoricalAttachments({ count, messageId }: { count: number; messageId:
   );
 }
 
-export function KarenCopilotAssistantMessage(
-  props: ComponentProps<typeof CopilotChatAssistantMessage>,
-) {
+/**
+ * Pinned SDK toolCallsView is rendered after native Markdown/tool calls and
+ * before its toolbar. Keep the native tool renderer and add only the already
+ * validated response parts; no new message store or execution path.
+ */
+function KarenCopilotResponseContent(props: ComponentProps<typeof CopilotChatToolCallsView>) {
   const parts = useContext(VerifiedHistoryContext).get(props.message.id) || [];
+  const receiptPart = parts.find(part => part.type === "receipt");
+  const receipt = receiptPart?.type === "receipt" ? receiptPart.value : null;
+  // Stable order within each group; never render empty agent-step wrappers.
+  // Agent steps remain owned by the response context rail.
+  const indexed = parts.map((part, index) => ({ part, index }));
+  const orderedParts = [
+    ...indexed.filter(({ part }) => part.type === "presentation" ||
+      part.type === "attachment_history" || part.type === "plugin_management"),
+    ...indexed.filter(({ part }) => part.type === "citations"),
+    ...indexed.filter(({ part }) => part.type === "integrity"),
+  ];
   return (
-    <div data-testid="karen-copilot-assistant-message" className="min-w-0">
-      <p
-        data-testid="karen-copilot-assistant-speaker"
-        aria-label="Assistant: Karen"
-        className="mb-1 px-1 text-left text-xs font-semibold text-muted-foreground"
-      >
-        Karen
-      </p>
-      <CopilotChatAssistantMessage {...props} />
-      <KarenBrowserSpeechPlayback message={props.message} />
-      {parts.map((part, index) => (
+    <>
+      <CopilotChatToolCallsView {...props} />
+      {orderedParts.map(({ part, index }) => (
         <div key={index} data-testid="karen-copilot-verified-part">
           {part.type === "presentation" &&
             <KarenSafePresentation data={part.value} />}
@@ -567,14 +575,47 @@ export function KarenCopilotAssistantMessage(
             </section>}
           {part.type === "attachment_history" &&
             <HistoricalAttachments count={part.value.attachment_count} messageId={props.message.id} />}
-          {part.type === "receipt" &&
-            <KarenRestoredExecutionReceipt data={part.value} />}
           {part.type === "integrity" &&
             <KarenResponseIntegrity data={part.value} />}
           {part.type === "plugin_management" &&
             <KarenPluginManagementPreflight data={part.value} />}
         </div>
       ))}
+      {receipt && <KarenExecutionNotice data={receipt} />}
+    </>
+  );
+}
+
+export function KarenCopilotAssistantMessage(
+  props: ComponentProps<typeof CopilotChatAssistantMessage>,
+) {
+  const parts = useContext(VerifiedHistoryContext).get(props.message.id) || [];
+  const receiptPart = parts.find(part => part.type === "receipt");
+  const receipt = receiptPart?.type === "receipt" ? receiptPart.value : null;
+  // Retain receipt access when the pinned SDK hides its text action toolbar.
+  // CopilotKit still owns toolbar visibility, copy and native handlers.
+  const latest = props.isLatest ?? props.messages?.[props.messages.length - 1]?.id === props.message.id;
+  const toolbarShows = props.toolbarVisible !== false && Boolean(props.message.content?.trim()) &&
+    !(props.isRunning && latest);
+  return (
+    <div data-testid="karen-copilot-assistant-message" className="min-w-0">
+      <p
+        data-testid="karen-copilot-assistant-speaker"
+        aria-label="Assistant: Karen"
+        className="mb-1 px-1 text-left text-xs font-semibold text-muted-foreground"
+      >
+        Karen
+      </p>
+      <CopilotChatAssistantMessage {...props} toolCallsView={KarenCopilotResponseContent} additionalToolbarItems={<>
+        {props.additionalToolbarItems}
+        <KarenBrowserSpeechPlayback key={props.message.id} message={props.message} compact />
+        {receipt && toolbarShows && <div data-testid="karen-copilot-verified-part">
+          <KarenRestoredExecutionReceipt data={receipt} compact />
+        </div>}
+      </>} />
+      {receipt && !toolbarShows && <div data-testid="karen-copilot-verified-part">
+        <KarenRestoredExecutionReceipt data={receipt} />
+      </div>}
     </div>
   );
 }

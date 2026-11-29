@@ -123,7 +123,7 @@ function speechChunks(text: string): string[] {
   return chunks;
 }
 
-export function KarenBrowserSpeechPlayback({ message }: { message: unknown }) {
+export function KarenBrowserSpeechPlayback({ message, compact = false }: { message: unknown; compact?: boolean }) {
   const [state, setState] = useState<SpeechState>("idle");
   const [error, setError] = useState<string | null>(null);
   const session = useRef<(() => void) | null>(null);
@@ -287,20 +287,20 @@ export function KarenBrowserSpeechPlayback({ message }: { message: unknown }) {
 
   if (!eligible) return null;
   return (
-    <div className="mt-2 flex flex-col items-start gap-1" data-testid="karen-assistant-speech">
+    <div className={compact ? "flex min-w-0 flex-wrap items-center gap-1" : "mt-2 flex flex-col items-start gap-1"} data-testid="karen-assistant-speech">
       <button
         type="button"
         onClick={play}
         aria-label={state === "speaking" ? "Stop reading Karen's reply" : "Read Karen's reply aloud"}
-        title="Read aloud using your saved local speech engine or browser voice."
-        className="inline-flex h-9 items-center gap-2 rounded-lg border border-border/70 px-3 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        title={state === "speaking" ? "Stop reading" : "Read aloud using your saved local speech engine or browser voice."}
+        className={compact ? "inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none sm:h-9 sm:w-9" : "inline-flex h-9 items-center gap-2 rounded-lg border border-border/70 px-3 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"}
       >
         {state === "speaking"
-          ? <Square className="h-3.5 w-3.5" aria-hidden="true" />
-          : <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />}
-        {state === "speaking" ? "Stop reading" : "Read aloud"}
+          ? <Square className={compact ? "h-[18px] w-[18px]" : "h-3.5 w-3.5"} aria-hidden="true" />
+          : <Volume2 className={compact ? "h-[18px] w-[18px]" : "h-3.5 w-3.5"} aria-hidden="true" />}
+        {!compact && (state === "speaking" ? "Stop reading" : "Read aloud")}
       </button>
-      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+      {error && <p role="alert" className="min-w-0 break-words text-xs text-destructive">{error}</p>}
     </div>
   );
 }
