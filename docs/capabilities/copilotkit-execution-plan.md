@@ -500,7 +500,13 @@ Merge / rollout / rollback:
 
 ### 2026-11-28: KIQ-A03E1 research paragraph citation coverage
 
-- **KCON-750, SOURCE_CANDIDATE:** Use existing governed research continuation context to select a typed ResponseContract subtype; canonical prompt builder and validator require terminal authorized fetched-passage citations on every prose paragraph/list item, reject detached references and missing passage text. Preserve ordinary search, weather, time and chat. Markdown headings are exempt structural labels; wrapped lines form one paragraph; this does not establish entailment of sentences or headings, or prove every cited paragraph true. No added model reservation, route, store, or reviewer grant. Regressions reuse existing Chat System Burn modules; depends on #1431. Fresh main-targeted CI and real model/browser acceptance pending.
+- **KCON-750, SOURCE_CANDIDATE:** Use existing governed research continuation context to select a typed ResponseContract subtype; canonical prompt builder and validator require terminal authorized fetched-passage citations on every prose paragraph/list item, reject detached references and missing passage text. Preserve ordinary search, weather, time and chat. Markdown headings are exempt structural labels; wrapped lines form one paragraph; this does not establish entailment of sentences or headings, or prove every cited paragraph true. No added model reservation, route, store, or reviewer grant. Regressions reuse existing Chat System Burn modules; #1431 merged; reconciled with verifier v2. Fresh main-targeted CI and real model/browser acceptance pending.
+
+
+### 2026-11-28: KIQ-A03E2A verification authority precondition
+
+- **KCON-210 / KCON-750, SOURCE_CANDIDATE:** Existing core Verifier strategy passed a list of ReasoningEvidence as the response string to the Soft Reasoning heuristic scorer; failure could aggregate to completed without semantic proof. Replace the incompatible adapter call with explicit typed abstention, no invented contradiction or confidence, no model/tool reservation. Preserve Soft Reasoning's existing heuristic owner and ordinary authorized reasoning-to-model policy. Version the strategy v2; test direct and canonical executor abstention with attempted caller metadata forgery. Live claim entailment requires candidate-bound policy and an evaluated semantic verifier, not this pre-generation strategy. Fresh CI and live acceptance pending.
+
 
 ### 2026-11-28: KIQ-A03D2 explicit quotation correspondence
 
