@@ -107,7 +107,7 @@ def test_observed_healthy_model_and_verifier_still_not_executable_evidence() -> 
     readiness = _inspect(registry=registry)
     assert readiness.status == "unverified"
     assert readiness.verifier_strategy_id == "verify"
-    assert readiness.verifier_strategy_version == "v1"
+    assert readiness.verifier_strategy_version == "v2"
     assert readiness.provider_health == "healthy"
     assert readiness.model_in_registered_inventory is True
     assert "verification_strategy_nongenerative" in readiness.reason_codes
