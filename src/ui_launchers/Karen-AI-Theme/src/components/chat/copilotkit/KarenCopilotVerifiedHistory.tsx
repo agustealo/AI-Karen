@@ -25,6 +25,7 @@ import {
 } from "@/components/chat/KarenPresentationRegistry";
 import { KarenSafePresentation } from "@/components/chat/KarenSafePresentation";
 import {
+  KarenExecutionNotice,
   KarenResponseIntegrity,
   KarenRestoredExecutionReceipt,
 } from "@/components/chat/KarenVerifiedReceipts";
@@ -539,6 +540,13 @@ export function KarenCopilotAssistantMessage(
   props: ComponentProps<typeof CopilotChatAssistantMessage>,
 ) {
   const parts = useContext(VerifiedHistoryContext).get(props.message.id) || [];
+  const receiptPart = parts.find(part => part.type === "receipt");
+  const receipt = receiptPart?.type === "receipt" ? receiptPart.value : null;
+  // Retain receipt access when the pinned SDK hides its text action toolbar.
+  // CopilotKit still owns toolbar visibility, copy and native handlers.
+  const latest = props.isLatest ?? props.messages?.[props.messages.length - 1]?.id === props.message.id;
+  const toolbarShows = props.toolbarVisible !== false && Boolean(props.message.content?.trim()) &&
+    !(props.isRunning && latest);
   return (
     <div data-testid="karen-copilot-assistant-message" className="min-w-0">
       <p
@@ -548,9 +556,15 @@ export function KarenCopilotAssistantMessage(
       >
         Karen
       </p>
-      <CopilotChatAssistantMessage {...props} />
-      <KarenBrowserSpeechPlayback message={props.message} />
-      {parts.map((part, index) => (
+      <CopilotChatAssistantMessage {...props} additionalToolbarItems={<>
+        {props.additionalToolbarItems}
+        <KarenBrowserSpeechPlayback key={props.message.id} message={props.message} compact />
+        {receipt && toolbarShows && <div data-testid="karen-copilot-verified-part">
+          <KarenRestoredExecutionReceipt data={receipt} compact />
+        </div>}
+      </>} />
+      {receipt && <KarenExecutionNotice data={receipt} />}
+      {parts.map((part, index) => part.type === "receipt" && toolbarShows ? null : (
         <div key={index} data-testid="karen-copilot-verified-part">
           {part.type === "presentation" &&
             <KarenSafePresentation data={part.value} />}
