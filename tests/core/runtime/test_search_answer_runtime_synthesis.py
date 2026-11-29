@@ -437,7 +437,7 @@ async def test_research_paper_rejects_uncited_prose_without_model_retry(continua
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
     "supported", "contradicted", "insufficient_evidence", "malformed",
-    "wrong_model", "fallback", "uncharged", "denied_mode", "foreign_plan",
+    "wrong_model", "fallback", "fallback_source", "uncharged", "denied_mode", "foreign_plan",
 ])
 async def test_research_assessment_uses_original_issued_scope_and_budget(outcome):
     import json
@@ -516,7 +516,7 @@ async def test_research_assessment_uses_original_issued_scope_and_budget(outcome
         return SimpleNamespace(
             task_id=task.task_id, provider=candidate.provider,
             model="other-model" if outcome == "wrong_model" else candidate.model,
-            response_source="provider_runtime",
+            response_source=("fallback_provider_runtime" if outcome == "fallback_source" else "provider_runtime"),
             degraded=outcome == "fallback",
             metadata={"fallback_level": 1 if outcome == "fallback" else 0},
             text="not json" if outcome == "malformed" else json.dumps(proposal),

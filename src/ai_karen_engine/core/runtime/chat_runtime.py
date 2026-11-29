@@ -5572,11 +5572,12 @@ class ChatRuntime:
         if not (
             await meter.check_duration()
             and context.original_runtime_model_plan(meter) is plan
+            and self._composition.runtime_policy.verifies_chat_model_policy(context=context, plan=plan)
             and meter.model_calls > calls_before
             and result.task_id == task.task_id
             and result.provider == candidate.provider
             and result.model == candidate.model
-            and result.response_source in MODEL_GENERATION_RESPONSE_SOURCES
+            and result.response_source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
             and result.degraded is False
             and result.metadata.get("fallback_level") == 0
             and result.metadata.get("output_truncated") is not True
