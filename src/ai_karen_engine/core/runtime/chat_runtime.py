@@ -6621,6 +6621,14 @@ class ChatRuntime:
             reasoning_meta, generation_meta,
         )
         meta["premise_assessment_status"] = proposal.label if proposal else "unavailable"
+        # Report only fixed labels and counts; never log private binding data.
+        outcome = meta["premise_assessment_status"]
+        if outcome not in ("supported", "contradicted", "insufficient_evidence", "unavailable"):
+            outcome = "unavailable"
+        logger.info(
+            "premise_assessment_outcome:%s model_calls=%d candidate_admitted=%s",
+            outcome, meter.model_calls, outcome == "supported",
+        )
         if proposal is not None and proposal.label == "supported":
             meta["premise_assessment_candidate_sha256"] = binding.answer_sha256
             meta["premise_assessment_input_sha256"] = binding.input_sha256
