@@ -5540,7 +5540,7 @@ class ChatRuntime:
             return None
         proposal = ResponseValidator.parse_premise_assessment(result.text, binding)
         if proposal is None:
-            logger.warning("assessment_rejected", extra={"stage": "judgment_contract", "assessment_kind": "premise"})
+            logger.warning("assessment_rejected:judgment_contract", extra={"stage": "judgment_contract", "assessment_kind": "premise"})
         return proposal
 
     async def _execute_bound_assessment(
@@ -5598,7 +5598,7 @@ class ChatRuntime:
                 and decision.intent != "search.general"
                 and decision.intent != GENERATED_TEXT_ARTIFACT_CAPABILITY
             ):
-                logger.warning("assessment_rejected", extra={"stage": "premise_scope", "assessment_kind": "premise"})
+                logger.warning("assessment_rejected:premise_scope", extra={"stage": "premise_scope", "assessment_kind": "premise"})
                 return None
             mode = "premise_assessment"
             messages = ResponsePromptBuilder.build_premise_assessment_messages(binding)
@@ -5615,10 +5615,10 @@ class ChatRuntime:
             and context.original_runtime_model_plan(meter) is plan
             and self._composition.runtime_policy.verifies_chat_model_policy(context=context, plan=plan)
         ):
-            logger.warning("assessment_rejected", extra={"stage": "policy_scope", "assessment_kind": mode})
+            logger.warning("assessment_rejected:policy_scope", extra={"stage": "policy_scope", "assessment_kind": mode})
             return None
         if not await meter.consume_reasoning_step():
-            logger.warning("assessment_rejected", extra={"stage": "reasoning_budget", "assessment_kind": mode})
+            logger.warning("assessment_rejected:reasoning_budget", extra={"stage": "reasoning_budget", "assessment_kind": mode})
             return None
         admission = GovernedToolModelAdmission(
             plan=plan, meter=meter, user_id=context.user_id,
@@ -5660,7 +5660,7 @@ class ChatRuntime:
             and result.metadata.get("fallback_level") == 0
             and result.metadata.get("output_truncated") is not True
         ):
-            logger.warning("assessment_rejected", extra={"stage": "execution_receipt", "assessment_kind": mode, "charged_inference": meter.model_calls > calls_before})
+            logger.warning("assessment_rejected:execution_receipt", extra={"stage": "execution_receipt", "assessment_kind": mode, "charged_inference": meter.model_calls > calls_before})
             return None
         return result
 
@@ -6541,10 +6541,10 @@ class ChatRuntime:
                 request, decision, plan, meter, candidate, binding,
             )
             if proposal is not None and proposal.input_sha256 != binding.input_sha256:
-                logger.warning("assessment_rejected", extra={"stage": "input_binding", "assessment_kind": "premise"})
+                logger.warning("assessment_rejected:input_binding", extra={"stage": "input_binding", "assessment_kind": "premise"})
                 proposal = None
         else:
-            logger.warning("assessment_rejected", extra={"stage": "candidate_provenance", "assessment_kind": "premise"})
+            logger.warning("assessment_rejected:candidate_provenance", extra={"stage": "candidate_provenance", "assessment_kind": "premise"})
         meta = self._combine_reasoning_and_generation_receipts(
             reasoning_meta, generation_meta,
         )
