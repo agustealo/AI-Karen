@@ -769,3 +769,72 @@ def test_premise_binding_cannot_be_admitted_as_research_assessment():
     binding = PremiseAssessmentInput("B", ("A",))
     payload["input_sha256"] = binding.input_sha256
     assert ResponseValidator.parse_research_assessment(json.dumps(payload), binding) is None
+
+
+@pytest.mark.parametrize("label", ["supported", "contradicted", "insufficient_evidence"])
+def test_premise_assessment_prompt_and_parser(label):
+    import json
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+    binding = PremiseAssessmentInput("B.", ("If A then B.", "A."))
+    system, user = ResponsePromptBuilder.build_premise_assessment_messages(binding)
+    assert system["role"] == "system" and user["role"] == "user"
+    assert json.loads(user["content"]) == {
+        **binding.to_assessor_payload(), "input_sha256": binding.input_sha256,
+    }
+    payload = {
+        "schema_version": "premise_assessment_v1",
+        "input_sha256": binding.input_sha256,
+        "label": label,
+        "evidence_refs": [
+            {"ordinal": p["ordinal"], "content_sha256": p["content_sha256"]}
+            for p in binding.to_assessor_payload()["premises"]
+        ],
+    }
+    proposal = ResponseValidator.parse_premise_assessment(json.dumps(payload), binding)
+    assert proposal is not None and proposal.label == label
+    assert not hasattr(proposal, "verified")
+    assert not hasattr(proposal, "authorized")
+    payload["evidence_refs"] = []
+    assert (ResponseValidator.parse_premise_assessment(
+        json.dumps(payload), binding
+    ) is not None) == (label == "insufficient_evidence")
+
+
+@pytest.mark.parametrize("mutation", [
+    "wrong_schema", "wrong_digest", "foreign_ordinal", "boolean_ordinal",
+    "wrong_hash", "duplicate_ref", "extra_field", "invalid_label", "duplicate_key",
+])
+def test_premise_assessment_rejects_invalid_judgment(mutation):
+    import json
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    binding = PremiseAssessmentInput("B.", ("A.",))
+    payload = {
+        "schema_version": "premise_assessment_v1",
+        "input_sha256": binding.input_sha256,
+        "label": "supported",
+        "evidence_refs": [{"ordinal": 0, "content_sha256":
+            binding.to_assessor_payload()["premises"][0]["content_sha256"]}],
+    }
+    if mutation == "wrong_schema":
+        payload["schema_version"] = "research_assessment_v1"
+    elif mutation == "wrong_digest":
+        payload["input_sha256"] = "0" * 64
+    elif mutation == "foreign_ordinal":
+        payload["evidence_refs"][0]["ordinal"] = 1
+    elif mutation == "boolean_ordinal":
+        payload["evidence_refs"][0]["ordinal"] = False
+    elif mutation == "wrong_hash":
+        payload["evidence_refs"][0]["content_sha256"] = "0" * 64
+    elif mutation == "duplicate_ref":
+        payload["evidence_refs"] *= 2
+    elif mutation == "extra_field":
+        payload["verified"] = True
+    elif mutation == "invalid_label":
+        payload["label"] = "verified"
+    raw = json.dumps(payload)
+    if mutation == "duplicate_key":
+        raw = raw.replace('"label":', '"label": "supported", "label":', 1)
+    assert ResponseValidator.parse_premise_assessment(raw, binding) is None
