@@ -52,7 +52,10 @@ def _runtime(*, status: str = "abstained", modes: list[str] | None = None,
 
         assert binding.candidate == candidate.text
         assert binding.premises == (request.messages[-1]["content"],)
-        return PremiseAssessmentProposal(binding.input_sha256, "supported", ())
+        return PremiseAssessmentProposal(
+            binding.input_sha256, "supported",
+            ((0, binding.to_assessor_payload()["premises"][0]["content_sha256"]),),
+        )
 
     runtime._assess_premise_candidate = AsyncMock(side_effect=assess)
     return runtime
@@ -315,7 +318,7 @@ async def test_verification_delivery_requires_bound_supported_assessment(label, 
         return PremiseAssessmentProposal(
             "foreign" if label == "foreign_digest" else binding.input_sha256,
             "supported" if label == "foreign_digest" else label,
-            (),
+            ((0, binding.to_assessor_payload()["premises"][0]["content_sha256"]),),
         )
 
     runtime._assess_premise_candidate.side_effect = assess
