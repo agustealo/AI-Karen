@@ -163,7 +163,7 @@ describe("KUX assistant action consolidation", () => {
   });
 
   it("discloses only the exact saved URLs, retains distinct queries and collapses without fetching", () => {
-    const urls = ["https://example.org/path?item=1#ref", "https://example.org/path?item=2"];
+    const urls = ["https://example.org/path?item=1", "https://example.org/path?item=2"];
     renderAssistant([{ type: "CUSTOM", name: "karen.verified_citations.v1",
       messageId: "assistant-1", value: { urls } }]);
     const trigger = screen.getByRole("button", { name: "Show 2 sources" });
@@ -178,6 +178,13 @@ describe("KUX assistant action consolidation", () => {
     expect(screen.getByText(/Current availability is not verified/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Hide 2 sources" }));
     expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("rejects fragment-bearing citations before rendering a source disclosure", () => {
+    expect(() => parseKarenVerifiedHistory([{
+      type: "CUSTOM", name: "karen.verified_citations.v1", messageId: "assistant-1",
+      value: { urls: ["https://example.org/path?item=1#ref"] },
+    }], messages)).toThrow("Unsupported verified citations");
   });
 
   it("mounts one SDK toolbar with compact speech and receipt, without duplicate evidence", () => {
