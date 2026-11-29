@@ -340,6 +340,32 @@ async def run_pair(
                 else "reasoned_response" if action == "verify_then_respond"
                 else "direct_response"
             )
+            # Fixed enums and predicates only: distinguish semantic abstention
+            # from missing generation provenance without leaking model output.
+            assessment = metadata.get("premise_assessment_status")
+            provenance = metadata.get("provenance")
+            source = metadata.get("response_source")
+            print(json.dumps({
+                "verification_diagnostics": {
+                    "stage": stage,
+                    "assessment_status": assessment if type(assessment) is str
+                    and assessment in {"supported", "contradicted", "insufficient_evidence", "unavailable"}
+                    else "unknown",
+                    "typed_provenance": isinstance(provenance, ResponseProvenance),
+                    "model_provenance": isinstance(provenance, ResponseProvenance)
+                    and provenance.response_source == ResponseSource.MODEL,
+                    "model_response_source": type(source) is str
+                    and source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"},
+                    "degraded": metadata.get("degraded_mode") is True,
+                    "provider_matches": metadata.get("actual_provider") in {"ollama", "ollama-local"}
+                    if type(metadata.get("actual_provider")) is str else False,
+                    "model_matches": metadata.get("actual_model") == model
+                    if type(metadata.get("actual_model")) is str else False,
+                    "model_calls": meter.model_calls,
+                    "reasoning_steps": meter.reasoning_steps,
+                    "meter_exhausted": meter.exhausted,
+                },
+            }, sort_keys=True), file=sys.stderr)
             raise LiveStrategyProofError(f"{stage}:{exc}") from None
 
         # B2B1 cannot label an acceptance run with no canonical transcript
