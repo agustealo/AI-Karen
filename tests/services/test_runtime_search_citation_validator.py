@@ -856,3 +856,93 @@ def test_premise_assessment_rejects_invalid_judgment(mutation):
     if mutation == "duplicate_key":
         raw = raw.replace('"label":', '"label": "supported", "label":', 1)
     assert ResponseValidator.parse_premise_assessment(raw, binding) is None
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("empty", "invalid_input"),
+    ("oversized", "invalid_input"),
+    ("malformed", "invalid_json_or_binding"),
+    ("duplicate_key", "invalid_json_or_binding"),
+    ("schema", "schema_mismatch"),
+    ("digest", "input_digest_mismatch"),
+    ("label", "invalid_label"),
+    ("collection", "invalid_reference_collection"),
+    ("ordinal", "invalid_reference_identity"),
+    ("reference_digest", "reference_digest_mismatch"),
+    ("duplicate_reference", "duplicate_reference"),
+    ("missing_evidence", "missing_required_evidence"),
+])
+def test_premise_rejection_diagnostics_are_fixed_and_private(fault, code, caplog):
+    import json
+    import logging
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    binding = PremiseAssessmentInput("private-candidate-marker", (
+        "private-premise-marker", "second-private-premise",
+    ))
+    payload = {
+        "schema_version": "premise_assessment_v1",
+        "input_sha256": binding.input_sha256,
+        "label": "supported",
+        "evidence_refs": [{
+            "ordinal": 0,
+            "content_sha256": binding.to_assessor_payload()["premises"][0]["content_sha256"],
+        }],
+    }
+    if fault == "schema":
+        payload["schema_version"] = "private-invalid-schema"
+    elif fault == "digest":
+        payload["input_sha256"] = "private-invalid-digest"
+    elif fault == "label":
+        payload["label"] = "private-invalid-label"
+    elif fault == "collection":
+        payload["evidence_refs"] = "private-invalid-collection"
+    elif fault == "ordinal":
+        payload["evidence_refs"][0]["ordinal"] = False
+    elif fault == "reference_digest":
+        payload["evidence_refs"][0]["content_sha256"] = "private-invalid-reference"
+    elif fault == "duplicate_reference":
+        payload["evidence_refs"] *= 2
+    elif fault == "missing_evidence":
+        payload["evidence_refs"] = []
+    raw = json.dumps(payload)
+    if fault == "empty":
+        raw = ""
+    elif fault == "oversized":
+        raw = "private-output" * 6000
+    elif fault == "malformed":
+        raw = "{private-output"
+    elif fault == "duplicate_key":
+        raw = raw.replace('"label":', '"label": "private-output", "label":', 1)
+    with caplog.at_level(logging.WARNING, logger=ResponseValidator.__module__):
+        assert ResponseValidator.parse_premise_assessment(raw, binding) is None
+    messages = [
+        record.getMessage() for record in caplog.records
+        if record.name == ResponseValidator.__module__
+    ]
+    assert messages == [f"premise_assessment_rejected:{code}"]
+    assert "private-" not in caplog.text
+    assert binding.input_sha256 not in caplog.text
+
+
+def test_valid_premise_assessment_emits_no_rejection_diagnostic(caplog):
+    import json
+    import logging
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    binding = PremiseAssessmentInput("B.", ("A.",))
+    payload = {
+        "schema_version": "premise_assessment_v1",
+        "input_sha256": binding.input_sha256,
+        "label": "insufficient_evidence",
+        "evidence_refs": [],
+    }
+    with caplog.at_level(logging.WARNING, logger=ResponseValidator.__module__):
+        proposal = ResponseValidator.parse_premise_assessment(json.dumps(payload), binding)
+    assert proposal is not None
+    assert proposal.label == "insufficient_evidence"
+    assert not any(
+        record.name == ResponseValidator.__module__
+        and record.getMessage().startswith("premise_assessment_rejected:")
+        for record in caplog.records
+    )
