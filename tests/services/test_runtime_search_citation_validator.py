@@ -723,3 +723,49 @@ def test_research_assessment_rejects_malformed_internal_binding(mutation):
     assert ResponseValidator.parse_research_assessment(
         json.dumps(payload), binding
     ) is None
+
+
+def test_premise_assessment_binds_exact_candidate_and_ordered_premises():
+    from dataclasses import replace
+    from hashlib import sha256
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    binding = PremiseAssessmentInput("Therefore B.", ("If A then B.", "A."))
+    payload = binding.to_assessor_payload()
+    assert payload["schema_version"] == "premise_assessment_v1"
+    assert payload["answer_sha256"] == sha256(b"Therefore B.").hexdigest()
+    assert payload["candidate"] == "Therefore B."
+    assert payload["premises"] == [
+        {"ordinal": 0, "content": "If A then B.",
+         "content_sha256": sha256(b"If A then B.").hexdigest()},
+        {"ordinal": 1, "content": "A.",
+         "content_sha256": sha256(b"A.").hexdigest()},
+    ]
+    assert replace(binding, candidate="Therefore B. ").input_sha256 != binding.input_sha256
+    assert replace(binding, premises=("If A then B.", "Not A.")).input_sha256 != binding.input_sha256
+    assert replace(binding, premises=binding.premises[::-1]).input_sha256 != binding.input_sha256
+    assert not hasattr(binding, "verified")
+    assert not hasattr(binding, "authorized")
+    assert "Therefore B." not in repr(binding)
+
+
+@pytest.mark.parametrize("candidate,premises", [
+    ("", ("A",)), (" ", ("A",)), (None, ("A",)),
+    ("B", ()), ("B", ["A"]), ("B", ("",)), ("B", (" ",)),
+    ("B", (False,)), ("B", "A"),
+])
+def test_premise_assessment_rejects_malformed_inputs(candidate, premises):
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    with pytest.raises(ValueError):
+        PremiseAssessmentInput(candidate, premises)
+
+
+def test_premise_binding_cannot_be_admitted_as_research_assessment():
+    import json
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    _, payload = _assessment_fixture()
+    binding = PremiseAssessmentInput("B", ("A",))
+    payload["input_sha256"] = binding.input_sha256
+    assert ResponseValidator.parse_research_assessment(json.dumps(payload), binding) is None
