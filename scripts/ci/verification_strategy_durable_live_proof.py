@@ -204,6 +204,39 @@ def require(condition: bool, code: str) -> None:
         raise DurableLineageProofError(code)
 
 
+_VERIFICATION_PREDICATES = (
+    "original_verification_mode",
+    "selected_verification_action",
+    "reasoning_topology",
+    "reasoning_identity_present",
+    "reasoning_success",
+    "empty_reason_codes",
+    "selected_path_observed",
+    "no_independent_verification_claim",
+)
+_VERIFICATION_STATUSES = frozenset({
+    "success", "completed", "partial", "abstained", "failed",
+    "budget_exhausted", "unverified", "not_applicable",
+})
+
+
+def _bounded_verification_observation(value: object) -> dict[str, Any] | None:
+    """Accept only fixed diagnostic names, exact booleans and allowlisted status."""
+    if not isinstance(value, dict):
+        return None
+    status = value.get("reasoning_status")
+    return {
+        "reasoning_status": (
+            status if type(status) is str and status in _VERIFICATION_STATUSES
+            else "unknown"
+        ),
+        "predicates": {
+            key: value[key] for key in _VERIFICATION_PREDICATES
+            if type(value.get(key)) is bool
+        },
+    }
+
+
 def verify_persisted_chain(
     *,
     trajectory: Any,
@@ -405,19 +438,36 @@ def verify_persisted_chain(
         # The verifier's own reasoned execution receipt is required in
         # addition to the model call. An authorized hint is not execution.
         reasoning_modes = (trajectory.cortex_decision or {}).get("reasoning_modes")
-        require(
-            isinstance(reasoning_modes, list)
-            and "verification" in reasoning_modes
-            and strategy.chosen_action == "verify_then_respond"
-            and trajectory.executed_topology == "reasoning"
-            and isinstance(execution.get("reasoning_id"), str)
-            and bool(execution["reasoning_id"])
-            and execution.get("reasoning_status") in {"success", "completed"}
-            and execution.get("reason_codes") == []
-            and execution.get("status") == "selected_runtime_path_observed"
-            and execution.get("independent_verification_proven") is False,
-            "verification_execution_receipt_unverified",
-        )
+        reasoning_status = execution.get("reasoning_status")
+        predicates = {
+            "original_verification_mode": (
+                isinstance(reasoning_modes, list) and "verification" in reasoning_modes
+            ),
+            "selected_verification_action": strategy.chosen_action == "verify_then_respond",
+            "reasoning_topology": trajectory.executed_topology == "reasoning",
+            "reasoning_identity_present": (
+                isinstance(execution.get("reasoning_id"), str)
+                and bool(execution["reasoning_id"])
+            ),
+            "reasoning_success": (
+                type(reasoning_status) is str and reasoning_status in {"success", "completed"}
+            ),
+            "empty_reason_codes": execution.get("reason_codes") == [],
+            "selected_path_observed": execution.get("status") == "selected_runtime_path_observed",
+            "no_independent_verification_claim": execution.get("independent_verification_proven") is False,
+        }
+        if not all(predicates.values()):
+            failure = DurableLineageProofError("verification_execution_receipt_unverified")
+            # Store fixed predicates and only a known status, never the raw
+            # reasoning ID, answer, reason codes or persisted receipt.
+            failure.observed_verification_diagnostics = {
+                **predicates,
+                "reasoning_status": (
+                    reasoning_status if type(reasoning_status) is str
+                    and reasoning_status in _VERIFICATION_STATUSES else "unknown"
+                ),
+            }
+            raise failure
     return {
         "status": "passed",
         "scope": "one_authenticated_real_model_durable_selected_turn",
@@ -840,6 +890,12 @@ def main() -> int:
             )
             if isinstance(runtime_diagnostics, dict):
                 diagnostics["runtime_observation"] = runtime_diagnostics
+            if code == "verification_execution_receipt_unverified":
+                observation = _bounded_verification_observation(
+                    getattr(exc, "observed_verification_diagnostics", None)
+                )
+                if observation is not None:
+                    diagnostics["verification_observation"] = observation
         print(
             json.dumps(diagnostics, sort_keys=True),
             file=sys.stderr,
