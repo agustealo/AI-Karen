@@ -502,6 +502,14 @@ Merge / rollout / rollback:
 
 - **KCON-210 / KCON-750, SOURCE_CANDIDATE:** Existing core Verifier strategy passed a list of ReasoningEvidence as the response string to the Soft Reasoning heuristic scorer; failure could aggregate to completed without semantic proof. Replace the incompatible adapter call with explicit typed abstention, no invented contradiction or confidence, no model/tool reservation. Preserve Soft Reasoning's existing heuristic owner and ordinary authorized reasoning-to-model policy. Version the strategy v2; test direct and canonical executor abstention with attempted caller metadata forgery. Live claim entailment requires candidate-bound policy and an evaluated semantic verifier, not this pre-generation strategy. Fresh CI and live acceptance pending.
 
+
+### 2026-11-28: KIQ-A03D2 explicit quotation correspondence
+
+- **KCON-750, SOURCE_CANDIDATE:** Extend the existing ResponseValidator for live general-search synthesis. For recognized single-line straight/curly double-quoted text followed by a bare parenthesized URL, require whitespace-normalized, case/punctuation-preserving correspondence within one model-visible fetched excerpt of that exact source. Reject unsupported quotations before citation receipt publication; no extra inference, persistence, schema or routing. Other quotation formats and ordinary paraphrases are not verified by this narrow check. Reconciled after #1428 and #1430 merged; fresh main-targeted acceptance and live model proof remain outstanding.
+
+- **KIQ-A03D3, KCON-750, SOURCE_CANDIDATE:** In the same validator candidate, require exact signed/grouped/decimal numeric or percent literals immediately followed by a bare parenthesized citation to occur within that source's admitted excerpt. Preserve signs, grouping and precision; exclude URL text, discovery and nested metadata. Reject absent literals without publishing a citation receipt. Ordinary paraphrases, units, date ranges, arithmetic and semantic correspondence are not certified. No extra model call or new authority.
+
+
 ### 2026-11-28: KIQ-A03D1 claim-specific research prompt policy
 
 - **KCON-750, SOURCE_CANDIDATE:** Extend the existing ResponsePromptBuilder for authorized live general-search synthesis only. Require claim-adjacent source attribution, passage-bounded facts and quotations, faithful precision and qualifications, explicit disagreement and evidence gaps. Preserve ordinary chat, measurement synthesis, original budget and receipt semantics. Tests cover system/user separation, fallback serialization and mode isolation. This is prompt policy, not claim-level semantic validation; deterministic evidence correspondence, independent retrieval and real model acceptance remain outstanding.
