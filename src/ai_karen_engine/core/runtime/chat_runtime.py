@@ -8611,6 +8611,41 @@ class ChatRuntime:
             or any(ch not in "0123456789abcdef" for ch in input_digest)
         ):
             return None
+        from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
+
+        execution = provider_meta.get("premise_assessment_execution")
+        provenance = provider_meta.get("provenance")
+        refs = execution.get("evidence_refs") if isinstance(execution, dict) else None
+        execution_matches = (
+            isinstance(execution, dict)
+            and execution.get("schema_version") == "premise_assessment_execution_v1"
+            and execution.get("policy_decision_id") == decision.policy_decision_id
+            and execution.get("candidate_sha256") == candidate_digest
+            and execution.get("input_sha256") == input_digest
+            and execution.get("assessment_status") == "supported"
+            and execution.get("independent_verification_proven") is False
+            and isinstance(provenance, ResponseProvenance)
+            and provenance.decision_id == decision.policy_decision_id
+            and isinstance(provenance.correlation_id, str)
+            and bool(provenance.correlation_id)
+            and execution.get("task_id") == f"premise_assessment_{provenance.correlation_id}"
+            and execution.get("actual_provider") == provenance.provider == provider_meta.get("actual_provider")
+            and execution.get("actual_model") == provenance.model == provider_meta.get("actual_model")
+            and bool(provenance.provider) and bool(provenance.model)
+            and provenance.response_source == ResponseSource.MODEL
+            and provenance.fallback_level == 0
+            and not provenance.degradation_reason
+            and execution.get("response_source") in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+            and type(execution.get("assessment_model_calls")) is int
+            and 0 < execution["assessment_model_calls"] < decision.max_model_calls
+            and isinstance(refs, list) and len(refs) == 1
+            and isinstance(refs[0], dict)
+            and set(refs[0]) == {"ordinal", "content_sha256"}
+            and type(refs[0]["ordinal"]) is int and refs[0]["ordinal"] == 0
+            and isinstance(refs[0]["content_sha256"], str)
+            and len(refs[0]["content_sha256"]) == 64
+            and all(ch in "0123456789abcdef" for ch in refs[0]["content_sha256"])
+        )
         return {
             "schema_version": "premise_assessment_delivery_v1",
             "policy_decision_id": decision.policy_decision_id,
@@ -8619,7 +8654,19 @@ class ChatRuntime:
             "assessment_status": "supported",
             "transcript_durable": True,
             "independent_verification_proven": False,
+            # A matching runtime projection is not yet immutable execution proof.
             "assessment_execution_receipt_proven": False,
+            **(
+                {"assessment_execution": {
+                    key: execution[key] for key in (
+                        "schema_version", "policy_decision_id", "task_id",
+                        "actual_provider", "actual_model", "response_source",
+                        "candidate_sha256", "input_sha256", "assessment_status",
+                        "assessment_model_calls", "independent_verification_proven",
+                    )
+                } | {"evidence_refs": [dict(refs[0])]}}
+                if execution_matches else {}
+            ),
         }
 
     async def _record_execution_outcome(
