@@ -5526,6 +5526,7 @@ class ChatRuntime:
 
     async def _assess_premise_candidate(
         self, request, decision, plan, meter, candidate, binding,
+        *, execution_evidence=None,
     ):
         """Return a bound conditional judgment, never independent verification."""
         from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
@@ -5533,6 +5534,7 @@ class ChatRuntime:
 
         if type(binding) is not PremiseAssessmentInput:
             return None
+        calls_before = meter.model_calls
         result = await self._execute_bound_assessment(
             request, decision, plan, meter, candidate, binding=binding,
         )
@@ -5541,6 +5543,24 @@ class ChatRuntime:
         proposal = ResponseValidator.parse_premise_assessment(result.text, binding)
         if proposal is None:
             logger.warning("assessment_rejected:judgment_contract", extra={"stage": "judgment_contract", "assessment_kind": "premise"})
+        if proposal is not None and execution_evidence is not None:
+            execution_evidence.update({
+                "schema_version": "premise_assessment_execution_v1",
+                "policy_decision_id": plan.policy_decision_id,
+                "task_id": result.task_id,
+                "actual_provider": result.provider,
+                "actual_model": result.model,
+                "response_source": result.response_source,
+                "candidate_sha256": binding.answer_sha256,
+                "input_sha256": binding.input_sha256,
+                "assessment_status": proposal.label,
+                "assessment_model_calls": meter.model_calls - calls_before,
+                "evidence_refs": [
+                    {"ordinal": ordinal, "content_sha256": digest}
+                    for ordinal, digest in proposal.evidence_refs
+                ],
+                "independent_verification_proven": False,
+            })
         return proposal
 
     async def _execute_bound_assessment(
