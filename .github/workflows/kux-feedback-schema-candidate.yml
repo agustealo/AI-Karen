@@ -1,0 +1,41 @@
+name: KUX Feedback Schema Candidate
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "tests/integration/fixtures/response_feedback_candidate.sql"
+      - ".github/workflows/kux-feedback-schema-candidate.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install migration filename generator
+        uses: supabase/setup-cli@v1
+        with:
+          version: "2.81.3"
+      - name: Generate candidate without applying schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          supabase --version
+          supabase migration new --help
+          test -f tests/integration/fixtures/response_feedback_candidate.sql
+          test -z "$(find supabase/migrations -name '*response_feedback.sql')"
+          supabase migration new 79_response_feedback
+          mapfile -t candidates < <(find supabase/migrations -name '*_79_response_feedback.sql')
+          test "${#candidates[@]}" = 1
+          cp tests/integration/fixtures/response_feedback_candidate.sql "${candidates[0]}"
+          mkdir -p /tmp/feedback-migration-candidate
+          cp "${candidates[0]}" /tmp/feedback-migration-candidate/
+          sha256sum "${candidates[0]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feedback-migration-candidate
+          path: /tmp/feedback-migration-candidate/
+          if-no-files-found: error
