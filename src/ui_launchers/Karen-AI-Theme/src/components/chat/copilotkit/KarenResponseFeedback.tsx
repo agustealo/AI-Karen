@@ -32,8 +32,9 @@ export function KarenResponseFeedback({ conversationId, messageId, tenantId, use
     try {
       const state = await readFeedback({ conversation_id: conversationId, assistant_message_id: messageId }, scope, controller.signal);
       if (current()) setView({ kind: "ready", state });
+      else if (live.current && active.current === controller) invalidate();
     } catch {
-      if (current()) setView({ kind: "unavailable" });
+      if (live.current && active.current === controller) setView({ kind: "unavailable" });
     } finally {
       if (active.current === controller) active.current = null;
     }
@@ -74,16 +75,22 @@ export function KarenResponseFeedback({ conversationId, messageId, tenantId, use
       committed = true;
     } catch (error) {
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-        if (current()) invalidate();
+        if (live.current && active.current === controller) invalidate();
         return;
       }
       conflict = error instanceof ApiError && error.status === 409;
     }
     try {
-      if (!current()) return;
+      if (!current()) {
+        if (live.current && active.current === controller) invalidate();
+        return;
+      }
       setView({ kind: "reconciling" });
       const state = await readFeedback(target, scope, controller.signal);
-      if (!current()) return;
+      if (!current()) {
+        if (live.current && active.current === controller) invalidate();
+        return;
+      }
       if (state.revision < previous || (committed && state.revision < previous + 1)) {
         setView({ kind: "unavailable" });
         return;
@@ -93,7 +100,7 @@ export function KarenResponseFeedback({ conversationId, messageId, tenantId, use
         : conflict ? "Feedback changed elsewhere. Current rating shown."
         : "Save not confirmed. Current rating shown." });
     } catch {
-      if (current()) setView({ kind: "unavailable" });
+      if (live.current && active.current === controller) setView({ kind: "unavailable" });
     } finally {
       if (active.current === controller) active.current = null;
     }

@@ -540,13 +540,19 @@ function HistoricalAttachments({ count, messageId }: { count: number; messageId:
   );
 }
 
+function AuthenticatedResponseFeedback({ threadId, messageId }: { threadId: string; messageId: string }) {
+  const { user, isAuthenticated, isLoading } = useAuth();
+  if (!isAuthenticated || isLoading || !user?.tenant_id || !user?.user_id) return null;
+  return <KarenResponseFeedback key={JSON.stringify([threadId, messageId, user.tenant_id, user.user_id])}
+    conversationId={threadId} messageId={messageId} tenantId={user.tenant_id} userId={user.user_id} />;
+}
+
 export function KarenCopilotAssistantMessage(
   props: ComponentProps<typeof CopilotChatAssistantMessage>,
 ) {
   const parts = useContext(VerifiedHistoryContext).get(props.message.id) || [];
   const feedbackEnabled = useContext(FeedbackControlsContext);
   const threadId = useContext(VerifiedHistoryThreadContext);
-  const { user, isAuthenticated, isLoading } = useAuth();
   const receiptPart = parts.find(part => part.type === "receipt");
   const receipt = receiptPart?.type === "receipt" ? receiptPart.value : null;
   // Retain receipt access when the pinned SDK hides its text action toolbar.
@@ -566,9 +572,8 @@ export function KarenCopilotAssistantMessage(
       <CopilotChatAssistantMessage {...props} additionalToolbarItems={<>
         {props.additionalToolbarItems}
         <KarenBrowserSpeechPlayback key={props.message.id} message={props.message} compact />
-        {feedbackEnabled && receipt && toolbarShows && threadId && isAuthenticated && !isLoading && user?.tenant_id && user?.user_id &&
-          <KarenResponseFeedback key={JSON.stringify([threadId, props.message.id, user.tenant_id, user.user_id])}
-            conversationId={threadId} messageId={props.message.id} tenantId={user.tenant_id} userId={user.user_id} />}
+        {feedbackEnabled && receipt && toolbarShows && threadId &&
+          <AuthenticatedResponseFeedback threadId={threadId} messageId={props.message.id} />}
         {receipt && toolbarShows && <div data-testid="karen-copilot-verified-part">
           <KarenRestoredExecutionReceipt data={receipt} compact />
         </div>}
