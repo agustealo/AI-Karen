@@ -306,6 +306,36 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     expect(sdk.runAgent).toHaveBeenCalledWith({ agent: sdk.agent });
   });
 
+  it("reports preparation, invocation and saved-draft reconciliation without claiming completion", async () => {
+    sdk.revisionBoundSubmission = true;
+    let prepared!: (value: string) => void;
+    let finished!: () => void;
+    let reconciled!: () => void;
+    sdk.prepareRevision.mockImplementationOnce(() => new Promise<string>(resolve => { prepared = resolve; }));
+    sdk.runAgent.mockImplementationOnce(() => new Promise<void>(resolve => { finished = resolve; }));
+    sdk.refreshDraft.mockImplementationOnce(() => new Promise<void>(resolve => { reconciled = resolve; }));
+    const view = render(<KarenCopilotControlledChat conversationId={THREAD} />);
+    const status = () => screen.getByTestId("karen-copilot-submission-phase").textContent;
+    act(() => {
+      input().onChange("Observe the actual submission");
+      input().onSubmitMessage("Observe the actual submission");
+    });
+    expect(status()).toBe("Preparing message…");
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    await act(async () => prepared("draft-v1-7"));
+    expect(sdk.runAgent).toHaveBeenCalledTimes(1);
+    expect(status()).toBe("Waiting for response…");
+    sdk.agent.isRunning = true;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} />);
+    expect(status()).toBe("Response stream active…");
+    sdk.agent.isRunning = false;
+    await act(async () => finished());
+    expect(sdk.refreshDraft).toHaveBeenCalledTimes(1);
+    expect(status()).toBe("Checking saved draft…");
+    await act(async () => reconciled());
+    expect(screen.queryByTestId("karen-copilot-submission-phase")).toBeNull();
+  });
+
   it("allows one first-Enter submission while the draft is still pending sync", async () => {
     sdk.draftSynced = false;
     render(<KarenCopilotControlledChat conversationId={THREAD} />);
@@ -583,6 +613,7 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
       .toContain("could not verify the cancellation request"));
     expect(screen.getByRole("alert").textContent).not.toContain("private");
     expect(sdk.stopAgent).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("karen-copilot-stop-request-pending")).toBeNull();
     expect(screen.queryByTestId("karen-copilot-stop-status")).toBeNull();
   });
 
@@ -606,9 +637,16 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     act(() => sdk.lifecycle?.onRunStartedEvent({ event: { threadId: THREAD, runId: "run-1" } }));
     act(() => { input().onStop(); input().onStop(); });
     expect(sdk.post).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("karen-copilot-stop-request-pending").textContent)
+      .toContain("Waiting for backend acknowledgement");
+    expect(screen.queryByTestId("karen-copilot-stop-status")).toBeNull();
+    expect(sdk.stopAgent).not.toHaveBeenCalled();
     await act(async () => finish({
       status: "cancelling", cancel_requested: true, cancellation_confirmed: false,
     }));
+    expect(screen.queryByTestId("karen-copilot-stop-request-pending")).toBeNull();
+    expect(screen.getByTestId("karen-copilot-stop-status").textContent)
+      .toContain("confirmation is still pending");
     expect(sdk.stopAgent).toHaveBeenCalledTimes(1);
   });
 

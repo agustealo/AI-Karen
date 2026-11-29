@@ -92,6 +92,7 @@ export function KarenCopilotControlledChat({
   const [error, setError] = useState<string | null>(null);
   const [draftRecoveryFeedback, setDraftRecoveryFeedback] = useState<string | null>(null);
   const [stopStatus, setStopStatus] = useState<string | null>(null);
+  const [stopRequestPending, setStopRequestPending] = useState(false);
   const [checkableRunId, setCheckableRunId] = useState<string | null>(null);
   const [checkingStatus, setCheckingStatus] = useState(false);
   const lastStopRunId = useRef<string | null>(null);
@@ -190,7 +191,9 @@ export function KarenCopilotControlledChat({
   // A second click before SDK state flips to running must not start a
   // concurrent run or produce duplicate user-message writes.
   const submitPending = useRef(false);
-  const [submitting, setSubmitting] = useState(false);
+  // UI observation of the existing submission path, not run authority.
+  const [submissionPhase, setSubmissionPhase] = useState<"preparing" | "invoking" | "reconciling" | null>(null);
+  const submitting = submissionPhase !== null;
   const attachmentEditsDisabled = draftStatus !== "ready" || agent.isRunning ||
     submitting || failedSubmission !== null;
   const attachFiles = useCallback((references: DraftAttachment[]) => {
@@ -282,6 +285,7 @@ export function KarenCopilotControlledChat({
         observedRunId.current = event.runId;
         lastStopRunId.current = null;
         setStopStatus(null);
+        setStopRequestPending(false);
         setCheckableRunId(null);
         if (!finalityHoldRef.current) setError(null);
       },
@@ -360,7 +364,7 @@ export function KarenCopilotControlledChat({
       return;
     }
     submitPending.current = true;
-    setSubmitting(true);
+    setSubmissionPhase("preparing");
     reportBusy(true);
     setError(null);
     // This is an explicit user gesture. Governed runs retain the original
@@ -414,6 +418,7 @@ export function KarenCopilotControlledChat({
         submittedIdentity.current = revisionBoundSubmission && RUN_ID.test(submissionId)
           ? { conversationId, submissionId } : null;
         sdkInvocationPending.current = true;
+        setSubmissionPhase("invoking");
         try {
           if (attachedSubmission) {
             // Per-run hints only. The backend verifies the v2 identity and
@@ -445,13 +450,14 @@ export function KarenCopilotControlledChat({
             // Neither SDK resolution nor RUN_ERROR is permission to clear a
             // draft. Read the authenticated server state, including any
             // retirement committed despite a lost transport receipt.
+            setSubmissionPhase("reconciling");
             await refreshSubmittedDraft();
           }
         }
       } finally {
         submitPending.current = false;
         if (mounted.current) {
-          setSubmitting(false);
+          setSubmissionPhase(null);
           reportBusy(Boolean(agent.isRunning));
         }
       }
@@ -718,6 +724,7 @@ export function KarenCopilotControlledChat({
     if (pendingStopId.current === runId) return;
     pendingStopId.current = runId;
     const generation = runGeneration.current;
+    setStopRequestPending(true);
     setError(null);
     void (async () => {
       try {
@@ -733,6 +740,7 @@ export function KarenCopilotControlledChat({
         // is unchanged, but never apply it to a newer run.
         if (!mounted.current || runGeneration.current !== generation) return;
         lastStopRunId.current = runId;
+        setStopRequestPending(false);
         setCheckableRunId(receipt.cancellation_confirmed ? null : runId);
         setStopStatus(receipt.cancellation_confirmed
           ? "Karen confirmed this run was cancelled."
@@ -749,7 +757,10 @@ export function KarenCopilotControlledChat({
           setError("Karen could not verify the cancellation request. Check run status before retrying.");
         }
       } finally {
-        if (pendingStopId.current === runId) pendingStopId.current = null;
+        if (runGeneration.current === generation && pendingStopId.current === runId) {
+          pendingStopId.current = null;
+          if (mounted.current) setStopRequestPending(false);
+        }
       }
     })();
   }, [agent, conversationId, copilotkit, isReady]);
@@ -897,6 +908,8 @@ export function KarenCopilotControlledChat({
           </button>
         )}
       {finalityFeedback && <p role="status" className="px-3 py-2 text-sm">{finalityFeedback}</p>}
+      {stopRequestPending && <p role="status" data-testid="karen-copilot-stop-request-pending"
+        className="px-3 py-2 text-sm text-muted-foreground">Requesting cancellation… Waiting for backend acknowledgement.</p>}
       {stopStatus && <div className="flex flex-wrap items-center gap-2 border-b border-border/40 px-3 py-2">
         <p role="status" data-testid="karen-copilot-stop-status"
           className="text-sm text-muted-foreground">{stopStatus}</p>
@@ -953,6 +966,12 @@ export function KarenCopilotControlledChat({
       </div>
       <div data-testid="karen-copilot-composer-accessories" aria-label="Composer preferences"
         className="shrink-0 min-w-0 border-t border-border/60 bg-background/95">
+        {submissionPhase && !stopRequestPending && !stopStatus && <p role="status"
+          data-testid="karen-copilot-submission-phase" className="px-3 pt-1 text-xs text-muted-foreground">
+          {submissionPhase === "preparing" ? "Preparing message…"
+            : submissionPhase === "reconciling" ? "Checking saved draft…"
+            : agent.isRunning ? "Response stream active…" : "Waiting for response…"}
+        </p>}
         {draftStatus === "ready" && !draftSynced && <p role="status" className="px-3 pt-1 text-xs text-muted-foreground">
           Draft changes pending save…
         </p>}
