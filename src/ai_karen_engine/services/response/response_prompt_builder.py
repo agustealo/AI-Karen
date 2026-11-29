@@ -41,7 +41,7 @@ class ResponsePromptBuilder:
 
         if contract.requires_research_paragraph_citations:
             system_lines.extend([
-                "For this research paper, end every prose paragraph and list item with a bare parenthesized fetched source URL, for example (https://source.example/page) using only an actual authorized source URL.",
+                "For this research paper, end every prose paragraph and list item with a bare parenthesized fetched source URL, using the format (authorized source URL); substitute only an actual authorized URL.",
                 "Separate paragraphs with blank lines; use Markdown headings only for section labels, not factual assertions.",
                 "Do not put all citations in a final bibliography or on a separate citation-only line. Omit unsupported factual paragraphs; explain evidence limitations in the context of the cited evidence.",
             ])

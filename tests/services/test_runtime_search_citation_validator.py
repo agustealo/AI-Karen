@@ -463,6 +463,7 @@ def test_research_continuation_requires_citation_per_prose_block(answer):
     ("The report found 12 (https://example.org/a). Unsupported trailing assertion.",
      "uncited_research_paragraph"),
     ("The report found an event.\n\n(https://example.org/a)", "uncited_research_paragraph"),
+    ("The report found an event.\n(https://example.org/a)", "uncited_research_paragraph"),
     ("(https://example.org/a)", "missing_research_prose"),
     ("# https://example.org/a", "missing_research_prose"),
     ("The reported count was 12 https://example.org/a", "uncited_research_paragraph"),

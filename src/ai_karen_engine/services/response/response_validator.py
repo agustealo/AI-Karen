@@ -76,6 +76,13 @@ def _research_prose_blocks(text: str) -> list[str]:
                 blocks.append(" ".join(current))
                 current = []
             continue
+        # A citation-only physical line cannot retroactively cover prose.
+        if _RESEARCH_TERMINAL_CITATION.fullmatch(line):
+            if current:
+                blocks.append(" ".join(current))
+                current = []
+            blocks.append(line)
+            continue
         if _RESEARCH_LIST_ITEM.match(raw_line) and current:
             blocks.append(" ".join(current))
             current = []
