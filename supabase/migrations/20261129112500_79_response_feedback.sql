@@ -1,4 +1,4 @@
--- Candidate only: not a migration until generated and reviewed.
+-- KUX-04B1C: owner-scoped response feedback and retry receipts. Runtime activation requires live acceptance.
 BEGIN;
 ALTER TABLE public.runtime_chat_runs
  ADD CONSTRAINT runtime_chat_runs_feedback_reference_unique
