@@ -498,6 +498,12 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-29: KIQ-A03E4B5D5–B6B2 candidate lineage, delivery observation and rejection diagnostics (SOURCE_CANDIDATE)
+
+- #1432 retains the original ExpressionResult in request-local assessment admission (`cd41c54794afb503aedfa2da19bb4017537443d9`); identity and missing-handoff regressions in `fbe0afa7f2a08dc499141da054c64adb09e6829c`. Delivery digest observation in `697fd9f80b7abd382fd1b9a775826a9cb7314875` explicitly does not establish independent verification or assessment execution proof. Positive, negative and outcome projection regressions in `3e9ffa11766a5f1f6fb245b08477efb0aba2417f`.
+- At `3e9ffa11766a5f1f6fb245b08477efb0aba2417f`, 16/18 workflows passed at inspection, Medusa running, Ollama live failed. Earlier live run 46257802854 job 141330337404 passed authenticated settings-to-default-chat inference but failed reasoned response with gateway_provenance_unverified. Root rejection stage not established.
+- `a33b60d1b3ec33e773151e7bdcc5c1466f4e5ca7` adds bounded rejection stage diagnostics in the existing assessment path without raw evidence or prompt payloads. Fresh CI, diagnostic capture, root-cause correction, actual assessment execution receipt and live durable acceptance remain required. No gate relaxed. Production HOLD.
+
 ### 2026-11-29: KIQ-A03E4B4 bound premise proposal (SOURCE_CANDIDATE)
 
 - #1432 commits `17887c1c2cf2047f9f1d9da1091d29ca7b67ea0e`, `8d1efa4049bd431b2af244e5da4bb064cae3782e` and `6ba3e17d5a2abe890cacba08e667e953db31b7fa` introduce and return an immutable premise-specific proposal retaining the validated input digest and integer premise ordinals. Extend the existing three-label parser regressions for type isolation, exact references and stale candidate/premise order replay. Preserve research assessment and existing negative validation; no model execution, authority, independent truth or durable success claim.
