@@ -774,7 +774,9 @@ def test_premise_binding_cannot_be_admitted_as_research_assessment():
 @pytest.mark.parametrize("label", ["supported", "contradicted", "insufficient_evidence"])
 def test_premise_assessment_prompt_and_parser(label):
     import json
-    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_contracts import (
+        PremiseAssessmentInput, PremiseAssessmentProposal, ResearchUnitJudgment,
+    )
     from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
 
     binding = PremiseAssessmentInput("B.", ("If A then B.", "A."))
@@ -794,6 +796,22 @@ def test_premise_assessment_prompt_and_parser(label):
     }
     proposal = ResponseValidator.parse_premise_assessment(json.dumps(payload), binding)
     assert proposal is not None and proposal.label == label
+    assert type(proposal) is PremiseAssessmentProposal
+    assert not isinstance(proposal, ResearchUnitJudgment)
+    assert proposal.input_sha256 == binding.input_sha256
+    assert proposal.evidence_refs == tuple(
+        (p["ordinal"], p["content_sha256"])
+        for p in binding.to_assessor_payload()["premises"]
+    )
+    assert all(type(ordinal) is int for ordinal, _ in proposal.evidence_refs)
+    from dataclasses import replace
+    for changed in (
+        replace(binding, candidate=binding.candidate + " "),
+        replace(binding, premises=binding.premises[::-1]),
+    ):
+        assert ResponseValidator.parse_premise_assessment(
+            json.dumps(payload), changed
+        ) is None
     assert not hasattr(proposal, "verified")
     assert not hasattr(proposal, "authorized")
     payload["evidence_refs"] = []
