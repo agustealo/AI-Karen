@@ -313,3 +313,110 @@ async def test_search_route_rejects_forged_scope_and_sanitizes_failure():
         )
     assert failure.value.status_code == 503
     assert failure.value.detail == "Conversation search unavailable"
+
+
+
+@pytest.mark.asyncio
+async def test_search_http_boundary_uses_authenticated_identity_and_redacts_invalid_body(monkeypatch, caplog):
+    import logging
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from ai_karen_engine.api_routes.chat.conversation import router
+    from ai_karen_engine.auth import auth_middleware
+    from ai_karen_engine.core.runtime.conversation_runtime_gateway import get_conversation_runtime_gateway
+    from ai_karen_engine.core.security.auth_config import auth_config
+    from ai_karen_engine.server.exception_handlers import setup_exception_handlers
+    from ai_karen_engine.services.database.repositories.conversation_repository import (
+        ConversationTextSearchHit, ConversationTextSearchPage,
+    )
+
+    tenant, owner, cid, mid = [str(uuid4()) for _ in range(4)]
+    private = "PRIVATE_SEARCH_BODY_SENTINEL"
+    principal = {"tenant_id": tenant, "user_id": owner}
+    calls = []
+    fail = False
+
+    async def authenticated_user(request):
+        # Boundary fixture only. The real dependency resolution remains
+        # installed; this does not attest token/session validation.
+        return dict(principal)
+
+    monkeypatch.setattr(auth_config, "should_bypass_auth", lambda: False)
+    monkeypatch.setattr(auth_middleware, "get_current_user", authenticated_user)
+
+    class Gateway:
+        async def search_owned_text(self, context, **kwargs):
+            calls.append((context.tenant_id, context.user_id, kwargs))
+            if fail:
+                raise RuntimeError(private)
+            return ConversationTextSearchPage(
+                hits=(ConversationTextSearchHit(
+                    conversation_id=cid, title="Language", updated_at=datetime(2026, 11, 28),
+                    match_kind="message", excerpt="Wa a gwaan?", message_id=mid,
+                ),), has_more=False,
+            )
+
+    app = FastAPI()
+    setup_exception_handlers(app)
+    app.include_router(router, prefix="/api/conversations")
+    app.dependency_overrides[get_conversation_runtime_gateway] = lambda: Gateway()
+    endpoint = "/api/conversations/search"
+    with caplog.at_level(logging.WARNING):
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://testserver",
+        ) as client:
+            good = await client.post(endpoint, json={"text": "Wa a gwaan?", "limit": 2},
+                headers={"X-Tenant-ID": str(uuid4()), "X-User-ID": str(uuid4())})
+            assert good.status_code == 200
+            assert good.headers["cache-control"] == "no-store"
+            assert good.json() == {"hits": [{
+                "conversation_id": cid, "title": "Language",
+                "updated_at": "2026-11-28T00:00:00", "match_kind": "message",
+                "excerpt": "Wa a gwaan?", "message_id": mid,
+            }], "has_more": False}
+            assert calls == [(tenant, owner, {
+                "text": "Wa a gwaan?", "limit": 2,
+                "before_updated_at": None, "before_conversation_id": None,
+            })]
+
+            rejected = []
+            for body in (
+                {"text": private, "tenant_id": private},
+                {"text": private, "user_id": private},
+                {"text": private, "persona_scope_id": private},
+                {"text": {"private": private}},
+                {"text": private, "limit": True},
+                {"text": private, "before_updated_at": private},
+                {"text": private * 10},
+            ):
+                response = await client.post(endpoint, json=body)
+                assert response.status_code == 422
+                assert response.json()["detail"] == "Validation error"
+                rejected.append(response.text)
+
+            for invalid_principal in (
+                {"tenant_id": tenant},
+                {"user_id": owner},
+                {"tenant_id": "default", "user_id": owner},
+            ):
+                principal.clear()
+                principal.update(invalid_principal)
+                response = await client.post(endpoint, json={"text": private})
+                assert response.status_code == 401
+                rejected.append(response.text)
+
+            assert len(calls) == 1
+            principal.clear()
+            principal.update(tenant_id=tenant, user_id=owner)
+            fail = True
+            response = await client.post(endpoint, json={"text": private})
+            assert response.status_code == 503
+            assert response.json()["detail"] == "Conversation search unavailable"
+            rejected.append(response.text)
+            assert len(calls) == 2
+            assert calls[-1][:2] == (tenant, owner)
+
+    assert private not in caplog.text + "".join(rejected)

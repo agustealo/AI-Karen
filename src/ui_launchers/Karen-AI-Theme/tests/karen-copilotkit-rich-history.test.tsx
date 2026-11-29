@@ -24,8 +24,14 @@ vi.mock("@/lib/useAuth", () => ({
 }));
 
 vi.mock("@copilotkit/react-core/v2", () => ({
-  CopilotChatAssistantMessage: ({ message }: { message: { id: string; content: string } }) =>
-    <div data-testid="sdk-default-assistant">{message.content}</div>,
+  CopilotChatAssistantMessage: ({ message, additionalToolbarItems, isRunning, isLatest, toolbarVisible }: {
+    message: { id: string; content: string }; additionalToolbarItems?: React.ReactNode;
+    isRunning?: boolean; isLatest?: boolean; toolbarVisible?: boolean;
+  }) => <>
+    <div data-testid="sdk-default-assistant">{message.content}</div>
+    {toolbarVisible !== false && message.content.trim() && !(isRunning && isLatest) &&
+      <div data-testid="copilot-assistant-toolbar"><button type="button">Copy</button>{additionalToolbarItems}</div>}
+  </>,
   CopilotChatUserMessage: ({ message }: { message: { id: string; content: string } }) =>
     <div data-testid="sdk-default-user">{message.content}</div>,
 }));
@@ -75,10 +81,11 @@ const integrityEvent = {
   messageId: "assistant-1", value: { output_truncated: true },
 };
 
-function renderAssistant(events: unknown, id = "assistant-1") {
+function renderAssistant(events: unknown, id = "assistant-1", options: { content?: string; isRunning?: boolean; isLatest?: boolean; toolbarVisible?: boolean } = {}) {
   const parts = parseKarenVerifiedHistory(events, messages);
   const sdkProps = {
-    message: { id, role: "assistant", content: "Saved canonical reply" },
+    ...options,
+    message: { id, role: "assistant", content: options.content ?? "Saved canonical reply" },
   } as unknown as ComponentProps<typeof CopilotChatAssistantMessage>;
   return render(
     <KarenVerifiedHistoryProvider parts={parts}>
@@ -124,6 +131,37 @@ describe("KCON-140: native CopilotKit speaker attribution", () => {
   });
 });
 
+describe("KUX assistant action consolidation", () => {
+  it("mounts one SDK toolbar with compact speech and receipt, without duplicate evidence", () => {
+    renderAssistant([receiptEvent]);
+    const toolbar = screen.getByTestId("copilot-assistant-toolbar");
+    expect(toolbar.contains(screen.getByRole("button", { name: "Copy" }))).toBe(true);
+    expect(toolbar.contains(screen.getByRole("button", { name: "Read Karen's reply aloud" }))).toBe(true);
+    expect(toolbar.contains(screen.getByRole("button", { name: "Response details" }))).toBe(true);
+    expect(screen.getAllByTestId("karen-restored-execution-receipt")).toHaveLength(1);
+    expect(screen.queryByTestId("karen-execution-notice")).toBeNull();
+  });
+
+  it("discloses attested fallback and degradation without opening details", () => {
+    renderAssistant([{ ...receiptEvent, value: { ...receiptEvent.value, fallback_level: 1, degraded_mode: true } }]);
+    expect(screen.getByTestId("karen-execution-notice").textContent).toContain("Fallback and degraded execution");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it.each([
+    { isRunning: true, isLatest: true },
+    { content: "" },
+    { toolbarVisible: false },
+  ])("retains receipt access when the SDK toolbar is suppressed: %j", options => {
+    renderAssistant([receiptEvent], "assistant-1", options);
+    expect(screen.queryByTestId("copilot-assistant-toolbar")).toBeNull();
+    expect(screen.queryByTestId("karen-assistant-speech")).toBeNull();
+    const details = screen.getByTestId("karen-restored-execution-receipt");
+    expect(details.tagName).toBe("DETAILS");
+    expect(details.textContent).toContain("observed-model");
+  });
+});
+
 describe("CK-07E3 CopilotKit v2 rich restoration in native message slot", () => {
   it("preserves SDK message and mounts the existing verified clock and execution receipt", () => {
     renderAssistant([timeEvent, receiptEvent, integrityEvent]);
@@ -131,7 +169,9 @@ describe("CK-07E3 CopilotKit v2 rich restoration in native message slot", () => 
       .toBe("Saved canonical reply");
     expect(screen.getByTestId("karen-time-presentation").textContent)
       .toContain("8:34 AM");
-    expect(screen.getByTestId("karen-restored-execution-receipt").textContent)
+    expect(screen.queryByText("observed-model")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Response details" }));
+    expect(screen.getByRole("dialog", { name: "Response details" }).textContent)
       .toContain("observed-model");
     expect(screen.getByTestId("karen-output-truncated").textContent)
       .toContain("incomplete");

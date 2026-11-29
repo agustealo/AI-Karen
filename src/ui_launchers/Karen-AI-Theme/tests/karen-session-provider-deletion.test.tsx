@@ -200,6 +200,55 @@ describe("canonical SessionProvider deletion outcomes", () => {
     expect(window.localStorage.getItem(scopedKey(TEST_PRINCIPAL))).toBe(FIRST);
   });
 
+  it("never expands a missing canonical search result into a legacy session alias", async () => {
+    const missing = SECOND;
+    render(
+      <SessionProvider initialSessionId={FIRST} storagePrincipal={TEST_PRINCIPAL}>
+        <Probe />
+      </SessionProvider>,
+    );
+    await waitFor(() => expect(provider?.currentSession?.id).toBe(FIRST));
+    backend.get.mockImplementation(async (path: string) => {
+      if (path === `/api/conversations/${missing}`) throw new ApiError(404, "Not found");
+      if (path === `/api/conversations/by-session/${missing}`) {
+        return { ...firstConversation, id: "unrelated", session_id: missing };
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    backend.get.mockClear();
+    backend.post.mockClear();
+    let verified: boolean | undefined;
+    await act(async () => {
+      verified = await provider!.loadSession(missing, { canonicalOnly: true });
+    });
+    expect(verified).toBe(false);
+    expect(backend.get.mock.calls).toEqual([[`/api/conversations/${missing}`]]);
+    expect(backend.post).not.toHaveBeenCalled();
+    expect(provider?.currentSession?.id).toBe(FIRST);
+    expect(window.localStorage.getItem(scopedKey(TEST_PRINCIPAL))).toBe(FIRST);
+  });
+
+  it("opens an exact canonical discovery result when the backend verifies it", async () => {
+    render(
+      <SessionProvider initialSessionId={FIRST} storagePrincipal={TEST_PRINCIPAL}>
+        <Probe />
+      </SessionProvider>,
+    );
+    await waitFor(() => expect(provider?.currentSession?.id).toBe(FIRST));
+    backend.get.mockResolvedValue({
+      ...firstConversation, id: SECOND, session_id: SECOND,
+    });
+    backend.get.mockClear();
+    let verified: boolean | undefined;
+    await act(async () => {
+      verified = await provider!.loadSession(SECOND, { canonicalOnly: true });
+    });
+    expect(verified).toBe(true);
+    expect(backend.get.mock.calls).toEqual([[`/api/conversations/${SECOND}`]]);
+    expect(provider?.currentSession?.id).toBe(SECOND);
+    expect(window.localStorage.getItem(scopedKey(TEST_PRINCIPAL))).toBe(SECOND);
+  });
+
   it("accepts a legacy session alias only when the returned session_id matches", async () => {
     const legacy = "d565c10d-3caf-486d-85ac-ff21bda19c52";
     const canonical = "f0dfb9fd-7950-4e12-8fb1-8cf8252a57a8";
