@@ -946,3 +946,69 @@ def test_valid_premise_assessment_emits_no_rejection_diagnostic(caplog):
         and record.getMessage().startswith("premise_assessment_rejected:")
         for record in caplog.records
     )
+
+
+@pytest.mark.parametrize("fault", [
+    None, "foreign_input", "foreign_version", "foreign_ordinal",
+    "crossed_digest", "duplicate", "missing_evidence", "extra_field",
+    "invalid_label", "insufficient_evidence",
+])
+def test_candidate_bound_response_schema_matches_judgment_validator(fault):
+    import json
+    from jsonschema import Draft202012Validator
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    binding = PremiseAssessmentInput("private candidate", ("private first", "private second"))
+    schema = binding.to_response_schema()
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    premises = binding.to_assessor_payload()["premises"]
+    payload = {
+        "schema_version": "premise_assessment_v1",
+        "input_sha256": binding.input_sha256,
+        "label": "supported",
+        "evidence_refs": [{"ordinal": 0, "content_sha256": premises[0]["content_sha256"]}],
+    }
+    if fault == "foreign_input":
+        payload["input_sha256"] = "0" * 64
+    elif fault == "foreign_version":
+        payload["schema_version"] = "other"
+    elif fault == "foreign_ordinal":
+        payload["evidence_refs"][0]["ordinal"] = 2
+    elif fault == "crossed_digest":
+        payload["evidence_refs"][0]["content_sha256"] = premises[1]["content_sha256"]
+    elif fault == "duplicate":
+        payload["evidence_refs"] *= 2
+    elif fault == "missing_evidence":
+        payload["evidence_refs"] = []
+    elif fault == "extra_field":
+        payload["verified"] = True
+    elif fault == "invalid_label":
+        payload["label"] = "verified"
+    elif fault == "insufficient_evidence":
+        payload["label"] = "insufficient_evidence"
+        payload["evidence_refs"] = []
+    expected = fault in (None, "insufficient_evidence")
+    assert validator.is_valid(payload) is expected
+    assert (ResponseValidator.parse_premise_assessment(json.dumps(payload), binding) is not None) is expected
+    assert "private" not in json.dumps(schema)
+    schema["properties"]["input_sha256"]["const"] = "changed"
+    assert binding.to_response_schema()["properties"]["input_sha256"]["const"] == binding.input_sha256
+
+
+def test_single_premise_schema_binds_exact_evidence():
+    from jsonschema import Draft202012Validator
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    binding = PremiseAssessmentInput("B.", ("A implies B.",))
+    schema = binding.to_response_schema()
+    validator = Draft202012Validator(schema)
+    payload = {
+        "schema_version": "premise_assessment_v1",
+        "input_sha256": binding.input_sha256,
+        "label": "supported",
+        "evidence_refs": [{"ordinal": 0, "content_sha256": binding.to_assessor_payload()["premises"][0]["content_sha256"]}],
+    }
+    assert validator.is_valid(payload)
+    payload["evidence_refs"][0]["ordinal"] = False
+    assert not validator.is_valid(payload)
