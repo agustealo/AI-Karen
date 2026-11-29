@@ -510,6 +510,11 @@ Merge / rollout / rollback:
 
 - **KCON-210 / KCON-750, SOURCE_CANDIDATE:** Extend existing #1439 rather than create another authority owner. RuntimePolicy's issuer snapshot now includes allowed and denied reasoning modes, and first model-plan binding rejects modes absent from the actual issued allowlist. Previously the subsequent plan snapshot could freeze an already-widened grant. Real-policy admission regressions cover unissued plan-only modes and issuer-object mutation before/after context binding; soft bridge fixture supplies its explicit issued mode. No new mode, capability, topology or model invocation. Fresh exact-head CI required; semantic execution and Ollama durable completion remain unproven.
 
+### 2026-11-29: KIQ-A03E4A assessment binding boundary (SOURCE_CANDIDATE)
+
+- #1432 commits `840014a663d7ce4fa70d2703a729f9e3c30abb9e` and `86960c4913fd068f16b9c96d2bef3fdc6f4e82bb` reject malformed internal research assessment bindings before hashing or parsing proposals. Preserve the research wire schema, URL authority and strict judgment checks; ten parameterized negative cases cover malformed digest, units and passages. No new runtime, permission or persistence owner.
+- At `86960c4913fd068f16b9c96d2bef3fdc6f4e82bb`, nine of eighteen PR workflows passed and nine were running. This is a historical observation, not certification of a subsequent head. Ordinary verification remains blocked by the observed abstained status on the earlier durable Ollama gate. Non-web evidence binding and governed ordinary assessment are not implemented. Production HOLD.
+
 ### 2026-11-28: KCOG-C3D durable verification failure diagnostics (SOURCE_CANDIDATE)
 
 - #1438 exact head `b0cb0fc4bf08ca41140df1880c1e537935630721` job 141191988900 and #1432 exact head `55562afb26478499b9d1c54a0e358ee934b4b6c0` job 141198836210 both failed `verification_execution_receipt_unverified` after real Ollama setup. Research candidate assessment does not establish ordinary verification. Verifier v2 explicitly abstains on pre-generation objectives; positive C3D proof requires original success/completed. Exact failed predicate was not reported.
