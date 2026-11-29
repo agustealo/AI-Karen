@@ -495,7 +495,10 @@ def test_durable_premise_execution_projection_rejects_invalid_evidence(mutation)
     fields["evidence_refs"] = tuple(
         (ref["ordinal"], ref["content_sha256"]) for ref in execution["evidence_refs"]
     )
-    immutable_receipt = _PremiseAssessmentExecution(**fields)
+    from types import SimpleNamespace
+
+    execution_meter = SimpleNamespace(model_calls=2)
+    immutable_receipt = _PremiseAssessmentExecution(**fields, meter=execution_meter)
     with pytest.raises(FrozenInstanceError):
         immutable_receipt.assessment_model_calls = 0
     meta = {
@@ -516,7 +519,7 @@ def test_durable_premise_execution_projection_rejects_invalid_evidence(mutation)
     }
     receipt = ChatRuntime._inspect_premise_assessment_delivery(
         decision, meta, text=text, success=True, transcript_status="persisted",
-        observed_model_calls=2, correlation_id="corr-test",
+        observed_model_calls=2, correlation_id="corr-test", execution_meter=execution_meter,
     )
     assert receipt is not None
     assert receipt["assessment_execution_receipt_proven"] is False
@@ -524,18 +527,24 @@ def test_durable_premise_execution_projection_rejects_invalid_evidence(mutation)
     for calls, correlation in [(1, "corr-test"), (True, "corr-test"), (3, "corr-test"), (2, "foreign"), (None, None)]:
         unbound = ChatRuntime._inspect_premise_assessment_delivery(
             decision, meta, text=text, success=True, transcript_status="persisted",
-            observed_model_calls=calls, correlation_id=correlation,
+            observed_model_calls=calls, correlation_id=correlation, execution_meter=execution_meter,
         )
         assert unbound is not None
         assert "assessment_execution" not in unbound
     if mutation is None:
+        replay = ChatRuntime._inspect_premise_assessment_delivery(
+            decision, meta, text=text, success=True, transcript_status="persisted",
+            observed_model_calls=2, correlation_id="corr-test",
+            execution_meter=SimpleNamespace(model_calls=2),
+        )
+        assert replay is not None and "assessment_execution" not in replay
         assert receipt["assessment_execution"]["assessment_model_calls"] == 1
         assert "untrusted_extra" not in receipt["assessment_execution"]
         execution["evidence_refs"][0]["content_sha256"] = "changed"
         meta["premise_assessment_execution"] = execution
         forged = ChatRuntime._inspect_premise_assessment_delivery(
             decision, meta, text=text, success=True, transcript_status="persisted",
-            observed_model_calls=2, correlation_id="corr-test",
+            observed_model_calls=2, correlation_id="corr-test", execution_meter=execution_meter,
         )
         assert forged is not None and "assessment_execution" not in forged
         assert receipt["assessment_execution"]["evidence_refs"][0]["content_sha256"] == "b" * 64

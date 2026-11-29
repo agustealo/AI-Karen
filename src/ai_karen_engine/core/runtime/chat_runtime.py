@@ -6,7 +6,7 @@ import hashlib
 import json
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from ai_karen_engine.core.logging import get_logger
@@ -162,6 +162,7 @@ class _PremiseAssessmentExecution:
     assessment_status: str
     assessment_model_calls: int
     evidence_refs: tuple[tuple[int, str], ...]
+    meter: ExecutionBudgetMeter = field(repr=False, compare=False)
     schema_version: str = "premise_assessment_execution_v1"
     independent_verification_proven: bool = False
 
@@ -5593,6 +5594,7 @@ class ChatRuntime:
                 assessment_status=proposal.label,
                 assessment_model_calls=meter.model_calls - calls_before,
                 evidence_refs=tuple(proposal.evidence_refs),
+                meter=meter,
             ))
         return proposal
 
@@ -8621,7 +8623,7 @@ class ChatRuntime:
     @staticmethod
     def _inspect_premise_assessment_delivery(
         decision, provider_meta, *, text, success, transcript_status,
-        observed_model_calls=None, correlation_id=None,
+        observed_model_calls=None, correlation_id=None, execution_meter=None,
     ) -> Optional[Dict[str, Any]]:
         """Observe a bound delivery; do not claim independent verification."""
         if not ChatRuntime._requires_candidate_assessment(decision):
@@ -8648,7 +8650,14 @@ class ChatRuntime:
         from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
 
         receipt = provider_meta.get("premise_assessment_execution")
-        execution = receipt.to_projection() if type(receipt) is _PremiseAssessmentExecution else None
+        execution = (
+            receipt.to_projection()
+            if type(receipt) is _PremiseAssessmentExecution
+            and execution_meter is not None
+            and receipt.meter is execution_meter
+            and execution_meter.model_calls == observed_model_calls
+            else None
+        )
         provenance = provider_meta.get("provenance")
         refs = execution.get("evidence_refs") if isinstance(execution, dict) else None
         execution_matches = (
@@ -8773,6 +8782,7 @@ class ChatRuntime:
             transcript_status=transcript_status,
             observed_model_calls=meter.model_calls,
             correlation_id=get_correlation_context().correlation_id,
+            execution_meter=meter,
         )
         # Link observed execution to the original persisted *strategy*
         # decision, but only when the selected execution's typed provider
