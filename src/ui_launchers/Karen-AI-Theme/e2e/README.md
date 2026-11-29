@@ -875,6 +875,38 @@ bash ../../../scripts/ci/run_specialist_browser_acceptance.sh local ordinary-cha
 Install pinned frontend dependencies and Chromium before entering credentials. The local runner rejects dirty/wrong revisions, unapproved or non-loopback origins, inherited bypass credentials and partial configuration. It requires exactly one passing local scenario, no skips or retries, and deletes private browser output. Signed Docker and Vercel scenarios keep their existing admission rules; a local report cannot substitute for either. Report local runtime proof separately from image provenance and external deployment status.
 
 
+### KIQ-A01/A02/A03: delegated task and grounded research continuity
+
+Use the existing canonical consumer boot scenario on an approved disposable
+loopback stack. Independently verify the clean checkout, running images, local
+model endpoint and sanitized account. Set `KAREN_UX_EMAIL`, `KAREN_UX_PASSWORD`,
+`KAREN_CHAT_BOOT_REVISION` (full reviewed SHA), and
+`KAREN_TASK_CONTINUITY_PROVIDER`, `KAREN_TASK_CONTINUITY_MODEL`,
+`KAREN_TASK_CONTINUITY_ENGINE` (exact approved actual executor identifiers)
+in private operator configuration. The receipt must match actual, not requested,
+provider/model/engine on every model-backed turn; no degraded or fallback
+receipt counts as acceptance. Engine attribution is not independent proof of
+physical locality or outbound network isolation.
+
+From this directory after installing pinned dependencies and Chromium, run:
+
+```bash
+KAREN_LOCAL_CHAT_ACCEPTANCE=1 \
+KAREN_TASK_CONTINUITY_ACCEPTANCE=1 \
+KAREN_SANITIZED_ACCOUNT=true \
+KAREN_BASE_URL=http://127.0.0.1:8010 \
+npx playwright test copilotkit-consumer-boot.spec.ts --project=chromium --workers=1 --retries=0 --forbid-only --grep 'persists a real user message and a real assistant reply'
+```
+
+For a separate research run, additionally set
+`KAREN_RESEARCH_CONTINUITY_ACCEPTANCE=1`,
+`KAREN_SEARCH_ACCEPTANCE_REQUIRED=true`,
+`KAREN_SEARCH_ACCEPTANCE_PLATFORM=local` and
+`KAREN_LOCAL_SEARCH_ACCEPTANCE=1`. Do not use a saved browser state, a release
+mode, Vercel bypass credentials, or real user data. Require one passing scenario
+per invocation, zero skips/retries. Keep reports private; a source check is
+not a real local model or research run.
+
 ### KIQ-03G6: real local generated document delivery
 
 Use the existing `copilotkit-consumer-boot.spec.ts` on a disposable, explicitly approved loopback installation with exact reviewed frontend revision, real local provider, PostgreSQL and private Supabase Storage. No signed-release claim is implied. Configure three dedicated non-admin accounts (owner, distinct same-tenant B, distinct cross-tenant C), each with normal data-read access, and the owner with artifact-create permission. Independently verify the running images, installed local model, private bucket and account scopes. The trial creates one conversation and one text file, reads the actual bytes, downloads and deletes the temporary browser copy, reloads the conversation, tests signed-out and foreign denial while active, and archives only the exact verified owner file. If creation cannot be verified, the test refuses to guess a cleanup target; inspect the disposable tenant manually. A failed test is not acceptance. No traces, videos, screenshots, HTML/JSON reports or retries are allowed.

@@ -401,3 +401,17 @@ async def test_grounded_synthesis_rejects_fabricated_explicit_source_quotation(q
         assert output[1]["verified_citation_receipt_v1"]["urls"] == ("https://example.org/history",)
     gateway.generate.assert_awaited_once()
     meter.consume_model_call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("year,accepted", [("1962", True), ("1972", False)])
+async def test_grounded_synthesis_rejects_unsupported_terminal_number(year, accepted):
+    runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
+        model_text=f"Jamaica became independent in {year} (https://example.org/history)."
+    )
+    output = await runtime._synthesize_search_evidence(request, decision, plan, meter, retrieved)
+    assert (output is not None) is accepted
+    if accepted:
+        assert output[1]["verified_citation_receipt_v1"]["urls"] == ("https://example.org/history",)
+    gateway.generate.assert_awaited_once()
+    meter.consume_model_call.assert_awaited_once()
