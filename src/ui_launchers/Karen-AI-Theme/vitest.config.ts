@@ -24,6 +24,7 @@ export default defineConfig({
       'src/components/chat/copilotkit/useKarenPersistedDraft.test.tsx',
       'src/lib/response-feedback-api.test.ts',
       'src/components/chat/copilotkit/KarenResponseFeedback.test.tsx',
+      'src/components/chat/copilotkit/useFeedbackCapability.test.tsx',
     ],
     environment: 'jsdom',
     setupFiles: ['./tests/setup.ts'],
