@@ -92,6 +92,52 @@ class ResearchAssessmentProposal:
     judgments: tuple[ResearchUnitJudgment, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class PremiseAssessmentInput:
+    """Bind an entire candidate to explicit user premises, not external facts.
+
+    Construction does not establish authorization or independent truth.
+    The runtime must supply premises from the authenticated request.
+    """
+
+    candidate: str = field(repr=False)
+    premises: tuple[str, ...] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.candidate) is not str or not self.candidate.strip():
+            raise ValueError("invalid_assessment_candidate")
+        if (
+            type(self.premises) is not tuple
+            or not self.premises
+            or any(type(p) is not str or not p.strip() for p in self.premises)
+        ):
+            raise ValueError("invalid_assessment_premises")
+
+    @property
+    def answer_sha256(self) -> str:
+        return sha256(self.candidate.encode("utf-8")).hexdigest()
+
+    def to_assessor_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": "premise_assessment_v1",
+            "answer_sha256": self.answer_sha256,
+            "candidate": self.candidate,
+            "premises": [
+                {"ordinal": i, "content": premise,
+                 "content_sha256": sha256(premise.encode("utf-8")).hexdigest()}
+                for i, premise in enumerate(self.premises)
+            ],
+        }
+
+    @property
+    def input_sha256(self) -> str:
+        encoded = json.dumps(
+            self.to_assessor_payload(), sort_keys=True,
+            separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")
+        return sha256(encoded).hexdigest()
+
+
 @dataclass(slots=True)
 class ResponseContract:
     purpose: ResponsePurpose = "chat"
