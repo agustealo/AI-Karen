@@ -22,6 +22,8 @@ export default defineConfig({
       'src/lib/card-studio-api.test.ts',
       'src/components/card-studio/CardStudioWorkspace.test.tsx',
       'src/components/chat/copilotkit/useKarenPersistedDraft.test.tsx',
+      'src/lib/response-feedback-api.test.ts',
+      'src/components/chat/copilotkit/KarenResponseFeedback.test.tsx',
     ],
     environment: 'jsdom',
     setupFiles: ['./tests/setup.ts'],
