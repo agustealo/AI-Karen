@@ -173,23 +173,41 @@ class ReasoningExecutor:
             raise ValueError(
                 f"Reasoning tenant_id mismatch: {context.tenant_id} != {request.tenant_id}"
             )
+        if context.user_id != request.user_id:
+            raise ValueError("Reasoning user_id mismatch")
         if (
-            context.policy_decision_id
-            and context.policy_decision_id != plan.policy_decision_id
+            request.policy_decision_id != plan.policy_decision_id
+            or not plan.policy_decision_id
+            or (context.policy_decision_id
+                and context.policy_decision_id != plan.policy_decision_id)
         ):
             raise ValueError(
-                "ExecutionContext policy_decision_id does not match AuthorizedExecutionPlan"
+                "Reasoning policy_decision_id does not match AuthorizedExecutionPlan"
             )
+        # Production plans bind the principal. Use the existing scope check
+        # rather than creating a second authorization owner. Legacy unbound
+        # in-process plans remain a separate migration concern.
+        if (
+            plan.authorized_user_id or plan.authorized_tenant_id
+            or plan.authorized_session_id is not None
+        ) and not plan.matches_execution_scope(
+            user_id=context.user_id, tenant_id=context.tenant_id,
+            session_id=context.session_id,
+            policy_decision_id=request.policy_decision_id,
+        ):
+            raise ValueError("Reasoning plan subject scope mismatch")
 
         requested_modes = self._normalize_modes(request.reasoning_modes)
         authorized_modes = self._normalize_modes(plan.reasoning_modes)
-        if authorized_modes:
-            unauthorized = sorted(set(requested_modes) - set(authorized_modes))
-            if unauthorized:
-                raise ValueError(
-                    "ReasoningRequest contains modes not authorized by RuntimePolicy: "
-                    + ",".join(unauthorized)
-                )
+        # An empty list is an explicit absence of mode authority, not a
+        # wildcard. Generic reasoning capabilities and nested topology do not
+        # authorize a particular strategy or its model/tool execution.
+        unauthorized = sorted(set(requested_modes) - set(authorized_modes))
+        if unauthorized:
+            raise ValueError(
+                "ReasoningRequest contains modes not authorized by RuntimePolicy: "
+                + ",".join(unauthorized)
+            )
 
         valid_sensitivities = {
             sensitivity.value
@@ -325,6 +343,7 @@ class ReasoningExecutor:
         model_calls = 0
         tool_requests = 0
         disposition = ReasoningDisposition.COMPLETE.value
+        failed_strategy: str | None = None
 
         for strategy in strategies:
             if steps >= budget.max_reasoning_steps:
@@ -352,8 +371,12 @@ class ReasoningExecutor:
             except NativeRetirementUnverified:
                 raise
             except Exception as exc:
-                logger.error("Strategy %s failed: %s", strategy.strategy_id, exc)
-                continue
+                # Do not log potentially private evidence from an exception,
+                # or continue into a different strategy after a failed run.
+                logger.error("Strategy %s failed (%s)", strategy.strategy_id, type(exc).__name__)
+                failed_strategy = strategy.strategy_id
+                steps += 1
+                break
 
             steps += 1
             executed.append(strategy.strategy_id)
@@ -367,6 +390,10 @@ class ReasoningExecutor:
 
             if model_calls > budget.max_model_calls or tool_requests > budget.max_tool_requests:
                 raise BudgetExhaustedError()
+
+            if result.status == ReasoningStatus.FAILED.value:
+                failed_strategy = strategy.strategy_id
+                break
 
             all_hypotheses.extend(result.hypotheses)
             all_contradictions.extend(result.contradictions)
@@ -385,8 +412,25 @@ class ReasoningExecutor:
             if result.status == ReasoningStatus.ABSTAINED.value:
                 disposition = ReasoningDisposition.ABSTAIN.value
                 break
-            if result.status == ReasoningStatus.FAILED.value:
-                continue
+        if failed_strategy is not None:
+            # A returned or raised failure is not a successful reasoning
+            # conclusion. Retain bounded execution accounting, but never
+            # expose hypotheses or confidence from an incomplete strategy chain.
+            failed = self._failed_result(
+                "", "reasoning_strategy_failed", ReasoningErrorCode.STRATEGY_FAILURE,
+                started_at,
+            )
+            failed.evidence = evidence
+            failed.diagnostics.update({
+                "failed_strategy": failed_strategy,
+                "steps": steps,
+                "model_calls": model_calls,
+                "tool_requests": tool_requests,
+                "strategies_executed": executed,
+                "effective_reasoning_modes": effective_modes,
+                "disposition": failed.disposition,
+            })
+            return failed
 
         conclusion = self._build_conclusion(all_hypotheses, all_contradictions, assessment)
         status = ReasoningStatus.COMPLETED.value

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from ai_karen_engine.core.reasoning.contracts import (
     ReasoningAssessment,
     ReasoningBudget,
@@ -250,3 +252,120 @@ def test_default_verifier_abstains_without_candidate_bound_semantic_authority() 
     assert result.diagnostics["tool_requests"] == 0
     assert result.assessment.uncertainty_reasons == ["claim_verification_not_established"]
     assert not result.contradictions
+
+
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("prior_success", [False, True])
+def test_failed_reasoning_strategy_never_certifies_completion(raises, prior_success) -> None:
+    class FailingStrategy(RecordingStrategy):
+        async def execute(self, request, context, evidence, budget):
+            result = await super().execute(request, context, evidence, budget)
+            if raises:
+                raise RuntimeError("private evidence must not appear in the failure")
+            result.status = ReasoningStatus.FAILED.value
+            result.error_code = "strategy_failure"
+            # Even if the failing strategy includes a plausible hypothesis,
+            # it cannot be admitted as the completed reasoning conclusion.
+            return result
+
+    first = RecordingStrategy("prior", ["causal"])
+    failed = FailingStrategy("verify", ["verification"])
+    later = RecordingStrategy("later", ["refinement"])
+    strategies = [first, failed, later] if prior_success else [failed, later]
+    modes = ["causal", "verification", "refinement"] if prior_success else ["verification", "refinement"]
+    result = asyncio.run(ReasoningExecutor(strategies).execute(
+        make_request(*modes), make_plan(*modes), make_context(),
+    ))
+    assert result.status == ReasoningStatus.FAILED.value
+    assert result.disposition == "abstain"
+    assert result.error_code == "strategy_failure"
+    assert failed.calls == 1
+    assert later.calls == 0
+    assert first.calls == int(prior_success)
+    assert result.diagnostics["steps"] == 1 + int(prior_success)
+    assert result.diagnostics["model_calls"] == 0
+    assert result.diagnostics["tool_requests"] == 0
+    assert result.diagnostics["failed_strategy"] == "verify"
+    assert result.diagnostics["strategies_executed"] == (
+        (["prior"] if prior_success else []) + ([] if raises else ["verify"])
+    )
+    assert result.hypotheses == []
+    assert result.contradictions == []
+    assert float(result.assessment.confidence) == 0.0
+    assert "private evidence" not in result.conclusion
+    assert "private evidence" not in str(result.diagnostics)
+
+
+@pytest.mark.parametrize("topology", [
+    ExecutionTopology.REASONING,
+    ExecutionTopology.WORKFLOW,
+    ExecutionTopology.MULTI_AGENT,
+])
+@pytest.mark.parametrize("capability", ["reasoning", "*", "reasoning.verification"])
+def test_empty_authorized_modes_never_grant_requested_verification(topology, capability):
+    class NoRetrieval:
+        async def retrieve(self, request, context):
+            pytest.fail("unauthorized request reached evidence retrieval")
+
+    strategy = RecordingStrategy("verify-test", ["verification"], supports_model_calls=True)
+    plan = make_plan()
+    plan.topology = topology
+    plan.allowed_capabilities = [capability]
+    result = asyncio.run(ReasoningExecutor([strategy], NoRetrieval()).execute(
+        make_request("verification"), plan, make_context(),
+    ))
+    assert result.status == ReasoningStatus.FAILED.value
+    assert result.error_code == "invalid_request"
+    assert strategy.calls == 0
+    assert "not authorized" in result.conclusion
+
+
+@pytest.mark.parametrize("mismatch", [
+    "request_user", "request_policy", "plan_user", "plan_tenant", "plan_session",
+    "partial_plan_subject",
+])
+def test_reasoning_subject_mismatch_denied_before_retrieval(mismatch):
+    class NoRetrieval:
+        async def retrieve(self, request, context):
+            pytest.fail("mis-scoped request reached evidence retrieval")
+
+    request = make_request("verification")
+    plan = make_plan("verification")
+    context = make_context()
+    plan.authorized_user_id = context.user_id
+    plan.authorized_tenant_id = context.tenant_id
+    plan.authorized_session_id = "session-a"
+    context.session_id = "session-a"
+    if mismatch == "request_user":
+        request.user_id = "different-user"
+    elif mismatch == "request_policy":
+        request.policy_decision_id = "different-policy"
+    elif mismatch == "plan_user":
+        plan.authorized_user_id = "different-user"
+    elif mismatch == "plan_tenant":
+        plan.authorized_tenant_id = "different-tenant"
+    elif mismatch == "plan_session":
+        plan.authorized_session_id = "different-session"
+    elif mismatch == "partial_plan_subject":
+        plan.authorized_tenant_id = ""
+    strategy = RecordingStrategy("verify-test", ["verification"])
+    result = asyncio.run(ReasoningExecutor([strategy], NoRetrieval()).execute(
+        request, plan, context,
+    ))
+    assert result.status == ReasoningStatus.FAILED.value
+    assert result.error_code == "invalid_request"
+    assert strategy.calls == 0
+
+
+def test_matching_bound_subject_and_explicit_mode_preserve_execution():
+    request = make_request("verification")
+    plan = make_plan("verification")
+    context = make_context()
+    plan.authorized_user_id = context.user_id
+    plan.authorized_tenant_id = context.tenant_id
+    plan.authorized_session_id = "session-a"
+    context.session_id = "session-a"
+    strategy = RecordingStrategy("verify-test", ["verification"])
+    result = asyncio.run(ReasoningExecutor([strategy]).execute(request, plan, context))
+    assert result.status == ReasoningStatus.COMPLETED.value
+    assert strategy.calls == 1
