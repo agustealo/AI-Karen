@@ -347,7 +347,7 @@ def test_arm05c5b_private_participation_acceptance_suppresses_failure_context() 
 def test_task_continuity_reuses_approved_canonical_browser_and_receipt_contract() -> None:
     source = SPEC.read_text(encoding="utf-8")
     assert 'process.env.KAREN_TASK_CONTINUITY_ACCEPTANCE === "1"' in source
-    guard = source.split("if (taskContinuityAcceptance && (", 1)[1].split(")) throw", 1)[0]
+    guard = source.split("\nif (taskContinuityAcceptance && (", 1)[1].split(")) throw", 1)[0]
     for required in (
         "!localMode", "releaseMode", "authState", "personalContextAcceptance",
         "kcon770FaultAcceptance", "generatedDocumentAcceptance",
@@ -415,7 +415,7 @@ def test_research_continuity_requires_attested_grounded_turns_and_exact_citation
 
 def test_kiq_task_and_research_require_approved_local_executor_attribution() -> None:
     source = SPEC.read_text(encoding="utf-8")
-    guard = source.split("if (taskContinuityAcceptance && (", 1)[1].split(")) throw", 1)[0]
+    guard = source.split("\nif (taskContinuityAcceptance && (", 1)[1].split(")) throw", 1)[0]
     assert "!validApprovedLocalExecutor(taskExecutor)" in guard
     for key in ("PROVIDER", "MODEL", "ENGINE"):
         assert f"KAREN_TASK_CONTINUITY_{key}" in source
