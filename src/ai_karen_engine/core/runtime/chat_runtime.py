@@ -5980,6 +5980,7 @@ class ChatRuntime:
         *,
         token_sink: Optional[Callable[[str], Awaitable[None]]] = None,
         reasoning_preflight: Optional[Dict[str, Any]] = None,
+        candidate_sink: Optional[Callable[[ExpressionResult], None]] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         """Simple conversational path: CORTEX -> ExpressionGateway."""
         if decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY:
@@ -6171,6 +6172,8 @@ class ChatRuntime:
                 raise PermissionError("generated_artifact_presentation_denied")
             normalized["artifacts"] = [receipt]
             normalized["structured_content"] = {"presentation": presentation}
+        if candidate_sink is not None:
+            candidate_sink(result)
         return result.text, normalized
 
     async def _run_simple_stream(
@@ -6494,9 +6497,9 @@ class ChatRuntime:
 
     async def _resolve_assessed_delivery(
         self, request, decision, plan, meter, text, generation_meta, reasoning_meta,
+        *, candidate: Optional[ExpressionResult] = None,
     ):
         """Hold the exact candidate until a conditional judgment is admitted."""
-        from types import SimpleNamespace
         from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
         from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
 
@@ -6507,7 +6510,16 @@ class ChatRuntime:
             None,
         )
         if (
-            type(text) is str and text.strip()
+            isinstance(candidate, ExpressionResult)
+            and candidate.task_id == f"expr_{request.context.correlation_id}"
+            and candidate.text == text
+            and candidate.provider == generation_meta.get("actual_provider")
+            and candidate.model == generation_meta.get("actual_model")
+            and candidate.response_source == generation_meta.get("response_source")
+            and candidate.degraded is False
+            and candidate.metadata.get("fallback_level") == 0
+            and candidate.metadata.get("output_truncated") is not True
+            and type(text) is str and text.strip()
             and type(latest) is str and latest.strip()
             and generation_meta.get("degraded_mode") is False
             and generation_meta.get("fallback_level") == 0
@@ -6518,10 +6530,6 @@ class ChatRuntime:
             and generation_meta.get("actual_model")
         ):
             binding = PremiseAssessmentInput(text, (latest,))
-            candidate = SimpleNamespace(
-                text=text, provider=generation_meta["actual_provider"],
-                model=generation_meta["actual_model"],
-            )
             proposal = await self._assess_premise_candidate(
                 request, decision, plan, meter, candidate, binding,
             )
@@ -6563,18 +6571,22 @@ class ChatRuntime:
         ):
             return summary, reasoning_meta
 
+        candidates: List[ExpressionResult] = []
+        assessment_required = self._requires_candidate_assessment(decision)
         text, generation_meta = await self._run_simple(
             request,
             decision,
             plan,
             meter,
+            **({"candidate_sink": candidates.append} if assessment_required else {}),
             reasoning_preflight=self._trusted_reasoning_prompt_context(
                 plan, reasoning_meta
             ),
         )
-        if self._requires_candidate_assessment(decision):
+        if assessment_required:
             return await self._resolve_assessed_delivery(
                 request, decision, plan, meter, text, generation_meta, reasoning_meta,
+                candidate=candidates[0] if len(candidates) == 1 else None,
             )
         return text, self._combine_reasoning_and_generation_receipts(
             reasoning_meta, generation_meta
