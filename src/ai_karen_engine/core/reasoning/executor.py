@@ -325,6 +325,7 @@ class ReasoningExecutor:
         model_calls = 0
         tool_requests = 0
         disposition = ReasoningDisposition.COMPLETE.value
+        failed_strategy: str | None = None
 
         for strategy in strategies:
             if steps >= budget.max_reasoning_steps:
@@ -352,8 +353,12 @@ class ReasoningExecutor:
             except NativeRetirementUnverified:
                 raise
             except Exception as exc:
-                logger.error("Strategy %s failed: %s", strategy.strategy_id, exc)
-                continue
+                # Do not log potentially private evidence from an exception,
+                # or continue into a different strategy after a failed run.
+                logger.error("Strategy %s failed (%s)", strategy.strategy_id, type(exc).__name__)
+                failed_strategy = strategy.strategy_id
+                steps += 1
+                break
 
             steps += 1
             executed.append(strategy.strategy_id)
@@ -367,6 +372,10 @@ class ReasoningExecutor:
 
             if model_calls > budget.max_model_calls or tool_requests > budget.max_tool_requests:
                 raise BudgetExhaustedError()
+
+            if result.status == ReasoningStatus.FAILED.value:
+                failed_strategy = strategy.strategy_id
+                break
 
             all_hypotheses.extend(result.hypotheses)
             all_contradictions.extend(result.contradictions)
@@ -385,8 +394,25 @@ class ReasoningExecutor:
             if result.status == ReasoningStatus.ABSTAINED.value:
                 disposition = ReasoningDisposition.ABSTAIN.value
                 break
-            if result.status == ReasoningStatus.FAILED.value:
-                continue
+        if failed_strategy is not None:
+            # A returned or raised failure is not a successful reasoning
+            # conclusion. Retain bounded execution accounting, but never
+            # expose hypotheses or confidence from an incomplete strategy chain.
+            failed = self._failed_result(
+                "", "reasoning_strategy_failed", ReasoningErrorCode.STRATEGY_FAILURE,
+                started_at,
+            )
+            failed.evidence = evidence
+            failed.diagnostics.update({
+                "failed_strategy": failed_strategy,
+                "steps": steps,
+                "model_calls": model_calls,
+                "tool_requests": tool_requests,
+                "strategies_executed": executed,
+                "effective_reasoning_modes": effective_modes,
+                "disposition": failed.disposition,
+            })
+            return failed
 
         conclusion = self._build_conclusion(all_hypotheses, all_contradictions, assessment)
         status = ReasoningStatus.COMPLETED.value

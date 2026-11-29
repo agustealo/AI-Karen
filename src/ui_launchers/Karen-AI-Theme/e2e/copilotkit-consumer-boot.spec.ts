@@ -1,7 +1,7 @@
 import { expect, test } from "./fixtures/verified-search-deployment";
 import { signInApprovedKaren } from "./fixtures/approved-karen-login";
 import { openAutomationWorkspace } from "./fixtures/automation-workspace-navigation";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { approvedSpecialistIdentity, emptyFreshSpecialistHistory, validApprovedSpecialist, matchesApprovedSpecialistReceipt, validRuntimeRequestId, verifyFreshSpecialistEvidence, verifyAttestedSpecialistActivity, validApprovedLocalExecutor, matchesApprovedLocalExecutorReceipt, type ApprovedSpecialist, type ApprovedLocalExecutor } from "./fixtures/specialist-evidence";
 
@@ -136,6 +136,30 @@ function isVerifiedGenerativeResponseSource(responseSource: string): boolean {
  * thread gateway already verifies this snapshot before the SDK displays it.
  * Do not infer a model from the configured preference or the chat UI.
  */
+// Assert the actual pinned SDK toolbar on the canonical authenticated turn.
+async function expectUnifiedAssistantActions(page: Page, message: Locator, answer: string) {
+  const toolbar = message.getByTestId("copilot-assistant-toolbar");
+  await expect(toolbar).toHaveCount(1);
+  await expect(toolbar.getByTestId("copilot-copy-button")).toBeVisible();
+  if (answer.trim().length <= 8000 && answer.trim().length > 0) {
+    await expect(toolbar.getByRole("button", { name: "Read Karen's reply aloud" })).toBeVisible();
+  }
+  await expect(message.getByTestId("karen-restored-execution-receipt")).toHaveCount(1);
+  const trigger = toolbar.getByRole("button", { name: "Response details" });
+  await expect(trigger).toBeVisible();
+  const dialog = page.getByRole("dialog", { name: "Response details" });
+  await expect(dialog).toHaveCount(0);
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText(/^Executed provider:/)).toBeVisible();
+  await expect(dialog.getByText(/^Model:/)).toBeVisible();
+  await expect(dialog.getByText(/^Response source:/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+}
+
 async function expectVerifiedExecutionReceipt(
   page: Page, conversationId: string, persistedAnswer: string,
   specialist?: ApprovedSpecialist,
@@ -883,6 +907,9 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
       shell.getByTestId("karen-copilot-assistant-message").filter({ hasText: persistedAnswer }).last(),
       "The live chat must render the persisted assistant reply before reload",
     ).toBeVisible({ timeout: 30_000 });
+    await expectUnifiedAssistantActions(page,
+      shell.getByTestId("karen-copilot-assistant-message").filter({ hasText: persistedAnswer }).last(),
+      persistedAnswer);
 
     // KCON-490: real multi-turn regression in the SAME authenticated browser,
     // immediately AFTER first model reply, BEFORE any reload can reset SDK
@@ -1180,6 +1207,9 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
       restored.getByTestId("karen-copilot-assistant-message").filter({ hasText: persistedAnswer }).last(),
       "The actual persisted assistant reply must be rendered after reload",
     ).toBeVisible({ timeout: 30_000 });
+    await expectUnifiedAssistantActions(page,
+      restored.getByTestId("karen-copilot-assistant-message").filter({ hasText: persistedAnswer }).last(),
+      persistedAnswer);
     expect(browserErrors, "Chat submit and restore must not cause browser or chunk errors").toEqual([]);
     if (approvedSpecialist) {
       await expectFreshSpecialistIsolation(page, target, id!, firstReceipt.runtimeRequestId!, approvedSpecialist);
