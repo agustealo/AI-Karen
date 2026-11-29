@@ -30,6 +30,20 @@ class ResponseFeedbackMutation:
             )
         )
 
+    @classmethod
+    def describe_capabilities(
+        cls, *, context: ChatExecutionContext, features: object,
+    ) -> dict[str, object]:
+        """Authenticated feature discovery only, never response authorization."""
+        context.require_authenticated_user()
+        if not (
+            context.tenant_id and context.user_id
+            and context.request_id and context.correlation_id
+        ):
+            raise PermissionError("Authenticated feedback capability context required")
+        enabled = cls.mutations_enabled(features)
+        return {"schema_version": 1, "mutation_enabled": enabled}
+
     async def read_current(
         self, *, context: ChatExecutionContext, target: FeedbackTarget,
     ) -> FeedbackState:

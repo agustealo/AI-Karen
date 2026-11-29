@@ -1360,6 +1360,30 @@ class ResponseFeedbackMutationRequest(BaseModel):
         return value
 
 
+@router.get("/chat/ag-ui/feedback/capabilities")
+async def get_ag_ui_feedback_capabilities(
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Authenticated feature hint; every response still needs fresh readback."""
+    from ai_karen_engine.core.runtime.response_feedback_mutation import ResponseFeedbackMutation
+
+    correlation_id = str(uuid.uuid4())
+    headers = {"Cache-Control": "private, no-store", "X-Correlation-Id": correlation_id}
+    try:
+        context = _execution_context(
+            user=user, session_id=correlation_id, conversation_id=None,
+            request_id=correlation_id, correlation_id=correlation_id,
+        )
+        capabilities = ResponseFeedbackMutation.describe_capabilities(
+            context=context, features=get_runtime_settings().features,
+        )
+    except (PermissionError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=401, detail="Authentication required", headers=headers,
+        ) from exc
+    return JSONResponse(status_code=200, content=capabilities, headers=headers)
+
+
 @router.post("/chat/ag-ui/feedback/mutations")
 async def mutate_ag_ui_response_feedback(
     mutation: ResponseFeedbackMutationRequest,

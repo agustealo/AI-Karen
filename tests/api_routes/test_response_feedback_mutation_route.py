@@ -164,3 +164,71 @@ async def test_readback_rejects_before_repository(monkeypatch, enabled, valid, e
         )
     assert caught.value.status_code == expected
     read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge,durable,writes,enabled", [
+    (True, True, True, True), (True, True, False, False),
+    (True, False, True, False), (False, True, True, False),
+    (True, True, "true", False),
+])
+async def test_feedback_capability_is_authenticated_feature_hint(
+    monkeypatch, bridge, durable, writes, enabled,
+):
+    monkeypatch.setattr(ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=bridge, enable_ag_ui_durable_runs=durable,
+                                 enable_response_feedback_mutations=writes),
+    ))
+    context = SimpleNamespace(
+        tenant_id="tenant", user_id="owner", request_id="request",
+        correlation_id="correlation", require_authenticated_user=Mock(),
+    )
+    factory = Mock(return_value=context)
+    monkeypatch.setattr(ingress, "_execution_context", factory)
+    read = AsyncMock()
+    execute = AsyncMock()
+    monkeypatch.setattr(ResponseFeedbackMutation, "read_current", read)
+    monkeypatch.setattr(ResponseFeedbackMutation, "execute", execute)
+    response = await ingress.get_ag_ui_feedback_capabilities(user={})
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["x-correlation-id"]
+    assert json.loads(response.body) == {"schema_version": 1, "mutation_enabled": enabled}
+    context.require_authenticated_user.assert_called_once()
+    assert factory.call_args.kwargs["conversation_id"] is None
+    read.assert_not_awaited()
+    execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied,tenant", [(True, "tenant"), (False, None)])
+async def test_feedback_capability_rejects_unverified_context(monkeypatch, denied, tenant):
+    context = SimpleNamespace(
+        tenant_id=tenant, user_id="owner", request_id="request", correlation_id="correlation",
+        require_authenticated_user=Mock(side_effect=PermissionError("secret") if denied else None),
+    )
+    monkeypatch.setattr(ingress, "_execution_context", Mock(return_value=context))
+    with pytest.raises(HTTPException) as caught:
+        await ingress.get_ag_ui_feedback_capabilities(user={})
+    assert caught.value.status_code == 401
+    assert caught.value.headers["Cache-Control"] == "private, no-store"
+    assert "secret" not in caught.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authorization", [None, "Bearer invalid-feedback-capability-token"])
+async def test_feedback_capability_http_rejects_unsigned_sessions(monkeypatch, authorization):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from ai_karen_engine.core.security.auth_config import auth_config
+
+    monkeypatch.setattr(auth_config, "should_bypass_auth", lambda: False)
+    app = FastAPI()
+    app.include_router(ingress.router)
+    headers = {"Authorization": authorization} if authorization else {}
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+    ) as http:
+        response = await http.get("/chat/ag-ui/feedback/capabilities", headers=headers)
+    assert response.status_code == 401
