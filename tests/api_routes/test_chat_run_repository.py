@@ -531,10 +531,12 @@ async def test_invalid_retry_identity_never_opens_transaction(monkeypatch, ident
 @pytest.mark.parametrize("count", [0, 1, 2])
 async def test_exact_completed_response_lock_rejects_ambiguous_targets(count):
     message_id = str(uuid.uuid4())
+    user_message_id = str(uuid.uuid4())
     rows = [
         {
             "execution_id": str(uuid.uuid4()),
             "request_id": "request",
+            "user_message_id": user_message_id,
             "assistant_message_digest": "a" * 64,
         }
         for _ in range(count)
@@ -563,7 +565,7 @@ async def test_exact_completed_response_lock_rejects_ambiguous_targets(count):
         assistant_message_id=message_id, db_session=ScopedSession(),
     )
     assert result == (
-        (rows[0]["execution_id"], "request", "a" * 64) if count == 1 else None
+        (rows[0]["execution_id"], "request", "a" * 64, user_message_id) if count == 1 else None
     )
 
 
@@ -578,3 +580,74 @@ async def test_exact_completed_response_invalid_identity_never_executes_sql():
             tenant_id=TENANT, user_id=OWNER, conversation_id=THREAD,
             assistant_message_id="not-a-uuid", db_session=Unreachable(),
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["valid", "missing_run", "missing_owner", "missing_message",
+                                  "wrong_role", "changed_metadata", "changed_content",
+                                  "wrong_request", "malformed_metadata"])
+async def test_feedback_response_verification_locks_then_rechecks_digest(monkeypatch, case):
+    from ai_karen_engine.services.database.repositories.conversation_repository import (
+        Message, canonical_message_digest,
+    )
+    from ai_karen_engine.services.database.repositories.postgres_conversation_repository import (
+        PostgresConversationRepository,
+    )
+
+    assistant_id, user_id, execution = (str(uuid.uuid4()) for _ in range(3))
+    metadata = {"request_id": "request"}
+    digest = canonical_message_digest(Message(
+        id=assistant_id, conversation_id=THREAD, tenant_id=TENANT,
+        role="assistant", content="answer", metadata=metadata,
+    ))
+    rows = [
+        {"message_id": user_id, "role": "user", "content": "question",
+         "message_metadata": metadata.copy()},
+        {"message_id": assistant_id, "role": "assistant", "content": "answer",
+         "message_metadata": metadata.copy()},
+    ]
+    if case == "missing_message":
+        rows.pop()
+    elif case == "wrong_role":
+        rows[0]["role"] = "assistant"
+    elif case == "changed_metadata":
+        rows[1]["message_metadata"]["user_feedback"] = "positive"
+    elif case == "changed_content":
+        rows[1]["content"] = "edited"
+    elif case == "wrong_request":
+        rows[0]["message_metadata"]["request_id"] = "foreign"
+    elif case == "malformed_metadata":
+        rows[1]["message_metadata"] = "{"
+
+    calls = []
+
+    class Session:
+        async def execute(self, statement, parameters):
+            sql = str(statement)
+            assert parameters["tenant"] == TENANT and parameters["owner"] == OWNER
+            assert "FOR SHARE" in sql
+            if "public.conversations" in sql:
+                calls.append("owner")
+                return SimpleNamespace(scalar_one_or_none=lambda: None if case == "missing_owner" else 1)
+            calls.append("messages")
+            assert "public.messages" in sql
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: rows))
+
+    session = Session()
+
+    async def lock(self, **kwargs):
+        assert kwargs["db_session"] is session
+        assert kwargs["assistant_message_id"] == assistant_id
+        calls.append("run")
+        return None if case == "missing_run" else (execution, "request", digest, user_id)
+
+    monkeypatch.setattr(repository.SqlChatRunRepository, "lock_exact_completed_response", lock)
+    result = await PostgresConversationRepository.lock_verified_feedback_response(
+        session, tenant_id=TENANT, user_id=OWNER, conversation_id=THREAD,
+        assistant_message_id=assistant_id,
+    )
+    assert result == ((execution, digest) if case == "valid" else None)
+    assert calls == (
+        ["run"] if case == "missing_run" else
+        ["run", "owner"] if case == "missing_owner" else ["run", "owner", "messages"]
+    )

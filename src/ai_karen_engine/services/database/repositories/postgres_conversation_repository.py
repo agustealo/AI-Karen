@@ -123,6 +123,81 @@ class PostgresConversationRepository(ConversationRepository):
         self._conversation_table = "conversations"
         self._message_table = "messages"
 
+    @staticmethod
+    async def lock_verified_feedback_response(
+        session: AsyncSession, *, tenant_id: str, user_id: str,
+        conversation_id: str, assistant_message_id: str,
+    ) -> tuple[str, str] | None:
+        """Verify immutable response evidence within an authenticated transaction.
+
+        Return execution ID and canonical digest only. The caller owns
+        transaction lifetime, active-session authorization and any rating write.
+        Never use this result outside the transaction that holds these locks.
+        """
+        from ai_karen_engine.persistence.repositories.chat_run_repository import (
+            SqlChatRunRepository,
+        )
+
+        proof = await SqlChatRunRepository().lock_exact_completed_response(
+            tenant_id=tenant_id, user_id=user_id,
+            conversation_id=conversation_id, assistant_message_id=assistant_message_id,
+            db_session=session,
+        )
+        if proof is None:
+            return None
+        execution_id, request_id, digest, user_message_id = proof
+        if user_message_id == assistant_message_id:
+            return None
+        scope = {
+            "tenant": tenant_id, "owner": user_id, "conversation": conversation_id,
+            "assistant": assistant_message_id, "user_message": user_message_id,
+        }
+        owner = await session.execute(
+            text("""
+                SELECT 1 FROM public.conversations
+                WHERE conversation_id = CAST(:conversation AS uuid)
+                  AND tenant_id = CAST(:tenant AS uuid)
+                  AND user_id = CAST(:owner AS uuid)
+                FOR SHARE
+            """),
+            scope,
+        )
+        if owner.scalar_one_or_none() is None:
+            return None
+        result = await session.execute(
+            text("""
+                SELECT message_id::text AS message_id, role, content, message_metadata
+                FROM public.messages
+                WHERE conversation_id = CAST(:conversation AS uuid)
+                  AND message_id IN (CAST(:assistant AS uuid), CAST(:user_message AS uuid))
+                ORDER BY message_id
+                FOR SHARE
+            """),
+            scope,
+        )
+        rows = result.mappings().all()
+        if len(rows) != 2:
+            return None
+        messages = {str(row["message_id"]): row for row in rows}
+        for identity, role in ((user_message_id, "user"), (assistant_message_id, "assistant")):
+            row = messages.get(identity)
+            if row is None or row["role"] != role:
+                return None
+            try:
+                metadata = row["message_metadata"]
+                if isinstance(metadata, str):
+                    metadata = json.loads(metadata)
+                if not isinstance(metadata, dict) or metadata.get("request_id") != request_id:
+                    return None
+                if role == "assistant" and canonical_message_digest(Message(
+                    id=identity, conversation_id=conversation_id, tenant_id=tenant_id,
+                    role=role, content=row["content"], metadata=metadata,
+                )) != digest:
+                    return None
+            except (ValueError, TypeError, OverflowError):
+                return None
+        return execution_id, digest
+
     async def _session(self) -> AsyncSession:
         return self._session_factory()
 

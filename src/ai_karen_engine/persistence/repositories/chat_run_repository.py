@@ -1024,10 +1024,10 @@ class SqlChatRunRepository:
     async def lock_exact_completed_response(
         self, *, tenant_id: str, user_id: str, conversation_id: str,
         assistant_message_id: str, db_session: AsyncSession,
-    ) -> tuple[str, str, str] | None:
+    ) -> tuple[str, str, str, str] | None:
         """Lock one unambiguous run in the caller's owner-scoped transaction.
 
-        Returns execution ID, request ID and saved digest, not authorization
+        Returns execution ID, request ID, saved digest and user message ID, not authorization
         to mutate. The caller must subsequently lock the conversation and
         transcript pair and revalidate their identity and canonical digest.
         Unlike history replay, this lookup has no transcript page limit.
@@ -1041,7 +1041,8 @@ class SqlChatRunRepository:
         result = await db_session.execute(
             text(f"""
                 SELECT r.execution_id::text AS execution_id,
-                       r.request_id, r.assistant_message_digest
+                       r.request_id, r.assistant_message_digest,
+                       r.user_message_id::text AS user_message_id
                 FROM public.runtime_chat_runs r
                 WHERE r.tenant_id = CAST(:tenant AS uuid)
                   AND r.user_id = CAST(:owner AS uuid)
@@ -1062,7 +1063,7 @@ class SqlChatRunRepository:
         row = rows[0]
         return (
             str(row["execution_id"]), str(row["request_id"]),
-            str(row["assistant_message_digest"]),
+            str(row["assistant_message_digest"]), str(row["user_message_id"]),
         )
 
     async def completed(self, lease: ChatRunLease) -> bool:
