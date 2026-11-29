@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-28: KIQ-A03E2B4B issuer-to-plan reasoning-mode authority
+
+- **KCON-210 / KCON-750, SOURCE_CANDIDATE:** Extend existing #1439 rather than create another authority owner. RuntimePolicy's issuer snapshot now includes allowed and denied reasoning modes, and first model-plan binding rejects modes absent from the actual issued allowlist. Previously the subsequent plan snapshot could freeze an already-widened grant. Real-policy admission regressions cover unissued plan-only modes and issuer-object mutation before/after context binding; soft bridge fixture supplies its explicit issued mode. No new mode, capability, topology or model invocation. Fresh exact-head CI required; semantic execution and Ollama durable completion remain unproven.
+
 ### 2026-11-28: KIQ-A03E2B4A explicit reasoning-mode and subject enforcement
 
 - **KCON-210 / KCON-750, SOURCE_CANDIDATE:** Audit found that ReasoningExecutor checked requested modes only when the authorized list was nonempty, so empty authorization could admit arbitrary requested reasoning in reasoning/workflow/multi-agent topologies. Always enforce the subset check before retrieval. Match request user and policy to context/plan and reuse AuthorizedExecutionPlan.matches_execution_scope for bound subjects, rejecting partial/foreign plan scope. Preserve legacy fully unbound in-process plans as a disclosed migration concern. Existing executor authority suite adds empty-mode/wildcard, nested topology, foreign principal/session/policy and matching-scope regressions. No new mode, provider execution or authorization grant; live semantic assessment and the durable Ollama completion regression remain unresolved. Fresh exact-head CI pending.
