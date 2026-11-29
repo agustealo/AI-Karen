@@ -5513,38 +5513,95 @@ class ChatRuntime:
         Keep the research-specific admission checks here as well: an internal
         caller must not bypass the candidate or topology boundary.
         """
+        from ai_karen_engine.services.response.response_contracts import ResearchAssessmentInput
+
+        if type(binding) is not ResearchAssessmentInput:
+            return None
         return await self._execute_bound_assessment(
             request, decision, plan, meter, candidate,
             binding=binding,
         )
+
+    async def _assess_premise_candidate(
+        self, request, decision, plan, meter, candidate, binding,
+    ):
+        """Return a bound conditional judgment, never independent verification."""
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        if type(binding) is not PremiseAssessmentInput:
+            return None
+        result = await self._execute_bound_assessment(
+            request, decision, plan, meter, candidate, binding=binding,
+        )
+        if result is None:
+            return None
+        return ResponseValidator.parse_premise_assessment(result.text, binding)
 
     async def _execute_bound_assessment(
         self, request, decision, plan, meter, candidate, *, binding,
     ):
         """Canonical assessment execution; admit only known typed contracts.
 
-        Research admission remains here so callers cannot bypass the
-        research-specific entry point. Unsupported contracts fail closed.
+        Contract-specific admission stays here, including for direct internal
+        callers. Unsupported contracts fail closed.
         """
         from ai_karen_engine.core.expression.contracts import ExpressionTask
         from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
         from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
         from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
-        from ai_karen_engine.services.response.response_contracts import ResearchAssessmentInput
+        from ai_karen_engine.services.response.response_contracts import (
+            PremiseAssessmentInput, ResearchAssessmentInput,
+        )
         from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
 
         context = request.context
+        if type(binding) is ResearchAssessmentInput:
+            if not (
+                binding.units
+                and binding.answer_sha256 == hashlib.sha256(candidate.text.strip().encode("utf-8")).hexdigest()
+                and decision.intent == "search.general"
+                and decision.topology is ExecutionTopology.DIRECT
+                and plan.topology is ExecutionTopology.DIRECT
+                and not decision.is_graph_required
+            ):
+                return None
+            mode = "research_assessment"
+            messages = ResponsePromptBuilder.build_research_assessment_messages(binding)
+        elif type(binding) is PremiseAssessmentInput:
+            # The complete latest user turn is a conditional premise, not
+            # independent evidence. Never admit caller-invented premises.
+            latest = next(
+                (msg.get("content") for msg in reversed(request.messages)
+                 if msg.get("role") == "user"),
+                None,
+            )
+            if not (
+                type(latest) is str
+                and binding.premises == (latest,)
+                and binding.candidate == candidate.text
+                and decision.topology is ExecutionTopology.REASONING
+                and plan.topology is ExecutionTopology.REASONING
+                and not decision.graph_required
+                and not decision.requires_agent_delegation
+                and not decision.requires_parallel_execution
+                and not decision.requires_resumability
+                and not decision.tool_requirements
+                and not decision.plugin_candidates
+                and not decision.memory_recall_required
+                and not self._attachment_restriction_required(request)
+                and decision.intent != "search.general"
+                and decision.intent != GENERATED_TEXT_ARTIFACT_CAPABILITY
+            ):
+                return None
+            mode = "premise_assessment"
+            messages = ResponsePromptBuilder.build_premise_assessment_messages(binding)
+        else:
+            return None
         if not (
             isinstance(context, ChatExecutionContext)
-            and isinstance(binding, ResearchAssessmentInput)
-            and binding.units
-            and binding.answer_sha256 == hashlib.sha256(candidate.text.strip().encode("utf-8")).hexdigest()
-            and decision.intent == "search.general"
-            and decision.topology is ExecutionTopology.DIRECT
-            and plan.topology is ExecutionTopology.DIRECT
             and set(decision.reasoning_modes) == {"verification"}
             and set(plan.reasoning_modes) == {"verification"}
-            and not decision.is_graph_required
             and not decision.requires_human_gate
             and not plan.approval_requirements
             and getattr(decision.risk_level, "value", decision.risk_level) in {"low", "medium"}
@@ -5563,9 +5620,9 @@ class ChatRuntime:
             authenticated_context=context,
         )
         task = ExpressionTask(
-            task_id=f"research_assessment_{context.correlation_id}",
+            task_id=f"{mode}_{context.correlation_id}",
             kind="chat",
-            messages=ResponsePromptBuilder.build_research_assessment_messages(binding),
+            messages=messages,
             response_mode="text",
             required_capabilities=list(decision.required_capabilities),
             forbidden_capabilities=list(decision.forbidden_capabilities),
@@ -5573,7 +5630,7 @@ class ChatRuntime:
             max_tokens=self._resolve_chat_generation_max_tokens(request, plan),
             temperature=0, timeout_ms=decision.time_budget_ms,
             correlation_id=context.correlation_id, request_id=context.request_id,
-            metadata={"execution_mode": "research_assessment"},
+            metadata={"execution_mode": mode},
             execution_admission=admission,
             remaining_execution_ms=meter.remaining_duration_ms,
             authorize_external_engine_attempt=ChatRuntime._external_engine_attempt_guard(self, request, plan),
