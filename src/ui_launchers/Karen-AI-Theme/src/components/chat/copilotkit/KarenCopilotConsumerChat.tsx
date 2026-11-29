@@ -207,7 +207,7 @@ export function KarenCopilotConsumerChat({
                       type="button"
                       key={session.id}
                       disabled={navigationBusy || runBusy}
-                      onClick={() => void performNavigation(async () => loadSession(session.id))}
+                      onClick={() => void performNavigation(async () => loadSession(session.id, { canonicalOnly: true }))}
                       className="block min-h-11 w-full truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
                     >
                       {session.title || "Untitled conversation"}
@@ -342,7 +342,7 @@ export function KarenCopilotConsumerChat({
               <button type="button" key={session.id} disabled={navigationBusy || runBusy}
                 data-conversation-id={session.id}
                 aria-current={session.id === currentSession.id ? "page" : undefined}
-                onClick={() => void performNavigation(() => loadSession(session.id))}
+                onClick={() => void performNavigation(() => loadSession(session.id, { canonicalOnly: true }))}
                 className="block min-h-11 w-full truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
                 {session.title || "Untitled conversation"}
               </button>

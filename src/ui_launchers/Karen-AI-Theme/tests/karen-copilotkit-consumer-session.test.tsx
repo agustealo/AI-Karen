@@ -123,7 +123,7 @@ describe("CopilotKit consumer session adapter", () => {
     });
     expect(screen.queryByRole("button", { name: "Other conversation" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Saved conversation" }));
-    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(FIRST));
+    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(FIRST, { canonicalOnly: true }));
     expect(state.createNewSession).not.toHaveBeenCalled();
     expect(state.mounts).toHaveLength(0);
   });
@@ -214,7 +214,7 @@ describe("CopilotKit consumer session adapter", () => {
     fireEvent.change(search, { target: { value: "beta" } });
     expect(screen.queryByRole("button", { name: "Project Alpha" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Research Beta" }));
-    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(SECOND));
+    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(SECOND, { canonicalOnly: true }));
     expect(screen.queryByRole("searchbox")).toBeNull();
     // No optimistic local session switch: SessionProvider decides the identity.
     expect(screen.getByTestId("owned-copilot-chat").textContent).toBe(FIRST);

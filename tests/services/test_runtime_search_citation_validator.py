@@ -658,3 +658,16 @@ def test_assessment_prompt_binds_data_and_rejects_duplicate_json_keys():
     payload["judgments"][0]["label"] = "insufficient_evidence"
     payload["judgments"][0]["evidence_refs"] = []
     assert ResponseValidator.parse_research_assessment(json.dumps(payload), binding) is not None
+
+
+@pytest.mark.parametrize("separator", [" ", "\t", "; ", ", "])
+def test_detached_multiple_research_references_cannot_retroactively_cover_prose(separator):
+    answer = (
+        "An unsupported assertion without a source.\n"
+        "(https://example.org/a)" + separator + "(https://example.org/b)."
+    )
+    result = ResponseValidator().validate(answer, _paper_contract())
+    assert not result.valid
+    assert result.reason == "uncited_research_paragraph"
+    assert not result.verified_citation_urls
+    assert result.research_assessment_input is None

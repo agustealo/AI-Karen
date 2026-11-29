@@ -74,6 +74,14 @@ _RESEARCH_TERMINAL_CITATION = re.compile(
 )
 
 
+# Repeated citation-only lines must not retroactively license the preceding
+# physical line. The single-terminal pattern alone misses (URL) (URL).
+_RESEARCH_CITATION_ONLY_LINE = re.compile(
+    r"(?:\(https?://[^\s)\]>]+\)[ \t]*[.!?;,]?[ \t]*)+",
+    re.IGNORECASE,
+)
+
+
 def _research_prose_blocks(text: str) -> list[str]:
     """Split plain paragraphs and list items; permit wrapped prose lines."""
     blocks: list[str] = []
@@ -86,7 +94,7 @@ def _research_prose_blocks(text: str) -> list[str]:
                 current = []
             continue
         # A citation-only physical line cannot retroactively cover prose.
-        if _RESEARCH_TERMINAL_CITATION.fullmatch(line):
+        if _RESEARCH_CITATION_ONLY_LINE.fullmatch(line):
             if current:
                 blocks.append(" ".join(current))
                 current = []

@@ -63,7 +63,7 @@ interface SessionContextType {
   isLoadingSessions: boolean;
   error: string | null;
   createNewSession: () => Promise<void>;
-  loadSession: (sessionId: string) => Promise<boolean>;
+  loadSession: (sessionId: string, options?: { canonicalOnly?: boolean }) => Promise<boolean>;
   refreshSessions: () => Promise<boolean>;
   deleteSession: (sessionId: string) => Promise<boolean | void>;
   deleteSessionWithOutcome: (sessionId: string) => Promise<SessionDeletionOutcome>;
@@ -257,7 +257,9 @@ export function SessionProvider({
   }, [persistActiveSessionId, strictInitialSession]);
 
   // Load a specific session
-  const loadSession = useCallback(async (sessionId: string): Promise<boolean> => {
+  const loadSession = useCallback(async (sessionId: string, options?: { canonicalOnly?: boolean }): Promise<boolean> => {
+    // Discovery results already carry canonical IDs, not legacy session aliases.
+    const canonicalOnly = options?.canonicalOnly === true || strictInitialSession;
     if (strictInitialSession && sessionId !== initialSessionId) {
       throw new Error('Strict conversation cannot load another session');
     }
@@ -280,7 +282,7 @@ export function SessionProvider({
           conversationResponse = await fetchConversationBootstrap(sessionId);
           break;
         } catch (err) {
-          if (err instanceof ApiError && err.status === 404) {
+          if (!canonicalOnly && err instanceof ApiError && err.status === 404) {
             try {
               conversationResponse = await fetchConversationByLegacySession(sessionId);
               usedLegacyLookup = true;
@@ -317,7 +319,7 @@ export function SessionProvider({
       // legacy session lookup may resolve a different canonical ID only when
       // the returned session_id proves the requested alias relationship.
       if (conversationId !== sessionId &&
-          (!usedLegacyLookup || conversationResponse.session_id !== sessionId)) {
+          (canonicalOnly || !usedLegacyLookup || conversationResponse.session_id !== sessionId)) {
         throw new Error('Conversation identity mismatch');
       }
       // A load started before server-confirmed deletion must never resurrect
