@@ -5359,6 +5359,7 @@ class ChatRuntime:
             sources = [{"observation": evidence}]
         query = next((str(m.get("content") or "") for m in reversed(request.messages)
                       if m.get("role") == "user"), "")
+        research_paper = False
         if decision.intent == "search.general":
             from ai_karen_engine.core.cortex.routing_intents import parse_research_handoff_question
 
@@ -5372,11 +5373,13 @@ class ChatRuntime:
                 if not continuation:
                     return None
                 query = f"{query}\nResearch topic: {continuation}"
+                research_paper = True
         if not sources or not await meter.consume_model_call():
             return None
         contract = ResponseContract(
             purpose="chat" if is_observation else "tool_synthesis",
             intent=decision.intent,
+            subtype="research_paper" if research_paper else None,
             latest_user_message=query, requires_live_data=True,
             allow_llm_only=False, tool_results=[{"sources": sources}],
             max_words=(36 if decision.intent == "time.current"

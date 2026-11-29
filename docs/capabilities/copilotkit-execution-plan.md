@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-28: KIQ-A03E1 research paragraph citation coverage
+
+- **KCON-750, SOURCE_CANDIDATE:** Use existing governed research continuation context to select a typed ResponseContract subtype; canonical prompt builder and validator require terminal authorized fetched-passage citations on every prose paragraph/list item, reject detached references and missing passage text. Preserve ordinary search, weather, time and chat. Markdown headings are exempt structural labels; wrapped lines form one paragraph; this does not establish entailment of sentences or headings, or prove every cited paragraph true. No added model reservation, route, store, or reviewer grant. Regressions reuse existing Chat System Burn modules; depends on #1431. Fresh main-targeted CI and real model/browser acceptance pending.
+
 ### 2026-11-28: KIQ-A03D2 explicit quotation correspondence
 
 - **KCON-750, SOURCE_CANDIDATE:** Extend the existing ResponseValidator for live general-search synthesis. For recognized single-line straight/curly double-quoted text followed by a bare parenthesized URL, require whitespace-normalized, case/punctuation-preserving correspondence within one model-visible fetched excerpt of that exact source. Reject unsupported quotations before citation receipt publication; no extra inference, persistence, schema or routing. Other quotation formats and ordinary paraphrases are not verified by this narrow check. Reconciled after #1428 and #1430 merged; fresh main-targeted acceptance and live model proof remain outstanding.

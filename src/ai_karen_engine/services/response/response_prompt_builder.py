@@ -39,6 +39,13 @@ class ResponsePromptBuilder:
                     "For unsupported parts of the requested deliverable, state the evidence gap instead of padding the answer with uncited assertions.",
                 ])
 
+        if contract.requires_research_paragraph_citations:
+            system_lines.extend([
+                "For this research paper, end every prose paragraph and list item with a bare parenthesized fetched source URL, for example (https://source.example/page) using only an actual authorized source URL.",
+                "Separate paragraphs with blank lines; use Markdown headings only for section labels, not factual assertions.",
+                "Do not put all citations in a final bibliography or on a separate citation-only line. Omit unsupported factual paragraphs; explain evidence limitations in the context of the cited evidence.",
+            ])
+
         if contract.max_words:
             system_lines.append(f"Keep the response under {contract.max_words} words.")
         if not contract.allow_markdown:

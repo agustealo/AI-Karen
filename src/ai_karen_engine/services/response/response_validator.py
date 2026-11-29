@@ -56,6 +56,35 @@ _ADJACENT_NUMBER = re.compile(
 )
 
 
+# A structural coverage gate, not a Markdown AST or entailment classifier.
+_RESEARCH_HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+\S")
+_RESEARCH_LIST_ITEM = re.compile(r"^[ \t]*(?:[-+*]|\d+[.)])[ \t]+\S")
+_RESEARCH_TERMINAL_CITATION = re.compile(
+    r"\((?P<url>https?://[^\s)\]>]+)\)[.!?;]?[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+def _research_prose_blocks(text: str) -> list[str]:
+    """Split plain paragraphs and list items; permit wrapped prose lines."""
+    blocks: list[str] = []
+    current: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or _RESEARCH_HEADING.match(raw_line):
+            if current:
+                blocks.append(" ".join(current))
+                current = []
+            continue
+        if _RESEARCH_LIST_ITEM.match(raw_line) and current:
+            blocks.append(" ".join(current))
+            current = []
+        current.append(line)
+    if current:
+        blocks.append(" ".join(current))
+    return blocks
+
+
 def citation_url_identity(value: Any) -> Optional[str]:
     """Return exact fetched URL identity, normalizing only scheme case.
 
@@ -159,6 +188,21 @@ class ResponseValidator:
                 citation_identities[url] = identity
                 if len(verified_citations) > 50:
                     return ValidationResult(valid=False, reason="citation_limit_exceeded")
+
+            if getattr(contract, "requires_research_paragraph_citations", False) is True:
+                blocks = _research_prose_blocks(text)
+                if not blocks:
+                    return ValidationResult(valid=False, reason="missing_research_prose")
+                for block in blocks:
+                    terminal = _RESEARCH_TERMINAL_CITATION.search(block)
+                    if terminal is None:
+                        return ValidationResult(valid=False, reason="uncited_research_paragraph")
+                    identity = citation_identities.get(terminal["url"], "")
+                    if not passages.get(identity):
+                        return ValidationResult(valid=False, reason="uncited_research_paragraph")
+                    # A detached link or citation-only block is not prose.
+                    if not re.search(r"[^\W\d_]", _HTTP_CITATION.sub("", block[:terminal.start()])):
+                        return ValidationResult(valid=False, reason="missing_research_prose")
 
             if check_correspondence:
                 for match in _ADJACENT_QUOTATION.finditer(text):

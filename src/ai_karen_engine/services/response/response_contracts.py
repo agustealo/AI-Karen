@@ -49,3 +49,13 @@ class ResponseContract:
     runtime_metadata: dict[str, Any] = field(default_factory=dict)
     allow_markdown: bool = True
     max_words: int | None = None
+
+    @property
+    def requires_research_paragraph_citations(self) -> bool:
+        """Structural citation coverage for a governed research continuation."""
+        return (
+            self.purpose == "tool_synthesis"
+            and self.requires_live_data
+            and self.intent == "search.general"
+            and self.subtype == "research_paper"
+        )

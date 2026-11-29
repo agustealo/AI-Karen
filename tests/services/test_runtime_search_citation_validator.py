@@ -427,3 +427,68 @@ def test_numeric_presence_does_not_establish_claim_meaning_or_general_entailment
     # Other formats remain outside this narrow correspondence guard.
     assert validator.validate("The count was 99 people (https://example.org/a).", evidence).valid
     assert validator.validate("An unsupported paraphrase (https://example.org/a).", evidence).valid
+
+
+def _paper_contract():
+    contract = _quotation_contract([
+        {"url": "https://example.org/a", "evidence_level": "fetched_page",
+         "content": "The reported count was 12."},
+        {"url": "https://example.org/b", "evidence_level": "fetched_page",
+         "content": "The reported count was 14."},
+    ])
+    contract.subtype = "research_paper"
+    return contract
+
+
+@pytest.mark.parametrize("answer", [
+    "# Research paper\n\n## Introduction\nThe reported count was 12 (https://example.org/a).\n\n"
+    "## Conclusion\nA separate report found 14 (https://example.org/b).",
+    "The reported count\nwas 12 (https://example.org/a).",
+    "- First report found 12 (https://example.org/a).\n- Second report found 14 (https://example.org/b).",
+])
+def test_research_continuation_requires_citation_per_prose_block(answer):
+    result = ResponseValidator().validate(answer, _paper_contract())
+    assert result.valid, result.reason
+
+
+@pytest.mark.parametrize("answer,reason", [
+    ("The report describes an unknown event.\n\nA separate report found 14 (https://example.org/b).",
+     "uncited_research_paragraph"),
+    ("The report describes an unknown event.\n## Conclusion\nA report found 14 (https://example.org/b).",
+     "uncited_research_paragraph"),
+    ("- An invented event occurred.\n- A report found 14 (https://example.org/b).",
+     "uncited_research_paragraph"),
+    ("1. A report found 12 (https://example.org/a).\n2. An invented event occurred.",
+     "uncited_research_paragraph"),
+    ("The report found 12 (https://example.org/a). Unsupported trailing assertion.",
+     "uncited_research_paragraph"),
+    ("The report found an event.\n\n(https://example.org/a)", "uncited_research_paragraph"),
+    ("(https://example.org/a)", "missing_research_prose"),
+    ("# https://example.org/a", "missing_research_prose"),
+    ("The reported count was 12 https://example.org/a", "uncited_research_paragraph"),
+])
+def test_paper_rejects_uncited_blocks_and_detached_references(answer, reason):
+    result = ResponseValidator().validate(answer, _paper_contract())
+    assert not result.valid
+    assert result.reason == reason
+    assert result.verified_citation_urls == ()
+
+
+def test_research_block_citation_needs_an_admitted_text_excerpt():
+    contract = _paper_contract()
+    contract.tool_results[0]["sources"][0].pop("content")
+    result = ResponseValidator().validate("A claim (https://example.org/a).", contract)
+    assert not result.valid
+    assert result.reason == "uncited_research_paragraph"
+
+
+def test_paper_coverage_is_not_semantic_entailment():
+    contract = _paper_contract()
+    result = ResponseValidator().validate(
+        "An unsupported interpretation of the count (https://example.org/a).", contract,
+    )
+    assert result.valid  # Structural coverage alone cannot establish truth.
+    contract.subtype = None
+    assert ResponseValidator().validate(
+        "Uncited prose.\n\nA report found 12 (https://example.org/a).", contract,
+    ).valid

@@ -415,3 +415,20 @@ async def test_grounded_synthesis_rejects_unsupported_terminal_number(year, acce
         assert output[1]["verified_citation_receipt_v1"]["urls"] == ("https://example.org/history",)
     gateway.generate.assert_awaited_once()
     meter.consume_model_call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuation,accepted", [(True, False), (False, True)])
+async def test_research_paper_rejects_uncited_prose_without_model_retry(continuation, accepted):
+    runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
+        model_text="Unsupported additional historical assertion.\n\n"
+                   "Jamaica became independent in 1962 (https://example.org/history)."
+    )
+    if continuation:
+        request.messages[-1]["content"] = "Write a full research paper."
+        request.research_continuation_question = "History of Jamaica"
+    output = await runtime._synthesize_search_evidence(request, decision, plan, meter, retrieved)
+    assert (output is not None) is accepted
+    assert ("end every prose paragraph" in gateway.generate.await_args.args[0].messages[0]["content"]) is continuation
+    gateway.generate.assert_awaited_once()
+    meter.consume_model_call.assert_awaited_once()
