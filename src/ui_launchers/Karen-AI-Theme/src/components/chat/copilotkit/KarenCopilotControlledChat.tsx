@@ -157,7 +157,7 @@ export function KarenCopilotControlledChat({
     retryScope.current = isReady && revisionBoundSubmission && !recoveryRun && draftStatus === "ready" ? {} : null;
     return () => { retryScope.current = null; };
   }, [agent, conversationId, isReady, revisionBoundSubmission, attachmentDraftSubmission, recoveryRun, draftStatus]);
-  const rejectedAttachmentClear = useRef<object | null>(null);
+  const sdkSubmitClearFence = useRef<object | null>(null);
   // CAS and WebCrypto can await while verified history withdraws protocol
   // support or discovers an unresolved run. Fence that eligibility epoch.
   const attachmentAdmissionScope = useRef<object | null>(null);
@@ -179,7 +179,7 @@ export function KarenCopilotControlledChat({
     if (value === readDraftText()) return;
     // An optimistic empty clear dispatched by CopilotKit's input handler during
     // message send must not clobber the authoritative draft or mark it dirty.
-    if ((submitPending.current || rejectedAttachmentClear.current) && value === "") return;
+    if ((submitPending.current || sdkSubmitClearFence.current) && value === "") return;
     if (!finalityHoldRef.current) setError(null);
     setDraftText(value);
   }, [readDraftText, setDraftText]);
@@ -329,16 +329,15 @@ export function KarenCopilotControlledChat({
 
   const onSubmitMessage = useCallback((value: string) => {
     const text = typeof value === "string" ? value.trim() : "";
-    if (attachments.length > 0 || recoveryRun || checkingFinalityRef.current ||
-        finalityHoldRef.current?.conversationId === conversationId) {
-      // The SDK synchronously emits onChange("") after onSubmitMessage even
-      // when admission is rejected. Fence only that turn, not later user edits.
-      const rejected = {};
-      rejectedAttachmentClear.current = rejected;
-      queueMicrotask(() => {
-        if (rejectedAttachmentClear.current === rejected) rejectedAttachmentClear.current = null;
-      });
-    }
+    // CopilotKit v1.79.1 unconditionally emits onChange("") immediately
+    // after onSubmitMessage returns. Every admission path, including a
+    // rejected text-only attempt, must protect the authoritative draft.
+    // Retire only this attempt's fence; later real user edits remain valid.
+    const attempt = {};
+    sdkSubmitClearFence.current = attempt;
+    queueMicrotask(() => {
+      if (sdkSubmitClearFence.current === attempt) sdkSubmitClearFence.current = null;
+    });
     if (recoveryRun || checkingFinalityRef.current || finalityHoldRef.current?.conversationId === conversationId) {
       setError("The previous run is unverified. Check its status and saved history before sending another message.");
       return;

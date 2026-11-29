@@ -415,10 +415,63 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     expect((screen.getByRole("button", {
       name: "Restore to empty composer",
     }) as HTMLButtonElement).disabled).toBe(true);
-    act(() => input().onSubmitMessage("Newer unsent text"));
+    const writesBeforeRejectedSend = [...sdk.draftWrites];
+    act(() => {
+      input().onSubmitMessage("Newer unsent text");
+      input().onChange(""); // Native controlled SDK clear even after rejection.
+    });
+    expect(input().value).toBe("Newer unsent text");
+    expect(sdk.draftWrites).toEqual(writesBeforeRejectedSend);
     expect(sdk.agent.addMessage).toHaveBeenCalledTimes(1);
     expect(sdk.runAgent).not.toHaveBeenCalled();
     expect(screen.getByRole("alert").textContent).not.toContain("private");
+    await act(async () => { await Promise.resolve(); });
+    act(() => input().onChange(""));
+    expect(input().value).toBe("");
+    expect(sdk.draftWrites).toEqual([...writesBeforeRejectedSend, ""]);
+    expect(failedMessage.value).toBe("Original unsent message");
+  });
+
+  it.each(["conflict", "unavailable"] as const)("preserves text after SDK rejects a send while draft state is %s", async status => {
+    sdk.draftStatus = status;
+    render(<KarenCopilotControlledChat conversationId={THREAD} />);
+    act(() => input().onChange("Unsent text must survive"));
+    const writes = [...sdk.draftWrites];
+    act(() => {
+      input().onSubmitMessage("Unsent text must survive");
+      input().onChange("");
+    });
+    expect(input().value).toBe("Unsent text must survive");
+    expect(sdk.draftWrites).toEqual(writes);
+    expect(sdk.clearDraft).not.toHaveBeenCalled();
+    expect(sdk.prepareRevision).not.toHaveBeenCalled();
+    expect(sdk.prepareAttachment).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    await act(async () => { await Promise.resolve(); });
+    act(() => input().onChange(""));
+    expect(input().value).toBe("");
+    expect(sdk.draftWrites).toEqual([...writes, ""]);
+  });
+
+  it("preserves text after Enter is rejected during an existing SDK run", async () => {
+    sdk.agent.isRunning = true;
+    render(<KarenCopilotControlledChat conversationId={THREAD} />);
+    act(() => input().onChange("Next unsent question"));
+    const writes = [...sdk.draftWrites];
+    act(() => {
+      input().onSubmitMessage("Next unsent question");
+      input().onChange("");
+    });
+    expect(input().value).toBe("Next unsent question");
+    expect(sdk.draftWrites).toEqual(writes);
+    expect(sdk.clearDraft).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.stopAgent).not.toHaveBeenCalled();
+    await act(async () => { await Promise.resolve(); });
+    act(() => input().onChange(""));
+    expect(input().value).toBe("");
   });
 
   it("provides explicit copy and accessible status for a failed native SDK submission", async () => {
