@@ -16,6 +16,7 @@ PyYAML
 python-dotenv
 prometheus_client
 fastapi==0.136.1
+python-multipart
 httpx==0.28.1
 aiohttp
 aiofiles
