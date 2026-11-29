@@ -8,13 +8,208 @@
  * It is mounted by the dashboard on the draft cutover branch; browser and
  * release parity remain unverified until acceptance runs against that revision.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { Loader2, MoreHorizontal, Plus, Search } from "lucide-react";
 
-import { useSession } from "@/components/chat/SessionProvider";
+import { useSession, type Session } from "@/components/chat/SessionProvider";
+import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
+import { useAuth } from "@/lib/useAuth";
 import { KarenCopilotChat } from "./KarenCopilotChat";
 import { KarenComposerRuntimeCatalog } from "../KarenComposerRuntimeCatalog";
 import type { ComposerModelRequest } from "../KarenComposerRuntimeCatalog";
+
+type SearchHit = {
+  conversation_id: string;
+  title: string;
+  updated_at: string;
+  match_kind: "title" | "message";
+  excerpt: string;
+  message_id: string | null;
+};
+type SearchPage = { hits: SearchHit[]; has_more: boolean };
+const SEARCH_LIMIT = 20;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CURSOR_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?$/;
+
+function readSearchPage(value: unknown): SearchPage {
+  if (!value || typeof value !== "object") throw new Error("Invalid search response");
+  const page = value as Partial<SearchPage>;
+  if (!Array.isArray(page.hits) || page.hits.length > SEARCH_LIMIT ||
+      typeof page.has_more !== "boolean" || (page.has_more && page.hits.length !== SEARCH_LIMIT)) {
+    throw new Error("Invalid search response");
+  }
+  const seen = new Set<string>();
+  const hits = page.hits.map(hit => {
+    if (!hit || typeof hit !== "object" || typeof hit.conversation_id !== "string" ||
+        !UUID.test(hit.conversation_id) || seen.has(hit.conversation_id.toLowerCase()) ||
+        typeof hit.title !== "string" || Array.from(hit.title).length > 240 ||
+        typeof hit.excerpt !== "string" || Array.from(hit.excerpt).length > 240 ||
+        typeof hit.updated_at !== "string" || !CURSOR_DATE.test(hit.updated_at) ||
+        !Number.isFinite(Date.parse(hit.updated_at + "Z")) ||
+        (hit.match_kind !== "title" && hit.match_kind !== "message") ||
+        (hit.match_kind === "title" ? hit.message_id !== null :
+          typeof hit.message_id !== "string" || !UUID.test(hit.message_id))) {
+      throw new Error("Invalid search result");
+    }
+    seen.add(hit.conversation_id.toLowerCase());
+    return {
+      conversation_id: hit.conversation_id, title: hit.title,
+      updated_at: hit.updated_at, match_kind: hit.match_kind,
+      excerpt: hit.excerpt, message_id: hit.message_id,
+    };
+  });
+  return { hits, has_more: page.has_more };
+}
+
+/** Both consumer history surfaces share one transient, principal-fenced search. */
+function ConversationDiscovery({
+  sessions, currentId, disabled, inputId, label, groupLabel, inputRef, onOpen,
+}: {
+  sessions: Session[];
+  currentId?: string;
+  disabled: boolean;
+  inputId: string;
+  label: string;
+  groupLabel: string;
+  inputRef?: RefObject<HTMLInputElement | null>;
+  onOpen: (id: string) => void;
+}) {
+  const { user, isAuthenticated } = useAuth();
+  const [query, setQuery] = useState("");
+  const [result, setResult] = useState<{ scope: ApiPrincipalScope; page: SearchPage } | null>(null);
+  const [error, setError] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  const live = useRef(false);
+
+  const invalidate = () => {
+    pending.current?.abort();
+    pending.current = null;
+  };
+  useLayoutEffect(() => {
+    live.current = true;
+    setResult(null);
+    setLoading(false);
+    setError(false);
+    return () => { live.current = false; invalidate(); };
+  }, [user?.tenant_id, user?.user_id, isAuthenticated]);
+
+  const needle = query.trim();
+  const page = result && isAuthenticated && user?.tenant_id === result.scope.tenant_id &&
+    user?.user_id === result.scope.user_id && isCurrentApiPrincipalScope(result.scope)
+    ? result.page : null;
+
+  const search = async (cursor?: SearchHit) => {
+    if (disabled || pending.current || !needle || !isAuthenticated || !user) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    setResult(null);
+    setError(false);
+    if (!scope) { setError(true); return; }
+    const controller = new AbortController();
+    pending.current = controller;
+    setLoading(true);
+    const current = () => live.current && pending.current === controller &&
+      !controller.signal.aborted && isCurrentApiPrincipalScope(scope);
+    try {
+      const response = await apiClient.post<unknown>("/api/conversations/search", {
+        text: needle, limit: SEARCH_LIMIT,
+        ...(cursor ? { before_updated_at: cursor.updated_at,
+          before_conversation_id: cursor.conversation_id } : {}),
+      }, { signal: controller.signal }, scope);
+      if (!current()) return;
+      const next = readSearchPage(response);
+      if (cursor && next.hits.some(hit =>
+        hit.conversation_id === cursor.conversation_id ||
+        hit.updated_at > cursor.updated_at)) {
+        throw new Error("Invalid search cursor response");
+      }
+      setResult({ scope, page: next });
+    } catch {
+      if (current()) setError(true);
+    } finally {
+      if (pending.current === controller) {
+        pending.current = null;
+        if (live.current) setLoading(false);
+      }
+    }
+  };
+  const openResult = (id: string) => {
+    if (disabled || !isAuthenticated || !user) return;
+    if (needle && (!page || !result || !isCurrentApiPrincipalScope(result.scope))) return;
+    if (!needle && !captureApiPrincipalScope(user.tenant_id, user.user_id)) return;
+    onOpen(id);
+  };
+
+  return (
+    <div className="w-full space-y-2">
+      <form onSubmit={event => { event.preventDefault(); void search(); }}>
+        <label htmlFor={inputId} className="mb-2 block text-sm font-medium">{label}</label>
+        <div className="flex gap-2">
+          <input id={inputId} ref={inputRef} type="search" value={query} maxLength={160}
+            onChange={event => {
+              invalidate();
+              setQuery(event.target.value);
+              setResult(null); setError(false); setLoading(false);
+            }}
+            aria-describedby={inputId + "-scope"}
+            placeholder="Search conversations and messages"
+            className="h-11 min-w-0 flex-1 rounded-xl border border-input bg-background px-3 text-base focus-visible:outline-2 focus-visible:outline-ring" />
+          <button type="submit" disabled={disabled || loading || !needle}
+            className="min-h-11 rounded-lg border border-input px-3 text-sm font-medium disabled:opacity-50">
+            Search
+          </button>
+        </div>
+      </form>
+      <p id={inputId + "-scope"} className="text-xs text-muted-foreground">
+        Search eligible active conversations by title or exact message text. Private-persona and archived conversations are excluded.
+      </p>
+      <div role="group" aria-label={groupLabel} aria-busy={loading}
+        className="max-h-48 overflow-y-auto">
+        {!needle ? (
+          <>
+            <p className="py-1 text-xs text-muted-foreground">Recently loaded conversations</p>
+            {sessions.map(session => (
+              <button key={session.id} type="button" disabled={disabled}
+                data-conversation-id={session.id}
+                aria-current={session.id === currentId ? "page" : undefined}
+                onClick={() => openResult(session.id)}
+                className="block min-h-11 w-full truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
+                {session.title || "Untitled conversation"}
+              </button>
+            ))}
+          </>
+        ) : loading ? (
+          <p role="status" className="py-3 text-sm text-muted-foreground">Searching conversations…</p>
+        ) : error ? (
+          <p role="alert" className="py-3 text-sm text-muted-foreground">Conversation search is unavailable. Retry using Search.</p>
+        ) : page ? (
+          page.hits.length === 0 ? (
+            <p role="status" className="py-3 text-sm text-muted-foreground">No matching eligible conversations.</p>
+          ) : page.hits.map(hit => (
+            <button key={hit.conversation_id} type="button" disabled={disabled}
+              data-conversation-id={hit.conversation_id}
+              aria-current={hit.conversation_id === currentId ? "page" : undefined}
+              onClick={() => openResult(hit.conversation_id)}
+              className="block min-h-11 w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted">
+              <span className="block truncate font-medium">{hit.title || "Untitled conversation"}</span>
+              <span className="block text-xs text-muted-foreground">{hit.match_kind === "title" ? "Title match" : "Message match"}</span>
+              <span className="block break-words whitespace-pre-wrap text-xs">{hit.excerpt}</span>
+            </button>
+          ))
+        ) : (
+          <p role="status" className="py-3 text-sm text-muted-foreground">Submit a search to find matching conversations.</p>
+        )}
+      </div>
+      {page?.has_more && (
+        <button type="button" disabled={disabled || loading}
+          onClick={() => void search(page.hits[page.hits.length - 1])}
+          className="min-h-10 rounded-lg border border-input px-3 text-sm disabled:opacity-50">
+          Next page
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function KarenCopilotConsumerChat({
   onOpenAgents,
@@ -37,7 +232,6 @@ export function KarenCopilotConsumerChat({
     isLoadingSessions,
     error: sessionError,
   } = useSession();
-  const [query, setQuery] = useState("");
   const [modelRequest, setModelRequest] = useState<ComposerModelRequest>(null);
   const [runBusy, setRunBusy] = useState(false);
   const busyRef = useRef(false);
@@ -153,13 +347,6 @@ export function KarenCopilotConsumerChat({
     }
   }, [currentSession, managedConversationId, deleteConfirm, deleteSessionWithOutcome]);
 
-  const matchingSessions = useMemo(() => {
-    const filter = query.trim().toLocaleLowerCase();
-    return sessions.filter(session =>
-      (session.title || "Untitled conversation").toLocaleLowerCase().includes(filter)
-    );
-  }, [query, sessions]);
-
   if (isLoadingSessions) {
     return (
       <div role="status" className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
@@ -186,39 +373,12 @@ export function KarenCopilotConsumerChat({
               <Plus aria-hidden="true" className="h-4 w-4" />
               New conversation
             </button>
-            {sessions.length > 0 && (
-              <div className="w-full max-w-md space-y-2">
-                <label htmlFor="karen-recover-conversation" className="block text-sm font-medium">
-                  Recover an existing conversation
-                </label>
-                <input
-                  id="karen-recover-conversation"
-                  type="search"
-                  value={query}
-                  onChange={event => setQuery(event.target.value)}
-                  placeholder="Search saved conversation titles"
-                  aria-describedby="karen-recover-search-scope"
-                  className="h-11 w-full rounded-xl border border-input bg-background px-3 text-base focus-visible:outline-2 focus-visible:outline-ring"
-                />
-                <p id="karen-recover-search-scope" className="text-xs text-muted-foreground">Only titles in the loaded list are searched, not message contents or other history pages.</p>
-                <div role="group" aria-label="Saved conversations" className="max-h-48 overflow-y-auto">
-                  {matchingSessions.map(session => (
-                    <button
-                      type="button"
-                      key={session.id}
-                      disabled={navigationBusy || runBusy}
-                      onClick={() => void performNavigation(async () => loadSession(session.id, { canonicalOnly: true }))}
-                      className="block min-h-11 w-full truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
-                    >
-                      {session.title || "Untitled conversation"}
-                    </button>
-                  ))}
-                  {matchingSessions.length === 0 && (
-                    <p className="py-3 text-sm text-muted-foreground">No matching titles in the loaded list.</p>
-                  )}
-                </div>
-              </div>
-            )}
+            <div className="w-full max-w-md">
+              <ConversationDiscovery sessions={sessions} disabled={navigationBusy || runBusy}
+                inputId="karen-recover-conversation" label="Recover an existing conversation"
+                groupLabel="Saved conversations"
+                onOpen={id => void performNavigation(() => loadSession(id, { canonicalOnly: true }))} />
+            </div>
           </>
         )}
       </section>
@@ -325,29 +485,10 @@ export function KarenCopilotConsumerChat({
             }
           }}
           className="shrink-0 border-b border-border/60 bg-background px-4 py-3">
-          <label htmlFor="karen-copilot-history-search" className="mb-2 block text-sm font-medium">Find a conversation</label>
-          <div className="relative max-w-lg">
-            <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-muted-foreground" />
-            <input id="karen-copilot-history-search" ref={inputRef} type="search"
-              value={query} onChange={event => setQuery(event.target.value)}
-              placeholder="Search conversation titles"
-              aria-describedby="karen-copilot-history-search-scope"
-              className="h-11 w-full rounded-xl border border-input bg-background pl-10 pr-3 text-base outline-offset-2 focus-visible:outline-2 focus-visible:outline-ring" />
-          </div>
-          <p id="karen-copilot-history-search-scope" className="mt-2 text-xs text-muted-foreground">Only titles in the loaded list are searched, not message contents or other history pages.</p>
-          <div role="group" aria-label="Matching conversations" className="mt-2 max-h-48 overflow-y-auto">
-            {matchingSessions.length === 0 ? (
-              <p className="py-3 text-sm text-muted-foreground">No matching titles in the loaded list.</p>
-            ) : matchingSessions.map(session => (
-              <button type="button" key={session.id} disabled={navigationBusy || runBusy}
-                data-conversation-id={session.id}
-                aria-current={session.id === currentSession.id ? "page" : undefined}
-                onClick={() => void performNavigation(() => loadSession(session.id, { canonicalOnly: true }))}
-                className="block min-h-11 w-full truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
-                {session.title || "Untitled conversation"}
-              </button>
-            ))}
-          </div>
+          <ConversationDiscovery sessions={sessions} currentId={currentSession.id}
+            disabled={navigationBusy || runBusy} inputId="karen-copilot-history-search"
+            label="Find a conversation" groupLabel="Matching conversations" inputRef={inputRef}
+            onOpen={id => void performNavigation(() => loadSession(id, { canonicalOnly: true }))} />
         </section>
       )}
       <KarenCopilotChat

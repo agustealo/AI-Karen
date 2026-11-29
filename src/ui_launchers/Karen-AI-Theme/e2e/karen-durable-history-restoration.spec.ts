@@ -103,7 +103,8 @@ test("reopening an owned conversation preserves its saved answer and execution r
   const chat = page.getByTestId("karen-copilot-consumer-chat");
   await expect(chat).toBeVisible({ timeout: 30_000 });
   await chat.getByRole("button", { name: "Find conversations" }).click();
-  await chat.getByPlaceholder("Search conversation titles").fill(stored.title || "");
+  await chat.getByRole("searchbox", { name: "Find a conversation" }).fill(stored.title || "");
+  await chat.getByRole("button", { name: "Search", exact: true }).click();
   const ownedConversation = chat.locator('[data-conversation-id="' + conversationId + '"]');
   await expect(ownedConversation).toHaveCount(1);
   await ownedConversation.click();
@@ -138,7 +139,8 @@ test("reopening an owned conversation preserves its saved answer and execution r
   const reopened = page.getByTestId("karen-copilot-consumer-chat");
   await expect(reopened).toBeVisible({ timeout: 30_000 });
   await reopened.getByRole("button", { name: "Find conversations" }).click();
-  await reopened.getByPlaceholder("Search conversation titles").fill(stored.title || "");
+  await reopened.getByRole("searchbox", { name: "Find a conversation" }).fill(stored.title || "");
+  await reopened.getByRole("button", { name: "Search", exact: true }).click();
   const reopenedOwnedConversation = reopened.locator('[data-conversation-id="' + conversationId + '"]');
   await expect(reopenedOwnedConversation).toHaveCount(1);
   await reopenedOwnedConversation.click();

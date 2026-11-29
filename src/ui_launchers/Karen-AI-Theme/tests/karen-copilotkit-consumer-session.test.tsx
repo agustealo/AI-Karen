@@ -11,6 +11,8 @@ const state = vi.hoisted(() => ({
   error: null as string | null,
   createNewSession: vi.fn(),
   loadSession: vi.fn(),
+  search: vi.fn(),
+  scopeCurrent: true,
   updateSessionTitle: vi.fn(),
   deleteSession: vi.fn(),
   deleteSessionWithOutcome: vi.fn(),
@@ -19,6 +21,15 @@ const state = vi.hoisted(() => ({
   onModelChange: null as null | ((value: {provider: string; model: string} | null) => void),
   onBusyChange: null as null | ((busy: boolean) => void),
   onStartNewConversation: undefined as undefined | (() => Promise<void>),
+}));
+
+vi.mock("@/lib/useAuth", () => ({
+  useAuth: () => ({ user: { tenant_id: "tenant-a", user_id: "user-a" }, isAuthenticated: true }),
+}));
+vi.mock("@/lib/api", () => ({
+  apiClient: { post: state.search },
+  captureApiPrincipalScope: () => state.scopeCurrent ? { tenant_id: "tenant-a", user_id: "user-a", revision: 1 } : null,
+  isCurrentApiPrincipalScope: () => state.scopeCurrent,
 }));
 
 vi.mock("@/components/chat/SessionProvider", () => ({
@@ -68,6 +79,10 @@ import { KarenCopilotConsumerChat } from "@/components/chat/copilotkit/KarenCopi
 
 const FIRST = "8d3f7a11-bc7a-4caa-bf1d-6932891d42d0";
 const SECOND = "7aaebd2c-1b53-4f55-9e34-2c4593b477c5";
+const searchHit = (id: string, title: string, excerpt = title) => ({
+  conversation_id: id, title, excerpt, match_kind: "title",
+  updated_at: "2026-11-28T12:00:00.123456", message_id: null,
+});
 
 beforeEach(() => {
   state.currentSession = null;
@@ -83,6 +98,8 @@ beforeEach(() => {
   state.onStartNewConversation = undefined;
   state.createNewSession.mockReset().mockResolvedValue(undefined);
   state.loadSession.mockReset().mockResolvedValue(true);
+  state.search.mockReset().mockResolvedValue({ hits: [], has_more: false });
+  state.scopeCurrent = true;
   state.updateSessionTitle.mockReset().mockResolvedValue(true);
   state.deleteSession.mockReset().mockResolvedValue(true);
   state.deleteSessionWithOutcome.mockReset().mockResolvedValue({ deleted: true, replacementCreated: true, historyRefreshed: true });
@@ -116,13 +133,15 @@ describe("CopilotKit consumer session adapter", () => {
       { id: SECOND, title: "Other conversation" },
     ];
     state.loadSession.mockResolvedValue(true);
+    state.search.mockResolvedValue({ hits: [searchHit(FIRST, "Saved conversation")], has_more: false });
     render(<KarenCopilotConsumerChat />);
     expect(screen.getByRole("group", { name: "Saved conversations" })).not.toBeNull();
     fireEvent.change(screen.getByRole("searchbox", { name: "Recover an existing conversation" }), {
       target: { value: "saved" },
     });
     expect(screen.queryByRole("button", { name: "Other conversation" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Saved conversation" }));
+    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(await screen.findByRole("button", { name: /Saved conversation Title match/ }));
     await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(FIRST, { canonicalOnly: true }));
     expect(state.createNewSession).not.toHaveBeenCalled();
     expect(state.mounts).toHaveLength(0);
@@ -201,7 +220,7 @@ describe("CopilotKit consumer session adapter", () => {
     expect(state.createNewSession).not.toHaveBeenCalled();
   });
 
-  it("binds the authorized selected session and searches owned titles only", async () => {
+  it("binds the authorized selected session and opens a server search hit", async () => {
     state.currentSession = { id: FIRST, title: "Project Alpha" };
     state.sessions = [
       { id: FIRST, title: "Project Alpha" },
@@ -211,43 +230,95 @@ describe("CopilotKit consumer session adapter", () => {
     expect(screen.getByTestId("owned-copilot-chat").textContent).toBe(FIRST);
     fireEvent.click(screen.getByRole("button", { name: "Find conversations" }));
     const search = screen.getByRole("searchbox", { name: "Find a conversation" });
+    state.search.mockResolvedValue({ hits: [searchHit(SECOND, "Research Beta")], has_more: false });
     fireEvent.change(search, { target: { value: "beta" } });
     expect(screen.queryByRole("button", { name: "Project Alpha" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Research Beta" }));
+    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(await screen.findByRole("button", { name: /Research Beta Title match/ }));
     await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(SECOND, { canonicalOnly: true }));
     expect(screen.queryByRole("searchbox")).toBeNull();
     // No optimistic local session switch: SessionProvider decides the identity.
     expect(screen.getByTestId("owned-copilot-chat").textContent).toBe(FIRST);
   });
 
-  it("does not claim that a local title miss exhausts conversation history", () => {
+  it("finds an older message outside the loaded page with authenticated transport", async () => {
     state.currentSession = { id: FIRST, title: "Current conversation" };
-    state.sessions = [{ id: FIRST, title: "Current conversation" }];
+    state.sessions = [state.currentSession];
+    const older = { ...searchHit(SECOND, "Older thread", "Wa a gwaan?"),
+      match_kind: "message", message_id: FIRST };
+    state.search.mockResolvedValue({ hits: [older], has_more: false });
+    render(<KarenCopilotConsumerChat />);
+    fireEvent.click(screen.getByRole("button", { name: "Find conversations" }));
+    fireEvent.change(screen.getByRole("searchbox", { name: "Find a conversation" }), { target: { value: "Wa a gwaan?" } });
+    expect(state.search).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    expect(await screen.findByText("Wa a gwaan?")).not.toBeNull();
+    expect(state.search).toHaveBeenCalledWith("/api/conversations/search",
+      { text: "Wa a gwaan?", limit: 20 }, { signal: expect.any(AbortSignal) },
+      { tenant_id: "tenant-a", user_id: "user-a", revision: 1 });
+    fireEvent.click(screen.getByRole("button", { name: /Older thread Message match/ }));
+    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(SECOND, { canonicalOnly: true }));
+    expect(state.createNewSession).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes an authorized empty result from a failed request even with no loaded history", async () => {
+    render(<KarenCopilotConsumerChat />);
+    const search = screen.getByRole("searchbox", { name: "Recover an existing conversation" });
+    fireEvent.change(search, { target: { value: "older conversation" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    expect(await screen.findByText("No matching eligible conversations.")).not.toBeNull();
+    state.search.mockRejectedValue(new Error("private backend detail"));
+    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    expect(await screen.findByText("Conversation search is unavailable. Retry using Search.")).not.toBeNull();
+    expect(screen.queryByText("No matching eligible conversations.")).toBeNull();
+    expect(screen.queryByText("private backend detail")).toBeNull();
+    expect(state.loadSession).not.toHaveBeenCalled();
+  });
+
+  it("discards late results after query changes", async () => {
+    let finish!: (value: unknown) => void;
+    state.search.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    state.currentSession = { id: FIRST, title: "Current conversation" };
     render(<KarenCopilotConsumerChat />);
     fireEvent.click(screen.getByRole("button", { name: "Find conversations" }));
     const search = screen.getByRole("searchbox", { name: "Find a conversation" });
-    const descriptionId = search.getAttribute("aria-describedby");
-    expect(descriptionId).toBeTruthy();
-    expect(document.getElementById(descriptionId!)?.textContent).toContain("not message contents or other history pages");
-    fireEvent.change(search, { target: { value: "older conversation" } });
-    expect(screen.getByText("No matching titles in the loaded list.")).not.toBeNull();
+    fireEvent.change(search, { target: { value: "old" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.change(search, { target: { value: "new" } });
+    expect(state.search.mock.calls[0][2].signal.aborted).toBe(true);
+    await act(async () => finish({ hits: [searchHit(SECOND, "Stale result")], has_more: false }));
+    expect(screen.queryByText("Stale result")).toBeNull();
     expect(state.loadSession).not.toHaveBeenCalled();
-    expect(state.createNewSession).not.toHaveBeenCalled();
-    expect(screen.getByTestId("owned-copilot-chat").textContent).toBe(FIRST);
   });
 
-  it("discloses the same search limitation in recovery without an active conversation", () => {
-    state.sessions = [{ id: FIRST, title: "Saved conversation" }];
+  it("passes the exact server cursor to the next search page", async () => {
+    const hits = Array.from({ length: 20 }, (_, i) =>
+      searchHit(`00000000-0000-4000-8000-${(20-i).toString().padStart(12, "0")}`, `Result ${i}`));
+    state.search.mockResolvedValueOnce({ hits, has_more: true })
+      .mockResolvedValueOnce({ hits: [searchHit(SECOND, "Final page")], has_more: false });
     render(<KarenCopilotConsumerChat />);
-    const search = screen.getByRole("searchbox", { name: "Recover an existing conversation" });
-    const descriptionId = search.getAttribute("aria-describedby");
-    expect(descriptionId).toBeTruthy();
-    expect(document.getElementById(descriptionId!)?.textContent).toContain("not message contents or other history pages");
-    fireEvent.change(search, { target: { value: "older conversation" } });
-    expect(screen.getByText("No matching titles in the loaded list.")).not.toBeNull();
+    fireEvent.change(screen.getByRole("searchbox", { name: "Recover an existing conversation" }), { target: { value: "needle" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    fireEvent.click(await screen.findByRole("button", { name: "Next page" }));
+    expect(await screen.findByText("Final page")).not.toBeNull();
+    expect(state.search.mock.calls[1][1]).toEqual({
+      text: "needle", limit: 20, before_updated_at: hits[19].updated_at,
+      before_conversation_id: hits[19].conversation_id,
+    });
+    expect(screen.queryByText("Result 0")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
+  });
+
+  it("withholds results after the captured principal is no longer current", async () => {
+    let finish!: (value: unknown) => void;
+    state.search.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    render(<KarenCopilotConsumerChat />);
+    fireEvent.change(screen.getByRole("searchbox", { name: "Recover an existing conversation" }), { target: { value: "private" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search", exact: true }));
+    state.scopeCurrent = false;
+    await act(async () => finish({ hits: [searchHit(SECOND, "Private result")], has_more: false }));
+    expect(screen.queryByText("Private result")).toBeNull();
     expect(state.loadSession).not.toHaveBeenCalled();
-    expect(state.createNewSession).not.toHaveBeenCalled();
-    expect(state.mounts).toHaveLength(0);
   });
 
   it("keeps history open and reports an unverified session load", async () => {
