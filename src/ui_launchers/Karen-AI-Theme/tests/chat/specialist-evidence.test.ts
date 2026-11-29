@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { approvedSpecialistIdentity, emptyFreshSpecialistHistory, validApprovedSpecialist, matchesApprovedSpecialistReceipt, verifyFreshSpecialistEvidence, verifyAttestedSpecialistActivity, type ApprovedSpecialist } from "../../e2e/fixtures/specialist-evidence";
+import { approvedSpecialistIdentity, emptyFreshSpecialistHistory, validApprovedSpecialist, matchesApprovedSpecialistReceipt, verifyFreshSpecialistEvidence, verifyAttestedSpecialistActivity, validApprovedLocalExecutor, matchesApprovedLocalExecutorReceipt, type ApprovedSpecialist } from "../../e2e/fixtures/specialist-evidence";
 
 const approved: ApprovedSpecialist = { tenantId: "tenant", userId: "owner", provider: "local",
   model: "model", engine: "ollama", agent: "research", tool: "lookup", prompt: "read only" };
@@ -27,6 +27,31 @@ function fixture() {
       execution_scope: "tool_runtime_acknowledgment", independently_verified: false }] };
   return { run, lifecycle, participation, tools };
 }
+describe("KIQ approved local executor receipt", () => {
+  const executor = { provider: "local", model: "approved-model", engine: "ollama" };
+  const receipt = { runtime_request_id: "request-a", actual_provider: executor.provider,
+    actual_model: executor.model, runtime_engine: executor.engine, degraded_mode: false, fallback_level: 0 };
+  it("matches only actual execution attribution and a valid request", () => {
+    expect(validApprovedLocalExecutor(executor)).toBe(true);
+    expect(matchesApprovedLocalExecutorReceipt(receipt, executor)).toBe(true);
+    for (const bad of [
+      { actual_provider: "remote" }, { actual_model: "other" }, { runtime_engine: "remote_api" },
+      { runtime_request_id: "" }, { runtime_request_id: "bad\n" }, { runtime_request_id: undefined },
+      { actual_provider: undefined, requested_provider: executor.provider },
+      { actual_model: undefined, requested_model: executor.model },
+      { degraded_mode: true }, { degraded_mode: "false" }, { fallback_level: 1 }, { fallback_level: "0" },
+    ]) expect(matchesApprovedLocalExecutorReceipt({ ...receipt, ...bad }, executor)).toBe(false);
+    expect(matchesApprovedLocalExecutorReceipt(null, executor)).toBe(false);
+  });
+  it("refuses missing, placeholder and nonlocal executor configuration", () => {
+    for (const bad of [{ provider: "" }, { provider: "unknown" }, { model: "unavailable" },
+      { model: " model " }, { engine: "remote_api" }, { engine: "" }]) {
+      expect(validApprovedLocalExecutor({ ...executor, ...bad })).toBe(false);
+      expect(matchesApprovedLocalExecutorReceipt(receipt, { ...executor, ...bad })).toBe(false);
+    }
+  });
+});
+
 describe("ordinary specialist evidence contract", () => {
   it("accepts only a same-run, same-step tool acknowledgment", () => {
     const { run, lifecycle, participation, tools } = fixture();

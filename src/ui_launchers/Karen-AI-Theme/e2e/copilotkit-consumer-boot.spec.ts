@@ -3,7 +3,7 @@ import { signInApprovedKaren } from "./fixtures/approved-karen-login";
 import { openAutomationWorkspace } from "./fixtures/automation-workspace-navigation";
 import type { Page } from "@playwright/test";
 import { createHash } from "node:crypto";
-import { approvedSpecialistIdentity, emptyFreshSpecialistHistory, validApprovedSpecialist, matchesApprovedSpecialistReceipt, validRuntimeRequestId, verifyFreshSpecialistEvidence, verifyAttestedSpecialistActivity, type ApprovedSpecialist } from "./fixtures/specialist-evidence";
+import { approvedSpecialistIdentity, emptyFreshSpecialistHistory, validApprovedSpecialist, matchesApprovedSpecialistReceipt, validRuntimeRequestId, verifyFreshSpecialistEvidence, verifyAttestedSpecialistActivity, validApprovedLocalExecutor, matchesApprovedLocalExecutorReceipt, type ApprovedSpecialist, type ApprovedLocalExecutor } from "./fixtures/specialist-evidence";
 
 /**
  * The preview route previously owned this CSS, so the dashboard could render
@@ -178,6 +178,10 @@ async function expectVerifiedExecutionReceipt(
     const responseSource = (metadata.response_source as string).trim().toLowerCase();
     if (specialist ? !matchesApprovedSpecialistReceipt(metadata, specialist) :
         !isVerifiedGenerativeResponseSource(responseSource)) return false;
+    if (taskContinuityAcceptance && (
+      !matchesApprovedLocalExecutorReceipt(metadata, taskExecutor) ||
+      !["provider_runtime", "openai_compatible_engine", "model"].includes(responseSource)
+    )) return false;
     verified = {
       assistantId: matching[0].id as string,
       runtimeRequestId: validRuntimeRequestId(metadata.runtime_request_id) ? metadata.runtime_request_id : null,
@@ -278,6 +282,7 @@ async function expectResearchTurnProof(
     const urls = (citations[0].value as { urls?: unknown } | undefined)?.urls;
     if (!metadata || metadata.response_source !== "grounded_search_model" ||
         !validRuntimeRequestId(metadata.runtime_request_id) ||
+        !matchesApprovedLocalExecutorReceipt(metadata, taskExecutor) ||
         !Array.isArray(urls) || !urls.length || urls.length > 50 ||
         !urls.every((url): url is string => typeof url === "string" && /^https?:\/\//i.test(url)) ||
         new Set(urls).size !== urls.length ||
@@ -459,6 +464,11 @@ const approvedPassword = process.env.KAREN_UX_PASSWORD;
 const generatedDocumentAcceptance = process.env.KAREN_GENERATED_DOCUMENT_ACCEPTANCE === "true";
 const taskContinuityAcceptance = process.env.KAREN_TASK_CONTINUITY_ACCEPTANCE === "1";
 const researchContinuityAcceptance = process.env.KAREN_RESEARCH_CONTINUITY_ACCEPTANCE === "1";
+const taskExecutor: ApprovedLocalExecutor = {
+  provider: process.env.KAREN_TASK_CONTINUITY_PROVIDER || "",
+  model: process.env.KAREN_TASK_CONTINUITY_MODEL || "",
+  engine: process.env.KAREN_TASK_CONTINUITY_ENGINE || "",
+};
 if (researchContinuityAcceptance && (
     !taskContinuityAcceptance ||
     process.env.KAREN_SEARCH_ACCEPTANCE_REQUIRED !== "true" ||
@@ -467,6 +477,7 @@ if (researchContinuityAcceptance && (
 )) throw new Error("Research continuity requires approved task continuity and local search acceptance");
 if (taskContinuityAcceptance && (
     !localMode || releaseMode || authState || personalContextAcceptance ||
+    !validApprovedLocalExecutor(taskExecutor) ||
     kcon770FaultAcceptance || generatedDocumentAcceptance ||
     process.env.KAREN_SPECIALIST_ORDINARY_CHAT_ACCEPTANCE === "true" ||
     process.env.KAREN_SANITIZED_ACCOUNT !== "true" ||
@@ -474,7 +485,7 @@ if (taskContinuityAcceptance && (
     approvedUrl !== "http://127.0.0.1:8010" ||
     !expectedRevision || !/^[0-9a-f]{40}$/.test(expectedRevision) ||
     !approvedEmail?.trim() || !approvedPassword
-)) throw new Error("Task continuity proof requires approved sanitized loopback, explicit credentials and exact revision");
+)) throw new Error("Task continuity proof requires approved sanitized loopback, explicit credentials, exact revision and local executor identity");
 const documentAccounts = [
   { email: approvedEmail, password: approvedPassword, tenant: process.env.KAREN_GENERATED_DOCUMENT_TENANT_ID, user: process.env.KAREN_GENERATED_DOCUMENT_USER_ID },
   { email: process.env.KAREN_UX_ACCOUNT_B_EMAIL, password: process.env.KAREN_UX_ACCOUNT_B_PASSWORD, tenant: process.env.KAREN_GENERATED_DOCUMENT_TENANT_ID, user: process.env.KAREN_GENERATED_DOCUMENT_B_USER_ID },
@@ -878,6 +889,8 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
     // state or hide a second-send draft CAS race. Explicit opt-in only.
     let researchProof: { first: ResearchTurnProof; paper: ResearchTurnProof; handoff: string } | undefined;
     let taskContinuationProof: {
+      clarification: string;
+      clarificationReceipt: Awaited<ReturnType<typeof expectVerifiedExecutionReceipt>>;
       answer: string;
       receipt: Awaited<ReturnType<typeof expectVerifiedExecutionReceipt>>;
     } | undefined;
@@ -1018,8 +1031,8 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
               /introduction|abstract/i.test(answer) && /conclusion/i.test(answer),
               "Short follow-up must produce a substantive paper on the original topic").toBe(true);
             const paper = await expectResearchTurnProof(page, id!, "Write a full research paper.", answer);
-            expect(paper.assistantId !== first.assistantId &&
-              paper.runtimeRequestId !== first.runtimeRequestId,
+            expect(new Set([firstReceipt.assistantId, first.assistantId, paper.assistantId]).size === 3 &&
+              new Set([firstReceipt.runtimeRequestId, first.runtimeRequestId, paper.runtimeRequestId]).size === 3,
               "Research continuation must have a distinct completed grounded run").toBe(true);
             expect(observedRunRequests.length - initialRunCount).toBe(2);
             researchProof = { first, paper, handoff };
@@ -1047,9 +1060,10 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
             !answer.includes("?"),
             "Delegated choice must complete the original structured deliverable without another question").toBe(true);
           const receipt = await expectVerifiedExecutionReceipt(page, id!, answer);
-          expect(receipt.assistantId !== clarificationReceipt.assistantId).toBe(true);
+          expect(new Set([firstReceipt.assistantId, clarificationReceipt.assistantId, receipt.assistantId]).size).toBe(3);
+          expect(new Set([firstReceipt.runtimeRequestId, clarificationReceipt.runtimeRequestId, receipt.runtimeRequestId]).size).toBe(3);
           expect(observedRunRequests.length - initialRunCount).toBe(2);
-          taskContinuationProof = { answer, receipt };
+          taskContinuationProof = { clarification, clarificationReceipt, answer, receipt };
           return;
         }
 
@@ -1133,17 +1147,20 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
     await expectRealCopilotKitStyles(page);
     const replayedReceipt = await expectVerifiedExecutionReceipt(page, id!, persistedAnswer, approvedSpecialist);
     if (taskContinuityAcceptance) {
+      expect(replayedReceipt).toEqual(firstReceipt);
       if (researchContinuityAcceptance) {
         if (!researchProof) throw new Error("Research continuation proof missing");
         const { first, paper, handoff } = researchProof;
         expect(await expectResearchTurnProof(page, id!, handoff, first.answer.trim())).toEqual(first);
         expect(await expectResearchTurnProof(page, id!, "Write a full research paper.", paper.answer.trim())).toEqual(paper);
       } else {
-      if (!taskContinuationProof) throw new Error("Task continuation proof missing");
-      expect(await expectVerifiedExecutionReceipt(page, id!, taskContinuationProof.answer))
-        .toEqual(taskContinuationProof.receipt);
-      await expect(restored.getByTestId("karen-copilot-assistant-message")
-        .filter({ hasText: taskContinuationProof.answer }).last()).toBeVisible({ timeout: 30_000 });
+        if (!taskContinuationProof) throw new Error("Task continuation proof missing");
+        expect(await expectVerifiedExecutionReceipt(page, id!, taskContinuationProof.clarification))
+          .toEqual(taskContinuationProof.clarificationReceipt);
+        expect(await expectVerifiedExecutionReceipt(page, id!, taskContinuationProof.answer))
+          .toEqual(taskContinuationProof.receipt);
+        await expect(restored.getByTestId("karen-copilot-assistant-message")
+          .filter({ hasText: taskContinuationProof.answer }).last()).toBeVisible({ timeout: 30_000 });
       }
       expect(observedRunRequests, "Task reload must not resubmit inference").toHaveLength(3);
       await requireReviewedRevision(page, target);
