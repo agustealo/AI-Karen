@@ -318,7 +318,7 @@ async def run_pair(
             # This fixture is input data only, not a provider execution receipt.
             candidate = ExpressionResult(
                 task_id=f"fixture_{context.correlation_id}", text=candidate_text,
-                provider=provider, model=model, engine_id="fixture",
+                provider="ollama-local", model=model, engine_id="fixture",
                 engine_mode="fixture", runtime_engine=None, response_source="fixture",
                 attempts=[], skipped=[], latency_ms=0.0,
             )
