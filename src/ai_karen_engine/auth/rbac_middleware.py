@@ -88,6 +88,7 @@ class Permission(str, Enum):
     DATA_EXPORT = "data:export"
     # Create a new owner-scoped inert artifact; never general data mutation.
     ARTIFACT_CREATE_OWN = "artifact:create_own"
+    RESPONSE_FEEDBACK_WRITE_OWN = "response_feedback:write_own"
 
     # Owner-only organization metadata, not file content or global data access.
     FILE_EXPLORER_ORGANIZE = "file_explorer:organize_own"
@@ -258,6 +259,7 @@ def _default_role_entries() -> Dict[str, Dict[str, Any]]:
                 Permission.BROWSER.value,
                 Permission.DATA_READ.value,
                 Permission.ARTIFACT_CREATE_OWN.value,
+                Permission.RESPONSE_FEEDBACK_WRITE_OWN.value,
                 Permission.COMMUNICATIONS_READ.value,
                 Permission.COMMUNICATIONS_WRITE.value,
                 Permission.FILE_EXPLORER_ORGANIZE.value,
