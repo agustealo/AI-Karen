@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-28: KIQ-A03E2B4A explicit reasoning-mode and subject enforcement
+
+- **KCON-210 / KCON-750, SOURCE_CANDIDATE:** Audit found that ReasoningExecutor checked requested modes only when the authorized list was nonempty, so empty authorization could admit arbitrary requested reasoning in reasoning/workflow/multi-agent topologies. Always enforce the subset check before retrieval. Match request user and policy to context/plan and reuse AuthorizedExecutionPlan.matches_execution_scope for bound subjects, rejecting partial/foreign plan scope. Preserve legacy fully unbound in-process plans as a disclosed migration concern. Existing executor authority suite adds empty-mode/wildcard, nested topology, foreign principal/session/policy and matching-scope regressions. No new mode, provider execution or authorization grant; live semantic assessment and the durable Ollama completion regression remain unresolved. Fresh exact-head CI pending.
+
 ### 2026-11-28: KIQ-A03E2B1 reasoning failure disposition
 
 - **KCON-210 / KCON-750, SOURCE_CANDIDATE:** In the existing ReasoningExecutor, both an explicit FAILED strategy result and a raised exception previously continued into subsequent strategies and could aggregate to COMPLETED. Stop the chain, preserve bounded observed accounting and returned-strategy IDs, identify the failing strategy, emit a redacted typed failure, and discard incomplete hypotheses/contradictions/confidence. This closes a verification prerequisite without granting new reasoning modes or adding a semantic verifier; exceptions do not establish actual model/tool calls. The existing Core reasoning authority suite tests returned/raised failures with and without a preceding success. Fresh CI and live semantic evidence remain pending.
