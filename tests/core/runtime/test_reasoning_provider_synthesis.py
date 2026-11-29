@@ -488,11 +488,21 @@ def test_durable_premise_execution_projection_rejects_invalid_evidence(mutation)
         "independent_claim": {"independent_verification_proven": True},
     }
     execution.update(changes.get(mutation, {}))
+    from ai_karen_engine.core.runtime.chat_runtime import _PremiseAssessmentExecution
+    from dataclasses import FrozenInstanceError
+
+    fields = {key: value for key, value in execution.items() if key not in {"untrusted_extra", "evidence_refs"}}
+    fields["evidence_refs"] = tuple(
+        (ref["ordinal"], ref["content_sha256"]) for ref in execution["evidence_refs"]
+    )
+    immutable_receipt = _PremiseAssessmentExecution(**fields)
+    with pytest.raises(FrozenInstanceError):
+        immutable_receipt.assessment_model_calls = 0
     meta = {
         "premise_assessment_status": "supported",
         "premise_assessment_candidate_sha256": digest,
         "premise_assessment_input_sha256": input_digest,
-        "premise_assessment_execution": execution,
+        "premise_assessment_execution": immutable_receipt,
         "actual_provider": "ollama",
         "actual_model": "local-model",
         "degraded_mode": False,
@@ -522,6 +532,12 @@ def test_durable_premise_execution_projection_rejects_invalid_evidence(mutation)
         assert receipt["assessment_execution"]["assessment_model_calls"] == 1
         assert "untrusted_extra" not in receipt["assessment_execution"]
         execution["evidence_refs"][0]["content_sha256"] = "changed"
+        meta["premise_assessment_execution"] = execution
+        forged = ChatRuntime._inspect_premise_assessment_delivery(
+            decision, meta, text=text, success=True, transcript_status="persisted",
+            observed_model_calls=2, correlation_id="corr-test",
+        )
+        assert forged is not None and "assessment_execution" not in forged
         assert receipt["assessment_execution"]["evidence_refs"][0]["content_sha256"] == "b" * 64
     else:
         assert "assessment_execution" not in receipt

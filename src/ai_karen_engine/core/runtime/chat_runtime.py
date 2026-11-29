@@ -6,6 +6,7 @@ import hashlib
 import json
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from ai_karen_engine.core.logging import get_logger
@@ -145,6 +146,43 @@ class AttachmentAdmissionDenied(PermissionError):
 def _stream_fallback_allowed(emitted_text: str) -> bool:
     """Never mix primary streamed output with another provider's response."""
     return not emitted_text
+
+
+@dataclass(frozen=True, slots=True)
+class _PremiseAssessmentExecution:
+    """Runtime-local immutable observation; not an independent attestation."""
+
+    policy_decision_id: str
+    task_id: str
+    actual_provider: str
+    actual_model: str
+    response_source: str
+    candidate_sha256: str
+    input_sha256: str
+    assessment_status: str
+    assessment_model_calls: int
+    evidence_refs: tuple[tuple[int, str], ...]
+    schema_version: str = "premise_assessment_execution_v1"
+    independent_verification_proven: bool = False
+
+    def to_projection(self) -> Dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "policy_decision_id": self.policy_decision_id,
+            "task_id": self.task_id,
+            "actual_provider": self.actual_provider,
+            "actual_model": self.actual_model,
+            "response_source": self.response_source,
+            "candidate_sha256": self.candidate_sha256,
+            "input_sha256": self.input_sha256,
+            "assessment_status": self.assessment_status,
+            "assessment_model_calls": self.assessment_model_calls,
+            "evidence_refs": [
+                {"ordinal": ordinal, "content_sha256": digest}
+                for ordinal, digest in self.evidence_refs
+            ],
+            "independent_verification_proven": self.independent_verification_proven,
+        }
 
 
 class ChatRuntime:
@@ -5544,23 +5582,18 @@ class ChatRuntime:
         if proposal is None:
             logger.warning("assessment_rejected:judgment_contract", extra={"stage": "judgment_contract", "assessment_kind": "premise"})
         if proposal is not None and execution_evidence is not None:
-            execution_evidence.update({
-                "schema_version": "premise_assessment_execution_v1",
-                "policy_decision_id": plan.policy_decision_id,
-                "task_id": result.task_id,
-                "actual_provider": result.provider,
-                "actual_model": result.model,
-                "response_source": result.response_source,
-                "candidate_sha256": binding.answer_sha256,
-                "input_sha256": binding.input_sha256,
-                "assessment_status": proposal.label,
-                "assessment_model_calls": meter.model_calls - calls_before,
-                "evidence_refs": [
-                    {"ordinal": ordinal, "content_sha256": digest}
-                    for ordinal, digest in proposal.evidence_refs
-                ],
-                "independent_verification_proven": False,
-            })
+            execution_evidence.append(_PremiseAssessmentExecution(
+                policy_decision_id=plan.policy_decision_id,
+                task_id=result.task_id,
+                actual_provider=result.provider,
+                actual_model=result.model,
+                response_source=result.response_source,
+                candidate_sha256=binding.answer_sha256,
+                input_sha256=binding.input_sha256,
+                assessment_status=proposal.label,
+                assessment_model_calls=meter.model_calls - calls_before,
+                evidence_refs=tuple(proposal.evidence_refs),
+            ))
         return proposal
 
     async def _execute_bound_assessment(
@@ -6545,7 +6578,7 @@ class ChatRuntime:
         from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
 
         proposal = None
-        execution_evidence: Dict[str, Any] = {}
+        execution_evidence: list[_PremiseAssessmentExecution] = []
         latest = next(
             (msg.get("content") for msg in reversed(request.messages)
              if msg.get("role") == "user"),
@@ -6588,8 +6621,8 @@ class ChatRuntime:
         if proposal is not None and proposal.label == "supported":
             meta["premise_assessment_candidate_sha256"] = binding.answer_sha256
             meta["premise_assessment_input_sha256"] = binding.input_sha256
-            if execution_evidence:
-                meta["premise_assessment_execution"] = execution_evidence
+            if len(execution_evidence) == 1:
+                meta["premise_assessment_execution"] = execution_evidence[0]
             return text, meta
 
         # Never persist or deliver a rejected candidate as an assessed answer.
@@ -8614,7 +8647,8 @@ class ChatRuntime:
             return None
         from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
 
-        execution = provider_meta.get("premise_assessment_execution")
+        receipt = provider_meta.get("premise_assessment_execution")
+        execution = receipt.to_projection() if type(receipt) is _PremiseAssessmentExecution else None
         provenance = provider_meta.get("provenance")
         refs = execution.get("evidence_refs") if isinstance(execution, dict) else None
         execution_matches = (
