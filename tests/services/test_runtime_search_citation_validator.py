@@ -671,3 +671,55 @@ def test_detached_multiple_research_references_cannot_retroactively_cover_prose(
     assert result.reason == "uncited_research_paragraph"
     assert not result.verified_citation_urls
     assert result.research_assessment_input is None
+
+
+@pytest.mark.parametrize("mutation", [
+    "bad_digest", "mutable_units", "boolean_ordinal", "wrong_ordinal",
+    "empty_unit", "missing_passages", "mutable_passages", "foreign_passage",
+    "bad_url", "empty_passage",
+])
+def test_research_assessment_rejects_malformed_internal_binding(mutation):
+    import json
+    from dataclasses import replace
+
+    binding, payload = _assessment_fixture()
+    unit = binding.units[0]
+    passage = unit.passages[0]
+    if mutation == "bad_digest":
+        binding = replace(binding, answer_sha256="invalid")
+    elif mutation == "mutable_units":
+        binding = replace(binding, units=list(binding.units))
+    elif mutation == "boolean_ordinal":
+        unit = replace(unit, ordinal=False)
+    elif mutation == "wrong_ordinal":
+        unit = replace(unit, ordinal=4)
+    elif mutation == "empty_unit":
+        unit = replace(unit, text=" ")
+    elif mutation == "missing_passages":
+        unit = replace(unit, passages=())
+    elif mutation == "mutable_passages":
+        unit = replace(unit, passages=list(unit.passages))
+    elif mutation == "foreign_passage":
+        unit = replace(unit, passages=(object(),))
+    elif mutation == "bad_url":
+        unit = replace(unit, passages=(replace(passage, url="not-a-url"),))
+    elif mutation == "empty_passage":
+        unit = replace(unit, passages=(replace(passage, content=" "),))
+    if mutation not in {"bad_digest", "mutable_units"}:
+        binding = replace(binding, units=(unit, *binding.units[1:]))
+    # Where serialization is possible, bind the proposal to the malformed
+    # input itself so rejection cannot be explained by a stale digest.
+    if mutation != "foreign_passage":
+        payload["input_sha256"] = binding.input_sha256
+        if unit.passages and mutation not in {"bad_digest", "mutable_units"}:
+            payload["judgments"][0]["ordinal"] = unit.ordinal
+            payload["judgments"][0]["evidence_refs"] = [
+                {"url": p.url, "content_sha256": p.content_sha256}
+                for p in unit.passages
+            ]
+    if mutation == "missing_passages":
+        payload["judgments"][0]["label"] = "insufficient_evidence"
+        payload["judgments"][0]["evidence_refs"] = []
+    assert ResponseValidator.parse_research_assessment(
+        json.dumps(payload), binding
+    ) is None
