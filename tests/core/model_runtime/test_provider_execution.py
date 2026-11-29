@@ -500,7 +500,8 @@ def test_strict_inventory_never_uses_static_ids_or_ambient_key(monkeypatch, stat
 
 
 @pytest.mark.asyncio
-async def test_structured_text_transport_propagates_schema_without_changing_plain_chat(monkeypatch):
+@pytest.mark.parametrize("provider_id", ["lmstudio-desktop", "ollama-local"])
+async def test_structured_text_transport_propagates_schema_without_changing_plain_chat(monkeypatch, provider_id):
     import json
 
     from ai_karen_engine.core.model_runtime import provider_execution
@@ -526,7 +527,7 @@ async def test_structured_text_transport_propagates_schema_without_changing_plai
         "messages": [{"role": "user", "content": "Assess the supplied premise."}],
         "model": "local-model", "max_tokens": 64, "temperature": 0,
     }
-    endpoint = _endpoint("lmstudio-desktop")
+    endpoint = _endpoint(provider_id)
     result = await provider_execution.execute_provider_endpoint(
         endpoint, **kwargs, response_schema=schema,
     )
@@ -558,10 +559,17 @@ async def test_structured_text_transport_rejects_invalid_requests_before_http(
     def unexpected_request(request):
         pytest.fail("Rejected structured request must not reach HTTP")
 
+    from dataclasses import replace
+
+    endpoint = _endpoint(provider_id)
+    if code == "provider_structured_output_unsupported":
+        endpoint = replace(endpoint, capabilities=tuple(
+            cap for cap in endpoint.capabilities if cap != "structured_output"
+        ))
     _mock_client(monkeypatch, unexpected_request)
     with pytest.raises(provider_execution.ProviderExecutionError, match=code):
         await provider_execution.execute_provider_endpoint(
-            _endpoint(provider_id),
+            endpoint,
             messages=[{"role": "user", "content": "Assess."}],
             model="local-model", max_tokens=64, temperature=0,
             response_schema=schema,
