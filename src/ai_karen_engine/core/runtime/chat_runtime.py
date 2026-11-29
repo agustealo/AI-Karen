@@ -5513,6 +5513,19 @@ class ChatRuntime:
         Keep the research-specific admission checks here as well: an internal
         caller must not bypass the candidate or topology boundary.
         """
+        return await self._execute_bound_assessment(
+            request, decision, plan, meter, candidate,
+            binding=binding,
+        )
+
+    async def _execute_bound_assessment(
+        self, request, decision, plan, meter, candidate, *, binding,
+    ):
+        """Canonical assessment execution; admit only known typed contracts.
+
+        Research admission remains here so callers cannot bypass the
+        research-specific entry point. Unsupported contracts fail closed.
+        """
         from ai_karen_engine.core.expression.contracts import ExpressionTask
         from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
         from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
