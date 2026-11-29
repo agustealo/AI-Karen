@@ -506,10 +506,18 @@ def test_durable_premise_execution_projection_rejects_invalid_evidence(mutation)
     }
     receipt = ChatRuntime._inspect_premise_assessment_delivery(
         decision, meta, text=text, success=True, transcript_status="persisted",
+        observed_model_calls=2, correlation_id="corr-test",
     )
     assert receipt is not None
     assert receipt["assessment_execution_receipt_proven"] is False
     assert receipt["independent_verification_proven"] is False
+    for calls, correlation in [(1, "corr-test"), (True, "corr-test"), (3, "corr-test"), (2, "foreign"), (None, None)]:
+        unbound = ChatRuntime._inspect_premise_assessment_delivery(
+            decision, meta, text=text, success=True, transcript_status="persisted",
+            observed_model_calls=calls, correlation_id=correlation,
+        )
+        assert unbound is not None
+        assert "assessment_execution" not in unbound
     if mutation is None:
         assert receipt["assessment_execution"]["assessment_model_calls"] == 1
         assert "untrusted_extra" not in receipt["assessment_execution"]

@@ -8588,6 +8588,7 @@ class ChatRuntime:
     @staticmethod
     def _inspect_premise_assessment_delivery(
         decision, provider_meta, *, text, success, transcript_status,
+        observed_model_calls=None, correlation_id=None,
     ) -> Optional[Dict[str, Any]]:
         """Observe a bound delivery; do not claim independent verification."""
         if not ChatRuntime._requires_candidate_assessment(decision):
@@ -8628,6 +8629,7 @@ class ChatRuntime:
             and provenance.decision_id == decision.policy_decision_id
             and isinstance(provenance.correlation_id, str)
             and bool(provenance.correlation_id)
+            and provenance.correlation_id == correlation_id
             and execution.get("task_id") == f"premise_assessment_{provenance.correlation_id}"
             and execution.get("actual_provider") == provenance.provider == provider_meta.get("actual_provider")
             and execution.get("actual_model") == provenance.model == provider_meta.get("actual_model")
@@ -8637,7 +8639,8 @@ class ChatRuntime:
             and not provenance.degradation_reason
             and execution.get("response_source") in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
             and type(execution.get("assessment_model_calls")) is int
-            and 0 < execution["assessment_model_calls"] < decision.max_model_calls
+            and type(observed_model_calls) is int
+            and 0 < execution["assessment_model_calls"] < observed_model_calls <= decision.max_model_calls
             and isinstance(refs, list) and len(refs) == 1
             and isinstance(refs[0], dict)
             and set(refs[0]) == {"ordinal", "content_sha256"}
@@ -8734,6 +8737,8 @@ class ChatRuntime:
         assessment_delivery = self._inspect_premise_assessment_delivery(
             decision, provider_meta or {}, text=text, success=success,
             transcript_status=transcript_status,
+            observed_model_calls=meter.model_calls,
+            correlation_id=get_correlation_context().correlation_id,
         )
         # Link observed execution to the original persisted *strategy*
         # decision, but only when the selected execution's typed provider
