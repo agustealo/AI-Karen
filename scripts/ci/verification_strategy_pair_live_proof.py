@@ -231,9 +231,12 @@ async def run_pair(
     runtime = get_chat_runtime()
     enforcer = runtime._composition.runtime_policy
     session = f"kcog-b2b2-{uuid.uuid4().hex}"
+    # Both paths receive the same explicit premises. The verification mode
+    # assesses conditional entailment, not unstated world knowledge.
     statement = (
-        "In one concise sentence, describe the purpose of a lighthouse "
-        "for ships navigating at night."
+        "Assume every vessel in Fleet A has a navigation light. "
+        "Vessel B belongs to Fleet A. "
+        "In one concise sentence, state what follows about Vessel B."
     )
     observed: list[MeasuredPath] = []
 
