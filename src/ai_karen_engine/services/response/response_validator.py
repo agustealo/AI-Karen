@@ -165,6 +165,34 @@ class ResponseValidator:
             or not binding.units
         ):
             return None
+        # The binding is an internal data contract, not an authority grant.
+        # Reject malformed units before hashing or trusting their references.
+        if (
+            type(binding.answer_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", binding.answer_sha256) is None
+            or type(binding.units) is not tuple
+        ):
+            return None
+        for ordinal, unit in enumerate(binding.units):
+            if (
+                type(unit) is not ResearchProseUnit
+                or type(unit.ordinal) is not int
+                or unit.ordinal != ordinal
+                or type(unit.text) is not str
+                or not unit.text.strip()
+                or type(unit.passages) is not tuple
+                or not unit.passages
+            ):
+                return None
+            for passage in unit.passages:
+                if (
+                    type(passage) is not ResearchPassage
+                    or type(passage.url) is not str
+                    or citation_url_identity(passage.url) != passage.url
+                    or type(passage.content) is not str
+                    or not passage.content.strip()
+                ):
+                    return None
         try:
             payload = json.loads(raw, object_pairs_hook=_unique_json_object)
         except (ValueError, TypeError, RecursionError):
