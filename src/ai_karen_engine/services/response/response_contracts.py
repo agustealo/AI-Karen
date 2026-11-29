@@ -138,6 +138,15 @@ class PremiseAssessmentInput:
         return sha256(encoded).hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class PremiseAssessmentProposal:
+    """Exact-input-bound conditional judgment, not an execution receipt."""
+
+    input_sha256: str
+    label: ResearchAssessmentLabel
+    evidence_refs: tuple[tuple[int, str], ...]
+
+
 @dataclass(slots=True)
 class ResponseContract:
     purpose: ResponsePurpose = "chat"
