@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import Any, Literal
 
 ResponsePurpose = Literal[
@@ -11,6 +12,39 @@ ResponsePurpose = Literal[
     "error_enhancement",
     "emergency_unavailable",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchPassage:
+    """Exact admitted excerpt; this is not retrieval or execution authority."""
+
+    url: str
+    content: str = field(repr=False)
+
+    @property
+    def content_sha256(self) -> str:
+        return sha256(self.content.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchProseUnit:
+    """One structurally covered block, not a semantically extracted claim."""
+
+    ordinal: int
+    text: str = field(repr=False)
+    passages: tuple[ResearchPassage, ...] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchAssessmentInput:
+    """Ephemeral candidate binding for an eventual authorized assessor.
+
+    A binding proves neither entailment nor permission to run another model.
+    The answer hash includes even headings and whitespace outside prose units.
+    """
+
+    answer_sha256: str
+    units: tuple[ResearchProseUnit, ...] = field(repr=False)
 
 
 @dataclass(slots=True)

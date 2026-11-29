@@ -493,3 +493,65 @@ def test_paper_coverage_is_not_semantic_entailment():
     assert ResponseValidator().validate(
         "Uncited prose.\n\nA report found 12 (https://example.org/a).", contract,
     ).valid
+
+
+def test_research_assessment_binds_exact_candidate_and_per_block_passages():
+    from hashlib import sha256
+
+    contract = _paper_contract()
+    answer = (
+        "# Heading\n\nFirst report found 12 (https://example.org/a).\n\n"
+        "Both reports differ (https://example.org/a) (https://example.org/b)."
+    )
+    result = ResponseValidator().validate(answer, contract)
+    assert result.valid, result.reason
+    binding = result.research_assessment_input
+    assert binding is not None
+    assert binding.answer_sha256 == sha256(answer.encode("utf-8")).hexdigest()
+    assert [unit.ordinal for unit in binding.units] == [0, 1]
+    assert binding.units[0].text == "First report found 12 (https://example.org/a)."
+    assert [p.url for p in binding.units[0].passages] == ["https://example.org/a"]
+    assert [p.url for p in binding.units[1].passages] == [
+        "https://example.org/a", "https://example.org/b",
+    ]
+    assert binding.units[0].passages[0].content == "The reported count was 12."
+    assert binding.units[0].passages[0].content_sha256 == sha256(
+        b"The reported count was 12."
+    ).hexdigest()
+
+    # Same URL but modified exact fetched bytes cannot preserve a binding.
+    contract.tool_results[0]["sources"][0]["content"] = "The reported count was 12. Updated."
+    changed = ResponseValidator().validate(answer, contract).research_assessment_input
+    assert changed is not None and changed != binding
+    assert changed.units[0].passages[0].content_sha256 != binding.units[0].passages[0].content_sha256
+    assert binding.units[0].passages[0].content == "The reported count was 12."
+    edited = ResponseValidator().validate(answer.replace("# Heading", "# Edited"), contract)
+    assert edited.research_assessment_input.answer_sha256 != binding.answer_sha256
+
+
+def test_research_assessment_rejects_nonterminal_citation_without_admitted_passage():
+    contract = _paper_contract()
+    contract.tool_results[0]["sources"][0].pop("content")
+    result = ResponseValidator().validate(
+        "Reports differ (https://example.org/a) (https://example.org/b).", contract,
+    )
+    assert not result.valid
+    assert result.reason == "uncited_research_paragraph"
+    assert result.research_assessment_input is None
+    assert not result.verified_citation_urls
+
+
+def test_research_assessment_never_escapes_later_numeric_rejection_or_ordinary_chat():
+    contract = _paper_contract()
+    result = ResponseValidator().validate(
+        "The count was 99 (https://example.org/a).", contract,
+    )
+    assert not result.valid
+    assert result.reason == "unverified_source_number"
+    assert result.research_assessment_input is None
+    contract.subtype = None
+    ordinary = ResponseValidator().validate(
+        "The count was 12 (https://example.org/a).", contract,
+    )
+    assert ordinary.valid
+    assert ordinary.research_assessment_input is None

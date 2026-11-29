@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-28: KIQ-A03E2B2 candidate-bound assessment inputs
+
+- **KCON-750, SOURCE_CANDIDATE:** Reuse the existing research paragraph coverage gate to construct immutable in-process assessment inputs: exact answer SHA-256 (including headings), ordered prose units, and exact admitted excerpt bytes and hashes for every cited URL in each unit. Reject secondary citation markers lacking a direct admitted passage. Preserve prior quotation/numeric checks and withhold the whole binding on any failure; ordinary search and chat receive no binding. Not a claim extractor, entailment verdict, independent fetch receipt, persisted evidence, or authorization to invoke another model. No new service, model invocation, policy permission or storage. Existing validator suite covers answer and passage mutation, cross-source association and rejected-output isolation. Depends on #1432; fresh main-targeted CI and actual evaluator acceptance pending.
+
 ### 2026-11-28: KIQ-A03E1 research paragraph citation coverage
 
 - **KCON-750, SOURCE_CANDIDATE:** Use existing governed research continuation context to select a typed ResponseContract subtype; canonical prompt builder and validator require terminal authorized fetched-passage citations on every prose paragraph/list item, reject detached references and missing passage text. Preserve ordinary search, weather, time and chat. Markdown headings are exempt structural labels; wrapped lines form one paragraph; this does not establish entailment of sentences or headings, or prove every cited paragraph true. No added model reservation, route, store, or reviewer grant. Regressions reuse existing Chat System Burn modules; #1431 merged; reconciled with verifier v2. Fresh main-targeted CI and real model/browser acceptance pending.

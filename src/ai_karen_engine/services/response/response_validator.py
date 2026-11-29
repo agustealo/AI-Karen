@@ -5,6 +5,9 @@ from urllib.parse import urlsplit
 import logging
 from dataclasses import dataclass
 from typing import Optional, List, Any
+from hashlib import sha256
+
+from .response_contracts import ResearchAssessmentInput, ResearchPassage, ResearchProseUnit
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +19,8 @@ class ValidationResult:
     # Ordered, deduplicated fetched URL identities from an entirely valid
     # grounded answer; no claim-level entailment or current-access grant.
     verified_citation_urls: tuple[str, ...] = ()
+    # In-process structural binding only; not a verified claim receipt.
+    research_assessment_input: ResearchAssessmentInput | None = None
 
 # Generic menu detection
 MENU_LIKE_PATTERNS = [
@@ -134,11 +139,12 @@ class ResponseValidator:
             return ValidationResult(valid=False, reason="empty_response")
 
         verified_citations: dict[str, None] = {}
+        research_assessment_input: ResearchAssessmentInput | None = None
         # Citation URLs must be backed by authorized tool evidence.
         if getattr(contract, "purpose", None) == "tool_synthesis" and getattr(contract, "requires_live_data", False):
             allowed: set[str] = set()
             check_correspondence = getattr(contract, "intent", None) == "search.general"
-            passages: dict[str, list[str]] = {}
+            passages: dict[str, list[ResearchPassage]] = {}
             tool_results = getattr(contract, "tool_results", [])
             if check_correspondence and isinstance(tool_results, list):
                 # The runtime supplies a flat sources list of admitted excerpts.
@@ -153,7 +159,7 @@ class ResponseValidator:
                         identity = citation_url_identity(record.get("url"))
                         content = record.get("content")
                         if identity is not None and isinstance(content, str) and content.strip():
-                            passages.setdefault(identity, []).append(" ".join(content.split()))
+                            passages.setdefault(identity, []).append(ResearchPassage(identity, content))
 
             def collect(value: Any) -> None:
                 if isinstance(value, dict):
@@ -200,7 +206,8 @@ class ResponseValidator:
                 blocks = _research_prose_blocks(text)
                 if not blocks:
                     return ValidationResult(valid=False, reason="missing_research_prose")
-                for block in blocks:
+                units: list[ResearchProseUnit] = []
+                for ordinal, block in enumerate(blocks):
                     terminal = _RESEARCH_TERMINAL_CITATION.search(block)
                     if terminal is None:
                         return ValidationResult(valid=False, reason="uncited_research_paragraph")
@@ -210,6 +217,25 @@ class ResponseValidator:
                     # A detached link or citation-only block is not prose.
                     if not re.search(r"[^\W\d_]", _HTTP_CITATION.sub("", block[:terminal.start()])):
                         return ValidationResult(valid=False, reason="missing_research_prose")
+                    # Bind every citation in this block, not the whole fetched
+                    # corpus and not just the last URL. A nested URL marker
+                    # without a direct admitted text excerpt is insufficient.
+                    identities = dict.fromkeys(
+                        citation_identities.get(url, "")
+                        for url in _HTTP_CITATION.findall(block)
+                    )
+                    if any(not passages.get(ref) for ref in identities):
+                        return ValidationResult(valid=False, reason="uncited_research_paragraph")
+                    units.append(ResearchProseUnit(
+                        ordinal=ordinal, text=block,
+                        passages=tuple(dict.fromkeys(
+                            passage for ref in identities for passage in passages[ref]
+                        )),
+                    ))
+                research_assessment_input = ResearchAssessmentInput(
+                    answer_sha256=sha256(text.encode("utf-8")).hexdigest(),
+                    units=tuple(units),
+                )
 
             if check_correspondence:
                 for match in _ADJACENT_QUOTATION.finditer(text):
@@ -225,7 +251,10 @@ class ResponseValidator:
                     if re.match(r"\w", quote[-1]):
                         pattern += r"(?!\w)"
                     identity = citation_identities.get(match["url"], "")
-                    if not any(re.search(pattern, passage) for passage in passages.get(identity, ())):
+                    if not any(
+                        re.search(pattern, " ".join(passage.content.split()))
+                        for passage in passages.get(identity, ())
+                    ):
                         return ValidationResult(valid=False, reason="unverified_source_quotation")
 
                 # Only inspect explicit terminal numeric literals directly
@@ -238,7 +267,9 @@ class ResponseValidator:
                         numeric_by_source[identity] = {
                             token.group().replace(" ", "").replace("\t", "")
                             for passage in passages.get(identity, ())
-                            for token in _SOURCE_NUMBER.finditer(_HTTP_CITATION.sub(" ", passage))
+                            for token in _SOURCE_NUMBER.finditer(
+                                _HTTP_CITATION.sub(" ", " ".join(passage.content.split()))
+                            )
                         }
                     literal = match["number"].replace(" ", "").replace("\t", "")
                     if literal not in numeric_by_source[identity]:
@@ -262,7 +293,10 @@ class ResponseValidator:
                 return ValidationResult(valid=False, reason="prompt_echo_detected")
 
         # No partial result escapes if any later response check fails.
-        return ValidationResult(valid=True, verified_citation_urls=tuple(verified_citations))
+        return ValidationResult(
+            valid=True, verified_citation_urls=tuple(verified_citations),
+            research_assessment_input=research_assessment_input,
+        )
 
     def validate_observation(self, text: str, intent: str, evidence: dict[str, Any]) -> ValidationResult:
         """Conservative second gate for model-authored live observations.
