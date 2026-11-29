@@ -233,6 +233,10 @@ class ConversationRepository(Repository):
     async def list_conversations(self, query: ConversationQuery) -> RepositoryResult[Sequence[Conversation]]:
         """List conversations matching query filters."""
 
+    async def search_owned_text(self, query: ConversationTextSearchQuery) -> RepositoryResult:
+        """Fail closed for adapters without an implemented owned-search path."""
+        return RepositoryResult(success=False, error="conversation_storage_unavailable")
+
     @abstractmethod
     async def get_conversation_by_session(
         self,

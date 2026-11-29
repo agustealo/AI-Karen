@@ -242,3 +242,74 @@ def test_legacy_message_dto_withholds_private_completed_receipts():
     assert "PRIVATE_REFERENCE_SENTINEL" not in response.model_dump_json()
     assert "PRIVATE_CITATION_SENTINEL" not in response.model_dump_json()
     assert len(metadata) == 3
+
+
+@pytest.mark.asyncio
+async def test_search_route_binds_principal_and_returns_only_plain_result_fields():
+    import json
+    from ai_karen_engine.api_routes.chat.conversation import (
+        ConversationTextSearchRequest, search_conversations,
+    )
+    from ai_karen_engine.services.database.repositories.conversation_repository import (
+        ConversationTextSearchHit, ConversationTextSearchPage,
+    )
+
+    cid, mid, tenant, owner = [str(uuid4()) for _ in range(4)]
+
+    class Gateway:
+        async def search_owned_text(self, context, **kwargs):
+            assert (context.tenant_id, context.user_id) == (tenant, owner)
+            assert context.conversation_id is None
+            assert kwargs == {
+                "text": "Wa a gwaan?", "limit": 2,
+                "before_updated_at": None, "before_conversation_id": None,
+            }
+            return ConversationTextSearchPage(
+                hits=(ConversationTextSearchHit(
+                    conversation_id=cid, title="Language",
+                    updated_at=datetime(2026, 11, 28), match_kind="message",
+                    excerpt="Wa a gwaan?", message_id=mid,
+                ),), has_more=False,
+            )
+
+    response = await search_conversations(
+        ConversationTextSearchRequest(text="Wa a gwaan?", limit=2),
+        conversation_gateway=Gateway(), tenant_id=tenant, user_ctx={"user_id": owner},
+    )
+    assert response.headers["cache-control"] == "no-store"
+    body = json.loads(response.body)
+    assert body == {"hits": [{
+        "conversation_id": cid, "title": "Language",
+        "updated_at": "2026-11-28T00:00:00", "match_kind": "message",
+        "excerpt": "Wa a gwaan?", "message_id": mid,
+    }], "has_more": False}
+
+
+@pytest.mark.asyncio
+async def test_search_route_rejects_forged_scope_and_sanitizes_failure():
+    from pydantic import ValidationError
+    from ai_karen_engine.api_routes.chat.conversation import (
+        ConversationTextSearchRequest, search_conversations,
+    )
+
+    for extra in ({"user_id": "foreign"}, {"tenant_id": "foreign"}, {"persona_scope_id": "private"}):
+        with pytest.raises(ValidationError):
+            ConversationTextSearchRequest(text="needle", **extra)
+
+    class Gateway:
+        async def search_owned_text(self, context, **kwargs):
+            raise RuntimeError("private query or SQL parameters")
+
+    request = ConversationTextSearchRequest(text="needle")
+    with pytest.raises(HTTPException) as missing:
+        await search_conversations(
+            request, conversation_gateway=Gateway(), tenant_id="tenant", user_ctx={},
+        )
+    assert missing.value.status_code == 401
+    with pytest.raises(HTTPException) as failure:
+        await search_conversations(
+            request, conversation_gateway=Gateway(), tenant_id="tenant",
+            user_ctx={"user_id": "owner"},
+        )
+    assert failure.value.status_code == 503
+    assert failure.value.detail == "Conversation search unavailable"

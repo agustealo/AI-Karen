@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 from sqlalchemy import text
@@ -444,6 +446,64 @@ async def test_real_postgres_rejects_cross_tenant_transcript_read_append_and_rep
         tenant_id=tenant_b, user_id=user_a, text=literal,
     ))
     assert denied.success and not denied.data.hits
+    # Exercise the actual canonical tenant policy statements against a
+    # restricted role. Owner isolation remains an explicit SQL predicate.
+    policy_source = (
+        Path(__file__).resolve().parents[2] / "supabase/migrations"
+        / "20260827050000_05_schema_security_finalization.sql"
+    ).read_text(encoding="utf-8")
+    policy_sql = policy_source.split("-- conversations\n", 1)[1].split("-- files\n", 1)[0]
+    role = "conversation_search_" + uuid.uuid4().hex
+    async with engine.begin() as connection:
+        await connection.execute(text("ALTER TABLE conversations ENABLE ROW LEVEL SECURITY"))
+        await connection.execute(text("ALTER TABLE messages ENABLE ROW LEVEL SECURITY"))
+        raw = await connection.get_raw_connection()
+        await raw.driver_connection.execute(policy_sql)
+        await connection.execute(text(f'CREATE ROLE "{role}" NOLOGIN NOSUPERUSER NOBYPASSRLS'))
+        await connection.execute(text(f'GRANT USAGE ON SCHEMA public TO "{role}"'))
+        await connection.execute(text(f'GRANT SELECT ON conversations, messages TO "{role}"'))
+
+    @asynccontextmanager
+    async def restricted_factory():
+        async with session_factory() as session:
+            await session.execute(text(f'SET LOCAL ROLE "{role}"'))
+            yield session
+
+    try:
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+        async with restricted_factory() as session:
+            evidence = (await session.execute(text(
+                "SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
+            ))).one()
+            assert tuple(evidence) == (role, False, False)
+            await apply_authenticated_transaction_context(
+                session, tenant_id=tenant_b, user_id=user_a,
+            )
+            assert (await session.execute(text(
+                "SELECT count(*) FROM messages WHERE message_id = :mid"
+            ), {"mid": old_message_id})).scalar_one() == 0
+        restricted_repository = PostgresConversationRepository(restricted_factory)
+        restricted_gateway = ConversationRuntimeGateway(repository=restricted_repository)
+        owned = await restricted_gateway.search_owned_text(owner_context, text=literal, limit=10)
+        assert {row.conversation_id for row in owned.hits} == {old_id, title_id}
+        assert not owned.has_more
+        cross = await restricted_gateway.search_owned_text(
+            _context(tenant_id=tenant_b, user_id=user_a, session_id="scope", request_id="scope"),
+            text=literal,
+        )
+        assert cross.hits == ()
+        other = await restricted_gateway.search_owned_text(
+            _context(tenant_id=tenant_a, user_id=user_b, session_id="scope", request_id="scope"),
+            text=literal,
+        )
+        assert {row.conversation_id for row in other.hits} == {foreign_id}
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text(f'DROP OWNED BY "{role}"'))
+            await connection.execute(text(f'DROP ROLE "{role}"'))
+
     async with engine.begin() as connection:
         await connection.execute(text("DELETE FROM conversations WHERE conversation_id = :cid"), {"cid": old_id})
     after_delete = await repository.search_owned_text(query)
