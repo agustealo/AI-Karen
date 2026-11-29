@@ -498,6 +498,11 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-29: KIQ-A03E4B4 bound premise proposal (SOURCE_CANDIDATE)
+
+- #1432 commits `17887c1c2cf2047f9f1d9da1091d29ca7b67ea0e`, `8d1efa4049bd431b2af244e5da4bb064cae3782e` and `6ba3e17d5a2abe890cacba08e667e953db31b7fa` introduce and return an immutable premise-specific proposal retaining the validated input digest and integer premise ordinals. Extend the existing three-label parser regressions for type isolation, exact references and stale candidate/premise order replay. Preserve research assessment and existing negative validation; no model execution, authority, independent truth or durable success claim.
+- Fresh exact-head CI and ordinary governed execution admission remain required. Prior 17/18 result does not certify these commits; durable Ollama completion and independent semantic accuracy remain unproven. Production HOLD.
+
 ### 2026-11-28: KIQ-A03 consolidated citation-line correction
 
 - **KCON-750, SOURCE_CANDIDATE:** Reject physical citation-only lines containing multiple bare references as detached, not as retroactive coverage of uncited prose. Four separator regressions added; no new semantic guarantee or inference. Reconcile consolidated #1432 with merged canonical discovery #1440 at 181e666d03f3, retaining all live ledger rows. The durable Ollama completion gate remains unchanged; fresh combined-head CI required.
