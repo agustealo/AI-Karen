@@ -25,7 +25,7 @@ from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.services.auth.auth_service import AuthService
 from ai_karen_engine.services.auth.config import AuthConfig, Environment
 from ai_karen_engine.database.models import AuthSession, AuthUser, Base, Tenant
-from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+from ai_karen_engine.core.runtime.chat_runtime import AttachmentAdmissionDenied, ChatRuntime
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext, ChatExecutionRequest
 from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
     ConversationRuntimeGateway,
@@ -1035,6 +1035,10 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 "id": active_ref["source_id"]})
         signed_keys = []
         fetched_paths = []
+        stream_entered = asyncio.Event()
+        stream_closed = asyncio.Event()
+        fault = None
+        revoke_during_read = None
 
         if live_storage is not None:
             from ai_karen_engine.integrations.supabase_client import SupabasePlatformClient
@@ -1066,7 +1070,23 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
 
             class DocumentBody(httpx.AsyncByteStream):
                 async def __aiter__(self):
-                    yield raw_body
+                    stream_entered.set()
+                    if fault == "tampered":
+                        yield b"X" + raw_body[1:]
+                    elif fault == "read_timeout":
+                        raise httpx.ReadTimeout("controlled stream timeout")
+                    elif fault == "retrieval_revoked":
+                        assert revoke_during_read is not None
+                        await revoke_during_read()
+                        yield raw_body
+                    elif fault == "retrieval_cancelled":
+                        yield raw_body[:1]
+                        await asyncio.Event().wait()
+                    else:
+                        yield raw_body
+
+                async def aclose(self):
+                    stream_closed.set()
 
             def storage_response(request):
                 assert request.method == "GET"
@@ -1074,6 +1094,8 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 assert request.url.path == f"/storage/v1/object/sign/artifacts/{object_key}"
                 assert request.headers["Range"] == f"bytes=0-{len(raw_body) - 1}"
                 fetched_paths.append(request.url.path)
+                if fault == "missing_object":
+                    return httpx.Response(404)
                 return httpx.Response(206, headers={
                     "Content-Range": f"bytes 0-{len(raw_body) - 1}/{len(raw_body)}",
                 }, stream=DocumentBody())
@@ -1112,7 +1134,16 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
         real_auth._db_client = SimpleNamespace(get_async_session=factory)
         monkeypatch.setattr(auth_service, "get_auth_service", AsyncMock(return_value=real_auth))
         command = "Search my attached documents for: private"
-        for scenario in ("success", "revoked", "post_kernel_revoked", "role_changed"):
+        failures = ("tampered", "read_timeout", "missing_object",
+                    "retrieval_revoked", "retrieval_cancelled")
+        scenarios = ("success", "revoked", "post_kernel_revoked", "role_changed")
+        if live_storage is None:
+            # Run faults before role_changed, which permanently changes the account.
+            scenarios = failures + scenarios
+        for scenario in scenarios:
+            fault = scenario if scenario in failures else None
+            stream_entered.clear()
+            stream_closed.clear()
             conversation = str(uuid4())
             session_token = uuid4()
             now = datetime.now(timezone.utc)
@@ -1158,6 +1189,77 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 context=ctx, messages=[{"role": "user", "content": command}],
                 attachment_references=[active_ref], runtime_run_lease=run,
             )
+            async def revoke_session():
+                async with factory.begin() as session:
+                    row = await session.get(AuthSession, session_token)
+                    assert row is not None and row.is_active
+                    row.is_active = False
+                    row.invalidated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                    row.invalidation_reason = "document-proof"
+
+            revoke_during_read = revoke_session
+            if fault is not None:
+                prior_reads = len(fetched_paths)
+                if fault == "retrieval_cancelled":
+                    task = asyncio.create_task(runtime._admit_attachments(request, plan, meter))
+                    try:
+                        await asyncio.wait_for(stream_entered.wait(), timeout=5)
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await task
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                else:
+                    with pytest.raises(AttachmentAdmissionDenied, match="attachment_admission_denied"):
+                        await runtime._admit_attachments(request, plan, meter)
+                assert len(fetched_paths) == prior_reads + 1
+                assert len(signed_keys) == len(fetched_paths)
+                if fault != "missing_object":
+                    assert stream_entered.is_set() and stream_closed.is_set()
+                if fault == "retrieval_revoked":
+                    with pytest.raises(PermissionError):
+                        await ctx.revalidate_runtime_attachment_session()
+                with pytest.raises(PermissionError):
+                    ctx.runtime_attachment_evidence()
+                assert meter.tool_calls == 0 and meter.model_calls == 0
+                # Probe the canonical downstream path even if a caller attempts
+                # to dispatch after admission has failed.
+                service = PluginService()
+                kernel = kernel_module.PluginKernel(plugin_root)
+                try:
+                    await kernel.initialize()
+                    assert await kernel.enable("content-intelligence")
+                    service.kernel = kernel
+                    service.initialized = True
+                    with monkeypatch.context() as hooks:
+                        hooks.setattr(direct_module, "get_plugin_service", lambda: service)
+                        invoke = AsyncMock(wraps=kernel.execute)
+                        hooks.setattr(kernel, "execute", invoke)
+                        with pytest.raises(PermissionError):
+                            await executor.execute(
+                                request=request, decision=document_decision, plan=plan, meter=meter,
+                            )
+                        invoke.assert_not_awaited()
+                    assert kernel.active_executions() == {}
+                    assert meter.tool_calls == 0 and meter.model_calls == 0
+                finally:
+                    await kernel.cleanup()
+                assert await observe(run) == ("running", 0)
+                assert (await repo.get_composer_draft_with_attachments(
+                    conversation, tenant, user_id=owner,
+                )).data == draft.data
+                terminal = "cancelled" if fault in ("retrieval_revoked", "retrieval_cancelled") else "failed"
+                assert await runs.finish(run, status=terminal, **(
+                    {"error_code": "CHAT_ATTACHMENT_ADMISSION_DENIED"} if terminal == "failed" else {}
+                ))
+                assert await observe(run) == (terminal, 0)
+                assert (await repo.get_composer_draft_with_attachments(
+                    conversation, tenant, user_id=owner,
+                )).data == draft.data
+                continue
+
             prior_reads = len(fetched_paths)
             await runtime._admit_attachments(request, plan, meter)
             if live_storage is None:
@@ -1166,14 +1268,6 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
             evidence = ctx.runtime_attachment_evidence()
             assert len(evidence) == 1 and evidence[0].text == body
             assert evidence[0].sha256 == active_ref["revision"]
-
-            async def revoke_session():
-                async with factory.begin() as session:
-                    row = await session.get(AuthSession, session_token)
-                    assert row is not None and row.is_active
-                    row.is_active = False
-                    row.invalidated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                    row.invalidation_reason = "document-proof"
 
             audit_codes = []
 
