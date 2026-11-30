@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
+import httpx
 import jwt
 import pytest
 from sqlalchemy import text
@@ -103,7 +104,8 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
                 """CREATE TABLE public.files (
                     file_id text PRIMARY KEY, tenant_id text NOT NULL,
                     owner_user_id uuid NOT NULL, sha256 text NOT NULL,
-                    deleted_at timestamp
+                    deleted_at timestamp, name text, mime_type text,
+                    bytes integer, storage_uri text
                 )""",
             ):
                 await conn.execute(text(sql))
@@ -154,7 +156,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
                 (archived, tenant, owner), (cross_tenant, other_tenant, owner),
             ):
                 await conn.execute(text(
-                    "INSERT INTO files VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
+                    "INSERT INTO files (file_id, tenant_id, owner_user_id, sha256, deleted_at) VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
                 ), {"s": sid, "t": tid, "u": uid, "d": digest})
             await conn.execute(text("UPDATE files SET deleted_at = NOW() WHERE file_id = :s"), {"s": archived})
         repo = PostgresConversationRepository(factory)
@@ -316,7 +318,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
         }
         async with engine.begin() as conn:
             await conn.execute(text(
-                "INSERT INTO files VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
+                "INSERT INTO files (file_id, tenant_id, owner_user_id, sha256, deleted_at) VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
             ), {"s": active_ref["source_id"], "t": tenant, "u": owner, "d": active_ref["revision"]})
         issuer = object.__new__(AuthService)
         issuer._runtime_witness_key = secrets.token_bytes(32)
@@ -381,6 +383,8 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
             meter.start()
             ctx.bind_runtime_attachment_scope(plan, meter, [active_ref])
             await ctx.revalidate_runtime_attachment_session()
+            if document_auth is not None:
+                return ctx  # Real runtime admission binds document evidence below.
             ctx.bind_runtime_attachment_documents(
                 plan, meter, [VerifiedArtifactText(
                     artifact_id=active_ref["source_id"],
@@ -975,13 +979,63 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
             assert isinstance(call.args[3], AsyncSession)
 
         # Document-specific durable authority and real kernel execution.
-        # Source bytes are controlled, but the answer must come from the
-        # canonical plugin and runtime composer, not a fixture.
+        # HTTP transport and signing are controlled; SQL metadata, bounded
+        # repository retrieval, runtime admission and plugin execution are real.
         from ai_karen_engine.config.runtime import get_runtime_settings
         from ai_karen_engine.core.runtime import direct_capability_executor as direct_module
         from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
         from ai_karen_engine.extensions import plugin_kernel as kernel_module
         from ai_karen_engine.services.plugin_service import PluginService
+
+        from ai_karen_engine.services.database.repositories import supabase_artifact_store as storage_module
+
+        raw_body = body.encode("utf-8")
+        object_key = f"{tenant}/{active_ref['source_id']}/content"
+        async with engine.begin() as conn:
+            await conn.execute(text(
+                "UPDATE files SET name = 'controlled.txt', mime_type = 'text/plain', "
+                "bytes = :size, storage_uri = :uri WHERE file_id = :id"
+            ), {"size": len(raw_body), "uri": f"supabase://artifacts/{object_key}",
+                "id": active_ref["source_id"]})
+        signed_keys = []
+        fetched_paths = []
+
+        class SignedBucket:
+            def create_signed_url(self, key, lifetime):
+                signed_keys.append(key)
+                assert key == object_key and lifetime == 60
+                return {"signedURL": f"/storage/v1/object/sign/artifacts/{key}?token=fixture"}
+
+        bucket = SignedBucket()
+        platform = SimpleNamespace(
+            url="https://storage.example.test",
+            storage=SimpleNamespace(from_=lambda name: bucket if name == "artifacts" else None),
+        )
+        store = storage_module.SupabaseArtifactStore(factory, platform)
+
+        class DocumentBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield raw_body
+
+        def storage_response(request):
+            assert request.method == "GET"
+            assert request.url.host == "storage.example.test"
+            assert request.url.path == f"/storage/v1/object/sign/artifacts/{object_key}"
+            assert request.headers["Range"] == f"bytes=0-{len(raw_body) - 1}"
+            fetched_paths.append(request.url.path)
+            return httpx.Response(206, headers={
+                "Content-Range": f"bytes 0-{len(raw_body) - 1}/{len(raw_body)}",
+            }, stream=DocumentBody())
+
+        transport = httpx.MockTransport(storage_response)
+        original_client = httpx.AsyncClient
+        monkeypatch.setattr(storage_module.httpx, "AsyncClient", lambda *args, **kwargs:
+            original_client(*args, transport=transport, **kwargs))
+        monkeypatch.setattr(runtime, "_attachment_artifact_store", lambda: store)
+        for tid, uid in ((tenant, other_owner), (other_tenant, owner)):
+            denied = await store.read_owner_active_text_bounded(active_ref["source_id"], tid, uid)
+            assert not denied.success and denied.data is None
+        assert not signed_keys and not fetched_paths
 
         plugin_root = tmp_path / "plugins"
         source = kernel_module.PluginKernel.canonical_extensions_root() / "content-intelligence"
@@ -1053,6 +1107,14 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
                 context=ctx, messages=[{"role": "user", "content": command}],
                 attachment_references=[active_ref], runtime_run_lease=run,
             )
+            prior_reads = len(fetched_paths)
+            await runtime._admit_attachments(request, plan, meter)
+            assert len(fetched_paths) == prior_reads + 1
+            assert len(signed_keys) == len(fetched_paths)
+            evidence = ctx.runtime_attachment_evidence()
+            assert len(evidence) == 1 and evidence[0].text == body
+            assert evidence[0].sha256 == active_ref["revision"]
+
             async def revoke_session():
                 async with factory.begin() as session:
                     row = await session.get(AuthSession, session_token)
