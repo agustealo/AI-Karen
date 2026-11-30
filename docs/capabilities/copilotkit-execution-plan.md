@@ -498,6 +498,12 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-30: KMODEL-CANON-08F–09C baseline eligibility and revision authority (SOURCE_CANDIDATE / LIVE ACCEPTANCE BLOCKED)
+
+- PR [#1432](https://github.com/agustealo/AI-Karen/pull/1432): `eda901e9c1aee9d4df2d33ede1b5c5d0b89d9e83` enforces baseline membership in the supplied eligible model inventory before optional learning feature flags in existing ModelManager. `2bf15fc436543f9f9591ccd20f3b3c7fdc697030` adds five feature-flag regressions to the existing model outcome signal test suite. This is selection-boundary defense, not independently proven dispatch authorization or competency. Main Quality and Cognitive Proof passed at that head; individual test logs not inspected.
+- Source audit at `c175c43e7274d74c81826ac5c2414c7b20732b78`: ModelCacheService accepts mutable ModelMetadata with optional checksum/version, returns metadata without TTL validation, and does not verify artifact bytes. ModelDiscoveryService projects validated inventory records into ModelSummary and writes best-effort discovery cache. Neither establishes immutable executing revision or qualification publication authority. Preserve cache/inventory ownership; do not authorize from these fields.
+- [Live Ollama job](https://github.com/agustealo/AI-Karen/actions/runs/46355647749/job/141638998264) again rejects false support for missing_information, with terminal semantic_calibration_failed. Direct support and contradiction pass. No qualification or durable positive proof. Audit provider-specific revision discovery and actual evaluation evidence owners before implementing qualification. Production HOLD.
+
 ### 2026-11-29: KMODEL-CANON-07B–D minimum semantic calibration gate (SOURCE_CANDIDATE / LIVE ACCEPTANCE BLOCKED)
 
 - PR [#1432](https://github.com/agustealo/AI-Karen/pull/1432): implementation `1e88eb830fa93743d637685c0bdaf4263d0a7411`, regression coverage `b9b001ec21ac97724f6f07e0bfc09def04d3aaf5`. Reuse `scripts/ci/verification_strategy_pair_live_proof.py` and `tests/core/runtime/test_verification_strategy_pair_live_proof.py`; exact three-case inventory, expected labels, no duplicate/unknown/missing cases, integer one-call accounting and non-exhausted meter required. Preserve all operational receipt gates. No production admission authority added.
