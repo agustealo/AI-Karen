@@ -1677,10 +1677,15 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                                 retry_path, headers=owner_headers,
                                 json={**retry_body, "submitted_text": command + " changed"},
                             )).status_code == 409
-                            assert (await client.post(
-                                retry_path, headers=owner_headers,
-                                json={**retry_body, "attachment_references": []},
-                            )).status_code == 409
+                            # A changed attachment selection violates the digest
+                            # embedded in the original submission identity.
+                            for altered_refs in ([], [{**active_ref, "revision": "0" * 64}]):
+                                rejected = await client.post(
+                                    retry_path, headers=owner_headers,
+                                    json={**retry_body, "attachment_references": altered_refs},
+                                )
+                                assert rejected.status_code == 422
+                                assert rejected.json() == {"detail": "Invalid draft retry request"}
                             assert (await repo.get_composer_draft_with_attachments(
                                 conversation, tenant, user_id=owner,
                             )).data == draft.data
