@@ -17,9 +17,7 @@ import time
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlunparse
-from urllib.request import Request, urlopen
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -1758,21 +1756,22 @@ async def _get_ollama_runtime_options() -> List["RuntimeOptionPayload"]:
 
 
 async def _probe_ollama_health(base_url: str) -> bool:
-    """Probe an Ollama endpoint for health."""
+    """Observe native inventory reachability; never publish qualification."""
+    from ai_karen_engine.core.model_runtime.provider_execution import (
+        read_provider_inventory_json,
+    )
+
     try:
-        # Strip /v1 for health check if present
         health_url = _discovery_url_key(base_url, ollama=True) + "/api/tags"
-        
-        loop = asyncio.get_event_loop()
-        def _check():
-            try:
-                with urlopen(health_url, timeout=1.0) as response:
-                    return response.getcode() == 200
-            except:
-                return False
-                
-        return await loop.run_in_executor(None, _check)
-    except:
+        payload = await asyncio.to_thread(
+            read_provider_inventory_json, health_url, timeout_seconds=1.0,
+        )
+        return (
+            isinstance(payload, dict)
+            and payload.get("error") is None
+            and isinstance(payload.get("models"), list)
+        )
+    except Exception:
         return False
 
 
