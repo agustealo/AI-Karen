@@ -11,6 +11,7 @@ fallback chains to ensure system resilience when providers are unavailable.
 import asyncio
 import os
 import threading
+import time
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -482,11 +483,17 @@ class ProviderRegistryService:
         if fence is None:
             raise ProviderExecutionError("revision_inventory_not_eligible")
         # Never hold the registry lock during network I/O.
+        observed_monotonic = time.monotonic()
         payload = read_provider_inventory_json(fence.inventory_url)
         observations = parse_ollama_revision_inventory(payload)
         if not ollama_revision_inventory_fence_is_current(self, fence):
             raise ProviderExecutionError("revision_inventory_registration_changed")
-        return BoundOllamaRevisionInventory(fence, observations)
+        bound = BoundOllamaRevisionInventory(
+            fence, observations, observed_monotonic=observed_monotonic,
+        )
+        if not bound.is_current(self):
+            raise ProviderExecutionError("revision_inventory_expired_or_changed")
+        return bound
 
     def publish_endpoint_health(
         self, endpoint: ProviderEndpoint, registration: Optional[object], *,
