@@ -344,3 +344,30 @@ def test_bound_revision_inventory_requires_freshness(monkeypatch, age, max_age, 
     monkeypatch.setattr(ollama_model_inventory.time, "monotonic", lambda: 100.0 + age)
     assert bound.is_current(registry, max_age_seconds=max_age) is expected
     assert not bound.is_current(ProviderRegistryService(), max_age_seconds=max_age)
+
+
+
+@pytest.mark.parametrize("elapsed", [0.0, 30.0, 30.01])
+def test_registry_revision_freshness_includes_retrieval(monkeypatch, elapsed):
+    from ai_karen_engine.core.model_runtime import provider_execution, provider_registry_service
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+    registry = provider_registry_service.ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None
+    now = [100.0]
+    monkeypatch.setattr(provider_registry_service.time, "monotonic", lambda: now[0])
+
+    def read(url):
+        now[0] += elapsed
+        return {"models": [{"name": "example:latest", "digest": "a" * 64}]}
+
+    monkeypatch.setattr(provider_execution, "read_provider_inventory_json", read)
+    if elapsed > 30.0:
+        with pytest.raises(provider_execution.ProviderExecutionError,
+                           match="revision_inventory_expired_or_changed"):
+            registry.observe_ollama_model_revisions(endpoint)
+    else:
+        bound = registry.observe_ollama_model_revisions(endpoint)
+        assert bound.observed_monotonic == 100.0
+        assert bound.is_current(registry)
