@@ -229,3 +229,74 @@ def test_revision_inventory_limit_applies_before_deduplication() -> None:
         parse_ollama_revision_inventory(
             {"models": [record] * (MAX_REVISION_INVENTORY_RECORDS + 1)}
         )
+
+
+
+@pytest.mark.parametrize("change", [None, "replace", "disable", "destination", "replace_back"])
+def test_registry_fences_native_revision_read(monkeypatch, change) -> None:
+    from dataclasses import replace
+
+    from ai_karen_engine.core.model_runtime import provider_execution
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None
+    calls = []
+
+    def read(url):
+        calls.append(url)
+        if change == "replace":
+            registry.register_provider_endpoint(replace(endpoint, default_model="replacement"))
+        elif change == "disable":
+            registry.register_provider_endpoint(replace(endpoint, enabled=False))
+        elif change == "destination":
+            monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11435/v1")
+        elif change == "replace_back":
+            registry.register_provider_endpoint(replace(endpoint, default_model="replacement"))
+            registry.register_provider_endpoint(endpoint)
+        return {"models": [{"name": "example:latest", "digest": "a" * 64}]}
+
+    monkeypatch.setattr(provider_execution, "read_provider_inventory_json", read)
+    if change is None:
+        observations = registry.observe_ollama_model_revisions(endpoint)
+        assert len(observations) == 1
+        assert observations[0].manifest_sha256 == "a" * 64
+    else:
+        with pytest.raises(provider_execution.ProviderExecutionError,
+                           match="revision_inventory_registration_changed"):
+            registry.observe_ollama_model_revisions(endpoint)
+    assert calls == ["http://127.0.0.1:11434/api/tags"]
+
+
+@pytest.mark.parametrize("condition", ["tenant", "credential", "external", "disabled", "unregistered"])
+def test_registry_revision_read_rejects_ineligible_endpoint_before_io(monkeypatch, condition) -> None:
+    from dataclasses import replace
+
+    from ai_karen_engine.core.model_runtime import provider_execution
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None
+    if condition == "tenant":
+        endpoint = replace(endpoint, tenant_scoped=True)
+    elif condition == "credential":
+        endpoint = replace(endpoint, api_key_env="TEST_OLLAMA_KEY")
+    elif condition == "external":
+        monkeypatch.setenv("OLLAMA_BASE_URL", "https://external.example/v1")
+    elif condition == "disabled":
+        endpoint = replace(endpoint, enabled=False)
+    else:
+        endpoint = replace(endpoint, default_model="not-registered")
+    if condition != "unregistered":
+        registry.register_provider_endpoint(endpoint)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("ineligible endpoint reached inventory transport")
+
+    monkeypatch.setattr(provider_execution, "read_provider_inventory_json", forbidden)
+    with pytest.raises(provider_execution.ProviderExecutionError, match="revision_inventory_"):
+        registry.observe_ollama_model_revisions(endpoint)
