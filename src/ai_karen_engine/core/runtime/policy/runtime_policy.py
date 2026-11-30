@@ -843,6 +843,8 @@ class RuntimePolicyEnforcer:
             deepcopy(decision.runtime_constraints),
             tuple(decision.allowed_capabilities),
             tuple(decision.denied_capabilities),
+            tuple(decision.allowed_reasoning_modes),
+            tuple(decision.denied_reasoning_modes),
             deepcopy(decision.provider_constraints),
         )
 
@@ -1023,6 +1025,17 @@ class RuntimePolicyEnforcer:
                 )
                 or not set(plan.allowed_capabilities).issubset(
                     set(decision.allowed_capabilities)
+                )
+            ):
+                return False
+            # First binding must not add a reasoning mode the issuer denied.
+            # Later object-identity/snapshot checks cannot repair a widened
+            # plan that was already accepted at initial admission.
+            if (
+                not isinstance(plan.reasoning_modes, (list, tuple))
+                or not all(isinstance(mode, str) for mode in plan.reasoning_modes)
+                or not set(plan.reasoning_modes).issubset(
+                    set(decision.allowed_reasoning_modes)
                 )
             ):
                 return False

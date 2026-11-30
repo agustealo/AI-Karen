@@ -90,3 +90,18 @@ def test_claim_specific_research_guidance_does_not_change_other_response_modes()
         contract = ResponseContract(purpose=purpose, intent=intent, requires_live_data=live)
         system = ResponsePromptBuilder().build_messages(contract)[0]["content"]
         assert all(rule not in system for rule in _RESEARCH_POLICY)
+
+
+def test_research_paragraph_policy_is_bound_to_governed_continuation_mode():
+    builder = ResponsePromptBuilder()
+    for purpose, intent, live, subtype, expected in (
+        ("tool_synthesis", "search.general", True, "research_paper", True),
+        ("tool_synthesis", "search.general", True, None, False),
+        ("tool_synthesis", "search.general", False, "research_paper", False),
+        ("tool_synthesis", "search.weather", True, "research_paper", False),
+        ("chat", "search.general", True, "research_paper", False),
+    ):
+        contract = ResponseContract(purpose=purpose, intent=intent, requires_live_data=live, subtype=subtype)
+        system = builder.build_messages(contract)[0]["content"]
+        assert contract.requires_research_paragraph_citations is expected
+        assert ("end every prose paragraph" in system) is expected

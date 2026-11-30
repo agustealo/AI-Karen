@@ -491,6 +491,72 @@ def test_c3d_rejects_unobserved_or_fabricated_verification(
         )
 
 
+@pytest.mark.parametrize(
+    ("status", "reported"),
+    [("abstained", "abstained"), ("partial", "partial"),
+     ("private-receipt-value", "unknown"), (["private-receipt-value"], "unknown")],
+)
+def test_c3d_diagnostic_preserves_strict_failure_without_private_values(status, reported) -> None:
+    from scripts.ci.verification_strategy_durable_live_proof import _bounded_verification_observation
+
+    evidence = _verified_durable_evidence()
+    execution = evidence["outcomes"][0]["metadata"]["selected_strategy_execution"]
+    execution.update({
+        "reasoning_id": "private-id",
+        "reasoning_status": status,
+        "reason_codes": ["private-reason"],
+    })
+    with pytest.raises(DurableLineageProofError, match="verification_execution_receipt_unverified") as failure:
+        verify_persisted_chain(**evidence, expected_action="verify_then_respond")
+    observation = _bounded_verification_observation(failure.value.observed_verification_diagnostics)
+    assert observation == {
+        "reasoning_status": reported,
+        "predicates": {
+            "original_verification_mode": True,
+            "selected_verification_action": True,
+            "reasoning_topology": True,
+            "reasoning_identity_present": True,
+            "reasoning_success": False,
+            "empty_reason_codes": False,
+            "selected_path_observed": True,
+            "no_independent_verification_claim": True,
+        },
+    }
+    assert "private-" not in str(observation)
+
+
+def test_c3d_entrypoint_emits_only_fixed_verification_predicates(monkeypatch, capsys) -> None:
+    import json
+    from scripts.ci import verification_strategy_durable_live_proof as proof
+
+    async def fail(**kwargs):
+        failure = DurableLineageProofError("verification_execution_receipt_unverified")
+        failure.observed_verification_diagnostics = {
+            "reasoning_status": "private-status",
+            "reasoning_success": False,
+            "original_verification_mode": "private-value",
+            "private-key": True,
+        }
+        raise failure
+
+    monkeypatch.delenv("KAREN_CI_C3C_LINEAGE_PROOF", raising=False)
+    monkeypatch.setenv("KAREN_CI_C3D_VERIFIED_DURABLE_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_C3D_VALIDATED_PRINCIPAL", "null")
+    monkeypatch.setattr(proof, "prove_verified_durable_runtime", fail)
+    assert proof.main() == 1
+    captured = capsys.readouterr()
+    assert "private-" not in captured.err
+    assert json.loads(captured.err) == {
+        "code": "verification_execution_receipt_unverified",
+        "error_type": "DurableLineageProofError",
+        "status": "failed",
+        "verification_observation": {
+            "reasoning_status": "unknown",
+            "predicates": {"reasoning_success": False},
+        },
+    }
+
+
 def test_c3d_rejects_direct_path_misreported_as_verification() -> None:
     evidence = _evidence()
     evidence["trajectory"].cortex_decision = {"reasoning_modes": []}
@@ -837,6 +903,50 @@ def test_c3d_diagnostic_reveals_only_bounded_token_limit() -> None:
     assert output["observed_model"] == "expected"
     assert "do-not-expose" not in str(output)
     assert "original-installed-model" not in str(output)
+
+
+@pytest.mark.parametrize(
+    "assessment,expected",
+    [
+        ("supported", "supported"),
+        ("contradicted", "contradicted"),
+        ("insufficient_evidence", "insufficient_evidence"),
+        ("unavailable", "unavailable"),
+        ("private-model-output", "other"),
+        ({"private-key": "private-value"}, "unknown"),
+        (True, "unknown"),
+        (None, "unknown"),
+    ],
+)
+def test_c3d_diagnostic_distinguishes_premise_assessment_from_preflight(
+    assessment, expected,
+) -> None:
+    from scripts.ci.verification_strategy_durable_live_proof import (
+        _bounded_runtime_degradation,
+    )
+
+    observation = _bounded_runtime_degradation(
+        {
+            "degradation_reason": "premise_assessment_not_supported",
+            "premise_assessment_status": assessment,
+            "reasoning_status": "abstained",
+            "reasoning_model_calls": 0,
+            "actual_provider": None,
+            "actual_model": None,
+            "premise_assessment_candidate_sha256": "private-candidate-digest",
+            "premise_assessment_input_sha256": "private-input-digest",
+            "premise_assessment_execution": {"private-receipt": "private-data"},
+        },
+        expected_model="private-installed-model",
+    )
+    assert observation["degradation_reason"] == "premise_assessment_not_supported"
+    assert observation["premise_assessment_status"] == expected
+    assert observation["reasoning_status"] == "abstained"
+    assert observation["reasoning_model_calls"] == "zero"
+    assert observation["observed_provider"] == "missing"
+    assert observation["observed_model"] == "missing"
+    assert "private-" not in str(observation)
+    assert "premise_assessment_execution" not in observation
 
 
 def test_c3d_diagnostic_rejects_private_finish_reason() -> None:

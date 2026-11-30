@@ -106,6 +106,13 @@ _EVIDENCE_FIRST_INSTRUCTION = (
     "When the user delegates a low-risk choice, make a reasonable choice and proceed "
     "rather than asking them to choose again. If the user requests a deliverable, "
     "produce it within available capabilities rather than merely offering to help. "
+    "For everyday productivity, planning, organization, or capability-example "
+    "requests (such as daily tasks, work plans, or option comparisons), respond "
+    "with concrete, structured, actionable plain-language guidance rather than "
+    "defaulting to unrelated code snippets unless the user explicitly asks for code. "
+    "Avoid robotic 'as an AI language model' boilerplate; when a user expresses "
+    "frustration, ground your acknowledgement in the actual recent turns of the "
+    "conversation and offer a direct, constructive next step. "
     "Distinguish explaining a task from doing it; never claim execution without "
     "runtime evidence. Preserve explicit research and citation requirements when "
     "expanding an answer; do not present discovery leads as verified sources. "
@@ -246,7 +253,19 @@ class PromptAssembler:
             ]
 
         if request.workflow_context:
-            messages.append(self._build_workflow_message(request.workflow_context))
+            discourse_guidance = request.workflow_context.get("discourse_guidance")
+            wf_payload = (
+                {k: v for k, v in request.workflow_context.items() if k != "discourse_guidance"}
+                if discourse_guidance else request.workflow_context
+            )
+            if wf_payload:
+                messages.append(self._build_workflow_message(wf_payload))
+            if isinstance(discourse_guidance, str) and discourse_guidance.strip():
+                messages.append({
+                    "role": "system",
+                    "content": discourse_guidance.strip(),
+                    "source": "discourse_guidance",
+                })
 
         if request.provider_capabilities:
             messages.append(
