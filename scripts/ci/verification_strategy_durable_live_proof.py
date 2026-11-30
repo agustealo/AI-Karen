@@ -110,6 +110,7 @@ def _bounded_runtime_degradation(
             "transcript_persistence_failed",
             "durable_learning_disabled_or_shadow",
             "output_token_limit",
+            "premise_assessment_not_supported",
         }),
     }
     result: dict[str, Any] = {}
@@ -167,6 +168,17 @@ def _bounded_runtime_degradation(
             result[key] = (
                 value if value in choices else "other"
             ) if isinstance(value, str) else "unknown"
+
+        # Preflight model-call counts and final provider attribution cannot
+        # distinguish a withheld candidate from a model that never executed.
+        # Report the existing bounded conditional judgment separately.
+        if "premise_assessment_status" in metadata:
+            assessment = metadata["premise_assessment_status"]
+            result["premise_assessment_status"] = (
+                assessment if assessment in {
+                    "supported", "contradicted", "insufficient_evidence", "unavailable",
+                } else "other"
+            ) if isinstance(assessment, str) else "unknown"
 
         verification = metadata.get("verification_strategy_executed")
         result["verification_strategy_executed"] = (
