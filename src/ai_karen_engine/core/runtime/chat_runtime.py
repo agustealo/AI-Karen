@@ -6,6 +6,7 @@ import hashlib
 import json
 import time
 import uuid
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from ai_karen_engine.core.logging import get_logger
@@ -145,6 +146,44 @@ class AttachmentAdmissionDenied(PermissionError):
 def _stream_fallback_allowed(emitted_text: str) -> bool:
     """Never mix primary streamed output with another provider's response."""
     return not emitted_text
+
+
+@dataclass(frozen=True, slots=True)
+class _PremiseAssessmentExecution:
+    """Runtime-local immutable observation; not an independent attestation."""
+
+    policy_decision_id: str
+    task_id: str
+    actual_provider: str
+    actual_model: str
+    response_source: str
+    candidate_sha256: str
+    input_sha256: str
+    assessment_status: str
+    assessment_model_calls: int
+    evidence_refs: tuple[tuple[int, str], ...]
+    meter: ExecutionBudgetMeter = field(repr=False, compare=False)
+    schema_version: str = "premise_assessment_execution_v1"
+    independent_verification_proven: bool = False
+
+    def to_projection(self) -> Dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "policy_decision_id": self.policy_decision_id,
+            "task_id": self.task_id,
+            "actual_provider": self.actual_provider,
+            "actual_model": self.actual_model,
+            "response_source": self.response_source,
+            "candidate_sha256": self.candidate_sha256,
+            "input_sha256": self.input_sha256,
+            "assessment_status": self.assessment_status,
+            "assessment_model_calls": self.assessment_model_calls,
+            "evidence_refs": [
+                {"ordinal": ordinal, "content_sha256": digest}
+                for ordinal, digest in self.evidence_refs
+            ],
+            "independent_verification_proven": self.independent_verification_proven,
+        }
 
 
 class ChatRuntime:
@@ -955,6 +994,7 @@ class ChatRuntime:
                     if ChatRuntime._attachment_restriction_required(request)
                     or decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY
                     or isinstance(exc, AttachmentAdmissionDenied)
+                    or self._requires_candidate_assessment(decision)
                     or str(exc) == "memory_source_revoked_or_unverifiable"
                     else await build_runtime_fallback(
                         runtime=self,
@@ -1916,6 +1956,7 @@ class ChatRuntime:
                 # delivered to the client by a different provider/model.
                 if (
                     _stream_fallback_allowed(streamed_text)
+                    and not self._requires_candidate_assessment(decision)
                     and decision.intent != GENERATED_TEXT_ARTIFACT_CAPABILITY
                     and not ChatRuntime._attachment_restriction_required(request)
                     and not isinstance(exc, AttachmentAdmissionDenied)
@@ -5359,6 +5400,7 @@ class ChatRuntime:
             sources = [{"observation": evidence}]
         query = next((str(m.get("content") or "") for m in reversed(request.messages)
                       if m.get("role") == "user"), "")
+        research_paper = False
         if decision.intent == "search.general":
             from ai_karen_engine.core.cortex.routing_intents import parse_research_handoff_question
 
@@ -5372,11 +5414,13 @@ class ChatRuntime:
                 if not continuation:
                     return None
                 query = f"{query}\nResearch topic: {continuation}"
+                research_paper = True
         if not sources or not await meter.consume_model_call():
             return None
         contract = ResponseContract(
             purpose="chat" if is_observation else "tool_synthesis",
             intent=decision.intent,
+            subtype="research_paper" if research_paper else None,
             latest_user_message=query, requires_live_data=True,
             allow_llm_only=False, tool_results=[{"sources": sources}],
             max_words=(36 if decision.intent == "time.current"
@@ -5450,6 +5494,15 @@ class ChatRuntime:
                     "reason": verdict.reason,
                 })
                 return None
+            if research_paper and "verification" in getattr(decision, "reasoning_modes", ()):
+                # Selected assessment is part of this same execution. Do not
+                # deliver a rejected or unassessed candidate as its outcome.
+                assessment = await self._assess_grounded_research_candidate(
+                    request, decision, plan, meter, result,
+                    verdict.research_assessment_input,
+                )
+                if assessment is None:
+                    return None
             return answer, {
                 "actual_provider": result.provider, "actual_model": result.model,
                 "runtime_engine": result.runtime_engine or result.engine_id,
@@ -5471,6 +5524,215 @@ class ChatRuntime:
                 "error_type": type(exc).__name__,
             })
             return None
+
+    async def _assess_grounded_research_candidate(
+        self, request, decision, plan, meter, candidate, binding,
+    ):
+        """Assess a generated paper using the original issuer-bound budget.
+
+        The response contract owns proposal parsing, the gateway owns model
+        execution, and RuntimePolicy owns permission. A supported proposal
+        is not an independent verification or durable quality receipt.
+        """
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        result = await self._execute_governed_research_assessment(
+            request, decision, plan, meter, candidate, binding,
+        )
+        if result is None:
+            return None
+        proposal = ResponseValidator.parse_research_assessment(result.text, binding)
+        if proposal is None or any(row.label != "supported" for row in proposal.judgments):
+            return None
+        return proposal
+
+    async def _execute_governed_research_assessment(
+        self, request, decision, plan, meter, candidate, binding,
+    ):
+        """Execute the research assessor on the original authorized meter.
+
+        Keep the research-specific admission checks here as well: an internal
+        caller must not bypass the candidate or topology boundary.
+        """
+        from ai_karen_engine.services.response.response_contracts import ResearchAssessmentInput
+
+        if type(binding) is not ResearchAssessmentInput:
+            return None
+        return await self._execute_bound_assessment(
+            request, decision, plan, meter, candidate,
+            binding=binding,
+        )
+
+    async def _assess_premise_candidate(
+        self, request, decision, plan, meter, candidate, binding,
+        *, execution_evidence=None,
+    ):
+        """Return a bound conditional judgment, never independent verification."""
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        if type(binding) is not PremiseAssessmentInput:
+            return None
+        calls_before = meter.model_calls
+        result = await self._execute_bound_assessment(
+            request, decision, plan, meter, candidate, binding=binding,
+        )
+        if result is None:
+            return None
+        proposal = ResponseValidator.parse_premise_assessment(result.text, binding)
+        if proposal is None:
+            logger.warning("assessment_rejected:judgment_contract", extra={"stage": "judgment_contract", "assessment_kind": "premise"})
+        if proposal is not None and execution_evidence is not None:
+            execution_evidence.append(_PremiseAssessmentExecution(
+                policy_decision_id=plan.policy_decision_id,
+                task_id=result.task_id,
+                actual_provider=result.provider,
+                actual_model=result.model,
+                response_source=result.response_source,
+                candidate_sha256=binding.answer_sha256,
+                input_sha256=binding.input_sha256,
+                assessment_status=proposal.label,
+                assessment_model_calls=meter.model_calls - calls_before,
+                evidence_refs=tuple(proposal.evidence_refs),
+                meter=meter,
+            ))
+        return proposal
+
+    async def _execute_bound_assessment(
+        self, request, decision, plan, meter, candidate, *, binding,
+    ):
+        """Canonical assessment execution; admit only known typed contracts.
+
+        Contract-specific admission stays here, including for direct internal
+        callers. Unsupported contracts fail closed.
+        """
+        from ai_karen_engine.core.expression.contracts import ExpressionTask
+        from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
+        from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
+        from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+        from ai_karen_engine.services.response.response_contracts import (
+            PremiseAssessmentInput, ResearchAssessmentInput,
+        )
+        from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+        context = request.context
+        if type(binding) is ResearchAssessmentInput:
+            if not (
+                binding.units
+                and binding.answer_sha256 == hashlib.sha256(candidate.text.strip().encode("utf-8")).hexdigest()
+                and decision.intent == "search.general"
+                and decision.topology is ExecutionTopology.DIRECT
+                and plan.topology is ExecutionTopology.DIRECT
+                and not decision.is_graph_required
+            ):
+                return None
+            mode = "research_assessment"
+            messages = ResponsePromptBuilder.build_research_assessment_messages(binding)
+        elif type(binding) is PremiseAssessmentInput:
+            # The complete latest user turn is a conditional premise, not
+            # independent evidence. Never admit caller-invented premises.
+            latest = next(
+                (msg.get("content") for msg in reversed(request.messages)
+                 if msg.get("role") == "user"),
+                None,
+            )
+            if not (
+                type(latest) is str
+                and binding.premises == (latest,)
+                and binding.candidate == candidate.text
+                and decision.topology is ExecutionTopology.REASONING
+                and plan.topology is ExecutionTopology.REASONING
+                and not decision.graph_required
+                and not decision.requires_agent_delegation
+                and not decision.requires_parallel_execution
+                and not decision.requires_resumability
+                and not decision.tool_requirements
+                and not decision.plugin_candidates
+                and not decision.memory_recall_required
+                and not self._attachment_restriction_required(request)
+                and decision.intent != "search.general"
+                and decision.intent != GENERATED_TEXT_ARTIFACT_CAPABILITY
+            ):
+                logger.warning("assessment_rejected:premise_scope", extra={"stage": "premise_scope", "assessment_kind": "premise"})
+                return None
+            mode = "premise_assessment"
+            messages = ResponsePromptBuilder.build_premise_assessment_messages(binding)
+        else:
+            return None
+        # Preserve short-circuit authorization semantics and emit only fixed
+        # rejection codes, including when the smoke formatter drops extras.
+        policy_rejection = None
+        if not isinstance(context, ChatExecutionContext):
+            policy_rejection = "context_type"
+        elif set(decision.reasoning_modes) != {"verification"}:
+            policy_rejection = "decision_modes"
+        elif set(plan.reasoning_modes) != {"verification"}:
+            policy_rejection = "plan_modes"
+        elif decision.requires_human_gate:
+            policy_rejection = "human_gate"
+        elif plan.approval_requirements:
+            policy_rejection = "approval_required"
+        elif getattr(decision.risk_level, "value", decision.risk_level) not in {"low", "medium"}:
+            policy_rejection = "risk_scope"
+        elif decision.policy_decision_id != plan.policy_decision_id:
+            policy_rejection = "decision_identity"
+        elif context.original_runtime_model_plan(meter) is not plan:
+            policy_rejection = "original_plan"
+        elif not self._composition.runtime_policy.verifies_chat_model_policy(context=context, plan=plan):
+            policy_rejection = "issuer_verification"
+        if policy_rejection is not None:
+            logger.warning(
+                "assessment_rejected:policy_scope:%s", policy_rejection,
+                extra={"stage": "policy_scope", "assessment_kind": mode, "predicate": policy_rejection},
+            )
+            return None
+        if not await meter.consume_reasoning_step():
+            logger.warning("assessment_rejected:reasoning_budget", extra={"stage": "reasoning_budget", "assessment_kind": mode})
+            return None
+        admission = GovernedToolModelAdmission(
+            plan=plan, meter=meter, user_id=context.user_id,
+            tenant_id=context.tenant_id, session_id=context.session_id,
+            policy_decision_id=plan.policy_decision_id,
+            request_id=context.request_id, correlation_id=context.correlation_id,
+            authenticated_context=context,
+        )
+        task = ExpressionTask(
+            task_id=f"{mode}_{context.correlation_id}",
+            kind="chat",
+            messages=messages,
+            response_mode="text",
+            required_capabilities=list(decision.required_capabilities),
+            forbidden_capabilities=list(decision.forbidden_capabilities),
+            preferred_provider=candidate.provider, preferred_model=candidate.model,
+            max_tokens=self._resolve_chat_generation_max_tokens(request, plan),
+            temperature=0, timeout_ms=decision.time_budget_ms,
+            correlation_id=context.correlation_id, request_id=context.request_id,
+            metadata={"execution_mode": mode},
+            response_schema=binding.to_response_schema(),
+            execution_admission=admission,
+            remaining_execution_ms=meter.remaining_duration_ms,
+            authorize_external_engine_attempt=ChatRuntime._external_engine_attempt_guard(self, request, plan),
+        )
+        # The governed endpoint charges the actual transport. Never reserve a
+        # second initial call here or create a fresh execution meter.
+        calls_before = meter.model_calls
+        result = await self._composition.expression_gateway.generate(task)
+        if not (
+            await meter.check_duration()
+            and context.original_runtime_model_plan(meter) is plan
+            and self._composition.runtime_policy.verifies_chat_model_policy(context=context, plan=plan)
+            and meter.model_calls > calls_before
+            and result.task_id == task.task_id
+            and result.provider == candidate.provider
+            and result.model == candidate.model
+            and result.response_source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+            and result.degraded is False
+            and result.metadata.get("fallback_level") == 0
+            and result.metadata.get("output_truncated") is not True
+        ):
+            logger.warning("assessment_rejected:execution_receipt", extra={"stage": "execution_receipt", "assessment_kind": mode, "charged_inference": meter.model_calls > calls_before})
+            return None
+        return result
 
     @staticmethod
     def _resolve_chat_generation_max_tokens(
@@ -5795,6 +6057,7 @@ class ChatRuntime:
         *,
         token_sink: Optional[Callable[[str], Awaitable[None]]] = None,
         reasoning_preflight: Optional[Dict[str, Any]] = None,
+        candidate_sink: Optional[Callable[[ExpressionResult], None]] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         """Simple conversational path: CORTEX -> ExpressionGateway."""
         if decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY:
@@ -5986,6 +6249,8 @@ class ChatRuntime:
                 raise PermissionError("generated_artifact_presentation_denied")
             normalized["artifacts"] = [receipt]
             normalized["structured_content"] = {"presentation": presentation}
+        if candidate_sink is not None:
+            candidate_sink(result)
         return result.text, normalized
 
     async def _run_simple_stream(
@@ -6300,6 +6565,114 @@ class ChatRuntime:
         result["reasoning_generation_mode"] = "model_after_authorized_reasoning"
         return result
 
+    @staticmethod
+    def _requires_candidate_assessment(decision: ExecutionDecision) -> bool:
+        return (
+            decision.topology is ExecutionTopology.REASONING
+            and "verification" in decision.reasoning_modes
+        )
+
+    async def _resolve_assessed_delivery(
+        self, request, decision, plan, meter, text, generation_meta, reasoning_meta,
+        *, candidate: Optional[ExpressionResult] = None,
+    ):
+        """Hold the exact candidate until a conditional judgment is admitted."""
+        from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+        proposal = None
+        execution_evidence: list[_PremiseAssessmentExecution] = []
+        latest = next(
+            (msg.get("content") for msg in reversed(request.messages)
+             if msg.get("role") == "user"),
+            None,
+        )
+        if (
+            isinstance(candidate, ExpressionResult)
+            and candidate.task_id == f"expr_{request.context.correlation_id}"
+            and candidate.text == text
+            and candidate.provider == generation_meta.get("actual_provider")
+            and candidate.model == generation_meta.get("actual_model")
+            and candidate.response_source == generation_meta.get("response_source")
+            and candidate.degraded is False
+            and candidate.metadata.get("fallback_level") == 0
+            and candidate.metadata.get("output_truncated") is not True
+            and type(text) is str and text.strip()
+            and type(latest) is str and latest.strip()
+            and generation_meta.get("degraded_mode") is False
+            and generation_meta.get("fallback_level") == 0
+            and generation_meta.get("output_truncated") is not True
+            and generation_meta.get("response_source") in
+                MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+            and generation_meta.get("actual_provider")
+            and generation_meta.get("actual_model")
+        ):
+            binding = PremiseAssessmentInput(text, (latest,))
+            calls_before = meter.model_calls
+            proposal = await self._assess_premise_candidate(
+                request, decision, plan, meter, candidate, binding,
+                execution_evidence=execution_evidence,
+            )
+            if proposal is not None and proposal.input_sha256 != binding.input_sha256:
+                logger.warning("assessment_rejected:input_binding", extra={"stage": "input_binding", "assessment_kind": "premise"})
+                proposal = None
+            if proposal is not None and proposal.label == "supported":
+                receipt = execution_evidence[0] if len(execution_evidence) == 1 else None
+                expected_refs = ((0, hashlib.sha256(latest.encode("utf-8")).hexdigest()),)
+                if not (
+                    type(receipt) is _PremiseAssessmentExecution
+                    and receipt.meter is meter
+                    and receipt.schema_version == "premise_assessment_execution_v1"
+                    and receipt.policy_decision_id == plan.policy_decision_id == decision.policy_decision_id
+                    and receipt.task_id == f"premise_assessment_{request.context.correlation_id}"
+                    and receipt.actual_provider == candidate.provider
+                    and receipt.actual_model == candidate.model
+                    and receipt.response_source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+                    and receipt.candidate_sha256 == binding.answer_sha256
+                    and receipt.input_sha256 == binding.input_sha256
+                    and receipt.assessment_status == proposal.label
+                    and receipt.independent_verification_proven is False
+                    and type(receipt.assessment_model_calls) is int
+                    and 0 < receipt.assessment_model_calls == meter.model_calls - calls_before
+                    and 0 < calls_before < meter.model_calls <= decision.max_model_calls
+                    and receipt.evidence_refs == proposal.evidence_refs == expected_refs
+                    and type(receipt.evidence_refs[0][0]) is int
+                ):
+                    logger.warning("assessment_rejected:delivery_receipt")
+                    proposal = None
+        else:
+            logger.warning("assessment_rejected:candidate_provenance", extra={"stage": "candidate_provenance", "assessment_kind": "premise"})
+        meta = self._combine_reasoning_and_generation_receipts(
+            reasoning_meta, generation_meta,
+        )
+        meta["premise_assessment_status"] = proposal.label if proposal else "unavailable"
+        # Report only fixed labels and counts; never log private binding data.
+        outcome = meta["premise_assessment_status"]
+        if outcome not in ("supported", "contradicted", "insufficient_evidence", "unavailable"):
+            outcome = "unavailable"
+        logger.info(
+            "premise_assessment_outcome:%s model_calls=%d candidate_admitted=%s",
+            outcome, meter.model_calls, outcome == "supported",
+        )
+        if proposal is not None and proposal.label == "supported":
+            meta["premise_assessment_candidate_sha256"] = binding.answer_sha256
+            meta["premise_assessment_input_sha256"] = binding.input_sha256
+            meta["premise_assessment_execution"] = execution_evidence[0]
+            return text, meta
+
+        # Never persist or deliver a rejected candidate as an assessed answer.
+        # Preflight status remains separate from the semantic judgment.
+        meta.update(
+            degraded_mode=True,
+            degradation_reason="premise_assessment_not_supported",
+            actual_provider=None,
+            actual_model=None,
+            actual_target=None,
+            response_source="reasoning",
+        )
+        meta.pop("provenance", None)
+        return "I could not establish that the answer follows from the supplied premises.", meta
+
     async def _run_reasoning_with_model_synthesis(
         self,
         request: ChatExecutionRequest,
@@ -6316,15 +6689,23 @@ class ChatRuntime:
         ):
             return summary, reasoning_meta
 
+        candidates: List[ExpressionResult] = []
+        assessment_required = self._requires_candidate_assessment(decision)
         text, generation_meta = await self._run_simple(
             request,
             decision,
             plan,
             meter,
+            **({"candidate_sink": candidates.append} if assessment_required else {}),
             reasoning_preflight=self._trusted_reasoning_prompt_context(
                 plan, reasoning_meta
             ),
         )
+        if assessment_required:
+            return await self._resolve_assessed_delivery(
+                request, decision, plan, meter, text, generation_meta, reasoning_meta,
+                candidate=candidates[0] if len(candidates) == 1 else None,
+            )
         return text, self._combine_reasoning_and_generation_receipts(
             reasoning_meta, generation_meta
         )
@@ -6559,6 +6940,24 @@ class ChatRuntime:
         meter: ExecutionBudgetMeter,
         _meta: Optional[Dict[str, Any]] = None,
     ) -> AsyncIterator[ChatStreamChunk]:
+        if self._requires_candidate_assessment(decision):
+            text, meta = await self._run_reasoning_with_model_synthesis(
+                request, decision, plan, meter,
+            )
+            if _meta is not None:
+                _meta.update(meta)
+            yield ChatStreamChunk(
+                type="content", content=text,
+                correlation_id=request.context.correlation_id,
+                metadata={
+                    "execution_mode": "reasoning",
+                    "response_source": meta.get("response_source"),
+                    "actual_provider": meta.get("actual_provider"),
+                    "actual_model": meta.get("actual_model"),
+                },
+            )
+            return
+
         text, reasoning_meta = await self._run_reasoning(
             request, decision, plan, meter,
         )
@@ -8254,6 +8653,101 @@ class ChatRuntime:
             "ope_eligible": False,
         }
 
+    @staticmethod
+    def _inspect_premise_assessment_delivery(
+        decision, provider_meta, *, text, success, transcript_status,
+        observed_model_calls=None, correlation_id=None, execution_meter=None,
+    ) -> Optional[Dict[str, Any]]:
+        """Observe a bound delivery; do not claim independent verification."""
+        if not ChatRuntime._requires_candidate_assessment(decision):
+            return None
+        if (
+            not success
+            or transcript_status not in {"persisted", "already_persisted"}
+            or provider_meta.get("premise_assessment_status") != "supported"
+            or provider_meta.get("degraded_mode") is not False
+            or provider_meta.get("fallback_level") != 0
+            or not isinstance(text, str) or not text.strip()
+            or not decision.policy_decision_id
+        ):
+            return None
+        candidate_digest = provider_meta.get("premise_assessment_candidate_sha256")
+        input_digest = provider_meta.get("premise_assessment_input_sha256")
+        if (
+            candidate_digest != hashlib.sha256(text.encode("utf-8")).hexdigest()
+            or not isinstance(input_digest, str)
+            or len(input_digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in input_digest)
+        ):
+            return None
+        from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
+
+        receipt = provider_meta.get("premise_assessment_execution")
+        execution = (
+            receipt.to_projection()
+            if type(receipt) is _PremiseAssessmentExecution
+            and execution_meter is not None
+            and receipt.meter is execution_meter
+            and execution_meter.model_calls == observed_model_calls
+            else None
+        )
+        provenance = provider_meta.get("provenance")
+        refs = execution.get("evidence_refs") if isinstance(execution, dict) else None
+        execution_matches = (
+            isinstance(execution, dict)
+            and execution.get("schema_version") == "premise_assessment_execution_v1"
+            and execution.get("policy_decision_id") == decision.policy_decision_id
+            and execution.get("candidate_sha256") == candidate_digest
+            and execution.get("input_sha256") == input_digest
+            and execution.get("assessment_status") == "supported"
+            and execution.get("independent_verification_proven") is False
+            and isinstance(provenance, ResponseProvenance)
+            and provenance.decision_id == decision.policy_decision_id
+            and isinstance(provenance.correlation_id, str)
+            and bool(provenance.correlation_id)
+            and provenance.correlation_id == correlation_id
+            and execution.get("task_id") == f"premise_assessment_{provenance.correlation_id}"
+            and execution.get("actual_provider") == provenance.provider == provider_meta.get("actual_provider")
+            and execution.get("actual_model") == provenance.model == provider_meta.get("actual_model")
+            and bool(provenance.provider) and bool(provenance.model)
+            and provenance.response_source == ResponseSource.MODEL
+            and provenance.fallback_level == 0
+            and not provenance.degradation_reason
+            and execution.get("response_source") in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+            and type(execution.get("assessment_model_calls")) is int
+            and type(observed_model_calls) is int
+            and 0 < execution["assessment_model_calls"] < observed_model_calls <= decision.max_model_calls
+            and isinstance(refs, list) and len(refs) == 1
+            and isinstance(refs[0], dict)
+            and set(refs[0]) == {"ordinal", "content_sha256"}
+            and type(refs[0]["ordinal"]) is int and refs[0]["ordinal"] == 0
+            and isinstance(refs[0]["content_sha256"], str)
+            and len(refs[0]["content_sha256"]) == 64
+            and all(ch in "0123456789abcdef" for ch in refs[0]["content_sha256"])
+        )
+        return {
+            "schema_version": "premise_assessment_delivery_v1",
+            "policy_decision_id": decision.policy_decision_id,
+            "candidate_sha256": candidate_digest,
+            "input_sha256": input_digest,
+            "assessment_status": "supported",
+            "transcript_durable": True,
+            "independent_verification_proven": False,
+            # A matching runtime projection is not yet immutable execution proof.
+            "assessment_execution_receipt_proven": False,
+            **(
+                {"assessment_execution": {
+                    key: execution[key] for key in (
+                        "schema_version", "policy_decision_id", "task_id",
+                        "actual_provider", "actual_model", "response_source",
+                        "candidate_sha256", "input_sha256", "assessment_status",
+                        "assessment_model_calls", "independent_verification_proven",
+                    )
+                } | {"evidence_refs": [dict(refs[0])]}}
+                if execution_matches else {}
+            ),
+        }
+
     async def _record_execution_outcome(
         self,
         trajectory_id: Optional[str],
@@ -8315,6 +8809,14 @@ class ChatRuntime:
             observed_model_calls=observed_model_calls,
             correlation_id=get_correlation_context().correlation_id,
         )
+        # Record delivery binding separately from model-execution proof.
+        assessment_delivery = self._inspect_premise_assessment_delivery(
+            decision, provider_meta or {}, text=text, success=success,
+            transcript_status=transcript_status,
+            observed_model_calls=meter.model_calls,
+            correlation_id=get_correlation_context().correlation_id,
+            execution_meter=meter,
+        )
         # Link observed execution to the original persisted *strategy*
         # decision, but only when the selected execution's typed provider
         # and durable-transcript evidence passed inspection. A planned
@@ -8368,6 +8870,10 @@ class ChatRuntime:
                 **(
                     {"selected_strategy_execution": observed_strategy}
                     if observed_strategy is not None else {}
+                ),
+                **(
+                    {"premise_assessment_delivery": assessment_delivery}
+                    if assessment_delivery is not None else {}
                 ),
                 # Operational learning derives from this append-only outcome
                 # evidence, not transient process-local counters. Attribution

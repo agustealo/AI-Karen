@@ -357,15 +357,13 @@ def _open_provider_request(request: Request, timeout: float):
     )
 
 
-def discover_openai_compatible_model_ids(
-    base_url: str, *, api_key: str | None, timeout_seconds: float = 3.0,
-) -> list[str]:
-    """Read actual /models inventory without fallback, inference, or health writes.
+def read_provider_inventory_json(
+    url: str, *, api_key: str | None = None, timeout_seconds: float = 3.0,
+) -> Any:
+    """Bounded inventory GET using canonical destination guards.
 
-    The caller owns endpoint and credential authorization. Never consult
-    ambient provider credentials or merge configured model hints into evidence.
+    Caller owns destination and credential authorization; no execution grant.
     """
-    url = base_url.rstrip("/") + "/models"
     _require_safe_provider_destination(url)
     headers = {"Accept": "application/json"}
     if api_key:
@@ -379,9 +377,19 @@ def discover_openai_compatible_model_ids(
     if len(raw) > max_bytes:
         raise ProviderExecutionError("provider_inventory_response_too_large")
     try:
-        body = json.loads(raw)
+        return json.loads(raw)
     except (ValueError, UnicodeError):
         raise ProviderExecutionError("provider_inventory_invalid_response") from None
+
+
+def discover_openai_compatible_model_ids(
+    base_url: str, *, api_key: str | None, timeout_seconds: float = 3.0,
+) -> list[str]:
+    """Read actual /models inventory without fallback, inference, or health writes."""
+    body = read_provider_inventory_json(
+        base_url.rstrip("/") + "/models",
+        api_key=api_key, timeout_seconds=timeout_seconds,
+    )
     if (
         not isinstance(body, dict)
         or body.get("error") is not None
@@ -790,6 +798,7 @@ async def _request_text_chat(
     personal_key: str | None = None,
     local_only: bool = False,
     observation: _HttpExecutionObservation | None = None,
+    response_schema: dict[str, Any] | None = None,
 ) -> ProviderExecutionResult:
     base_url = _resolve_base_url(endpoint)
     if local_only and _resolved_destination_requires_external_permission(endpoint, base_url):
@@ -811,6 +820,11 @@ async def _request_text_chat(
     }
     if request_model:
         payload["model"] = request_model
+    if response_schema is not None:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "structured_response", "strict": True, "schema": response_schema},
+        }
 
     body = await _post_chat_completions(
         endpoint, base_url, payload, personal_key=personal_key, observation=observation,
@@ -888,6 +902,7 @@ async def execute_provider_endpoint(
     temperature: float,
     personal_model_grant: PersonalModelTransportGrant | None = None,
     local_only: bool = False,
+    response_schema: dict[str, Any] | None = None,
 ) -> ProviderExecutionResult:
     """Execute a canonical endpoint without importing extension implementations."""
 
@@ -895,6 +910,25 @@ async def execute_provider_endpoint(
         raise ProviderExecutionError(
             f"unsupported_core_provider_protocol:{endpoint.provider_id}:{endpoint.protocol.value}"
         )
+
+    if response_schema is not None:
+        if "structured_output" not in endpoint.capabilities:
+            raise ProviderExecutionError("provider_structured_output_unsupported")
+        from jsonschema import Draft202012Validator
+        from jsonschema.exceptions import SchemaError
+
+        try:
+            if type(response_schema) is not dict:
+                raise ValueError("schema_not_object")
+            encoded_schema = json.dumps(response_schema, allow_nan=False)
+            if len(encoded_schema.encode("utf-8")) > 65536:
+                raise ValueError("schema_too_large")
+            response_schema = json.loads(encoded_schema)
+            if response_schema.get("type") != "object":
+                raise ValueError("schema_root_not_object")
+            Draft202012Validator.check_schema(response_schema)
+        except (ValueError, TypeError, RecursionError, SchemaError) as exc:
+            raise ProviderExecutionError("provider_structured_schema_invalid") from exc
 
     personal_key = (
         await _resolve_personal_transport_key(endpoint, model, personal_model_grant)
@@ -912,6 +946,7 @@ async def execute_provider_endpoint(
             personal_key=personal_key,
             observation=observation,
             **({"local_only": True} if local_only else {}),
+            **({"response_schema": response_schema} if response_schema is not None else {}),
         )
         observation.complete()
         return result

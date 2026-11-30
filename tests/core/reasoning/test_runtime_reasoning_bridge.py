@@ -91,6 +91,7 @@ def _bound_scope(plan):
     issuer = RuntimePolicyEnforcer()
     decision = PolicyDecision(
         decision_id=plan.policy_decision_id, policy_version="fixture", allowed=True,
+        allowed_reasoning_modes=["soft_exploration"],
         runtime_constraints={
             "authorized_user_id": context.user_id,
             "authorized_tenant_id": context.tenant_id,

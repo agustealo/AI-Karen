@@ -572,3 +572,125 @@ async def test_b2c3b_noncomparable_or_unverified_path_retains_topology_link(
     if observed is not None:
         assert observed["ope_eligible"] is False
         assert observed["randomized_selection"] is False
+
+
+def _assessment_delivery_metadata(text: str) -> dict:
+    from hashlib import sha256
+
+    return {
+        **_receipt(verification=True),
+        "premise_assessment_status": "supported",
+        "premise_assessment_candidate_sha256": sha256(text.encode("utf-8")).hexdigest(),
+        "premise_assessment_input_sha256": "a" * 64,
+    }
+
+
+@pytest.mark.parametrize("transcript_status", ["persisted", "already_persisted"])
+def test_bound_assessment_delivery_is_not_execution_proof(transcript_status):
+    text = "Conditional conclusion."
+    metadata = _assessment_delivery_metadata(text)
+    observed = ChatRuntime._inspect_premise_assessment_delivery(
+        _decision(verification=True), metadata, text=text, success=True,
+        transcript_status=transcript_status,
+    )
+    assert observed == {
+        "schema_version": "premise_assessment_delivery_v1",
+        "policy_decision_id": POLICY_ID,
+        "candidate_sha256": metadata["premise_assessment_candidate_sha256"],
+        "input_sha256": metadata["premise_assessment_input_sha256"],
+        "assessment_status": "supported",
+        "transcript_durable": True,
+        "independent_verification_proven": False,
+        "assessment_execution_receipt_proven": False,
+    }
+    assert text not in observed.values()
+
+
+@pytest.mark.parametrize("fault", [
+    "direct", "failed", "not_persisted", "missing_policy", "empty_text",
+    "changed_text", "contradicted", "unavailable", "degraded", "fallback",
+    "missing_candidate_digest", "foreign_candidate_digest", "missing_input_digest",
+    "short_input_digest", "nonhex_input_digest", "nonstring_input_digest",
+])
+def test_invalid_assessment_delivery_never_produces_observation(fault):
+    text = "Conditional conclusion."
+    metadata = _assessment_delivery_metadata(text)
+    decision = _decision(verification=True)
+    success = True
+    transcript_status = "persisted"
+    if fault == "direct":
+        decision = _decision()
+    elif fault == "failed":
+        success = False
+    elif fault == "not_persisted":
+        transcript_status = "failed"
+    elif fault == "missing_policy":
+        decision = replace(decision, policy_decision_id=None)
+    elif fault == "empty_text":
+        text = ""
+    elif fault == "changed_text":
+        text += " Altered."
+    elif fault in {"contradicted", "unavailable"}:
+        metadata["premise_assessment_status"] = fault
+    elif fault == "degraded":
+        metadata["degraded_mode"] = True
+    elif fault == "fallback":
+        metadata["fallback_level"] = 1
+    elif fault == "missing_candidate_digest":
+        metadata.pop("premise_assessment_candidate_sha256")
+    elif fault == "foreign_candidate_digest":
+        metadata["premise_assessment_candidate_sha256"] = "b" * 64
+    elif fault == "missing_input_digest":
+        metadata.pop("premise_assessment_input_sha256")
+    elif fault == "short_input_digest":
+        metadata["premise_assessment_input_sha256"] = "a" * 63
+    elif fault == "nonhex_input_digest":
+        metadata["premise_assessment_input_sha256"] = "z" * 64
+    elif fault == "nonstring_input_digest":
+        metadata["premise_assessment_input_sha256"] = 123
+    assert ChatRuntime._inspect_premise_assessment_delivery(
+        decision, metadata, text=text, success=success,
+        transcript_status=transcript_status,
+    ) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid_binding", [True, False])
+async def test_outcome_recorder_preserves_only_bound_delivery_observation(valid_binding):
+    runtime = ChatRuntime.__new__(ChatRuntime)
+    runtime._outcome_recorder = SimpleNamespace(
+        record_execution_outcome_async=AsyncMock(),
+    )
+    text = "Conditional conclusion."
+    metadata = _assessment_delivery_metadata(text)
+    if not valid_binding:
+        metadata["premise_assessment_candidate_sha256"] = "b" * 64
+    token = set_correlation_context(CorrelationContext(
+        correlation_id=CORRELATION_ID, tenant_id="tenant-scope",
+        user_id="user-scope", request_id="request-scope",
+    ))
+    try:
+        await runtime._record_execution_outcome(
+            trajectory_id="trajectory-scope",
+            decision=_decision(verification=True),
+            decision_observation_id="chosen-decision",
+            text=text, start=time.time() - 0.01,
+            meter=SimpleNamespace(model_calls=2, tool_calls=0, reasoning_steps=3),
+            memory_meta={}, success=True,
+            transcript_meta={"transcript_persistence_status": "persisted"},
+            provider_meta=metadata,
+        )
+    finally:
+        reset_correlation_context(token)
+    runtime._outcome_recorder.record_execution_outcome_async.assert_awaited_once()
+    written = runtime._outcome_recorder.record_execution_outcome_async.await_args.kwargs
+    outcome = written["metadata"]
+    assert outcome["selected_strategy_execution"]["independent_verification_proven"] is False
+    assert outcome["selected_strategy_execution"]["ope_eligible"] is False
+    if valid_binding:
+        delivery = outcome["premise_assessment_delivery"]
+        assert delivery["assessment_execution_receipt_proven"] is False
+        assert delivery["independent_verification_proven"] is False
+        assert delivery["candidate_sha256"] == metadata["premise_assessment_candidate_sha256"]
+    else:
+        assert "premise_assessment_delivery" not in outcome
