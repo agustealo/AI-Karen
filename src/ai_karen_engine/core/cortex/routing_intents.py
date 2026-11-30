@@ -172,6 +172,8 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
         # Descriptions from a generative model are not evidence of live tools.
         "triggers": ["what tools can you use", "your unique capabilities"],
         "patterns": [
+            # A request for an example is read-only, not a recurring-task grant.
+            r"^(?:please\s+)?(?:create|give|show)\s+(?:me\s+)?an?\s+example\s+of\s+(?:a\s+)?daily\s+task\s+to\s+(?:showcase|demonstrate)\s+your\s+(?:abilities|capabilities)[?!.]*$",
             r"^(?:first[,]?\s+)?what\s+are\s+(?:your|karen'?s)\s+(?:(?:unique|current|actual|available)\s+)?(?:capabilities|abilities|tools|features)[?!.]*$",
             r"^what\s+(?:tools|capabilities|features)\s+do\s+(?:you|karen)\s+(?:(?:currently|actually|right\s+now)\s+)?(?:have|offer|support|have\s+available)(?:\s+(?:available|right\s+now|to\s+me))?[?!.]*$",
             r"^(?:which|what)\s+(?:tools|capabilities)\s+are\s+(?:currently\s+)?(?:available|enabled|accessible)\s+(?:to\s+you|in\s+karen|for\s+karen)[?!.]*$",
@@ -213,6 +215,9 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
         # definitions and generated prose are not execution evidence.
         "triggers": ["start timer", "set a timer", "timer running", "show timer", "timer reminder"],
         "patterns": [
+            # A duration-qualified stop clock is a countdown request; an
+            # unqualified stopwatch is not a durable countdown contract.
+            r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:a\s+)?\d{1,5}\s*(?:second|minute|hour|sec|min|hr)s?\s+stop[ -]?clock[?!.]*$",
             r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:(?:me\s+)?a\s+)?(?:\d+\s*(?:second|minute|hour|sec|min|hr)s?\s+)?timer(?:\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?)?[?!.]*$",
             r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:me\s+)?(?:a\s+)?timer\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?[?!.]*$",
             r"^(?:please\s+)?(?:show|display|open|hide|stop|pause|resume|cancel|restart|reset)\s+(?:(?:me\s+)?(?:the|my|a|live)\s+)?(?:live\s+)?timer[?!.]*$",
@@ -296,6 +301,8 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
             r"^what\s+the\s+time[?!.]*$",
             # Short contextual calendar requests must not become model guesses.
             r"^(?:the\s+)?date[?!.]*$",
+            # Use the same clock observation for a bare hour request.
+            r"^(?:the\s+)?hour[?!.]*$",
             r"^what\s+time\s+is\s+it(?:\s+right\s+now)?(?:\s+(?:in|for)\s+.+)?[?!.]*$",
             r"^what(?:'s|s|\s+is)\s+the\s+(?:current\s+)?time(?:\s+(?:in|for)\s+.+)?[?!.]*$",
             r"^current\s+time(?:\s+(?:in|for)\s+.+)?[?!.]*$",
