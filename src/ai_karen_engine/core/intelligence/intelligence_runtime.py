@@ -278,6 +278,10 @@ class IntelligenceRuntime:
             elif task == PredictionTask.MEMORY_RELEVANCE:
                 result.memory_relevance = float(pred.value or 0.0)
             elif task == PredictionTask.CAPABILITY:
+                # Advisory evidence only; never fold cosine relevance into policy hints.
+                candidate_evidence = pred.metadata.get("semantic_candidates")
+                if isinstance(candidate_evidence, dict):
+                    result.semantic_features["capability_candidates"] = candidate_evidence
                 cap_value = pred.value or {}
                 if isinstance(cap_value, dict):
                     result.capability_hints = {
