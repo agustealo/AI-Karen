@@ -556,10 +556,18 @@ jobs:
           set -euo pipefail
           test "$KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED" = "true"
           test "$KAREN_VERCEL_ACCEPTANCE_TARGET" = "preview"
-          npx playwright test e2e/karen-copilotkit-native-acceptance.spec.ts \
+          # Keep assertion diagnostics private, including on browser failure.
+          umask 077
+          private_log="$(mktemp "$RUNNER_TEMP/karen-feedback-acceptance.XXXXXX")"
+          trap 'rm -f -- "$private_log"' EXIT
+          if ! npx playwright test e2e/karen-copilotkit-native-acceptance.spec.ts \
             --grep 'CK-FEEDBACK-01 authenticated rating persists across reload and clears' \
             --config=e2e/playwright.config.ts --project=chromium \
-            --reporter=list --retries=0
+            --reporter=list --retries=0 >"$private_log" 2>&1; then
+            echo "::error::Protected feedback browser acceptance failed (private diagnostics suppressed)"
+            exit 1
+          fi
+          echo "Protected feedback browser acceptance passed."
 
       # Mutating model acceptance has its own explicit operator dispatch.
       # Grep selects ONLY the positive test; a skipped test cannot make a
