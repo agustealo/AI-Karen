@@ -1352,3 +1352,387 @@ async def test_attachment_evidence_publication_denies_substituted_record(field, 
         context.runtime_attachment_evidence()
     context.bind_runtime_attachment_documents(plan, meter, [record])
     assert context.runtime_attachment_evidence() == (record,)
+
+
+async def _real_document_kernel(monkeypatch, tmp_path, audit_sink):
+    """Load the actual package without modifying installed lifecycle state."""
+    import shutil
+    from ai_karen_engine.extensions import plugin_kernel as kernel_module
+
+    root = tmp_path / "plugins"
+    source = kernel_module.PluginKernel.canonical_extensions_root() / "content-intelligence"
+    shutil.copytree(source, root / "content-intelligence", ignore=shutil.ignore_patterns(
+        "__pycache__", ".karen-manual-enabled", ".karen-manual-disabled",
+    ))
+    monkeypatch.setattr(kernel_module, "_CANONICAL_PLUGIN_ROOT", root)
+    kernel = kernel_module.PluginKernel(root, audit_sink=audit_sink)
+    await kernel.initialize()
+    assert await kernel.enable("content-intelligence")
+    return kernel
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", [
+    "ordinary", "stream", "disabled", "changed_query", "revoked",
+    "role_changed", "expired", "exhausted", "real_ordinary", "real_stream",
+    "real_stopword", "real_revoked_after_kernel", "real_replay",
+])
+async def test_governed_document_dispatch_reuses_original_grant(monkeypatch, tmp_path, scenario):
+    from ai_karen_engine.config import runtime as runtime_config
+    from ai_karen_engine.core.runtime import direct_capability_executor as direct_module
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+    from ai_karen_engine.services.plugin_service import PluginService
+
+    request, _, _ = await authority(bind=False)
+    ctx = request.context
+    ctx.roles = ["admin"]
+    ctx.authenticated_user.roles = ["admin"]
+    # "document" is a deliberately ignored engine stopword, not a valid
+    # positive lexical search. Exercise that rejection separately.
+    query = "document" if scenario == "real_stopword" else "owner"
+    request.messages = [{"role": "user", "content": f"Search my attached documents for: {query}"}]
+    policy = RuntimePolicyEnforcer()
+    # Reuse the fixture's authenticated session, but a fresh request context
+    # is necessary because the prior policy decision cannot be rebound.
+    ctx = replace(ctx)
+    request.context = ctx
+    policy_result = await policy.evaluate(PolicyEvaluationRequest(
+        user_id=ctx.user_id, tenant_id=ctx.tenant_id,
+        session_id=ctx.session_id, correlation_id=ctx.correlation_id,
+        roles=ctx.roles, permissions=["data:read"],
+        action="content-intelligence",
+        requested_capabilities=["content-intelligence", "data:read"],
+        attachment_references=request.attachment_references,
+        document_operation={"operation": "search", "query": query},
+        execution_topology={"plugin_candidates": ["content-intelligence"], "tool_requirements": []},
+        max_model_calls=0,
+    ))
+    assert policy_result.allowed
+    policy.bind_chat_model_policy(context=ctx, decision=policy_result)
+    plan = policy_result.to_authorized_plan()
+    meter = ExecutionBudgetMeter(plan.budget)
+    ctx.bind_runtime_model_authority(plan, meter)
+    meter.start()
+    ctx.bind_runtime_attachment_scope(plan, meter, request.attachment_references)
+    ctx.bind_runtime_attachment_documents(plan, meter, [verified(ctx)])
+
+    real_kernel = scenario.startswith("real_")
+    if real_kernel:
+        monkeypatch.setattr(
+            runtime_config.get_runtime_settings().features,
+            "enable_chat_document_operations", True,
+        )
+    else:
+        monkeypatch.setattr(runtime_config, "get_runtime_settings", lambda: SimpleNamespace(
+            features=SimpleNamespace(enable_chat_document_operations=scenario != "disabled"),
+        ))
+    service = PluginService()
+    calls = []
+    audit_codes = []
+
+    class ControlledKernel:
+        def get_record(self, plugin):
+            assert plugin == "content-intelligence"
+            return {"status": "enabled", "dependencies_resolved": True}
+
+        async def execute(self, invocation):
+            assert invocation.authorized_plan is plan
+            assert invocation.context.runtime_authority("content-intelligence") == (plan, meter)
+            # The real executor's reservation and lineage contracts are tested
+            # separately; here the kernel seam is intentionally controlled.
+            if not await meter.reserve_tool_call():
+                return SimpleNamespace(status="denied", payload=None)
+            calls.append(invocation)
+            if scenario == "revoked":
+                issuer.revalidate_session_identity.return_value = None
+            if scenario == "role_changed":
+                issuer.revalidate_session_identity.return_value.roles = ["user"]
+            doc = invocation.payload["documents"][0]
+            return SimpleNamespace(status="success", payload={
+                "operation": "search", "query": invocation.payload["query"],
+                "matches": [{
+                    "document_id": doc["id"], "document_name": doc["name"],
+                    "folder_id": None, "sha256": DIGEST,
+                    "offset": 0, "end_offset": len(BODY), "excerpt": BODY,
+                }], "persisted": False,
+            })
+
+    issuer = await auth_service.get_auth_service()
+    if real_kernel:
+        def record_audit(event):
+            audit_codes.append((event["status"], event.get("error_code")))
+            if scenario == "real_revoked_after_kernel" and event["status"] == "success":
+                # Kernel success must not authorize later host publication.
+                issuer.revalidate_session_identity.return_value = None
+
+        service.kernel = await _real_document_kernel(monkeypatch, tmp_path, record_audit)
+    else:
+        service.kernel = ControlledKernel()
+    service.initialized = True
+    monkeypatch.setattr(direct_module, "get_plugin_service", lambda: service)
+    executor = direct_module.DirectCapabilityExecutor()
+    monkeypatch.setattr(direct_module, "get_direct_capability_executor", lambda: executor)
+    import ai_karen_engine.core.runtime.chat_runtime as chat_module
+    monkeypatch.setattr(chat_module, "get_direct_capability_executor", lambda: executor)
+    runtime = object.__new__(ChatRuntime)
+    decision = ExecutionDecision(
+        intent="content-intelligence", max_model_calls=0,
+        required_capabilities=["content-intelligence", "data:read"],
+        plugin_candidates=["content-intelligence"],
+        policy_constraints={"direct_capability": True},
+    )
+    if scenario == "changed_query":
+        request.messages[0]["content"] = "Search my attached documents for: changed"
+    if scenario == "expired":
+        monkeypatch.setattr(meter, "remaining_admitted_duration_ms", AsyncMock(return_value=0))
+    if scenario == "exhausted":
+        assert await meter.reserve_tool_call()
+
+    if scenario in {"disabled", "changed_query"}:
+        with pytest.raises(AttachmentAdmissionDenied):
+            runtime._require_supported_attachment_execution(request, decision, plan)
+        assert not calls
+        return
+
+    runtime._require_supported_attachment_execution(request, decision, plan)
+    if scenario in {"revoked", "role_changed", "expired", "exhausted"}:
+        with pytest.raises(PermissionError):
+            await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
+        assert len(calls) == (1 if scenario in {"revoked", "role_changed"} else 0)
+        return
+
+    try:
+        if scenario == "real_stopword":
+            with pytest.raises(PermissionError, match="content_source_execution_denied"):
+                await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
+            assert audit_codes == [("failed", "execution_error")]
+            assert meter.tool_calls == 1
+            assert meter.model_calls == 0
+            assert service.kernel.active_executions() == {}
+            return
+        if scenario == "real_revoked_after_kernel":
+            with pytest.raises(PermissionError):
+                await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
+            assert audit_codes == [("success", None)]
+            assert meter.tool_calls == 1
+            assert meter.model_calls == 0
+            assert service.kernel.active_executions() == {}
+            return
+        if scenario in {"ordinary", "real_ordinary", "real_replay"}:
+            result = await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
+            answer, metadata = await runtime._compose_direct_capability_answer(
+                request, decision, plan, meter, result, result.normalized_metadata(),
+            )
+        else:
+            metadata = {}
+            chunks = [chunk async for chunk in runtime._run_direct_capability_stream(
+                request, decision, plan, meter, _meta=metadata,
+            )]
+            assert len(chunks) == 1
+            answer = chunks[0].content
+        assert BODY in answer
+        assert "lexical" in answer.lower()
+        assert metadata["actual_provider"] is None
+        assert metadata["actual_model"] is None
+        assert metadata["structured_content"] == {}
+        assert meter.tool_calls == 1
+        assert meter.model_calls == 0
+        if real_kernel:
+            assert audit_codes == [("success", None)]
+            assert service.kernel.active_executions() == {}
+            if scenario == "real_replay":
+                with pytest.raises(PermissionError, match="content_source_execution_denied"):
+                    await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
+                assert audit_codes == [("success", None), ("failed", "budget_exhausted")]
+                assert meter.tool_calls == 1
+                assert meter.model_calls == 0
+                assert service.kernel.active_executions() == {}
+        else:
+            assert len(calls) == 1
+    except PermissionError:
+        if real_kernel:
+            pytest.fail(f"Real kernel rejected admitted operation: {audit_codes!r}")
+        raise
+    finally:
+        if real_kernel:
+            await service.kernel.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream,scenario", [
+    (False, "success"), (True, "success"),
+    (False, "revoked"), (True, "revoked"),
+    (False, "foreign_source"), (True, "foreign_source"),
+    (False, "write_denied"), (True, "write_denied"),
+    (False, "late_revoked"),
+    (False, "disabled"), (True, "disabled"),
+    (False, "missing_selection"), (True, "missing_selection"),
+    (False, "approval_override"), (True, "approval_override"),
+])
+async def test_document_chat_entrypoints_preserve_private_turn_authority(
+    monkeypatch, tmp_path, stream, scenario,
+):
+    """Real decision pipeline, admission, kernel and transcript gateway.
+
+    The artifact reader, durable account readback, transcript repository and
+    unrelated telemetry persistence are controlled seams, not database proof.
+    """
+    from ai_karen_engine.config.runtime import get_runtime_settings
+    from ai_karen_engine.core.cortex.executive import CortexExecutionDecider
+    from ai_karen_engine.core.runtime import chat_runtime as chat_module
+    from ai_karen_engine.core.runtime import direct_capability_executor as direct_module
+    from ai_karen_engine.core.runtime.conversation_runtime_gateway import ConversationRuntimeGateway
+    from ai_karen_engine.core.runtime.decision_pipeline import RuntimeDecisionPipeline
+    from ai_karen_engine.services.plugin_service import PluginService
+
+    request, _, _ = await authority(bind=False)
+    # Fresh execution identity: the real pipeline must issue its own policy.
+    ctx = replace(request.context, roles=["admin"], permissions=["data:read"])
+    ctx.authenticated_user.roles = ["admin"]
+    request.context = ctx
+    command = "Search my attached documents for: owner"
+    request.messages = [{"role": "user", "content": command}]
+    early_denial = scenario in {"disabled", "missing_selection", "approval_override"}
+    if scenario == "missing_selection":
+        request.attachment_references = []
+    if scenario == "approval_override":
+        request.metadata["approval_id"] = "untrusted-approval"
+    issuer = await auth_service.get_auth_service()
+    record = verified(ctx)
+    if scenario == "foreign_source":
+        record = replace(record, user_id=str(uuid.uuid4()))
+    reader = BoundedReader({SOURCE: record})
+    runtime = runtime_with_reader(monkeypatch, reader)
+    audit_codes = []
+    events = []
+    writes = []
+
+    def audit(event):
+        audit_codes.append((event["status"], event.get("error_code")))
+        if scenario == "revoked" and event["status"] == "success":
+            issuer.revalidate_session_identity.return_value = None
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Document execution must not invoke models, fallback or semantic memory")
+
+    async def add_turn(user_message, assistant_message, *, private_execution, run_lease):
+        assert private_execution is ctx
+        assert run_lease is None
+        assert ctx.has_runtime_attachment_scope()
+        assert user_message.content == command
+        assert BODY in assistant_message.content
+        assert user_message.tenant_id == assistant_message.tenant_id == ctx.tenant_id
+        assert user_message.conversation_id == assistant_message.conversation_id == ctx.conversation_id
+        assert assistant_message.metadata["answer_composition_status"] == "source_observation"
+        assert "document_operation_digest" not in assistant_message.metadata
+        assert BODY not in repr(assistant_message.metadata)
+        if scenario == "write_denied":
+            return RepositoryResult(success=False, error="attachment_session_denied")
+        writes.append((user_message.content, assistant_message.content))
+        return RepositoryResult(success=True, data=2)
+
+    repository = SimpleNamespace(
+        get_conversation=AsyncMock(return_value=RepositoryResult(
+            success=True, data=SimpleNamespace(user_id=ctx.user_id, metadata={}),
+        )),
+        add_completed_turn=AsyncMock(side_effect=add_turn),
+    )
+    runtime._conversation_gateway = ConversationRuntimeGateway(repository)
+    runtime._emitter = SimpleNamespace(emit=lambda event, **kwargs: events.append(event))
+    trajectory = SimpleNamespace(trajectory_id=str(uuid.uuid4()), metadata={})
+    runtime._trajectory_recorder = SimpleNamespace(start=lambda: trajectory)
+    runtime._composition = SimpleNamespace(
+        cortex=RuntimeDecisionPipeline(cortex=CortexExecutionDecider(force_graph=False)),
+        expression_gateway=SimpleNamespace(generate=forbidden, stream=forbidden),
+    )
+    monkeypatch.setattr(runtime, "_bind_observability_context", lambda *_: None)
+    monkeypatch.setattr(runtime, "_apply_selected_model_settings", lambda *_: None)
+    monkeypatch.setattr(runtime, "_prepare_conversation_continuation", AsyncMock())
+    monkeypatch.setattr(runtime, "_resolve_gate", AsyncMock(return_value=None))
+    monkeypatch.setattr(runtime, "_resolve_human_approval_gate", forbidden)
+    monkeypatch.setattr(runtime, "_record_learning_decision", AsyncMock(return_value=None))
+    monkeypatch.setattr(runtime, "_record_trajectory_completion", AsyncMock())
+    async def record_outcome(*args, **kwargs):
+        if scenario == "late_revoked":
+            assert len(writes) == 1
+            issuer.revalidate_session_identity.return_value = None
+
+    monkeypatch.setattr(runtime, "_record_execution_outcome", AsyncMock(side_effect=record_outcome))
+    monkeypatch.setattr(runtime, "_persist_memory", forbidden)
+    monkeypatch.setattr(runtime, "_consume_resolved_memory", forbidden)
+    monkeypatch.setattr(runtime, "_run_simple", forbidden)
+    monkeypatch.setattr(runtime, "_run_simple_stream", forbidden)
+    monkeypatch.setattr(chat_module, "build_runtime_fallback", forbidden)
+    monkeypatch.setattr(
+        get_runtime_settings().features,
+        "enable_chat_document_operations", scenario != "disabled",
+    )
+
+    service = PluginService()
+    service.kernel = await _real_document_kernel(monkeypatch, tmp_path, audit)
+    service.initialized = True
+    monkeypatch.setattr(direct_module, "get_plugin_service", lambda: service)
+    executor = direct_module.DirectCapabilityExecutor()
+    monkeypatch.setattr(chat_module, "get_direct_capability_executor", lambda: executor)
+    try:
+        if stream:
+            chunks = [chunk async for chunk in runtime.execute_stream(request)]
+            assert chunks[-1].type.value == "complete"
+            body = "".join(chunk.content for chunk in chunks if chunk.type.value == "content")
+            terminal = chunks[-1].metadata
+            assert sum(chunk.type.value == "complete" for chunk in chunks) == 1
+            if scenario == "success":
+                assert not any(chunk.type.value == "error" for chunk in chunks)
+                assert terminal["transcript_persistence_status"] == "persisted"
+            else:
+                assert any(chunk.type.value == "error" for chunk in chunks)
+                assert terminal["status"] == "error"
+        else:
+            result = await runtime.execute(request)
+            body = result.answer
+            terminal = result.metadata.to_dict()
+            assert result.status.value == ("ok" if scenario == "success" else "error")
+            if scenario == "success":
+                assert terminal["transcript_persistence_status"] == "persisted"
+        if early_denial:
+            assert terminal["error_code"] == "CHAT_ATTACHMENT_ADMISSION_DENIED"
+            assert BODY not in body
+            assert reader.calls == []
+            assert audit_codes == []
+            assert writes == []
+            assert "_runtime_model_authority" not in vars(ctx)
+            repository.add_completed_turn.assert_not_awaited()
+            return
+        assert len(reader.calls) == 1
+        plan, meter = vars(ctx)["_runtime_model_authority"]
+        assert ctx.original_runtime_model_plan(meter) is plan
+        assert meter.model_calls == 0
+        assert meter.tool_calls == (0 if scenario == "foreign_source" else 1)
+        assert audit_codes == ([] if scenario == "foreign_source" else [("success", None)])
+        assert service.kernel.active_executions() == {}
+        if scenario == "success":
+            assert BODY in body
+            assert writes == [(command, body)]
+            assert terminal.get("actual_provider") is None
+            assert terminal.get("actual_model") is None
+        elif scenario == "late_revoked":
+            from ai_karen_engine.core.runtime.chat_runtime import RuntimeEventType
+
+            # Persistence was legitimately committed before revocation, but
+            # the final ordinary publication and its success event must fail.
+            assert len(writes) == 1
+            assert BODY not in body
+            assert terminal["error_code"] == "CHAT_ATTACHMENT_SESSION_DENIED"
+            assert RuntimeEventType.REQUEST_COMPLETED not in events
+            assert RuntimeEventType.REQUEST_FAILED in events
+        else:
+            assert not writes
+            # Stream bytes may already have been authorized and emitted before
+            # later transcript denial; its terminal receipt must remain failed.
+            if scenario != "write_denied" or not stream:
+                assert BODY not in body
+        assert repository.add_completed_turn.await_count == (
+            1 if scenario in {"success", "write_denied", "late_revoked"} else 0
+        )
+    finally:
+        await service.kernel.cleanup()

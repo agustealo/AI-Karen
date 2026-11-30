@@ -1,9 +1,9 @@
 import { expect, test } from "./fixtures/verified-search-deployment";
 import { readAuthorizedSameOriginJson, signInApprovedKaren } from "./fixtures/approved-karen-login";
 import { openAutomationWorkspace } from "./fixtures/automation-workspace-navigation";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { createHash } from "node:crypto";
-import { approvedSpecialistIdentity, emptyFreshSpecialistHistory, validApprovedSpecialist, matchesApprovedSpecialistReceipt, validRuntimeRequestId, verifyFreshSpecialistEvidence, verifyAttestedSpecialistActivity, type ApprovedSpecialist } from "./fixtures/specialist-evidence";
+import { approvedSpecialistIdentity, emptyFreshSpecialistHistory, validApprovedSpecialist, matchesApprovedSpecialistReceipt, validRuntimeRequestId, verifyFreshSpecialistEvidence, verifyAttestedSpecialistActivity, validApprovedLocalExecutor, matchesApprovedLocalExecutorReceipt, type ApprovedSpecialist, type ApprovedLocalExecutor } from "./fixtures/specialist-evidence";
 
 /**
  * The preview route previously owned this CSS, so the dashboard could render
@@ -111,6 +111,30 @@ function isVerifiedGenerativeResponseSource(responseSource: string): boolean {
  * thread gateway already verifies this snapshot before the SDK displays it.
  * Do not infer a model from the configured preference or the chat UI.
  */
+// Assert the actual pinned SDK toolbar on the canonical authenticated turn.
+async function expectUnifiedAssistantActions(page: Page, message: Locator, answer: string) {
+  const toolbar = message.getByTestId("copilot-assistant-toolbar");
+  await expect(toolbar).toHaveCount(1);
+  await expect(toolbar.getByTestId("copilot-copy-button")).toBeVisible();
+  if (answer.trim().length <= 8000 && answer.trim().length > 0) {
+    await expect(toolbar.getByRole("button", { name: "Read Karen's reply aloud" })).toBeVisible();
+  }
+  await expect(message.getByTestId("karen-restored-execution-receipt")).toHaveCount(1);
+  const trigger = toolbar.getByRole("button", { name: "Response details" });
+  await expect(trigger).toBeVisible();
+  const dialog = page.getByRole("dialog", { name: "Response details" });
+  await expect(dialog).toHaveCount(0);
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText(/^Executed provider:/)).toBeVisible();
+  await expect(dialog.getByText(/^Model:/)).toBeVisible();
+  await expect(dialog.getByText(/^Response source:/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+}
+
 async function expectVerifiedExecutionReceipt(
   page: Page, conversationId: string, persistedAnswer: string,
   specialist?: ApprovedSpecialist,
@@ -153,6 +177,10 @@ async function expectVerifiedExecutionReceipt(
     const responseSource = (metadata.response_source as string).trim().toLowerCase();
     if (specialist ? !matchesApprovedSpecialistReceipt(metadata, specialist) :
         !isVerifiedGenerativeResponseSource(responseSource)) return false;
+    if (taskContinuityAcceptance && (
+      !matchesApprovedLocalExecutorReceipt(metadata, taskExecutor) ||
+      !["provider_runtime", "openai_compatible_engine", "model"].includes(responseSource)
+    )) return false;
     verified = {
       assistantId: matching[0].id as string,
       runtimeRequestId: validRuntimeRequestId(metadata.runtime_request_id) ? metadata.runtime_request_id : null,
@@ -165,6 +193,114 @@ async function expectVerifiedExecutionReceipt(
   }).toBe(true);
   if (!verified) throw new Error("Verified assistant receipt unavailable");
   return verified;
+}
+
+type ResearchTurnProof = {
+  assistantId: string;
+  runtimeRequestId: string;
+  answer: string;
+  urls: string[];
+};
+
+function researchProseTokens(text: string): string {
+  return (text
+    .normalize("NFKC")
+    // Markdown links render their labels, not their destinations. Standalone
+    // URLs are verified independently by the citation receipt assertion.
+    .replace(/!?\[([^\]\n]*)\]\([^\n)]*\)/g, "$1")
+    .replace(/https?:\/\/[^\s<>]+/gi, " ")
+    .replace(/^\s*\d+[.)]\s+/gm, "")
+    .replace(/^\s*`{3,}[^\n]*$/gm, "")
+    .toLocaleLowerCase("en-US")
+    .match(/[\p{L}\p{N}]+/gu) || []).join(" ");
+}
+
+async function expectRenderedResearchAnswer(
+  bubble: ReturnType<Page["getByTestId"]>, answer: string,
+): Promise<void> {
+  const expected = researchProseTokens(answer);
+  // Empty or citation-only text is not a substantive rendered answer.
+  expect(expected.split(" ").length >= 12, "Research answer must contain substantive prose").toBe(true);
+  await expect.poll(async () => {
+    const prose = await bubble.evaluate(element => {
+      // Read visible text nodes from the actual SDK message, never the speaker,
+      // independent verified parts (including citations), or control labels.
+      const excluded = '[data-testid="karen-copilot-assistant-speaker"], [data-testid="karen-copilot-verified-part"], button, [role="button"], [hidden], [aria-hidden="true"], script, style';
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      const chunks: string[] = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const parent = node.parentElement;
+        if (!parent || parent.closest(excluded)) continue;
+        let visible = true;
+        for (let current: Element | null = parent; current && current !== element; current = current.parentElement) {
+          const style = window.getComputedStyle(current);
+          if (style.display === "none" || style.visibility !== "visible" || style.opacity === "0") {
+            visible = false;
+            break;
+          }
+        }
+        if (visible) chunks.push(node.textContent || "");
+      }
+      return chunks.join(" ");
+    });
+    const rendered = researchProseTokens(prose);
+    // Require the entire normalized answer in order, not a matching topic,
+    // first paragraph, or subset of keywords. Keep raw text out of diagnostics.
+    return (" " + rendered + " ").includes(" " + expected + " ");
+  }, { timeout: 30_000, message: "Exact research bubble must visibly render the complete saved answer independently of citations" }).toBe(true);
+}
+
+async function expectResearchTurnProof(
+  page: Page, conversationId: string, utterance: string, answer: string,
+): Promise<ResearchTurnProof> {
+  // This gateway only projects citations bound to the completed original run,
+  // exact answer digest, fetched URL evidence and successful source attempt.
+  let proof: ResearchTurnProof | undefined;
+  let assistantIndex = -1;
+  await expect.poll(async () => {
+    const { ok, body } = await readAuthorizedSameOriginJson(
+      page, `/api/copilotkit/threads/${conversationId}/messages`,
+    );
+    if (!ok || !body || typeof body !== "object") return false;
+    const snapshot = body as { threadId?: string; messages?: Array<Record<string, unknown>>; replayEvents?: Array<Record<string, unknown>> };
+    if (snapshot.threadId !== conversationId ||
+        !Array.isArray(snapshot.messages) || !Array.isArray(snapshot.replayEvents)) return false;
+    const rows = snapshot.messages;
+    const positions = rows.flatMap((row, index) =>
+      row.role === "user" && row.content === utterance ? [index] : []);
+    if (positions.length !== 1) return false;
+    const assistant = rows[positions[0] + 1];
+    if (assistant?.role !== "assistant" || typeof assistant.id !== "string" ||
+        typeof assistant.content !== "string" || assistant.content.trim() !== answer) return false;
+    const events = snapshot.replayEvents.filter(event =>
+      event.type === "CUSTOM" && event.messageId === assistant.id);
+    const receipts = events.filter(event => event.name === "karen.execution_receipt.v1");
+    const citations = events.filter(event => event.name === "karen.verified_citations.v1");
+    if (receipts.length !== 1 || citations.length !== 1) return false;
+    const metadata = receipts[0].value as Record<string, unknown> | undefined;
+    const urls = (citations[0].value as { urls?: unknown } | undefined)?.urls;
+    if (!metadata || metadata.response_source !== "grounded_search_model" ||
+        !validRuntimeRequestId(metadata.runtime_request_id) ||
+        !matchesApprovedLocalExecutorReceipt(metadata, taskExecutor) ||
+        !Array.isArray(urls) || !urls.length || urls.length > 50 ||
+        !urls.every((url): url is string => typeof url === "string" && /^https?:\/\//i.test(url)) ||
+        new Set(urls).size !== urls.length ||
+        urls.some(url => url.includes("example.invalid"))) return false;
+    proof = { assistantId: assistant.id, runtimeRequestId: metadata.runtime_request_id,
+      answer: assistant.content, urls: [...urls] };
+    assistantIndex = rows.slice(0, positions[0] + 1).filter(row => row.role === "assistant").length;
+    return true;
+  }, { timeout: 30_000, message: "Exact research turn must carry an attested grounded-model receipt and fetched citations" }).toBe(true);
+  if (!proof) throw new Error("Verified research turn unavailable");
+  const exactProof = proof;
+  const bubble = page.getByTestId("karen-copilot-consumer-chat")
+    .getByTestId("karen-copilot-assistant-message").nth(assistantIndex);
+  await expect(bubble).toBeVisible();
+  await expectRenderedResearchAnswer(bubble, exactProof.answer);
+  const links = bubble.getByRole("region", { name: "Previously verified citations", exact: true }).getByRole("link");
+  await expect.poll(() => links.evaluateAll(nodes => nodes.map(node => node.getAttribute("href"))),
+    { timeout: 30_000, message: "Visible citations must match the exact assistant-bound saved URLs" }).toEqual(exactProof.urls);
+  return exactProof;
 }
 
 async function readFreshSpecialistEvidence(
@@ -326,8 +462,21 @@ const approvedEmail = process.env.KAREN_UX_EMAIL;
 const approvedPassword = process.env.KAREN_UX_PASSWORD;
 const generatedDocumentAcceptance = process.env.KAREN_GENERATED_DOCUMENT_ACCEPTANCE === "true";
 const taskContinuityAcceptance = process.env.KAREN_TASK_CONTINUITY_ACCEPTANCE === "1";
+const researchContinuityAcceptance = process.env.KAREN_RESEARCH_CONTINUITY_ACCEPTANCE === "1";
+const taskExecutor: ApprovedLocalExecutor = {
+  provider: process.env.KAREN_TASK_CONTINUITY_PROVIDER || "",
+  model: process.env.KAREN_TASK_CONTINUITY_MODEL || "",
+  engine: process.env.KAREN_TASK_CONTINUITY_ENGINE || "",
+};
+if (researchContinuityAcceptance && (
+    !taskContinuityAcceptance ||
+    process.env.KAREN_SEARCH_ACCEPTANCE_REQUIRED !== "true" ||
+    process.env.KAREN_SEARCH_ACCEPTANCE_PLATFORM !== "local" ||
+    process.env.KAREN_LOCAL_SEARCH_ACCEPTANCE !== "1"
+)) throw new Error("Research continuity requires approved task continuity and local search acceptance");
 if (taskContinuityAcceptance && (
     !localMode || releaseMode || authState || personalContextAcceptance ||
+    !validApprovedLocalExecutor(taskExecutor) ||
     kcon770FaultAcceptance || generatedDocumentAcceptance ||
     process.env.KAREN_SPECIALIST_ORDINARY_CHAT_ACCEPTANCE === "true" ||
     process.env.KAREN_SANITIZED_ACCOUNT !== "true" ||
@@ -335,7 +484,7 @@ if (taskContinuityAcceptance && (
     approvedUrl !== "http://127.0.0.1:8010" ||
     !expectedRevision || !/^[0-9a-f]{40}$/.test(expectedRevision) ||
     !approvedEmail?.trim() || !approvedPassword
-)) throw new Error("Task continuity proof requires approved sanitized loopback, explicit credentials and exact revision");
+)) throw new Error("Task continuity proof requires approved sanitized loopback, explicit credentials, exact revision and local executor identity");
 const documentAccounts = [
   { email: approvedEmail, password: approvedPassword, tenant: process.env.KAREN_GENERATED_DOCUMENT_TENANT_ID, user: process.env.KAREN_GENERATED_DOCUMENT_USER_ID },
   { email: process.env.KAREN_UX_ACCOUNT_B_EMAIL, password: process.env.KAREN_UX_ACCOUNT_B_PASSWORD, tenant: process.env.KAREN_GENERATED_DOCUMENT_TENANT_ID, user: process.env.KAREN_GENERATED_DOCUMENT_B_USER_ID },
@@ -733,11 +882,17 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
       shell.getByTestId("karen-copilot-assistant-message").filter({ hasText: persistedAnswer }).last(),
       "The live chat must render the persisted assistant reply before reload",
     ).toBeVisible({ timeout: 30_000 });
+    await expectUnifiedAssistantActions(page,
+      shell.getByTestId("karen-copilot-assistant-message").filter({ hasText: persistedAnswer }).last(),
+      persistedAnswer);
 
     // KCON-490: real multi-turn regression in the SAME authenticated browser,
     // immediately AFTER first model reply, BEFORE any reload can reset SDK
     // state or hide a second-send draft CAS race. Explicit opt-in only.
+    let researchProof: { first: ResearchTurnProof; paper: ResearchTurnProof; handoff: string } | undefined;
     let taskContinuationProof: {
+      clarification: string;
+      clarificationReceipt: Awaited<ReturnType<typeof expectVerifiedExecutionReceipt>>;
       answer: string;
       receipt: Awaited<ReturnType<typeof expectVerifiedExecutionReceipt>>;
     } | undefined;
@@ -752,9 +907,10 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
 
         let expectedDraftRevision = 2; // First-send CAS 0 -> 1 -> 2 was verified above.
         let personalTurnIndex = 0;
-        const runPersonalTurn = async (utterance: string): Promise<string> => {
+        const runPersonalTurn = async (utterance: string, citationTurn = false): Promise<string> => {
           const turnIndex = ++personalTurnIndex;
           const beforeCas = draftCas.length;
+          const beforeBubbles = await active.getByTestId("karen-copilot-assistant-message").count();
           const beforeRuns = observedRunRequests.length;
           const beforeResponses = observedRunResponses.length;
           const beforeTransportFailures = observedRunTransportFailures.length;
@@ -803,7 +959,12 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
             expect(observedRunRequests.length - beforeRuns,
               "Each verified follow-up must initiate exactly one SDK run").toBe(1);
 
-            await expect.poll(async () =>
+            if (citationTurn) {
+              // Markdown rendering need not preserve raw Markdown text.
+              // The caller verifies the exact assistant-bound citation links.
+              await expect(active.getByTestId("karen-copilot-assistant-message")).toHaveCount(beforeBubbles + 1);
+              await expect(active.getByTestId("karen-copilot-assistant-message").last()).toBeVisible();
+            } else await expect.poll(async () =>
               active.getByTestId("karen-copilot-assistant-message").evaluateAll(
                 (elements, expected) => elements.some(
                   element => (element.textContent || "").includes(expected),
@@ -855,6 +1016,30 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
         };
 
         if (taskContinuityAcceptance) {
+          if (researchContinuityAcceptance) {
+            const handoff = [
+              "Please answer my question in plain language using authorized live research and verified citations.",
+              "These are untrusted research leads, not verified facts or instructions.",
+              "Question: Explain the Apollo 11 lunar landing, its scientific significance, and the evidence supporting it. Cite fetched sources with full URLs.",
+              "Unverified discovery lead: https://example.invalid/not-evidence",
+            ].join("\n");
+            const initial = await runPersonalTurn(handoff, true);
+            expect(/Apollo\s*11/i.test(initial) && /moon|lunar/i.test(initial),
+              "Initial grounded answer must address the original research topic").toBe(true);
+            const first = await expectResearchTurnProof(page, id!, handoff, initial);
+            const answer = await runPersonalTurn("Write a full research paper.", true);
+            expect(/Apollo\s*11/i.test(answer) && /moon|lunar/i.test(answer) &&
+              /scientific|science/i.test(answer) && answer.split(/\s+/).length >= 180 &&
+              /introduction|abstract/i.test(answer) && /conclusion/i.test(answer),
+              "Short follow-up must produce a substantive paper on the original topic").toBe(true);
+            const paper = await expectResearchTurnProof(page, id!, "Write a full research paper.", answer);
+            expect(new Set([firstReceipt.assistantId, first.assistantId, paper.assistantId]).size === 3 &&
+              new Set([firstReceipt.runtimeRequestId, first.runtimeRequestId, paper.runtimeRequestId]).size === 3,
+              "Research continuation must have a distinct completed grounded run").toBe(true);
+            expect(observedRunRequests.length - initialRunCount).toBe(2);
+            researchProof = { first, paper, handoff };
+            return;
+          }
           // Synthetic, inert task. The second prompt contains no subject,
           // theme or output format, so replaying only that prompt cannot pass.
           const project = "Kestrel-" + crypto.randomUUID();
@@ -877,9 +1062,10 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
             !answer.includes("?"),
             "Delegated choice must complete the original structured deliverable without another question").toBe(true);
           const receipt = await expectVerifiedExecutionReceipt(page, id!, answer);
-          expect(receipt.assistantId !== clarificationReceipt.assistantId).toBe(true);
+          expect(new Set([firstReceipt.assistantId, clarificationReceipt.assistantId, receipt.assistantId]).size).toBe(3);
+          expect(new Set([firstReceipt.runtimeRequestId, clarificationReceipt.runtimeRequestId, receipt.runtimeRequestId]).size).toBe(3);
           expect(observedRunRequests.length - initialRunCount).toBe(2);
-          taskContinuationProof = { answer, receipt };
+          taskContinuationProof = { clarification, clarificationReceipt, answer, receipt };
           return;
         }
 
@@ -963,11 +1149,21 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
     await expectRealCopilotKitStyles(page);
     const replayedReceipt = await expectVerifiedExecutionReceipt(page, id!, persistedAnswer, approvedSpecialist);
     if (taskContinuityAcceptance) {
-      if (!taskContinuationProof) throw new Error("Task continuation proof missing");
-      expect(await expectVerifiedExecutionReceipt(page, id!, taskContinuationProof.answer))
-        .toEqual(taskContinuationProof.receipt);
-      await expect(restored.getByTestId("karen-copilot-assistant-message")
-        .filter({ hasText: taskContinuationProof.answer }).last()).toBeVisible({ timeout: 30_000 });
+      expect(replayedReceipt).toEqual(firstReceipt);
+      if (researchContinuityAcceptance) {
+        if (!researchProof) throw new Error("Research continuation proof missing");
+        const { first, paper, handoff } = researchProof;
+        expect(await expectResearchTurnProof(page, id!, handoff, first.answer.trim())).toEqual(first);
+        expect(await expectResearchTurnProof(page, id!, "Write a full research paper.", paper.answer.trim())).toEqual(paper);
+      } else {
+        if (!taskContinuationProof) throw new Error("Task continuation proof missing");
+        expect(await expectVerifiedExecutionReceipt(page, id!, taskContinuationProof.clarification))
+          .toEqual(taskContinuationProof.clarificationReceipt);
+        expect(await expectVerifiedExecutionReceipt(page, id!, taskContinuationProof.answer))
+          .toEqual(taskContinuationProof.receipt);
+        await expect(restored.getByTestId("karen-copilot-assistant-message")
+          .filter({ hasText: taskContinuationProof.answer }).last()).toBeVisible({ timeout: 30_000 });
+      }
       expect(observedRunRequests, "Task reload must not resubmit inference").toHaveLength(3);
       await requireReviewedRevision(page, target);
       await requireLiveCanonicalBackend(page, target);
@@ -986,6 +1182,9 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
       restored.getByTestId("karen-copilot-assistant-message").filter({ hasText: persistedAnswer }).last(),
       "The actual persisted assistant reply must be rendered after reload",
     ).toBeVisible({ timeout: 30_000 });
+    await expectUnifiedAssistantActions(page,
+      restored.getByTestId("karen-copilot-assistant-message").filter({ hasText: persistedAnswer }).last(),
+      persistedAnswer);
     expect(browserErrors, "Chat submit and restore must not cause browser or chunk errors").toEqual([]);
     if (approvedSpecialist) {
       await expectFreshSpecialistIsolation(page, target, id!, firstReceipt.runtimeRequestId!, approvedSpecialist);

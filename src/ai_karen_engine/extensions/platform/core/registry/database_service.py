@@ -10,6 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy import select, update, delete, and_, or_, func
 
+from ai_karen_engine.config.database import require_database_recovery_not_held
+from ai_karen_engine.persistence.postgres.engine import attach_recovery_checkout_guard
+
 from .database_models import (
     ExtensionDBModel,
     ExtensionInstallationHistory,
@@ -20,7 +23,6 @@ from .database_models import (
     Base,
 )
 from .manifest import ExtensionStatus, ExtensionRecord
-from .plugin_registry import PluginRegistry
 
 logger = logging.getLogger("kari.extension_database")
 
@@ -32,6 +34,7 @@ class ExtensionDatabaseService:
     """
 
     def __init__(self, database_url: str, pool_size: int = 10, max_overflow: int = 20):
+        require_database_recovery_not_held()
         self.database_url = database_url
         self.pool_size = pool_size
         self.max_overflow = max_overflow
@@ -45,6 +48,8 @@ class ExtensionDatabaseService:
             future=True,
         )
 
+        attach_recovery_checkout_guard(self.engine.sync_engine)
+
         # Create session factory
         self.SessionLocal = sessionmaker(
             self.engine,
@@ -54,11 +59,13 @@ class ExtensionDatabaseService:
 
     async def get_session(self) -> AsyncSession:
         """Get a database session."""
+        require_database_recovery_not_held()
         async with self.SessionLocal() as session:
             yield session
 
     async def initialize(self):
         """Initialize database tables."""
+        require_database_recovery_not_held()
         try:
             async with self.engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
@@ -461,6 +468,7 @@ _database_service: Optional[ExtensionDatabaseService] = None
 
 def get_database_service() -> ExtensionDatabaseService:
     """Get the global database service instance."""
+    require_database_recovery_not_held()
     global _database_service
     if _database_service is None:
         raise ValueError("Database service not initialized")

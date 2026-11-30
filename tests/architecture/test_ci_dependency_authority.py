@@ -135,18 +135,34 @@ def test_dev_fast_frontend_preserves_required_merge_gate() -> None:
     assert "ci:merge-gate" in gate
 
 
-def test_main_quality_supabase_sdk_matches_runtime_pin() -> None:
-    """The real Storage SDK proof must use the same exact pin as production."""
+def test_storage_sdk_proof_profiles_match_runtime_pin() -> None:
+    """Both Storage SDK proof jobs must inherit exactly one production-matched pin."""
+    ci = ROOT / "requirements" / "ci"
     runtime_pins = [
         line.strip() for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
         if line.strip().startswith("supabase==")
     ]
-    quality_pins = [
-        line.strip() for line in (ROOT / "requirements/ci/quality.txt").read_text(encoding="utf-8").splitlines()
-        if line.strip().startswith("supabase==")
-    ]
     assert len(runtime_pins) == 1
-    assert quality_pins == runtime_pins
+
+    declarations = [
+        (profile.name, line.strip())
+        for profile in sorted(ci.glob("*.txt"))
+        for line in profile.read_text(encoding="utf-8").splitlines()
+        if line.strip().split(";", 1)[0].strip().lower().startswith("supabase")
+    ]
+    assert declarations == [("runtime-contract.txt", runtime_pins[0])]
+
+    for profile_name in ("quality.txt", "chat.txt"):
+        includes = [
+            line.strip() for line in (ci / profile_name).read_text(encoding="utf-8").splitlines()
+            if line.strip().startswith(("-r ", "--requirement "))
+        ]
+        assert includes == ["-r runtime-contract.txt"], profile_name
+
     workflow = _workflow_text(".github/workflows/main-quality-gate.yml")
     assert "python -m pip install -r requirements/ci/quality.txt" in workflow
     assert "pytest tests/integrations/test_supabase_current_environment.py -q" in workflow
+
+    artifact = _workflow_text(".github/workflows/ckgen-artifact-postgres-proof.yml")
+    assert "python -m pip install --disable-pip-version-check -r requirements/ci/chat.txt" in artifact
+    assert "tests/integrations/test_supabase_current_environment.py" in artifact

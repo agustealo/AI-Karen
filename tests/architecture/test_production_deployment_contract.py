@@ -187,6 +187,7 @@ def test_training_worker_is_opt_in_and_uses_api_model_registry_mount() -> None:
     assert "profiles:" in worker
     assert "      - training-worker" in worker
     assert 'KAREN_TRAINING_WORKER_TENANT: "${KAREN_TRAINING_WORKER_TENANT:-}"' in worker
+    assert 'KAREN_DATABASE_RECOVERY_MODE: "${KAREN_DATABASE_RECOVERY_MODE-normal}"' in worker
     assert "./models:/app/models:rw" in worker
     assert "./models:/app/models:rw" in api
     assert "ai_karen_engine.core.intelligence.ml.training.worker_service" in worker
@@ -303,3 +304,23 @@ def test_render_beta_blueprint_never_invents_production_credentials() -> None:
         assert f"      - key: {key}\n        generateValue: true" in text
     assert "autoDeployTrigger: off" in text
     assert 'value: "true"\n      - key: KARI_AUTH_BYPASS' not in text
+
+
+def test_production_attachment_activation_flags_are_api_only_and_default_off() -> None:
+    compose = PROD_COMPOSE.read_text(encoding="utf-8")
+    api = _service_block(compose, "api")
+    web = _service_block(compose, "web")
+    signed = (REPO_ROOT / "deploy/compose/docker-compose.signed-release.yml").read_text(encoding="utf-8")
+    template = PROD_ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
+    for flag in (
+        "KARI_ENABLE_AG_UI_BRIDGE",
+        "KARI_ENABLE_AG_UI_DURABLE_RUNS",
+        "KARI_ENABLE_AG_UI_ATTACHMENT_SUBMISSION",
+    ):
+        # Preserve explicit invalid/empty values for typed runtime validation;
+        # never infer enabled from another flag or inherit development env files.
+        assert api.count(f'{flag}: "${{{flag}-false}}"') == 1
+        assert flag not in web
+        assert flag not in signed
+        assert template.count(f"{flag}=false") == 1
+    assert "env_file: !reset []" in api

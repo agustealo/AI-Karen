@@ -84,8 +84,9 @@ def test_recovery_hold_precedes_application_and_database_acquisition() -> None:
     assert security_import in app.split("def _validate_environment()", 1)[1].split("def _register_canonical_routes", 1)[0]
     lifespan = lifecycle.split("async def lifespan(app: FastAPI):", 1)[1]
     assert lifespan.index("require_database_recovery_not_held()") < lifespan.index("await on_startup(settings, app)")
-    assert 'event.listen(self._engine, "checkout", _guard_recovery_checkout)' in engine
-    assert 'event.listen(self._async_engine.sync_engine, "checkout", _guard_recovery_checkout)' in engine
+    assert "attach_recovery_checkout_guard(self._engine)" in engine
+    assert "attach_recovery_checkout_guard(self._async_engine.sync_engine)" in engine
+    assert 'event.listen(engine, "checkout", _guard_recovery_checkout)' in engine
 
 
 def test_recovery_hold_is_forwarded_through_production_compose_environment() -> None:
@@ -96,3 +97,23 @@ def test_recovery_hold_is_forwarded_through_production_compose_environment() -> 
     api_override = overlay.split("\n  api:", 1)[1].split("\n  web:", 1)[0]
     assert "env_file: !reset []" in api_override
     assert "KAREN_DATABASE_RECOVERY_MODE:" not in api_override
+
+
+def test_legacy_application_and_startup_reuse_recovery_authority() -> None:
+    legacy = (REPO_ROOT / "src/ai_karen_engine/server/app.py").read_text(encoding="utf-8")
+    assert legacy.index("require_database_recovery_not_held()") < legacy.index("from fastapi import")
+    factory = legacy.split("def create_app()", 1)[1]
+    assert factory.index("require_database_recovery_not_held()") < factory.index("validate_environment_security()")
+    startup = STARTUP.read_text(encoding="utf-8")
+    for name in ("on_startup", "on_startup_with_extensions"):
+        body = startup.split(f"async def {name}(", 1)[1]
+        assert body.index("require_database_recovery_not_held()") < body.index("await init_database(app)")
+
+
+def test_independent_pool_owners_reuse_canonical_checkout_guard() -> None:
+    extension = (REPO_ROOT / "src/ai_karen_engine/extensions/platform/core/registry/database_service.py").read_text(encoding="utf-8")
+    isolated = (REPO_ROOT / "server/service_isolated_database.py").read_text(encoding="utf-8")
+    assert "attach_recovery_checkout_guard(self.engine.sync_engine)" in extension
+    assert "attach_recovery_checkout_guard(self.engines[service_type])" in isolated
+    assert "attach_recovery_checkout_guard(self.async_engines[service_type].sync_engine)" in isolated
+    assert "@contextmanager\n    def get_session_scope" in isolated

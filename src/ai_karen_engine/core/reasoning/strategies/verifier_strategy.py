@@ -1,6 +1,8 @@
-"""Verifier strategy adapter.
+"""Core verification strategy with explicit unverified disposition.
 
-Wraps ReasoningVerifier so it participates as a typed reasoning strategy.
+A ReasoningRequest contains an objective and evidence, not a generated
+candidate answer. Soft Reasoning's heuristic response scorer is not an
+entailment verifier and cannot certify this pre-generation request.
 """
 
 from __future__ import annotations
@@ -8,22 +10,22 @@ from __future__ import annotations
 from typing import Any, List
 
 from ai_karen_engine.core.reasoning.contracts import (
+    ReasoningAssessment,
     ReasoningBudget,
-    ReasoningContradiction,
+    ReasoningDisposition,
     ReasoningEvidence,
     ReasoningResult,
     ReasoningStatus,
 )
 from ai_karen_engine.core.reasoning.strategy import ReasoningStrategyEngine
-from ai_karen_engine.core.reasoning.soft_reasoning.verifier import ReasoningVerifier
 from ai_karen_engine.core.runtime.contracts import ExecutionContext
 
 
 class Verifier(ReasoningStrategyEngine):
-    """Verification strategy."""
+    """Report the absence of an authorized claim-verification operation."""
 
     strategy_id = "verify"
-    version = "v1"
+    version = "v2"
     capabilities = ["verification"]
     required_inputs = ["objective", "evidence"]
     supports_model_calls = False
@@ -36,9 +38,6 @@ class Verifier(ReasoningStrategyEngine):
     }
     determinism = "deterministic"
 
-    def __init__(self) -> None:
-        self._verifier = ReasoningVerifier()
-
     async def execute(
         self,
         request: Any,
@@ -46,72 +45,29 @@ class Verifier(ReasoningStrategyEngine):
         evidence: List[ReasoningEvidence],
         budget: ReasoningBudget,
     ) -> ReasoningResult:
-        objective = getattr(request, "objective", "")
-        if not objective:
-            return self._empty_result("No objective provided")
-
-        try:
-            result = self._verifier.verify(objective, evidence)
-            contradictions = []
-            if not result.passed:
-                contradictions.append(
-                    ReasoningContradiction(
-                        claim_a=objective,
-                        claim_b=result.feedback,
-                        severity=("high" if result.overall_score < 0.4 else "medium"),
-                        resolvable=True,
-                        recommended_action="refine",
-                    )
-                )
-
-            return ReasoningResult(
-                reasoning_id="",
-                disposition="complete",
-                conclusion=result.feedback,
-                hypotheses=[],
-                evidence=evidence,
-                assumptions=[],
-                unknowns=[],
-                contradictions=contradictions,
-                assessment=__import__(
-                    "ai_karen_engine.core.reasoning.contracts",
-                    fromlist=["ReasoningAssessment"],
-                ).ReasoningAssessment(
-                    confidence=result.overall_score,
-                    evidence_sufficiency=result.confidence,
-                    contradiction_severity="high" if not result.passed else "low",
-                    uncertainty_reasons=[result.feedback] if not result.passed else [],
-                ),
-                evidence_needs=[],
-                suggested_next_actions=[],
-                status=ReasoningStatus.COMPLETED.value,
-                diagnostics={
-                    "strategy": "verify",
-                    "passed": result.passed,
-                    "score": result.overall_score,
-                },
-            )
-        except Exception as exc:
-            return self._empty_result(f"Verification failed: {exc}")
-
-    def _empty_result(self, reason: str) -> ReasoningResult:
-        contracts = __import__(
-            "ai_karen_engine.core.reasoning.contracts",
-            fromlist=["ReasoningAssessment", "ReasoningErrorCode"],
-        )
+        # Do not substitute the user's objective, untrusted metadata or the
+        # evidence list for a generated response. A future semantic verifier
+        # must have its own explicitly authorized, candidate-bound execution.
+        reason = "claim_verification_not_established"
         return ReasoningResult(
             reasoning_id="",
-            disposition="abstain",
-            conclusion=reason,
+            disposition=ReasoningDisposition.ABSTAIN.value,
+            conclusion="Claim verification has not been established.",
             hypotheses=[],
-            evidence=[],
+            evidence=list(evidence),
             assumptions=[],
-            unknowns=[],
+            unknowns=[reason],
             contradictions=[],
-            assessment=contracts.ReasoningAssessment(),
+            assessment=ReasoningAssessment(uncertainty_reasons=[reason]),
             evidence_needs=[],
             suggested_next_actions=[],
-            status=ReasoningStatus.FAILED.value,
-            error_code=contracts.ReasoningErrorCode.STRATEGY_FAILURE.value,
-            diagnostics={"error": reason},
+            status=ReasoningStatus.ABSTAINED.value,
+            diagnostics={
+                "strategy": self.strategy_id,
+                "passed": False,
+                "independent_verification_proven": False,
+                "reason": reason,
+                "model_calls": 0,
+                "tool_requests": 0,
+            },
         )

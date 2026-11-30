@@ -3,15 +3,22 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import secrets
+import shutil
+import sys
+from threading import Event
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlparse
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import httpx
+import jwt
 import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -19,7 +26,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from ai_karen_engine.auth import auth_service
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.services.auth.auth_service import AuthService
-from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+from ai_karen_engine.services.auth.config import AuthConfig, Environment
+from ai_karen_engine.database.models import AuthSession, AuthUser, Base, Tenant
+from ai_karen_engine.core.runtime.chat_runtime import AttachmentAdmissionDenied, ChatRuntime
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext, ChatExecutionRequest
 from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
     ConversationRuntimeGateway,
@@ -49,7 +58,39 @@ from ai_karen_engine.services.database.repositories.postgres_conversation_reposi
 
 
 @pytest.mark.asyncio
-async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
+async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path):
+    await _exercise_attachment_draft(monkeypatch, tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_attachment_draft_live_private_storage(monkeypatch, tmp_path):
+    """Opt-in: read a preseeded synthetic object; never mutate remote Storage."""
+    if os.getenv("KAREN_TEST_CHAT_LIVE_STORAGE") != "1":
+        pytest.skip("Requires explicit live chat Storage acceptance opt-in")
+    if os.getenv("KAREN_TEST_DISPOSABLE_DATABASE") != "1":
+        pytest.fail("Live chat Storage requires disposable PostgreSQL")
+    # Pytest's default prepend import mode exposes the adjacent test module.
+    # Reuse the existing guarded local/hosted target verification unchanged.
+    from test_live_code_artifact_revocation_postgres import _live_storage_target
+
+    origin = _live_storage_target()
+    fixture_ids = []
+    for name in ("KAREN_TEST_CHAT_LIVE_TENANT_ID", "KAREN_TEST_CHAT_LIVE_ARTIFACT_ID"):
+        value = os.getenv(name, "")
+        try:
+            if str(UUID(value)) != value:
+                raise ValueError("noncanonical")
+        except (ValueError, TypeError, AttributeError):
+            pytest.fail(f"Invalid synthetic Storage fixture identifier: {name}")
+        fixture_ids.append(value)
+    if len(set(fixture_ids)) != 2:
+        pytest.fail("Synthetic Storage fixture identifiers must be distinct")
+    await _exercise_attachment_draft(
+        monkeypatch, tmp_path, live_storage=(origin, *fixture_ids),
+    )
+
+
+async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None):
     if os.getenv("KAREN_TEST_DISPOSABLE_DATABASE") != "1":
         pytest.skip("Requires explicit disposable PostgreSQL opt-in")
     dsn = os.environ["CHAT_TEST_DATABASE_URL"]
@@ -59,6 +100,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         or parsed.hostname not in ("127.0.0.1", "localhost")
         or parsed.port != 5432
         or parsed.path != "/ai_karen"
+        or parsed.query or parsed.fragment
     ):
         raise ValueError("Refusing non-disposable database")
     # Separate database within the disposable CI cluster; no existing tables
@@ -67,6 +109,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
     admin = create_async_engine(dsn, isolation_level="AUTOCOMMIT")
     engine = None
     created = False
+    live_platform = None
     try:
         async with admin.connect() as conn:
             await conn.execute(text(f'CREATE DATABASE "{db_name}"'))
@@ -76,9 +119,11 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         root = Path(__file__).resolve().parents[2]
         migrations = root / "supabase/migrations"
         async with engine.begin() as conn:
+            # Reuse canonical ORM authentication tables in the disposable DB.
+            await conn.run_sync(lambda sync: Base.metadata.create_all(
+                sync, tables=[Tenant.__table__, AuthUser.__table__, AuthSession.__table__],
+            ))
             for sql in (
-                "CREATE TABLE public.tenants (id uuid PRIMARY KEY)",
-                "CREATE TABLE public.auth_users (user_id uuid PRIMARY KEY)",
                 """CREATE TABLE public.conversations (
                     conversation_id uuid PRIMARY KEY, tenant_id uuid NOT NULL,
                     user_id uuid NOT NULL,
@@ -96,7 +141,8 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
                 """CREATE TABLE public.files (
                     file_id text PRIMARY KEY, tenant_id text NOT NULL,
                     owner_user_id uuid NOT NULL, sha256 text NOT NULL,
-                    deleted_at timestamp
+                    deleted_at timestamp, name text, mime_type text,
+                    bytes integer, storage_uri text
                 )""",
             ):
                 await conn.execute(text(sql))
@@ -113,6 +159,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
                 "20261125010000_74_runtime_chat_single_active_run.sql",
                 "20261125020000_75_runtime_chat_submission_identity.sql",
                 "20261125030000_76_runtime_chat_unresolved_run.sql",
+                "20261128010000_79_runtime_chat_retry_receipt.sql",
             ):
                 await raw.driver_connection.execute(
                     (migrations / name).read_text(encoding="utf-8")
@@ -120,14 +167,27 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         tenant, other_tenant, owner, other_owner, conversation = [
             str(uuid4()) for _ in range(5)
         ]
+        if live_storage is not None:
+            tenant = live_storage[1]
         source, foreign, archived, cross_tenant = [str(uuid4()) for _ in range(4)]
         digest = "a" * 64
         ref = {"source_id": source, "revision": digest}
-        async with engine.begin() as conn:
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory.begin() as session:
             for tid in (tenant, other_tenant):
-                await conn.execute(text("INSERT INTO tenants VALUES (CAST(:id AS uuid))"), {"id": tid})
+                session.add(Tenant(
+                    id=UUID(tid), name="Draft proof tenant",
+                    slug=f"draft-{tid}", is_active=True,
+                ))
+            await session.flush()
             for uid in (owner, other_owner):
-                await conn.execute(text("INSERT INTO auth_users VALUES (CAST(:id AS uuid))"), {"id": uid})
+                session.add(AuthUser(
+                    user_id=UUID(uid), tenant_id=UUID(tenant),
+                    email=f"{uid}@example.invalid", username=f"draft-{uid}",
+                    full_name="Draft proof", password_hash="not-used-for-bearer-session",
+                    roles=["admin"], preferences={}, is_verified=True, is_active=True,
+                ))
+        async with engine.begin() as conn:
             await conn.execute(text(
                 "INSERT INTO conversations (conversation_id, tenant_id, user_id) VALUES (CAST(:c AS uuid), CAST(:t AS uuid), CAST(:u AS uuid))"
             ), {"c": conversation, "t": tenant, "u": owner})
@@ -136,10 +196,9 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
                 (archived, tenant, owner), (cross_tenant, other_tenant, owner),
             ):
                 await conn.execute(text(
-                    "INSERT INTO files VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
+                    "INSERT INTO files (file_id, tenant_id, owner_user_id, sha256, deleted_at) VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
                 ), {"s": sid, "t": tid, "u": uid, "d": digest})
             await conn.execute(text("UPDATE files SET deleted_at = NOW() WHERE file_id = :s"), {"s": archived})
-        factory = async_sessionmaker(engine, expire_on_commit=False)
         repo = PostgresConversationRepository(factory)
 
         @asynccontextmanager
@@ -294,12 +353,12 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         # No live authentication, Storage download or model inference is claimed.
         body = "Controlled private document."
         active_ref = {
-            "source_id": str(uuid4()),
+            "source_id": live_storage[2] if live_storage else str(uuid4()),
             "revision": hashlib.sha256(body.encode()).hexdigest(),
         }
         async with engine.begin() as conn:
             await conn.execute(text(
-                "INSERT INTO files VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
+                "INSERT INTO files (file_id, tenant_id, owner_user_id, sha256, deleted_at) VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
             ), {"s": active_ref["source_id"], "t": tenant, "u": owner, "d": active_ref["revision"]})
         issuer = object.__new__(AuthService)
         issuer._runtime_witness_key = secrets.token_bytes(32)
@@ -310,29 +369,48 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         issuer.revalidate_issued_session_in_transaction = AsyncMock(return_value=account)
         monkeypatch.setattr(auth_service, "get_auth_service", AsyncMock(return_value=issuer))
 
-        async def private_context(run):
+        async def private_context(run, *, document_auth=None, bearer=None):
             ctx = ChatExecutionContext(
                 user_id=owner, tenant_id=tenant, conversation_id=conversation,
                 session_id="completion-proof", request_id=run.request_id,
                 correlation_id=run.correlation_id,
+                roles=["admin"] if document_auth else [],
+                permissions=["data:read"],
                 authenticated_user=UserData(
                     user_id=owner, tenant_id=tenant, is_active=True, is_verified=True,
+                    roles=["admin"] if document_auth else [],
                     permissions=["data:read"],
                 ),
             )
             principal = ctx.authenticated_user
-            witness = issuer._issue_session_witness(
-                session_id=str(uuid4()), user_id=owner, tenant_id=tenant,
-                access_token_digest="a" * 64,
-            )
-            assert issuer.bind_issued_session_principal(witness, principal)
+            if document_auth is None:
+                witness = issuer._issue_session_witness(
+                    session_id=str(uuid4()), user_id=owner, tenant_id=tenant,
+                    access_token_digest="a" * 64,
+                )
+                witness_issuer = issuer
+            else:
+                account, witness = await document_auth.validate_session_with_witness(bearer)
+                assert account is not None and witness is not None
+                assert account.id == owner and account.tenant_id == tenant
+                assert account.roles == principal.roles
+                witness_issuer = document_auth
+            assert witness_issuer.bind_issued_session_principal(witness, principal)
             principal._runtime_session_witness = (principal, witness)
             policy = RuntimePolicyEnforcer()
             decision = await policy.evaluate(PolicyEvaluationRequest(
                 user_id=owner, tenant_id=tenant, session_id=ctx.session_id,
-                correlation_id=ctx.correlation_id, action="general_assist",
-                permissions=["data:read"], requested_capabilities=["data:read"],
-                attachment_references=[active_ref], max_model_calls=2,
+                correlation_id=ctx.correlation_id,
+                action="content-intelligence" if document_auth else "general_assist",
+                roles=list(ctx.roles), permissions=["data:read"],
+                requested_capabilities=(
+                    ["content-intelligence", "data:read"] if document_auth else ["data:read"]
+                ),
+                attachment_references=[active_ref], max_model_calls=0 if document_auth else 2,
+                **({
+                    "document_operation": {"operation": "search", "query": "private"},
+                    "execution_topology": {"plugin_candidates": ["content-intelligence"]},
+                } if document_auth else {}),
             ))
             assert decision.allowed
             policy.bind_chat_model_policy(context=ctx, decision=decision)
@@ -345,6 +423,8 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
             meter.start()
             ctx.bind_runtime_attachment_scope(plan, meter, [active_ref])
             await ctx.revalidate_runtime_attachment_session()
+            if document_auth is not None:
+                return ctx  # Real runtime admission binds document evidence below.
             ctx.bind_runtime_attachment_documents(
                 plan, meter, [VerifiedArtifactText(
                     artifact_id=active_ref["source_id"],
@@ -830,11 +910,17 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
                 attachment_references=refs,
             )
 
-        async def retry_eligibility(lease, *, principal=owner, tid=tenant):
+        async def retry_observation(lease, *, principal=owner, tid=tenant):
             return await runs.read_failed_draft_revision(
                 tenant_id=tid, user_id=principal, conversation_id=conversation,
                 submission_id=lease.submission_id,
             )
+
+        async def retry_eligibility(lease, *, principal=owner, tid=tenant):
+            observed = await retry_observation(lease, principal=principal, tid=tid)
+            if observed["eligible"]:
+                return int(lease.submission_id.split("-")[2])
+            return None
 
         assert await retry_eligibility(completing) is None
         assert await retry_eligibility(cancelled, principal=other_owner) is None
@@ -859,6 +945,11 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
                 """), {"tenant": tenant, "owner": owner,
                        "conversation": conversation})).scalar_one()
                 assert revision == 8
+                marker = (await session.execute(text("""
+                    SELECT retry_prepared_revision FROM public.runtime_chat_runs
+                    WHERE execution_id = CAST(:execution AS uuid)
+                """), {"execution": cancelled.execution_id})).scalar_one()
+                assert marker == 8
                 raise RuntimeError("controlled retry rollback")
 
         with monkeypatch.context() as fault:
@@ -866,6 +957,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
             with pytest.raises(RuntimeError, match="controlled retry rollback"):
                 await retry(cancelled, newer.data["text"], [active_ref])
         assert await retry_eligibility(cancelled) == 7
+        assert (await retry_observation(cancelled))["prepared_revision"] is None
         assert await observe(cancelled) == ("cancelled", 0)
         assert (await repo.get_composer_draft_with_attachments(
             conversation, tenant, user_id=owner,
@@ -878,6 +970,13 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
             retry(cancelled, newer.data["text"], [active_ref]),
         )
         assert retried.count(8) == 1 and retried.count(None) == 1
+        assert await retry_observation(cancelled) == {
+            "eligible": False, "prepared_revision": 8, "prepared_current": True,
+        }
+        for principal, tid in [(other_owner, tenant), (owner, other_tenant)]:
+            assert await retry_observation(cancelled, principal=principal, tid=tid) == {
+                "eligible": False, "prepared_revision": None, "prepared_current": False,
+            }
         assert await retry_eligibility(cancelled) is None
         assert await retry(cancelled, newer.data["text"], [active_ref]) is None
         assert await observe(cancelled) == ("cancelled", 0)
@@ -886,9 +985,18 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         )).data == {**newer.data, "revision": 8}
         failed_retry = await admit("retry-fails", 8, [active_ref], newer.data["text"])
         assert failed_retry is not None
+        assert await retry_observation(cancelled) == {
+            "eligible": False, "prepared_revision": 8, "prepared_current": False,
+        }
         assert await retry(failed_retry, newer.data["text"], [active_ref]) is None
         assert await retry_eligibility(failed_retry) is None
         assert await runs.finish(failed_retry, status="failed", error_code="CHAT_TEST_TERMINAL")
+        # The successor's failed terminal state retains the same draft and
+        # removes the unresolved fence, but it has already been admitted.
+        # Only the successor can now authorize another retry preparation.
+        assert await retry_observation(cancelled) == {
+            "eligible": False, "prepared_revision": 8, "prepared_current": False,
+        }
         assert await retry_eligibility(failed_retry) == 8
         # A successful database commit followed by a lost response must
         # not allow the old submission to advance a second time.
@@ -903,6 +1011,9 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
             with pytest.raises(RuntimeError, match="controlled lost retry receipt"):
                 await retry(failed_retry, newer.data["text"], [active_ref])
         assert await retry_eligibility(failed_retry) is None
+        assert await retry_observation(failed_retry) == {
+            "eligible": False, "prepared_revision": 9, "prepared_current": True,
+        }
         assert await retry(failed_retry, newer.data["text"], [active_ref]) is None
         assert (await repo.get_composer_draft_with_attachments(
             conversation, tenant, user_id=owner,
@@ -912,6 +1023,9 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         # A newer explicit edit is never overwritten by retry recovery.
         latest = await write(9, [active_ref], "Newer retry draft")
         assert latest.success and latest.data["revision"] == 10
+        assert await retry_observation(failed_retry) == {
+            "eligible": False, "prepared_revision": 9, "prepared_current": False,
+        }
         assert await retry(failed_retry, newer.data["text"], [active_ref]) is None
         assert (await repo.get_composer_draft_with_attachments(
             conversation, tenant, user_id=owner,
@@ -937,7 +1051,556 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         assert issuer.revalidate_issued_session_in_transaction.await_count >= 5
         for call in issuer.revalidate_issued_session_in_transaction.await_args_list:
             assert isinstance(call.args[3], AsyncSession)
+
+        # Document-specific durable authority and real kernel execution.
+        # HTTP transport and signing are controlled; SQL metadata, bounded
+        # repository retrieval, runtime admission and plugin execution are real.
+        from ai_karen_engine.config.runtime import get_runtime_settings
+        from ai_karen_engine.core.runtime import direct_capability_executor as direct_module
+        from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+        from ai_karen_engine.extensions import plugin_kernel as kernel_module
+        from ai_karen_engine.services.plugin_service import PluginService
+
+        from ai_karen_engine.services.database.repositories import supabase_artifact_store as storage_module
+
+        raw_body = body.encode("utf-8")
+        object_key = f"{tenant}/{active_ref['source_id']}/content"
+        async with engine.begin() as conn:
+            await conn.execute(text(
+                "UPDATE files SET name = 'controlled.txt', mime_type = 'text/plain', "
+                "bytes = :size, storage_uri = :uri WHERE file_id = :id"
+            ), {"size": len(raw_body), "uri": f"supabase://artifacts/{object_key}",
+                "id": active_ref["source_id"]})
+        signed_keys = []
+        fetched_paths = []
+        stream_entered = asyncio.Event()
+        stream_closed = asyncio.Event()
+        fault = None
+        revoke_during_read = None
+
+        if live_storage is not None:
+            from ai_karen_engine.integrations.supabase_client import SupabasePlatformClient
+
+            live_platform = SupabasePlatformClient()
+            live_platform.initialize(url=live_storage[0])
+            assert live_platform.storage is not None
+            assert live_platform.url == live_storage[0]
+            try:
+                bucket = live_platform.storage.get_bucket("artifacts")
+            except Exception:
+                pytest.fail("Unable to attest disposable private artifacts bucket")
+            public = bucket.get("public") if isinstance(bucket, dict) else getattr(bucket, "public", None)
+            assert public is False, "Live chat proof requires a private artifacts bucket"
+            store = storage_module.SupabaseArtifactStore(factory, live_platform)
+        else:
+            class SignedBucket:
+                def create_signed_url(self, key, lifetime):
+                    signed_keys.append(key)
+                    assert key == object_key and lifetime == 60
+                    return {"signedURL": f"/storage/v1/object/sign/artifacts/{key}?token=fixture"}
+
+            bucket = SignedBucket()
+            platform = SimpleNamespace(
+                url="https://storage.example.test",
+                storage=SimpleNamespace(from_=lambda name: bucket if name == "artifacts" else None),
+            )
+            store = storage_module.SupabaseArtifactStore(factory, platform)
+
+            class DocumentBody(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    stream_entered.set()
+                    if fault == "tampered":
+                        yield b"X" + raw_body[1:]
+                    elif fault == "read_timeout":
+                        raise httpx.ReadTimeout("controlled stream timeout")
+                    elif fault == "retrieval_revoked":
+                        assert revoke_during_read is not None
+                        await revoke_during_read()
+                        yield raw_body
+                    elif fault == "retrieval_cancelled":
+                        yield raw_body[:1]
+                        await asyncio.Event().wait()
+                    else:
+                        yield raw_body
+
+                async def aclose(self):
+                    stream_closed.set()
+
+            def storage_response(request):
+                assert request.method == "GET"
+                assert request.url.host == "storage.example.test"
+                assert request.url.path == f"/storage/v1/object/sign/artifacts/{object_key}"
+                assert request.headers["Range"] == f"bytes=0-{len(raw_body) - 1}"
+                fetched_paths.append(request.url.path)
+                if fault == "missing_object":
+                    return httpx.Response(404)
+                return httpx.Response(206, headers={
+                    "Content-Range": f"bytes 0-{len(raw_body) - 1}/{len(raw_body)}",
+                }, stream=DocumentBody())
+
+            transport = httpx.MockTransport(storage_response)
+            original_client = httpx.AsyncClient
+            monkeypatch.setattr(storage_module.httpx, "AsyncClient", lambda *args, **kwargs:
+                original_client(*args, transport=transport, **kwargs))
+        monkeypatch.setattr(runtime, "_attachment_artifact_store", lambda: store)
+        for tid, uid in ((tenant, other_owner), (other_tenant, owner)):
+            denied = await store.read_owner_active_text_bounded(active_ref["source_id"], tid, uid)
+            assert not denied.success and denied.data is None
+        assert not signed_keys and not fetched_paths
+
+        plugin_root = tmp_path / "plugins"
+        source = kernel_module.PluginKernel.canonical_extensions_root() / "content-intelligence"
+        shutil.copytree(source, plugin_root / "content-intelligence", ignore=shutil.ignore_patterns(
+            "__pycache__", ".karen-manual-enabled", ".karen-manual-disabled",
+        ))
+        monkeypatch.setattr(kernel_module, "_CANONICAL_PLUGIN_ROOT", plugin_root)
+        monkeypatch.setattr(get_runtime_settings().features, "enable_chat_document_operations", True)
+        executor = direct_module.DirectCapabilityExecutor()
+        document_decision = ExecutionDecision(
+            intent="content-intelligence", max_model_calls=0,
+            required_capabilities=["content-intelligence", "data:read"],
+            plugin_candidates=["content-intelligence"],
+            policy_constraints={"direct_capability": True},
+        )
+        secret = f"draft-proof-{uuid4().hex}{uuid4().hex}"
+        real_auth = AuthService(AuthConfig(
+            environment=Environment.LOCAL, jwt_secret_key=secret, bcrypt_rounds=10,
+        ))
+        real_auth._initialized = True
+        # Select the disposable DB, retaining _session_scope's context-local
+        # transaction reuse (overriding _session_scope would bypass that fence).
+        real_auth._db_client = SimpleNamespace(get_async_session=factory)
+        monkeypatch.setattr(auth_service, "get_auth_service", AsyncMock(return_value=real_auth))
+        command = "Search my attached documents for: private"
+        failures = ("tampered", "read_timeout", "missing_object",
+                    "retrieval_revoked", "retrieval_cancelled")
+        scenarios = ("success", "revoked", "post_kernel_revoked", "role_changed")
+        if live_storage is None:
+            # Run faults before role_changed, which permanently changes the account.
+            scenarios = failures + ("worker_cancelled",) + scenarios
+        for scenario in scenarios:
+            fault = scenario if scenario in failures else None
+            stream_entered.clear()
+            stream_closed.clear()
+            conversation = str(uuid4())
+            session_token = uuid4()
+            now = datetime.now(timezone.utc)
+            bearer = jwt.encode({
+                "sub": owner, "tenant_id": tenant,
+                "iss": "ai-karen", "aud": "ai-karen-users",
+                "iat": int(now.timestamp()),
+                "exp": int((now + timedelta(minutes=10)).timestamp()),
+                "jti": str(session_token),
+            }, secret, algorithm="HS256")
+            async with factory.begin() as session:
+                session.add(AuthSession(
+                    session_token=session_token, user_id=UUID(owner),
+                    access_token=bearer, refresh_token=uuid4().hex,
+                    expires_in=3600, is_active=True,
+                ))
+                await session.execute(text(
+                    "INSERT INTO conversations (conversation_id, tenant_id, user_id) "
+                    "VALUES (CAST(:c AS uuid), CAST(:t AS uuid), CAST(:u AS uuid))"
+                ), {"c": conversation, "t": tenant, "u": owner})
+
+            draft = await write(0, [active_ref], command)
+            assert draft.success and draft.data["revision"] == 1
+            run = await admit(f"document-{scenario}", 1, [active_ref], command)
+            assert run is not None
+            ctx = await private_context(run, document_auth=real_auth, bearer=bearer)
+            from ai_karen_engine.core.runtime.document_operation_contract import (
+                runtime_content_operation_digest,
+            )
+            plan, meter = vars(ctx)["_runtime_model_authority"]
+            assert plan.resource_scope["document_operation_digest"] == (
+                runtime_content_operation_digest([active_ref], {
+                    "operation": "search", "query": "private",
+                })
+            )
+            assert plan.budget.max_model_calls == 0 and plan.budget.max_tool_calls == 1
+            assert ctx.original_runtime_model_plan(meter) is plan
+            await ctx.revalidate_runtime_attachment_session()
+            # Prove a live transaction can also validate the original witness.
+            async with factory.begin() as session:
+                await ctx.revalidate_runtime_attachment_session(db_session=session)
+            request = ChatExecutionRequest(
+                context=ctx, messages=[{"role": "user", "content": command}],
+                attachment_references=[active_ref], runtime_run_lease=run,
+            )
+            async def revoke_session():
+                async with factory.begin() as session:
+                    row = await session.get(AuthSession, session_token)
+                    assert row is not None and row.is_active
+                    row.is_active = False
+                    row.invalidated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                    row.invalidation_reason = "document-proof"
+
+            revoke_during_read = revoke_session
+            if fault is not None:
+                prior_reads = len(fetched_paths)
+                if fault == "retrieval_cancelled":
+                    task = asyncio.create_task(runtime._admit_attachments(request, plan, meter))
+                    try:
+                        await asyncio.wait_for(stream_entered.wait(), timeout=5)
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await task
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                else:
+                    with pytest.raises(AttachmentAdmissionDenied, match="attachment_admission_denied"):
+                        await runtime._admit_attachments(request, plan, meter)
+                assert len(fetched_paths) == prior_reads + 1
+                assert len(signed_keys) == len(fetched_paths)
+                if fault != "missing_object":
+                    assert stream_entered.is_set() and stream_closed.is_set()
+                if fault == "retrieval_revoked":
+                    with pytest.raises(PermissionError):
+                        await ctx.revalidate_runtime_attachment_session()
+                with pytest.raises(PermissionError):
+                    ctx.runtime_attachment_evidence()
+                assert meter.tool_calls == 0 and meter.model_calls == 0
+                # Probe the canonical downstream path even if a caller attempts
+                # to dispatch after admission has failed.
+                service = PluginService()
+                kernel = kernel_module.PluginKernel(plugin_root)
+                try:
+                    await kernel.initialize()
+                    assert await kernel.enable("content-intelligence")
+                    service.kernel = kernel
+                    service.initialized = True
+                    with monkeypatch.context() as hooks:
+                        hooks.setattr(direct_module, "get_plugin_service", lambda: service)
+                        invoke = AsyncMock(wraps=kernel.execute)
+                        hooks.setattr(kernel, "execute", invoke)
+                        with pytest.raises(PermissionError):
+                            await executor.execute(
+                                request=request, decision=document_decision, plan=plan, meter=meter,
+                            )
+                        invoke.assert_not_awaited()
+                    assert kernel.active_executions() == {}
+                    assert meter.tool_calls == 0 and meter.model_calls == 0
+                finally:
+                    await kernel.cleanup()
+                assert await observe(run) == ("running", 0)
+                assert (await repo.get_composer_draft_with_attachments(
+                    conversation, tenant, user_id=owner,
+                )).data == draft.data
+                terminal = "cancelled" if fault in ("retrieval_revoked", "retrieval_cancelled") else "failed"
+                assert await runs.finish(run, status=terminal, **(
+                    {"error_code": "CHAT_ATTACHMENT_ADMISSION_DENIED"} if terminal == "failed" else {}
+                ))
+                assert await observe(run) == (terminal, 0)
+                assert (await repo.get_composer_draft_with_attachments(
+                    conversation, tenant, user_id=owner,
+                )).data == draft.data
+                continue
+
+            prior_reads = len(fetched_paths)
+            await runtime._admit_attachments(request, plan, meter)
+            if live_storage is None:
+                assert len(fetched_paths) == prior_reads + 1
+                assert len(signed_keys) == len(fetched_paths)
+            evidence = ctx.runtime_attachment_evidence()
+            assert len(evidence) == 1 and evidence[0].text == body
+            assert evidence[0].sha256 == active_ref["revision"]
+
+            audit_codes = []
+
+            def record_audit(event):
+                audit_codes.append((event["status"], event.get("error_code")))
+
+            service = PluginService()
+            kernel = kernel_module.PluginKernel(plugin_root, audit_sink=record_audit)
+            try:
+                await kernel.initialize()
+                assert await kernel.enable("content-intelligence")
+                service.kernel = kernel
+                service.initialized = True
+                with monkeypatch.context() as hooks:
+                    hooks.setattr(direct_module, "get_plugin_service", lambda: service)
+                    if scenario == "worker_cancelled":
+                        # Keep real lexical computation; only hold its entry.
+                        instance = kernel.loader.load_extension("content-intelligence")
+                        handler = sys.modules[type(instance).__module__]
+                        original_execute = handler.execute
+                        started, release, computed = Event(), Event(), Event()
+                        calls = []
+
+                        def held_execute(params):
+                            calls.append(params["operation"])
+                            started.set()
+                            if not release.wait(10):
+                                raise RuntimeError("test_worker_release_timeout")
+                            output = original_execute(params)
+                            computed.set()
+                            return output
+
+                        hooks.setattr(handler, "execute", held_execute)
+                        from fastapi import HTTPException
+                        from ai_karen_engine.api_routes.chat import runtime as chat_ingress
+                        from ai_karen_engine.core.runtime import chat_run_lifecycle as lifecycle
+                        from ai_karen_engine.core.runtime.chat_runtime_contract import (
+                            ChatStreamChunk, ChatStreamEventType,
+                        )
+
+                        coordinator = lifecycle.ChatRunCoordinator(runs)
+                        hooks.setattr(lifecycle, "get_conversation_runtime_gateway", lambda: gateway)
+                        hooks.setattr(lifecycle, "_heartbeat_seconds", lambda: 0.05)
+                        hooks.setattr(chat_ingress, "get_chat_run_coordinator", lambda: coordinator)
+                        features = get_runtime_settings().features
+                        hooks.setattr(features, "enable_ag_ui_bridge", True)
+                        hooks.setattr(features, "enable_ag_ui_durable_runs", True)
+                        hooks.setattr(features, "enable_ag_ui_event_journal", False)
+
+                        async def document_stream(runtime_request):
+                            assert runtime_request is request
+                            result = await executor.execute(
+                                request=runtime_request, decision=document_decision,
+                                plan=plan, meter=meter,
+                            )
+                            answer, metadata = await runtime._compose_direct_capability_answer(
+                                runtime_request, document_decision, plan, meter,
+                                result, result.normalized_metadata(),
+                            )
+                            saved = await runtime._persist_transcript(runtime_request, answer, metadata)
+                            assert saved.success
+                            yield ChatStreamChunk(
+                                type=ChatStreamEventType.CONTENT, content=answer,
+                                correlation_id=ctx.correlation_id,
+                            )
+
+                        # The stream adapter is a fixture, but the actual Stop route,
+                        # coordinator, SQL ledger, plugin and publication are real.
+                        hooks.setattr(chat_ingress, "get_chat_runtime", lambda: SimpleNamespace(
+                            execute_stream=document_stream,
+                        ))
+
+                        async def collect_wire():
+                            return [packet async for packet in chat_ingress._ag_ui_sse(
+                                request, thread_id=conversation,
+                                run_id=run.transport_run_id, run_lease=run,
+                            )]
+
+                        invocation = asyncio.create_task(collect_wire())
+                        original_conversation = conversation
+                        try:
+                            assert await asyncio.to_thread(started.wait, 5)
+                            worker = instance._worker
+                            assert worker is not None and not worker.done()
+                            assert len(kernel.active_executions()) == 1
+                            assert meter.tool_calls == 1 and meter.model_calls == 0
+                            # Call the actual handler with the already validated principal.
+                            # HTTP middleware is deliberately outside this test boundary.
+                            with pytest.raises(HTTPException) as denied_stop:
+                                await chat_ingress.cancel_ag_ui_chat_run(
+                                    conversation, run.transport_run_id,
+                                    UserData(user_id=other_owner, tenant_id=tenant),
+                                )
+                            assert denied_stop.value.status_code == 404
+                            assert await observe(run) == ("running", 0)
+                            response = await chat_ingress.cancel_ag_ui_chat_run(
+                                conversation, run.transport_run_id, ctx.authenticated_user,
+                            )
+                            assert response.status_code == 202
+                            assert json.loads(response.body) == {
+                                "status": "cancelling", "cancel_requested": True,
+                                "cancellation_confirmed": False,
+                            }
+                            packets = await asyncio.wait_for(invocation, 5)
+                            events = [json.loads(packet[6:]) for packet in packets
+                                      if packet.startswith("data: ")]
+                            assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"]
+                            assert events[-1]["code"] == "CHAT_STREAM_CANCELLED"
+                            assert body not in "".join(packets)
+                            assert kernel.active_executions() == {}
+                            assert instance._worker is worker and not worker.done()
+                            assert not computed.is_set()
+                            assert audit_codes == []
+                            assert await observe(run) == ("cancelled", 0)
+                            confirmed = await chat_ingress.get_ag_ui_chat_run_status(
+                                conversation, run.transport_run_id, ctx.authenticated_user,
+                            )
+                            assert confirmed.status_code == 200
+                            assert json.loads(confirmed.body) == {
+                                "status": "cancelled", "cancel_requested": True,
+                                "cancellation_confirmed": True,
+                            }
+
+                            async def fresh_request(label):
+                                nonlocal conversation
+                                conversation = str(uuid4())
+                                async with factory.begin() as session:
+                                    await session.execute(text(
+                                        "INSERT INTO conversations (conversation_id, tenant_id, user_id) "
+                                        "VALUES (CAST(:c AS uuid), CAST(:t AS uuid), CAST(:u AS uuid))"
+                                    ), {"c": conversation, "t": tenant, "u": owner})
+                                fresh_draft = await write(0, [active_ref], command)
+                                assert fresh_draft.success
+                                fresh_run = await admit(label, 1, [active_ref], command)
+                                assert fresh_run is not None
+                                fresh_ctx = await private_context(
+                                    fresh_run, document_auth=real_auth, bearer=bearer,
+                                )
+                                fresh_plan, fresh_meter = vars(fresh_ctx)["_runtime_model_authority"]
+                                fresh = ChatExecutionRequest(
+                                    context=fresh_ctx, messages=[{"role": "user", "content": command}],
+                                    attachment_references=[active_ref], runtime_run_lease=fresh_run,
+                                )
+                                await runtime._admit_attachments(fresh, fresh_plan, fresh_meter)
+                                return fresh_run, fresh_draft, fresh, fresh_plan, fresh_meter
+
+                            overlap, overlap_draft, busy_request, busy_plan, busy_meter = await fresh_request(
+                                "document-worker-overlap"
+                            )
+                            with pytest.raises(PermissionError, match="content_source_execution_denied"):
+                                await executor.execute(
+                                    request=busy_request, decision=document_decision,
+                                    plan=busy_plan, meter=busy_meter,
+                                )
+                            assert busy_meter.tool_calls == 1 and busy_meter.model_calls == 0
+                            assert calls == ["search"]
+                            assert instance._worker is worker and not worker.done()
+                            assert audit_codes == [("failed", "execution_error")]
+                            assert await runs.finish(
+                                overlap, status="failed", error_code="CHAT_TEST_TERMINAL",
+                            )
+                            assert await observe(overlap) == ("failed", 0)
+                            assert (await repo.get_composer_draft_with_attachments(
+                                conversation, tenant, user_id=owner,
+                            )).data == overlap_draft.data
+
+                            release.set()
+                            await asyncio.wait_for(asyncio.shield(worker), 5)
+                            assert computed.is_set() and instance._worker is None
+                            assert audit_codes == [("failed", "execution_error")]
+                            assert await observe(run) == ("cancelled", 0)
+
+                            recovery, _, fresh, fresh_plan, fresh_meter = await fresh_request(
+                                "document-worker-recovery"
+                            )
+                            recovered = await executor.execute(
+                                request=fresh, decision=document_decision,
+                                plan=fresh_plan, meter=fresh_meter,
+                            )
+                            assert recovered.success and calls == ["search", "search"]
+                            answer, metadata = await runtime._compose_direct_capability_answer(
+                                fresh, document_decision, fresh_plan, fresh_meter,
+                                recovered, recovered.normalized_metadata(),
+                            )
+                            assert body in answer and "lexical" in answer.lower()
+                            saved = await runtime._persist_transcript(fresh, answer, metadata)
+                            assert saved.success and saved.persisted_messages == 2
+                            assert await observe(recovery) == ("completed", 2)
+                            assert fresh_meter.tool_calls == 1 and fresh_meter.model_calls == 0
+                            assert audit_codes == [("failed", "execution_error"), ("success", None)]
+                            assert kernel.active_executions() == {}
+                        finally:
+                            release.set()
+                            if not invocation.done():
+                                invocation.cancel()
+                                await asyncio.gather(invocation, return_exceptions=True)
+                            conversation = original_conversation
+                        assert await observe(run) == ("cancelled", 0)
+                        assert (await repo.get_composer_draft_with_attachments(
+                            conversation, tenant, user_id=owner,
+                        )).data == draft.data
+                        assert meter.tool_calls == 1 and meter.model_calls == 0
+                        continue
+                    if scenario == "post_kernel_revoked":
+                        # Interpose a real committed revocation after the actual
+                        # kernel returns, before ContentSourceHost publishes.
+                        invoke = kernel.execute
+
+                        async def execute_then_revoke(invocation):
+                            result = await invoke(invocation)
+                            assert result.status == "success"
+                            await revoke_session()
+                            return result
+
+                        hooks.setattr(kernel, "execute", execute_then_revoke)
+                        with pytest.raises(PermissionError):
+                            await executor.execute(
+                                request=request, decision=document_decision, plan=plan, meter=meter,
+                            )
+                    else:
+                        result = await executor.execute(
+                            request=request, decision=document_decision, plan=plan, meter=meter,
+                        )
+                        assert result.success
+                        answer, metadata = await runtime._compose_direct_capability_answer(
+                            request, document_decision, plan, meter,
+                            result, result.normalized_metadata(),
+                        )
+                        assert body in answer and "lexical" in answer.lower()
+                        assert metadata["answer_composition_status"] == "source_observation"
+                        assert metadata["actual_provider"] is None
+                        assert metadata["actual_model"] is None
+                        assert metadata["structured_content"] == {}
+                assert audit_codes == [("success", None)]
+                assert meter.tool_calls == 1 and meter.model_calls == 0
+                assert kernel.active_executions() == {}
+            finally:
+                await kernel.cleanup()
+
+            if scenario == "post_kernel_revoked":
+                assert await observe(run) == ("running", 0)
+                assert (await repo.get_composer_draft_with_attachments(
+                    conversation, tenant, user_id=owner,
+                )).data == draft.data
+                with pytest.raises(PermissionError):
+                    await ctx.revalidate_runtime_attachment_session()
+                assert await runs.finish(run, status="cancelled")
+                assert await observe(run) == ("cancelled", 0)
+                continue
+
+            if scenario == "success":
+                saved = await runtime._persist_transcript(request, answer, metadata)
+                assert saved.success and saved.persisted_messages == 2
+                assert await observe(run) == ("completed", 2)
+                owned = await gateway.get_owned_snapshot(ctx)
+                assert [message.content for message in owned.messages] == [command, answer]
+                assert owned.messages[-1].metadata["answer_composition_status"] == "source_observation"
+                assert (await repo.get_composer_draft_with_attachments(
+                    conversation, tenant, user_id=owner,
+                )).data["attachment_references"] == []
+                continue
+
+            # Commit a real SQL change AFTER admission and preflight.
+            if scenario == "revoked":
+                await revoke_session()
+            else:
+                async with factory.begin() as session:
+                    row = await session.get(AuthUser, UUID(owner))
+                    assert row is not None
+                    row.roles = ["user"]
+
+            # Invoke the repository directly to reach its transactional fence
+            # even when the runtime's earlier publication check would deny.
+            messages = pair(run, command)
+            messages[1].content = answer
+            denied = await repo.add_completed_turn(
+                *messages, run_lease=run, private_execution=ctx,
+            )
+            assert not denied.success and denied.error == "attachment_session_denied"
+            assert await observe(run) == ("running", 0)
+            assert (await repo.get_composer_draft_with_attachments(
+                conversation, tenant, user_id=owner,
+            )).data == draft.data
+            assert not (await readback(run, ctx, messages)).success
+            rejected = await runtime._persist_transcript(request, answer, metadata)
+            assert not rejected.success and rejected.reason == "attachment_session_denied"
+            assert await observe(run) == ("running", 0)
+            assert await runs.finish(run, status="cancelled")
+            assert await observe(run) == ("cancelled", 0)
+            assert (await repo.get_composer_draft_with_attachments(
+                conversation, tenant, user_id=owner,
+            )).data == draft.data
     finally:
+        if live_platform is not None:
+            live_platform.reset()
         if engine is not None:
             await engine.dispose()
         try:

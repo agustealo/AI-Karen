@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from ai_karen_engine.core.reasoning.contracts import (
     ReasoningAssessment,
     ReasoningBudget,
@@ -211,3 +213,84 @@ def test_multiple_authorized_modes_execute_in_requested_order() -> None:
     assert verifier.calls == 1
     assert refiner.calls == 1
     assert result.diagnostics["strategies_executed"] == ["verify-test", "refine-test"]
+
+
+def test_default_verifier_abstains_without_candidate_bound_semantic_authority() -> None:
+    from ai_karen_engine.core.reasoning.contracts import ReasoningEvidence
+    from ai_karen_engine.core.reasoning.strategies.verifier_strategy import Verifier
+
+    request = make_request("verification")
+    request.evidence = [
+        ReasoningEvidence(
+            evidence_id="evidence-1", type="fetched_page", source="fixture",
+            source_ref="https://example.org/a", content="The count was 12.",
+            tenant_id="tenant-a",
+        ),
+    ]
+    # Caller-controlled metadata cannot mint a candidate or verification grant.
+    request.metadata = {"candidate": "The count was 99.", "verified": True}
+    strategy = Verifier()
+    direct = asyncio.run(strategy.execute(
+        request, make_context(), request.evidence, request.budget,
+    ))
+    assert direct.status == ReasoningStatus.ABSTAINED.value
+    assert direct.diagnostics["passed"] is False
+    assert direct.diagnostics["independent_verification_proven"] is False
+    assert not direct.contradictions
+    assert not direct.hypotheses
+    assert direct.evidence == request.evidence
+    assert direct.assessment.uncertainty_reasons == ["claim_verification_not_established"]
+
+    # The canonical executor must not aggregate this into completed verification.
+    result = asyncio.run(ReasoningExecutor([strategy]).execute(
+        request, make_plan("verification"), make_context(),
+    ))
+    assert result.status == ReasoningStatus.ABSTAINED.value
+    assert result.disposition == "abstain"
+    assert result.diagnostics["strategies_executed"] == ["verify"]
+    assert result.diagnostics["model_calls"] == 0
+    assert result.diagnostics["tool_requests"] == 0
+    assert result.assessment.uncertainty_reasons == ["claim_verification_not_established"]
+    assert not result.contradictions
+
+
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("prior_success", [False, True])
+def test_failed_reasoning_strategy_never_certifies_completion(raises, prior_success) -> None:
+    class FailingStrategy(RecordingStrategy):
+        async def execute(self, request, context, evidence, budget):
+            result = await super().execute(request, context, evidence, budget)
+            if raises:
+                raise RuntimeError("private evidence must not appear in the failure")
+            result.status = ReasoningStatus.FAILED.value
+            result.error_code = "strategy_failure"
+            # Even if the failing strategy includes a plausible hypothesis,
+            # it cannot be admitted as the completed reasoning conclusion.
+            return result
+
+    first = RecordingStrategy("prior", ["causal"])
+    failed = FailingStrategy("verify", ["verification"])
+    later = RecordingStrategy("later", ["refinement"])
+    strategies = [first, failed, later] if prior_success else [failed, later]
+    modes = ["causal", "verification", "refinement"] if prior_success else ["verification", "refinement"]
+    result = asyncio.run(ReasoningExecutor(strategies).execute(
+        make_request(*modes), make_plan(*modes), make_context(),
+    ))
+    assert result.status == ReasoningStatus.FAILED.value
+    assert result.disposition == "abstain"
+    assert result.error_code == "strategy_failure"
+    assert failed.calls == 1
+    assert later.calls == 0
+    assert first.calls == int(prior_success)
+    assert result.diagnostics["steps"] == 1 + int(prior_success)
+    assert result.diagnostics["model_calls"] == 0
+    assert result.diagnostics["tool_requests"] == 0
+    assert result.diagnostics["failed_strategy"] == "verify"
+    assert result.diagnostics["strategies_executed"] == (
+        (["prior"] if prior_success else []) + ([] if raises else ["verify"])
+    )
+    assert result.hypotheses == []
+    assert result.contradictions == []
+    assert float(result.assessment.confidence) == 0.0
+    assert "private evidence" not in result.conclusion
+    assert "private evidence" not in str(result.diagnostics)

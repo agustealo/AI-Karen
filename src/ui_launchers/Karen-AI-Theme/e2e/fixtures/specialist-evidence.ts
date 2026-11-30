@@ -104,6 +104,24 @@ export function validRuntimeRequestId(value: unknown): value is string {
 // An engine label is attribution, not independent physical locality proof.
 const localEngineIds = new Set(["lmstudio", "vllm", "sglang", "llamacpp", "tensorrt_llm", "ollama", "transformers"]);
 
+export type ApprovedLocalExecutor = Pick<ApprovedSpecialist, "provider" | "model" | "engine">;
+
+export function validApprovedLocalExecutor(approved: ApprovedLocalExecutor): boolean {
+  return [approved.provider, approved.model].every(value => bounded(value) &&
+    !["unknown", "none", "unavailable"].includes(value.toLowerCase())) &&
+    localEngineIds.has(approved.engine);
+}
+
+/** Backend attribution only; independent endpoint locality remains an operator proof. */
+export function matchesApprovedLocalExecutorReceipt(value: unknown, approved: ApprovedLocalExecutor): boolean {
+  return validApprovedLocalExecutor(approved) && record(value) &&
+    validRuntimeRequestId(value.runtime_request_id) &&
+    value.actual_provider === approved.provider && value.actual_model === approved.model &&
+    value.runtime_engine === approved.engine &&
+    (value.degraded_mode === undefined || value.degraded_mode === false) &&
+    (value.fallback_level === undefined || value.fallback_level === null || value.fallback_level === 0);
+}
+
 export function validApprovedSpecialist(approved: ApprovedSpecialist): boolean {
   return [approved.tenantId, approved.userId, approved.provider, approved.model, approved.agent, approved.tool]
     .every(value => bounded(value)) &&

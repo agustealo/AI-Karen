@@ -306,6 +306,36 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     expect(sdk.runAgent).toHaveBeenCalledWith({ agent: sdk.agent });
   });
 
+  it("reports preparation, invocation and saved-draft reconciliation without claiming completion", async () => {
+    sdk.revisionBoundSubmission = true;
+    let prepared!: (value: string) => void;
+    let finished!: () => void;
+    let reconciled!: () => void;
+    sdk.prepareRevision.mockImplementationOnce(() => new Promise<string>(resolve => { prepared = resolve; }));
+    sdk.runAgent.mockImplementationOnce(() => new Promise<void>(resolve => { finished = resolve; }));
+    sdk.refreshDraft.mockImplementationOnce(() => new Promise<void>(resolve => { reconciled = resolve; }));
+    const view = render(<KarenCopilotControlledChat conversationId={THREAD} />);
+    const status = () => screen.getByTestId("karen-copilot-submission-phase").textContent;
+    act(() => {
+      input().onChange("Observe the actual submission");
+      input().onSubmitMessage("Observe the actual submission");
+    });
+    expect(status()).toBe("Preparing message…");
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    await act(async () => prepared("draft-v1-7"));
+    expect(sdk.runAgent).toHaveBeenCalledTimes(1);
+    expect(status()).toBe("Waiting for response…");
+    sdk.agent.isRunning = true;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} />);
+    expect(status()).toBe("Response stream active…");
+    sdk.agent.isRunning = false;
+    await act(async () => finished());
+    expect(sdk.refreshDraft).toHaveBeenCalledTimes(1);
+    expect(status()).toBe("Checking saved draft…");
+    await act(async () => reconciled());
+    expect(screen.queryByTestId("karen-copilot-submission-phase")).toBeNull();
+  });
+
   it("allows one first-Enter submission while the draft is still pending sync", async () => {
     sdk.draftSynced = false;
     render(<KarenCopilotControlledChat conversationId={THREAD} />);
@@ -415,10 +445,63 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     expect((screen.getByRole("button", {
       name: "Restore to empty composer",
     }) as HTMLButtonElement).disabled).toBe(true);
-    act(() => input().onSubmitMessage("Newer unsent text"));
+    const writesBeforeRejectedSend = [...sdk.draftWrites];
+    act(() => {
+      input().onSubmitMessage("Newer unsent text");
+      input().onChange(""); // Native controlled SDK clear even after rejection.
+    });
+    expect(input().value).toBe("Newer unsent text");
+    expect(sdk.draftWrites).toEqual(writesBeforeRejectedSend);
     expect(sdk.agent.addMessage).toHaveBeenCalledTimes(1);
     expect(sdk.runAgent).not.toHaveBeenCalled();
     expect(screen.getByRole("alert").textContent).not.toContain("private");
+    await act(async () => { await Promise.resolve(); });
+    act(() => input().onChange(""));
+    expect(input().value).toBe("");
+    expect(sdk.draftWrites).toEqual([...writesBeforeRejectedSend, ""]);
+    expect(failedMessage.value).toBe("Original unsent message");
+  });
+
+  it.each(["conflict", "unavailable"] as const)("preserves text after SDK rejects a send while draft state is %s", async status => {
+    sdk.draftStatus = status;
+    render(<KarenCopilotControlledChat conversationId={THREAD} />);
+    act(() => input().onChange("Unsent text must survive"));
+    const writes = [...sdk.draftWrites];
+    act(() => {
+      input().onSubmitMessage("Unsent text must survive");
+      input().onChange("");
+    });
+    expect(input().value).toBe("Unsent text must survive");
+    expect(sdk.draftWrites).toEqual(writes);
+    expect(sdk.clearDraft).not.toHaveBeenCalled();
+    expect(sdk.prepareRevision).not.toHaveBeenCalled();
+    expect(sdk.prepareAttachment).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    await act(async () => { await Promise.resolve(); });
+    act(() => input().onChange(""));
+    expect(input().value).toBe("");
+    expect(sdk.draftWrites).toEqual([...writes, ""]);
+  });
+
+  it("preserves text after Enter is rejected during an existing SDK run", async () => {
+    sdk.agent.isRunning = true;
+    render(<KarenCopilotControlledChat conversationId={THREAD} />);
+    act(() => input().onChange("Next unsent question"));
+    const writes = [...sdk.draftWrites];
+    act(() => {
+      input().onSubmitMessage("Next unsent question");
+      input().onChange("");
+    });
+    expect(input().value).toBe("Next unsent question");
+    expect(sdk.draftWrites).toEqual(writes);
+    expect(sdk.clearDraft).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.stopAgent).not.toHaveBeenCalled();
+    await act(async () => { await Promise.resolve(); });
+    act(() => input().onChange(""));
+    expect(input().value).toBe("");
   });
 
   it("provides explicit copy and accessible status for a failed native SDK submission", async () => {
@@ -530,6 +613,7 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
       .toContain("could not verify the cancellation request"));
     expect(screen.getByRole("alert").textContent).not.toContain("private");
     expect(sdk.stopAgent).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("karen-copilot-stop-request-pending")).toBeNull();
     expect(screen.queryByTestId("karen-copilot-stop-status")).toBeNull();
   });
 
@@ -553,9 +637,16 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     act(() => sdk.lifecycle?.onRunStartedEvent({ event: { threadId: THREAD, runId: "run-1" } }));
     act(() => { input().onStop(); input().onStop(); });
     expect(sdk.post).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("karen-copilot-stop-request-pending").textContent)
+      .toContain("Waiting for backend acknowledgement");
+    expect(screen.queryByTestId("karen-copilot-stop-status")).toBeNull();
+    expect(sdk.stopAgent).not.toHaveBeenCalled();
     await act(async () => finish({
       status: "cancelling", cancel_requested: true, cancellation_confirmed: false,
     }));
+    expect(screen.queryByTestId("karen-copilot-stop-request-pending")).toBeNull();
+    expect(screen.getByTestId("karen-copilot-stop-status").textContent)
+      .toContain("confirmation is still pending");
     expect(sdk.stopAgent).toHaveBeenCalledTimes(1);
   });
 

@@ -140,3 +140,65 @@ async def test_worker_rejects_unknown_dataset_scope(tmp_path):
     with pytest.raises(ValueError, match="Unknown training dataset scope"):
         await worker.run_claimed("scope-unknown", tenant_id="tenant-a")
     assert pipeline.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_held_worker_cannot_construct_or_claim_queued_job(tmp_path, monkeypatch):
+    from ai_karen_engine.config.database import DatabaseRecoveryHold
+
+    monkeypatch.setenv("KAREN_DATABASE_RECOVERY_MODE", "normal")
+    store = TrainingJobLedger(tmp_path / "jobs.sqlite3")
+    enqueue(store)
+    pipeline = PipelineStub()
+    worker = TrainingJobWorker(ledger=store, pipeline=pipeline, workbench=WorkbenchStub())
+    monkeypatch.setenv("KAREN_DATABASE_RECOVERY_MODE", "hold")
+    with pytest.raises(DatabaseRecoveryHold):
+        TrainingJobWorker(ledger=store, pipeline=pipeline, workbench=WorkbenchStub())
+    with pytest.raises(DatabaseRecoveryHold):
+        await worker.run_claimed("candidate-1", tenant_id="tenant-a")
+    with pytest.raises(DatabaseRecoveryHold):
+        store.claim("candidate-1", tenant_id="tenant-a")
+    assert store.get("candidate-1", tenant_id="tenant-a")["status"] == "QUEUED"
+    assert pipeline.calls == 0
+    assert store.next_queued(tenant_id="tenant-a") == "candidate-1"
+
+
+@pytest.mark.asyncio
+async def test_held_standalone_worker_denies_before_ledger_or_dependency_probes(monkeypatch):
+    from unittest.mock import Mock
+    from ai_karen_engine.config.database import DatabaseRecoveryHold
+    from ai_karen_engine.core.intelligence.ml.training import worker_service
+
+    ledger = Mock()
+    worker = Mock()
+    monkeypatch.setattr(worker_service, "TrainingJobLedger", ledger)
+    monkeypatch.setattr(worker_service, "TrainingJobWorker", worker)
+    monkeypatch.setenv("KAREN_DATABASE_RECOVERY_MODE", "hold")
+    with pytest.raises(DatabaseRecoveryHold):
+        await worker_service.serve(tenant_id="tenant-a")
+    ledger.assert_not_called()
+    worker.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_standalone_worker_does_not_retry_recovery_denial(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from ai_karen_engine.config.database import DatabaseRecoveryHold
+    from ai_karen_engine.core.intelligence.ml.training import worker_service
+
+    monkeypatch.setenv("KAREN_DATABASE_RECOVERY_MODE", "normal")
+    ledger = Mock()
+    ledger.next_queued.return_value = "candidate-1"
+    worker = Mock()
+    worker.run_claimed = AsyncMock(side_effect=DatabaseRecoveryHold("held"))
+    monkeypatch.setattr(worker_service, "TrainingJobLedger", lambda: ledger)
+    monkeypatch.setattr(worker_service, "TrainingJobWorker", lambda **kwargs: worker)
+    # No GPU or optional backend dependency is necessary for dispatch testing.
+    def missing(name):
+        raise ImportError(name)
+    monkeypatch.setattr(worker_service.importlib, "import_module", missing)
+    with pytest.raises(DatabaseRecoveryHold):
+        await worker_service.serve(tenant_id="tenant-a")
+    worker.run_claimed.assert_awaited_once_with("candidate-1", tenant_id="tenant-a")
+    ledger.next_queued.assert_called_once_with(tenant_id="tenant-a")
+    ledger.worker_unregister.assert_called_once()

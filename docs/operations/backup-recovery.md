@@ -162,8 +162,21 @@ an invalid empty value, through the production overlay that resets env_file.
 For hosted Render deployments set the process environment explicitly; no
 existing hosted service setting is changed by this repository contract.
 The application factory and lifespan reject startup before router wiring or
-service acquisition. The canonical PostgreSQL engine rejects initialization,
+service acquisition. The legacy package ASGI module also rejects held import
+and factory construction, and both existing server startup functions deny
+before service acquisition. Normal-mode legacy routes remain unchanged while
+their references and replacement contracts are audited. The canonical PostgreSQL engine rejects initialization,
 factory access and new pool checkouts. Invalid mode values also deny.
+The opt-in training worker also receives the mode through its Compose environment.
+A held worker rejects initialization and new dispatch; the SQLite job ledger
+rejects new claims, including direct callers. This does not revoke active
+training leases or cancel already executing training threads. Drain those
+workers before recovery and reconcile derived model artifacts separately.
+The extension registry and service-isolated compatibility pools reuse the
+canonical checkout listener; held construction, initialization and new
+checkouts deny even through retained engine references. Pool disposal remains
+available during hold. This does not certify every external database client
+or terminate connections that were checked out before the hold.
 The default normal preserves existing non-recovery deployments; the absence
 of a hold is not proof that a database has been safely recovered. This is not
 a live distributed kill switch: stop/drain all processes, fence credentials

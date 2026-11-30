@@ -123,7 +123,7 @@ describe("CopilotKit consumer session adapter", () => {
     });
     expect(screen.queryByRole("button", { name: "Other conversation" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Saved conversation" }));
-    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(FIRST));
+    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(FIRST, { canonicalOnly: true }));
     expect(state.createNewSession).not.toHaveBeenCalled();
     expect(state.mounts).toHaveLength(0);
   });
@@ -214,10 +214,40 @@ describe("CopilotKit consumer session adapter", () => {
     fireEvent.change(search, { target: { value: "beta" } });
     expect(screen.queryByRole("button", { name: "Project Alpha" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Research Beta" }));
-    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(SECOND));
+    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(SECOND, { canonicalOnly: true }));
     expect(screen.queryByRole("searchbox")).toBeNull();
     // No optimistic local session switch: SessionProvider decides the identity.
     expect(screen.getByTestId("owned-copilot-chat").textContent).toBe(FIRST);
+  });
+
+  it("does not claim that a local title miss exhausts conversation history", () => {
+    state.currentSession = { id: FIRST, title: "Current conversation" };
+    state.sessions = [{ id: FIRST, title: "Current conversation" }];
+    render(<KarenCopilotConsumerChat />);
+    fireEvent.click(screen.getByRole("button", { name: "Find conversations" }));
+    const search = screen.getByRole("searchbox", { name: "Find a conversation" });
+    const descriptionId = search.getAttribute("aria-describedby");
+    expect(descriptionId).toBeTruthy();
+    expect(document.getElementById(descriptionId!)?.textContent).toContain("not message contents or other history pages");
+    fireEvent.change(search, { target: { value: "older conversation" } });
+    expect(screen.getByText("No matching titles in the loaded list.")).not.toBeNull();
+    expect(state.loadSession).not.toHaveBeenCalled();
+    expect(state.createNewSession).not.toHaveBeenCalled();
+    expect(screen.getByTestId("owned-copilot-chat").textContent).toBe(FIRST);
+  });
+
+  it("discloses the same search limitation in recovery without an active conversation", () => {
+    state.sessions = [{ id: FIRST, title: "Saved conversation" }];
+    render(<KarenCopilotConsumerChat />);
+    const search = screen.getByRole("searchbox", { name: "Recover an existing conversation" });
+    const descriptionId = search.getAttribute("aria-describedby");
+    expect(descriptionId).toBeTruthy();
+    expect(document.getElementById(descriptionId!)?.textContent).toContain("not message contents or other history pages");
+    fireEvent.change(search, { target: { value: "older conversation" } });
+    expect(screen.getByText("No matching titles in the loaded list.")).not.toBeNull();
+    expect(state.loadSession).not.toHaveBeenCalled();
+    expect(state.createNewSession).not.toHaveBeenCalled();
+    expect(state.mounts).toHaveLength(0);
   });
 
   it("keeps history open and reports an unverified session load", async () => {

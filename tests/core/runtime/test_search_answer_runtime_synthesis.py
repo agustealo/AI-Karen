@@ -182,16 +182,60 @@ async def test_untrusted_page_instructions_cannot_authorize_invented_citations()
 
 
 @pytest.mark.asyncio
-async def test_malformed_source_url_never_reaches_model_gateway():
+@pytest.mark.parametrize("url", [
+    "https://", "https://[invalid", "https://example.org:invalid/history",
+    "https://example.org:0/history", "https://user:secret@example.org/history",
+    "https://example.org/white space", "https://example.org/history\\other",
+    "https://example.org/" + "x" * 2000, 17, ["https://example.org/history"],
+])
+async def test_malformed_source_url_never_reaches_model_gateway(url):
     runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
         model_text="Unsupported"
     )
-    retrieved.sources[0]["url"] = "https://"
+    retrieved.sources[0]["url"] = url
     assert await runtime._synthesize_search_evidence(
         request, decision, plan, meter, retrieved
     ) is None
     gateway.generate.assert_not_called()
     meter.consume_model_call.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content,markdown", [
+    ({"private": "not fetched text"}, None), ([1, 2], None),
+    (True, 17), ("  ", "\t"), (" " * 1000 + "out of bound", None),
+])
+async def test_nontext_or_empty_fetched_passage_never_consumes_model_budget(content, markdown):
+    runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
+        model_text="Unsupported"
+    )
+    retrieved.sources[0].update(content=content, markdown=markdown)
+    assert await runtime._synthesize_search_evidence(request, decision, plan, meter, retrieved) is None
+    gateway.generate.assert_not_called()
+    meter.consume_model_call.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_bad_sources_do_not_contaminate_valid_grounded_prompt():
+    runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
+        model_text="Jamaica became independent in 1962 (https://example.org/history)."
+    )
+    retrieved.sources[:0] = [
+        {"url": "https://[invalid", "content": "INVALID_URL_MARKER", "evidence_level": "fetched_page"},
+        {"url": "https://user:secret@example.org/private", "content": "PRIVATE_URL_MARKER",
+         "evidence_level": "fetched_page"},
+        {"url": "https://example.org/metadata", "content": {"private": "NON_TEXT_MARKER"},
+         "evidence_level": "fetched_page"},
+    ]
+    retrieved.sources[-1]["markdown"] = retrieved.sources[-1].pop("content")
+    output = await runtime._synthesize_search_evidence(request, decision, plan, meter, retrieved)
+    assert output is not None
+    prompt = gateway.generate.await_args.args[0].messages[-1]["content"]
+    for marker in ("INVALID_URL_MARKER", "PRIVATE_URL_MARKER", "NON_TEXT_MARKER", "user:secret"):
+        assert marker not in prompt
+    assert "Jamaica became independent in 1962." in prompt
+    assert output[1]["verified_citation_receipt_v1"]["urls"] == ("https://example.org/history",)
+    meter.consume_model_call.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -340,3 +384,34 @@ def test_private_citation_receipt_never_appears_in_nonstreamed_metadata(persiste
     assert "verified_citation_receipt_v1" not in metadata.to_dict()
     assert normalized["verified_citation_receipt_v1"] is private
     assert metadata.to_dict()["transcript_persistence_status"] == persistence_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quote,accepted", [
+    ("Jamaica became independent in 1962.", True),
+    ("Jamaica became independent in 1972.", False),
+])
+async def test_grounded_synthesis_rejects_fabricated_explicit_source_quotation(quote, accepted):
+    runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
+        model_text=f'“{quote}” (https://example.org/history)'
+    )
+    output = await runtime._synthesize_search_evidence(request, decision, plan, meter, retrieved)
+    assert (output is not None) is accepted
+    if accepted:
+        assert output[1]["verified_citation_receipt_v1"]["urls"] == ("https://example.org/history",)
+    gateway.generate.assert_awaited_once()
+    meter.consume_model_call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("year,accepted", [("1962", True), ("1972", False)])
+async def test_grounded_synthesis_rejects_unsupported_terminal_number(year, accepted):
+    runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
+        model_text=f"Jamaica became independent in {year} (https://example.org/history)."
+    )
+    output = await runtime._synthesize_search_evidence(request, decision, plan, meter, retrieved)
+    assert (output is not None) is accepted
+    if accepted:
+        assert output[1]["verified_citation_receipt_v1"]["urls"] == ("https://example.org/history",)
+    gateway.generate.assert_awaited_once()
+    meter.consume_model_call.assert_awaited_once()
