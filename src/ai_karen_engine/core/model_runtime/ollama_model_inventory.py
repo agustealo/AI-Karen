@@ -6,7 +6,9 @@ imports that concrete adapter. API projections reuse this selection policy.
 
 from __future__ import annotations
 
+import math
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING
@@ -205,5 +207,17 @@ class BoundOllamaRevisionInventory:
     fence: OllamaRevisionInventoryFence = field(repr=False)
     observations: tuple[OllamaModelRevisionObservation, ...]
 
-    def is_current(self, registry: ProviderRegistryService) -> bool:
-        return ollama_revision_inventory_fence_is_current(registry, self.fence)
+    # Monotonic process-local age; never persist or compare across restarts.
+    observed_monotonic: float = field(default_factory=time.monotonic, repr=False)
+
+    def is_current(
+        self, registry: ProviderRegistryService, *, max_age_seconds: float = 30.0,
+    ) -> bool:
+        """Check bounded freshness and original registration, not model execution."""
+        age = time.monotonic() - self.observed_monotonic
+        return (
+            math.isfinite(max_age_seconds)
+            and 0 < max_age_seconds <= 30.0
+            and 0 <= age <= max_age_seconds
+            and ollama_revision_inventory_fence_is_current(registry, self.fence)
+        )
