@@ -70,6 +70,18 @@ def parse_ollama_revision_inventory(
 
 
 
+def normalize_ollama_native_base_url(base_url: str) -> str:
+    """Resolve the configured root or compatibility API to the native API."""
+    normalized = base_url.strip().rstrip("/")
+    if not normalized:
+        return ""
+    if normalized.endswith("/v1"):
+        normalized = normalized[:-3]
+    if not normalized.endswith("/api"):
+        normalized = f"{normalized}/api"
+    return normalized
+
+
 def _get_field(option: Any, key: str) -> Any:
     if isinstance(option, Mapping):
         return option.get(key)
