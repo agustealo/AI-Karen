@@ -905,6 +905,50 @@ def test_c3d_diagnostic_reveals_only_bounded_token_limit() -> None:
     assert "original-installed-model" not in str(output)
 
 
+@pytest.mark.parametrize(
+    "assessment,expected",
+    [
+        ("supported", "supported"),
+        ("contradicted", "contradicted"),
+        ("insufficient_evidence", "insufficient_evidence"),
+        ("unavailable", "unavailable"),
+        ("private-model-output", "other"),
+        ({"private-key": "private-value"}, "unknown"),
+        (True, "unknown"),
+        (None, "unknown"),
+    ],
+)
+def test_c3d_diagnostic_distinguishes_premise_assessment_from_preflight(
+    assessment, expected,
+) -> None:
+    from scripts.ci.verification_strategy_durable_live_proof import (
+        _bounded_runtime_degradation,
+    )
+
+    observation = _bounded_runtime_degradation(
+        {
+            "degradation_reason": "premise_assessment_not_supported",
+            "premise_assessment_status": assessment,
+            "reasoning_status": "abstained",
+            "reasoning_model_calls": 0,
+            "actual_provider": None,
+            "actual_model": None,
+            "premise_assessment_candidate_sha256": "private-candidate-digest",
+            "premise_assessment_input_sha256": "private-input-digest",
+            "premise_assessment_execution": {"private-receipt": "private-data"},
+        },
+        expected_model="private-installed-model",
+    )
+    assert observation["degradation_reason"] == "premise_assessment_not_supported"
+    assert observation["premise_assessment_status"] == expected
+    assert observation["reasoning_status"] == "abstained"
+    assert observation["reasoning_model_calls"] == "zero"
+    assert observation["observed_provider"] == "missing"
+    assert observation["observed_model"] == "missing"
+    assert "private-" not in str(observation)
+    assert "premise_assessment_execution" not in observation
+
+
 def test_c3d_diagnostic_rejects_private_finish_reason() -> None:
     from scripts.ci.verification_strategy_durable_live_proof import (
         _bounded_runtime_degradation,
