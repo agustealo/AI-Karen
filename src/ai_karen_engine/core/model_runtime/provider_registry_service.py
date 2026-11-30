@@ -18,6 +18,11 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Type, Union
 
 from ai_karen_engine.core.logging import get_logger
+from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+    OllamaModelRevisionObservation,
+    normalize_ollama_native_base_url,
+    parse_ollama_revision_inventory,
+)
 from ai_karen_engine.core.model_runtime.provider_endpoint import (
     BUILTIN_PROVIDER_ENDPOINTS,
     ProviderEndpoint,
@@ -458,6 +463,50 @@ class ProviderRegistryService:
             ):
                 return None
             return registration
+
+    def observe_ollama_model_revisions(
+        self, endpoint: ProviderEndpoint,
+    ) -> tuple[OllamaModelRevisionObservation, ...]:
+        """Read shared local inventory under the existing registration fence.
+
+        Observations are not durable execution identity or qualification.
+        Credential-bearing, tenant-scoped and external destinations require
+        separate governed admission and are intentionally unsupported here.
+        """
+        from ai_karen_engine.core.model_runtime.provider_execution import (
+            ProviderExecutionError,
+            _resolve_base_url,
+            _resolved_destination_requires_external_permission,
+            read_provider_inventory_json,
+        )
+
+        if (
+            endpoint.runtime_engine is not RuntimeEngine.OLLAMA
+            or endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE
+            or endpoint.tenant_scoped is not False
+            or endpoint.api_key_env
+        ):
+            raise ProviderExecutionError("revision_inventory_not_eligible")
+        destination = _resolve_base_url(endpoint)
+        if not destination or _resolved_destination_requires_external_permission(
+            endpoint, destination,
+        ):
+            raise ProviderExecutionError("revision_inventory_not_eligible")
+        registration = self.capture_endpoint_health_registration(
+            endpoint, wire_base_url=destination,
+        )
+        if registration is None:
+            raise ProviderExecutionError("revision_inventory_registration_changed")
+        # Do not hold the registry lock during blocking network I/O.
+        payload = read_provider_inventory_json(
+            normalize_ollama_native_base_url(destination) + "/tags",
+        )
+        observations = parse_ollama_revision_inventory(payload)
+        if self.capture_endpoint_health_registration(
+            endpoint, wire_base_url=destination,
+        ) is not registration:
+            raise ProviderExecutionError("revision_inventory_registration_changed")
+        return observations
 
     def publish_endpoint_health(
         self, endpoint: ProviderEndpoint, registration: Optional[object], *,
