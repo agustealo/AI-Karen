@@ -381,10 +381,26 @@ class CortexExecutionDecider:
         # A single authorized live-data lookup cannot be replaced by an
         # incidental reasoning recommendation from Intelligence. Preserve
         # explicit workflows, human approvals, and all graph requirements.
+        # A verified research continuation may request a bounded assessment
+        # after retrieval and synthesis. This is a mode recommendation, not a
+        # graph or authorization. Preserve the caller's existing call ceiling.
+        research_assessment_requested = (
+            bool(research_continuation)
+            and analysis.get("intent") == "search.general"
+            and analysis.get("direct_capability", False)
+            and not graph_required
+            and not requires_human_gate
+            and not requires_agent_delegation
+            and risk_level in {RiskLevel.LOW, RiskLevel.MEDIUM}
+            and max_model_calls >= 2
+            and max_steps >= 1
+        )
         if analysis.get("direct_capability", False) and not graph_required:
             if reasoning_modes:
                 reason_codes.append("direct_live_capability_over_incidental_reasoning")
-            reasoning_modes = []
+            reasoning_modes = ["verification"] if research_assessment_requested else []
+            if research_assessment_requested:
+                reason_codes.append("research_post_generation_assessment_requested")
 
         execution_mode = (
             RuntimeExecutionMode.GRAPH
@@ -395,7 +411,7 @@ class CortexExecutionDecider:
         topology = ExecutionTopology.DIRECT
         if requires_agent_delegation:
             topology = ExecutionTopology.MULTI_AGENT
-        elif reasoning_modes:
+        elif reasoning_modes and not research_assessment_requested:
             topology = ExecutionTopology.REASONING
         elif graph_required:
             topology = ExecutionTopology.WORKFLOW

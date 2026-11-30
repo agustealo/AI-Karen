@@ -6,9 +6,86 @@ imports that concrete adapter. API projections reuse this selection policy.
 
 from __future__ import annotations
 
+import math
+import re
+import time
 from collections.abc import Mapping, Sequence
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, TYPE_CHECKING
 
+if TYPE_CHECKING:
+    from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+
+
+# Structural ceilings for revision evidence, independent of HTTP byte limits.
+MAX_REVISION_INVENTORY_RECORDS = 4096
+MAX_REVISION_MODEL_ID_LENGTH = 512
+
+
+@dataclass(frozen=True)
+class OllamaModelRevisionObservation:
+    """Provider-reported manifest digest, not execution or qualification proof."""
+
+    model_id: str
+    manifest_sha256: str | None
+
+
+def parse_ollama_revision_inventory(
+    payload: object,
+) -> tuple[OllamaModelRevisionObservation, ...]:
+    """Fail closed on ambiguous native inventory; never infer a missing digest.
+
+    This projection is deliberately stricter than legacy name discovery.
+    Endpoint identity and executed model identity must be established separately.
+    """
+    if not isinstance(payload, Mapping) or payload.get("error") is not None:
+        raise ValueError("invalid Ollama revision inventory")
+    models = payload.get("models")
+    if not isinstance(models, list) or len(models) > MAX_REVISION_INVENTORY_RECORDS:
+        raise ValueError("invalid Ollama revision inventory")
+    observed: dict[str, str | None] = {}
+    for item in models:
+        if not isinstance(item, Mapping):
+            raise ValueError("invalid Ollama revision record")
+        name = item.get("name")
+        model = item.get("model")
+        if name is None:
+            name = model
+        if (
+            not isinstance(name, str)
+            or not name
+            or len(name) > MAX_REVISION_MODEL_ID_LENGTH
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in name)
+            or (model is not None and model != name)
+        ):
+            raise ValueError("invalid Ollama revision model identity")
+        raw = item.get("digest")
+        digest = None
+        if isinstance(raw, str) and re.fullmatch(
+            r"(?:sha256:)?[0-9a-fA-F]{64}", raw
+        ):
+            digest = raw.removeprefix("sha256:").lower()
+        if name in observed and observed[name] != digest:
+            raise ValueError("conflicting Ollama revision records")
+        observed[name] = digest
+    return tuple(
+        OllamaModelRevisionObservation(name, digest)
+        for name, digest in observed.items()
+    )
+
+
+
+def normalize_ollama_native_base_url(base_url: str) -> str:
+    """Resolve the configured root or compatibility API to the native API."""
+    normalized = base_url.strip().rstrip("/")
+    if not normalized:
+        return ""
+    if normalized.endswith("/v1"):
+        normalized = normalized[:-3]
+    if not normalized.endswith("/api"):
+        normalized = f"{normalized}/api"
+    return normalized
 
 
 def _get_field(option: Any, key: str) -> Any:
@@ -49,3 +126,98 @@ def resolve_ollama_inventory_endpoint(
     if runtime_options:
         return None
     return configured_base_url
+
+
+@dataclass(frozen=True)
+class OllamaRevisionInventoryFence:
+    """Process-local registration snapshot, not authorization or durable proof."""
+
+    endpoint: ProviderEndpoint = field(repr=False)
+    wire_base_url: str = field(repr=False)
+    inventory_url: str = field(repr=False)
+    registration: object = field(repr=False)
+
+
+def capture_ollama_revision_inventory_fence(
+    registry: ProviderRegistryService,
+    endpoint: ProviderEndpoint,
+) -> OllamaRevisionInventoryFence | None:
+    """Capture identity only; the authorized caller owns network admission."""
+    from ai_karen_engine.core.model_runtime.provider_execution import (
+        ProviderExecutionError,
+        _require_safe_provider_destination,
+        _resolve_base_url,
+        _resolved_destination_requires_external_permission,
+    )
+    from ai_karen_engine.core.model_runtime.runtime_engine import (
+        EndpointProtocol,
+        RuntimeEngine,
+    )
+
+    if (
+        endpoint.runtime_engine is not RuntimeEngine.OLLAMA
+        or endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE
+        or endpoint.tenant_scoped is not False
+        or endpoint.api_key_env
+    ):
+        return None
+    wire_url = _resolve_base_url(endpoint)
+    if (
+        not wire_url or not wire_url.endswith("/v1")
+        or _resolved_destination_requires_external_permission(endpoint, wire_url)
+    ):
+        return None
+    inventory_url = normalize_ollama_native_base_url(wire_url) + "/tags"
+    try:
+        _require_safe_provider_destination(wire_url)
+        _require_safe_provider_destination(inventory_url)
+    except ProviderExecutionError:
+        return None
+    registration = registry.capture_endpoint_health_registration(
+        endpoint, wire_base_url=wire_url,
+    )
+    if registration is None:
+        return None
+    return OllamaRevisionInventoryFence(
+        endpoint, wire_url, inventory_url, registration,
+    )
+
+
+def ollama_revision_inventory_fence_is_current(
+    registry: ProviderRegistryService,
+    fence: OllamaRevisionInventoryFence,
+) -> bool:
+    """Recheck at completion and every later use; never publish health."""
+    current = capture_ollama_revision_inventory_fence(registry, fence.endpoint)
+    return (
+        current is not None
+        and current.registration is fence.registration
+        and current.wire_base_url == fence.wire_base_url
+        and current.inventory_url == fence.inventory_url
+    )
+
+
+@dataclass(frozen=True)
+class BoundOllamaRevisionInventory:
+    """Request-local observations with their original registration provenance.
+
+    Never serialize this as durable evidence or use it to grant execution.
+    """
+
+    fence: OllamaRevisionInventoryFence = field(repr=False)
+    observations: tuple[OllamaModelRevisionObservation, ...]
+
+    # Monotonic process-local age; never persist or compare across restarts.
+    observed_monotonic: float = field(default_factory=time.monotonic, repr=False)
+
+    def is_current(
+        self, registry: ProviderRegistryService, *, max_age_seconds: float = 30.0,
+    ) -> bool:
+        """Check bounded freshness and original registration, not model execution."""
+        age = time.monotonic() - self.observed_monotonic
+        return (
+            math.isfinite(max_age_seconds)
+            and 0 < max_age_seconds <= 30.0
+            and 0 <= age <= max_age_seconds
+            and ollama_revision_inventory_fence_is_current(registry, self.fence)
+        )
