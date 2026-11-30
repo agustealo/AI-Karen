@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
     OllamaModelRevisionObservation,
+    normalize_ollama_native_base_url,
     parse_ollama_revision_inventory,
 )
 from ai_karen_engine.integrations.llm_utils import (
@@ -69,14 +70,7 @@ class OllamaProvider(LLMProviderBase):
         Inference can use Ollama's OpenAI-compatible /v1 endpoint, but
         installed-model discovery is served from the native /api/tags path.
         """
-        normalized = str(base_url or "").strip().rstrip("/")
-        if not normalized:
-            return ""
-        if normalized.endswith("/v1"):
-            normalized = normalized[:-3]
-        if not normalized.endswith("/api"):
-            normalized = f"{normalized}/api"
-        return normalized
+        return normalize_ollama_native_base_url(str(base_url or ""))
 
     def _require_configured(self) -> None:
         if self.initialization_error:
