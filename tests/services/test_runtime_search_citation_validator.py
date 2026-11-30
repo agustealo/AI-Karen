@@ -989,8 +989,11 @@ def test_candidate_bound_response_schema_matches_judgment_validator(fault):
         payload["label"] = "insufficient_evidence"
         payload["evidence_refs"] = []
     expected = fault in (None, "insufficient_evidence")
-    assert validator.is_valid(payload) is expected
+    # Native generation constrains shape and identities; the application
+    # validator additionally enforces label-dependent evidence requirements.
+    assert validator.is_valid(payload) is (expected or fault == "missing_evidence")
     assert (ResponseValidator.parse_premise_assessment(json.dumps(payload), binding) is not None) is expected
+    assert not {"anyOf", "allOf", "oneOf", "if", "then"}.intersection(schema)
     assert "private" not in json.dumps(schema)
     schema["properties"]["input_sha256"]["const"] = "changed"
     assert binding.to_response_schema()["properties"]["input_sha256"]["const"] == binding.input_sha256

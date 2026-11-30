@@ -173,18 +173,8 @@ class PremiseAssessmentInput:
             },
             "required": ["schema_version", "input_sha256", "label", "evidence_refs"],
             "additionalProperties": False,
-            # Explicit alternatives avoid relying on provider support for
-            # if/then conditional grammars. The strict parser still checks
-            # every reference and requires evidence for decisive judgments.
-            "anyOf": [
-                {
-                    "properties": {
-                        "label": {"enum": ["supported", "contradicted"]},
-                        "evidence_refs": {"minItems": 1},
-                    },
-                },
-                {"properties": {"label": {"const": "insufficient_evidence"}}},
-            ],
+            # Keep the root grammar portable. Cross-field evidence requirements
+            # remain mandatory in the authoritative judgment parser.
         }
 
 
