@@ -307,3 +307,40 @@ def test_registry_revision_read_rejects_ineligible_endpoint_before_io(monkeypatc
     monkeypatch.setattr(provider_execution, "read_provider_inventory_json", forbidden)
     with pytest.raises(provider_execution.ProviderExecutionError, match="revision_inventory_"):
         registry.observe_ollama_model_revisions(endpoint)
+
+
+
+@pytest.mark.parametrize(
+    "age,max_age,expected",
+    [
+        (0.0, 30.0, True),
+        (30.0, 30.0, True),
+        (30.01, 30.0, False),
+        (-1.0, 30.0, False),
+        (2.0, 1.0, False),
+        (0.0, 0.0, False),
+        (0.0, -1.0, False),
+        (0.0, 31.0, False),
+        (0.0, float("inf"), False),
+        (0.0, float("nan"), False),
+    ],
+)
+def test_bound_revision_inventory_requires_freshness(monkeypatch, age, max_age, expected):
+    from dataclasses import replace
+
+    from ai_karen_engine.core.model_runtime import ollama_model_inventory, provider_execution
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None
+    monkeypatch.setattr(
+        provider_execution, "read_provider_inventory_json",
+        lambda url: {"models": [{"name": "example:latest", "digest": "a" * 64}]},
+    )
+    bound = registry.observe_ollama_model_revisions(endpoint)
+    bound = replace(bound, observed_monotonic=100.0)
+    monkeypatch.setattr(ollama_model_inventory.time, "monotonic", lambda: 100.0 + age)
+    assert bound.is_current(registry, max_age_seconds=max_age) is expected
+    assert not bound.is_current(ProviderRegistryService(), max_age_seconds=max_age)
