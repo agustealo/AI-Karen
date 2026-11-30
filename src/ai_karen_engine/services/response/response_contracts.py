@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from hashlib import sha256
+import json
 from typing import Any, Literal
 
 ResponsePurpose = Literal[
@@ -11,6 +13,238 @@ ResponsePurpose = Literal[
     "error_enhancement",
     "emergency_unavailable",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchPassage:
+    """Exact admitted excerpt; this is not retrieval or execution authority."""
+
+    url: str
+    content: str = field(repr=False)
+
+    @property
+    def content_sha256(self) -> str:
+        return sha256(self.content.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchProseUnit:
+    """One structurally covered block, not a semantically extracted claim."""
+
+    ordinal: int
+    text: str = field(repr=False)
+    passages: tuple[ResearchPassage, ...] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchAssessmentInput:
+    """Ephemeral candidate binding for an eventual authorized assessor.
+
+    A binding proves neither entailment nor permission to run another model.
+    The answer hash includes even headings and whitespace outside prose units.
+    """
+
+    answer_sha256: str
+    units: tuple[ResearchProseUnit, ...] = field(repr=False)
+
+    def to_assessor_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": "research_assessment_v1",
+            "answer_sha256": self.answer_sha256,
+            "units": [
+                {
+                    "ordinal": unit.ordinal,
+                    "text": unit.text,
+                    "passages": [
+                        {"url": passage.url, "content_sha256": passage.content_sha256,
+                         "content": passage.content}
+                        for passage in unit.passages
+                    ],
+                }
+                for unit in self.units
+            ],
+        }
+
+    @property
+    def input_sha256(self) -> str:
+        encoded = json.dumps(
+            self.to_assessor_payload(), sort_keys=True,
+            separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")
+        return sha256(encoded).hexdigest()
+
+
+    def to_response_schema(self) -> dict[str, Any]:
+        """Constrain provider output; the application parser remains authoritative."""
+        rows = []
+        for unit in self.units:
+            identities = tuple(dict.fromkeys(
+                (passage.url, passage.content_sha256) for passage in unit.passages
+            ))
+            references = [
+                {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "const": url},
+                        "content_sha256": {"type": "string", "const": digest},
+                    },
+                    "required": ["url", "content_sha256"],
+                    "additionalProperties": False,
+                }
+                for url, digest in identities
+            ]
+            if not references:
+                raise ValueError("missing_research_assessment_evidence")
+            rows.append({
+                "type": "object",
+                "properties": {
+                    "ordinal": {"type": "integer", "const": unit.ordinal},
+                    "label": {
+                        "type": "string",
+                        "enum": ["supported", "contradicted", "insufficient_evidence"],
+                    },
+                    "evidence_refs": {
+                        "type": "array",
+                        "items": references[0] if len(references) == 1 else {"anyOf": references},
+                        "maxItems": len(references),
+                        "uniqueItems": True,
+                    },
+                },
+                "required": ["ordinal", "label", "evidence_refs"],
+                "additionalProperties": False,
+            })
+        if not rows:
+            raise ValueError("missing_research_assessment_units")
+        return {
+            "type": "object",
+            "properties": {
+                "schema_version": {"type": "string", "const": "research_assessment_v1"},
+                "input_sha256": {"type": "string", "const": self.input_sha256},
+                "judgments": {
+                    "type": "array",
+                    "items": rows[0] if len(rows) == 1 else {"anyOf": rows},
+                    "minItems": len(rows),
+                    "maxItems": len(rows),
+                },
+            },
+            "required": ["schema_version", "input_sha256", "judgments"],
+            "additionalProperties": False,
+            # Ordered, unique unit coverage and decisive evidence requirements
+            # remain mandatory in the authoritative parser.
+        }
+
+
+ResearchAssessmentLabel = Literal["supported", "contradicted", "insufficient_evidence"]
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchUnitJudgment:
+    ordinal: int
+    label: ResearchAssessmentLabel
+    evidence_refs: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchAssessmentProposal:
+    """Schema-valid model judgment, not a verified or authorized receipt."""
+
+    input_sha256: str
+    judgments: tuple[ResearchUnitJudgment, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PremiseAssessmentInput:
+    """Bind an entire candidate to explicit user premises, not external facts.
+
+    Construction does not establish authorization or independent truth.
+    The runtime must supply premises from the authenticated request.
+    """
+
+    candidate: str = field(repr=False)
+    premises: tuple[str, ...] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.candidate) is not str or not self.candidate.strip():
+            raise ValueError("invalid_assessment_candidate")
+        if (
+            type(self.premises) is not tuple
+            or not self.premises
+            or any(type(p) is not str or not p.strip() for p in self.premises)
+        ):
+            raise ValueError("invalid_assessment_premises")
+
+    @property
+    def answer_sha256(self) -> str:
+        return sha256(self.candidate.encode("utf-8")).hexdigest()
+
+    def to_assessor_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": "premise_assessment_v1",
+            "answer_sha256": self.answer_sha256,
+            "candidate": self.candidate,
+            "premises": [
+                {"ordinal": i, "content": premise,
+                 "content_sha256": sha256(premise.encode("utf-8")).hexdigest()}
+                for i, premise in enumerate(self.premises)
+            ],
+        }
+
+    @property
+    def input_sha256(self) -> str:
+        encoded = json.dumps(
+            self.to_assessor_payload(), sort_keys=True,
+            separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")
+        return sha256(encoded).hexdigest()
+
+
+    def to_response_schema(self) -> dict[str, Any]:
+        """Constrain generation to this input; the validator remains authoritative."""
+        references = [
+            {
+                "type": "object",
+                "properties": {
+                    "ordinal": {"type": "integer", "const": ordinal},
+                    "content_sha256": {
+                        "type": "string",
+                        "const": sha256(premise.encode("utf-8")).hexdigest(),
+                    },
+                },
+                "required": ["ordinal", "content_sha256"],
+                "additionalProperties": False,
+            }
+            for ordinal, premise in enumerate(self.premises)
+        ]
+        return {
+            "type": "object",
+            "properties": {
+                "schema_version": {"type": "string", "const": "premise_assessment_v1"},
+                "input_sha256": {"type": "string", "const": self.input_sha256},
+                "label": {
+                    "type": "string",
+                    "enum": ["supported", "contradicted", "insufficient_evidence"],
+                },
+                "evidence_refs": {
+                    "type": "array",
+                    "items": references[0] if len(references) == 1 else {"anyOf": references},
+                    "maxItems": len(references),
+                    "uniqueItems": True,
+                },
+            },
+            "required": ["schema_version", "input_sha256", "label", "evidence_refs"],
+            "additionalProperties": False,
+            # Keep the root grammar portable. Cross-field evidence requirements
+            # remain mandatory in the authoritative judgment parser.
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PremiseAssessmentProposal:
+    """Exact-input-bound conditional judgment, not an execution receipt."""
+
+    input_sha256: str
+    label: ResearchAssessmentLabel
+    evidence_refs: tuple[tuple[int, str], ...]
 
 
 @dataclass(slots=True)
@@ -49,3 +283,13 @@ class ResponseContract:
     runtime_metadata: dict[str, Any] = field(default_factory=dict)
     allow_markdown: bool = True
     max_words: int | None = None
+
+    @property
+    def requires_research_paragraph_citations(self) -> bool:
+        """Structural citation coverage for a governed research continuation."""
+        return (
+            self.purpose == "tool_synthesis"
+            and self.requires_live_data
+            and self.intent == "search.general"
+            and self.subtype == "research_paper"
+        )

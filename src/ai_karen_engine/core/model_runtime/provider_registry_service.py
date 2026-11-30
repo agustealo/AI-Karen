@@ -11,6 +11,7 @@ fallback chains to ensure system resilience when providers are unavailable.
 import asyncio
 import os
 import threading
+import time
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,12 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, Set, Type, Union
 
 from ai_karen_engine.core.logging import get_logger
+from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+    BoundOllamaRevisionInventory,
+    capture_ollama_revision_inventory_fence,
+    ollama_revision_inventory_fence_is_current,
+    parse_ollama_revision_inventory,
+)
 from ai_karen_engine.core.model_runtime.provider_endpoint import (
     BUILTIN_PROVIDER_ENDPOINTS,
     ProviderEndpoint,
@@ -458,6 +465,35 @@ class ProviderRegistryService:
             ):
                 return None
             return registration
+
+    def observe_ollama_model_revisions(
+        self, endpoint: ProviderEndpoint,
+    ) -> BoundOllamaRevisionInventory:
+        """Read shared local inventory with request-local registration provenance.
+
+        Caller owns network admission. This does not certify weights, health,
+        semantic qualification, or execution permission.
+        """
+        from ai_karen_engine.core.model_runtime.provider_execution import (
+            ProviderExecutionError,
+            read_provider_inventory_json,
+        )
+
+        fence = capture_ollama_revision_inventory_fence(self, endpoint)
+        if fence is None:
+            raise ProviderExecutionError("revision_inventory_not_eligible")
+        # Never hold the registry lock during network I/O.
+        observed_monotonic = time.monotonic()
+        payload = read_provider_inventory_json(fence.inventory_url)
+        observations = parse_ollama_revision_inventory(payload)
+        if not ollama_revision_inventory_fence_is_current(self, fence):
+            raise ProviderExecutionError("revision_inventory_registration_changed")
+        bound = BoundOllamaRevisionInventory(
+            fence, observations, observed_monotonic=observed_monotonic,
+        )
+        if not bound.is_current(self):
+            raise ProviderExecutionError("revision_inventory_expired_or_changed")
+        return bound
 
     def publish_endpoint_health(
         self, endpoint: ProviderEndpoint, registration: Optional[object], *,

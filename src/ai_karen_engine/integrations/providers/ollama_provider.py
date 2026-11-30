@@ -16,6 +16,11 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Union
 from urllib.parse import urlparse
 
+from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+    OllamaModelRevisionObservation,
+    normalize_ollama_native_base_url,
+    parse_ollama_revision_inventory,
+)
 from ai_karen_engine.integrations.llm_utils import (
     GenerationFailed,
     LLMProviderBase,
@@ -65,14 +70,7 @@ class OllamaProvider(LLMProviderBase):
         Inference can use Ollama's OpenAI-compatible /v1 endpoint, but
         installed-model discovery is served from the native /api/tags path.
         """
-        normalized = str(base_url or "").strip().rstrip("/")
-        if not normalized:
-            return ""
-        if normalized.endswith("/v1"):
-            normalized = normalized[:-3]
-        if not normalized.endswith("/api"):
-            normalized = f"{normalized}/api"
-        return normalized
+        return normalize_ollama_native_base_url(str(base_url or ""))
 
     def _require_configured(self) -> None:
         if self.initialization_error:
@@ -228,9 +226,24 @@ class OllamaProvider(LLMProviderBase):
     def embed(self, text: Union[str, List[str]], **kwargs) -> List[float]:
         raise NotImplementedError("Ollama embeddings are not implemented in Karen")
 
-    def get_models(self) -> List[str]:
+    def _read_native_inventory(self) -> Any:
         self._require_configured()
-        result = self._request("/tags")
+        from ai_karen_engine.core.model_runtime.provider_execution import (
+            read_provider_inventory_json,
+        )
+
+        return read_provider_inventory_json(
+            self._endpoint("/tags"), timeout_seconds=self.timeout,
+        )
+
+    def get_model_revision_observations(
+        self,
+    ) -> tuple[OllamaModelRevisionObservation, ...]:
+        """Return observations only; caller owns destination and admission checks."""
+        return parse_ollama_revision_inventory(self._read_native_inventory())
+
+    def get_models(self) -> List[str]:
+        result = self._read_native_inventory()
         models = result.get("models") or []
         resolved: List[str] = []
         for item in models:
