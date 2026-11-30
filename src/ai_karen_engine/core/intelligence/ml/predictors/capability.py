@@ -7,7 +7,7 @@ from typing import Any
 from ai_karen_engine.core.ai_runtime.capability_registry import get_capability_registry
 from ai_karen_engine.core.ai_runtime.capability_types import CapabilityStatus
 from ai_karen_engine.core.intelligence.features import IntelligenceFeatures
-from ai_karen_engine.core.intelligence.ml.contracts import Prediction, PredictionTask
+from ai_karen_engine.core.intelligence.ml.contracts import Prediction, PredictionTask, SemanticEncoding
 from ai_karen_engine.core.intelligence.ml.predictors.base import BasePredictor
 
 logger = logging.getLogger(__name__)
@@ -55,32 +55,40 @@ class CapabilityPredictor(BasePredictor):
     ) -> dict[str, Any]:
         """Rank registered core definitions without selecting or granting actions.
 
-        Use one request-local batch: the current encoder version label is not
-        an immutable artifact revision, so do not cache cross-request vectors.
-        The existing heuristic decision path remains unchanged.
+        Only explicit internal evidence requests incur extra encoding.
+        The request observation must come from the same analysis; candidate
+        observations are compared using the reported encoder identity.
+        No cross-request cache or immutable revision claim is made here.
         """
+        if features.capability_ranking_requested is not True:
+            return {"status": "not_requested", "candidates": []}
         unavailable = {"status": "unavailable", "candidates": []}
-        if self._semantic_encoder is None or not features.text.strip():
+        if self._ml_runtime is None or not features.text.strip():
             return unavailable
         try:
+            query = SemanticEncoding(
+                vector=features.semantic_embedding or [],
+                dimensions=len(features.semantic_embedding or []),
+                model_id=features.semantic_embedding_model_id,
+                model_version=features.semantic_embedding_model_version,
+            )
+            unit_query = self._unit_vector(query)
+            if unit_query is None:
+                return unavailable
             definitions = tuple(
                 item for item in get_capability_registry().list()
                 if item.status is CapabilityStatus.ENABLED
             )
             if not definitions:
                 return unavailable
-            observations = await self._semantic_encoder.encode_batch([
-                features.text,
-                *(f"{item.name}: {item.description}" for item in definitions),
-            ])
-            if len(observations) != len(definitions) + 1:
-                return unavailable
-            query = observations[0]
-            unit_query = self._unit_vector(query)
-            if unit_query is None:
+            observations = await self._ml_runtime.encode_batch(
+                [f"{item.name}: {item.description}" for item in definitions],
+                "default",
+            )
+            if len(observations) != len(definitions):
                 return unavailable
             candidates = []
-            for definition, observation in zip(definitions, observations[1:]):
+            for definition, observation in zip(definitions, observations):
                 unit_candidate = self._unit_vector(observation)
                 if (
                     unit_candidate is None
