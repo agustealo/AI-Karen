@@ -6,6 +6,8 @@ import hashlib
 import os
 import secrets
 import shutil
+import sys
+from threading import Event
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1139,7 +1141,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
         scenarios = ("success", "revoked", "post_kernel_revoked", "role_changed")
         if live_storage is None:
             # Run faults before role_changed, which permanently changes the account.
-            scenarios = failures + scenarios
+            scenarios = failures + ("worker_cancelled",) + scenarios
         for scenario in scenarios:
             fault = scenario if scenario in failures else None
             stream_entered.clear()
@@ -1283,6 +1285,125 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 service.initialized = True
                 with monkeypatch.context() as hooks:
                     hooks.setattr(direct_module, "get_plugin_service", lambda: service)
+                    if scenario == "worker_cancelled":
+                        # Keep real lexical computation; only hold its entry.
+                        instance = kernel.loader.load_extension("content-intelligence")
+                        handler = sys.modules[type(instance).__module__]
+                        original_execute = handler.execute
+                        started, release, computed = Event(), Event(), Event()
+                        calls = []
+
+                        def held_execute(params):
+                            calls.append(params["operation"])
+                            started.set()
+                            if not release.wait(10):
+                                raise RuntimeError("test_worker_release_timeout")
+                            output = original_execute(params)
+                            computed.set()
+                            return output
+
+                        hooks.setattr(handler, "execute", held_execute)
+                        invocation = asyncio.create_task(executor.execute(
+                            request=request, decision=document_decision, plan=plan, meter=meter,
+                        ))
+                        original_conversation = conversation
+                        try:
+                            assert await asyncio.to_thread(started.wait, 5)
+                            worker = instance._worker
+                            assert worker is not None and not worker.done()
+                            assert len(kernel.active_executions()) == 1
+                            assert meter.tool_calls == 1 and meter.model_calls == 0
+                            invocation.cancel()
+                            with pytest.raises(asyncio.CancelledError):
+                                await invocation
+                            assert kernel.active_executions() == {}
+                            assert instance._worker is worker and not worker.done()
+                            assert not computed.is_set()
+                            assert audit_codes == []
+                            assert await observe(run) == ("running", 0)
+                            assert await runs.finish(run, status="cancelled")
+                            assert await observe(run) == ("cancelled", 0)
+
+                            async def fresh_request(label):
+                                nonlocal conversation
+                                conversation = str(uuid4())
+                                async with factory.begin() as session:
+                                    await session.execute(text(
+                                        "INSERT INTO conversations (conversation_id, tenant_id, user_id) "
+                                        "VALUES (CAST(:c AS uuid), CAST(:t AS uuid), CAST(:u AS uuid))"
+                                    ), {"c": conversation, "t": tenant, "u": owner})
+                                fresh_draft = await write(0, [active_ref], command)
+                                assert fresh_draft.success
+                                fresh_run = await admit(label, 1, [active_ref], command)
+                                assert fresh_run is not None
+                                fresh_ctx = await private_context(
+                                    fresh_run, document_auth=real_auth, bearer=bearer,
+                                )
+                                fresh_plan, fresh_meter = vars(fresh_ctx)["_runtime_model_authority"]
+                                fresh = ChatExecutionRequest(
+                                    context=fresh_ctx, messages=[{"role": "user", "content": command}],
+                                    attachment_references=[active_ref], runtime_run_lease=fresh_run,
+                                )
+                                await runtime._admit_attachments(fresh, fresh_plan, fresh_meter)
+                                return fresh_run, fresh_draft, fresh, fresh_plan, fresh_meter
+
+                            overlap, overlap_draft, busy_request, busy_plan, busy_meter = await fresh_request(
+                                "document-worker-overlap"
+                            )
+                            with pytest.raises(PermissionError, match="content_source_execution_denied"):
+                                await executor.execute(
+                                    request=busy_request, decision=document_decision,
+                                    plan=busy_plan, meter=busy_meter,
+                                )
+                            assert busy_meter.tool_calls == 1 and busy_meter.model_calls == 0
+                            assert calls == ["search"]
+                            assert instance._worker is worker and not worker.done()
+                            assert audit_codes == [("failed", "execution_error")]
+                            assert await runs.finish(
+                                overlap, status="failed", error_code="CHAT_TEST_TERMINAL",
+                            )
+                            assert await observe(overlap) == ("failed", 0)
+                            assert (await repo.get_composer_draft_with_attachments(
+                                conversation, tenant, user_id=owner,
+                            )).data == overlap_draft.data
+
+                            release.set()
+                            await asyncio.wait_for(asyncio.shield(worker), 5)
+                            assert computed.is_set() and instance._worker is None
+                            assert audit_codes == [("failed", "execution_error")]
+                            assert await observe(run) == ("cancelled", 0)
+
+                            recovery, _, fresh, fresh_plan, fresh_meter = await fresh_request(
+                                "document-worker-recovery"
+                            )
+                            recovered = await executor.execute(
+                                request=fresh, decision=document_decision,
+                                plan=fresh_plan, meter=fresh_meter,
+                            )
+                            assert recovered.success and calls == ["search", "search"]
+                            answer, metadata = await runtime._compose_direct_capability_answer(
+                                fresh, document_decision, fresh_plan, fresh_meter,
+                                recovered, recovered.normalized_metadata(),
+                            )
+                            assert body in answer and "lexical" in answer.lower()
+                            saved = await runtime._persist_transcript(fresh, answer, metadata)
+                            assert saved.success and saved.persisted_messages == 2
+                            assert await observe(recovery) == ("completed", 2)
+                            assert fresh_meter.tool_calls == 1 and fresh_meter.model_calls == 0
+                            assert audit_codes == [("failed", "execution_error"), ("success", None)]
+                            assert kernel.active_executions() == {}
+                        finally:
+                            release.set()
+                            if not invocation.done():
+                                invocation.cancel()
+                                await asyncio.gather(invocation, return_exceptions=True)
+                            conversation = original_conversation
+                        assert await observe(run) == ("cancelled", 0)
+                        assert (await repo.get_composer_draft_with_attachments(
+                            conversation, tenant, user_id=owner,
+                        )).data == draft.data
+                        assert meter.tool_calls == 1 and meter.model_calls == 0
+                        continue
                     if scenario == "post_kernel_revoked":
                         # Interpose a real committed revocation after the actual
                         # kernel returns, before ContentSourceHost publishes.
