@@ -771,6 +771,15 @@ def test_feedback_browser_dispatch_is_preview_only_and_explicit() -> None:
     assert 'test "$KAREN_VERCEL_ACCEPTANCE_TARGET" = "preview"' in step
     assert "--grep 'CK-FEEDBACK-01 authenticated rating persists across reload and clears'" in step
     assert "--retries=0" in step
+    assert "umask 077" in step
+    assert 'mktemp "$RUNNER_TEMP/karen-feedback-acceptance.XXXXXX"' in step
+    assert 'trap \'rm -f -- "$private_log"\' EXIT' in step
+    assert "if ! npx playwright test" in step
+    assert '>"$private_log" 2>&1; then' in step
+    assert "private diagnostics suppressed" in step
+    assert "exit 1" in step
+    assert 'cat "$private_log"' not in step
+    assert "upload-artifact" not in job
     assert job.index("python -m scripts.ci.verify_backend_target") < start
     assert job.rindex("python ../../../scripts/ci/verify_vercel_deployment.py") > end
     for secret in ("KAREN_UX_EMAIL", "KAREN_UX_PASSWORD", "VERCEL_AUTOMATION_BYPASS_SECRET"):
