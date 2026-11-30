@@ -1022,3 +1022,55 @@ def test_single_premise_schema_binds_exact_evidence():
     assert validator.is_valid(payload)
     payload["evidence_refs"][0]["ordinal"] = False
     assert not validator.is_valid(payload)
+
+
+@pytest.mark.parametrize("fault", [
+    None, "foreign_input", "foreign_version", "missing_unit",
+    "foreign_ordinal", "cross_unit_reference", "changed_digest",
+    "duplicate_reference", "extra_field", "reordered_units",
+    "duplicate_unit", "empty_support", "insufficient_evidence",
+])
+def test_research_native_schema_preserves_authoritative_judgment_gate(fault):
+    import json
+    from jsonschema import Draft202012Validator
+
+    binding, payload = _assessment_fixture()
+    schema = binding.to_response_schema()
+    Draft202012Validator.check_schema(schema)
+    rows = payload["judgments"]
+    if fault == "foreign_input":
+        payload["input_sha256"] = "0" * 64
+    elif fault == "foreign_version":
+        payload["schema_version"] = "other"
+    elif fault == "missing_unit":
+        rows.pop()
+    elif fault == "foreign_ordinal":
+        rows[0]["ordinal"] = len(rows)
+    elif fault == "cross_unit_reference":
+        rows[0]["evidence_refs"] = rows[1]["evidence_refs"]
+    elif fault == "changed_digest":
+        rows[0]["evidence_refs"][0]["content_sha256"] = "0" * 64
+    elif fault == "duplicate_reference":
+        rows[0]["evidence_refs"] *= 2
+    elif fault == "extra_field":
+        rows[0]["verified"] = True
+    elif fault == "reordered_units":
+        rows.reverse()
+    elif fault == "duplicate_unit":
+        rows[1] = rows[0]
+    elif fault in {"empty_support", "insufficient_evidence"}:
+        rows[0]["evidence_refs"] = []
+        if fault == "insufficient_evidence":
+            rows[0]["label"] = fault
+    accepted = fault in (None, "insufficient_evidence")
+    grammar_only = fault in ("reordered_units", "duplicate_unit", "empty_support")
+    assert Draft202012Validator(schema).is_valid(payload) is (accepted or grammar_only)
+    assert (ResponseValidator.parse_research_assessment(json.dumps(payload), binding) is not None) is accepted
+    assert not {"anyOf", "allOf", "oneOf", "if", "then"}.intersection(schema)
+    serialized = json.dumps(schema)
+    for unit in binding.units:
+        assert unit.text not in serialized
+        for passage in unit.passages:
+            assert passage.content not in serialized
+    schema["properties"]["input_sha256"]["const"] = "changed"
+    assert binding.to_response_schema()["properties"]["input_sha256"]["const"] == binding.input_sha256

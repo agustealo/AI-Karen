@@ -501,6 +501,8 @@ async def test_research_assessment_uses_original_issued_scope_and_budget(outcome
         if outcome != "uncharged":
             assert await meter.reserve_model_execution()
         payload = json.loads(task.messages[-1]["content"])
+        assert task.response_schema == binding.to_response_schema()
+        assert task.response_schema["properties"]["input_sha256"]["const"] == binding.input_sha256
         proposal = {
             "schema_version": payload["schema_version"],
             "input_sha256": payload["input_sha256"],

@@ -74,6 +74,66 @@ class ResearchAssessmentInput:
         return sha256(encoded).hexdigest()
 
 
+    def to_response_schema(self) -> dict[str, Any]:
+        """Constrain provider output; the application parser remains authoritative."""
+        rows = []
+        for unit in self.units:
+            identities = tuple(dict.fromkeys(
+                (passage.url, passage.content_sha256) for passage in unit.passages
+            ))
+            references = [
+                {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "const": url},
+                        "content_sha256": {"type": "string", "const": digest},
+                    },
+                    "required": ["url", "content_sha256"],
+                    "additionalProperties": False,
+                }
+                for url, digest in identities
+            ]
+            if not references:
+                raise ValueError("missing_research_assessment_evidence")
+            rows.append({
+                "type": "object",
+                "properties": {
+                    "ordinal": {"type": "integer", "const": unit.ordinal},
+                    "label": {
+                        "type": "string",
+                        "enum": ["supported", "contradicted", "insufficient_evidence"],
+                    },
+                    "evidence_refs": {
+                        "type": "array",
+                        "items": references[0] if len(references) == 1 else {"anyOf": references},
+                        "maxItems": len(references),
+                        "uniqueItems": True,
+                    },
+                },
+                "required": ["ordinal", "label", "evidence_refs"],
+                "additionalProperties": False,
+            })
+        if not rows:
+            raise ValueError("missing_research_assessment_units")
+        return {
+            "type": "object",
+            "properties": {
+                "schema_version": {"type": "string", "const": "research_assessment_v1"},
+                "input_sha256": {"type": "string", "const": self.input_sha256},
+                "judgments": {
+                    "type": "array",
+                    "items": rows[0] if len(rows) == 1 else {"anyOf": rows},
+                    "minItems": len(rows),
+                    "maxItems": len(rows),
+                },
+            },
+            "required": ["schema_version", "input_sha256", "judgments"],
+            "additionalProperties": False,
+            # Ordered, unique unit coverage and decisive evidence requirements
+            # remain mandatory in the authoritative parser.
+        }
+
+
 ResearchAssessmentLabel = Literal["supported", "contradicted", "insufficient_evidence"]
 
 
