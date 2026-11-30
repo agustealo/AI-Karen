@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import sys
 from threading import Event
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from uuid import UUID, uuid4
 import httpx
 import jwt
 import pytest
+import uvicorn
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -1141,10 +1143,10 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                     "Content-Range": f"bytes 0-{len(raw_body) - 1}/{len(raw_body)}",
                 }, stream=DocumentBody())
 
-            transport = httpx.MockTransport(storage_response)
+            storage_transport = httpx.MockTransport(storage_response)
             original_client = httpx.AsyncClient
             monkeypatch.setattr(storage_module.httpx, "AsyncClient", lambda *args, **kwargs:
-                original_client(*args, transport=transport, **kwargs))
+                original_client(*args, transport=storage_transport, **kwargs))
         monkeypatch.setattr(runtime, "_attachment_artifact_store", lambda: store)
         for tid, uid in ((tenant, other_owner), (other_tenant, owner)):
             denied = await store.read_owner_active_text_bounded(active_ref["source_id"], tid, uid)
@@ -1208,28 +1210,30 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
 
             draft = await write(0, [active_ref], command)
             assert draft.success and draft.data["revision"] == 1
-            run = await admit(f"document-{scenario}", 1, [active_ref], command)
-            assert run is not None
-            ctx = await private_context(run, document_auth=real_auth, bearer=bearer)
-            from ai_karen_engine.core.runtime.document_operation_contract import (
-                runtime_content_operation_digest,
-            )
-            plan, meter = vars(ctx)["_runtime_model_authority"]
-            assert plan.resource_scope["document_operation_digest"] == (
-                runtime_content_operation_digest([active_ref], {
-                    "operation": "search", "query": "private",
-                })
-            )
-            assert plan.budget.max_model_calls == 0 and plan.budget.max_tool_calls == 1
-            assert ctx.original_runtime_model_plan(meter) is plan
-            await ctx.revalidate_runtime_attachment_session()
-            # Prove a live transaction can also validate the original witness.
-            async with factory.begin() as session:
-                await ctx.revalidate_runtime_attachment_session(db_session=session)
-            request = ChatExecutionRequest(
-                context=ctx, messages=[{"role": "user", "content": command}],
-                attachment_references=[active_ref], runtime_run_lease=run,
-            )
+            run = ctx = plan = meter = request = None
+            if scenario != "worker_cancelled":
+                run = await admit(f"document-{scenario}", 1, [active_ref], command)
+                assert run is not None
+                ctx = await private_context(run, document_auth=real_auth, bearer=bearer)
+                from ai_karen_engine.core.runtime.document_operation_contract import (
+                    runtime_content_operation_digest,
+                )
+                plan, meter = vars(ctx)["_runtime_model_authority"]
+                assert plan.resource_scope["document_operation_digest"] == (
+                    runtime_content_operation_digest([active_ref], {
+                        "operation": "search", "query": "private",
+                    })
+                )
+                assert plan.budget.max_model_calls == 0 and plan.budget.max_tool_calls == 1
+                assert ctx.original_runtime_model_plan(meter) is plan
+                await ctx.revalidate_runtime_attachment_session()
+                # Prove a live transaction can also validate the original witness.
+                async with factory.begin() as session:
+                    await ctx.revalidate_runtime_attachment_session(db_session=session)
+                request = ChatExecutionRequest(
+                    context=ctx, messages=[{"role": "user", "content": command}],
+                    attachment_references=[active_ref], runtime_run_lease=run,
+                )
             async def revoke_session():
                 async with factory.begin() as session:
                     row = await session.get(AuthSession, session_token)
@@ -1301,14 +1305,15 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 )).data == draft.data
                 continue
 
-            prior_reads = len(fetched_paths)
-            await runtime._admit_attachments(request, plan, meter)
-            if live_storage is None:
-                assert len(fetched_paths) == prior_reads + 1
-                assert len(signed_keys) == len(fetched_paths)
-            evidence = ctx.runtime_attachment_evidence()
-            assert len(evidence) == 1 and evidence[0].text == body
-            assert evidence[0].sha256 == active_ref["revision"]
+            if scenario != "worker_cancelled":
+                prior_reads = len(fetched_paths)
+                await runtime._admit_attachments(request, plan, meter)
+                if live_storage is None:
+                    assert len(fetched_paths) == prior_reads + 1
+                    assert len(signed_keys) == len(fetched_paths)
+                evidence = ctx.runtime_attachment_evidence()
+                assert len(evidence) == 1 and evidence[0].text == body
+                assert evidence[0].sha256 == active_ref["revision"]
 
             audit_codes = []
 
@@ -1342,7 +1347,10 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             return output
 
                         hooks.setattr(handler, "execute", held_execute)
-                        from fastapi import HTTPException
+                        from fastapi import FastAPI
+                        from ai_karen_engine.auth import auth_middleware
+                        from ai_karen_engine.core.security.auth_config import auth_config
+                        from ai_karen_engine.core.runtime import conversation_runtime_gateway as gateway_module
                         from ai_karen_engine.api_routes.chat import runtime as chat_ingress
                         from ai_karen_engine.core.runtime import chat_run_lifecycle as lifecycle
 
@@ -1359,24 +1367,75 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             PersonaExecutionSnapshot,
                         )
                         full_runtime = ChatRuntime(conversation_gateway=gateway)
-                        fresh_context = await private_context(
-                            run, document_auth=real_auth, bearer=bearer, unbound=True,
-                        )
-                        request = ChatExecutionRequest(
-                            context=fresh_context, messages=[{"role": "user", "content": command}],
-                            attachment_references=[active_ref], runtime_run_lease=run,
-                        )
-                        ctx = fresh_context
-                        assert "_runtime_model_authority" not in vars(ctx)
-                        assert not ctx.has_runtime_attachment_scope()
+                        hooks.setattr(gateway_module, "get_conversation_runtime_gateway", lambda: gateway)
+                        canonical_auth = object.__new__(auth_middleware.SecureAuthMiddleware)
+                        canonical_auth.jwt_secret = secret
+                        canonical_auth.jwt_algorithm = "HS256"
+                        canonical_auth.redis_client = None
+                        hooks.setattr(auth_middleware, "get_auth_middleware", lambda: canonical_auth)
+                        hooks.setattr(auth_config, "should_bypass_auth", lambda: False)
+                        app = FastAPI()
+                        app.include_router(chat_ingress.router, prefix="/api")
+                        # Start the real server only after all test dependencies
+                        # are configured. Use a distinct client constructor so the
+                        # controlled Storage transport cannot intercept loopback traffic.
+                        listener = None
+                        server = None
+                        server_task = None
+                        client = None
+                        owner_headers = {"Authorization": f"Bearer {bearer}"}
+                        foreign_session = uuid4()
+                        foreign_bearer = jwt.encode({
+                            "sub": other_owner, "tenant_id": tenant,
+                            "iss": "ai-karen", "aud": "ai-karen-users",
+                            "iat": int(now.timestamp()),
+                            "exp": int((now + timedelta(minutes=10)).timestamp()),
+                            "jti": str(foreign_session),
+                        }, secret, algorithm="HS256")
+                        async with factory.begin() as session:
+                            session.add(AuthSession(
+                                session_token=foreign_session, user_id=UUID(other_owner),
+                                access_token=foreign_bearer, refresh_token=uuid4().hex,
+                                expires_in=3600, is_active=True,
+                            ))
+                        foreign_headers = {"Authorization": f"Bearer {foreign_bearer}"}
+                        run_id = "document-worker_cancelled"
+                        payload = {
+                            "threadId": conversation, "runId": run_id,
+                            "messages": [{
+                                "id": "draft-v2-1-" + draft_attachment_selection_digest([active_ref]),
+                                "role": "user", "content": command,
+                            }],
+                            "forwardedProps": {"attachment_references": [active_ref]},
+                        }
+                        stop_path = f"/api/chat/ag-ui/runs/{conversation}/{run_id}/cancel"
+                        status_path = f"/api/chat/ag-ui/runs/{conversation}/{run_id}/status"
                         policy = RuntimePolicyEnforcer()
 
+                        retry_run_id = "document-worker-recovery"
+                        retry_requests = []
+
                         async def controlled_cortex(runtime_request):
-                            assert runtime_request is request
+                            nonlocal request, ctx, run
+                            lease = runtime_request.runtime_run_lease
+                            assert lease is not None
+                            if lease.transport_run_id == run_id:
+                                request = runtime_request
+                                ctx = request.context
+                                run = lease
+                            else:
+                                assert lease.transport_run_id == retry_run_id
+                                retry_requests.append(runtime_request)
+                            policy_context = runtime_request.context
+                            assert lease.conversation_id == original_conversation
+                            assert policy_context.user_id == owner and policy_context.tenant_id == tenant
+                            assert policy_context.roles == ["admin"] and policy_context.permissions == []
+                            assert "_runtime_model_authority" not in vars(policy_context)
+                            assert not policy_context.has_runtime_attachment_scope()
                             issued = await policy.evaluate(PolicyEvaluationRequest(
-                                user_id=ctx.user_id, tenant_id=ctx.tenant_id,
-                                session_id=ctx.session_id, correlation_id=ctx.correlation_id,
-                                roles=list(ctx.roles), permissions=list(ctx.permissions),
+                                user_id=policy_context.user_id, tenant_id=policy_context.tenant_id,
+                                session_id=policy_context.session_id, correlation_id=policy_context.correlation_id,
+                                roles=list(policy_context.roles), permissions=list(policy_context.permissions),
                                 action="content-intelligence", max_model_calls=0,
                                 requested_capabilities=["content-intelligence", "data:read"],
                                 attachment_references=runtime_request.attachment_references,
@@ -1384,7 +1443,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                                 execution_topology={"plugin_candidates": ["content-intelligence"]},
                             ))
                             assert issued.allowed
-                            policy.bind_chat_model_policy(context=ctx, decision=issued)
+                            policy.bind_chat_model_policy(context=policy_context, decision=issued)
                             return ExecutionDecision(
                                 intent="content-intelligence",
                                 policy_decision_id=issued.decision_id,
@@ -1401,7 +1460,8 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
 
                         async def frozen_persona(runtime_request):
                             snapshot = PersonaExecutionSnapshot(
-                                user_id=ctx.user_id, tenant_id=ctx.tenant_id, status="none",
+                                user_id=runtime_request.context.user_id,
+                                tenant_id=runtime_request.context.tenant_id, status="none",
                             )
                             runtime_request.persona_snapshot = snapshot
                             return snapshot
@@ -1420,16 +1480,89 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                         hooks.setattr(chat_ingress, "get_chat_runtime", lambda: full_runtime)
                         prior_runtime_reads = len(fetched_paths)
 
-                        async def collect_wire():
-                            return [packet async for packet in chat_ingress._ag_ui_sse(
-                                request, thread_id=conversation,
-                                run_id=run.transport_run_id, run_lease=run,
-                            )]
+                        wire_started = asyncio.Event()
 
-                        invocation = asyncio.create_task(collect_wire())
+                        async def collect_wire(wire_payload=payload):
+                            packets = []
+                            async with client.stream(
+                                "POST", "/api/chat/ag-ui", headers=owner_headers, json=wire_payload,
+                            ) as response:
+                                assert response.status_code == 200
+                                assert response.headers["content-type"].startswith("text/event-stream")
+                                async for line in response.aiter_lines():
+                                    packets.append(line)
+                                    if line.startswith("data: "):
+                                        event = json.loads(line[6:])
+                                        if event.get("type") == "RUN_STARTED":
+                                            assert event["runId"] == wire_payload["runId"]
+                                            assert event["threadId"] == original_conversation
+                                            wire_started.set()
+                            return packets
+
+                        invocation = None
                         original_conversation = conversation
                         try:
-                            assert await asyncio.to_thread(started.wait, 5)
+                            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            listener.bind(("127.0.0.1", 0))
+                            listener.listen(16)
+                            listener.setblocking(False)
+                            port = listener.getsockname()[1]
+                            server = uvicorn.Server(uvicorn.Config(
+                                app, log_level="error", lifespan="off", access_log=False,
+                            ))
+                            server_task = asyncio.create_task(server.serve(sockets=[listener]))
+                            for _ in range(300):
+                                if server.started:
+                                    break
+                                if server_task.done():
+                                    await server_task
+                                    raise AssertionError("Uvicorn failed to start")
+                                await asyncio.sleep(0.025)
+                            assert server.started
+                            client = original_client(
+                                base_url=f"http://127.0.0.1:{port}",
+                                timeout=httpx.Timeout(8.0, connect=3.0), trust_env=False,
+                            )
+                            # Denials must happen before runtime or durable admission.
+                            anonymous = await client.post("/api/chat/ag-ui", json=payload)
+                            assert anonymous.status_code == 401
+                            foreign = await client.post("/api/chat/ag-ui", headers=foreign_headers, json=payload)
+                            assert foreign.status_code == 404
+                            assert await count_runs(run_id) == 0
+                            assert calls == [] and request is None
+                            invocation = asyncio.create_task(collect_wire())
+                            worker_started = asyncio.create_task(asyncio.to_thread(started.wait, 5))
+                            try:
+                                done, _ = await asyncio.wait(
+                                    {invocation, worker_started},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if invocation in done:
+                                    packets = invocation.result()
+                                    events = [json.loads(packet[6:]) for packet in packets
+                                              if packet.startswith("data: ")]
+                                    # Only event types and allowlisted error codes, never document
+                                    # content, credentials or arbitrary runtime error strings.
+                                    codes = [
+                                        event.get("code") for event in events
+                                        if event.get("code") in {
+                                            "CHAT_ATTACHMENT_ADMISSION_DENIED",
+                                            "CHAT_STREAM_ERROR", "CHAT_STREAM_CANCELLED",
+                                        }
+                                    ]
+                                    pytest.fail(
+                                        f"HTTP execution ended before worker entry; "
+                                        f"events={[event.get('type') for event in events]}, "
+                                        f"codes={codes}, storage_reads={len(fetched_paths) - prior_runtime_reads}"
+                                    )
+                                assert worker_started.result(), "Lexical worker did not start"
+                            finally:
+                                if not worker_started.done():
+                                    worker_started.cancel()
+                                    await asyncio.gather(worker_started, return_exceptions=True)
+                            await asyncio.wait_for(wire_started.wait(), timeout=5)
+                            assert not invocation.done()
                             worker = instance._worker
                             assert worker is not None and not worker.done()
                             assert len(kernel.active_executions()) == 1
@@ -1438,20 +1571,13 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             assert len(fetched_paths) == prior_runtime_reads + 1
                             assert ctx.runtime_attachment_evidence()[0].text == body
                             assert meter.tool_calls == 1 and meter.model_calls == 0
-                            # Call the actual handler with the already validated principal.
-                            # HTTP middleware is deliberately outside this test boundary.
-                            with pytest.raises(HTTPException) as denied_stop:
-                                await chat_ingress.cancel_ag_ui_chat_run(
-                                    conversation, run.transport_run_id,
-                                    UserData(user_id=other_owner, tenant_id=tenant),
-                                )
-                            assert denied_stop.value.status_code == 404
+                            assert (await client.post(stop_path)).status_code == 401
+                            assert (await client.post(stop_path, headers=foreign_headers)).status_code == 404
+                            assert (await client.get(status_path, headers=foreign_headers)).status_code == 404
                             assert await observe(run) == ("running", 0)
-                            response = await chat_ingress.cancel_ag_ui_chat_run(
-                                conversation, run.transport_run_id, ctx.authenticated_user,
-                            )
+                            response = await client.post(stop_path, headers=owner_headers)
                             assert response.status_code == 202
-                            assert json.loads(response.body) == {
+                            assert response.json() == {
                                 "status": "cancelling", "cancel_requested": True,
                                 "cancellation_confirmed": False,
                             }
@@ -1470,11 +1596,9 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             assert not computed.is_set()
                             assert audit_codes == []
                             assert await observe(run) == ("cancelled", 0)
-                            confirmed = await chat_ingress.get_ag_ui_chat_run_status(
-                                conversation, run.transport_run_id, ctx.authenticated_user,
-                            )
+                            confirmed = await client.get(status_path, headers=owner_headers)
                             assert confirmed.status_code == 200
-                            assert json.loads(confirmed.body) == {
+                            assert confirmed.json() == {
                                 "status": "cancelled", "cancel_requested": True,
                                 "cancellation_confirmed": True,
                             }
@@ -1528,35 +1652,144 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             assert audit_codes == [("failed", "execution_error")]
                             assert await observe(run) == ("cancelled", 0)
 
-                            recovery, _, fresh, fresh_plan, fresh_meter = await fresh_request(
-                                "document-worker-recovery"
+                            conversation = original_conversation
+                            assert (await repo.get_composer_draft_with_attachments(
+                                conversation, tenant, user_id=owner,
+                            )).data == draft.data
+                            retry_path = (
+                                f"/api/chat/ag-ui/draft-retry/{conversation}/{run.submission_id}"
                             )
-                            recovered = await executor.execute(
-                                request=fresh, decision=document_decision,
-                                plan=fresh_plan, meter=fresh_meter,
-                            )
-                            assert recovered.success and calls == ["search", "search"]
-                            answer, metadata = await runtime._compose_direct_capability_answer(
-                                fresh, document_decision, fresh_plan, fresh_meter,
-                                recovered, recovered.normalized_metadata(),
-                            )
-                            assert body in answer and "lexical" in answer.lower()
-                            saved = await runtime._persist_transcript(fresh, answer, metadata)
-                            assert saved.success and saved.persisted_messages == 2
-                            assert await observe(recovery) == ("completed", 2)
+                            retry_body = {
+                                "submitted_text": command, "attachment_references": [active_ref],
+                            }
+                            assert (await client.get(retry_path)).status_code == 401
+                            assert (await client.get(retry_path, headers=foreign_headers)).status_code == 404
+                            assert (await client.post(
+                                retry_path, headers=foreign_headers, json=retry_body,
+                            )).status_code == 404
+                            eligible = await client.get(retry_path, headers=owner_headers)
+                            assert eligible.status_code == 200
+                            assert eligible.json() == {
+                                "submission_id": run.submission_id, "eligible": True,
+                                "prepared_revision": None, "prepared_current": False,
+                            }
+                            assert (await client.post(
+                                retry_path, headers=owner_headers,
+                                json={**retry_body, "submitted_text": command + " changed"},
+                            )).status_code == 409
+                            # A changed attachment selection violates the digest
+                            # embedded in the original submission identity.
+                            for altered_refs in ([], [{**active_ref, "revision": "0" * 64}]):
+                                rejected = await client.post(
+                                    retry_path, headers=owner_headers,
+                                    json={**retry_body, "attachment_references": altered_refs},
+                                )
+                                assert rejected.status_code == 422
+                                assert rejected.json() == {"detail": "Invalid draft retry request"}
+                            assert (await repo.get_composer_draft_with_attachments(
+                                conversation, tenant, user_id=owner,
+                            )).data == draft.data
+                            preparations = await asyncio.gather(*(
+                                client.post(retry_path, headers=owner_headers, json=retry_body)
+                                for _ in range(2)
+                            ))
+                            assert sorted(item.status_code for item in preparations) == [200, 409]
+                            assert next(item for item in preparations if item.status_code == 200).json() == {
+                                "submission_id": run.submission_id, "revision": 2,
+                            }
+                            assert (await repo.get_composer_draft_with_attachments(
+                                conversation, tenant, user_id=owner,
+                            )).data == {**draft.data, "revision": 2}
+                            prepared = await client.get(retry_path, headers=owner_headers)
+                            assert prepared.status_code == 200
+                            assert prepared.json() == {
+                                "submission_id": run.submission_id, "eligible": False,
+                                "prepared_revision": 2, "prepared_current": True,
+                            }
+                            assert await observe(run) == ("cancelled", 0)
+                            assert await count_runs(retry_run_id) == 0 and retry_requests == []
+                            assert calls == ["search"]
+                            retry_payload = {
+                                **payload, "runId": retry_run_id,
+                                "messages": [{
+                                    **payload["messages"][0],
+                                    "id": "draft-v2-2-" + draft_attachment_selection_digest([active_ref]),
+                                }],
+                            }
+                            before_retry_reads = len(fetched_paths)
+                            retry_packets = await asyncio.wait_for(collect_wire(retry_payload), 8)
+                            retry_events = [json.loads(packet[6:]) for packet in retry_packets
+                                            if packet.startswith("data: ")]
+                            assert retry_events[0]["type"] == "RUN_STARTED"
+                            assert retry_events[-1]["type"] == "RUN_FINISHED"
+                            assert not any(event["type"] == "RUN_ERROR" for event in retry_events)
+                            assert len(retry_requests) == 1 and calls == ["search", "search"]
+                            fresh = retry_requests[0]
+                            recovery = fresh.runtime_run_lease
+                            assert recovery.execution_id != run.execution_id
+                            assert recovery.request_id != run.request_id
+                            assert recovery.conversation_id == run.conversation_id
+                            assert len(fetched_paths) == before_retry_reads + 1
+                            fresh_plan, fresh_meter = vars(fresh.context)["_runtime_model_authority"]
+                            assert fresh.context.original_runtime_model_plan(fresh_meter) is fresh_plan
                             assert fresh_meter.tool_calls == 1 and fresh_meter.model_calls == 0
+                            assert await observe(recovery) == ("completed", 2)
+                            owned = await gateway.get_owned_snapshot(fresh.context)
+                            assert len(owned.messages) == 2
+                            assert owned.messages[0].content == command
+                            answer = owned.messages[1].content
+                            assert body in answer and "lexical" in answer.lower()
+                            assert owned.messages[1].metadata["answer_composition_status"] == "source_observation"
+                            assert "".join(event.get("delta", "") for event in retry_events
+                                           if event["type"] == "TEXT_MESSAGE_CONTENT") == answer
+                            assert (await repo.get_composer_draft_with_attachments(
+                                conversation, tenant, user_id=owner,
+                            )).data == {"text": "", "revision": 3, "attachment_references": []}
+                            replay = await client.post(
+                                "/api/chat/ag-ui", headers=owner_headers, json=retry_payload,
+                            )
+                            assert replay.status_code == 409
+                            replay_new_run = await client.post(
+                                "/api/chat/ag-ui", headers=owner_headers,
+                                json={**retry_payload, "runId": "document-worker-replay"},
+                            )
+                            assert replay_new_run.status_code == 409
+                            assert await count_runs("document-worker-replay") == 0
+                            assert await count_runs(retry_run_id) == 1
+                            assert len(retry_requests) == 1 and calls == ["search", "search"]
+                            assert len(fetched_paths) == before_retry_reads + 1
+                            assert await observe(recovery) == ("completed", 2)
+                            assert await observe(run) == ("cancelled", 0)
                             assert audit_codes == [("failed", "execution_error"), ("success", None)]
                             assert kernel.active_executions() == {}
+                            forbidden_provider.assert_not_awaited()
                         finally:
                             release.set()
-                            if not invocation.done():
+                            if invocation is not None and not invocation.done():
                                 invocation.cancel()
                                 await asyncio.gather(invocation, return_exceptions=True)
-                            conversation = original_conversation
+                            try:
+                                if client is not None:
+                                    await client.aclose()
+                            finally:
+                                try:
+                                    if server is not None:
+                                        server.should_exit = True
+                                    if server_task is not None:
+                                        try:
+                                            await asyncio.wait_for(server_task, timeout=10)
+                                        finally:
+                                            if not server_task.done():
+                                                server_task.cancel()
+                                                await asyncio.gather(server_task, return_exceptions=True)
+                                finally:
+                                    if listener is not None:
+                                        listener.close()
+                                    conversation = original_conversation
                         assert await observe(run) == ("cancelled", 0)
                         assert (await repo.get_composer_draft_with_attachments(
                             conversation, tenant, user_id=owner,
-                        )).data == draft.data
+                        )).data == {"text": "", "revision": 3, "attachment_references": []}
                         assert meter.tool_calls == 1 and meter.model_calls == 0
                         continue
                     if scenario == "post_kernel_revoked":
