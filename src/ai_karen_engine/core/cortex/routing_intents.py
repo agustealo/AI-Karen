@@ -211,17 +211,17 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
     "timer.manage": {
         # Timer commands require a durable scheduler receipt. In-memory alarm
         # definitions and generated prose are not execution evidence.
-        "triggers": ["start timer", "set a timer", "timer running", "show timer", "timer reminder"],
+        "triggers": ["start timer", "set a timer", "timer running", "show timer", "timer reminder", "stopwatch", "stop clock", "countdown"],
         "patterns": [
-            r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:(?:me\s+)?a\s+)?(?:\d+\s*(?:second|minute|hour|sec|min|hr)s?\s+)?timer(?:\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?)?[?!.]*$",
-            r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:me\s+)?(?:a\s+)?timer\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?[?!.]*$",
-            r"^(?:please\s+)?(?:show|display|open|hide|stop|pause|resume|cancel|restart|reset)\s+(?:(?:me\s+)?(?:the|my|a|live)\s+)?(?:live\s+)?timer[?!.]*$",
-            r"^(?:can|could|would)\s+you\s+(?:please\s+)?(?:show|display|open|hide|stop|pause|resume|cancel)\s+(?:(?:me\s+)?(?:the|my|a|live)\s+)?(?:live\s+)?timer[?!.]*$",
-            r"^(?:can|could|would)\s+you\s+not\s+(?:show|display)\s+(?:me\s+)?(?:the\s+)?(?:live\s+)?timer[?!.]*$",
-            r"^(?:is|has)\s+(?:my|the)\s+timer\s+(?:still\s+)?(?:active|running|finished|expired|started|stopped)[?!.]*$",
-            r"^(?:what(?:'s|\s+is)\s+)?(?:the\s+)?(?:status|remaining\s+time|time\s+left)\s+(?:of|on|for)\s+(?:my|the)\s+timer[?!.]*$",
+            r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:(?:me\s+)?a\s+)?(?:\d+\s*(?:second|minute|hour|sec|min|hr)s?\s+)?(?:timer|stopwatch|stop\s*clock|countdown)(?:\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?)?[?!.]*$",
+            r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:me\s+)?(?:a\s+)?(?:timer|stopwatch|stop\s*clock|countdown)\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?[?!.]*$",
+            r"^(?:please\s+)?(?:show|display|open|hide|stop|pause|resume|cancel|restart|reset)\s+(?:(?:me\s+)?(?:the|my|a|live)\s+)?(?:live\s+)?(?:timer|stopwatch|stop\s*clock|countdown)[?!.]*$",
+            r"^(?:can|could|would)\s+you\s+(?:please\s+)?(?:show|display|open|hide|stop|pause|resume|cancel)\s+(?:(?:me\s+)?(?:the|my|a|live)\s+)?(?:live\s+)?(?:timer|stopwatch|stop\s*clock|countdown)[?!.]*$",
+            r"^(?:can|could|would)\s+you\s+not\s+(?:show|display)\s+(?:me\s+)?(?:the\s+)?(?:live\s+)?(?:timer|stopwatch|stop\s*clock|countdown)[?!.]*$",
+            r"^(?:is|has)\s+(?:my|the)\s+(?:timer|stopwatch|stop\s*clock|countdown)\s+(?:still\s+)?(?:active|running|finished|expired|started|stopped)[?!.]*$",
+            r"^(?:what(?:'s|\s+is)\s+)?(?:the\s+)?(?:status|remaining\s+time|time\s+left)\s+(?:of|on|for)\s+(?:my|the)\s+(?:timer|stopwatch|stop\s*clock|countdown)[?!.]*$",
             r"^(?:i\s+)?(?:didn'?t|did\s+not|haven'?t|have\s+not)\s+(?:get|receive)\s+(?:any|the|my|a)\s+(?:timer\s+)?reminder[?!.]*$",
-            r"^(?:will|did|can)\s+(?:you|karen)\s+(?:send|notify|remind)\s+me\s+(?:when|after)\s+(?:my|the)\s+timer\s+(?:ends|finishes|expires)[?!.]*$",
+            r"^(?:will|did|can)\s+(?:you|karen)\s+(?:send|notify|remind)\s+me\s+(?:when|after)\s+(?:my|the)\s+(?:timer|countdown)\s+(?:ends|finishes|expires)[?!.]*$",
         ],
         "required_capability": "timer.schedule",
         "requires_live_data": True,
@@ -333,6 +333,7 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
             r"\bweb\s+search\b",
             r"\blook\s+(?:it\s+)?up\s+online\b",
             r"\blook\s+online\s+(?:for|at)\b",
+            r"^(?:(?:please\s+)?(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:please\s+)?research\s+(?!.*\b(?:my|our|private|internal|confidential|this\s+(?:file|document|attachment|codebase|repo))\b).{3,200}$",
             r"^(?:what(?:'s| is)|tell me|show me)\s+(?:the\s+)?(?:latest|current|recent|breaking)\s+(?:in|from|about|on|for)\s+[\w .'-]+\s+(?:news|headlines|updates?)[?!.]*$",
             r"^(?:what(?:'s| is)|tell me|show me)\s+(?:the\s+)?(?:latest|current|recent|breaking)\s+(?:news|headlines|updates?)\s+(?:in|from|about|on|for)\s+[\w .'-]+[?!.]*$",
             # Public news phrased with "of"; never export private resource targets.
