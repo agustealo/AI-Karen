@@ -1141,10 +1141,10 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                     "Content-Range": f"bytes 0-{len(raw_body) - 1}/{len(raw_body)}",
                 }, stream=DocumentBody())
 
-            transport = httpx.MockTransport(storage_response)
+            storage_transport = httpx.MockTransport(storage_response)
             original_client = httpx.AsyncClient
             monkeypatch.setattr(storage_module.httpx, "AsyncClient", lambda *args, **kwargs:
-                original_client(*args, transport=transport, **kwargs))
+                original_client(*args, transport=storage_transport, **kwargs))
         monkeypatch.setattr(runtime, "_attachment_artifact_store", lambda: store)
         for tid, uid in ((tenant, other_owner), (other_tenant, owner)):
             denied = await store.read_owner_active_text_bounded(active_ref["source_id"], tid, uid)
@@ -1208,28 +1208,30 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
 
             draft = await write(0, [active_ref], command)
             assert draft.success and draft.data["revision"] == 1
-            run = await admit(f"document-{scenario}", 1, [active_ref], command)
-            assert run is not None
-            ctx = await private_context(run, document_auth=real_auth, bearer=bearer)
-            from ai_karen_engine.core.runtime.document_operation_contract import (
-                runtime_content_operation_digest,
-            )
-            plan, meter = vars(ctx)["_runtime_model_authority"]
-            assert plan.resource_scope["document_operation_digest"] == (
-                runtime_content_operation_digest([active_ref], {
-                    "operation": "search", "query": "private",
-                })
-            )
-            assert plan.budget.max_model_calls == 0 and plan.budget.max_tool_calls == 1
-            assert ctx.original_runtime_model_plan(meter) is plan
-            await ctx.revalidate_runtime_attachment_session()
-            # Prove a live transaction can also validate the original witness.
-            async with factory.begin() as session:
-                await ctx.revalidate_runtime_attachment_session(db_session=session)
-            request = ChatExecutionRequest(
-                context=ctx, messages=[{"role": "user", "content": command}],
-                attachment_references=[active_ref], runtime_run_lease=run,
-            )
+            run = ctx = plan = meter = request = None
+            if scenario != "worker_cancelled":
+                run = await admit(f"document-{scenario}", 1, [active_ref], command)
+                assert run is not None
+                ctx = await private_context(run, document_auth=real_auth, bearer=bearer)
+                from ai_karen_engine.core.runtime.document_operation_contract import (
+                    runtime_content_operation_digest,
+                )
+                plan, meter = vars(ctx)["_runtime_model_authority"]
+                assert plan.resource_scope["document_operation_digest"] == (
+                    runtime_content_operation_digest([active_ref], {
+                        "operation": "search", "query": "private",
+                    })
+                )
+                assert plan.budget.max_model_calls == 0 and plan.budget.max_tool_calls == 1
+                assert ctx.original_runtime_model_plan(meter) is plan
+                await ctx.revalidate_runtime_attachment_session()
+                # Prove a live transaction can also validate the original witness.
+                async with factory.begin() as session:
+                    await ctx.revalidate_runtime_attachment_session(db_session=session)
+                request = ChatExecutionRequest(
+                    context=ctx, messages=[{"role": "user", "content": command}],
+                    attachment_references=[active_ref], runtime_run_lease=run,
+                )
             async def revoke_session():
                 async with factory.begin() as session:
                     row = await session.get(AuthSession, session_token)
@@ -1301,14 +1303,15 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 )).data == draft.data
                 continue
 
-            prior_reads = len(fetched_paths)
-            await runtime._admit_attachments(request, plan, meter)
-            if live_storage is None:
-                assert len(fetched_paths) == prior_reads + 1
-                assert len(signed_keys) == len(fetched_paths)
-            evidence = ctx.runtime_attachment_evidence()
-            assert len(evidence) == 1 and evidence[0].text == body
-            assert evidence[0].sha256 == active_ref["revision"]
+            if scenario != "worker_cancelled":
+                prior_reads = len(fetched_paths)
+                await runtime._admit_attachments(request, plan, meter)
+                if live_storage is None:
+                    assert len(fetched_paths) == prior_reads + 1
+                    assert len(signed_keys) == len(fetched_paths)
+                evidence = ctx.runtime_attachment_evidence()
+                assert len(evidence) == 1 and evidence[0].text == body
+                assert evidence[0].sha256 == active_ref["revision"]
 
             audit_codes = []
 
@@ -1342,7 +1345,10 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             return output
 
                         hooks.setattr(handler, "execute", held_execute)
-                        from fastapi import HTTPException
+                        from fastapi import FastAPI
+                        from ai_karen_engine.auth import auth_middleware
+                        from ai_karen_engine.core.security.auth_config import auth_config
+                        from ai_karen_engine.core.runtime import conversation_runtime_gateway as gateway_module
                         from ai_karen_engine.api_routes.chat import runtime as chat_ingress
                         from ai_karen_engine.core.runtime import chat_run_lifecycle as lifecycle
 
@@ -1359,20 +1365,60 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             PersonaExecutionSnapshot,
                         )
                         full_runtime = ChatRuntime(conversation_gateway=gateway)
-                        fresh_context = await private_context(
-                            run, document_auth=real_auth, bearer=bearer, unbound=True,
+                        hooks.setattr(gateway_module, "get_conversation_runtime_gateway", lambda: gateway)
+                        canonical_auth = object.__new__(auth_middleware.SecureAuthMiddleware)
+                        canonical_auth.jwt_secret = secret
+                        canonical_auth.jwt_algorithm = "HS256"
+                        canonical_auth.redis_client = None
+                        hooks.setattr(auth_middleware, "get_auth_middleware", lambda: canonical_auth)
+                        hooks.setattr(auth_config, "should_bypass_auth", lambda: False)
+                        app = FastAPI()
+                        app.include_router(chat_ingress.router, prefix="/api")
+                        api_transport = httpx.ASGITransport(app=app)
+                        # Use the original constructor: the Storage fixture patches
+                        # the shared httpx module, not just its own import alias.
+                        client = original_client(
+                            transport=api_transport, base_url="http://testserver", trust_env=False,
                         )
-                        request = ChatExecutionRequest(
-                            context=fresh_context, messages=[{"role": "user", "content": command}],
-                            attachment_references=[active_ref], runtime_run_lease=run,
-                        )
-                        ctx = fresh_context
-                        assert "_runtime_model_authority" not in vars(ctx)
-                        assert not ctx.has_runtime_attachment_scope()
+                        owner_headers = {"Authorization": f"Bearer {bearer}"}
+                        foreign_session = uuid4()
+                        foreign_bearer = jwt.encode({
+                            "sub": other_owner, "tenant_id": tenant,
+                            "iss": "ai-karen", "aud": "ai-karen-users",
+                            "iat": int(now.timestamp()),
+                            "exp": int((now + timedelta(minutes=10)).timestamp()),
+                            "jti": str(foreign_session),
+                        }, secret, algorithm="HS256")
+                        async with factory.begin() as session:
+                            session.add(AuthSession(
+                                session_token=foreign_session, user_id=UUID(other_owner),
+                                access_token=foreign_bearer, refresh_token=uuid4().hex,
+                                expires_in=3600, is_active=True,
+                            ))
+                        foreign_headers = {"Authorization": f"Bearer {foreign_bearer}"}
+                        run_id = "document-worker_cancelled"
+                        payload = {
+                            "threadId": conversation, "runId": run_id,
+                            "messages": [{
+                                "id": "draft-v2-1-" + draft_attachment_selection_digest([active_ref]),
+                                "role": "user", "content": command,
+                            }],
+                            "forwardedProps": {"attachment_references": [active_ref]},
+                        }
+                        stop_path = f"/api/chat/ag-ui/runs/{conversation}/{run_id}/cancel"
+                        status_path = f"/api/chat/ag-ui/runs/{conversation}/{run_id}/status"
                         policy = RuntimePolicyEnforcer()
 
                         async def controlled_cortex(runtime_request):
-                            assert runtime_request is request
+                            nonlocal request, ctx, run
+                            request = runtime_request
+                            ctx = request.context
+                            run = request.runtime_run_lease
+                            assert run is not None and run.transport_run_id == run_id
+                            assert ctx.user_id == owner and ctx.tenant_id == tenant
+                            assert ctx.roles == ["admin"] and ctx.permissions == []
+                            assert "_runtime_model_authority" not in vars(ctx)
+                            assert not ctx.has_runtime_attachment_scope()
                             issued = await policy.evaluate(PolicyEvaluationRequest(
                                 user_id=ctx.user_id, tenant_id=ctx.tenant_id,
                                 session_id=ctx.session_id, correlation_id=ctx.correlation_id,
@@ -1401,7 +1447,8 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
 
                         async def frozen_persona(runtime_request):
                             snapshot = PersonaExecutionSnapshot(
-                                user_id=ctx.user_id, tenant_id=ctx.tenant_id, status="none",
+                                user_id=runtime_request.context.user_id,
+                                tenant_id=runtime_request.context.tenant_id, status="none",
                             )
                             runtime_request.persona_snapshot = snapshot
                             return snapshot
@@ -1421,15 +1468,51 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                         prior_runtime_reads = len(fetched_paths)
 
                         async def collect_wire():
-                            return [packet async for packet in chat_ingress._ag_ui_sse(
-                                request, thread_id=conversation,
-                                run_id=run.transport_run_id, run_lease=run,
-                            )]
+                            response = await client.post("/api/chat/ag-ui", headers=owner_headers, json=payload)
+                            assert response.status_code == 200
+                            assert response.headers["content-type"].startswith("text/event-stream")
+                            return response.text.splitlines()
 
-                        invocation = asyncio.create_task(collect_wire())
+                        invocation = None
                         original_conversation = conversation
                         try:
-                            assert await asyncio.to_thread(started.wait, 5)
+                            # Denials must happen before runtime or durable admission.
+                            anonymous = await client.post("/api/chat/ag-ui", json=payload)
+                            assert anonymous.status_code == 401
+                            foreign = await client.post("/api/chat/ag-ui", headers=foreign_headers, json=payload)
+                            assert foreign.status_code == 404
+                            assert await count_runs(run_id) == 0
+                            assert calls == [] and request is None
+                            invocation = asyncio.create_task(collect_wire())
+                            worker_started = asyncio.create_task(asyncio.to_thread(started.wait, 5))
+                            try:
+                                done, _ = await asyncio.wait(
+                                    {invocation, worker_started},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if invocation in done:
+                                    packets = invocation.result()
+                                    events = [json.loads(packet[6:]) for packet in packets
+                                              if packet.startswith("data: ")]
+                                    # Only event types and allowlisted error codes, never document
+                                    # content, credentials or arbitrary runtime error strings.
+                                    codes = [
+                                        event.get("code") for event in events
+                                        if event.get("code") in {
+                                            "CHAT_ATTACHMENT_ADMISSION_DENIED",
+                                            "CHAT_STREAM_ERROR", "CHAT_STREAM_CANCELLED",
+                                        }
+                                    ]
+                                    pytest.fail(
+                                        f"HTTP execution ended before worker entry; "
+                                        f"events={[event.get('type') for event in events]}, "
+                                        f"codes={codes}, storage_reads={len(fetched_paths) - prior_runtime_reads}"
+                                    )
+                                assert worker_started.result(), "Lexical worker did not start"
+                            finally:
+                                if not worker_started.done():
+                                    worker_started.cancel()
+                                    await asyncio.gather(worker_started, return_exceptions=True)
                             worker = instance._worker
                             assert worker is not None and not worker.done()
                             assert len(kernel.active_executions()) == 1
@@ -1438,20 +1521,13 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             assert len(fetched_paths) == prior_runtime_reads + 1
                             assert ctx.runtime_attachment_evidence()[0].text == body
                             assert meter.tool_calls == 1 and meter.model_calls == 0
-                            # Call the actual handler with the already validated principal.
-                            # HTTP middleware is deliberately outside this test boundary.
-                            with pytest.raises(HTTPException) as denied_stop:
-                                await chat_ingress.cancel_ag_ui_chat_run(
-                                    conversation, run.transport_run_id,
-                                    UserData(user_id=other_owner, tenant_id=tenant),
-                                )
-                            assert denied_stop.value.status_code == 404
+                            assert (await client.post(stop_path)).status_code == 401
+                            assert (await client.post(stop_path, headers=foreign_headers)).status_code == 404
+                            assert (await client.get(status_path, headers=foreign_headers)).status_code == 404
                             assert await observe(run) == ("running", 0)
-                            response = await chat_ingress.cancel_ag_ui_chat_run(
-                                conversation, run.transport_run_id, ctx.authenticated_user,
-                            )
+                            response = await client.post(stop_path, headers=owner_headers)
                             assert response.status_code == 202
-                            assert json.loads(response.body) == {
+                            assert response.json() == {
                                 "status": "cancelling", "cancel_requested": True,
                                 "cancellation_confirmed": False,
                             }
@@ -1470,11 +1546,9 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             assert not computed.is_set()
                             assert audit_codes == []
                             assert await observe(run) == ("cancelled", 0)
-                            confirmed = await chat_ingress.get_ag_ui_chat_run_status(
-                                conversation, run.transport_run_id, ctx.authenticated_user,
-                            )
+                            confirmed = await client.get(status_path, headers=owner_headers)
                             assert confirmed.status_code == 200
-                            assert json.loads(confirmed.body) == {
+                            assert confirmed.json() == {
                                 "status": "cancelled", "cancel_requested": True,
                                 "cancellation_confirmed": True,
                             }
@@ -1549,9 +1623,10 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             assert kernel.active_executions() == {}
                         finally:
                             release.set()
-                            if not invocation.done():
+                            if invocation is not None and not invocation.done():
                                 invocation.cancel()
                                 await asyncio.gather(invocation, return_exceptions=True)
+                            await client.aclose()
                             conversation = original_conversation
                         assert await observe(run) == ("cancelled", 0)
                         assert (await repo.get_composer_draft_with_attachments(
