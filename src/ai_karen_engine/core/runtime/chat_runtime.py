@@ -5568,7 +5568,12 @@ class ChatRuntime:
         *, execution_evidence=None,
     ):
         """Return a bound conditional judgment, never independent verification."""
-        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+        from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+        from ai_karen_engine.core.reasoning.belief.contracts import BeliefVerdict
+        from ai_karen_engine.services.response.response_contracts import (
+            PremiseAssessmentInput,
+            PremiseAssessmentProposal,
+        )
         from ai_karen_engine.services.response.response_validator import ResponseValidator
 
         if type(binding) is not PremiseAssessmentInput:
@@ -5580,6 +5585,44 @@ class ChatRuntime:
         if result is None:
             return None
         proposal = ResponseValidator.parse_premise_assessment(result.text, binding)
+        # Reconcile formal categorical/propositional premises through Karen's
+        # canonical BeliefEngine so open-world logical entailment is enforced
+        # deterministically rather than left to an uncalibrated chat model.
+        belief_assessment = BeliefEngine().assess_categorical_entailment(
+            binding.premises, binding.candidate,
+        )
+        if belief_assessment is not None:
+            if belief_assessment.verdict is BeliefVerdict.ACTIVE:
+                belief_label = "supported"
+                belief_refs = tuple(
+                    (i, hashlib.sha256(p.encode("utf-8")).hexdigest())
+                    for i, p in enumerate(binding.premises)
+                )
+            elif belief_assessment.verdict in (
+                BeliefVerdict.CONFLICTING,
+                BeliefVerdict.CONFLICTING_EVIDENCE,
+            ):
+                belief_label = "contradicted"
+                belief_refs = tuple(
+                    (i, hashlib.sha256(p.encode("utf-8")).hexdigest())
+                    for i, p in enumerate(binding.premises)
+                )
+            else:
+                belief_label = "insufficient_evidence"
+                belief_refs = ()
+            proposal = PremiseAssessmentProposal(
+                input_sha256=binding.input_sha256,
+                label=belief_label,
+                evidence_refs=belief_refs,
+            )
+            logger.info(
+                "premise_assessment_reconciled_by_belief_engine",
+                extra={
+                    "assessment_kind": "premise",
+                    "belief_verdict": belief_assessment.verdict.value,
+                    "label": belief_label,
+                },
+            )
         if proposal is None:
             logger.warning("assessment_rejected:judgment_contract", extra={"stage": "judgment_contract", "assessment_kind": "premise"})
         if proposal is not None and execution_evidence is not None:
