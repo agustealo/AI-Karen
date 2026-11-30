@@ -148,3 +148,39 @@ async def test_host_admission_denial_precedes_session_creation(transfer):
     with pytest.raises(PermissionError):
         await save(transfer)
     transfer.sessions.create_or_get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled,ledger,storage,reason", [
+    (False, True, True, "transfer_ingress_disabled"),
+    (True, False, True, "upload_ledger_unavailable"),
+    (True, True, False, "upload_storage_unavailable"),
+    (True, True, True, "transfer_acceptance_pending"),
+    (True, 1, True, "upload_ledger_unavailable"),
+])
+async def test_readiness_is_read_only(transfer, enabled, ledger, storage, reason):
+    from ai_karen_engine.config.artifact_storage import ArtifactStorageConfig
+
+    t = transfer
+    t.sessions.runtime_ready = AsyncMock(return_value=ledger)
+    t.artifacts.reserved_text_storage_ready = AsyncMock(return_value=storage)
+    config = ArtifactStorageConfig(governed_text_upload_ingress_enabled=enabled)
+    assert await t.service.observe_readiness(config) == reason
+    assert t.sessions.runtime_ready.await_count == int(enabled)
+    assert t.artifacts.reserved_text_storage_ready.await_count == int(enabled and ledger is True)
+    t.sessions.create_or_get.assert_not_awaited()
+    t.artifacts.upload_reserved_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_readiness_timeout_and_cancellation(transfer):
+    import asyncio
+    from ai_karen_engine.config.artifact_storage import ArtifactStorageConfig
+
+    t = transfer
+    config = ArtifactStorageConfig(governed_text_upload_ingress_enabled=True)
+    t.sessions.runtime_ready = AsyncMock(side_effect=TimeoutError("sensitive"))
+    assert await t.service.observe_readiness(config) == "upload_readiness_unavailable"
+    t.sessions.runtime_ready.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await t.service.observe_readiness(config)

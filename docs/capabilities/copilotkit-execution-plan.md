@@ -498,6 +498,11 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-30 UTC: KFILE-UPLOAD-U2F2B governed readiness aggregation
+
+- **SOURCE_CANDIDATE:** canonical runtime observes ledger and private Storage under existing upload deadline; discovery pins kernel admission and durable lifecycle, revalidates authenticated scope and checks transfer policy independently when ingress is enabled. No transfer availability grant; successful observations retain acceptance pending. Failure is sanitized; cancellation propagates. Regression candidates for disabled, failed, successful and changed lifecycle observations. Exact-head execution NOT_RUN.
+
+
 ### 2026-11-30 UTC: KFILE-UPLOAD-U2F0R.1 staging reconciliation
 
 - **SOURCE_CANDIDATE:** preserve the five exact U2F2 readiness blobs from `dac4604adb3a3d9e013020e002ee4175aff4d035` on the reviewed comparison baseline `e5278f4550baacb976f861abaeb44445b791721e` (PR #1383). All five baseline blobs match the shared ancestor; no competing composer, policy or lifecycle changes copied. Read-only ledger and private bucket observations are not write authority. Discovery remains disabled. Fresh tests and live acceptance NOT_RUN; no PR or production activation.

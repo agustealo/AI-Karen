@@ -231,36 +231,77 @@ class PluginService:
     async def discover_owner_upload_destinations(
         self, context: ChatExecutionContext,
     ) -> list[dict[str, Any]]:
-        """Admission projection only; no public transfer ingress."""
+        """Observe scoped readiness without granting or advertising transfer."""
         from ai_karen_engine.config.artifact_storage import ArtifactStorageConfig
+        from ai_karen_engine.core.runtime.owner_text_upload import OwnerTextUploadService
+        from ai_karen_engine.database.factory import get_owner_text_upload_service
+        from ai_karen_engine.persistence.repositories.plugin_lifecycle_repository import (
+            PluginLifecycleLedger,
+        )
 
         config = ArtifactStorageConfig.from_environment()
-        prepared = await self._prepare_owner_upload(context, operation="discover")
-        if prepared is None:
+        try:
+            async with asyncio.timeout(config.governed_text_upload_deadline_seconds):
+                prepared = await self._prepare_owner_upload(context, operation="discover")
+                if prepared is None:
+                    return []
+                kernel, request, principal = prepared
+                scope = (request.context.tenant_id, request.context.user_id,
+                         request.context.session_id)
+
+                async with kernel.admitted_host_operation(request):
+                    observation_id = str(uuid.uuid4())
+                    observation = await kernel.observe_active_host_lifecycle(
+                        request, operation_id=observation_id,
+                    )
+                    async with PluginLifecycleLedger().hold_enabled_execution(
+                        observation=observation,
+                    ) as check_durable:
+
+                        async def revalidate() -> None:
+                            await context.revalidate_runtime_artifact_write_session()
+                            if (context.require_authenticated_user() is not principal or
+                                (context.tenant_id, context.user_id, context.session_id) != scope):
+                                raise PermissionError("file_upload_identity_changed")
+                            current = await kernel.observe_active_host_lifecycle(
+                                request, operation_id=observation_id,
+                            )
+                            if current != observation:
+                                raise PermissionError("file_upload_lifecycle_changed")
+                            await check_durable()
+
+                        await revalidate()
+                        reason = "transfer_ingress_disabled"
+                        if config.governed_text_upload_ingress_enabled:
+                            # Probe eligibility independently of discover permission.
+                            transfer = await self._prepare_owner_upload(
+                                context, operation="transfer",
+                            )
+                            if transfer is None:
+                                return []
+                            if transfer[0] is not kernel or transfer[2] is not principal:
+                                raise PermissionError("file_upload_identity_changed")
+                            runtime = get_owner_text_upload_service()
+                            reason = "upload_readiness_unavailable"
+                            if isinstance(runtime, OwnerTextUploadService):
+                                reason = await runtime.observe_readiness(config)
+                        await revalidate()
+                        if ArtifactStorageConfig.from_environment() != config:
+                            return []
+                        return [{
+                            "id": "explorer", "kind": "owner_library", "recipes": ["store_only"],
+                            "mime_types": ["text/plain"], "extensions": [".txt", ".md"],
+                            "max_bytes": config.governed_text_upload_max_bytes,
+                            "transfer_available": False, "unavailable_reason": reason,
+                        }]
+        except asyncio.CancelledError:
+            raise
+        except PermissionError:
+            raise
+        except Exception as exc:
+            logger.warning("Upload destination readiness unavailable",
+                           extra={"error_type": type(exc).__name__})
             return []
-        kernel, request, principal = prepared
-        tenant, owner = request.context.tenant_id, request.context.user_id
-        admission = await kernel.admit(request)
-        if admission.status != "admitted":
-            raise PermissionError("file_upload_kernel_denied")
-        await context.revalidate_runtime_artifact_write_session()
-        if context.require_authenticated_user() is not principal or (
-            context.tenant_id, context.user_id
-        ) != (tenant, owner):
-            raise PermissionError("file_upload_identity_changed")
-        # A lifecycle change during admission cannot advertise a destination.
-        current = kernel.get_record("file-upload")
-        if (
-            not isinstance(current, dict) or current.get("status") != "enabled"
-            or current.get("dependencies_resolved") is not True
-        ):
-            return []
-        return [{
-            "id": "explorer", "kind": "owner_library", "recipes": ["store_only"],
-            "mime_types": ["text/plain"], "extensions": [".txt", ".md"],
-            "max_bytes": config.governed_text_upload_max_bytes,
-            "transfer_available": False, "unavailable_reason": "transfer_ingress_not_registered",
-        }]
 
     async def transfer_owner_text(
         self, context: ChatExecutionContext, *, destination: str, recipe: str,

@@ -65,6 +65,34 @@ def discovery(monkeypatch):
         get_record=Mock(return_value={"status": "enabled", "dependencies_resolved": True}),
         admit=AsyncMock(return_value=SimpleNamespace(status="admitted")),
     )
+    from contextlib import asynccontextmanager
+    from ai_karen_engine.persistence.repositories import plugin_lifecycle_repository
+
+    monkeypatch.setenv("KAREN_GOVERNED_TEXT_UPLOAD_INGRESS_ENABLED", "false")
+    @asynccontextmanager
+    async def admitted(request):
+        result = await kernel.admit(request)
+        if result.status != "admitted":
+            raise PermissionError("plugin_host_admission_denied")
+        yield result
+
+    observation = object()
+    kernel.admitted_host_operation = admitted
+    async def observe(request, *, operation_id):
+        record = kernel.get_record("file-upload")
+        if record.get("status") != "enabled":
+            raise PermissionError("file_upload_lifecycle_changed")
+        return observation
+
+    kernel.observe_active_host_lifecycle = AsyncMock(side_effect=observe)
+    durable = AsyncMock()
+
+    @asynccontextmanager
+    async def hold_enabled_execution(*, observation):
+        yield durable
+
+    monkeypatch.setattr(plugin_lifecycle_repository, "PluginLifecycleLedger",
+                        lambda: SimpleNamespace(hold_enabled_execution=hold_enabled_execution))
     service = PluginService()
     service.kernel = kernel
     service.initialized = True
@@ -86,7 +114,8 @@ async def test_discovery_is_admitted_but_never_advertises_transfer(discovery):
     assert len(result) == 1
     assert result[0]["recipes"] == ["store_only"]
     assert result[0]["transfer_available"] is False
-    assert context.revalidate_runtime_artifact_write_session.await_count == 2
+    assert context.revalidate_runtime_artifact_write_session.await_count == 3
+    assert result[0]["unavailable_reason"] == "transfer_ingress_disabled"
     request = kernel.admit.await_args.args[0]
     assert request.plugin_id == "file-upload"
     assert request.payload == {"operation": "discover"}
@@ -108,7 +137,8 @@ async def test_lifecycle_changes_during_admission_hide_destination(discovery):
         {"status": "enabled", "dependencies_resolved": True},
         {"status": "disabled", "dependencies_resolved": True},
     ]
-    assert await service.discover_owner_upload_destinations(context) == []
+    with pytest.raises(PermissionError):
+        await service.discover_owner_upload_destinations(context)
 
 
 @pytest.mark.asyncio
@@ -189,3 +219,37 @@ async def test_transfer_delegates_under_active_host_scope(discovery, monkeypatch
         )
     runtime.save.assert_not_awaited()
     assert not active
+
+
+@pytest.mark.asyncio
+async def test_enabled_discovery_probes_but_does_not_grant_transfer(discovery, monkeypatch):
+    from ai_karen_engine.database import factory
+    from ai_karen_engine.core.runtime.owner_text_upload import OwnerTextUploadService
+
+    service, context, kernel = discovery
+    monkeypatch.setenv("KAREN_GOVERNED_TEXT_UPLOAD_INGRESS_ENABLED", "true")
+    runtime = OwnerTextUploadService(sessions=Mock(), artifacts=Mock())
+    runtime.observe_readiness = AsyncMock(return_value="transfer_acceptance_pending")
+    monkeypatch.setattr(factory, "get_owner_text_upload_service", lambda: runtime)
+    result = await service.discover_owner_upload_destinations(context)
+    assert result[0]["transfer_available"] is False
+    assert result[0]["unavailable_reason"] == "transfer_acceptance_pending"
+    runtime.observe_readiness.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_discovery_denies_changed_lifecycle_after_probe(discovery, monkeypatch):
+    from ai_karen_engine.database import factory
+    from ai_karen_engine.core.runtime.owner_text_upload import OwnerTextUploadService
+
+    service, context, kernel = discovery
+    monkeypatch.setenv("KAREN_GOVERNED_TEXT_UPLOAD_INGRESS_ENABLED", "true")
+    runtime = OwnerTextUploadService(sessions=Mock(), artifacts=Mock())
+    async def probe(config):
+        kernel.observe_active_host_lifecycle.side_effect = None
+        kernel.observe_active_host_lifecycle.return_value = object()
+        return "transfer_acceptance_pending"
+    runtime.observe_readiness = AsyncMock(side_effect=probe)
+    monkeypatch.setattr(factory, "get_owner_text_upload_service", lambda: runtime)
+    with pytest.raises(PermissionError):
+        await service.discover_owner_upload_destinations(context)

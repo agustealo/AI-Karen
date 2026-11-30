@@ -46,6 +46,24 @@ class OwnerTextUploadService:
         self._sessions = sessions
         self._artifacts = artifacts
 
+    async def observe_readiness(self, config: ArtifactStorageConfig) -> str:
+        """Observe dependencies only; never grant permission or certify writes."""
+        if not config.governed_text_upload_ingress_enabled:
+            return "transfer_ingress_disabled"
+        try:
+            async with asyncio.timeout(config.governed_text_upload_deadline_seconds):
+                if await self._sessions.runtime_ready() is not True:
+                    return "upload_ledger_unavailable"
+                if await self._artifacts.reserved_text_storage_ready() is not True:
+                    return "upload_storage_unavailable"
+                return "transfer_acceptance_pending"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Upload readiness unavailable",
+                           extra={"error_type": type(exc).__name__})
+            return "upload_readiness_unavailable"
+
     async def save(
         self, context: ChatExecutionContext, *, filename: str, data: bytes,
         idempotency_key: str, authorize_transfer: Callable[[], Awaitable[None]],
