@@ -357,15 +357,13 @@ def _open_provider_request(request: Request, timeout: float):
     )
 
 
-def discover_openai_compatible_model_ids(
-    base_url: str, *, api_key: str | None, timeout_seconds: float = 3.0,
-) -> list[str]:
-    """Read actual /models inventory without fallback, inference, or health writes.
+def read_provider_inventory_json(
+    url: str, *, api_key: str | None = None, timeout_seconds: float = 3.0,
+) -> Any:
+    """Bounded inventory GET using canonical destination guards.
 
-    The caller owns endpoint and credential authorization. Never consult
-    ambient provider credentials or merge configured model hints into evidence.
+    Caller owns destination and credential authorization; no execution grant.
     """
-    url = base_url.rstrip("/") + "/models"
     _require_safe_provider_destination(url)
     headers = {"Accept": "application/json"}
     if api_key:
@@ -379,9 +377,19 @@ def discover_openai_compatible_model_ids(
     if len(raw) > max_bytes:
         raise ProviderExecutionError("provider_inventory_response_too_large")
     try:
-        body = json.loads(raw)
+        return json.loads(raw)
     except (ValueError, UnicodeError):
         raise ProviderExecutionError("provider_inventory_invalid_response") from None
+
+
+def discover_openai_compatible_model_ids(
+    base_url: str, *, api_key: str | None, timeout_seconds: float = 3.0,
+) -> list[str]:
+    """Read actual /models inventory without fallback, inference, or health writes."""
+    body = read_provider_inventory_json(
+        base_url.rstrip("/") + "/models",
+        api_key=api_key, timeout_seconds=timeout_seconds,
+    )
     if (
         not isinstance(body, dict)
         or body.get("error") is not None

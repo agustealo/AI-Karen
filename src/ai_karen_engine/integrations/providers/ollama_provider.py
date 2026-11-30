@@ -234,7 +234,13 @@ class OllamaProvider(LLMProviderBase):
 
     def _read_native_inventory(self) -> Any:
         self._require_configured()
-        return self._request("/tags")
+        from ai_karen_engine.core.model_runtime.provider_execution import (
+            read_provider_inventory_json,
+        )
+
+        return read_provider_inventory_json(
+            self._endpoint("/tags"), timeout_seconds=self.timeout,
+        )
 
     def get_model_revision_observations(
         self,

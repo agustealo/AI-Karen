@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import json
 
 import pytest
 
@@ -23,30 +23,37 @@ def test_ollama_native_api_normalization(configured: str, expected: str) -> None
     assert OllamaProvider._normalize_base_url(configured) == expected
 
 
-def test_all_installed_ollama_models_are_returned_with_exact_tags() -> None:
+def test_all_installed_ollama_models_are_returned_with_exact_tags(monkeypatch) -> None:
     provider = OllamaProvider(
         base_url="http://host.docker.internal:11434/v1",
         max_retries=0,
     )
     requested_urls: list[str] = []
 
+    from ai_karen_engine.core.model_runtime import provider_execution
+
     class Response:
-        def raise_for_status(self) -> None:
-            pass
+        status = 200
 
-        def json(self) -> dict:
-            return {
-                "models": [
-                    {"name": "deepseek-r1:1.5b"},
-                    {"name": "qwen2.5:7b"},
-                    {"model": "llama3.2:latest"},
-                ]
-            }
+        def __enter__(self):
+            return self
 
-    provider._requests = SimpleNamespace(
-        get=lambda url, timeout: (requested_urls.append(url), Response())[1],
-        exceptions=SimpleNamespace(RequestException=Exception),
-    )
+        def __exit__(self, *args):
+            return None
+
+        def read(self, limit):
+            assert limit == 4 * 1024 * 1024 + 1
+            return json.dumps({"models": [
+                {"name": "deepseek-r1:1.5b"},
+                {"name": "qwen2.5:7b"},
+                {"model": "llama3.2:latest"},
+            ]}).encode()
+
+    def open_request(request, timeout):
+        requested_urls.append(request.full_url)
+        return Response()
+
+    monkeypatch.setattr(provider_execution, "_open_provider_request", open_request)
 
     assert provider.get_models() == [
         "deepseek-r1:1.5b",
@@ -80,7 +87,7 @@ def test_native_revision_observation_preserves_only_valid_digest(
         return {"models": [{"name": "example:latest", "digest": raw,
                             "semantic_verification_qualified": True}]}
 
-    monkeypatch.setattr(provider, "_request", read)
+    monkeypatch.setattr(provider, "_read_native_inventory", lambda: read("/tags"))
     records = provider.get_model_revision_observations()
     assert calls == ["/tags"]
     assert len(records) == 1
@@ -133,6 +140,43 @@ def test_native_revision_read_propagates_transport_failure(monkeypatch) -> None:
     def unavailable(path):
         raise ConnectionError("daemon unavailable")
 
-    monkeypatch.setattr(provider, "_request", unavailable)
+    monkeypatch.setattr(provider, "_read_native_inventory", lambda: unavailable("/tags"))
     with pytest.raises(ConnectionError):
         provider.get_model_revision_observations()
+
+
+@pytest.mark.parametrize("url", [
+    "http://169.254.169.254",
+    "http://user:password@ollama",
+    "http://2852039166",
+])
+def test_native_inventory_rejects_unsafe_destination(monkeypatch, url) -> None:
+    from ai_karen_engine.core.model_runtime import provider_execution
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unsafe inventory reached transport")
+
+    monkeypatch.setattr(provider_execution, "_open_provider_request", forbidden)
+    provider = OllamaProvider(base_url=url)
+    with pytest.raises(provider_execution.ProviderExecutionError, match="provider_destination_not_allowed"):
+        provider.get_model_revision_observations()
+
+
+def test_native_inventory_rejects_oversized_response(monkeypatch) -> None:
+    from ai_karen_engine.core.model_runtime import provider_execution
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self, limit):
+            return b"x" * limit
+
+    monkeypatch.setattr(provider_execution, "_open_provider_request", lambda *a, **kw: Response())
+    with pytest.raises(provider_execution.ProviderExecutionError, match="provider_inventory_response_too_large"):
+        OllamaProvider(base_url="http://ollama:11434").get_models()
