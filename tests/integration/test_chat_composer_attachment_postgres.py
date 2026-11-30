@@ -369,7 +369,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
         issuer.revalidate_issued_session_in_transaction = AsyncMock(return_value=account)
         monkeypatch.setattr(auth_service, "get_auth_service", AsyncMock(return_value=issuer))
 
-        async def private_context(run, *, document_auth=None, bearer=None):
+        async def private_context(run, *, document_auth=None, bearer=None, unbound=False):
             ctx = ChatExecutionContext(
                 user_id=owner, tenant_id=tenant, conversation_id=conversation,
                 session_id="completion-proof", request_id=run.request_id,
@@ -397,6 +397,9 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 witness_issuer = document_auth
             assert witness_issuer.bind_issued_session_principal(witness, principal)
             principal._runtime_session_witness = (principal, witness)
+            if unbound:
+                assert document_auth is not None
+                return ctx
             policy = RuntimePolicyEnforcer()
             decision = await policy.evaluate(PolicyEvaluationRequest(
                 user_id=owner, tenant_id=tenant, session_id=ctx.session_id,
@@ -1342,9 +1345,6 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                         from fastapi import HTTPException
                         from ai_karen_engine.api_routes.chat import runtime as chat_ingress
                         from ai_karen_engine.core.runtime import chat_run_lifecycle as lifecycle
-                        from ai_karen_engine.core.runtime.chat_runtime_contract import (
-                            ChatStreamChunk, ChatStreamEventType,
-                        )
 
                         coordinator = lifecycle.ChatRunCoordinator(runs)
                         hooks.setattr(lifecycle, "get_conversation_runtime_gateway", lambda: gateway)
@@ -1355,28 +1355,70 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                         hooks.setattr(features, "enable_ag_ui_durable_runs", True)
                         hooks.setattr(features, "enable_ag_ui_event_journal", False)
 
-                        async def document_stream(runtime_request):
+                        from ai_karen_engine.core.runtime.chat_runtime_contract import (
+                            PersonaExecutionSnapshot,
+                        )
+                        full_runtime = ChatRuntime(conversation_gateway=gateway)
+                        fresh_context = await private_context(
+                            run, document_auth=real_auth, bearer=bearer, unbound=True,
+                        )
+                        request = ChatExecutionRequest(
+                            context=fresh_context, messages=[{"role": "user", "content": command}],
+                            attachment_references=[active_ref], runtime_run_lease=run,
+                        )
+                        ctx = fresh_context
+                        assert "_runtime_model_authority" not in vars(ctx)
+                        assert not ctx.has_runtime_attachment_scope()
+                        policy = RuntimePolicyEnforcer()
+
+                        async def controlled_cortex(runtime_request):
                             assert runtime_request is request
-                            result = await executor.execute(
-                                request=runtime_request, decision=document_decision,
-                                plan=plan, meter=meter,
-                            )
-                            answer, metadata = await runtime._compose_direct_capability_answer(
-                                runtime_request, document_decision, plan, meter,
-                                result, result.normalized_metadata(),
-                            )
-                            saved = await runtime._persist_transcript(runtime_request, answer, metadata)
-                            assert saved.success
-                            yield ChatStreamChunk(
-                                type=ChatStreamEventType.CONTENT, content=answer,
-                                correlation_id=ctx.correlation_id,
+                            issued = await policy.evaluate(PolicyEvaluationRequest(
+                                user_id=ctx.user_id, tenant_id=ctx.tenant_id,
+                                session_id=ctx.session_id, correlation_id=ctx.correlation_id,
+                                roles=list(ctx.roles), permissions=list(ctx.permissions),
+                                action="content-intelligence", max_model_calls=0,
+                                requested_capabilities=["content-intelligence", "data:read"],
+                                attachment_references=runtime_request.attachment_references,
+                                document_operation={"operation": "search", "query": "private"},
+                                execution_topology={"plugin_candidates": ["content-intelligence"]},
+                            ))
+                            assert issued.allowed
+                            policy.bind_chat_model_policy(context=ctx, decision=issued)
+                            return ExecutionDecision(
+                                intent="content-intelligence",
+                                policy_decision_id=issued.decision_id,
+                                policy_version=issued.policy_version,
+                                max_model_calls=0,
+                                required_capabilities=["content-intelligence", "data:read"],
+                                plugin_candidates=["content-intelligence"],
+                                policy_constraints={
+                                    **issued.runtime_constraints,
+                                    "direct_capability": True,
+                                    "max_tool_calls": 1,
+                                },
                             )
 
-                        # The stream adapter is a fixture, but the actual Stop route,
-                        # coordinator, SQL ledger, plugin and publication are real.
-                        hooks.setattr(chat_ingress, "get_chat_runtime", lambda: SimpleNamespace(
-                            execute_stream=document_stream,
-                        ))
+                        async def frozen_persona(runtime_request):
+                            snapshot = PersonaExecutionSnapshot(
+                                user_id=ctx.user_id, tenant_id=ctx.tenant_id, status="none",
+                            )
+                            runtime_request.persona_snapshot = snapshot
+                            return snapshot
+
+                        hooks.setattr(full_runtime, "_resolve_gate", AsyncMock(return_value=None))
+                        hooks.setattr(full_runtime, "_freeze_persona_snapshot", frozen_persona)
+                        hooks.setattr(full_runtime, "_decide", controlled_cortex)
+                        hooks.setattr(full_runtime, "_record_learning_decision", AsyncMock(return_value=None))
+                        hooks.setattr(full_runtime, "_record_trajectory_completion", AsyncMock())
+                        hooks.setattr(full_runtime, "_record_execution_outcome", AsyncMock())
+                        hooks.setattr(full_runtime, "_attachment_artifact_store", lambda: store)
+                        hooks.setattr(full_runtime, "_grounded_personal_response", lambda *args, **kwargs: None)
+                        hooks.setattr(full_runtime, "_is_explicit_save_turn", lambda *args: False)
+                        forbidden_provider = AsyncMock(side_effect=AssertionError("unexpected provider execution"))
+                        hooks.setattr(full_runtime, "_run_simple", forbidden_provider)
+                        hooks.setattr(chat_ingress, "get_chat_runtime", lambda: full_runtime)
+                        prior_runtime_reads = len(fetched_paths)
 
                         async def collect_wire():
                             return [packet async for packet in chat_ingress._ag_ui_sse(
@@ -1391,6 +1433,10 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             worker = instance._worker
                             assert worker is not None and not worker.done()
                             assert len(kernel.active_executions()) == 1
+                            plan, meter = vars(ctx)["_runtime_model_authority"]
+                            assert ctx.original_runtime_model_plan(meter) is plan
+                            assert len(fetched_paths) == prior_runtime_reads + 1
+                            assert ctx.runtime_attachment_evidence()[0].text == body
                             assert meter.tool_calls == 1 and meter.model_calls == 0
                             # Call the actual handler with the already validated principal.
                             # HTTP middleware is deliberately outside this test boundary.
@@ -1412,7 +1458,11 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             packets = await asyncio.wait_for(invocation, 5)
                             events = [json.loads(packet[6:]) for packet in packets
                                       if packet.startswith("data: ")]
-                            assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"]
+                            assert events[0]["type"] == "RUN_STARTED"
+                            assert events[-1]["type"] == "RUN_ERROR"
+                            assert not any(event["type"] in {"RUN_FINISHED", "TEXT_MESSAGE_CONTENT"}
+                                           for event in events)
+                            forbidden_provider.assert_not_awaited()
                             assert events[-1]["code"] == "CHAT_STREAM_CANCELLED"
                             assert body not in "".join(packets)
                             assert kernel.active_executions() == {}
