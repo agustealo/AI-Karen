@@ -123,15 +123,15 @@ async def test_core_capability_candidates_are_advisory_and_fail_closed(monkeypat
         return SemanticEncoding(vector=vector, dimensions=len(vector), model_id="encoder", model_version="current")
 
     # Registry order: text.generate, text.summarize.
-    batch = [encoding([1.0, 0.0]), encoding([0.0, 1.0]), encoding([1.0, 0.0])]
+    batch = [encoding([0.0, 1.0]), encoding([1.0, 0.0])]
     if failure == "fallback":
-        batch[1].fallback_used = True
+        batch[0].fallback_used = True
     elif failure == "model":
-        batch[1].model_id = "other"
+        batch[0].model_id = "other"
     elif failure == "version":
-        batch[1].model_version = "other"
+        batch[0].model_version = "other"
     elif failure == "dimension":
-        batch[1] = encoding([1.0])
+        batch[0] = encoding([1.0])
     elif failure == "nan":
         batch[1] = encoding([float("nan"), 0.0])
     elif failure == "zero":
@@ -139,16 +139,21 @@ async def test_core_capability_candidates_are_advisory_and_fail_closed(monkeypat
     elif failure == "short":
         batch.pop()
     from types import SimpleNamespace
-    encoder = SimpleNamespace(encode_batch=AsyncMock(return_value=batch))
-    features = IntelligenceFeatures(text="Make this shorter")
+    runtime = SimpleNamespace(encode_batch=AsyncMock(return_value=batch))
+    features = IntelligenceFeatures(
+        text="Make this shorter", capability_ranking_requested=True,
+        semantic_embedding=[1.0, 0.0],
+        semantic_embedding_model_id="encoder",
+        semantic_embedding_model_version="current",
+    )
     baseline = await CapabilityPredictor().predict(features)
-    result = await CapabilityPredictor(semantic_encoder=encoder).predict(features)
+    result = await CapabilityPredictor(ml_runtime=runtime).predict(features)
     assert result.value == baseline.value
     assert result.fallback_used is True
     assert result.inference_method == "heuristic_fallback"
     evidence = result.metadata["semantic_candidates"]
-    encoder.encode_batch.assert_awaited_once_with(
-        ["Make this shorter", "Generate: Draft text", "Summarize: Condense text"]
+    runtime.encode_batch.assert_awaited_once_with(
+        ["Generate: Draft text", "Summarize: Condense text"], "default"
     )
     if failure:
         assert evidence == {"status": "unavailable", "candidates": []}
@@ -162,3 +167,35 @@ async def test_core_capability_candidates_are_advisory_and_fail_closed(monkeypat
         ]
         assert evidence["encoder_model_id"] == "encoder"
         assert evidence["encoder_model_version"] == "current"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "vector", "model_id", "version", "status"),
+    [
+        (False, [1.0, 0.0], "encoder", "current", "not_requested"),
+        (True, None, "encoder", "current", "unavailable"),
+        (True, [1.0, 0.0], "", "current", "unavailable"),
+        (True, [1.0, 0.0], "encoder", "", "unavailable"),
+        (True, [float("nan"), 0.0], "encoder", "current", "unavailable"),
+    ],
+)
+async def test_capability_ranking_avoids_unneeded_or_invalid_inference(
+    requested, vector, model_id, version, status,
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    runtime = SimpleNamespace(encode_batch=AsyncMock())
+    features = IntelligenceFeatures(
+        text="Make this shorter",
+        capability_ranking_requested=requested,
+        semantic_embedding=vector,
+        semantic_embedding_model_id=model_id,
+        semantic_embedding_model_version=version,
+    )
+    result = await CapabilityPredictor(ml_runtime=runtime).predict(features)
+    runtime.encode_batch.assert_not_awaited()
+    assert result.metadata["semantic_candidates"] == {
+        "status": status, "candidates": [],
+    }
