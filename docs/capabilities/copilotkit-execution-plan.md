@@ -498,6 +498,12 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-29: KMODEL-CANON-07B–D minimum semantic calibration gate (SOURCE_CANDIDATE / LIVE ACCEPTANCE BLOCKED)
+
+- PR [#1432](https://github.com/agustealo/AI-Karen/pull/1432): implementation `1e88eb830fa93743d637685c0bdaf4263d0a7411`, regression coverage `b9b001ec21ac97724f6f07e0bfc09def04d3aaf5`. Reuse `scripts/ci/verification_strategy_pair_live_proof.py` and `tests/core/runtime/test_verification_strategy_pair_live_proof.py`; exact three-case inventory, expected labels, no duplicate/unknown/missing cases, integer one-call accounting and non-exhausted meter required. Preserve all operational receipt gates. No production admission authority added.
+- Exact-head `acd5bfec61a532852dbecb84ed82f16399cf32a4`: [Ollama live job](https://github.com/agustealo/AI-Karen/actions/runs/46347355482/job/141612705709) observed supported, contradicted, supported for expected supported, contradicted, insufficient_evidence respectively; each charged one model call. Terminal `semantic_calibration_failed` confirms rejection of this fixture's false-support result. This is a negative proof of the CI gate, not semantic qualification or durable execution success. Main Quality and Cognitive Proof workflows passed; live acceptance remains blocked.
+- Remaining: qualify a real evaluator against a broader versioned inventory and bind evidence to model revision, provider and assessment contract through existing Model Runtime / RuntimePolicy owners; inspect actual registry and evaluation authority before extension. Conditional entailment is not independent factual verification. Research structured assessment and durable execution evidence remain unproven. Production deployment HOLD.
+
 ### 2026-11-29: KIQ-A03E4B5D5–B6B2 candidate lineage, delivery observation and rejection diagnostics (SOURCE_CANDIDATE)
 
 - #1432 retains the original ExpressionResult in request-local assessment admission (`cd41c54794afb503aedfa2da19bb4017537443d9`); identity and missing-handoff regressions in `fbe0afa7f2a08dc499141da054c64adb09e6829c`. Delivery digest observation in `697fd9f80b7abd382fd1b9a775826a9cb7314875` explicitly does not establish independent verification or assessment execution proof. Positive, negative and outcome projection regressions in `3e9ffa11766a5f1f6fb245b08477efb0aba2417f`.
