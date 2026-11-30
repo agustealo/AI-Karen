@@ -12,6 +12,11 @@ from dataclasses import dataclass
 from typing import Any
 
 
+# Structural ceilings for revision evidence, independent of HTTP byte limits.
+MAX_REVISION_INVENTORY_RECORDS = 4096
+MAX_REVISION_MODEL_ID_LENGTH = 512
+
+
 @dataclass(frozen=True)
 class OllamaModelRevisionObservation:
     """Provider-reported manifest digest, not execution or qualification proof."""
@@ -31,7 +36,7 @@ def parse_ollama_revision_inventory(
     if not isinstance(payload, Mapping) or payload.get("error") is not None:
         raise ValueError("invalid Ollama revision inventory")
     models = payload.get("models")
-    if not isinstance(models, list):
+    if not isinstance(models, list) or len(models) > MAX_REVISION_INVENTORY_RECORDS:
         raise ValueError("invalid Ollama revision inventory")
     observed: dict[str, str | None] = {}
     for item in models:
@@ -44,6 +49,7 @@ def parse_ollama_revision_inventory(
         if (
             not isinstance(name, str)
             or not name
+            or len(name) > MAX_REVISION_MODEL_ID_LENGTH
             or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in name)
             or (model is not None and model != name)
         ):
@@ -61,7 +67,6 @@ def parse_ollama_revision_inventory(
         OllamaModelRevisionObservation(name, digest)
         for name, digest in observed.items()
     )
-
 
 
 
