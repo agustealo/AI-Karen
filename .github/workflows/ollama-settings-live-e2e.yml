@@ -56,7 +56,10 @@ jobs:
       # Instruction-following fixture for full verifier + synthesis; the former
       # 135M model never terminated at 256, 512 or 1024 output tokens.
       # Keep C3D truncation rejection strict instead of inflating budgets.
-      OLLAMA_CI_MODEL: qwen2.5:0.5b-instruct-q4_K_M
+      # KIQ: 0.5B admitted all three calibration judgments but returned
+      # contradicted for every case at 3bf3bdf; compare the same contract
+      # with the next instruction-tuned capacity tier. No gate changes.
+      OLLAMA_CI_MODEL: qwen2.5:1.5b-instruct-q4_K_M
       OLLAMA_CI_IMAGE: ollama/ollama:latest
 
     steps:

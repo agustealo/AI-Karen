@@ -415,3 +415,244 @@ async def test_grounded_synthesis_rejects_unsupported_terminal_number(year, acce
         assert output[1]["verified_citation_receipt_v1"]["urls"] == ("https://example.org/history",)
     gateway.generate.assert_awaited_once()
     meter.consume_model_call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuation,accepted", [(True, False), (False, True)])
+async def test_research_paper_rejects_uncited_prose_without_model_retry(continuation, accepted):
+    runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
+        model_text="Unsupported additional historical assertion.\n\n"
+                   "Jamaica became independent in 1962 (https://example.org/history)."
+    )
+    if continuation:
+        request.messages[-1]["content"] = "Write a full research paper."
+        request.research_continuation_question = "History of Jamaica"
+    output = await runtime._synthesize_search_evidence(request, decision, plan, meter, retrieved)
+    assert (output is not None) is accepted
+    assert ("end every prose paragraph" in gateway.generate.await_args.args[0].messages[0]["content"]) is continuation
+    gateway.generate.assert_awaited_once()
+    meter.consume_model_call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "supported", "contradicted", "insufficient_evidence", "malformed",
+    "wrong_model", "fallback", "fallback_source", "uncharged", "denied_mode", "foreign_plan",
+])
+async def test_research_assessment_uses_original_issued_scope_and_budget(outcome):
+    import json
+    from dataclasses import replace
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter, ExecutionTopology
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+    from ai_karen_engine.core.runtime.policy.runtime_policy import (
+        PolicyEvaluationRequest, RuntimePolicyEnforcer,
+    )
+    from ai_karen_engine.services.response.response_contracts import ResponseContract
+    from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+    answer = "Jamaica became independent in 1962 (https://example.org/history)."
+    runtime, gateway, _, request, _, _, retrieved = _synthesis_inputs(model_text=answer)
+    issuer = RuntimePolicyEnforcer()
+    context = ChatExecutionContext(
+        user_id="research-user", tenant_id="research-tenant",
+        session_id="research-session", request_id="research-request",
+        correlation_id="research-correlation",
+        authenticated_user=UserData(
+            user_id="research-user", tenant_id="research-tenant", roles=["user"],
+            permissions=[], is_active=True, is_verified=True,
+        ),
+    )
+    modes = [] if outcome == "denied_mode" else ["verification"]
+    issued = await issuer.evaluate(PolicyEvaluationRequest(
+        user_id=context.user_id, tenant_id=context.tenant_id,
+        session_id=context.session_id, correlation_id=context.correlation_id,
+        action="general_assist", requested_capabilities=[],
+        requested_reasoning_modes=modes, max_model_calls=2,
+    ))
+    assert issued.allowed and issued.allowed_reasoning_modes == modes
+    plan = issued.to_authorized_plan()
+    plan.topology = ExecutionTopology.DIRECT
+    meter = ExecutionBudgetMeter(plan.budget)
+    issuer.bind_chat_model_policy(context=context, decision=issued)
+    context.bind_runtime_model_authority(plan, meter)
+    meter.start()
+    assert await meter.consume_model_call()
+    request.context = context
+    runtime._composition.runtime_policy = issuer
+    decision = ExecutionDecision(
+        intent="search.general", topology=ExecutionTopology.DIRECT,
+        policy_decision_id=issued.decision_id, reasoning_modes=["verification"],
+    )
+    binding = ResponseValidator().validate(answer, ResponseContract(
+        purpose="tool_synthesis", intent="search.general", subtype="research_paper",
+        requires_live_data=True, tool_results=[{"sources": retrieved.sources}],
+    )).research_assessment_input
+    assert binding is not None
+    candidate = gateway.generate.return_value
+
+    async def generate(task):
+        assert task.execution_admission.plan is plan
+        assert task.execution_admission.meter is meter
+        assert task.execution_admission.authenticated_context is context
+        assert task.preferred_model == candidate.model
+        assert meter.model_calls == 1
+        if outcome != "uncharged":
+            assert await meter.reserve_model_execution()
+        payload = json.loads(task.messages[-1]["content"])
+        assert task.response_schema == binding.to_response_schema()
+        assert task.response_schema["properties"]["input_sha256"]["const"] == binding.input_sha256
+        proposal = {
+            "schema_version": payload["schema_version"],
+            "input_sha256": payload["input_sha256"],
+            "judgments": [{
+                "ordinal": 0,
+                "label": outcome if outcome in {"contradicted", "insufficient_evidence"} else "supported",
+                "evidence_refs": [{
+                    "url": binding.units[0].passages[0].url,
+                    "content_sha256": binding.units[0].passages[0].content_sha256,
+                }],
+            }],
+        }
+        return SimpleNamespace(
+            task_id=task.task_id, provider=candidate.provider,
+            model="other-model" if outcome == "wrong_model" else candidate.model,
+            response_source=("fallback_provider_runtime" if outcome == "fallback_source" else "provider_runtime"),
+            degraded=outcome == "fallback",
+            metadata={"fallback_level": 1 if outcome == "fallback" else 0},
+            text="not json" if outcome == "malformed" else json.dumps(proposal),
+        )
+
+    gateway.generate.side_effect = generate
+    selected_plan = replace(plan) if outcome == "foreign_plan" else plan
+    result = await runtime._assess_grounded_research_candidate(
+        request, decision, selected_plan, meter, candidate, binding,
+    )
+    assert (result is not None) is (outcome == "supported")
+    if outcome in {"denied_mode", "foreign_plan"}:
+        gateway.generate.assert_not_awaited()
+        assert meter.model_calls == 1
+        assert meter.reasoning_steps == 0
+    else:
+        gateway.generate.assert_awaited_once()
+        assert meter.reasoning_steps == 1
+        assert meter.model_calls == (1 if outcome == "uncharged" else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "supported", "contradicted", "insufficient_evidence", "malformed",
+    "wrong_model", "fallback", "fallback_source", "uncharged", "denied_mode",
+    "foreign_plan", "foreign_premise",
+])
+async def test_premise_assessment_uses_original_issued_scope_and_budget(outcome):
+    import json
+    from dataclasses import replace
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter, ExecutionTopology
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+    from ai_karen_engine.core.runtime.policy.runtime_policy import (
+        PolicyEvaluationRequest, RuntimePolicyEnforcer,
+    )
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    answer = "Therefore B."
+    runtime, gateway, _, request, _, _, retrieved = _synthesis_inputs(model_text=answer)
+    issuer = RuntimePolicyEnforcer()
+    context = ChatExecutionContext(
+        user_id="research-user", tenant_id="research-tenant",
+        session_id="research-session", request_id="research-request",
+        correlation_id="research-correlation",
+        authenticated_user=UserData(
+            user_id="research-user", tenant_id="research-tenant", roles=["user"],
+            permissions=[], is_active=True, is_verified=True,
+        ),
+    )
+    modes = [] if outcome == "denied_mode" else ["verification"]
+    issued = await issuer.evaluate(PolicyEvaluationRequest(
+        user_id=context.user_id, tenant_id=context.tenant_id,
+        session_id=context.session_id, correlation_id=context.correlation_id,
+        action="general_assist", requested_capabilities=[],
+        requested_reasoning_modes=modes, max_model_calls=2,
+    ))
+    assert issued.allowed and issued.allowed_reasoning_modes == modes
+    plan = issued.to_authorized_plan()
+    plan.topology = ExecutionTopology.REASONING
+    meter = ExecutionBudgetMeter(plan.budget)
+    issuer.bind_chat_model_policy(context=context, decision=issued)
+    context.bind_runtime_model_authority(plan, meter)
+    meter.start()
+    assert await meter.consume_model_call()
+    request.context = context
+    request.messages = [{"role": "user", "content": "Assume A and if A then B."}]
+    request.runtime_run_lease = None
+    request.attachment_references = []
+    runtime._composition.runtime_policy = issuer
+    decision = ExecutionDecision(
+        intent="general_assist", topology=ExecutionTopology.REASONING,
+        policy_decision_id=issued.decision_id, reasoning_modes=["verification"],
+    )
+    binding = PremiseAssessmentInput(
+        answer, ("foreign premise" if outcome == "foreign_premise" else request.messages[-1]["content"],),
+    )
+    candidate = gateway.generate.return_value
+
+    async def generate(task):
+        assert task.execution_admission.plan is plan
+        assert task.execution_admission.meter is meter
+        assert task.execution_admission.authenticated_context is context
+        assert task.preferred_model == candidate.model
+        assert meter.model_calls == 1
+        if outcome != "uncharged":
+            assert await meter.reserve_model_execution()
+        payload = json.loads(task.messages[-1]["content"])
+        assert task.response_schema == binding.to_response_schema()
+        schema = task.response_schema
+        assert schema["additionalProperties"] is False
+        assert schema["properties"]["input_sha256"]["const"] == binding.input_sha256
+        assert schema["properties"]["label"]["enum"] == [
+            "supported", "contradicted", "insufficient_evidence",
+        ]
+        refs = schema["properties"]["evidence_refs"]
+        assert refs["maxItems"] == 1
+        assert refs["items"]["properties"]["ordinal"]["const"] == 0
+        assert refs["items"]["properties"]["content_sha256"]["const"] == (
+            hashlib.sha256(binding.premises[0].encode("utf-8")).hexdigest()
+        )
+        proposal = {
+            "schema_version": payload["schema_version"],
+            "input_sha256": payload["input_sha256"],
+            "label": outcome if outcome in {"contradicted", "insufficient_evidence"} else "supported",
+            "evidence_refs": [{
+                "ordinal": 0,
+                "content_sha256": hashlib.sha256(binding.premises[0].encode("utf-8")).hexdigest(),
+            }],
+        }
+        return SimpleNamespace(
+            task_id=task.task_id, provider=candidate.provider,
+            model="other-model" if outcome == "wrong_model" else candidate.model,
+            response_source=("fallback_provider_runtime" if outcome == "fallback_source" else "provider_runtime"),
+            degraded=outcome == "fallback",
+            metadata={"fallback_level": 1 if outcome == "fallback" else 0},
+            text="not json" if outcome == "malformed" else json.dumps(proposal),
+        )
+
+    gateway.generate.side_effect = generate
+    selected_plan = replace(plan) if outcome == "foreign_plan" else plan
+    result = await runtime._assess_premise_candidate(
+        request, decision, selected_plan, meter, candidate, binding,
+    )
+    assert (result is not None) is (outcome in {"supported", "contradicted", "insufficient_evidence"})
+    if result is not None:
+        assert result.label == outcome
+        assert result.input_sha256 == binding.input_sha256
+    if outcome in {"denied_mode", "foreign_plan", "foreign_premise"}:
+        gateway.generate.assert_not_awaited()
+        assert meter.model_calls == 1
+        assert meter.reasoning_steps == 0
+    else:
+        gateway.generate.assert_awaited_once()
+        assert meter.reasoning_steps == 1
+        assert meter.model_calls == (1 if outcome == "uncharged" else 2)

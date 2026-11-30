@@ -68,6 +68,9 @@ class ExpressionTask:
     required_provider_capabilities: list[str] = field(default_factory=list)
     forbidden_provider_capabilities: list[str] = field(default_factory=list)
 
+    # Host-owned structured response contract, never from client metadata.
+    response_schema: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+
     async def require_remaining_execution_ms(self) -> float:
         """Read the original execution deadline without renewing its budget."""
         if self.remaining_execution_ms is None:

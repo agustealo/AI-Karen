@@ -128,6 +128,7 @@ BUILTIN_PROVIDER_ENDPOINTS: tuple[ProviderEndpoint, ...] = (
             "chat_completion",
             "streaming",
             "tools",
+            "structured_output",
             "embeddings",
         ),
         default_model=None,

@@ -49,6 +49,11 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
         registry = get_provider_registry_service()
         requested_provider = str(task.preferred_provider or "auto").strip() or "auto"
         requested_model = task.preferred_model
+        if task.response_schema is not None and task.token_sink is not None:
+            return self._failure_result(
+                task, started, "structured_response_streaming_unsupported",
+                requested_provider=requested_provider,
+            )
         provider_id = self._resolve_provider(task, is_cloud, registry)
         if not provider_id:
             return self._failure_result(
@@ -143,6 +148,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                         endpoint, messages=task.messages, model=effective_model,
                         max_tokens=task.max_tokens, temperature=task.temperature,
                         **({"local_only": True} if task.local_only else {}),
+                        **({"response_schema": task.response_schema} if task.response_schema is not None else {}),
                     )
                     await task.require_remaining_execution_ms()
                     if (
@@ -194,6 +200,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                     max_tokens=task.max_tokens,
                     temperature=task.temperature,
                     **({"local_only": True} if task.local_only else {}),
+                    **({"response_schema": task.response_schema} if task.response_schema is not None else {}),
                 )
             text = execution.text
             actual_provider = execution.provider_id
@@ -342,6 +349,8 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
         required_caps = {"chat_completion", "text_generation"} | {
             str(value).strip().lower() for value in task.required_provider_capabilities
         }
+        if task.response_schema is not None:
+            required_caps.add("structured_output")
         forbidden_caps = {
             str(value).strip().lower() for value in task.forbidden_provider_capabilities
         }
