@@ -863,7 +863,9 @@ def test_premise_assessment_rejects_invalid_judgment(mutation):
     ("oversized", "invalid_input"),
     ("malformed", "invalid_json_or_binding"),
     ("duplicate_key", "invalid_json_or_binding"),
-    ("schema", "schema_mismatch"),
+    ("schema", "schema_version_mismatch"),
+    ("root", "root_not_object"),
+    ("properties", "property_set_mismatch missing=label unexpected_count=1"),
     ("digest", "input_digest_mismatch"),
     ("label", "invalid_label"),
     ("collection", "invalid_reference_collection"),
@@ -891,6 +893,9 @@ def test_premise_rejection_diagnostics_are_fixed_and_private(fault, code, caplog
     }
     if fault == "schema":
         payload["schema_version"] = "private-invalid-schema"
+    elif fault == "properties":
+        del payload["label"]
+        payload["private-unexpected-key\nforged-log"] = "private-output"
     elif fault == "digest":
         payload["input_sha256"] = "private-invalid-digest"
     elif fault == "label":
@@ -906,7 +911,9 @@ def test_premise_rejection_diagnostics_are_fixed_and_private(fault, code, caplog
     elif fault == "missing_evidence":
         payload["evidence_refs"] = []
     raw = json.dumps(payload)
-    if fault == "empty":
+    if fault == "root":
+        raw = json.dumps(["private-output"])
+    elif fault == "empty":
         raw = ""
     elif fault == "oversized":
         raw = "private-output" * 6000
