@@ -211,15 +211,15 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
     "timer.manage": {
         # Timer commands require a durable scheduler receipt. In-memory alarm
         # definitions and generated prose are not execution evidence.
-        "triggers": ["start timer", "set a timer", "timer running", "show timer", "timer reminder", "stopwatch", "stop clock", "countdown"],
+        "triggers": ["start timer", "set a timer", "timer running", "show timer", "timer reminder", "countdown"],
         "patterns": [
-            r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:(?:me\s+)?a\s+)?(?:\d+\s*(?:second|minute|hour|sec|min|hr)s?\s+)?(?:timer|stopwatch|stop\s*clock|countdown)(?:\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?)?[?!.]*$",
-            r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:me\s+)?(?:a\s+)?(?:timer|stopwatch|stop\s*clock|countdown)\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?[?!.]*$",
-            r"^(?:please\s+)?(?:show|display|open|hide|stop|pause|resume|cancel|restart|reset)\s+(?:(?:me\s+)?(?:the|my|a|live)\s+)?(?:live\s+)?(?:timer|stopwatch|stop\s*clock|countdown)[?!.]*$",
-            r"^(?:can|could|would)\s+you\s+(?:please\s+)?(?:show|display|open|hide|stop|pause|resume|cancel)\s+(?:(?:me\s+)?(?:the|my|a|live)\s+)?(?:live\s+)?(?:timer|stopwatch|stop\s*clock|countdown)[?!.]*$",
-            r"^(?:can|could|would)\s+you\s+not\s+(?:show|display)\s+(?:me\s+)?(?:the\s+)?(?:live\s+)?(?:timer|stopwatch|stop\s*clock|countdown)[?!.]*$",
-            r"^(?:is|has)\s+(?:my|the)\s+(?:timer|stopwatch|stop\s*clock|countdown)\s+(?:still\s+)?(?:active|running|finished|expired|started|stopped)[?!.]*$",
-            r"^(?:what(?:'s|\s+is)\s+)?(?:the\s+)?(?:status|remaining\s+time|time\s+left)\s+(?:of|on|for)\s+(?:my|the)\s+(?:timer|stopwatch|stop\s*clock|countdown)[?!.]*$",
+            r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:(?:me\s+)?a\s+)?(?:\d+\s*(?:second|minute|hour|sec|min|hr)s?\s+)?(?:timer|countdown)(?:\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?)?[?!.]*$",
+            r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:me\s+)?(?:a\s+)?(?:timer|countdown)\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?[?!.]*$",
+            r"^(?:please\s+)?(?:show|display|open|hide|stop|pause|resume|cancel|restart|reset)\s+(?:(?:me\s+)?(?:the|my|a|live)\s+)?(?:live\s+)?(?:timer|countdown)[?!.]*$",
+            r"^(?:can|could|would)\s+you\s+(?:please\s+)?(?:show|display|open|hide|stop|pause|resume|cancel)\s+(?:(?:me\s+)?(?:the|my|a|live)\s+)?(?:live\s+)?(?:timer|countdown)[?!.]*$",
+            r"^(?:can|could|would)\s+you\s+not\s+(?:show|display)\s+(?:me\s+)?(?:the\s+)?(?:live\s+)?(?:timer|countdown)[?!.]*$",
+            r"^(?:is|has)\s+(?:my|the)\s+(?:timer|countdown)\s+(?:still\s+)?(?:active|running|finished|expired|started|stopped)[?!.]*$",
+            r"^(?:what(?:'s|\s+is)\s+)?(?:the\s+)?(?:status|remaining\s+time|time\s+left)\s+(?:of|on|for)\s+(?:my|the)\s+(?:timer|countdown)[?!.]*$",
             r"^(?:i\s+)?(?:didn'?t|did\s+not|haven'?t|have\s+not)\s+(?:get|receive)\s+(?:any|the|my|a)\s+(?:timer\s+)?reminder[?!.]*$",
             r"^(?:will|did|can)\s+(?:you|karen)\s+(?:send|notify|remind)\s+me\s+(?:when|after)\s+(?:my|the)\s+(?:timer|countdown)\s+(?:ends|finishes|expires)[?!.]*$",
         ],
@@ -282,6 +282,22 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
         ],
         "required_capability": "system.resources",
         "handler": "system_resources",
+        "requires_live_data": True,
+        "allow_llm_only": False,
+    },
+    "time.stopwatch": {
+        "triggers": [
+            "stopwatch", "start stopwatch", "open stopwatch", "pause stopwatch",
+            "resume stopwatch", "reset stopwatch", "stop stopwatch", "pin stopwatch",
+        ],
+        "patterns": [
+            r"^(?:please\s+)?(?:the\s+)?stop\s*watch(?:\s+status)?[?!.]*$",
+            r"\b(?:use|open|show|launch|start|run|begin|pause|resume|continue|stop|reset|clear|pin|check|create|make|give|put|add|enable|pull\s+up|bring\s+up)\b[^?!.]*\bstop\s*watch\b",
+            r"\bstop\s*watch\b[^?!.]*\b(?:start|run|pause|resume|stop|reset|clear|pin|status|inside\s+chat|pinned|available)\b",
+            r"\b(?:start|run|begin|set|pause|resume|stop|reset)\b[^?!.]*\bstop\s*clock\b",
+        ],
+        "required_capability": "time_query",
+        "preferred_plugin": "time-query",
         "requires_live_data": True,
         "allow_llm_only": False,
     },
@@ -743,9 +759,21 @@ def resolve_capability_decision(
     )
     # Explicit catalog discovery, use and lifecycle requests must outrank
     # unanchored generic search/weather patterns, but CORTEX grants no action.
-    explicit_plugin = plugin_request is not None and (
-        plugin_request.operation in {"list", "discover", "use", "manage"}
-        or re.search(r"\b(?:plugins?|integrations?)\b", query, re.IGNORECASE)
+    # Exception: an explicit capability request naming a specific plugin feature
+    # (such as the time-query stopwatch) routes to that governed capability.
+    q_prelim = " ".join(str(query or "").casefold().replace("’", "'").split())
+    stopwatch_patterns = CAPABILITY_ROUTES["time.stopwatch"]["patterns"]
+    is_explicit_stopwatch = any(
+        re.search(pattern, q_prelim, flags=re.IGNORECASE)
+        for pattern in stopwatch_patterns
+    )
+    explicit_plugin = (
+        not is_explicit_stopwatch
+        and plugin_request is not None
+        and (
+            plugin_request.operation in {"list", "discover", "use", "manage"}
+            or re.search(r"\b(?:plugins?|integrations?)\b", query, re.IGNORECASE)
+        )
     )
     if explicit_plugin and plugin_request is not None:
         return _plugin_inspection_decision(plugin_request, confidence=confidence)

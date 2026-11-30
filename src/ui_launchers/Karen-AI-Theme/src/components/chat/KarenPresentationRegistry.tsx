@@ -10,13 +10,14 @@ import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope, type A
 import { authService } from "@/lib/auth";
 import { AUTH_INVALIDATED_EVENT, AUTH_USER_UPDATED_EVENT } from "@/lib/auth-events";
 import { KarenWeatherPresentation, normalizeWeatherObservation } from "./KarenWeatherPresentation";
+import { KarenStopwatchPresentation, type StopwatchPresentationData } from "./KarenStopwatchPresentation";
 
 const MAX_PRESENTATION_BYTES = 32_768;
 
 const presentationSchema = z.object({
   schema_version: z.literal(1),
   presentation_id: z.string().min(1).max(160),
-  component_type: z.enum(["weather.observation", "weather.comparison", "planner.task_list", "time.observation", "date.observation", "surface.composition", "search.results", "data.table", "chart.bar", "code.artifact", "document.artifact"]),
+  component_type: z.enum(["weather.observation", "weather.comparison", "planner.task_list", "time.observation", "date.observation", "time.stopwatch", "surface.composition", "search.results", "data.table", "chart.bar", "code.artifact", "document.artifact"]),
   data: z.unknown(),
   evidence_ref: z.string().min(1).max(160),
   correlation_id: z.string().max(160).optional(),
@@ -118,6 +119,17 @@ export function parseKarenPresentation(value: unknown): KarenPresentationEnvelop
     if (typeof clock !== "string" || !clock.trim() || clock.length > 160) return null;
     if (timezone !== undefined && (typeof timezone !== "string" || timezone.length > 100)) return null;
     if (Object.keys(value).some((key) => !["formatted", "timezone"].includes(key))) return null;
+  } else if (result.data.component_type === "time.stopwatch") {
+    const value = result.data.data;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const sw = value as Record<string, unknown>;
+    if (Object.keys(sw).some((key) => !["id", "name", "running", "paused", "elapsed_ms", "last_updated_at", "pin_requested"].includes(key))) return null;
+    if (typeof sw.running !== "boolean" || typeof sw.paused !== "boolean") return null;
+    if (typeof sw.elapsed_ms !== "number" || !Number.isFinite(sw.elapsed_ms) || sw.elapsed_ms < 0) return null;
+    if (sw.last_updated_at !== undefined && sw.last_updated_at !== null && (typeof sw.last_updated_at !== "string" || sw.last_updated_at.length > 80)) return null;
+    if (sw.id !== undefined && (typeof sw.id !== "string" || !sw.id || sw.id.length > 80)) return null;
+    if (sw.name !== undefined && (typeof sw.name !== "string" || !sw.name || sw.name.length > 120)) return null;
+    if (sw.pin_requested !== undefined && typeof sw.pin_requested !== "boolean") return null;
   } else if (result.data.component_type === "chart.bar") {
     const raw = result.data.data;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -367,6 +379,10 @@ export function KarenPresentationRegistry({ data }: { data: unknown }) {
         {display.date && <p className="mt-1 text-xs text-muted-foreground">{display.date}</p>}
         {clock.timezone && <p className="mt-1 text-xs text-muted-foreground">{clock.timezone}</p>}
       </section>;
+    }
+    case "time.stopwatch": {
+      const stopwatch = envelope.data as StopwatchPresentationData;
+      return <KarenStopwatchPresentation key={envelope.presentation_id} data={stopwatch} />;
     }
     case "chart.bar": {
       const chart = envelope.data as {

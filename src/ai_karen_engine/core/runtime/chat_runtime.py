@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import hashlib
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -4732,9 +4733,39 @@ class ChatRuntime:
                     break
 
         verified_time_plugin = (
-            decision.intent == "time.current"
+            decision.intent in {"time.current", "time.stopwatch"}
             and authorized and result.source == "plugin"
         )
+        if decision.intent == "time.stopwatch" and verified_time_plugin and isinstance(result.payload, dict):
+            sw = result.payload.get("stopwatch")
+            if isinstance(sw, dict):
+                latest_user = next(
+                    (
+                        str(message.get("content") or "")
+                        for message in reversed(getattr(request, "messages", None) or [])
+                        if isinstance(message, dict) and message.get("role") == "user"
+                    ),
+                    "",
+                )
+                pin_requested = bool(re.search(r"\bpin(?:ned)?\b", latest_user, re.IGNORECASE))
+                candidate = {
+                    "schema_version": 1,
+                    "presentation_id": f"stopwatch-{request.context.request_id}",
+                    "component_type": "time.stopwatch",
+                    "data": {
+                        "id": str(sw.get("id") or "default"),
+                        "name": str(sw.get("name") or "Stopwatch"),
+                        "running": bool(sw.get("running", False)),
+                        "paused": bool(sw.get("paused", False)),
+                        "elapsed_ms": int(sw.get("elapsed_ms") or 0),
+                        "last_updated_at": sw.get("last_updated_at"),
+                        **({"pin_requested": True} if pin_requested else {}),
+                    },
+                    "evidence_ref": f"{request.context.request_id}:{result.source_id}",
+                    "correlation_id": request.context.correlation_id,
+                }
+                from ai_karen_engine.core.runtime.presentation_contract import validate_presentation
+                presentation = validate_presentation(candidate)
         if decision.intent == "time.current" and (verified_tool or verified_time_plugin) and isinstance(result.payload, dict):
             payload = result.payload
             candidate = {
@@ -5119,10 +5150,12 @@ class ChatRuntime:
                 raise AttachmentAdmissionDenied("attachment_session_denied")
             accepted["answer_composition_status"] = "source_observation"
             return answer, accepted
-        if decision.intent in {"search.general", "search.weather", "time.current"}:
+        if decision.intent in {"search.general", "search.weather", "time.current", "time.stopwatch"}:
             # A failed or denied capability must not be classified as grounded
             # evidence or a model response merely because text was returned.
             accepted["answer_composition_status"] = "capability_unavailable"
+        if result.success and decision.intent == "time.stopwatch":
+            accepted["answer_composition_status"] = "source_observation"
         if result.success and decision.intent in {
             "search.general", "search.weather", "time.current"
         }:
@@ -6610,9 +6643,23 @@ class ChatRuntime:
 
     @staticmethod
     def _requires_candidate_assessment(decision: ExecutionDecision) -> bool:
+        """Restrict premise verification to pure verification-mode reasoning turns.
+
+        Keep this predicate aligned with `_execute_bound_assessment` so ordinary
+        capability, creative, utility, or memory-recalled turns are never routed
+        into a premise-verification gate that will deterministically reject them.
+        """
         return (
             decision.topology is ExecutionTopology.REASONING
-            and "verification" in decision.reasoning_modes
+            and set(decision.reasoning_modes) == {"verification"}
+            and not decision.graph_required
+            and not decision.tool_requirements
+            and not decision.plugin_candidates
+            and not decision.memory_recall_required
+            and decision.intent not in {
+                "search.general",
+                GENERATED_TEXT_ARTIFACT_CAPABILITY,
+            }
         )
 
     async def _resolve_assessed_delivery(
@@ -7052,6 +7099,61 @@ class ChatRuntime:
     # Helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _detect_immediate_followup_anchor(
+        messages: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        """Anchor short anaphoric/refinement follow-ups to the preceding turn.
+
+        Prevents small local models or unrelated proactive-continuity items from
+        jumping back to earlier topics when the user asks to refine or
+        personalize the immediately preceding deliverable (e.g. a story or joke).
+        """
+        if not isinstance(messages, list) or len(messages) < 3:
+            return None
+        latest = messages[-1]
+        prev_assistant = messages[-2]
+        prev_user = messages[-3]
+        if (
+            not isinstance(latest, dict)
+            or not isinstance(prev_assistant, dict)
+            or not isinstance(prev_user, dict)
+            or str(latest.get("role") or "").lower() != "user"
+            or str(prev_assistant.get("role") or "").lower() != "assistant"
+            or str(prev_user.get("role") or "").lower() != "user"
+        ):
+            return None
+        latest_text = " ".join(str(latest.get("content") or "").strip().split())
+        if not latest_text or len(latest_text) > 120:
+            return None
+        lowered = latest_text.casefold().replace("’", "'")
+        followup_pattern = re.compile(
+            r"^(?:something\s+(?:closer|more|else|different|like|better|shorter|longer|funnier)|"
+            r"(?:make|keep|rewrite|redo|try|tailor|personalize)\s+(?:it|that|this|again)|"
+            r"(?:try|do)\s+(?:again|another(?:\s+one)?)|"
+            r"(?:another|different|one\s+more)(?:\s+one)?|"
+            r"(?:closer\s+to|more\s+(?:like|to|my)|less\s+|too\s+|"
+            r"shorter|longer|funnier|simpler|darker|lighter|better))"
+            r"(?:\b|$)",
+            re.IGNORECASE,
+        )
+        if not followup_pattern.search(lowered):
+            return None
+        prev_user_text = " ".join(str(prev_user.get("content") or "").strip().split())[:160]
+        if not prev_user_text:
+            return None
+        return (
+            f"Active follow-up referent: The user's latest message ({latest_text!r}) "
+            f"is a direct refinement or personalization of the immediately preceding "
+            f"exchange (previous user request: {prev_user_text!r}). "
+            "Keep that exact deliverable and topic as the subject; do not jump back "
+            "to earlier topics from the conversation (such as timers, stopwatches, or "
+            "earlier questions). Use any authorized user preferences, interests, or "
+            "context from memory to tailor this deliverable, and if no specific taste "
+            "or genre preference is known, provide a fresh personalized variation or "
+            "ask one concise clarifying question."
+        )
+
     async def _assemble_prompt(
         self,
         request: ChatExecutionRequest,
@@ -7171,6 +7273,32 @@ class ChatRuntime:
                 or definition is None or not definition.system_instructions
             ):
                 raise PermissionError("generated_artifact_prompt_denied")
+        prompt_messages = (
+            [{"role": "user", "content": latest["content"]}]
+            if generated_text else ChatRuntime._prompt_messages_with_admitted_attachments(request)
+        )
+        discourse_guidance_parts: List[str] = []
+        suppress_continuity = False
+        if not generated_text:
+            if decision.policy_constraints.get("personal_evidence_expansion_requested"):
+                suppress_continuity = True
+                discourse_guidance_parts.append(
+                    "Personal context expansion: The user already received their basic "
+                    "biographical facts in the previous turn and is asking for deeper or "
+                    "additional authorized context about themselves. Synthesize other "
+                    "authorized details from the recalled memories (such as preferences, "
+                    "projects, goals, interests, or recurring topics) without repeating "
+                    "the exact same basic facts verbatim. Clearly distinguish explicit "
+                    "stored facts from observed patterns. If no additional authorized "
+                    "details exist beyond what was already stated, state that plainly "
+                    "and honestly without inventing traits."
+                )
+            else:
+                followup_anchor = ChatRuntime._detect_immediate_followup_anchor(prompt_messages)
+                if followup_anchor:
+                    suppress_continuity = True
+                    discourse_guidance_parts.append(followup_anchor)
+
         assembly_request = PromptAssemblyRequest(
             persona=persona_presentation,
             prompt_id=prompt_id,
@@ -7178,9 +7306,13 @@ class ChatRuntime:
             system_instructions=definition.system_instructions if definition else "",
             memory_items=recall_items if decision.memory_recall_required else [],
             continuity_items=(
-                list(continuity_items)
-                if decision.memory_recall_required
-                else []
+                []
+                if suppress_continuity
+                else (
+                    list(continuity_items)
+                    if decision.memory_recall_required
+                    else []
+                )
             ),
             tool_contracts=[
                 {"name": name, "description": ""}
@@ -7191,6 +7323,8 @@ class ChatRuntime:
                 "workflow_version": decision.workflow_version,
                 "requires_human_gate": decision.requires_human_gate,
                 "requires_resumability": decision.requires_resumability,
+                **({"discourse_guidance": "\n\n".join(discourse_guidance_parts)}
+                   if discourse_guidance_parts else {}),
                 **({"reasoning_preflight": dict(reasoning_preflight)}
                    if reasoning_preflight else {}),
                 **({"verified_workspace_run": {
@@ -7212,10 +7346,7 @@ class ChatRuntime:
                    else {}),
             },
             token_budget=decision.token_budget,
-            messages=(
-                [{"role": "user", "content": latest["content"]}]
-                if generated_text else ChatRuntime._prompt_messages_with_admitted_attachments(request)
-            ),
+            messages=prompt_messages,
         )
 
         assembly_started = time.perf_counter()

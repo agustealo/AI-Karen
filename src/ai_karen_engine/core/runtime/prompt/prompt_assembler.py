@@ -253,7 +253,19 @@ class PromptAssembler:
             ]
 
         if request.workflow_context:
-            messages.append(self._build_workflow_message(request.workflow_context))
+            discourse_guidance = request.workflow_context.get("discourse_guidance")
+            wf_payload = (
+                {k: v for k, v in request.workflow_context.items() if k != "discourse_guidance"}
+                if discourse_guidance else request.workflow_context
+            )
+            if wf_payload:
+                messages.append(self._build_workflow_message(wf_payload))
+            if isinstance(discourse_guidance, str) and discourse_guidance.strip():
+                messages.append({
+                    "role": "system",
+                    "content": discourse_guidance.strip(),
+                    "source": "discourse_guidance",
+                })
 
         if request.provider_capabilities:
             messages.append(
