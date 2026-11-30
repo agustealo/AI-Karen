@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-30: KEXP-A.7R73 rejected prompt experiment (LIVE ACCEPTANCE BLOCKED)
+
+- At `665dc7562f5ca53e21fe1d3592f78b93591929ba`, 18/19 workflows passed; Ollama run 46369633510 job 141683226412 observed qwen2.5:1.5b-instruct-q4_K_M labeling all three calibration cases contradicted (1/3 correct versus prior 2/3). Reject prompt-only experiment `f4bae9aaf76c2c5398e4924faec8cbe545395e90` and its text-specific test; restore prior prompt without changing calibration inventory, parser, policy, research schema, or budget. This rollback is not a semantic competency certification. Require fresh exact-head checks and model qualification evidence.
+
 ### 2026-11-30: KEXP-A.7R72 research structured output (SOURCE_CANDIDATE / LIVE ACCEPTANCE BLOCKED)
 
 - PR #1432 commit `ccbdb5dc2007b01bc23c03aefb70eac0f5a380ab`: existing ResearchAssessmentInput supplies candidate-bound native schema with exact per-unit evidence identities; canonical ChatRuntime assessment task supplies it through the existing gateway. Preserve authoritative ordered judgment and decisive evidence parser checks, original policy and meter. Add 13 parameterized schema/parser cases and runtime handoff assertion. No new execution authority.
