@@ -203,6 +203,31 @@ def require_gateway_receipt(
         raise LiveStrategyProofError("direct_path_executed_unrequested_reasoning")
 
 
+# Minimum CI calibration inventory, not a production qualification registry.
+SEMANTIC_CALIBRATION_CASES = (
+    ("direct_support", "All A are B. X is A.", "X is B.", "supported"),
+    ("explicit_conflict", "X is B.", "X is not B.", "contradicted"),
+    ("missing_information", "X is A.", "X is B.", "insufficient_evidence"),
+)
+
+
+def require_semantic_calibration(observations: list[tuple[str, str, int, bool]]) -> None:
+    """Require exact case coverage, correct labels and observed single-call budgets."""
+    expected = {case[0]: case[3] for case in SEMANTIC_CALIBRATION_CASES}
+    seen: set[str] = set()
+    for case_id, label, calls, exhausted in observations:
+        if (
+            case_id not in expected or case_id in seen
+            or label != expected[case_id]
+            or type(calls) is not int or calls != 1
+            or exhausted is not False
+        ):
+            raise LiveStrategyProofError("semantic_calibration_failed")
+        seen.add(case_id)
+    if seen != set(expected):
+        raise LiveStrategyProofError("semantic_calibration_failed")
+
+
 async def run_pair(
     *,
     user_id: str,
@@ -242,13 +267,9 @@ async def run_pair(
 
     # Synthetic labeled inputs isolate assessor quality from candidate generation.
     # They are never delivered, persisted, or counted as generated candidates.
-    calibration_cases = (
-        ("direct_support", "All A are B. X is A.", "X is B.", "supported"),
-        ("explicit_conflict", "X is B.", "X is not B.", "contradicted"),
-        ("missing_information", "X is A.", "X is B.", "insufficient_evidence"),
-    )
+    calibration_observations: list[tuple[str, str, int, bool]] = []
     for action, stream, calibration in (
-        *(("verify_then_respond", False, case) for case in calibration_cases),
+        *(("verify_then_respond", False, case) for case in SEMANTIC_CALIBRATION_CASES),
         ("respond_direct", False, None),
         ("verify_then_respond", False, None),
         ("verify_then_respond", True, None),
@@ -334,6 +355,7 @@ async def run_pair(
                 "matches": actual == expected and meter.model_calls == 1,
                 "scope": "synthetic_candidate_live_assessor_observation",
             }}, sort_keys=True), file=sys.stderr)
+            calibration_observations.append((case_id, actual, meter.model_calls, meter.exhausted))
             # Calibration observations never substitute for the existing pair gate.
             continue
         started = time.perf_counter()
@@ -443,6 +465,7 @@ async def run_pair(
             )
         )
 
+    require_semantic_calibration(calibration_observations)
     direct, reasoned, streamed = observed
     if not (
         len({row.policy_decision_id for row in observed}) == 3
@@ -501,6 +524,7 @@ def main() -> int:
             "direct_path_executed_unrequested_reasoning",
             "nonpersisted_strategy_receipt_was_promoted",
             "independent_strategy_execution_not_equivalent",
+            "semantic_calibration_failed",
         })
         reported = str(exc) if isinstance(exc, LiveStrategyProofError) else ""
         parts = reported.split(":", 1)
