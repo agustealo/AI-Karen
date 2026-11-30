@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import secrets
 import shutil
@@ -1338,9 +1339,52 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             return output
 
                         hooks.setattr(handler, "execute", held_execute)
-                        invocation = asyncio.create_task(executor.execute(
-                            request=request, decision=document_decision, plan=plan, meter=meter,
+                        from fastapi import HTTPException
+                        from ai_karen_engine.api_routes.chat import runtime as chat_ingress
+                        from ai_karen_engine.core.runtime import chat_run_lifecycle as lifecycle
+                        from ai_karen_engine.core.runtime.chat_runtime_contract import (
+                            ChatStreamChunk, ChatStreamEventType,
+                        )
+
+                        coordinator = lifecycle.ChatRunCoordinator(runs)
+                        hooks.setattr(lifecycle, "get_conversation_runtime_gateway", lambda: gateway)
+                        hooks.setattr(lifecycle, "_heartbeat_seconds", lambda: 0.05)
+                        hooks.setattr(chat_ingress, "get_chat_run_coordinator", lambda: coordinator)
+                        features = get_runtime_settings().features
+                        hooks.setattr(features, "enable_ag_ui_bridge", True)
+                        hooks.setattr(features, "enable_ag_ui_durable_runs", True)
+                        hooks.setattr(features, "enable_ag_ui_event_journal", False)
+
+                        async def document_stream(runtime_request):
+                            assert runtime_request is request
+                            result = await executor.execute(
+                                request=runtime_request, decision=document_decision,
+                                plan=plan, meter=meter,
+                            )
+                            answer, metadata = await runtime._compose_direct_capability_answer(
+                                runtime_request, document_decision, plan, meter,
+                                result, result.normalized_metadata(),
+                            )
+                            saved = await runtime._persist_transcript(runtime_request, answer, metadata)
+                            assert saved.success
+                            yield ChatStreamChunk(
+                                type=ChatStreamEventType.CONTENT, content=answer,
+                                correlation_id=ctx.correlation_id,
+                            )
+
+                        # The stream adapter is a fixture, but the actual Stop route,
+                        # coordinator, SQL ledger, plugin and publication are real.
+                        hooks.setattr(chat_ingress, "get_chat_runtime", lambda: SimpleNamespace(
+                            execute_stream=document_stream,
                         ))
+
+                        async def collect_wire():
+                            return [packet async for packet in chat_ingress._ag_ui_sse(
+                                request, thread_id=conversation,
+                                run_id=run.transport_run_id, run_lease=run,
+                            )]
+
+                        invocation = asyncio.create_task(collect_wire())
                         original_conversation = conversation
                         try:
                             assert await asyncio.to_thread(started.wait, 5)
@@ -1348,16 +1392,42 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             assert worker is not None and not worker.done()
                             assert len(kernel.active_executions()) == 1
                             assert meter.tool_calls == 1 and meter.model_calls == 0
-                            invocation.cancel()
-                            with pytest.raises(asyncio.CancelledError):
-                                await invocation
+                            # Call the actual handler with the already validated principal.
+                            # HTTP middleware is deliberately outside this test boundary.
+                            with pytest.raises(HTTPException) as denied_stop:
+                                await chat_ingress.cancel_ag_ui_chat_run(
+                                    conversation, run.transport_run_id,
+                                    UserData(user_id=other_owner, tenant_id=tenant),
+                                )
+                            assert denied_stop.value.status_code == 404
+                            assert await observe(run) == ("running", 0)
+                            response = await chat_ingress.cancel_ag_ui_chat_run(
+                                conversation, run.transport_run_id, ctx.authenticated_user,
+                            )
+                            assert response.status_code == 202
+                            assert json.loads(response.body) == {
+                                "status": "cancelling", "cancel_requested": True,
+                                "cancellation_confirmed": False,
+                            }
+                            packets = await asyncio.wait_for(invocation, 5)
+                            events = [json.loads(packet[6:]) for packet in packets
+                                      if packet.startswith("data: ")]
+                            assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_ERROR"]
+                            assert events[-1]["code"] == "CHAT_STREAM_CANCELLED"
+                            assert body not in "".join(packets)
                             assert kernel.active_executions() == {}
                             assert instance._worker is worker and not worker.done()
                             assert not computed.is_set()
                             assert audit_codes == []
-                            assert await observe(run) == ("running", 0)
-                            assert await runs.finish(run, status="cancelled")
                             assert await observe(run) == ("cancelled", 0)
+                            confirmed = await chat_ingress.get_ag_ui_chat_run_status(
+                                conversation, run.transport_run_id, ctx.authenticated_user,
+                            )
+                            assert confirmed.status_code == 200
+                            assert json.loads(confirmed.body) == {
+                                "status": "cancelled", "cancel_requested": True,
+                                "cancellation_confirmed": True,
+                            }
 
                             async def fresh_request(label):
                                 nonlocal conversation
