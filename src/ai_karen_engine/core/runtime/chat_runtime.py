@@ -6608,6 +6608,7 @@ class ChatRuntime:
             and generation_meta.get("actual_model")
         ):
             binding = PremiseAssessmentInput(text, (latest,))
+            calls_before = meter.model_calls
             proposal = await self._assess_premise_candidate(
                 request, decision, plan, meter, candidate, binding,
                 execution_evidence=execution_evidence,
@@ -6615,6 +6616,30 @@ class ChatRuntime:
             if proposal is not None and proposal.input_sha256 != binding.input_sha256:
                 logger.warning("assessment_rejected:input_binding", extra={"stage": "input_binding", "assessment_kind": "premise"})
                 proposal = None
+            if proposal is not None and proposal.label == "supported":
+                receipt = execution_evidence[0] if len(execution_evidence) == 1 else None
+                expected_refs = ((0, hashlib.sha256(latest.encode("utf-8")).hexdigest()),)
+                if not (
+                    type(receipt) is _PremiseAssessmentExecution
+                    and receipt.meter is meter
+                    and receipt.schema_version == "premise_assessment_execution_v1"
+                    and receipt.policy_decision_id == plan.policy_decision_id == decision.policy_decision_id
+                    and receipt.task_id == f"premise_assessment_{request.context.correlation_id}"
+                    and receipt.actual_provider == candidate.provider
+                    and receipt.actual_model == candidate.model
+                    and receipt.response_source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+                    and receipt.candidate_sha256 == binding.answer_sha256
+                    and receipt.input_sha256 == binding.input_sha256
+                    and receipt.assessment_status == proposal.label
+                    and receipt.independent_verification_proven is False
+                    and type(receipt.assessment_model_calls) is int
+                    and 0 < receipt.assessment_model_calls == meter.model_calls - calls_before
+                    and 0 < calls_before < meter.model_calls <= decision.max_model_calls
+                    and receipt.evidence_refs == proposal.evidence_refs == expected_refs
+                    and type(receipt.evidence_refs[0][0]) is int
+                ):
+                    logger.warning("assessment_rejected:delivery_receipt")
+                    proposal = None
         else:
             logger.warning("assessment_rejected:candidate_provenance", extra={"stage": "candidate_provenance", "assessment_kind": "premise"})
         meta = self._combine_reasoning_and_generation_receipts(
@@ -6632,8 +6657,7 @@ class ChatRuntime:
         if proposal is not None and proposal.label == "supported":
             meta["premise_assessment_candidate_sha256"] = binding.answer_sha256
             meta["premise_assessment_input_sha256"] = binding.input_sha256
-            if len(execution_evidence) == 1:
-                meta["premise_assessment_execution"] = execution_evidence[0]
+            meta["premise_assessment_execution"] = execution_evidence[0]
             return text, meta
 
         # Never persist or deliver a rejected candidate as an assessed answer.

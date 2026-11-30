@@ -13,9 +13,23 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime, _PremiseAssessmentExecution
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatStreamChunk
 from ai_karen_engine.core.runtime.contracts import ExecutionTopology
+
+
+def _mock_assessment_receipt(request, decision, meter, candidate, binding, proposal):
+    """Simulate a charged assessor receipt, not a live inference proof."""
+    meter.model_calls += 1
+    return _PremiseAssessmentExecution(
+        policy_decision_id=decision.policy_decision_id,
+        task_id=f"premise_assessment_{request.context.correlation_id}",
+        actual_provider=candidate.provider, actual_model=candidate.model,
+        response_source=candidate.response_source,
+        candidate_sha256=binding.answer_sha256, input_sha256=binding.input_sha256,
+        assessment_status=proposal.label, assessment_model_calls=1,
+        evidence_refs=proposal.evidence_refs, meter=meter,
+    )
 
 
 def _runtime(*, status: str = "abstained", modes: list[str] | None = None,
@@ -47,6 +61,7 @@ def _runtime(*, status: str = "abstained", modes: list[str] | None = None,
     )
 
     async def generate(*args, candidate_sink=None, **kwargs):
+        args[3].model_calls += 1
         if candidate_sink is not None:
             candidate_sink(candidate)
         return candidate.text, {
@@ -65,10 +80,14 @@ def _runtime(*, status: str = "abstained", modes: list[str] | None = None,
         assert received_candidate is candidate
         assert binding.candidate == candidate.text
         assert binding.premises == (request.messages[-1]["content"],)
-        return PremiseAssessmentProposal(
+        proposal = PremiseAssessmentProposal(
             binding.input_sha256, "supported",
             ((0, binding.to_assessor_payload()["premises"][0]["content_sha256"]),),
         )
+        execution_evidence.append(_mock_assessment_receipt(
+            request, decision, meter, received_candidate, binding, proposal,
+        ))
+        return proposal
 
     runtime._assess_premise_candidate = AsyncMock(side_effect=assess)
     return runtime
@@ -85,12 +104,15 @@ def _inputs(*, preferred: bool = True, risk: str = "low"):
         topology=ExecutionTopology.REASONING,
         reasoning_modes=["verification"],
         risk_level=SimpleNamespace(value=risk),
+        policy_decision_id="policy-test",
+        max_model_calls=2,
     )
     plan = SimpleNamespace(
         topology=ExecutionTopology.REASONING,
         reasoning_modes=["verification"],
     )
-    # Mocked generation and assessment do not reserve actual transport calls.
+    plan.policy_decision_id = decision.policy_decision_id
+    # Mocked transport accounts for simulated calls only.
     meter = SimpleNamespace(model_calls=0)
     return request, decision, plan, meter
 
@@ -315,7 +337,11 @@ async def test_stream_preserves_real_provider_deltas_and_terminal_receipt() -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("label", ["supported", "contradicted", "insufficient_evidence", "unavailable", "foreign_digest"])
+@pytest.mark.parametrize("label", [
+    "supported", "contradicted", "insufficient_evidence", "unavailable",
+    "foreign_digest", "missing_receipt", "duplicate_receipt", "foreign_meter",
+    "foreign_provider", "foreign_candidate", "zero_calls",
+])
 @pytest.mark.parametrize("stream", [False, True])
 async def test_verification_delivery_requires_bound_supported_assessment(label, stream):
     from ai_karen_engine.services.response.response_contracts import PremiseAssessmentProposal
@@ -329,11 +355,27 @@ async def test_verification_delivery_requires_bound_supported_assessment(label, 
         assert binding.premises == (request.messages[-1]["content"],)
         if label == "unavailable":
             return None
-        return PremiseAssessmentProposal(
+        from dataclasses import replace
+
+        proposal = PremiseAssessmentProposal(
             "foreign" if label == "foreign_digest" else binding.input_sha256,
-            "supported" if label == "foreign_digest" else label,
+            label if label in {"contradicted", "insufficient_evidence"} else "supported",
             ((0, binding.to_assessor_payload()["premises"][0]["content_sha256"]),),
         )
+        receipt = _mock_assessment_receipt(req, dec, budget, candidate, binding, proposal)
+        mutations = {
+            "foreign_meter": {"meter": SimpleNamespace(model_calls=2)},
+            "foreign_provider": {"actual_provider": "foreign"},
+            "foreign_candidate": {"candidate_sha256": "a" * 64},
+            "zero_calls": {"assessment_model_calls": 0},
+        }
+        if label in mutations:
+            receipt = replace(receipt, **mutations[label])
+        if label != "missing_receipt":
+            execution_evidence.append(receipt)
+        if label == "duplicate_receipt":
+            execution_evidence.append(receipt)
+        return proposal
 
     runtime._assess_premise_candidate.side_effect = assess
     if stream:
@@ -351,9 +393,10 @@ async def test_verification_delivery_requires_bound_supported_assessment(label, 
     assert meta["reasoning_status"] == "abstained"
     assert meta["verification_strategy_executed"] is True
     assert meta["premise_assessment_status"] == (
-        "unavailable" if label == "foreign_digest" else label
+        label if label in {"supported", "contradicted", "insufficient_evidence"} else "unavailable"
     )
     if label == "supported":
+        assert meta["premise_assessment_execution"].meter is meter
         assert content == "Generated by the selected model."
         assert meta["actual_provider"] == "ollama"
         assert meta["actual_model"] == "local-model"
