@@ -534,6 +534,63 @@ class TestConfidenceMetrics:
         assert metrics.evidence_strength == 0.0
 
 
+class TestCategoricalEntailmentReconciliation:
+    def test_direct_and_transitive_entailment_are_active(self):
+        engine = BeliefEngine()
+        direct = engine.assess_categorical_entailment(("All A are B. X is A.",), "X is B.")
+        assert direct is not None
+        assert direct.verdict is BeliefVerdict.ACTIVE
+
+        transitive = engine.assess_categorical_entailment(
+            ("All A are B. All B are C. X is A.",), "X is C.",
+        )
+        assert transitive is not None
+        assert transitive.verdict is BeliefVerdict.ACTIVE
+
+    def test_explicit_negation_exclusion_and_contraposition_are_conflicting(self):
+        engine = BeliefEngine()
+        for premises, cand in (
+            (("X is B.",), "X is not B."),
+            (("No A is B. X is A.",), "X is B."),
+            (("All A are B. X is not B.",), "X is A."),
+        ):
+            res = engine.assess_categorical_entailment(premises, cand)
+            assert res is not None
+            assert res.verdict is BeliefVerdict.CONFLICTING
+
+    def test_open_world_missing_information_is_insufficient_evidence(self):
+        engine = BeliefEngine()
+        for premises, cand in (
+            (("X is A.",), "X is B."),
+            (("All A are B.",), "X is B."),
+            (("All A are B. X is B.",), "X is A."),
+        ):
+            res = engine.assess_categorical_entailment(premises, cand)
+            assert res is not None
+            assert res.verdict is BeliefVerdict.INSUFFICIENT_EVIDENCE
+
+    def test_non_supporting_qualifying_evidence_returns_insufficient_evidence(self):
+        engine = BeliefEngine()
+        claim = make_claim(
+            claim_id="c-neutral",
+            subject="X",
+            predicate="is",
+            object="B",
+            status=ClaimStatus.INFERRED,
+            source=EvidenceType.SYSTEM_INFERENCE,
+        )
+        ev = [make_evidence(evidence_id="e-1", relation=EvidenceRelation.QUALIFIES)]
+        res = engine.assess(claim, ev)
+        assert res.verdict is BeliefVerdict.INSUFFICIENT_EVIDENCE
+
+    def test_natural_language_prose_returns_none_for_model_assessor(self):
+        engine = BeliefEngine()
+        assert engine.assess_categorical_entailment(
+            ("All unit tests passed.", "Release approval was granted by the release manager."),
+            "The deployment can proceed because all unit tests passed and approval was granted.",
+        ) is None
+
+
 __all__ = [
     "TestClaimAssessment",
     "TestTemporalTruth",
@@ -542,4 +599,5 @@ __all__ = [
     "TestUnknownAndInsufficient",
     "TestTenantIsolation",
     "TestConfidenceMetrics",
+    "TestCategoricalEntailmentReconciliation",
 ]

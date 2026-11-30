@@ -1319,3 +1319,57 @@ async def test_governed_vendor_rejects_unapproved_saved_endpoint_before_key_read
             "gmi-cloud", current_user={"roles": ["admin"]},
         )
     assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload,expected", [
+    ({"models": []}, True),
+    ({"models": [{"name": "example:latest"}]}, True),
+    ({"models": [], "error": "unavailable"}, False),
+    ({"models": {}}, False),
+    ({}, False),
+    (None, False),
+])
+async def test_ollama_health_uses_guarded_native_inventory(monkeypatch, payload, expected):
+    from ai_karen_engine.core.model_runtime import provider_execution
+
+    calls = []
+
+    def read(url, *, timeout_seconds):
+        calls.append((url, timeout_seconds))
+        return payload
+
+    monkeypatch.setattr(provider_execution, "read_provider_inventory_json", read)
+    assert await settings_routes._probe_ollama_health("http://ollama:11434/v1") is expected
+    assert calls == [("http://ollama:11434/api/tags", 1.0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "http://169.254.169.254",
+    "http://2852039166",
+    "http://user:password@ollama",
+])
+async def test_ollama_health_refuses_unsafe_destination(monkeypatch, url):
+    from ai_karen_engine.core.model_runtime import provider_execution
+
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(True)
+        raise AssertionError("unsafe destination reached transport")
+
+    monkeypatch.setattr(provider_execution, "_open_provider_request", forbidden)
+    assert await settings_routes._probe_ollama_health(url) is False
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_ollama_health_transport_failure_is_not_availability(monkeypatch):
+    from ai_karen_engine.core.model_runtime import provider_execution
+
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(provider_execution, "read_provider_inventory_json", unavailable)
+    assert await settings_routes._probe_ollama_health("http://ollama:11434") is False

@@ -41,7 +41,6 @@ from ai_karen_engine.core.runtime.execution_decision import (
 )
 from ai_karen_engine.core.runtime.policy import (
     PolicyEvaluationRequest,
-    RuntimePolicyEnforcer,
 )
 
 
@@ -175,9 +174,11 @@ def require_gateway_receipt(
         or bool(provenance.degradation_reason)
     ):
         raise LiveStrategyProofError("gateway_degraded_or_fallback")
-    if meter.model_calls != 1 or meter.exhausted:
+    if meter.model_calls != (2 if verification else 1) or meter.exhausted:
         raise LiveStrategyProofError("gateway_model_budget_mismatch")
     if verification:
+        if metadata.get("premise_assessment_status") != "supported":
+            raise LiveStrategyProofError("premise_assessment_delivery_unverified")
         if not (
             metadata.get("reasoning_generation_mode")
             == "model_after_authorized_reasoning"
@@ -200,6 +201,31 @@ def require_gateway_receipt(
             raise LiveStrategyProofError("verifier_execution_receipt_missing")
     elif meter.reasoning_steps:
         raise LiveStrategyProofError("direct_path_executed_unrequested_reasoning")
+
+
+# Minimum CI calibration inventory, not a production qualification registry.
+SEMANTIC_CALIBRATION_CASES = (
+    ("direct_support", "All A are B. X is A.", "X is B.", "supported"),
+    ("explicit_conflict", "X is B.", "X is not B.", "contradicted"),
+    ("missing_information", "X is A.", "X is B.", "insufficient_evidence"),
+)
+
+
+def require_semantic_calibration(observations: list[tuple[str, str, int, bool]]) -> None:
+    """Require exact case coverage, correct labels and observed single-call budgets."""
+    expected = {case[0]: case[3] for case in SEMANTIC_CALIBRATION_CASES}
+    seen: set[str] = set()
+    for case_id, label, calls, exhausted in observations:
+        if (
+            case_id not in expected or case_id in seen
+            or label != expected[case_id]
+            or type(calls) is not int or calls != 1
+            or exhausted is not False
+        ):
+            raise LiveStrategyProofError("semantic_calibration_failed")
+        seen.add(case_id)
+    if seen != set(expected):
+        raise LiveStrategyProofError("semantic_calibration_failed")
 
 
 async def run_pair(
@@ -228,18 +254,25 @@ async def run_pair(
         is_verified=True,
     )
     runtime = get_chat_runtime()
-    enforcer = RuntimePolicyEnforcer()
+    enforcer = runtime._composition.runtime_policy
     session = f"kcog-b2b2-{uuid.uuid4().hex}"
+    # Both paths receive the same explicit premises. The verification mode
+    # assesses conditional entailment, not unstated world knowledge.
     statement = (
-        "In one concise sentence, describe the purpose of a lighthouse "
-        "for ships navigating at night."
+        "Assume every vessel in Fleet A has a navigation light. "
+        "Vessel B belongs to Fleet A. "
+        "In one concise sentence, state what follows about Vessel B."
     )
     observed: list[MeasuredPath] = []
 
-    for action, stream in (
-        ("respond_direct", False),
-        ("verify_then_respond", False),
-        ("verify_then_respond", True),
+    # Synthetic labeled inputs isolate assessor quality from candidate generation.
+    # They are never delivered, persisted, or counted as generated candidates.
+    calibration_observations: list[tuple[str, str, int, bool]] = []
+    for action, stream, calibration in (
+        *(("verify_then_respond", False, case) for case in SEMANTIC_CALIBRATION_CASES),
+        ("respond_direct", False, None),
+        ("verify_then_respond", False, None),
+        ("verify_then_respond", True, None),
     ):
         context = ChatExecutionContext(
             user_id=user_id,
@@ -284,7 +317,7 @@ async def run_pair(
             token_budget=4096,
         )
         request = ChatExecutionRequest(
-            messages=[{"role": "user", "content": statement}],
+            messages=[{"role": "user", "content": calibration[1] if calibration else statement}],
             context=context,
             preferred_provider=provider,
             preferred_model=model,
@@ -295,7 +328,36 @@ async def run_pair(
         )
         runtime._bind_observability_context(context)
         meter = ExecutionBudgetMeter(plan.budget)
+        enforcer.bind_chat_model_policy(context=context, decision=policy)
+        context.bind_runtime_model_authority(plan, meter)
         meter.start()
+        if calibration is not None:
+            from ai_karen_engine.core.expression.contracts import ExpressionResult
+            from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+            case_id, premise, candidate_text, expected = calibration
+            # This fixture is input data only, not a provider execution receipt.
+            candidate = ExpressionResult(
+                task_id=f"fixture_{context.correlation_id}", text=candidate_text,
+                provider="ollama-local", model=model, engine_id="fixture",
+                engine_mode="fixture", runtime_engine=None, response_source="fixture",
+                attempts=[], skipped=[], latency_ms=0.0,
+            )
+            binding = PremiseAssessmentInput(candidate_text, (premise,))
+            # Use the canonical authorized assessor; only its real call is charged.
+            proposal = await runtime._assess_premise_candidate(
+                request, decision, plan, meter, candidate, binding,
+            )
+            actual = proposal.label if proposal is not None else "unavailable"
+            print(json.dumps({"semantic_calibration": {
+                "case_id": case_id, "expected": expected, "actual": actual,
+                "model_calls": meter.model_calls,
+                "matches": actual == expected and meter.model_calls == 1,
+                "scope": "synthetic_candidate_live_assessor_observation",
+            }}, sort_keys=True), file=sys.stderr)
+            calibration_observations.append((case_id, actual, meter.model_calls, meter.exhausted))
+            # Calibration observations never substitute for the existing pair gate.
+            continue
         started = time.perf_counter()
         if action == "respond_direct":
             text, metadata = await runtime._run_simple(
@@ -334,6 +396,32 @@ async def run_pair(
                 else "reasoned_response" if action == "verify_then_respond"
                 else "direct_response"
             )
+            # Fixed enums and predicates only: distinguish semantic abstention
+            # from missing generation provenance without leaking model output.
+            assessment = metadata.get("premise_assessment_status")
+            provenance = metadata.get("provenance")
+            source = metadata.get("response_source")
+            print(json.dumps({
+                "verification_diagnostics": {
+                    "stage": stage,
+                    "assessment_status": assessment if type(assessment) is str
+                    and assessment in {"supported", "contradicted", "insufficient_evidence", "unavailable"}
+                    else "unknown",
+                    "typed_provenance": isinstance(provenance, ResponseProvenance),
+                    "model_provenance": isinstance(provenance, ResponseProvenance)
+                    and provenance.response_source == ResponseSource.MODEL,
+                    "model_response_source": type(source) is str
+                    and source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"},
+                    "degraded": metadata.get("degraded_mode") is True,
+                    "provider_matches": metadata.get("actual_provider") in {"ollama", "ollama-local"}
+                    if type(metadata.get("actual_provider")) is str else False,
+                    "model_matches": metadata.get("actual_model") == model
+                    if type(metadata.get("actual_model")) is str else False,
+                    "model_calls": meter.model_calls,
+                    "reasoning_steps": meter.reasoning_steps,
+                    "meter_exhausted": meter.exhausted,
+                },
+            }, sort_keys=True), file=sys.stderr)
             raise LiveStrategyProofError(f"{stage}:{exc}") from None
 
         # B2B1 cannot label an acceptance run with no canonical transcript
@@ -377,6 +465,7 @@ async def run_pair(
             )
         )
 
+    require_semantic_calibration(calibration_observations)
     direct, reasoned, streamed = observed
     if not (
         len({row.policy_decision_id for row in observed}) == 3
@@ -431,9 +520,11 @@ def main() -> int:
             "gateway_degraded_or_fallback",
             "gateway_model_budget_mismatch",
             "verifier_execution_receipt_missing",
+            "premise_assessment_delivery_unverified",
             "direct_path_executed_unrequested_reasoning",
             "nonpersisted_strategy_receipt_was_promoted",
             "independent_strategy_execution_not_equivalent",
+            "semantic_calibration_failed",
         })
         reported = str(exc) if isinstance(exc, LiveStrategyProofError) else ""
         parts = reported.split(":", 1)
