@@ -180,3 +180,52 @@ def test_native_inventory_rejects_oversized_response(monkeypatch) -> None:
     monkeypatch.setattr(provider_execution, "_open_provider_request", lambda *a, **kw: Response())
     with pytest.raises(provider_execution.ProviderExecutionError, match="provider_inventory_response_too_large"):
         OllamaProvider(base_url="http://ollama:11434").get_models()
+
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_revision_inventory_record_count_boundary(extra: int) -> None:
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        MAX_REVISION_INVENTORY_RECORDS,
+        parse_ollama_revision_inventory,
+    )
+
+    records = [
+        {"name": f"model-{index}:latest", "digest": "a" * 64}
+        for index in range(MAX_REVISION_INVENTORY_RECORDS + extra)
+    ]
+    if extra:
+        with pytest.raises(ValueError, match="invalid Ollama revision inventory"):
+            parse_ollama_revision_inventory({"models": records})
+    else:
+        assert len(parse_ollama_revision_inventory({"models": records})) == len(records)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+@pytest.mark.parametrize("field", ["name", "model"])
+def test_revision_inventory_model_identifier_length_boundary(field: str, extra: int) -> None:
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        MAX_REVISION_MODEL_ID_LENGTH,
+        parse_ollama_revision_inventory,
+    )
+
+    name = "x" * (MAX_REVISION_MODEL_ID_LENGTH + extra)
+    payload = {"models": [{field: name, "digest": "a" * 64}]}
+    if extra:
+        with pytest.raises(ValueError, match="invalid Ollama revision model identity"):
+            parse_ollama_revision_inventory(payload)
+    else:
+        assert parse_ollama_revision_inventory(payload)[0].model_id == name
+
+
+def test_revision_inventory_limit_applies_before_deduplication() -> None:
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        MAX_REVISION_INVENTORY_RECORDS,
+        parse_ollama_revision_inventory,
+    )
+
+    record = {"name": "example:latest", "digest": "a" * 64}
+    with pytest.raises(ValueError, match="invalid Ollama revision inventory"):
+        parse_ollama_revision_inventory(
+            {"models": [record] * (MAX_REVISION_INVENTORY_RECORDS + 1)}
+        )
