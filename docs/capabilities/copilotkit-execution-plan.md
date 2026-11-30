@@ -498,6 +498,11 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-30: KEXP-A.7R72 research structured output (SOURCE_CANDIDATE / LIVE ACCEPTANCE BLOCKED)
+
+- PR #1432 commit `ccbdb5dc2007b01bc23c03aefb70eac0f5a380ab`: existing ResearchAssessmentInput supplies candidate-bound native schema with exact per-unit evidence identities; canonical ChatRuntime assessment task supplies it through the existing gateway. Preserve authoritative ordered judgment and decisive evidence parser checks, original policy and meter. Add 13 parameterized schema/parser cases and runtime handoff assertion. No new execution authority.
+- Historical combined head `f9059133b69d7a4fba7f7e4941b033836f5c0e07` passed 18/19 workflows; Ollama run 46365677862 job 141670805081 failed semantic calibration on qwen2.5:1.5b-instruct-q4_K_M: support and conflict matched, missing information mislabeled contradicted. Individual research regression test logs not yet inspected; live research schema compatibility and semantic correctness remain unproven. No activation or deployment; checklist remains open.
+
 ### 2026-11-30: KMODEL-CANON-08F–09C baseline eligibility and revision authority (SOURCE_CANDIDATE / LIVE ACCEPTANCE BLOCKED)
 
 - PR [#1432](https://github.com/agustealo/AI-Karen/pull/1432): `eda901e9c1aee9d4df2d33ede1b5c5d0b89d9e83` enforces baseline membership in the supplied eligible model inventory before optional learning feature flags in existing ModelManager. `2bf15fc436543f9f9591ccd20f3b3c7fdc697030` adds five feature-flag regressions to the existing model outcome signal test suite. This is selection-boundary defense, not independently proven dispatch authorization or competency. Main Quality and Cognitive Proof passed at that head; individual test logs not inspected.
