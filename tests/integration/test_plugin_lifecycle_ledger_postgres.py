@@ -214,6 +214,11 @@ async def test_global_lifecycle_claim_cas_approval_rls_and_uncertain_outcome(
             installation_id=fenced.installation_id,
             manifest_checksum=fenced.manifest_checksum, observed_state="enabled",
         )
+        assert await ledger.observe_enabled_revision(observation=observation) == 1
+        with pytest.raises(PluginLifecycleRevisionConflict):
+            await ledger.observe_enabled_revision(
+                observation=replace(observation, manifest_checksum="b" * 64),
+            )
         approval = await approve(fenced)
         async with ledger.hold_enabled_execution(observation=observation) as check:
             await check()
@@ -251,6 +256,8 @@ async def test_global_lifecycle_claim_cas_approval_rls_and_uncertain_outcome(
             request_id="fenced-disable", correlation_id="fenced-trace",
         )
         assert claimed["status"] == "prepared"
+        with pytest.raises(PluginLifecycleRevisionConflict):
+            await ledger.observe_enabled_revision(observation=observation)
         with pytest.raises(PluginLifecycleRevisionConflict):
             async with ledger.hold_enabled_execution(observation=observation):
                 pytest.fail("Unresolved lifecycle must deny new host execution")
