@@ -32,6 +32,7 @@ from scripts.ci.verification_strategy_pair_live_proof import (
     LiveStrategyProofError,
     require_authorized_execution,
     require_gateway_receipt,
+    require_semantic_calibration,
     run_pair,
 )
 
@@ -320,3 +321,51 @@ def test_verification_requires_supported_delivery(status):
     payload["metadata"]["premise_assessment_status"] = status
     with pytest.raises(LiveStrategyProofError, match="premise_assessment_delivery_unverified"):
         require_gateway_receipt(**payload)
+
+
+
+def _calibration_observations():
+    return [
+        ("direct_support", "supported", 1, False),
+        ("explicit_conflict", "contradicted", 1, False),
+        ("missing_information", "insufficient_evidence", 1, False),
+    ]
+
+
+def test_complete_semantic_calibration_is_accepted():
+    require_semantic_calibration(_calibration_observations())
+
+
+@pytest.mark.parametrize("case_id,label,calls,exhausted", [
+    ("missing_information", "supported", 1, False),
+    ("explicit_conflict", "supported", 1, False),
+    ("direct_support", "contradicted", 1, False),
+    ("direct_support", "unavailable", 1, False),
+    ("direct_support", "supported", 0, False),
+    ("direct_support", "supported", 2, False),
+    ("direct_support", "supported", True, False),
+    ("direct_support", "supported", 1, True),
+    ("direct_support", "supported", 1, 0),
+])
+def test_semantic_calibration_rejects_bad_label_or_budget(case_id, label, calls, exhausted):
+    rows = [
+        (case_id, label, calls, exhausted) if row[0] == case_id else row
+        for row in _calibration_observations()
+    ]
+    with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
+        require_semantic_calibration(rows)
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "unknown", "empty"])
+def test_semantic_calibration_requires_exact_inventory(fault):
+    rows = _calibration_observations()
+    if fault == "missing":
+        rows.pop()
+    elif fault == "duplicate":
+        rows.append(rows[0])
+    elif fault == "unknown":
+        rows.append(("unknown", "supported", 1, False))
+    else:
+        rows.clear()
+    with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
+        require_semantic_calibration(rows)
