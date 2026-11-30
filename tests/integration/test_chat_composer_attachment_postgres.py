@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import os
 import secrets
+import shutil
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -53,7 +54,7 @@ from ai_karen_engine.services.database.repositories.postgres_conversation_reposi
 
 
 @pytest.mark.asyncio
-async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
+async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path):
     if os.getenv("KAREN_TEST_DISPOSABLE_DATABASE") != "1":
         pytest.skip("Requires explicit disposable PostgreSQL opt-in")
     dsn = os.environ["CHAT_TEST_DATABASE_URL"]
@@ -973,9 +974,29 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         for call in issuer.revalidate_issued_session_in_transaction.await_args_list:
             assert isinstance(call.args[3], AsyncSession)
 
-        # Document-specific durable authority: use real signed sessions and
-        # the unmodified AuthService transaction fence, not the account mocks
-        # above. Only the verified source bytes/answer are controlled here.
+        # Document-specific durable authority and real kernel execution.
+        # Source bytes are controlled, but the answer must come from the
+        # canonical plugin and runtime composer, not a fixture.
+        from ai_karen_engine.config.runtime import get_runtime_settings
+        from ai_karen_engine.core.runtime import direct_capability_executor as direct_module
+        from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+        from ai_karen_engine.extensions import plugin_kernel as kernel_module
+        from ai_karen_engine.services.plugin_service import PluginService
+
+        plugin_root = tmp_path / "plugins"
+        source = kernel_module.PluginKernel.canonical_extensions_root() / "content-intelligence"
+        shutil.copytree(source, plugin_root / "content-intelligence", ignore=shutil.ignore_patterns(
+            "__pycache__", ".karen-manual-enabled", ".karen-manual-disabled",
+        ))
+        monkeypatch.setattr(kernel_module, "_CANONICAL_PLUGIN_ROOT", plugin_root)
+        monkeypatch.setattr(get_runtime_settings().features, "enable_chat_document_operations", True)
+        executor = direct_module.DirectCapabilityExecutor()
+        document_decision = ExecutionDecision(
+            intent="content-intelligence", max_model_calls=0,
+            required_capabilities=["content-intelligence", "data:read"],
+            plugin_candidates=["content-intelligence"],
+            policy_constraints={"direct_capability": True},
+        )
         secret = f"draft-proof-{uuid4().hex}{uuid4().hex}"
         real_auth = AuthService(AuthConfig(
             environment=Environment.LOCAL, jwt_secret_key=secret, bcrypt_rounds=10,
@@ -986,7 +1007,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         real_auth._db_client = SimpleNamespace(get_async_session=factory)
         monkeypatch.setattr(auth_service, "get_auth_service", AsyncMock(return_value=real_auth))
         command = "Search my attached documents for: private"
-        for scenario in ("success", "revoked", "role_changed"):
+        for scenario in ("success", "revoked", "post_kernel_revoked", "role_changed"):
             conversation = str(uuid4())
             session_token = uuid4()
             now = datetime.now(timezone.utc)
@@ -1032,15 +1053,81 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
                 context=ctx, messages=[{"role": "user", "content": command}],
                 attachment_references=[active_ref], runtime_run_lease=run,
             )
+            async def revoke_session():
+                async with factory.begin() as session:
+                    row = await session.get(AuthSession, session_token)
+                    assert row is not None and row.is_active
+                    row.is_active = False
+                    row.invalidated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                    row.invalidation_reason = "document-proof"
+
+            audit_codes = []
+
+            def record_audit(event):
+                audit_codes.append((event["status"], event.get("error_code")))
+
+            service = PluginService()
+            kernel = kernel_module.PluginKernel(plugin_root, audit_sink=record_audit)
+            try:
+                await kernel.initialize()
+                assert await kernel.enable("content-intelligence")
+                service.kernel = kernel
+                service.initialized = True
+                with monkeypatch.context() as hooks:
+                    hooks.setattr(direct_module, "get_plugin_service", lambda: service)
+                    if scenario == "post_kernel_revoked":
+                        # Interpose a real committed revocation after the actual
+                        # kernel returns, before ContentSourceHost publishes.
+                        invoke = kernel.execute
+
+                        async def execute_then_revoke(invocation):
+                            result = await invoke(invocation)
+                            assert result.status == "success"
+                            await revoke_session()
+                            return result
+
+                        hooks.setattr(kernel, "execute", execute_then_revoke)
+                        with pytest.raises(PermissionError):
+                            await executor.execute(
+                                request=request, decision=document_decision, plan=plan, meter=meter,
+                            )
+                    else:
+                        result = await executor.execute(
+                            request=request, decision=document_decision, plan=plan, meter=meter,
+                        )
+                        assert result.success
+                        answer, metadata = await runtime._compose_direct_capability_answer(
+                            request, document_decision, plan, meter,
+                            result, result.normalized_metadata(),
+                        )
+                        assert body in answer and "lexical" in answer.lower()
+                        assert metadata["answer_composition_status"] == "source_observation"
+                        assert metadata["actual_provider"] is None
+                        assert metadata["actual_model"] is None
+                        assert metadata["structured_content"] == {}
+                assert audit_codes == [("success", None)]
+                assert meter.tool_calls == 1 and meter.model_calls == 0
+                assert kernel.active_executions() == {}
+            finally:
+                await kernel.cleanup()
+
+            if scenario == "post_kernel_revoked":
+                assert await observe(run) == ("running", 0)
+                assert (await repo.get_composer_draft_with_attachments(
+                    conversation, tenant, user_id=owner,
+                )).data == draft.data
+                with pytest.raises(PermissionError):
+                    await ctx.revalidate_runtime_attachment_session()
+                assert await runs.finish(run, status="cancelled")
+                assert await observe(run) == ("cancelled", 0)
+                continue
+
             if scenario == "success":
-                saved = await runtime._persist_transcript(request, body, {
-                    "response_source": "plugin",
-                    "answer_composition_status": "source_observation",
-                })
+                saved = await runtime._persist_transcript(request, answer, metadata)
                 assert saved.success and saved.persisted_messages == 2
                 assert await observe(run) == ("completed", 2)
                 owned = await gateway.get_owned_snapshot(ctx)
-                assert [message.content for message in owned.messages] == [command, body]
+                assert [message.content for message in owned.messages] == [command, answer]
                 assert owned.messages[-1].metadata["answer_composition_status"] == "source_observation"
                 assert (await repo.get_composer_draft_with_attachments(
                     conversation, tenant, user_id=owner,
@@ -1048,14 +1135,10 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
                 continue
 
             # Commit a real SQL change AFTER admission and preflight.
-            async with factory.begin() as session:
-                if scenario == "revoked":
-                    row = await session.get(AuthSession, session_token)
-                    assert row is not None
-                    row.is_active = False
-                    row.invalidated_at = now.replace(tzinfo=None)
-                    row.invalidation_reason = "document-proof"
-                else:
+            if scenario == "revoked":
+                await revoke_session()
+            else:
+                async with factory.begin() as session:
                     row = await session.get(AuthUser, UUID(owner))
                     assert row is not None
                     row.roles = ["user"]
@@ -1063,7 +1146,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
             # Invoke the repository directly to reach its transactional fence
             # even when the runtime's earlier publication check would deny.
             messages = pair(run, command)
-            messages[1].content = body
+            messages[1].content = answer
             denied = await repo.add_completed_turn(
                 *messages, run_lease=run, private_execution=ctx,
             )
@@ -1073,7 +1156,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
                 conversation, tenant, user_id=owner,
             )).data == draft.data
             assert not (await readback(run, ctx, messages)).success
-            rejected = await runtime._persist_transcript(request, body, {})
+            rejected = await runtime._persist_transcript(request, answer, metadata)
             assert not rejected.success and rejected.reason == "attachment_session_denied"
             assert await observe(run) == ("running", 0)
             assert await runs.finish(run, status="cancelled")
