@@ -1375,7 +1375,9 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                         app = FastAPI()
                         app.include_router(chat_ingress.router, prefix="/api")
                         transport = httpx.ASGITransport(app=app)
-                        client = httpx.AsyncClient(
+                        # Use the original constructor: the Storage fixture patches
+                        # the shared httpx module, not just its own import alias.
+                        client = original_client(
                             transport=transport, base_url="http://testserver", trust_env=False,
                         )
                         owner_headers = {"Authorization": f"Bearer {bearer}"}
