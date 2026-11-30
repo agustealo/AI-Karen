@@ -167,12 +167,23 @@ class ResponseValidator:
         except (ValueError, TypeError, RecursionError):
             logger.warning("premise_assessment_rejected:invalid_json_or_binding")
             return None
-        if (
-            type(payload) is not dict
-            or set(payload) != {"schema_version", "input_sha256", "label", "evidence_refs"}
-            or payload["schema_version"] != "premise_assessment_v1"
-        ):
-            logger.warning("premise_assessment_rejected:schema_mismatch")
+        if type(payload) is not dict:
+            logger.warning("premise_assessment_rejected:root_not_object")
+            return None
+        expected_keys = {"schema_version", "input_sha256", "label", "evidence_refs"}
+        observed_keys = set(payload)
+        if observed_keys != expected_keys:
+            # Counts and known property names only. Unknown keys may contain
+            # private data or injected log text and must never be emitted.
+            logger.warning(
+                "premise_assessment_rejected:property_set_mismatch "
+                "missing=%s unexpected_count=%d",
+                ",".join(sorted(expected_keys - observed_keys)),
+                len(observed_keys - expected_keys),
+            )
+            return None
+        if payload["schema_version"] != "premise_assessment_v1":
+            logger.warning("premise_assessment_rejected:schema_version_mismatch")
             return None
         if payload["input_sha256"] != digest:
             logger.warning("premise_assessment_rejected:input_digest_mismatch")
