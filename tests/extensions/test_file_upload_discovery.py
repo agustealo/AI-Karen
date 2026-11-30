@@ -91,8 +91,12 @@ def discovery(monkeypatch):
     async def hold_enabled_execution(*, observation):
         yield durable
 
+    kernel.durable_revision = AsyncMock(return_value=1)
     monkeypatch.setattr(plugin_lifecycle_repository, "PluginLifecycleLedger",
-                        lambda: SimpleNamespace(hold_enabled_execution=hold_enabled_execution))
+                        lambda: SimpleNamespace(
+                            hold_enabled_execution=hold_enabled_execution,
+                            observe_enabled_revision=kernel.durable_revision,
+                        ))
     service = PluginService()
     service.kernel = kernel
     service.initialized = True
@@ -253,3 +257,44 @@ async def test_discovery_denies_changed_lifecycle_after_probe(discovery, monkeyp
     monkeypatch.setattr(factory, "get_owner_text_upload_service", lambda: runtime)
     with pytest.raises(PermissionError):
         await service.discover_owner_upload_destinations(context)
+
+
+@pytest.mark.asyncio
+async def test_discovery_denies_durable_revision_change(discovery):
+    service, context, kernel = discovery
+    kernel.durable_revision.side_effect = [1, 1, 2]
+    with pytest.raises(PermissionError, match="file_upload_lifecycle_changed"):
+        await service.discover_owner_upload_destinations(context)
+
+
+@pytest.mark.asyncio
+async def test_discovery_rechecks_transfer_policy_after_probe(discovery, monkeypatch):
+    from ai_karen_engine.database import factory
+    from ai_karen_engine.core.runtime.owner_text_upload import OwnerTextUploadService
+
+    service, context, kernel = discovery
+    monkeypatch.setenv("KAREN_GOVERNED_TEXT_UPLOAD_INGRESS_ENABLED", "true")
+    runtime = OwnerTextUploadService(sessions=Mock(), artifacts=Mock())
+    original = service._policy_enforcer.authorize_owner_text_transfer
+
+    async def probe(config):
+        service._policy_enforcer.authorize_owner_text_transfer = AsyncMock(
+            side_effect=PermissionError("revoked during probe")
+        )
+        return "transfer_acceptance_pending"
+
+    runtime.observe_readiness = AsyncMock(side_effect=probe)
+    monkeypatch.setattr(factory, "get_owner_text_upload_service", lambda: runtime)
+    try:
+        with pytest.raises(PermissionError, match="revoked during probe"):
+            await service.discover_owner_upload_destinations(context)
+    finally:
+        service._policy_enforcer.authorize_owner_text_transfer = original
+
+
+@pytest.mark.asyncio
+async def test_invalid_discovery_config_fails_closed(discovery, monkeypatch):
+    service, context, kernel = discovery
+    monkeypatch.setenv("KAREN_GOVERNED_TEXT_UPLOAD_MAX_BYTES", "invalid")
+    assert await service.discover_owner_upload_destinations(context) == []
+    kernel.admit.assert_not_awaited()

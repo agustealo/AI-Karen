@@ -239,8 +239,8 @@ class PluginService:
             PluginLifecycleLedger,
         )
 
-        config = ArtifactStorageConfig.from_environment()
         try:
+            config = ArtifactStorageConfig.from_environment()
             async with asyncio.timeout(config.governed_text_upload_deadline_seconds):
                 prepared = await self._prepare_owner_upload(context, operation="discover")
                 if prepared is None:
@@ -254,46 +254,53 @@ class PluginService:
                     observation = await kernel.observe_active_host_lifecycle(
                         request, operation_id=observation_id,
                     )
-                    async with PluginLifecycleLedger().hold_enabled_execution(
-                        observation=observation,
-                    ) as check_durable:
+                    ledger = PluginLifecycleLedger()
+                    revision = await ledger.observe_enabled_revision(observation=observation)
 
-                        async def revalidate() -> None:
-                            await context.revalidate_runtime_artifact_write_session()
-                            if (context.require_authenticated_user() is not principal or
-                                (context.tenant_id, context.user_id, context.session_id) != scope):
-                                raise PermissionError("file_upload_identity_changed")
-                            current = await kernel.observe_active_host_lifecycle(
-                                request, operation_id=observation_id,
-                            )
-                            if current != observation:
-                                raise PermissionError("file_upload_lifecycle_changed")
-                            await check_durable()
+                    async def revalidate() -> None:
+                        await context.revalidate_runtime_artifact_write_session()
+                        if (context.require_authenticated_user() is not principal or
+                            (context.tenant_id, context.user_id, context.session_id) != scope):
+                            raise PermissionError("file_upload_identity_changed")
+                        current = await kernel.observe_active_host_lifecycle(
+                            request, operation_id=observation_id,
+                        )
+                        if current != observation:
+                            raise PermissionError("file_upload_lifecycle_changed")
+                        if await ledger.observe_enabled_revision(observation=current) != revision:
+                            raise PermissionError("file_upload_lifecycle_changed")
 
-                        await revalidate()
-                        reason = "transfer_ingress_disabled"
-                        if config.governed_text_upload_ingress_enabled:
-                            # Probe eligibility independently of discover permission.
-                            transfer = await self._prepare_owner_upload(
-                                context, operation="transfer",
-                            )
-                            if transfer is None:
-                                return []
-                            if transfer[0] is not kernel or transfer[2] is not principal:
-                                raise PermissionError("file_upload_identity_changed")
-                            runtime = get_owner_text_upload_service()
-                            reason = "upload_readiness_unavailable"
-                            if isinstance(runtime, OwnerTextUploadService):
-                                reason = await runtime.observe_readiness(config)
-                        await revalidate()
-                        if ArtifactStorageConfig.from_environment() != config:
+                    async def check_transfer_policy() -> bool:
+                        transfer = await self._prepare_owner_upload(context, operation="transfer")
+                        if transfer is None:
+                            return False
+                        transfer_kernel, transfer_request, transfer_principal = transfer
+                        if (transfer_kernel is not kernel or transfer_principal is not principal or
+                            (transfer_request.context.tenant_id, transfer_request.context.user_id,
+                             transfer_request.context.session_id) != scope):
+                            raise PermissionError("file_upload_identity_changed")
+                        return True
+
+                    await revalidate()
+                    reason = "transfer_ingress_disabled"
+                    if config.governed_text_upload_ingress_enabled:
+                        if not await check_transfer_policy():
                             return []
-                        return [{
-                            "id": "explorer", "kind": "owner_library", "recipes": ["store_only"],
-                            "mime_types": ["text/plain"], "extensions": [".txt", ".md"],
-                            "max_bytes": config.governed_text_upload_max_bytes,
-                            "transfer_available": False, "unavailable_reason": reason,
-                        }]
+                        runtime = get_owner_text_upload_service()
+                        reason = "upload_readiness_unavailable"
+                        if isinstance(runtime, OwnerTextUploadService):
+                            reason = await runtime.observe_readiness(config)
+                        if not await check_transfer_policy():
+                            return []
+                    await revalidate()
+                    if ArtifactStorageConfig.from_environment() != config:
+                        return []
+                    return [{
+                        "id": "explorer", "kind": "owner_library", "recipes": ["store_only"],
+                        "mime_types": ["text/plain"], "extensions": [".txt", ".md"],
+                        "max_bytes": config.governed_text_upload_max_bytes,
+                        "transfer_available": False, "unavailable_reason": reason,
+                    }]
         except asyncio.CancelledError:
             raise
         except PermissionError:

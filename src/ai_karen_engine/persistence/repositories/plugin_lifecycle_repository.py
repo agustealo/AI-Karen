@@ -123,6 +123,45 @@ class PluginLifecycleLedger:
                 "Global plugin lifecycle physical execution is already locked"
             )
 
+    async def _lock_enabled_observation(
+        self, session: Any, observation: PluginLifecycleKernelObservation,
+    ) -> None:
+        if not isinstance(observation, PluginLifecycleKernelObservation):
+            raise TypeError("Trusted kernel observation required")
+        if observation.observed_state != "enabled":
+            raise PluginLifecycleRevisionConflict("Plugin execution requires enabled evidence")
+        await self._try_installation_lock(session, observation.installation_id, shared=True)
+
+    @staticmethod
+    async def _read_enabled_revision(
+        session: Any, observation: PluginLifecycleKernelObservation,
+    ) -> int:
+        result = await session.execute(
+            text(
+                "SELECT revision FROM public.extension_lifecycle_revisions "
+                "WHERE installation_id = :installation_id "
+                "AND manifest_checksum = :manifest_checksum "
+                "AND observed_state = 'enabled' AND disposition = 'ready' "
+                "AND active_operation_id IS NULL FOR SHARE"
+            ),
+            {"installation_id": observation.installation_id,
+             "manifest_checksum": observation.manifest_checksum},
+        )
+        revision = result.scalar_one_or_none()
+        if type(revision) is not int or revision < 1:
+            raise PluginLifecycleRevisionConflict(
+                "Enabled plugin revision is unavailable or unresolved"
+            )
+        return revision
+
+    async def observe_enabled_revision(
+        self, *, observation: PluginLifecycleKernelObservation,
+    ) -> int:
+        """Short read-only observation; no lease survives transaction exit."""
+        async with async_transaction_scope() as session:
+            await self._lock_enabled_observation(session, observation)
+            return await self._read_enabled_revision(session, observation)
+
     @asynccontextmanager
     async def hold_enabled_execution(
         self, *, observation: PluginLifecycleKernelObservation,
@@ -135,40 +174,15 @@ class PluginLifecycleLedger:
         Recheck on this same transaction before every external side effect;
         a lost database connection or changed evidence must fail closed.
         """
-        if not isinstance(observation, PluginLifecycleKernelObservation):
-            raise TypeError("Trusted kernel observation required")
-        if observation.observed_state != "enabled":
-            raise PluginLifecycleRevisionConflict("Plugin execution requires enabled evidence")
-        values = {"installation_id": observation.installation_id,
-                  "manifest_checksum": observation.manifest_checksum}
         async with async_transaction_scope() as session:
-            await self._try_installation_lock(session, observation.installation_id, shared=True)
-
-            async def read_ready() -> int:
-                result = await session.execute(
-                    text(
-                        "SELECT revision FROM public.extension_lifecycle_revisions "
-                        "WHERE installation_id = :installation_id "
-                        "AND manifest_checksum = :manifest_checksum "
-                        "AND observed_state = 'enabled' AND disposition = 'ready' "
-                        "AND active_operation_id IS NULL FOR SHARE"
-                    ),
-                    values,
-                )
-                revision = result.scalar_one_or_none()
-                if type(revision) is not int or revision < 1:
-                    raise PluginLifecycleRevisionConflict(
-                        "Enabled plugin revision is unavailable or unresolved"
-                    )
-                return revision
-
-            revision = await read_ready()
+            await self._lock_enabled_observation(session, observation)
+            revision = await self._read_enabled_revision(session, observation)
             active = True
 
             async def revalidate() -> None:
                 if not active or not session.in_transaction():
                     raise PluginLifecycleRevisionConflict("Plugin execution fence has ended")
-                if await read_ready() != revision:
+                if await self._read_enabled_revision(session, observation) != revision:
                     raise PluginLifecycleRevisionConflict("Plugin execution revision changed")
 
             try:

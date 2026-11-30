@@ -498,6 +498,11 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-30 UTC: KFILE-UPLOAD-U2F2C discovery fence hardening
+
+- **SOURCE_CANDIDATE:** reuse the lifecycle ledger's locked revision query through short observation transactions before/after read-only probes; preserve the held execution fence for writes. Reevaluate transfer policy after probes, verify scope, suppress invalid configuration, preserve cancellation. Add revision drift and policy revocation regression candidates and explicit discovery test inclusion in the artifact proof workflow. No transfer activation; exact-head tests NOT_RUN.
+
+
 ### 2026-11-30 UTC: KFILE-UPLOAD-U2F2B governed readiness aggregation
 
 - **SOURCE_CANDIDATE:** canonical runtime observes ledger and private Storage under existing upload deadline; discovery pins kernel admission and durable lifecycle, revalidates authenticated scope and checks transfer policy independently when ingress is enabled. No transfer availability grant; successful observations retain acceptance pending. Failure is sanitized; cancellation propagates. Regression candidates for disabled, failed, successful and changed lifecycle observations. Exact-head execution NOT_RUN.
