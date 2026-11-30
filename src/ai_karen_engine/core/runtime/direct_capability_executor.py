@@ -1106,6 +1106,13 @@ class DirectCapabilityExecutor:
             "scoped persistence proof; local voice requires engine health. "
             "None of those execution paths was verified by this inspection."
         )
+        # Examples describe a registered route, not an executed or authorized job.
+        if "automation.create" in route_names:
+            text += (
+                "\n\nExample daily task: prepare a morning briefing of relevant news. "
+                "A recurring task would require a chosen schedule, timezone, "
+                "authorization and a verified save. No task was created by this example."
+            )
         return DirectCapabilityResult(
             handled=True, text=text, success=True,
             source="runtime_registry_observation",
