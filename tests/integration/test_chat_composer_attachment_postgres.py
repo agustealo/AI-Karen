@@ -1141,10 +1141,10 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                     "Content-Range": f"bytes 0-{len(raw_body) - 1}/{len(raw_body)}",
                 }, stream=DocumentBody())
 
-            transport = httpx.MockTransport(storage_response)
+            storage_transport = httpx.MockTransport(storage_response)
             original_client = httpx.AsyncClient
             monkeypatch.setattr(storage_module.httpx, "AsyncClient", lambda *args, **kwargs:
-                original_client(*args, transport=transport, **kwargs))
+                original_client(*args, transport=storage_transport, **kwargs))
         monkeypatch.setattr(runtime, "_attachment_artifact_store", lambda: store)
         for tid, uid in ((tenant, other_owner), (other_tenant, owner)):
             denied = await store.read_owner_active_text_bounded(active_ref["source_id"], tid, uid)
@@ -1374,11 +1374,11 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                         hooks.setattr(auth_config, "should_bypass_auth", lambda: False)
                         app = FastAPI()
                         app.include_router(chat_ingress.router, prefix="/api")
-                        transport = httpx.ASGITransport(app=app)
+                        api_transport = httpx.ASGITransport(app=app)
                         # Use the original constructor: the Storage fixture patches
                         # the shared httpx module, not just its own import alias.
                         client = original_client(
-                            transport=transport, base_url="http://testserver", trust_env=False,
+                            transport=api_transport, base_url="http://testserver", trust_env=False,
                         )
                         owner_headers = {"Authorization": f"Bearer {bearer}"}
                         foreign_session = uuid4()
@@ -1484,7 +1484,35 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             assert await count_runs(run_id) == 0
                             assert calls == [] and request is None
                             invocation = asyncio.create_task(collect_wire())
-                            assert await asyncio.to_thread(started.wait, 5)
+                            worker_started = asyncio.create_task(asyncio.to_thread(started.wait, 5))
+                            try:
+                                done, _ = await asyncio.wait(
+                                    {invocation, worker_started},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if invocation in done:
+                                    packets = invocation.result()
+                                    events = [json.loads(packet[6:]) for packet in packets
+                                              if packet.startswith("data: ")]
+                                    # Only event types and allowlisted error codes, never document
+                                    # content, credentials or arbitrary runtime error strings.
+                                    codes = [
+                                        event.get("code") for event in events
+                                        if event.get("code") in {
+                                            "CHAT_ATTACHMENT_ADMISSION_DENIED",
+                                            "CHAT_STREAM_ERROR", "CHAT_STREAM_CANCELLED",
+                                        }
+                                    ]
+                                    pytest.fail(
+                                        f"HTTP execution ended before worker entry; "
+                                        f"events={[event.get('type') for event in events]}, "
+                                        f"codes={codes}, storage_reads={len(fetched_paths) - prior_runtime_reads}"
+                                    )
+                                assert worker_started.result(), "Lexical worker did not start"
+                            finally:
+                                if not worker_started.done():
+                                    worker_started.cancel()
+                                    await asyncio.gather(worker_started, return_exceptions=True)
                             worker = instance._worker
                             assert worker is not None and not worker.done()
                             assert len(kernel.active_executions()) == 1
