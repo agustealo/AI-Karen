@@ -8,8 +8,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
 
 
 # Structural ceilings for revision evidence, independent of HTTP byte limits.
@@ -120,3 +124,68 @@ def resolve_ollama_inventory_endpoint(
     if runtime_options:
         return None
     return configured_base_url
+
+
+@dataclass(frozen=True)
+class OllamaRevisionInventoryFence:
+    """Process-local registration snapshot, not authorization or durable proof."""
+
+    endpoint: ProviderEndpoint = field(repr=False)
+    wire_base_url: str = field(repr=False)
+    inventory_url: str = field(repr=False)
+    registration: object = field(repr=False)
+
+
+def capture_ollama_revision_inventory_fence(
+    registry: ProviderRegistryService,
+    endpoint: ProviderEndpoint,
+) -> OllamaRevisionInventoryFence | None:
+    """Capture identity only; the authorized caller owns network admission."""
+    from ai_karen_engine.core.model_runtime.provider_execution import (
+        ProviderExecutionError,
+        _require_safe_provider_destination,
+        _resolve_base_url,
+    )
+    from ai_karen_engine.core.model_runtime.runtime_engine import (
+        EndpointProtocol,
+        RuntimeEngine,
+    )
+
+    if (
+        endpoint.runtime_engine is not RuntimeEngine.OLLAMA
+        or endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE
+        or endpoint.tenant_scoped is not False
+        or endpoint.api_key_env
+    ):
+        return None
+    wire_url = _resolve_base_url(endpoint)
+    if not wire_url or not wire_url.endswith("/v1"):
+        return None
+    inventory_url = normalize_ollama_native_base_url(wire_url) + "/tags"
+    try:
+        _require_safe_provider_destination(wire_url)
+        _require_safe_provider_destination(inventory_url)
+    except ProviderExecutionError:
+        return None
+    registration = registry.capture_endpoint_health_registration(
+        endpoint, wire_base_url=wire_url,
+    )
+    if registration is None:
+        return None
+    return OllamaRevisionInventoryFence(
+        endpoint, wire_url, inventory_url, registration,
+    )
+
+
+def ollama_revision_inventory_fence_is_current(
+    registry: ProviderRegistryService,
+    fence: OllamaRevisionInventoryFence,
+) -> bool:
+    """Recheck at completion and every later use; never publish health."""
+    current = capture_ollama_revision_inventory_fence(registry, fence.endpoint)
+    return (
+        current is not None
+        and current.registration is fence.registration
+        and current.wire_base_url == fence.wire_base_url
+        and current.inventory_url == fence.inventory_url
+    )
