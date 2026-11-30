@@ -16,6 +16,10 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Union
 from urllib.parse import urlparse
 
+from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+    OllamaModelRevisionObservation,
+    parse_ollama_revision_inventory,
+)
 from ai_karen_engine.integrations.llm_utils import (
     GenerationFailed,
     LLMProviderBase,
@@ -228,9 +232,18 @@ class OllamaProvider(LLMProviderBase):
     def embed(self, text: Union[str, List[str]], **kwargs) -> List[float]:
         raise NotImplementedError("Ollama embeddings are not implemented in Karen")
 
-    def get_models(self) -> List[str]:
+    def _read_native_inventory(self) -> Any:
         self._require_configured()
-        result = self._request("/tags")
+        return self._request("/tags")
+
+    def get_model_revision_observations(
+        self,
+    ) -> tuple[OllamaModelRevisionObservation, ...]:
+        """Return observations only; caller owns destination and admission checks."""
+        return parse_ollama_revision_inventory(self._read_native_inventory())
+
+    def get_models(self) -> List[str]:
+        result = self._read_native_inventory()
         models = result.get("models") or []
         resolved: List[str] = []
         for item in models:

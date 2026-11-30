@@ -6,8 +6,62 @@ imports that concrete adapter. API projections reuse this selection policy.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
+
+
+@dataclass(frozen=True)
+class OllamaModelRevisionObservation:
+    """Provider-reported manifest digest, not execution or qualification proof."""
+
+    model_id: str
+    manifest_sha256: str | None
+
+
+def parse_ollama_revision_inventory(
+    payload: object,
+) -> tuple[OllamaModelRevisionObservation, ...]:
+    """Fail closed on ambiguous native inventory; never infer a missing digest.
+
+    This projection is deliberately stricter than legacy name discovery.
+    Endpoint identity and executed model identity must be established separately.
+    """
+    if not isinstance(payload, Mapping) or payload.get("error") is not None:
+        raise ValueError("invalid Ollama revision inventory")
+    models = payload.get("models")
+    if not isinstance(models, list):
+        raise ValueError("invalid Ollama revision inventory")
+    observed: dict[str, str | None] = {}
+    for item in models:
+        if not isinstance(item, Mapping):
+            raise ValueError("invalid Ollama revision record")
+        name = item.get("name")
+        model = item.get("model")
+        if name is None:
+            name = model
+        if (
+            not isinstance(name, str)
+            or not name
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in name)
+            or (model is not None and model != name)
+        ):
+            raise ValueError("invalid Ollama revision model identity")
+        raw = item.get("digest")
+        digest = None
+        if isinstance(raw, str) and re.fullmatch(
+            r"(?:sha256:)?[0-9a-fA-F]{64}", raw
+        ):
+            digest = raw.removeprefix("sha256:").lower()
+        if name in observed and observed[name] != digest:
+            raise ValueError("conflicting Ollama revision records")
+        observed[name] = digest
+    return tuple(
+        OllamaModelRevisionObservation(name, digest)
+        for name, digest in observed.items()
+    )
+
 
 
 
