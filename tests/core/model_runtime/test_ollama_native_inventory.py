@@ -260,9 +260,12 @@ def test_registry_fences_native_revision_read(monkeypatch, change) -> None:
 
     monkeypatch.setattr(provider_execution, "read_provider_inventory_json", read)
     if change is None:
-        observations = registry.observe_ollama_model_revisions(endpoint)
-        assert len(observations) == 1
-        assert observations[0].manifest_sha256 == "a" * 64
+        bound = registry.observe_ollama_model_revisions(endpoint)
+        assert bound.is_current(registry)
+        assert len(bound.observations) == 1
+        assert bound.observations[0].manifest_sha256 == "a" * 64
+        registry.register_provider_endpoint(replace(endpoint, default_model="later"))
+        assert not bound.is_current(registry)
     else:
         with pytest.raises(provider_execution.ProviderExecutionError,
                            match="revision_inventory_registration_changed"):
@@ -270,7 +273,7 @@ def test_registry_fences_native_revision_read(monkeypatch, change) -> None:
     assert calls == ["http://127.0.0.1:11434/api/tags"]
 
 
-@pytest.mark.parametrize("condition", ["tenant", "credential", "external", "disabled", "unregistered"])
+@pytest.mark.parametrize("condition", ["tenant", "credential", "external", "disabled", "unregistered", "unsupported_path", "unsafe_url"])
 def test_registry_revision_read_rejects_ineligible_endpoint_before_io(monkeypatch, condition) -> None:
     from dataclasses import replace
 
@@ -289,6 +292,10 @@ def test_registry_revision_read_rejects_ineligible_endpoint_before_io(monkeypatc
         monkeypatch.setenv("OLLAMA_BASE_URL", "https://external.example/v1")
     elif condition == "disabled":
         endpoint = replace(endpoint, enabled=False)
+    elif condition == "unsupported_path":
+        monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/custom")
+    elif condition == "unsafe_url":
+        monkeypatch.setenv("OLLAMA_BASE_URL", "http://169.254.169.254/v1")
     else:
         endpoint = replace(endpoint, default_model="not-registered")
     if condition != "unregistered":

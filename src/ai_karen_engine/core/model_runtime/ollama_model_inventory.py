@@ -145,6 +145,7 @@ def capture_ollama_revision_inventory_fence(
         ProviderExecutionError,
         _require_safe_provider_destination,
         _resolve_base_url,
+        _resolved_destination_requires_external_permission,
     )
     from ai_karen_engine.core.model_runtime.runtime_engine import (
         EndpointProtocol,
@@ -159,7 +160,10 @@ def capture_ollama_revision_inventory_fence(
     ):
         return None
     wire_url = _resolve_base_url(endpoint)
-    if not wire_url or not wire_url.endswith("/v1"):
+    if (
+        not wire_url or not wire_url.endswith("/v1")
+        or _resolved_destination_requires_external_permission(endpoint, wire_url)
+    ):
         return None
     inventory_url = normalize_ollama_native_base_url(wire_url) + "/tags"
     try:
@@ -189,3 +193,17 @@ def ollama_revision_inventory_fence_is_current(
         and current.wire_base_url == fence.wire_base_url
         and current.inventory_url == fence.inventory_url
     )
+
+
+@dataclass(frozen=True)
+class BoundOllamaRevisionInventory:
+    """Request-local observations with their original registration provenance.
+
+    Never serialize this as durable evidence or use it to grant execution.
+    """
+
+    fence: OllamaRevisionInventoryFence = field(repr=False)
+    observations: tuple[OllamaModelRevisionObservation, ...]
+
+    def is_current(self, registry: ProviderRegistryService) -> bool:
+        return ollama_revision_inventory_fence_is_current(registry, self.fence)
