@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import sys
 from threading import Event
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from uuid import UUID, uuid4
 import httpx
 import jwt
 import pytest
+import uvicorn
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -1374,12 +1376,13 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                         hooks.setattr(auth_config, "should_bypass_auth", lambda: False)
                         app = FastAPI()
                         app.include_router(chat_ingress.router, prefix="/api")
-                        api_transport = httpx.ASGITransport(app=app)
-                        # Use the original constructor: the Storage fixture patches
-                        # the shared httpx module, not just its own import alias.
-                        client = original_client(
-                            transport=api_transport, base_url="http://testserver", trust_env=False,
-                        )
+                        # Start the real server only after all test dependencies
+                        # are configured. Use a distinct client constructor so the
+                        # controlled Storage transport cannot intercept loopback traffic.
+                        listener = None
+                        server = None
+                        server_task = None
+                        client = None
                         owner_headers = {"Authorization": f"Bearer {bearer}"}
                         foreign_session = uuid4()
                         foreign_bearer = jwt.encode({
@@ -1467,15 +1470,50 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                         hooks.setattr(chat_ingress, "get_chat_runtime", lambda: full_runtime)
                         prior_runtime_reads = len(fetched_paths)
 
+                        wire_started = asyncio.Event()
+
                         async def collect_wire():
-                            response = await client.post("/api/chat/ag-ui", headers=owner_headers, json=payload)
-                            assert response.status_code == 200
-                            assert response.headers["content-type"].startswith("text/event-stream")
-                            return response.text.splitlines()
+                            packets = []
+                            async with client.stream(
+                                "POST", "/api/chat/ag-ui", headers=owner_headers, json=payload,
+                            ) as response:
+                                assert response.status_code == 200
+                                assert response.headers["content-type"].startswith("text/event-stream")
+                                async for line in response.aiter_lines():
+                                    packets.append(line)
+                                    if line.startswith("data: "):
+                                        event = json.loads(line[6:])
+                                        if event.get("type") == "RUN_STARTED":
+                                            assert event["runId"] == run_id
+                                            assert event["threadId"] == original_conversation
+                                            wire_started.set()
+                            return packets
 
                         invocation = None
                         original_conversation = conversation
                         try:
+                            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            listener.bind(("127.0.0.1", 0))
+                            listener.listen(16)
+                            listener.setblocking(False)
+                            port = listener.getsockname()[1]
+                            server = uvicorn.Server(uvicorn.Config(
+                                app, log_level="error", lifespan="off", access_log=False,
+                            ))
+                            server_task = asyncio.create_task(server.serve(sockets=[listener]))
+                            for _ in range(300):
+                                if server.started:
+                                    break
+                                if server_task.done():
+                                    await server_task
+                                    raise AssertionError("Uvicorn failed to start")
+                                await asyncio.sleep(0.025)
+                            assert server.started
+                            client = original_client(
+                                base_url=f"http://127.0.0.1:{port}",
+                                timeout=httpx.Timeout(8.0, connect=3.0), trust_env=False,
+                            )
                             # Denials must happen before runtime or durable admission.
                             anonymous = await client.post("/api/chat/ag-ui", json=payload)
                             assert anonymous.status_code == 401
@@ -1513,6 +1551,8 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                                 if not worker_started.done():
                                     worker_started.cancel()
                                     await asyncio.gather(worker_started, return_exceptions=True)
+                            await asyncio.wait_for(wire_started.wait(), timeout=5)
+                            assert not invocation.done()
                             worker = instance._worker
                             assert worker is not None and not worker.done()
                             assert len(kernel.active_executions()) == 1
@@ -1626,8 +1666,24 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             if invocation is not None and not invocation.done():
                                 invocation.cancel()
                                 await asyncio.gather(invocation, return_exceptions=True)
-                            await client.aclose()
-                            conversation = original_conversation
+                            try:
+                                if client is not None:
+                                    await client.aclose()
+                            finally:
+                                try:
+                                    if server is not None:
+                                        server.should_exit = True
+                                    if server_task is not None:
+                                        try:
+                                            await asyncio.wait_for(server_task, timeout=10)
+                                        finally:
+                                            if not server_task.done():
+                                                server_task.cancel()
+                                                await asyncio.gather(server_task, return_exceptions=True)
+                                finally:
+                                    if listener is not None:
+                                        listener.close()
+                                    conversation = original_conversation
                         assert await observe(run) == ("cancelled", 0)
                         assert (await repo.get_composer_draft_with_attachments(
                             conversation, tenant, user_id=owner,
