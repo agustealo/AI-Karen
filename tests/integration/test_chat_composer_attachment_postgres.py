@@ -56,6 +56,38 @@ from ai_karen_engine.services.database.repositories.postgres_conversation_reposi
 
 @pytest.mark.asyncio
 async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path):
+    await _exercise_attachment_draft(monkeypatch, tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_attachment_draft_live_private_storage(monkeypatch, tmp_path):
+    """Opt-in: read a preseeded synthetic object; never mutate remote Storage."""
+    if os.getenv("KAREN_TEST_CHAT_LIVE_STORAGE") != "1":
+        pytest.skip("Requires explicit live chat Storage acceptance opt-in")
+    if os.getenv("KAREN_TEST_DISPOSABLE_DATABASE") != "1":
+        pytest.fail("Live chat Storage requires disposable PostgreSQL")
+    # Pytest's default prepend import mode exposes the adjacent test module.
+    # Reuse the existing guarded local/hosted target verification unchanged.
+    from test_live_code_artifact_revocation_postgres import _live_storage_target
+
+    origin = _live_storage_target()
+    fixture_ids = []
+    for name in ("KAREN_TEST_CHAT_LIVE_TENANT_ID", "KAREN_TEST_CHAT_LIVE_ARTIFACT_ID"):
+        value = os.getenv(name, "")
+        try:
+            if str(UUID(value)) != value:
+                raise ValueError("noncanonical")
+        except (ValueError, TypeError, AttributeError):
+            pytest.fail(f"Invalid synthetic Storage fixture identifier: {name}")
+        fixture_ids.append(value)
+    if len(set(fixture_ids)) != 2:
+        pytest.fail("Synthetic Storage fixture identifiers must be distinct")
+    await _exercise_attachment_draft(
+        monkeypatch, tmp_path, live_storage=(origin, *fixture_ids),
+    )
+
+
+async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None):
     if os.getenv("KAREN_TEST_DISPOSABLE_DATABASE") != "1":
         pytest.skip("Requires explicit disposable PostgreSQL opt-in")
     dsn = os.environ["CHAT_TEST_DATABASE_URL"]
@@ -65,6 +97,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
         or parsed.hostname not in ("127.0.0.1", "localhost")
         or parsed.port != 5432
         or parsed.path != "/ai_karen"
+        or parsed.query or parsed.fragment
     ):
         raise ValueError("Refusing non-disposable database")
     # Separate database within the disposable CI cluster; no existing tables
@@ -73,6 +106,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
     admin = create_async_engine(dsn, isolation_level="AUTOCOMMIT")
     engine = None
     created = False
+    live_platform = None
     try:
         async with admin.connect() as conn:
             await conn.execute(text(f'CREATE DATABASE "{db_name}"'))
@@ -129,6 +163,8 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
         tenant, other_tenant, owner, other_owner, conversation = [
             str(uuid4()) for _ in range(5)
         ]
+        if live_storage is not None:
+            tenant = live_storage[1]
         source, foreign, archived, cross_tenant = [str(uuid4()) for _ in range(4)]
         digest = "a" * 64
         ref = {"source_id": source, "revision": digest}
@@ -313,7 +349,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
         # No live authentication, Storage download or model inference is claimed.
         body = "Controlled private document."
         active_ref = {
-            "source_id": str(uuid4()),
+            "source_id": live_storage[2] if live_storage else str(uuid4()),
             "revision": hashlib.sha256(body.encode()).hexdigest(),
         }
         async with engine.begin() as conn:
@@ -1000,37 +1036,52 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
         signed_keys = []
         fetched_paths = []
 
-        class SignedBucket:
-            def create_signed_url(self, key, lifetime):
-                signed_keys.append(key)
-                assert key == object_key and lifetime == 60
-                return {"signedURL": f"/storage/v1/object/sign/artifacts/{key}?token=fixture"}
+        if live_storage is not None:
+            from ai_karen_engine.integrations.supabase_client import SupabasePlatformClient
 
-        bucket = SignedBucket()
-        platform = SimpleNamespace(
-            url="https://storage.example.test",
-            storage=SimpleNamespace(from_=lambda name: bucket if name == "artifacts" else None),
-        )
-        store = storage_module.SupabaseArtifactStore(factory, platform)
+            live_platform = SupabasePlatformClient()
+            live_platform.initialize(url=live_storage[0])
+            assert live_platform.storage is not None
+            assert live_platform.url == live_storage[0]
+            try:
+                bucket = live_platform.storage.get_bucket("artifacts")
+            except Exception:
+                pytest.fail("Unable to attest disposable private artifacts bucket")
+            public = bucket.get("public") if isinstance(bucket, dict) else getattr(bucket, "public", None)
+            assert public is False, "Live chat proof requires a private artifacts bucket"
+            store = storage_module.SupabaseArtifactStore(factory, live_platform)
+        else:
+            class SignedBucket:
+                def create_signed_url(self, key, lifetime):
+                    signed_keys.append(key)
+                    assert key == object_key and lifetime == 60
+                    return {"signedURL": f"/storage/v1/object/sign/artifacts/{key}?token=fixture"}
 
-        class DocumentBody(httpx.AsyncByteStream):
-            async def __aiter__(self):
-                yield raw_body
+            bucket = SignedBucket()
+            platform = SimpleNamespace(
+                url="https://storage.example.test",
+                storage=SimpleNamespace(from_=lambda name: bucket if name == "artifacts" else None),
+            )
+            store = storage_module.SupabaseArtifactStore(factory, platform)
 
-        def storage_response(request):
-            assert request.method == "GET"
-            assert request.url.host == "storage.example.test"
-            assert request.url.path == f"/storage/v1/object/sign/artifacts/{object_key}"
-            assert request.headers["Range"] == f"bytes=0-{len(raw_body) - 1}"
-            fetched_paths.append(request.url.path)
-            return httpx.Response(206, headers={
-                "Content-Range": f"bytes 0-{len(raw_body) - 1}/{len(raw_body)}",
-            }, stream=DocumentBody())
+            class DocumentBody(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    yield raw_body
 
-        transport = httpx.MockTransport(storage_response)
-        original_client = httpx.AsyncClient
-        monkeypatch.setattr(storage_module.httpx, "AsyncClient", lambda *args, **kwargs:
-            original_client(*args, transport=transport, **kwargs))
+            def storage_response(request):
+                assert request.method == "GET"
+                assert request.url.host == "storage.example.test"
+                assert request.url.path == f"/storage/v1/object/sign/artifacts/{object_key}"
+                assert request.headers["Range"] == f"bytes=0-{len(raw_body) - 1}"
+                fetched_paths.append(request.url.path)
+                return httpx.Response(206, headers={
+                    "Content-Range": f"bytes 0-{len(raw_body) - 1}/{len(raw_body)}",
+                }, stream=DocumentBody())
+
+            transport = httpx.MockTransport(storage_response)
+            original_client = httpx.AsyncClient
+            monkeypatch.setattr(storage_module.httpx, "AsyncClient", lambda *args, **kwargs:
+                original_client(*args, transport=transport, **kwargs))
         monkeypatch.setattr(runtime, "_attachment_artifact_store", lambda: store)
         for tid, uid in ((tenant, other_owner), (other_tenant, owner)):
             denied = await store.read_owner_active_text_bounded(active_ref["source_id"], tid, uid)
@@ -1109,8 +1160,9 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
             )
             prior_reads = len(fetched_paths)
             await runtime._admit_attachments(request, plan, meter)
-            assert len(fetched_paths) == prior_reads + 1
-            assert len(signed_keys) == len(fetched_paths)
+            if live_storage is None:
+                assert len(fetched_paths) == prior_reads + 1
+                assert len(signed_keys) == len(fetched_paths)
             evidence = ctx.runtime_attachment_evidence()
             assert len(evidence) == 1 and evidence[0].text == body
             assert evidence[0].sha256 == active_ref["revision"]
@@ -1227,6 +1279,8 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path
                 conversation, tenant, user_id=owner,
             )).data == draft.data
     finally:
+        if live_platform is not None:
+            live_platform.reset()
         if engine is not None:
             await engine.dispose()
         try:
