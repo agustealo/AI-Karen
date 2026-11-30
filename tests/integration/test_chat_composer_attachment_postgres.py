@@ -5,13 +5,17 @@ import asyncio
 import hashlib
 import os
 import secrets
+import shutil
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlparse
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import httpx
+import jwt
 import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -19,6 +23,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from ai_karen_engine.auth import auth_service
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.services.auth.auth_service import AuthService
+from ai_karen_engine.services.auth.config import AuthConfig, Environment
+from ai_karen_engine.database.models import AuthSession, AuthUser, Base, Tenant
 from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext, ChatExecutionRequest
 from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
@@ -49,7 +55,7 @@ from ai_karen_engine.services.database.repositories.postgres_conversation_reposi
 
 
 @pytest.mark.asyncio
-async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
+async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch, tmp_path):
     if os.getenv("KAREN_TEST_DISPOSABLE_DATABASE") != "1":
         pytest.skip("Requires explicit disposable PostgreSQL opt-in")
     dsn = os.environ["CHAT_TEST_DATABASE_URL"]
@@ -76,9 +82,11 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         root = Path(__file__).resolve().parents[2]
         migrations = root / "supabase/migrations"
         async with engine.begin() as conn:
+            # Reuse canonical ORM authentication tables in the disposable DB.
+            await conn.run_sync(lambda sync: Base.metadata.create_all(
+                sync, tables=[Tenant.__table__, AuthUser.__table__, AuthSession.__table__],
+            ))
             for sql in (
-                "CREATE TABLE public.tenants (id uuid PRIMARY KEY)",
-                "CREATE TABLE public.auth_users (user_id uuid PRIMARY KEY)",
                 """CREATE TABLE public.conversations (
                     conversation_id uuid PRIMARY KEY, tenant_id uuid NOT NULL,
                     user_id uuid NOT NULL,
@@ -96,7 +104,8 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
                 """CREATE TABLE public.files (
                     file_id text PRIMARY KEY, tenant_id text NOT NULL,
                     owner_user_id uuid NOT NULL, sha256 text NOT NULL,
-                    deleted_at timestamp
+                    deleted_at timestamp, name text, mime_type text,
+                    bytes integer, storage_uri text
                 )""",
             ):
                 await conn.execute(text(sql))
@@ -123,11 +132,22 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         source, foreign, archived, cross_tenant = [str(uuid4()) for _ in range(4)]
         digest = "a" * 64
         ref = {"source_id": source, "revision": digest}
-        async with engine.begin() as conn:
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory.begin() as session:
             for tid in (tenant, other_tenant):
-                await conn.execute(text("INSERT INTO tenants VALUES (CAST(:id AS uuid))"), {"id": tid})
+                session.add(Tenant(
+                    id=UUID(tid), name="Draft proof tenant",
+                    slug=f"draft-{tid}", is_active=True,
+                ))
+            await session.flush()
             for uid in (owner, other_owner):
-                await conn.execute(text("INSERT INTO auth_users VALUES (CAST(:id AS uuid))"), {"id": uid})
+                session.add(AuthUser(
+                    user_id=UUID(uid), tenant_id=UUID(tenant),
+                    email=f"{uid}@example.invalid", username=f"draft-{uid}",
+                    full_name="Draft proof", password_hash="not-used-for-bearer-session",
+                    roles=["admin"], preferences={}, is_verified=True, is_active=True,
+                ))
+        async with engine.begin() as conn:
             await conn.execute(text(
                 "INSERT INTO conversations (conversation_id, tenant_id, user_id) VALUES (CAST(:c AS uuid), CAST(:t AS uuid), CAST(:u AS uuid))"
             ), {"c": conversation, "t": tenant, "u": owner})
@@ -136,10 +156,9 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
                 (archived, tenant, owner), (cross_tenant, other_tenant, owner),
             ):
                 await conn.execute(text(
-                    "INSERT INTO files VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
+                    "INSERT INTO files (file_id, tenant_id, owner_user_id, sha256, deleted_at) VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
                 ), {"s": sid, "t": tid, "u": uid, "d": digest})
             await conn.execute(text("UPDATE files SET deleted_at = NOW() WHERE file_id = :s"), {"s": archived})
-        factory = async_sessionmaker(engine, expire_on_commit=False)
         repo = PostgresConversationRepository(factory)
 
         @asynccontextmanager
@@ -299,7 +318,7 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         }
         async with engine.begin() as conn:
             await conn.execute(text(
-                "INSERT INTO files VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
+                "INSERT INTO files (file_id, tenant_id, owner_user_id, sha256, deleted_at) VALUES (:s, :t, CAST(:u AS uuid), :d, NULL)"
             ), {"s": active_ref["source_id"], "t": tenant, "u": owner, "d": active_ref["revision"]})
         issuer = object.__new__(AuthService)
         issuer._runtime_witness_key = secrets.token_bytes(32)
@@ -310,29 +329,48 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         issuer.revalidate_issued_session_in_transaction = AsyncMock(return_value=account)
         monkeypatch.setattr(auth_service, "get_auth_service", AsyncMock(return_value=issuer))
 
-        async def private_context(run):
+        async def private_context(run, *, document_auth=None, bearer=None):
             ctx = ChatExecutionContext(
                 user_id=owner, tenant_id=tenant, conversation_id=conversation,
                 session_id="completion-proof", request_id=run.request_id,
                 correlation_id=run.correlation_id,
+                roles=["admin"] if document_auth else [],
+                permissions=["data:read"],
                 authenticated_user=UserData(
                     user_id=owner, tenant_id=tenant, is_active=True, is_verified=True,
+                    roles=["admin"] if document_auth else [],
                     permissions=["data:read"],
                 ),
             )
             principal = ctx.authenticated_user
-            witness = issuer._issue_session_witness(
-                session_id=str(uuid4()), user_id=owner, tenant_id=tenant,
-                access_token_digest="a" * 64,
-            )
-            assert issuer.bind_issued_session_principal(witness, principal)
+            if document_auth is None:
+                witness = issuer._issue_session_witness(
+                    session_id=str(uuid4()), user_id=owner, tenant_id=tenant,
+                    access_token_digest="a" * 64,
+                )
+                witness_issuer = issuer
+            else:
+                account, witness = await document_auth.validate_session_with_witness(bearer)
+                assert account is not None and witness is not None
+                assert account.id == owner and account.tenant_id == tenant
+                assert account.roles == principal.roles
+                witness_issuer = document_auth
+            assert witness_issuer.bind_issued_session_principal(witness, principal)
             principal._runtime_session_witness = (principal, witness)
             policy = RuntimePolicyEnforcer()
             decision = await policy.evaluate(PolicyEvaluationRequest(
                 user_id=owner, tenant_id=tenant, session_id=ctx.session_id,
-                correlation_id=ctx.correlation_id, action="general_assist",
-                permissions=["data:read"], requested_capabilities=["data:read"],
-                attachment_references=[active_ref], max_model_calls=2,
+                correlation_id=ctx.correlation_id,
+                action="content-intelligence" if document_auth else "general_assist",
+                roles=list(ctx.roles), permissions=["data:read"],
+                requested_capabilities=(
+                    ["content-intelligence", "data:read"] if document_auth else ["data:read"]
+                ),
+                attachment_references=[active_ref], max_model_calls=0 if document_auth else 2,
+                **({
+                    "document_operation": {"operation": "search", "query": "private"},
+                    "execution_topology": {"plugin_candidates": ["content-intelligence"]},
+                } if document_auth else {}),
             ))
             assert decision.allowed
             policy.bind_chat_model_policy(context=ctx, decision=decision)
@@ -345,6 +383,8 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
             meter.start()
             ctx.bind_runtime_attachment_scope(plan, meter, [active_ref])
             await ctx.revalidate_runtime_attachment_session()
+            if document_auth is not None:
+                return ctx  # Real runtime admission binds document evidence below.
             ctx.bind_runtime_attachment_documents(
                 plan, meter, [VerifiedArtifactText(
                     artifact_id=active_ref["source_id"],
@@ -937,6 +977,255 @@ async def test_attachment_draft_atomic_cas_and_owner_scope(monkeypatch):
         assert issuer.revalidate_issued_session_in_transaction.await_count >= 5
         for call in issuer.revalidate_issued_session_in_transaction.await_args_list:
             assert isinstance(call.args[3], AsyncSession)
+
+        # Document-specific durable authority and real kernel execution.
+        # HTTP transport and signing are controlled; SQL metadata, bounded
+        # repository retrieval, runtime admission and plugin execution are real.
+        from ai_karen_engine.config.runtime import get_runtime_settings
+        from ai_karen_engine.core.runtime import direct_capability_executor as direct_module
+        from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+        from ai_karen_engine.extensions import plugin_kernel as kernel_module
+        from ai_karen_engine.services.plugin_service import PluginService
+
+        from ai_karen_engine.services.database.repositories import supabase_artifact_store as storage_module
+
+        raw_body = body.encode("utf-8")
+        object_key = f"{tenant}/{active_ref['source_id']}/content"
+        async with engine.begin() as conn:
+            await conn.execute(text(
+                "UPDATE files SET name = 'controlled.txt', mime_type = 'text/plain', "
+                "bytes = :size, storage_uri = :uri WHERE file_id = :id"
+            ), {"size": len(raw_body), "uri": f"supabase://artifacts/{object_key}",
+                "id": active_ref["source_id"]})
+        signed_keys = []
+        fetched_paths = []
+
+        class SignedBucket:
+            def create_signed_url(self, key, lifetime):
+                signed_keys.append(key)
+                assert key == object_key and lifetime == 60
+                return {"signedURL": f"/storage/v1/object/sign/artifacts/{key}?token=fixture"}
+
+        bucket = SignedBucket()
+        platform = SimpleNamespace(
+            url="https://storage.example.test",
+            storage=SimpleNamespace(from_=lambda name: bucket if name == "artifacts" else None),
+        )
+        store = storage_module.SupabaseArtifactStore(factory, platform)
+
+        class DocumentBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield raw_body
+
+        def storage_response(request):
+            assert request.method == "GET"
+            assert request.url.host == "storage.example.test"
+            assert request.url.path == f"/storage/v1/object/sign/artifacts/{object_key}"
+            assert request.headers["Range"] == f"bytes=0-{len(raw_body) - 1}"
+            fetched_paths.append(request.url.path)
+            return httpx.Response(206, headers={
+                "Content-Range": f"bytes 0-{len(raw_body) - 1}/{len(raw_body)}",
+            }, stream=DocumentBody())
+
+        transport = httpx.MockTransport(storage_response)
+        original_client = httpx.AsyncClient
+        monkeypatch.setattr(storage_module.httpx, "AsyncClient", lambda *args, **kwargs:
+            original_client(*args, transport=transport, **kwargs))
+        monkeypatch.setattr(runtime, "_attachment_artifact_store", lambda: store)
+        for tid, uid in ((tenant, other_owner), (other_tenant, owner)):
+            denied = await store.read_owner_active_text_bounded(active_ref["source_id"], tid, uid)
+            assert not denied.success and denied.data is None
+        assert not signed_keys and not fetched_paths
+
+        plugin_root = tmp_path / "plugins"
+        source = kernel_module.PluginKernel.canonical_extensions_root() / "content-intelligence"
+        shutil.copytree(source, plugin_root / "content-intelligence", ignore=shutil.ignore_patterns(
+            "__pycache__", ".karen-manual-enabled", ".karen-manual-disabled",
+        ))
+        monkeypatch.setattr(kernel_module, "_CANONICAL_PLUGIN_ROOT", plugin_root)
+        monkeypatch.setattr(get_runtime_settings().features, "enable_chat_document_operations", True)
+        executor = direct_module.DirectCapabilityExecutor()
+        document_decision = ExecutionDecision(
+            intent="content-intelligence", max_model_calls=0,
+            required_capabilities=["content-intelligence", "data:read"],
+            plugin_candidates=["content-intelligence"],
+            policy_constraints={"direct_capability": True},
+        )
+        secret = f"draft-proof-{uuid4().hex}{uuid4().hex}"
+        real_auth = AuthService(AuthConfig(
+            environment=Environment.LOCAL, jwt_secret_key=secret, bcrypt_rounds=10,
+        ))
+        real_auth._initialized = True
+        # Select the disposable DB, retaining _session_scope's context-local
+        # transaction reuse (overriding _session_scope would bypass that fence).
+        real_auth._db_client = SimpleNamespace(get_async_session=factory)
+        monkeypatch.setattr(auth_service, "get_auth_service", AsyncMock(return_value=real_auth))
+        command = "Search my attached documents for: private"
+        for scenario in ("success", "revoked", "post_kernel_revoked", "role_changed"):
+            conversation = str(uuid4())
+            session_token = uuid4()
+            now = datetime.now(timezone.utc)
+            bearer = jwt.encode({
+                "sub": owner, "tenant_id": tenant,
+                "iss": "ai-karen", "aud": "ai-karen-users",
+                "iat": int(now.timestamp()),
+                "exp": int((now + timedelta(minutes=10)).timestamp()),
+                "jti": str(session_token),
+            }, secret, algorithm="HS256")
+            async with factory.begin() as session:
+                session.add(AuthSession(
+                    session_token=session_token, user_id=UUID(owner),
+                    access_token=bearer, refresh_token=uuid4().hex,
+                    expires_in=3600, is_active=True,
+                ))
+                await session.execute(text(
+                    "INSERT INTO conversations (conversation_id, tenant_id, user_id) "
+                    "VALUES (CAST(:c AS uuid), CAST(:t AS uuid), CAST(:u AS uuid))"
+                ), {"c": conversation, "t": tenant, "u": owner})
+
+            draft = await write(0, [active_ref], command)
+            assert draft.success and draft.data["revision"] == 1
+            run = await admit(f"document-{scenario}", 1, [active_ref], command)
+            assert run is not None
+            ctx = await private_context(run, document_auth=real_auth, bearer=bearer)
+            from ai_karen_engine.core.runtime.document_operation_contract import (
+                runtime_content_operation_digest,
+            )
+            plan, meter = vars(ctx)["_runtime_model_authority"]
+            assert plan.resource_scope["document_operation_digest"] == (
+                runtime_content_operation_digest([active_ref], {
+                    "operation": "search", "query": "private",
+                })
+            )
+            assert plan.budget.max_model_calls == 0 and plan.budget.max_tool_calls == 1
+            assert ctx.original_runtime_model_plan(meter) is plan
+            await ctx.revalidate_runtime_attachment_session()
+            # Prove a live transaction can also validate the original witness.
+            async with factory.begin() as session:
+                await ctx.revalidate_runtime_attachment_session(db_session=session)
+            request = ChatExecutionRequest(
+                context=ctx, messages=[{"role": "user", "content": command}],
+                attachment_references=[active_ref], runtime_run_lease=run,
+            )
+            prior_reads = len(fetched_paths)
+            await runtime._admit_attachments(request, plan, meter)
+            assert len(fetched_paths) == prior_reads + 1
+            assert len(signed_keys) == len(fetched_paths)
+            evidence = ctx.runtime_attachment_evidence()
+            assert len(evidence) == 1 and evidence[0].text == body
+            assert evidence[0].sha256 == active_ref["revision"]
+
+            async def revoke_session():
+                async with factory.begin() as session:
+                    row = await session.get(AuthSession, session_token)
+                    assert row is not None and row.is_active
+                    row.is_active = False
+                    row.invalidated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                    row.invalidation_reason = "document-proof"
+
+            audit_codes = []
+
+            def record_audit(event):
+                audit_codes.append((event["status"], event.get("error_code")))
+
+            service = PluginService()
+            kernel = kernel_module.PluginKernel(plugin_root, audit_sink=record_audit)
+            try:
+                await kernel.initialize()
+                assert await kernel.enable("content-intelligence")
+                service.kernel = kernel
+                service.initialized = True
+                with monkeypatch.context() as hooks:
+                    hooks.setattr(direct_module, "get_plugin_service", lambda: service)
+                    if scenario == "post_kernel_revoked":
+                        # Interpose a real committed revocation after the actual
+                        # kernel returns, before ContentSourceHost publishes.
+                        invoke = kernel.execute
+
+                        async def execute_then_revoke(invocation):
+                            result = await invoke(invocation)
+                            assert result.status == "success"
+                            await revoke_session()
+                            return result
+
+                        hooks.setattr(kernel, "execute", execute_then_revoke)
+                        with pytest.raises(PermissionError):
+                            await executor.execute(
+                                request=request, decision=document_decision, plan=plan, meter=meter,
+                            )
+                    else:
+                        result = await executor.execute(
+                            request=request, decision=document_decision, plan=plan, meter=meter,
+                        )
+                        assert result.success
+                        answer, metadata = await runtime._compose_direct_capability_answer(
+                            request, document_decision, plan, meter,
+                            result, result.normalized_metadata(),
+                        )
+                        assert body in answer and "lexical" in answer.lower()
+                        assert metadata["answer_composition_status"] == "source_observation"
+                        assert metadata["actual_provider"] is None
+                        assert metadata["actual_model"] is None
+                        assert metadata["structured_content"] == {}
+                assert audit_codes == [("success", None)]
+                assert meter.tool_calls == 1 and meter.model_calls == 0
+                assert kernel.active_executions() == {}
+            finally:
+                await kernel.cleanup()
+
+            if scenario == "post_kernel_revoked":
+                assert await observe(run) == ("running", 0)
+                assert (await repo.get_composer_draft_with_attachments(
+                    conversation, tenant, user_id=owner,
+                )).data == draft.data
+                with pytest.raises(PermissionError):
+                    await ctx.revalidate_runtime_attachment_session()
+                assert await runs.finish(run, status="cancelled")
+                assert await observe(run) == ("cancelled", 0)
+                continue
+
+            if scenario == "success":
+                saved = await runtime._persist_transcript(request, answer, metadata)
+                assert saved.success and saved.persisted_messages == 2
+                assert await observe(run) == ("completed", 2)
+                owned = await gateway.get_owned_snapshot(ctx)
+                assert [message.content for message in owned.messages] == [command, answer]
+                assert owned.messages[-1].metadata["answer_composition_status"] == "source_observation"
+                assert (await repo.get_composer_draft_with_attachments(
+                    conversation, tenant, user_id=owner,
+                )).data["attachment_references"] == []
+                continue
+
+            # Commit a real SQL change AFTER admission and preflight.
+            if scenario == "revoked":
+                await revoke_session()
+            else:
+                async with factory.begin() as session:
+                    row = await session.get(AuthUser, UUID(owner))
+                    assert row is not None
+                    row.roles = ["user"]
+
+            # Invoke the repository directly to reach its transactional fence
+            # even when the runtime's earlier publication check would deny.
+            messages = pair(run, command)
+            messages[1].content = answer
+            denied = await repo.add_completed_turn(
+                *messages, run_lease=run, private_execution=ctx,
+            )
+            assert not denied.success and denied.error == "attachment_session_denied"
+            assert await observe(run) == ("running", 0)
+            assert (await repo.get_composer_draft_with_attachments(
+                conversation, tenant, user_id=owner,
+            )).data == draft.data
+            assert not (await readback(run, ctx, messages)).success
+            rejected = await runtime._persist_transcript(request, answer, metadata)
+            assert not rejected.success and rejected.reason == "attachment_session_denied"
+            assert await observe(run) == ("running", 0)
+            assert await runs.finish(run, status="cancelled")
+            assert await observe(run) == ("cancelled", 0)
+            assert (await repo.get_composer_draft_with_attachments(
+                conversation, tenant, user_id=owner,
+            )).data == draft.data
     finally:
         if engine is not None:
             await engine.dispose()
