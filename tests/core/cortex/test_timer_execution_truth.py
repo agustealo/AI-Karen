@@ -14,6 +14,7 @@ from ai_karen_engine.core.runtime.direct_capability_executor import DirectCapabi
     "query",
     [
         "Start a 10 min timer",
+        "Start a 10 sec stop clock",
         "Set a timer for 10 minutes",
         "Show the live timer",
         "Can you not show the live timer?",
@@ -39,6 +40,9 @@ def test_timer_commands_require_live_scheduler_evidence(query: str) -> None:
         "Explain the JavaScript event loop timer APIs",
         "How do timers work in an operating system?",
         "Compare stopwatch and countdown timer implementations",
+        "Explain how to start a 10 sec stop clock",
+        "Start a stopwatch",
+        "Start a 10 sec stop clock and delete my files",
         "What is the time complexity of a timer wheel?",
     ],
 )
@@ -78,7 +82,8 @@ async def test_unauthorized_timer_never_invokes_storage() -> None:
 
 
 @pytest.mark.asyncio
-async def test_authenticated_timer_create_replays_same_scoped_key(monkeypatch) -> None:
+@pytest.mark.parametrize(("query", "duration"), [("Start a 10 min timer", 600), ("Start a 10 sec stop clock", 10)])
+async def test_authenticated_timer_create_replays_same_scoped_key(monkeypatch, query: str, duration: int) -> None:
     from ai_karen_engine.services.automation import timers
     from uuid import UUID
 
@@ -87,7 +92,7 @@ async def test_authenticated_timer_create_replays_same_scoped_key(monkeypatch) -
         "timer_id": "9b70d45d-5f62-4bbd-a75b-8d9913e12d00",
         "status": "active",
         "deadline_at": "2026-10-31T01:40:00+00:00",
-        "duration_seconds": 600,
+        "duration_seconds": duration,
         "reminder_scheduled": False,
         "notification_delivered": False,
     }
@@ -96,7 +101,7 @@ async def test_authenticated_timer_create_replays_same_scoped_key(monkeypatch) -
         async def create(self, **kwargs):
             keys.append(kwargs["idempotency_key"])
             assert isinstance(kwargs["idempotency_key"], UUID)
-            assert kwargs["duration_seconds"] == 600
+            assert kwargs["duration_seconds"] == duration
             assert kwargs["correlation_id"] == "correlation-1"
             return stored
 
@@ -110,7 +115,7 @@ async def test_authenticated_timer_create_replays_same_scoped_key(monkeypatch) -
     )
     request = SimpleNamespace(
         context=context, metadata={},
-        messages=[{"role": "user", "content": "Start a 10 min timer"}],
+        messages=[{"role": "user", "content": query}],
     )
 
     class Meter:
