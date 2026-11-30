@@ -1182,7 +1182,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
         scenarios = ("success", "revoked", "post_kernel_revoked", "role_changed")
         if live_storage is None:
             # Run faults before role_changed, which permanently changes the account.
-            scenarios = failures + ("worker_cancelled",) + scenarios
+            scenarios = failures + ("worker_cancelled", "worker_disconnected") + scenarios
         for scenario in scenarios:
             fault = scenario if scenario in failures else None
             stream_entered.clear()
@@ -1211,7 +1211,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
             draft = await write(0, [active_ref], command)
             assert draft.success and draft.data["revision"] == 1
             run = ctx = plan = meter = request = None
-            if scenario != "worker_cancelled":
+            if scenario not in ("worker_cancelled", "worker_disconnected"):
                 run = await admit(f"document-{scenario}", 1, [active_ref], command)
                 assert run is not None
                 ctx = await private_context(run, document_auth=real_auth, bearer=bearer)
@@ -1305,7 +1305,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 )).data == draft.data
                 continue
 
-            if scenario != "worker_cancelled":
+            if scenario not in ("worker_cancelled", "worker_disconnected"):
                 prior_reads = len(fetched_paths)
                 await runtime._admit_attachments(request, plan, meter)
                 if live_storage is None:
@@ -1329,7 +1329,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 service.initialized = True
                 with monkeypatch.context() as hooks:
                     hooks.setattr(direct_module, "get_plugin_service", lambda: service)
-                    if scenario == "worker_cancelled":
+                    if scenario in ("worker_cancelled", "worker_disconnected"):
                         # Keep real lexical computation; only hold its entry.
                         instance = kernel.loader.load_extension("content-intelligence")
                         handler = sys.modules[type(instance).__module__]
@@ -1399,7 +1399,8 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                                 expires_in=3600, is_active=True,
                             ))
                         foreign_headers = {"Authorization": f"Bearer {foreign_bearer}"}
-                        run_id = "document-worker_cancelled"
+                        run_id = f"document-{scenario}"
+                        disconnected = scenario == "worker_disconnected"
                         payload = {
                             "threadId": conversation, "runId": run_id,
                             "messages": [{
@@ -1412,7 +1413,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                         status_path = f"/api/chat/ag-ui/runs/{conversation}/{run_id}/status"
                         policy = RuntimePolicyEnforcer()
 
-                        retry_run_id = "document-worker-recovery"
+                        retry_run_id = f"{run_id}-recovery"
                         retry_requests = []
 
                         async def controlled_cortex(runtime_request):
@@ -1482,8 +1483,10 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
 
                         wire_started = asyncio.Event()
 
+                        original_packets = []
+
                         async def collect_wire(wire_payload=payload):
-                            packets = []
+                            packets = original_packets if wire_payload is payload else []
                             async with client.stream(
                                 "POST", "/api/chat/ag-ui", headers=owner_headers, json=wire_payload,
                             ) as response:
@@ -1575,21 +1578,37 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             assert (await client.post(stop_path, headers=foreign_headers)).status_code == 404
                             assert (await client.get(status_path, headers=foreign_headers)).status_code == 404
                             assert await observe(run) == ("running", 0)
-                            response = await client.post(stop_path, headers=owner_headers)
-                            assert response.status_code == 202
-                            assert response.json() == {
-                                "status": "cancelling", "cancel_requested": True,
-                                "cancellation_confirmed": False,
-                            }
-                            packets = await asyncio.wait_for(invocation, 5)
+                            if disconnected:
+                                # Closing the live response closes its unfinished TCP
+                                # stream. Do not send an authenticated Stop request.
+                                invocation.cancel()
+                                with pytest.raises(asyncio.CancelledError):
+                                    await invocation
+                                packets = original_packets
+                                for _ in range(100):
+                                    if await observe(run) == ("cancelled", 0):
+                                        break
+                                    await asyncio.sleep(0.05)
+                                assert await observe(run) == ("cancelled", 0)
+                            else:
+                                response = await client.post(stop_path, headers=owner_headers)
+                                assert response.status_code == 202
+                                assert response.json() == {
+                                    "status": "cancelling", "cancel_requested": True,
+                                    "cancellation_confirmed": False,
+                                }
+                                packets = await asyncio.wait_for(invocation, 5)
                             events = [json.loads(packet[6:]) for packet in packets
                                       if packet.startswith("data: ")]
                             assert events[0]["type"] == "RUN_STARTED"
-                            assert events[-1]["type"] == "RUN_ERROR"
+                            if disconnected:
+                                assert not any(event["type"] == "RUN_ERROR" for event in events)
+                            else:
+                                assert events[-1]["type"] == "RUN_ERROR"
+                                assert events[-1]["code"] == "CHAT_STREAM_CANCELLED"
                             assert not any(event["type"] in {"RUN_FINISHED", "TEXT_MESSAGE_CONTENT"}
                                            for event in events)
                             forbidden_provider.assert_not_awaited()
-                            assert events[-1]["code"] == "CHAT_STREAM_CANCELLED"
                             assert body not in "".join(packets)
                             assert kernel.active_executions() == {}
                             assert instance._worker is worker and not worker.done()
@@ -1599,8 +1618,8 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             confirmed = await client.get(status_path, headers=owner_headers)
                             assert confirmed.status_code == 200
                             assert confirmed.json() == {
-                                "status": "cancelled", "cancel_requested": True,
-                                "cancellation_confirmed": True,
+                                "status": "cancelled", "cancel_requested": not disconnected,
+                                "cancellation_confirmed": not disconnected,
                             }
 
                             async def fresh_request(label):
@@ -1627,7 +1646,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                                 return fresh_run, fresh_draft, fresh, fresh_plan, fresh_meter
 
                             overlap, overlap_draft, busy_request, busy_plan, busy_meter = await fresh_request(
-                                "document-worker-overlap"
+                                f"{run_id}-overlap"
                             )
                             with pytest.raises(PermissionError, match="content_source_execution_denied"):
                                 await executor.execute(
@@ -1751,10 +1770,10 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             assert replay.status_code == 409
                             replay_new_run = await client.post(
                                 "/api/chat/ag-ui", headers=owner_headers,
-                                json={**retry_payload, "runId": "document-worker-replay"},
+                                json={**retry_payload, "runId": f"{run_id}-replay"},
                             )
                             assert replay_new_run.status_code == 409
-                            assert await count_runs("document-worker-replay") == 0
+                            assert await count_runs(f"{run_id}-replay") == 0
                             assert await count_runs(retry_run_id) == 1
                             assert len(retry_requests) == 1 and calls == ["search", "search"]
                             assert len(fetched_paths) == before_retry_reads + 1
