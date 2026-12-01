@@ -516,3 +516,179 @@ class TestConversationalActionProposalContinuity:
             metadata={},
         )
         assert ChatRuntime._resolve_typed_pending_clarification(req_other_conv) is False
+
+    @pytest.mark.asyncio
+    async def test_proposal_to_automation_details_handoff_12h_ampm_and_eligible_agents(
+        self, monkeypatch,
+    ) -> None:
+        """Full CONT-01..04 4-turn journey:
+        1. runtime.inspect offers action_proposal.automation.create
+        2. User replies 'prepare a morning briefing of relevant news' -> automation.details preserves canonical_command + surfaces eligible_agents
+        3. User replies 'Every morning at 7:00 AM America/Detroit' -> resolves 12h AM/PM to 07:00 + prompts with eligible_agents
+        4. User replies 'default_native_agent' -> commits schedule once and returns grounded receipt.
+        """
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from ai_karen_engine.core.runtime.direct_capability_executor import (
+            DirectCapabilityExecutor,
+        )
+        from ai_karen_engine.services.automation import definitions
+        import ai_karen_engine.agents as agents_pkg
+
+        eligible_list = [
+            SimpleNamespace(agent_id="default_native_agent"),
+            SimpleNamespace(agent_id="default_langgraph_agent"),
+        ]
+        monkeypatch.setattr(
+            agents_pkg,
+            "get_agent_integration_service",
+            lambda: SimpleNamespace(
+                get_available_agents=AsyncMock(return_value=eligible_list),
+            ),
+        )
+        from ai_karen_engine.auth.models import UserData
+
+        principal = UserData(
+            user_id="u-owner",
+            tenant_id="t-owner",
+            roles=["user"],
+            permissions=["automation.create"],
+        )
+
+        class _Meter:
+            async def consume_tool_call(self) -> bool:
+                return True
+
+        plan = SimpleNamespace(allowed_capabilities=["automation.create"])
+
+        # Turn 2: User accepts offered briefing proposal
+        offered = self._offered_pending()
+        assert offered is not None
+        ctx2 = ChatExecutionContext(
+            tenant_id="t-owner", user_id="u-owner", conversation_id="conv-1",
+            request_id="req-2", correlation_id="corr-2", authenticated_user=principal,
+        )
+        msgs2 = [
+            {"role": "user", "content": "What are your capabilities?"},
+            {"role": "assistant", "content": "Example daily task: prepare a morning briefing of relevant news.", "metadata": {"pending_clarification": offered}},
+            {"role": "user", "content": "prepare a morning briefing of relevant news"},
+        ]
+        req2 = ChatExecutionRequest(messages=msgs2, context=ctx2, metadata={})
+        assert ChatRuntime._resolve_typed_pending_clarification(req2) is True
+
+        res2 = await DirectCapabilityExecutor().execute(
+            request=req2,
+            decision=SimpleNamespace(intent="automation.create"),
+            plan=plan,
+            meter=_Meter(),
+        )
+        assert res2.success is False
+        assert res2.payload["status"] == "needs_input"
+        assert res2.payload["eligible_agents"] == ["default_native_agent", "default_langgraph_agent"]
+        assert "default_native_agent" in res2.text
+
+        pending2 = ChatRuntime._pending_clarification_from_result(req2, res2)
+        assert pending2 is not None
+        assert pending2["slot"] == "automation.details"
+        assert pending2["canonical_command"] == "Create a daily task to prepare a morning briefing of relevant news"
+        assert pending2["owner_user_id"] == "u-owner"
+
+        # Turn 3: User replies with natural 12h AM/PM time and timezone
+        ctx3 = ChatExecutionContext(
+            tenant_id="t-owner", user_id="u-owner", conversation_id="conv-1",
+            request_id="req-3", correlation_id="corr-3", authenticated_user=principal,
+        )
+        msgs3 = [
+            *msgs2,
+            {"role": "assistant", "content": res2.text, "metadata": {"pending_clarification": pending2}},
+            {"role": "user", "content": "Every morning at 7:00 AM America/Detroit"},
+        ]
+        req3 = ChatExecutionRequest(messages=msgs3, context=ctx3, metadata={})
+        assert ChatRuntime._resolve_typed_pending_clarification(req3) is True
+        assert req3.metadata["clarification_effective_query"] == (
+            "Create a daily task to prepare a morning briefing of relevant news "
+            "at 07:00 in America/Detroit"
+        )
+
+        res3 = await DirectCapabilityExecutor().execute(
+            request=req3,
+            decision=SimpleNamespace(intent="automation.create"),
+            plan=plan,
+            meter=_Meter(),
+        )
+        assert res3.success is False
+        assert res3.payload["missing_fields"] == ["registered_agent"]
+        assert "default_native_agent" in res3.text
+        pending3 = ChatRuntime._pending_clarification_from_result(req3, res3)
+        assert pending3 is not None
+        assert pending3["canonical_command"] == "Create a daily task to prepare a morning briefing of relevant news"
+        assert pending3["fragments"] == ["Every morning at 7:00 AM America/Detroit"]
+
+        # Turn 4: User replies with verified agent ID -> commits once
+        writer = AsyncMock(return_value={
+            "task": {
+                "id": "task-morning-1",
+                "primaryAgent": "default_native_agent",
+                "created_by": "u-owner",
+                "tenant_id": "t-owner",
+            },
+            "cron": {
+                "id": "cron-morning-1",
+                "targetId": "task-morning-1",
+                "schedule": "0 7 * * *",
+                "timezone_id": "America/Detroit",
+                "local_time": "07:00:00",
+                "enabled": True,
+                "nextRun": "2026-12-02T12:00:00+00:00",
+                "timestamp_utc": "2026-12-02T12:00:00+00:00",
+                "local_datetime": "2026-12-02T07:00:00-05:00",
+                "created_by": "u-owner",
+                "tenant_id": "t-owner",
+            },
+            "replayed": False,
+        })
+        monkeypatch.setattr(
+            definitions,
+            "get_automation_definition_service",
+            lambda: SimpleNamespace(create_chat_recurring_task=writer),
+        )
+        ctx4 = ChatExecutionContext(
+            tenant_id="t-owner", user_id="u-owner", conversation_id="conv-1",
+            request_id="req-4", correlation_id="corr-4", authenticated_user=principal,
+        )
+        msgs4 = [
+            *msgs3,
+            {"role": "assistant", "content": res3.text, "metadata": {"pending_clarification": pending3}},
+            {"role": "user", "content": "default_native_agent"},
+        ]
+        req4 = ChatExecutionRequest(messages=msgs4, context=ctx4, metadata={})
+        assert ChatRuntime._resolve_typed_pending_clarification(req4) is True
+        res4 = await DirectCapabilityExecutor().execute(
+            request=req4,
+            decision=SimpleNamespace(intent="automation.create"),
+            plan=plan,
+            meter=_Meter(),
+        )
+        assert res4.success is True
+        assert res4.payload["automation_created"] is True
+        writer.assert_awaited_once()
+        kwargs = writer.await_args.kwargs
+        assert kwargs["purpose"] == "prepare a morning briefing of relevant news"
+        assert kwargs["primary_agent"] == "default_native_agent"
+        assert kwargs["hour_local"] == 7
+        assert kwargs["minute_local"] == 0
+        assert kwargs["timezone_id"] == "America/Detroit"
+
+    @pytest.mark.parametrize(
+        "bad_time",
+        [
+            "0:00 AM America/Detroit",
+            "13:00 PM America/Detroit",
+            "7:99 AM America/Detroit",
+            "Every morning at 7:00 AM",
+        ],
+    )
+    def test_automation_clarification_rejects_invalid_12h_or_missing_timezone(
+        self, bad_time: str,
+    ) -> None:
+        assert ChatRuntime._automation_clarification_fragment(bad_time) is None

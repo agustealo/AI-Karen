@@ -3936,24 +3936,40 @@ class ChatRuntime:
         if not value or len(value) > 500:
             return None
         time_match = re.fullmatch(
-            r"(?:at\s+)?(?P<hour>\d{1,2}):(?P<minute>\d{2})\s+"
+            r"(?:(?:yes|sure|ok(?:ay)?)[,\s]+)?"
+            r"(?:(?:every\s+(?:morning|day)|daily)\s+)?"
+            r"(?:at\s+)?(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?"
+            r"(?:\s*(?P<meridiem>am|pm))?\s+"
             r"(?:in\s+)?(?P<zone>UTC|[A-Za-z_][A-Za-z0-9_+-]*"
             r"(?:/[A-Za-z0-9_+-]+)+)"
             r"(?:\s+(?:using|with)\s+(?:the\s+)?agent\s+"
-            r"(?P<agent>[A-Za-z0-9_.-]{1,96}))?",
+            r"(?P<agent>[A-Za-z0-9_.-]{1,96}))?[?!.]?",
             value,
             flags=re.IGNORECASE,
         )
         if time_match:
-            hour, minute = int(time_match["hour"]), int(time_match["minute"])
-            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            meridiem = (time_match["meridiem"] or "").casefold()
+            if time_match["minute"] is None and not meridiem:
+                return None
+            hour = int(time_match["hour"])
+            minute = int(time_match["minute"] or 0)
+            if not (0 <= minute <= 59):
+                return None
+            if meridiem:
+                if not (1 <= hour <= 12):
+                    return None
+                if meridiem == "am":
+                    hour = 0 if hour == 12 else hour
+                else:
+                    hour = 12 if hour == 12 else hour + 12
+            elif not (0 <= hour <= 23):
                 return None
             suffix = f"at {hour:02d}:{minute:02d} in {time_match['zone']}"
             if time_match["agent"]:
                 suffix += f" using agent {time_match['agent']}"
             return suffix
         agent_match = re.fullmatch(
-            r"(?:using|with)\s+(?:the\s+)?agent\s+([A-Za-z0-9_.-]{1,96})",
+            r"(?:using|with)\s+(?:the\s+)?agent\s+([A-Za-z0-9_.-]{1,96})[?!.]?",
             value,
             flags=re.IGNORECASE,
         )
@@ -4034,6 +4050,7 @@ class ChatRuntime:
         )
         fragments: list[str] = []
         missing: list[str] = []
+        canonical_command = ""
         if slot == "automation.details":
             fields = payload.get("missing_fields")
             if (
@@ -4047,6 +4064,7 @@ class ChatRuntime:
                 return None
             missing = list(fields)
             details = (request.metadata or {}).get("clarification_inputs")
+            resolved_slot = str((request.metadata or {}).get("clarification_slot") or "")
             if (
                 isinstance(details, dict)
                 and (request.metadata or {}).get("clarification_resolved") is True
@@ -4075,6 +4093,27 @@ class ChatRuntime:
                     ):
                         return None
                     fragments = list(raw_fragments)
+                    prior_canonical = str(details.get("canonical_command") or "").strip()
+                    if prior_canonical and len(prior_canonical) <= 500:
+                        canonical_command = prior_canonical
+            elif (
+                (request.metadata or {}).get("clarification_resolved") is True
+                and (request.metadata or {}).get("clarification_source") == "authorized_conversation"
+                and resolved_slot == "action_proposal.automation.create"
+            ):
+                from ai_karen_engine.core.cortex.routing_intents import (
+                    resolve_capability_decision,
+                )
+
+                effective_cmd = str(
+                    (request.metadata or {}).get("clarification_effective_query") or ""
+                ).strip()
+                if (
+                    effective_cmd
+                    and len(effective_cmd) <= 500
+                    and resolve_capability_decision(effective_cmd).intent == "automation.create"
+                ):
+                    canonical_command = effective_cmd
         if (
             not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", slot)
             or not original or len(original) > 4000
@@ -4088,6 +4127,11 @@ class ChatRuntime:
         if slot == "automation.details":
             pending["missing_fields"] = missing
             pending["fragments"] = fragments
+            if canonical_command:
+                pending["canonical_command"] = canonical_command
+                pending["owner_user_id"] = str(request.context.user_id)
+                pending["owner_tenant_id"] = str(request.context.tenant_id)
+                pending["owner_conversation_id"] = str(request.context.conversation_id or "")
         return pending
 
     @staticmethod
@@ -4233,8 +4277,27 @@ class ChatRuntime:
             from ai_karen_engine.core.cortex.routing_intents import (
                 resolve_capability_decision,
             )
-            if resolve_capability_decision(original).intent != "automation.create":
-                return False
+
+            canonical_command = str(pending.get("canonical_command") or "").strip()
+            if canonical_command:
+                owner_user = str(pending.get("owner_user_id") or "")
+                owner_tenant = str(pending.get("owner_tenant_id") or "")
+                owner_conv = str(pending.get("owner_conversation_id") or "")
+                current_conv = str(request.context.conversation_id or "")
+                if (
+                    len(canonical_command) > 500
+                    or not owner_user or owner_user != str(request.context.user_id)
+                    or not owner_tenant or owner_tenant != str(request.context.tenant_id)
+                    or (owner_conv and current_conv and owner_conv != current_conv)
+                    or (owner_conv and not current_conv)
+                    or resolve_capability_decision(canonical_command).intent != "automation.create"
+                ):
+                    return False
+                effective_base = canonical_command
+            else:
+                if resolve_capability_decision(original).intent != "automation.create":
+                    return False
+                effective_base = original
             prior = pending.get("fragments") or []
             missing = pending.get("missing_fields") or []
             if (
@@ -4268,7 +4331,7 @@ class ChatRuntime:
             fragments = [*prior, answer]
             normalized.append(safe_answer)
             request.metadata["clarification_effective_query"] = (
-                original + " " + " ".join(normalized)
+                effective_base + " " + " ".join(normalized)
             )
         else:
             if slot == "weather_location":
@@ -4288,7 +4351,15 @@ class ChatRuntime:
             "values": {slot: answer},
             "source": "authorized_conversation",
             **(
-                {"slot": slot, "fragments": fragments}
+                {
+                    "slot": slot,
+                    "fragments": fragments,
+                    **(
+                        {"canonical_command": canonical_command}
+                        if canonical_command
+                        else {}
+                    ),
+                }
                 if slot == "automation.details"
                 else {}
             ),

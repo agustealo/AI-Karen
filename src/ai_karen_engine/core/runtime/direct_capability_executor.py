@@ -198,12 +198,41 @@ class DirectCapabilityExecutor:
         )
 
     @staticmethod
+    async def _discover_eligible_agents(limit: int = 5) -> List[str]:
+        """Return verified eligible registered agent IDs from the canonical registry."""
+        try:
+            from ai_karen_engine.agents import get_agent_integration_service
+
+            service = get_agent_integration_service()
+            agents = await asyncio.wait_for(
+                service.get_available_agents(),
+                timeout=1.0,
+            )
+        except Exception:
+            return []
+        eligible: List[str] = []
+        seen: set[str] = set()
+        for agent in agents or []:
+            agent_id = str(getattr(agent, "agent_id", "") or "").strip()
+            if (
+                agent_id
+                and agent_id not in seen
+                and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", agent_id)
+            ):
+                seen.add(agent_id)
+                eligible.append(agent_id)
+                if len(eligible) >= limit:
+                    break
+        return eligible
+
+    @staticmethod
     def _automation_unavailable(
         reason: str,
         message: str,
         *,
         status: str = "unavailable",
         missing_fields: Optional[List[str]] = None,
+        eligible_agents: Optional[List[str]] = None,
     ) -> DirectCapabilityResult:
         return DirectCapabilityResult(
             handled=True,
@@ -218,6 +247,11 @@ class DirectCapabilityExecutor:
                 "required_capability": "automation.create",
                 "automation_created": False,
                 "missing_fields": list(missing_fields or []),
+                **(
+                    {"eligible_agents": list(eligible_agents)}
+                    if eligible_agents
+                    else {}
+                ),
                 # The existing ChatRuntime clarification mechanism requires
                 # one typed slot. Every missing task detail remains explicit
                 # within that slot; no model or UI may infer absent values.
@@ -310,8 +344,9 @@ class DirectCapabilityExecutor:
                 detail[:agent_match.start()] + detail[agent_match.end():]
             ).strip()
         time_matches = list(re.finditer(
-            r"\s+at\s+(\d{1,2}):(\d{2})\s+(?:in\s+)?"
-            r"(UTC|[A-Za-z_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+)"
+            r"\s+at\s+(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?"
+            r"(?:\s*(?P<meridiem>am|pm))?\s+(?:in\s+)?"
+            r"(?P<zone>UTC|[A-Za-z_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+)"
             r"(?=$|\s)",
             detail,
             flags=re.IGNORECASE,
@@ -324,16 +359,32 @@ class DirectCapabilityExecutor:
                 status="unavailable",
             )
         time_match = time_matches[0] if time_matches else None
-        hour = int(time_match.group(1)) if time_match else None
-        minute = int(time_match.group(2)) if time_match else None
-        timezone_id = time_match.group(3) if time_match else ""
+        hour: Optional[int] = None
+        minute: Optional[int] = None
+        timezone_id = ""
         if time_match:
-            detail = (
-                detail[:time_match.start()] + detail[time_match.end():]
-            ).strip()
+            meridiem = (time_match.group("meridiem") or "").casefold()
+            if time_match.group("minute") is not None or meridiem:
+                parsed_hour = int(time_match.group("hour"))
+                parsed_minute = int(time_match.group("minute") or 0)
+                if meridiem:
+                    if 1 <= parsed_hour <= 12:
+                        if meridiem == "am":
+                            parsed_hour = 0 if parsed_hour == 12 else parsed_hour
+                        else:
+                            parsed_hour = 12 if parsed_hour == 12 else parsed_hour + 12
+                        hour = parsed_hour
+                        minute = parsed_minute
+                else:
+                    hour = parsed_hour
+                    minute = parsed_minute
+                timezone_id = time_match.group("zone")
+                detail = (
+                    detail[:time_match.start()] + detail[time_match.end():]
+                ).strip()
         # Frequency may occur before or after the supplied independent fields.
         daily_match = re.search(
-            r"\s+(?:every\s*day|daily)$", detail,
+            r"\s+(?:every\s*(?:day|morning)|daily)$", detail,
             flags=re.IGNORECASE,
         )
         if daily_match:
@@ -354,15 +405,36 @@ class DirectCapabilityExecutor:
         if not agent:
             missing.append("registered_agent")
         if missing:
+            eligible_agents: List[str] = []
+            if "registered_agent" in missing:
+                eligible_agents = await self._discover_eligible_agents()
+            if missing == ["registered_agent"] and eligible_agents:
+                prompt_text = (
+                    "To finish scheduling this task, specify a registered agent "
+                    f"ID (for example '{eligible_agents[0]}' or 'using agent "
+                    f"{eligible_agents[0]}'). Available registered agents: "
+                    f"{', '.join(eligible_agents)}. No task was scheduled."
+                )
+            else:
+                agent_hint = (
+                    f" Available registered agents: {', '.join(eligible_agents)}."
+                    if eligible_agents
+                    else ""
+                )
+                prompt_text = (
+                    "To schedule this task, specify its purpose, a daily wall-clock "
+                    "time with an IANA timezone (for example '07:00 in "
+                    "America/Detroit'), and a registered agent ID using "
+                    "'using agent <id>'. The timezone is a scheduling preference, "
+                    f"not evidence of physical location.{agent_hint} "
+                    "No task was scheduled."
+                )
             return unavailable(
                 "automation_requirements_missing",
-                "To schedule this task, specify its purpose, a daily wall-clock "
-                "time with an IANA timezone (for example '07:00 in "
-                "America/Detroit'), and a registered agent ID using "
-                "'using agent <id>'. The timezone is a scheduling preference, "
-                "not evidence of physical location. No task was scheduled.",
+                prompt_text,
                 status="needs_input",
                 missing_fields=missing,
+                eligible_agents=eligible_agents,
             )
 
         started = time.perf_counter()
