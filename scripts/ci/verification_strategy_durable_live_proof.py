@@ -253,6 +253,89 @@ def _bounded_verification_observation(value: object) -> dict[str, Any] | None:
     }
 
 
+def _require_committed_premise_assessment(
+    *, trajectory: Any, messages: tuple[Any, ...], metadata: dict[str, Any],
+) -> None:
+    """Validate committed receipt lineage, not live transport or semantic truth.
+
+    Reconstruct the canonical binding from the original transcript. The
+    transport digests are opaque persisted commitments; they cannot attest
+    the original wire bytes or executing weights after process restart.
+    """
+    from ai_karen_engine.services.response.response_contracts import (
+        PremiseAssessmentInput,
+    )
+
+    binding = PremiseAssessmentInput(messages[1].content, (messages[0].content,))
+    delivery = metadata.get("premise_assessment_delivery")
+    execution = delivery.get("assessment_execution") if type(delivery) is dict else None
+    transport = execution.get("transport_completion") if type(execution) is dict else None
+    fail = "committed_premise_assessment_unverified"
+    require(
+        type(delivery) is dict
+        and delivery.get("schema_version") == "premise_assessment_delivery_v1"
+        and delivery.get("policy_decision_id") == trajectory.policy_decision_id
+        and delivery.get("candidate_sha256") == binding.answer_sha256
+        and delivery.get("input_sha256") == binding.input_sha256
+        and delivery.get("assessment_status") == "supported"
+        and delivery.get("transcript_durable") is True
+        and delivery.get("independent_verification_proven") is False
+        and delivery.get("assessment_execution_receipt_proven") is True
+        and type(execution) is dict
+        and execution.get("schema_version") == "premise_assessment_execution_v1"
+        and execution.get("policy_decision_id") == trajectory.policy_decision_id
+        and execution.get("task_id") == f"premise_assessment_{trajectory.correlation_id}"
+        and execution.get("candidate_sha256") == binding.answer_sha256
+        and execution.get("input_sha256") == binding.input_sha256
+        and execution.get("assessment_status") == "supported"
+        and execution.get("actual_provider") == trajectory.actual_provider
+        and execution.get("actual_model") == trajectory.actual_model
+        and execution.get("response_source") == "provider_runtime"
+        and execution.get("independent_verification_proven") is False
+        and type(execution.get("assessment_model_calls")) is int
+        and execution["assessment_model_calls"] == 1
+        and type(metadata.get("model_calls")) is int
+        and metadata["model_calls"] == 2
+        and execution.get("evidence_refs") == [{
+            "ordinal": 0,
+            "content_sha256": binding.to_assessor_payload()["premises"][0]["content_sha256"],
+        }]
+        and type(execution["evidence_refs"][0]["ordinal"]) is int
+        and type(transport) is dict
+        and transport.get("schema_version") == "consumed_structured_transport_v1"
+        and transport.get("finish_reason") == "stop"
+        and all(
+            type(transport.get(key)) is str
+            and re.fullmatch(r"[0-9a-f]{64}", transport[key]) is not None
+            for key in ("input_sha256", "output_sha256")
+        ),
+        fail,
+    )
+    status = transport.get("provider_assessment_status")
+    reported = transport.get("provider_reported_label")
+    contract = transport.get("provider_contract_status")
+    authority = transport.get("judgment_authority")
+    labels = ("supported", "contradicted", "insufficient_evidence")
+    valid = contract == "valid" and status in labels and reported == status
+    rejected = (
+        contract in (
+            "invalid_input", "invalid_json_or_binding", "root_not_object",
+            "schema_version_mismatch", "input_digest_mismatch",
+            "invalid_label", "property_set_mismatch",
+            "invalid_reference_collection", "invalid_reference_identity",
+            "reference_digest_mismatch", "duplicate_reference",
+            "missing_required_evidence", "wire_schema_mismatch",
+        )
+        and status == "unparseable"
+        and (reported is None or reported in labels)
+    )
+    require(
+        (authority == "provider" and valid and status == "supported")
+        or (authority == "belief_engine" and (valid or rejected)),
+        fail,
+    )
+
+
 def verify_persisted_chain(
     *,
     trajectory: Any,
@@ -500,6 +583,11 @@ def verify_persisted_chain(
                 ),
             }
             raise failure
+        # Successful preflight is necessary, but cannot substitute for the
+        # independently read committed assessment delivery observation.
+        _require_committed_premise_assessment(
+            trajectory=trajectory, messages=messages, metadata=metadata,
+        )
     return {
         "status": "passed",
         "scope": "one_authenticated_real_model_durable_selected_turn",
@@ -875,6 +963,7 @@ def main() -> int:
             "selected_execution_provenance_unverified",
             "foreign_tenant_readback_exposed",
             "verification_execution_receipt_unverified",
+            "committed_premise_assessment_unverified",
             "delivered_answer_differs_from_committed_transcript",
             "unsupported_expected_strategy",
             "stream_terminal_contract_unverified",

@@ -447,8 +447,57 @@ def _verified_durable_evidence() -> dict:
     return evidence
 
 
+def _with_committed_assessment(evidence: dict) -> dict:
+    """Synthetic read-back input, never a genuine runtime receipt."""
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    trajectory = evidence["trajectory"]
+    messages = evidence["snapshot"].messages
+    binding = PremiseAssessmentInput(messages[1].content, (messages[0].content,))
+    metadata = evidence["outcomes"][0]["metadata"]
+    metadata["model_calls"] = 2
+    metadata["premise_assessment_delivery"] = {
+        "schema_version": "premise_assessment_delivery_v1",
+        "policy_decision_id": trajectory.policy_decision_id,
+        "candidate_sha256": binding.answer_sha256,
+        "input_sha256": binding.input_sha256,
+        "assessment_status": "supported",
+        "transcript_durable": True,
+        "independent_verification_proven": False,
+        "assessment_execution_receipt_proven": True,
+        "assessment_execution": {
+            "schema_version": "premise_assessment_execution_v1",
+            "policy_decision_id": trajectory.policy_decision_id,
+            "task_id": f"premise_assessment_{trajectory.correlation_id}",
+            "actual_provider": trajectory.actual_provider,
+            "actual_model": trajectory.actual_model,
+            "response_source": "provider_runtime",
+            "candidate_sha256": binding.answer_sha256,
+            "input_sha256": binding.input_sha256,
+            "assessment_status": "supported",
+            "assessment_model_calls": 1,
+            "independent_verification_proven": False,
+            "evidence_refs": [{
+                "ordinal": 0,
+                "content_sha256": binding.to_assessor_payload()["premises"][0]["content_sha256"],
+            }],
+            "transport_completion": {
+                "schema_version": "consumed_structured_transport_v1",
+                "input_sha256": "a" * 64,
+                "output_sha256": "b" * 64,
+                "finish_reason": "stop",
+                "provider_assessment_status": "supported",
+                "provider_reported_label": "supported",
+                "provider_contract_status": "valid",
+                "judgment_authority": "provider",
+            },
+        },
+    }
+    return evidence
+
+
 def test_c3d_requires_original_verifier_receipt() -> None:
-    evidence = _verified_durable_evidence()
+    evidence = _with_committed_assessment(_verified_durable_evidence())
     result = verify_persisted_chain(
         **evidence, expected_action="verify_then_respond",
     )
@@ -1085,3 +1134,62 @@ def test_c3d_authenticated_principal_requires_envelope() -> None:
         _principal_from_validated_session(
             tenant_id=TENANT, user_id=USER, observed=None,
         )
+
+
+def test_c3d_successful_preflight_without_committed_assessment_fails():
+    with pytest.raises(DurableLineageProofError, match="committed_premise_assessment_unverified"):
+        verify_persisted_chain(**_verified_durable_evidence(), expected_action="verify_then_respond")
+
+
+@pytest.mark.parametrize("layer,key,value", [
+    ("delivery", "assessment_execution_receipt_proven", False),
+    ("delivery", "assessment_execution_receipt_proven", 1),
+    ("delivery", "candidate_sha256", "c" * 64),
+    ("delivery", "input_sha256", "c" * 64),
+    ("delivery", "policy_decision_id", "other-policy"),
+    ("delivery", "transcript_durable", False),
+    ("delivery", "independent_verification_proven", True),
+    ("delivery", "assessment_execution", None),
+    ("execution", "task_id", "premise_assessment_other"),
+    ("execution", "actual_model", "other-model"),
+    ("execution", "actual_provider", "other-provider"),
+    ("execution", "candidate_sha256", "c" * 64),
+    ("execution", "input_sha256", "c" * 64),
+    ("execution", "assessment_model_calls", True),
+    ("execution", "assessment_model_calls", 2),
+    ("execution", "evidence_refs", [{"ordinal": 0, "content_sha256": "c" * 64}]),
+    ("execution", "transport_completion", None),
+    ("transport", "input_sha256", "invalid"),
+    ("transport", "output_sha256", "invalid"),
+    ("transport", "finish_reason", "length"),
+    ("transport", "provider_assessment_status", "contradicted"),
+    ("transport", "provider_reported_label", "insufficient_evidence"),
+    ("transport", "provider_contract_status", "wire_schema_mismatch"),
+    ("transport", "judgment_authority", "unavailable"),
+    ("metadata", "model_calls", 1),
+    ("metadata", "model_calls", 3),
+])
+def test_c3d_committed_assessment_lineage_rejects_mutations(layer, key, value):
+    evidence = _with_committed_assessment(_verified_durable_evidence())
+    metadata = evidence["outcomes"][0]["metadata"]
+    delivery = metadata["premise_assessment_delivery"]
+    execution = delivery["assessment_execution"]
+    target = {
+        "metadata": metadata, "delivery": delivery, "execution": execution,
+        "transport": execution["transport_completion"],
+    }[layer]
+    target[key] = value
+    with pytest.raises(DurableLineageProofError, match="committed_premise_assessment_unverified"):
+        verify_persisted_chain(**evidence, expected_action="verify_then_respond")
+
+
+def test_c3d_committed_assessment_can_observe_belief_reconciliation():
+    evidence = _with_committed_assessment(_verified_durable_evidence())
+    transport = evidence["outcomes"][0]["metadata"]["premise_assessment_delivery"][
+        "assessment_execution"
+    ]["transport_completion"]
+    transport.update(
+        judgment_authority="belief_engine", provider_assessment_status="unparseable",
+        provider_contract_status="missing_required_evidence", provider_reported_label="supported",
+    )
+    assert verify_persisted_chain(**evidence, expected_action="verify_then_respond")["status"] == "passed"
