@@ -229,3 +229,98 @@ def compute_latency_metrics(
         "p50_latency_ms": MetricResult("p50_latency_ms", p50, total),
         "p95_latency_ms": MetricResult("p95_latency_ms", p95, total),
     }
+
+
+def compute_semantic_ranking_metrics(
+    outcomes: list[PredictionOutcome],
+) -> dict[str, MetricResult]:
+    """Evaluate advisory ranking metadata, never classifier promotion evidence.
+
+    Relevant IDs are curator-provided core capability IDs. Empty oracle sets
+    represent ambiguous/out-of-catalog probes, excluded from relevance metrics
+    but included in coverage and ambiguity diagnostics. Missing or invalid
+    rankings receive zero relevance credit, not a reduced denominator.
+    """
+    if len({o.case_id for o in outcomes}) != len(outcomes):
+        raise ValueError("Duplicate ranking evaluation case")
+    relevant_count = available = ambiguous_count = ambiguous_ranked = 0
+    top1 = recall3 = reciprocal = 0.0
+    margins: list[float] = []
+    for outcome in outcomes:
+        expected = outcome.expected_value
+        if not isinstance(expected, list) or any(
+            not isinstance(item, str) or not item for item in expected
+        ) or len(set(expected)) != len(expected):
+            raise ValueError("Invalid ranking oracle")
+        relevant = set(expected)
+        relevant_count += bool(relevant)
+        ambiguous_count += not relevant
+        prediction = outcome.prediction
+        if outcome.error or prediction is None:
+            continue
+        evidence = prediction.metadata.get("semantic_candidates")
+        if (
+            not isinstance(evidence, dict)
+            or evidence.get("status") != "ranked_advisory"
+            or evidence.get("source") != "core_capability_registry"
+            or evidence.get("method") != "cosine_similarity"
+            or evidence.get("calibrated") is not False
+            or evidence.get("revision_immutable") is not False
+            or not evidence.get("encoder_model_id")
+            or not evidence.get("encoder_model_version")
+        ):
+            continue
+        candidates = evidence.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            continue
+        ranked: list[tuple[str, float]] = []
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                break
+            identifier = candidate.get("capability_id")
+            score = candidate.get("relevance")
+            if (
+                not isinstance(identifier, str) or not identifier
+                or type(score) not in (int, float)
+                or not -1 <= score <= 1
+            ):
+                break
+            ranked.append((identifier, float(score)))
+        if (
+            len(ranked) != len(candidates)
+            or len({identifier for identifier, _ in ranked}) != len(ranked)
+            or ranked != sorted(ranked, key=lambda item: (-item[1], item[0]))
+        ):
+            continue
+        available += 1
+        if not relevant:
+            ambiguous_ranked += 1
+        if len(ranked) >= 2:
+            margins.append(ranked[0][1] - ranked[1][1])
+        if relevant:
+            identifiers = [identifier for identifier, _ in ranked]
+            top1 += identifiers[0] in relevant
+            recall3 += len(relevant.intersection(identifiers[:3])) / len(relevant)
+            reciprocal += next(
+                (1.0 / rank for rank, identifier in enumerate(identifiers, 1)
+                 if identifier in relevant), 0.0,
+            )
+
+    def metric(name: str, numerator: float, denominator: int) -> MetricResult:
+        return MetricResult(
+            name, numerator / denominator if denominator else 0.0,
+            denominator, {"advisory_only": True},
+        )
+
+    total = len(outcomes)
+    return {
+        item.metric_name: item for item in (
+            metric("ranking_top1_accuracy", top1, relevant_count),
+            metric("ranking_recall_at_3", recall3, relevant_count),
+            metric("ranking_mean_reciprocal_rank", reciprocal, relevant_count),
+            metric("ranking_coverage", available, total),
+            metric("ranking_unavailable_rate", total - available, total),
+            metric("ranking_ambiguous_ranked_rate", ambiguous_ranked, ambiguous_count),
+            metric("ranking_mean_margin", math.fsum(margins), len(margins)),
+        )
+    }
