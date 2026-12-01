@@ -287,6 +287,7 @@ def _request(
 ) -> dict[str, Any]:
     # Use the same curl cookie jar/auth transport as the production boot harness.
     args = ["curl", "--silent", "--show-error", "--fail-with-body",
+            "--write-out", "\n%{http_code}",
             "--max-time", str(timeout), "--header", "Accept: application/json"]
     if cookies is not None:
         args.extend(["--cookie", cookies])
@@ -300,13 +301,24 @@ def _request(
         completed = subprocess.run(args, capture_output=True, text=True, check=False)
     except OSError as exc:
         raise LiveProofError("curl is required by the production smoke harness") from exc
+    # curl writes the response body first, then its own final status field.
+    # Never print the body/stderr: even an error response can contain secrets.
+    response_body, separator, status_text = completed.stdout.rpartition("\n")
+    http_status = (
+        status_text if separator and len(status_text) == 3
+        and status_text.isascii() and status_text.isdecimal()
+        and (status_text == "000" or 100 <= int(status_text) <= 599)
+        else "unknown"
+    )
     if completed.returncode:
         raise LiveProofError(
             f"Live endpoint request failed: {method} {urlsplit(url).path} "
-            f"(curl exit {completed.returncode})"
+            f"(curl exit {completed.returncode}; HTTP {http_status})"
         )
+    if http_status == "unknown" or not 200 <= int(http_status) <= 299:
+        raise LiveProofError("Live endpoint returned an unverified HTTP success status")
     try:
-        result = json.loads(completed.stdout)
+        result = json.loads(response_body)
     except json.JSONDecodeError as exc:
         raise LiveProofError("Live endpoint returned invalid JSON") from exc
     if not isinstance(result, dict):
