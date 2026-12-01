@@ -152,7 +152,7 @@ class ArtifactStorageConfig:
 
 @dataclass(frozen=True, slots=True)
 class StorageTLSPolicy:
-    """Opt-in, deployment-owned private CA trust for one HTTPS Storage origin.
+    """Certificate trust and destination binding for one HTTPS Storage origin.
 
     Both signing and bounded reads use the same initialized policy. No
     environment proxy or implicit system CA expansion is needed.
@@ -196,6 +196,16 @@ class StorageTLSPolicy:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.load_verify_locations(cafile=ca_file)
         return cls(configured, context)
+
+    @classmethod
+    def public_ca(cls, origin: str) -> "StorageTLSPolicy":
+        """Reuse HTTPX's public CA bundle without inheriting proxy/CA environment."""
+        import certifi
+
+        cls._identity(origin, root_only=True)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=certifi.where())
+        return cls(origin, context)
 
     def _require_verified_context(self) -> None:
         if self._context.verify_mode != ssl.CERT_REQUIRED or not self._context.check_hostname:

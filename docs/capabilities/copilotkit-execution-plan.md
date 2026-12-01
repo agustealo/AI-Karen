@@ -498,6 +498,11 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KFILE-UPLOAD-U2F2H HTTPS transport convergence
+
+- **SOURCE_CANDIDATE:** inspected pinned upstream supabase-py v2.32.0 tree `837cf3aa754922380f94d4812bac48cb1ab29ab5`: default SyncStorageClient follows redirects; supplied HTTPX client is reused. Reuse existing origin-bound TLS policy and HTTPX transport for public-CA HTTPS with certifi trust, disabled environment inheritance and redirects, preserved private CA selection. Legacy HTTP behavior unchanged and governed readiness continues to deny it. Real SDK controlled-transport tests cover public/private CA, same origin, foreign request rejection and redirect non-following; live Storage NOT_RUN. Prior plugin CI 46566583460 lint green, lifecycle proof not yet observed. Fresh artifact CI required.
+
+
 ### 2026-12-01 UTC: KFILE-UPLOAD-U2F2G lifecycle proof admission
 
 - **HISTORICAL_PROOF:** artifact workflow 46565515635 job 142363315734 at `0abde9e413ba3d0f39bbe73949385792b9262465` passed 236 tests, 2 live Storage opt-in skips in 17.62s, including the three new readiness worker cases. No live SDK proof.
