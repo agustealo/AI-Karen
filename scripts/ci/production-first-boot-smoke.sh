@@ -41,6 +41,10 @@ COMMS_BROWSER_PROOF="${KAREN_SMOKE_COMMS_BROWSER_PROOF:-false}"
 # Environment tolerance only, not an acceptance predicate. CI keeps the
 # historical 90-attempt budget; slower local disks/networks may override.
 LIVENESS_ATTEMPTS="${KAREN_SMOKE_LIVENESS_ATTEMPTS:-90}"
+# Post-liveness readiness budget. CI keeps the historical 30 attempts;
+# environments with degraded egress (provider probes retrying on DNS/SSL
+# faults) may extend patience without changing any acceptance predicate.
+READINESS_ATTEMPTS="${KAREN_SMOKE_READINESS_ATTEMPTS:-30}"
 case "${LIVENESS_ATTEMPTS}" in
   ''|*[!0-9]*) echo "Invalid KAREN_SMOKE_LIVENESS_ATTEMPTS: ${LIVENESS_ATTEMPTS}" >&2; exit 1 ;;
 esac
@@ -48,6 +52,9 @@ if [[ "${COMMS_BROWSER_PROOF}" != "true" && "${COMMS_BROWSER_PROOF}" != "false" 
   echo "Invalid disposable Communications browser proof flag" >&2
   exit 1
 fi
+case "${READINESS_ATTEMPTS}" in
+  ''|*[!0-9]*) echo "Invalid KAREN_SMOKE_READINESS_ATTEMPTS: ${READINESS_ATTEMPTS}" >&2; exit 1 ;;
+esac
 if [[ "${COMMS_BROWSER_PROOF}" == "true" && -n "${LIVE_MODEL_BASE_URL}" ]]; then
   echo "Communications fixture proof must not contact a live model" >&2
   exit 1
@@ -212,7 +219,7 @@ start_api() {
     sleep 2
   done
 
-  if ! wait_for_command "production auth readiness" 30 curl -fsS "${BASE_URL}/api/auth/health"; then
+  if ! wait_for_command "production auth readiness" "${READINESS_ATTEMPTS}" curl -fsS "${BASE_URL}/api/auth/health"; then
     fail_with_api_logs
   fi
 }
@@ -320,7 +327,7 @@ assert redis == {
 PY
 }
 
-if ! wait_for_command "production operational readiness" 30 curl -fsS "${BASE_URL}/ready"; then
+if ! wait_for_command "production operational readiness" "${READINESS_ATTEMPTS}" curl -fsS "${BASE_URL}/ready"; then
   fail_with_api_logs
 fi
 assert_redis_ready
