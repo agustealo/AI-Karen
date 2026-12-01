@@ -435,8 +435,8 @@ async def test_live_plugin_secret_enrollment_rotation_revoke_and_audit_rollback(
         channel_provider, channel_credential = uuid.uuid4(), uuid.uuid4()
         await raw.execute(
             "INSERT INTO public.identity_providers "
-            "(id, tenant_id, provider_id, display_name, provider_type, enabled) "
-            "VALUES ($1, $2, 'telegram-bot', 'Test Telegram', 'api_key', true)",
+            "(id, tenant_id, provider_id, display_name, provider_type, config, enabled) "
+            "VALUES ($1, $2, 'telegram-bot', 'Test Telegram', 'api_key', '{}'::json, true)",
             channel_provider, tenant_a,
         )
         await raw.execute(
