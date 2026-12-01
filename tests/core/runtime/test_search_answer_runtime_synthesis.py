@@ -813,3 +813,31 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypa
         gateway.generate.assert_awaited_once()
         assert meter.reasoning_steps == 1
         assert meter.model_calls == (1 if outcome == "uncharged" else 2)
+
+
+@pytest.mark.parametrize("label", ["supported", "contradicted", "insufficient_evidence", "private-unknown-label"])
+def test_premise_missing_evidence_diagnostic_is_bounded_and_never_admits_decisive_label(label, caplog):
+    import json
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+    binding = PremiseAssessmentInput("private-candidate-sentinel", ("private-premise-sentinel",))
+    payload = {
+        "schema_version": "premise_assessment_v1",
+        "input_sha256": binding.input_sha256,
+        "label": label,
+        "evidence_refs": [],
+    }
+    proposal = ResponseValidator.parse_premise_assessment(json.dumps(payload), binding)
+    if label == "insufficient_evidence":
+        assert proposal is not None and proposal.label == label
+        assert proposal.evidence_refs == ()
+        assert "missing_required_evidence" not in caplog.text
+    elif label in {"supported", "contradicted"}:
+        assert proposal is None
+        assert f"premise_assessment_rejected:missing_required_evidence label={label}" in caplog.text
+    else:
+        assert proposal is None
+        assert "premise_assessment_rejected:invalid_label" in caplog.text
+    for private in (binding.candidate, binding.premises[0], binding.input_sha256, "private-unknown-label"):
+        assert private not in caplog.text
