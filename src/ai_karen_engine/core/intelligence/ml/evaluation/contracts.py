@@ -170,3 +170,75 @@ class SemanticRankingEvaluation:
     runtime_authorized: bool = field(default=False, init=False)
     promotion_eligible: bool = field(default=False, init=False)
     revision_immutable: bool = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SelectiveRankingThreshold:
+    minimum_similarity: float
+    minimum_margin: float
+
+
+@dataclass(frozen=True, slots=True)
+class SelectiveRankingCase:
+    case_id: str
+    evaluated_case_sha256: str
+    oracle_kind: Literal["single", "multi", "empty"]
+    expected_ids: tuple[str, ...]
+    shortlist: tuple[str, ...]
+    shortlist_complete: bool | None
+    top_score: float | None
+    margin: float | None
+    selected_id: str | None
+    selection_correct: bool | None
+    abstention_reason: Literal[
+        "ranking_unavailable", "margin_unavailable", "no_calibrated_rule",
+        "below_similarity", "below_margin",
+    ] | None
+
+
+@dataclass(frozen=True, slots=True)
+class SelectiveRankingSummary:
+    sample_count: int
+    accepted_count: int
+    correct_count: int
+    incorrect_count: int
+    abstained_count: int
+    coverage: float
+    accepted_risk: float | None
+    empty_oracle_count: int
+    empty_oracle_admissions: int
+    multi_oracle_count: int
+    multi_oracle_admissions: int
+    multi_shortlist_complete_count: int
+    cases: tuple[SelectiveRankingCase, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SelectiveRiskPoint:
+    threshold: SelectiveRankingThreshold | None
+    accepted_count: int
+    incorrect_count: int
+    coverage: float
+    accepted_risk: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class SelectiveRankingEvaluation:
+    """Exploratory, single-selection diagnostic; no independent admission."""
+
+    encoder_model_id: str
+    encoder_model_version: str
+    calibration_run_id: str
+    evaluation_run_id: str
+    calibration_dataset_version: str
+    evaluation_dataset_version: str
+    threshold: SelectiveRankingThreshold | None
+    calibration_curve: tuple[SelectiveRiskPoint, ...]
+    calibration: SelectiveRankingSummary
+    evaluation: SelectiveRankingSummary
+    independent_evaluation_admitted: bool = field(default=False, init=False)
+    independent_admission_reason: str = field(
+        default="provisional_exposed_corpus_no_independent_group_review", init=False,
+    )
+    runtime_authorized: bool = field(default=False, init=False)
+    promotion_eligible: bool = field(default=False, init=False)

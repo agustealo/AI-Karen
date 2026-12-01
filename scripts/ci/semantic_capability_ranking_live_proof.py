@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+from dataclasses import asdict
 from typing import Any
 
 
@@ -94,13 +95,28 @@ async def run(
         ordinary.get("status") == "not_requested"
         and ordinary.get("candidates") == []
     )
-    result = await BenchmarkRunner().run_semantic_ranking(
+    runner = BenchmarkRunner()
+    # Repeat calibration in the same offline process before the exposed
+    # evaluation partition. Never fit a threshold against evaluation cases.
+    calibration = None
+    if partition == "evaluation":
+        calibration = await runner.run_semantic_ranking(
+            intelligence, encoder_model_id=model_id,
+            encoder_model_version=model_version, partition="calibration",
+        )
+    result = await runner.run_semantic_ranking(
         intelligence,
         encoder_model_id=model_id,
         encoder_model_version=model_version,
         partition=partition,
     )
     coverage = result.metrics["ranking_coverage"]
+    selective = runner.evaluate_selective_ranking(calibration, result) if calibration is not None else None
+    calibration_complete = calibration is None or (
+        calibration.sample_count > 0
+        and calibration.metrics["ranking_coverage"].sample_count == calibration.sample_count
+        and calibration.metrics["ranking_coverage"].value == 1.0
+    )
     final_failure = encoder_preflight(
         await encoder.health(), await encoder.metadata(), model_id, model_version,
     )
@@ -117,6 +133,7 @@ async def run(
         and coverage.sample_count == result.sample_count
         and coverage.value == 1.0
         and demand_gate_ok
+        and calibration_complete
         and final_failure is None
         and same_encoder
         and artifact_matches
@@ -133,6 +150,8 @@ async def run(
         "expected_encoder_model_id": result.encoder_model_id,
         "expected_encoder_model_version": result.encoder_model_version,
         "sample_count": result.sample_count,
+        "selective_evaluation": asdict(selective) if selective is not None else None,
+        "selective_calibration_complete": calibration_complete,
         "ordinary_ranking_not_requested": demand_gate_ok,
         "encoder_ready_at_completion": final_failure is None,
         "same_encoder_instance": same_encoder,

@@ -8,6 +8,10 @@ from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     CalibrationBin,
     MetricResult,
     PredictionOutcome,
+    SelectiveRankingCase,
+    SelectiveRankingSummary,
+    SelectiveRankingThreshold,
+    SelectiveRiskPoint,
 )
 
 
@@ -231,6 +235,50 @@ def compute_latency_metrics(
     }
 
 
+def semantic_ranked_candidates(
+    outcome: PredictionOutcome,
+) -> tuple[tuple[str, float], ...]:
+    """Single validation owner for observed advisory ranking metadata."""
+    prediction = outcome.prediction
+    if outcome.error or prediction is None:
+        return ()
+    evidence = prediction.metadata.get("semantic_candidates")
+    if (
+        not isinstance(evidence, dict)
+        or evidence.get("status") != "ranked_advisory"
+        or evidence.get("source") != "core_capability_registry"
+        or evidence.get("method") != "cosine_similarity"
+        or evidence.get("calibrated") is not False
+        or evidence.get("revision_immutable") is not False
+        or not evidence.get("encoder_model_id")
+        or not evidence.get("encoder_model_version")
+    ):
+        return ()
+    candidates = evidence.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        return ()
+    ranked: list[tuple[str, float]] = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            break
+        identifier = candidate.get("capability_id")
+        score = candidate.get("relevance")
+        if (
+            not isinstance(identifier, str) or not identifier
+            or type(score) not in (int, float)
+            or not -1 <= score <= 1
+        ):
+            break
+        ranked.append((identifier, float(score)))
+    if (
+        len(ranked) != len(candidates)
+        or len({identifier for identifier, _ in ranked}) != len(ranked)
+        or ranked != sorted(ranked, key=lambda item: (-item[1], item[0]))
+    ):
+        return ()
+    return tuple(ranked)
+
+
 def compute_semantic_ranking_metrics(
     outcomes: list[PredictionOutcome],
 ) -> dict[str, MetricResult]:
@@ -255,42 +303,8 @@ def compute_semantic_ranking_metrics(
         relevant = set(expected)
         relevant_count += bool(relevant)
         ambiguous_count += not relevant
-        prediction = outcome.prediction
-        if outcome.error or prediction is None:
-            continue
-        evidence = prediction.metadata.get("semantic_candidates")
-        if (
-            not isinstance(evidence, dict)
-            or evidence.get("status") != "ranked_advisory"
-            or evidence.get("source") != "core_capability_registry"
-            or evidence.get("method") != "cosine_similarity"
-            or evidence.get("calibrated") is not False
-            or evidence.get("revision_immutable") is not False
-            or not evidence.get("encoder_model_id")
-            or not evidence.get("encoder_model_version")
-        ):
-            continue
-        candidates = evidence.get("candidates")
-        if not isinstance(candidates, list) or not candidates:
-            continue
-        ranked: list[tuple[str, float]] = []
-        for candidate in candidates:
-            if not isinstance(candidate, dict):
-                break
-            identifier = candidate.get("capability_id")
-            score = candidate.get("relevance")
-            if (
-                not isinstance(identifier, str) or not identifier
-                or type(score) not in (int, float)
-                or not -1 <= score <= 1
-            ):
-                break
-            ranked.append((identifier, float(score)))
-        if (
-            len(ranked) != len(candidates)
-            or len({identifier for identifier, _ in ranked}) != len(ranked)
-            or ranked != sorted(ranked, key=lambda item: (-item[1], item[0]))
-        ):
+        ranked = semantic_ranked_candidates(outcome)
+        if not ranked:
             continue
         available += 1
         if not relevant:
@@ -324,3 +338,143 @@ def compute_semantic_ranking_metrics(
             metric("ranking_mean_margin", math.fsum(margins), len(margins)),
         )
     }
+
+
+def _selective_rows(
+    outcomes: tuple[PredictionOutcome, ...],
+) -> tuple[tuple[PredictionOutcome, tuple[tuple[str, float], ...]], ...]:
+    # Reuse the canonical oracle and duplicate-case validation.
+    if not outcomes:
+        raise ValueError("Selective evaluation requires cases")
+    if len({outcome.case_id for outcome in outcomes}) != len(outcomes):
+        raise ValueError("Duplicate ranking evaluation case")
+    for outcome in outcomes:
+        expected = outcome.expected_value
+        if (
+            not isinstance(expected, list)
+            or any(not isinstance(item, str) or not item for item in expected)
+            or len(set(expected)) != len(expected)
+        ):
+            raise ValueError("Invalid ranking oracle")
+    return tuple((outcome, semantic_ranked_candidates(outcome)) for outcome in outcomes)
+
+
+def _selection(
+    ranked: tuple[tuple[str, float], ...],
+    threshold: SelectiveRankingThreshold | None,
+) -> tuple[str | None, Any]:
+    # Decisions use scores only; the oracle is consulted AFTER selection.
+    if not ranked:
+        return None, "ranking_unavailable"
+    if len(ranked) < 2:
+        return None, "margin_unavailable"
+    if threshold is None:
+        return None, "no_calibrated_rule"
+    if ranked[0][1] < threshold.minimum_similarity:
+        return None, "below_similarity"
+    if ranked[0][1] - ranked[1][1] < threshold.minimum_margin:
+        return None, "below_margin"
+    return ranked[0][0], None
+
+
+def _correct_single_selection(
+    selected: str | None, expected: list[str],
+) -> bool | None:
+    if selected is None:
+        return None
+    return len(expected) == 1 and selected == expected[0]
+
+
+def summarize_selective_ranking(
+    outcomes: tuple[PredictionOutcome, ...],
+    threshold: SelectiveRankingThreshold | None,
+) -> SelectiveRankingSummary:
+    if threshold is not None and (
+        type(threshold.minimum_similarity) not in (int, float)
+        or type(threshold.minimum_margin) not in (int, float)
+        or not -1 <= threshold.minimum_similarity <= 1
+        or not 0 <= threshold.minimum_margin <= 2
+    ):
+        raise ValueError("Invalid selective ranking threshold")
+    cases: list[SelectiveRankingCase] = []
+    for outcome, ranked in _selective_rows(outcomes):
+        expected = outcome.expected_value
+        selected, reason = _selection(ranked, threshold)
+        shortlist = tuple(identifier for identifier, _ in ranked[:3])
+        cases.append(SelectiveRankingCase(
+            case_id=outcome.case_id,
+            evaluated_case_sha256=outcome.evaluated_case_sha256,
+            oracle_kind="empty" if not expected else "single" if len(expected) == 1 else "multi",
+            expected_ids=tuple(expected),
+            shortlist=shortlist,
+            shortlist_complete=set(expected).issubset(shortlist) if expected else None,
+            top_score=ranked[0][1] if ranked else None,
+            margin=ranked[0][1] - ranked[1][1] if len(ranked) >= 2 else None,
+            selected_id=selected,
+            selection_correct=_correct_single_selection(selected, expected),
+            abstention_reason=reason,
+        ))
+    accepted = sum(case.selected_id is not None for case in cases)
+    correct = sum(case.selection_correct is True for case in cases)
+    incorrect = accepted - correct
+    return SelectiveRankingSummary(
+        sample_count=len(cases),
+        accepted_count=accepted,
+        correct_count=correct,
+        incorrect_count=incorrect,
+        abstained_count=len(cases) - accepted,
+        coverage=accepted / len(cases),
+        accepted_risk=incorrect / accepted if accepted else None,
+        empty_oracle_count=sum(case.oracle_kind == "empty" for case in cases),
+        empty_oracle_admissions=sum(
+            case.oracle_kind == "empty" and case.selected_id is not None for case in cases
+        ),
+        multi_oracle_count=sum(case.oracle_kind == "multi" for case in cases),
+        multi_oracle_admissions=sum(
+            case.oracle_kind == "multi" and case.selected_id is not None for case in cases
+        ),
+        multi_shortlist_complete_count=sum(
+            case.oracle_kind == "multi" and case.shortlist_complete is True for case in cases
+        ),
+        cases=tuple(cases),
+    )
+
+
+def calibrate_selective_ranking(
+    outcomes: tuple[PredictionOutcome, ...],
+) -> tuple[SelectiveRankingThreshold | None, tuple[SelectiveRiskPoint, ...]]:
+    """Calibration-only empirical lower-risk envelope over observed floors.
+
+    At each observed coverage retain the fewest errors, breaking ties by
+    larger score then margin floor. No rule is selected without a nonzero
+    error-free admission count. Zero coverage has undefined accepted risk.
+    """
+    rows = _selective_rows(outcomes)
+    eligible = [ranked for _, ranked in rows if len(ranked) >= 2]
+    scores = {-1.0, *(ranked[0][1] for ranked in eligible)}
+    margins = {0.0, *(ranked[0][1] - ranked[1][1] for ranked in eligible)}
+    best: dict[int, SelectiveRiskPoint] = {
+        0: SelectiveRiskPoint(None, 0, 0, 0.0, None),
+    }
+    for score in sorted(scores, reverse=True):
+        for margin in sorted(margins, reverse=True):
+            rule = SelectiveRankingThreshold(score, margin)
+            accepted = incorrect = 0
+            for outcome, ranked in rows:
+                selected, _ = _selection(ranked, rule)
+                if selected is not None:
+                    accepted += 1
+                    incorrect += _correct_single_selection(selected, outcome.expected_value) is False
+            if not accepted:
+                continue
+            previous = best.get(accepted)
+            if previous is None or incorrect < previous.incorrect_count:
+                best[accepted] = SelectiveRiskPoint(
+                    rule, accepted, incorrect, accepted / len(rows), incorrect / accepted,
+                )
+    curve = tuple(best[count] for count in sorted(best))
+    selected = next(
+        (point.threshold for point in reversed(curve) if point.accepted_count and not point.incorrect_count),
+        None,
+    )
+    return selected, curve

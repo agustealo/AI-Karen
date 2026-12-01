@@ -17,6 +17,7 @@ from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     MetricResult,
     PredictionOutcome,
     SemanticRankingEvaluation,
+    SelectiveRankingEvaluation,
     evaluation_case_sha256,
 )
 from ai_karen_engine.core.intelligence.ml.evaluation.corpus import CanonicalEvaluationCorpus
@@ -27,6 +28,9 @@ from ai_karen_engine.core.intelligence.ml.evaluation.metrics import (
     compute_ece,
     compute_latency_metrics,
     compute_semantic_ranking_metrics,
+    calibrate_selective_ranking,
+    semantic_ranked_candidates,
+    summarize_selective_ranking,
 )
 
 logger = logging.getLogger(__name__)
@@ -208,6 +212,82 @@ class BenchmarkRunner:
             evaluation_run_id=uuid4().hex,
             evaluation_started_at=started,
             evaluation_finished_at=datetime.now(timezone.utc),
+        )
+
+    def evaluate_selective_ranking(
+        self,
+        calibration: SemanticRankingEvaluation,
+        evaluation: SemanticRankingEvaluation,
+    ) -> SelectiveRankingEvaluation:
+        """Replay a calibration-only rule on the exposed canonical partition.
+
+        Exact case fingerprints and matching encoder identity are required.
+        Distinct case IDs/text are not independent group or training proof.
+        Only the two known provisional partitions are admitted here; this
+        contract cannot accept or attest an independently reviewed holdout.
+        """
+        if (
+            not isinstance(calibration, SemanticRankingEvaluation)
+            or not isinstance(evaluation, SemanticRankingEvaluation)
+            or not calibration.evaluation_run_id
+            or not evaluation.evaluation_run_id
+            or calibration.evaluation_run_id == evaluation.evaluation_run_id
+            or (calibration.encoder_model_id, calibration.encoder_model_version)
+            != (evaluation.encoder_model_id, evaluation.encoder_model_version)
+            or not calibration.encoder_model_id
+            or not calibration.encoder_model_version
+        ):
+            raise ValueError("Selective ranking report identity mismatch")
+
+        partition_cases = [
+            self._corpus.semantic_ranking_partition(partition)
+            for partition in ("calibration", "evaluation")
+        ]
+        all_cases = [case for group in partition_cases for case in group]
+        if (
+            len({case.case_id for case in all_cases}) != len(all_cases)
+            or len({case.input_text.strip().casefold() for case in all_cases}) != len(all_cases)
+        ):
+            raise ValueError("Selective ranking partitions overlap")
+        for report, cases in zip((calibration, evaluation), partition_cases, strict=True):
+            if (
+                not cases
+                or report.sample_count != len(cases)
+                or len(report.outcomes) != len(cases)
+                or any(case.dataset_version != report.dataset_version for case in cases)
+            ):
+                raise ValueError("Selective ranking partition mismatch")
+            for outcome, case in zip(report.outcomes, cases, strict=True):
+                digest = evaluation_case_sha256(case)
+                if (
+                    not digest
+                    or outcome.case_id != case.case_id
+                    or outcome.task != case.task
+                    or outcome.expected_label != case.expected_label
+                    or outcome.expected_value != case.expected_value
+                    or outcome.evaluated_case_sha256 != digest
+                ):
+                    raise ValueError("Selective ranking case mismatch")
+                if semantic_ranked_candidates(outcome):
+                    evidence = outcome.prediction.metadata["semantic_candidates"]
+                    if (
+                        evidence["encoder_model_id"] != report.encoder_model_id
+                        or evidence["encoder_model_version"] != report.encoder_model_version
+                    ):
+                        raise ValueError("Selective ranking encoder identity mismatch")
+
+        threshold, curve = calibrate_selective_ranking(calibration.outcomes)
+        return SelectiveRankingEvaluation(
+            encoder_model_id=calibration.encoder_model_id,
+            encoder_model_version=calibration.encoder_model_version,
+            calibration_run_id=calibration.evaluation_run_id,
+            evaluation_run_id=evaluation.evaluation_run_id,
+            calibration_dataset_version=calibration.dataset_version,
+            evaluation_dataset_version=evaluation.dataset_version,
+            threshold=threshold,
+            calibration_curve=curve,
+            calibration=summarize_selective_ranking(calibration.outcomes, threshold),
+            evaluation=summarize_selective_ranking(evaluation.outcomes, threshold),
         )
 
     async def run_and_record(

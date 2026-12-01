@@ -793,3 +793,108 @@ def test_semantic_ranking_partitions_are_disjoint_and_versioned():
         assert any(len(case.expected_value) > 1 for case in group)
     with pytest.raises(ValueError, match="Unknown semantic ranking partition"):
         CanonicalEvaluationCorpus.semantic_ranking_partition("unknown")
+
+
+def test_selective_ranking_calibrates_only_and_counts_composition():
+    from ai_karen_engine.core.intelligence.ml.evaluation.metrics import (
+        calibrate_selective_ranking, summarize_selective_ranking,
+    )
+
+    calibration = (
+        _ranking_outcome("correct", ["a"], [("a", 0.9), ("b", 0.2)]),
+        _ranking_outcome("wrong", ["b"], [("a", 0.8), ("b", 0.7)]),
+        _ranking_outcome("empty", [], [("a", 0.7), ("b", 0.6)]),
+    )
+    rule, curve = calibrate_selective_ranking(calibration)
+    assert rule.minimum_similarity == 0.9
+    assert rule.minimum_margin == pytest.approx(0.7)
+    assert curve[0].accepted_risk is None
+    assert curve[0].accepted_count == 0
+    assert curve[-1].accepted_count == 3
+    assert curve[-1].incorrect_count == 2
+    result = summarize_selective_ranking((
+        _ranking_outcome("multi", ["a", "b"], [("a", 1.0), ("b", 0.1)]),
+        _ranking_outcome("negative", [], [("a", 1.0), ("b", 0.1)]),
+        _ranking_outcome("missing", ["a"], [], status="unavailable"),
+        _ranking_outcome("one", ["a"], [("a", 1.0)]),
+        _ranking_outcome("low", ["a"], [("a", 0.7), ("b", 0.0)]),
+        _ranking_outcome("tie", ["a"], [("a", 1.0), ("b", 1.0)]),
+    ), rule)
+    assert result.accepted_count == result.incorrect_count == 2
+    assert result.abstained_count == 4
+    assert result.accepted_risk == 1
+    assert result.multi_oracle_admissions == result.multi_shortlist_complete_count == 1
+    assert result.empty_oracle_admissions == 1
+    assert [case.abstention_reason for case in result.cases] == [
+        None, None, "ranking_unavailable", "margin_unavailable",
+        "below_similarity", "below_margin",
+    ]
+
+
+def test_selective_ranking_no_safe_calibration_rule_is_not_zero_risk():
+    from ai_karen_engine.core.intelligence.ml.evaluation.metrics import (
+        calibrate_selective_ranking, summarize_selective_ranking,
+    )
+
+    outcomes = (
+        _ranking_outcome("wrong", [], [("a", 0.9), ("b", 0.1)]),
+    )
+    rule, curve = calibrate_selective_ranking(outcomes)
+    assert rule is None
+    assert curve[-1].accepted_risk == 1
+    result = summarize_selective_ranking(outcomes, rule)
+    assert result.coverage == 0
+    assert result.accepted_risk is None
+    assert result.cases[0].abstention_reason == "no_calibrated_rule"
+
+
+def test_selective_ranking_report_admission_is_provisional_and_case_bound():
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
+        SemanticRankingEvaluation, evaluation_case_sha256,
+    )
+
+    def report(partition):
+        cases = CanonicalEvaluationCorpus.semantic_ranking_partition(partition)
+        outcomes = []
+        for case in cases:
+            outcome = _ranking_outcome(case.case_id, case.expected_value, [
+                ("a", 0.8), ("b", 0.2),
+            ])
+            outcome.evaluated_case_sha256 = evaluation_case_sha256(case)
+            outcomes.append(outcome)
+        now = datetime.now(timezone.utc)
+        return SemanticRankingEvaluation(
+            dataset_version=cases[0].dataset_version,
+            encoder_model_id="test-encoder",
+            encoder_model_version="test-version",
+            sample_count=len(cases),
+            metrics={},
+            outcomes=tuple(outcomes),
+            evaluation_run_id=partition,
+            evaluation_started_at=now,
+            evaluation_finished_at=now,
+        )
+
+    calibration, evaluation = report("calibration"), report("evaluation")
+    runner = BenchmarkRunner()
+    result = runner.evaluate_selective_ranking(calibration, evaluation)
+    assert result.independent_evaluation_admitted is False
+    assert result.promotion_eligible is False
+    assert result.runtime_authorized is False
+    assert result.calibration.sample_count == result.evaluation.sample_count == 16
+    assert result.threshold is None
+    with pytest.raises(ValueError, match="identity"):
+        runner.evaluate_selective_ranking(calibration, calibration)
+    with pytest.raises(ValueError, match="identity"):
+        runner.evaluate_selective_ranking(calibration, replace(evaluation, encoder_model_id="other"))
+    with pytest.raises(ValueError, match="partition"):
+        runner.evaluate_selective_ranking(calibration, replace(evaluation, dataset_version="sealed"))
+    with pytest.raises(ValueError, match="case mismatch"):
+        runner.evaluate_selective_ranking(calibration, replace(
+            evaluation, outcomes=tuple(reversed(evaluation.outcomes)),
+        ))
+    evaluation.outcomes[0].evaluated_case_sha256 = "forged"
+    with pytest.raises(ValueError, match="case mismatch"):
+        runner.evaluate_selective_ranking(calibration, evaluation)

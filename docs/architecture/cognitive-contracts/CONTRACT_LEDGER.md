@@ -157,3 +157,31 @@ case-group-aware independent review, and a new sealed evaluation partition.
 Assess advisory shortlist utility separately from operational single-selection
 accuracy and composed actions. Full exact-head acceptance and independent
 review remain necessary; no production readiness claim.
+
+
+## KOSA-01B.2A.2D.3: Executable provisional selective evaluation
+
+**Status: IMPLEMENTATION CANDIDATE; real-encoder and independent acceptance
+outstanding.** Existing BenchmarkRunner and ranking validation remain the
+owners. The offline diagnostic selects score/margin floors exclusively from
+calibration, reports the empirical minimum-error point for each observed
+coverage, and replays only the chosen rule on the already-exposed evaluation
+partition. No nonzero error-free calibration rule means abstain all; accepted
+risk is undefined (JSON null), not zero. Selection is scored against an exact
+singleton oracle; multi-capability and empty-oracle admissions are incorrect
+for this diagnostic. Top-three shortlist completeness is separate, never a
+composition or execution grant. Per-case reasons distinguish missing ranking,
+missing margin, no rule, and threshold rejection. Report pairing verifies
+canonical partition, exact case fingerprints, distinct IDs/text, run IDs and
+encoder identity; this is not cryptographic provenance or independent review.
+
+The existing real-encoder proof repeats calibration immediately before
+evaluation in the same offline process and reports both run IDs and selective
+results. This adds 16 probes per encoder, without changing historical
+comparative evidence. Full observed ranking coverage is still required in
+both runs; selective accuracy does not become a new release or promotion gate.
+The current exposed partitions cannot be admitted as independent evidence.
+A fresh sealed group-reviewed oracle and trustworthy provenance are still
+required. No runtime selector, model default, authorization or promotion
+changes. Existing gates remain mandatory. New tests are pending exact-head
+execution; no test success or new real-encoder measurements claimed.
