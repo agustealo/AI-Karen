@@ -114,3 +114,63 @@ def test_ollama_generate_text_records_native_completion_outcome(
     assert provider.generate_text([{"role": "user", "content": "Explain this"}]) == "Partial model output"
     assert provider.last_usage["finish_reason"] == done_reason
     assert provider.last_usage["output_truncated"] is truncated
+
+
+@pytest.mark.parametrize("mutation", ["none", "replacement", "aba", "drift", "observed_drift_aba", "disabled"])
+def test_revision_inventory_fence_rejects_superseded_registration(monkeypatch, mutation):
+    from dataclasses import replace
+
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        capture_ollama_revision_inventory_fence,
+        ollama_revision_inventory_fence_is_current,
+    )
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None
+    fence = capture_ollama_revision_inventory_fence(registry, endpoint)
+    assert fence is not None
+    assert fence.inventory_url == "http://localhost:11434/api/tags"
+    assert fence.wire_base_url == "http://localhost:11434/v1"
+    if mutation in {"replacement", "aba"}:
+        registry.register_provider_endpoint(replace(endpoint, default_model="changed"))
+        if mutation == "aba":
+            registry.register_provider_endpoint(endpoint)
+    elif mutation in {"drift", "observed_drift_aba"}:
+        monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11435/v1")
+        if mutation == "observed_drift_aba":
+            registry.refresh_endpoint_health_identity(endpoint.provider_id)
+            monkeypatch.setenv("OLLAMA_BASE_URL", fence.wire_base_url)
+    elif mutation == "disabled":
+        registry.register_provider_endpoint(replace(endpoint, enabled=False))
+    assert ollama_revision_inventory_fence_is_current(registry, fence) is (mutation == "none")
+
+
+@pytest.mark.parametrize("mutation", ["tenant", "credential", "wrong_engine", "unsafe_url", "unsupported_path"])
+def test_revision_inventory_fence_refuses_unbound_scope(monkeypatch, mutation):
+    from dataclasses import replace
+
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        capture_ollama_revision_inventory_fence,
+    )
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+    from ai_karen_engine.core.model_runtime.runtime_engine import RuntimeEngine
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None
+    if mutation == "tenant":
+        endpoint = replace(endpoint, tenant_scoped=True)
+    elif mutation == "credential":
+        endpoint = replace(endpoint, api_key_env="PRIVATE_KEY")
+    elif mutation == "wrong_engine":
+        endpoint = replace(endpoint, runtime_engine=RuntimeEngine.CUSTOM)
+    elif mutation == "unsafe_url":
+        monkeypatch.setenv("OLLAMA_BASE_URL", "http://169.254.169.254/v1")
+    else:
+        monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/custom")
+    registry.register_provider_endpoint(endpoint)
+    assert capture_ollama_revision_inventory_fence(registry, endpoint) is None

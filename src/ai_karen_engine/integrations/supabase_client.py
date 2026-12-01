@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -108,7 +109,10 @@ class SupabasePlatformClient:
             from supabase import create_client
 
             policy = StorageTLSPolicy.from_environment(self._url)
+            if policy is None and urlsplit(self._url).scheme == "https":
+                policy = StorageTLSPolicy.public_ca(self._url)
             if policy is None:
+                # Legacy local HTTP compatibility is not governed upload readiness.
                 client = create_client(self._url, self._key)
             else:
                 from supabase import ClientOptions
