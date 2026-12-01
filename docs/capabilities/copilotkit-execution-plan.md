@@ -498,6 +498,11 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KFILE-UPLOAD-U2F2J destination fixture repair
+
+- **HISTORICAL_FAILURE:** artifact workflow 46568268817 job 142372647589 at `57ad6dbe3fd8ac5350177c29088093c5f22c3457` reported 9 failed, 239 passed, 2 skipped. Nine direct-call cases failed in Starlette query_params before their assertions because the shared synthetic ASGI scope omitted query_string. Controlled ASGI request test passed. Add the required empty query_string to existing fixture; no production or assertion changes. Fresh exact-head CI required. Consumer integration and live acceptance remain gated.
+
+
 ### 2026-12-01 UTC: KFILE-UPLOAD-U2F2I authenticated destination ingress
 
 - **HISTORICAL_PROOF:** artifact workflow 46567062559 job 142368580585 at `55569a5d1b59549d8ca73c0745338b07a152693e` passed 237 tests, 2 live Storage opt-in skips. Plugin workflow 46566583460 at `37c22c1bc9f4314f82a4878bed80d31eaca2d985` passed all jobs; backend runtime 2376 passed, real lifecycle PostgreSQL 1 passed (job 142367105585). Different heads; not combined release proof.

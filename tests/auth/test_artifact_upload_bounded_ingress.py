@@ -55,6 +55,7 @@ def _request():
     return Request({
         "type": "http", "path": "/artifacts/upload",
         "scheme": "http", "server": ("test", 80), "headers": [],
+        "query_string": b"",
     })
 
 
