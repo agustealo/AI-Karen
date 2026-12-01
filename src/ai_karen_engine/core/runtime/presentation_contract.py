@@ -71,11 +71,14 @@ PRESENTATION_COMPONENT_TYPES = frozenset({
     "surface.composition", "search.results", "data.table",
     "chart.bar", "code.artifact", "document.artifact",
 })
-CARD_TEMPLATE_COMPONENT_TYPES = frozenset(
-    PRESENTATION_COMPONENT_TYPES - {
-        "surface.composition", "code.artifact", "document.artifact", "time.stopwatch",
-    }
-)
+# Template admission is deliberately narrower than the renderer vocabulary.
+# New renderers may expose actions or live state; require explicit review before
+# admitting them to the read-only Card Studio contract.
+CARD_TEMPLATE_COMPONENT_TYPES = frozenset({
+    "weather.observation", "weather.comparison", "planner.task_list",
+    "time.observation", "date.observation", "search.results",
+    "data.table", "chart.bar",
+}) & PRESENTATION_COMPONENT_TYPES
 
 
 def is_public_source_url(url: Any) -> bool:
