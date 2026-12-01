@@ -192,6 +192,81 @@ async def test_connection_revision_rotation_must_be_reactivated_by_host():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["token", "secret", "handle"])
+async def test_active_telegram_rejects_credential_drift_before_native_work(change):
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+    candidate = original
+    if change == "token":
+        resolver.return_value = {
+            "bot_token": "654321:replacement-test-bot-token",
+            "webhook_secret": SECRET,
+        }
+    elif change == "secret":
+        resolver.return_value = {
+            "bot_token": TOKEN, "webhook_secret": "replacement-webhook-secret",
+        }
+    else:
+        candidate = original.model_copy(update={"credential_handle": "vault://other"})
+    client.get.reset_mock()
+    supplied = resolver.return_value["webhook_secret"]
+    with pytest.raises(PermissionError, match="credentials changed or revoked") as caught:
+        await adapter.verify_event(
+            connection=candidate,
+            headers={"X-Telegram-Bot-Api-Secret-Token": supplied},
+            body=native_message(),
+        )
+    assert TOKEN not in str(caught.value)
+    assert supplied not in str(caught.value)
+    with pytest.raises(PermissionError, match="credentials changed or revoked"):
+        await adapter.send(connection=candidate, delivery=delivery())
+    with pytest.raises(PermissionError, match="credentials changed or revoked"):
+        await adapter.identify_bot(connection=candidate)
+    with pytest.raises(PermissionError, match="credentials changed or revoked"):
+        await adapter.start(connection=candidate)
+    client.get.assert_not_awaited()
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rotated_credentials_require_new_host_activation_revision():
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+    resolver.return_value = {
+        "bot_token": TOKEN, "webhook_secret": "replacement-webhook-secret",
+    }
+    await adapter.stop(connection=original)
+    rotated = original.model_copy(update={"revision": 3})
+    await adapter.start(connection=rotated)
+    assert await adapter.verify_event(
+        connection=rotated,
+        headers={"X-Telegram-Bot-Api-Secret-Token": "replacement-webhook-secret"},
+        body=native_message(),
+    )
+    with pytest.raises(PermissionError, match="not active"):
+        await adapter.send(connection=original, delivery=delivery())
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_vault_resolution_denies_outbound():
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+
+    async def resolve_and_stop(**_kwargs):
+        await adapter.stop(connection=original)
+        return {"bot_token": TOKEN, "webhook_secret": SECRET}
+
+    resolver.side_effect = resolve_and_stop
+    with pytest.raises(PermissionError, match="credentials changed or revoked"):
+        await adapter.send(connection=original, delivery=delivery())
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_tenant_scoped_activation_cannot_enable_another_tenant():
     _, adapter, _, client = load_transport()
     await adapter.start(connection=connection())
