@@ -1080,7 +1080,11 @@ def test_semantic_qualification_plan_binds_targets_and_stays_diagnostic():
 
     calibration_cases = CanonicalEvaluationCorpus.semantic_ranking_partition("calibration")
     frozen = runner.freeze_semantic_calibration(report(calibration_cases, "cal"), **identity)
-    development = [replace(case, evaluation_group_id="development") for case in calibration_cases]
+    development = [
+        replace(case, evaluation_group_id="development")
+        for partition in ("baseline", "calibration", "evaluation")
+        for case in CanonicalEvaluationCorpus.semantic_ranking_partition(partition)
+    ]
     holdout = [replace(
         calibration_cases[0], case_id="new-test", input_text="Synthetic contract fixture only",
         dataset_version="fixture-holdout-v1", evaluation_group_id="new-group",
@@ -1115,6 +1119,52 @@ def test_semantic_qualification_plan_binds_targets_and_stays_diagnostic():
         assess(observed=replace(
             evaluation, evaluation_started_at=datetime.fromisoformat(frozen.frozen_at),
         ))
+    incomplete = development[:-1]
+    incomplete_plan = runner.freeze_semantic_qualification_plan(
+        frozen, expected_freeze_sha256=frozen.sha256(),
+        development_sha256=semantic_grouped_cohort_sha256(incomplete),
+        holdout_sha256=semantic_grouped_cohort_sha256(holdout), criteria=criteria,
+    )
+    with pytest.raises(ValueError, match="known development inventory"):
+        runner.assess_semantic_qualification(
+            incomplete_plan, frozen, report(holdout, "second-eval"),
+            expected_plan_sha256=incomplete_plan.sha256(),
+            development=incomplete, holdout=holdout, **identity,
+        )
     evaluation.outcomes[0].prediction = None
     assert assess().evidence_complete is False
     assert assess().shortlist_numerical_targets_met is False
+
+
+def test_semantic_group_numerical_targets_can_be_met_without_authorizing_execution():
+    from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
+    from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
+        EvaluationCase, SelectiveRankingThreshold,
+    )
+    from ai_karen_engine.core.intelligence.ml.evaluation.metrics import compute_semantic_group_endpoints
+
+    catalog = sorted(item.value for item in CapabilityId)
+    cases, outcomes = [], []
+    # Every declared endpoint needs sufficient distinct groups. These are
+    # synthetic numerical fixtures, not evidence of independent observations.
+    for expected in [[identifier] for identifier in catalog] + [[], catalog[:2]]:
+        for _ in range(60):
+            identifier = f"synthetic-{len(cases)}"
+            cases.append(EvaluationCase(
+                identifier, PredictionTask.CAPABILITY, identifier, "",
+                expected_value=expected, evaluation_group_id=identifier,
+            ))
+            scores = [
+                (candidate, 0.9 if len(expected) == 1 and candidate in expected
+                 else 0.6 if candidate in expected else 0.1)
+                for candidate in catalog
+            ]
+            scores.sort(key=lambda item: (-item[1], item[0]))
+            outcomes.append(_ranking_outcome(identifier, expected, scores))
+    endpoints = compute_semantic_group_endpoints(
+        tuple(cases), tuple(outcomes), SelectiveRankingThreshold(0.8, 0.1),
+        _qualification_criteria(),
+    )
+    assert all(item.group_count >= 60 for item in endpoints)
+    assert all(item.failure_count == 0 for item in endpoints)
+    assert all(item.numerical_target_met for item in endpoints)

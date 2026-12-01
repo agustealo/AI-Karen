@@ -5,6 +5,7 @@ import logging
 import math
 import re
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -439,6 +440,32 @@ class BenchmarkRunner:
             expected_development_sha256=plan.development_sha256,
             expected_holdout_sha256=plan.holdout_sha256,
         )
+        # Require every known exposed semantic case in the development
+        # inventory. Group annotations may be assigned by the custodian;
+        # no other field may silently change. Unknown prior exposures remain
+        # outside what this local check can prove.
+        exposed = [
+            case for partition in ("baseline", "calibration", "evaluation")
+            for case in self._corpus.semantic_ranking_partition(partition)
+        ]
+        development_fingerprints = {
+            case.case_id: evaluation_case_sha256(replace(case, evaluation_group_id=None))
+            for case in development
+        }
+        if any(
+            development_fingerprints.get(case.case_id)
+            != evaluation_case_sha256(replace(case, evaluation_group_id=None))
+            for case in exposed
+        ):
+            raise ValueError("Semantic qualification known development inventory incomplete")
+        calibration_cases = self._corpus.semantic_ranking_partition("calibration")
+        if (
+            not calibration_cases
+            or any(case.dataset_version != frozen.calibration_dataset_version for case in calibration_cases)
+            or tuple(evaluation_case_sha256(case) for case in calibration_cases)
+            != frozen.calibration_case_sha256
+        ):
+            raise ValueError("Semantic qualification calibration corpus drift")
         self._validate_semantic_report(evaluation, holdout)
         if (
             evaluation.evaluation_run_id == frozen.calibration_run_id

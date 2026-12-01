@@ -256,3 +256,10 @@ flags remain false regardless of numerical targets. Independently agreed
 criteria, reviewed groups, trusted pre-exposure commitments, a governed holdout
 execution path and actual independent evidence remain outstanding. No change to
 runtime routing or release gates. New exact-head regression execution pending.
+
+Read-back hardening: grouped assessment additionally requires all 48 known
+exposed semantic probes in the committed development inventory, permitting
+only group annotations to differ from the canonical case fingerprints. It
+rechecks the exact calibration corpus against the freeze. Unknown external
+exposures remain unproven. Synthetic positive and negative statistical tests
+exercise numerical target satisfaction without granting independent admission.
