@@ -733,3 +733,41 @@ def test_live_ranking_encoder_preflight(health_override, metadata_override, expe
     assert preflight(
         health, metadata, "distilbert-base-uncased", "current",
     ) == expected
+
+
+@pytest.mark.asyncio
+async def test_encoder_artifact_observation_detects_content_drift(tmp_path):
+    import hashlib
+
+    from ai_karen_engine.core.intelligence.ml.encoders.distilbert import (
+        DistilBertSemanticEncoder,
+    )
+    from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
+
+    source = tmp_path / "snapshot"
+    source.mkdir()
+    artifact = source / "config.json"
+    artifact.write_bytes(b'{}')
+    registry = MLModelRegistry(str(tmp_path / "registry"))
+    encoder = object.__new__(DistilBertSemanticEncoder)
+    encoder.registry = registry
+    encoder._loaded_model_source = source
+    encoder.model = object()
+    encoder.fallback_mode = False
+
+    file_digest = hashlib.sha256(b'{}').hexdigest()
+    expected = hashlib.sha256(
+        f"config.json\t2\t{file_digest}\n".encode("utf-8")
+    ).hexdigest()
+    before = await encoder.observe_artifact_sha256()
+    assert before == expected
+    assert registry.compute_artifact_hash(artifact) == file_digest
+    artifact.write_bytes(b'{"changed":true}')
+    after = await encoder.observe_artifact_sha256()
+    assert after is not None and after != before
+    encoder.fallback_mode = True
+    assert await encoder.observe_artifact_sha256() is None
+    encoder.fallback_mode = False
+    encoder._loaded_model_source = None
+    assert await encoder.observe_artifact_sha256() is None
+    assert registry.compute_artifact_hash(tmp_path / "missing") is None
