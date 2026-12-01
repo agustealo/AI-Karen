@@ -9,6 +9,16 @@ on:
       - "src/ai_karen_engine/services/database/repositories/upload_session.py"
       - "src/ai_karen_engine/services/database/repositories/artifact_store.py"
       - "tests/services/test_upload_session_repository.py"
+      - "src/ai_karen_engine/core/runtime/owner_text_upload.py"
+      - "src/ai_karen_engine/database/factory.py"
+      - "src/ai_karen_engine/integrations/supabase_client.py"
+      - "tests/integrations/test_supabase_current_environment.py"
+      - "tests/core/runtime/test_owner_text_upload.py"
+      - "src/ai_karen_engine/services/plugin_service.py"
+      - "src/ai_karen_engine/persistence/repositories/plugin_lifecycle_repository.py"
+      - "tests/extensions/test_file_upload_discovery.py"
+      - "src/ai_karen_engine/api_routes/artifacts.py"
+      - "tests/auth/test_artifact_upload_bounded_ingress.py"
       - "tests/services/test_artifact_upload_compensation.py"
       - "supabase/migrations/*artifact_archive_state.sql"
       - "supabase/migrations/*artifact_upload*.sql"
@@ -23,13 +33,23 @@ on:
       - "tests/integration/test_upload_session_rls_postgres.py"
       - ".github/workflows/ckgen-artifact-postgres-proof.yml"
   push:
-    branches: [main]
+    branches: [main, staging/kfile-upload-u2b2-runtime]
     paths:
       - "src/ai_karen_engine/config/artifact_storage.py"
       - "src/ai_karen_engine/services/database/repositories/supabase_artifact_store.py"
       - "src/ai_karen_engine/services/database/repositories/upload_session.py"
       - "src/ai_karen_engine/services/database/repositories/artifact_store.py"
       - "tests/services/test_upload_session_repository.py"
+      - "src/ai_karen_engine/core/runtime/owner_text_upload.py"
+      - "src/ai_karen_engine/database/factory.py"
+      - "src/ai_karen_engine/integrations/supabase_client.py"
+      - "tests/integrations/test_supabase_current_environment.py"
+      - "tests/core/runtime/test_owner_text_upload.py"
+      - "src/ai_karen_engine/services/plugin_service.py"
+      - "src/ai_karen_engine/persistence/repositories/plugin_lifecycle_repository.py"
+      - "tests/extensions/test_file_upload_discovery.py"
+      - "src/ai_karen_engine/api_routes/artifacts.py"
+      - "tests/auth/test_artifact_upload_bounded_ingress.py"
       - "tests/services/test_artifact_upload_compensation.py"
       - "supabase/migrations/*artifact_archive_state.sql"
       - "supabase/migrations/*artifact_upload*.sql"
@@ -278,6 +298,10 @@ jobs:
             tests/unit/test_artifact_owner_search_cursor.py \
             tests/services/test_artifact_storage_platform_client.py \
             tests/services/test_upload_session_repository.py \
+            tests/core/runtime/test_owner_text_upload.py \
+            tests/extensions/test_file_upload_discovery.py \
+            tests/integrations/test_supabase_current_environment.py \
+            tests/auth/test_artifact_upload_bounded_ingress.py \
             tests/services/test_artifact_upload_compensation.py \
             tests/integration/test_live_code_artifact_revocation_postgres.py \
             tests/integration/test_artifact_rls_actor_postgres.py \

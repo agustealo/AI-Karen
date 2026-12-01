@@ -13,6 +13,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Bookmark, ShieldCheck, X } from "lucide-react";
 import { z } from "zod";
 import { apiClient, ApiError } from "@/lib/api";
+import {
+  KarenStopwatchPresentation,
+  STOPWATCH_PIN_EVENT,
+  type StopwatchPresentationData,
+} from "@/components/chat/KarenStopwatchPresentation";
 
 const pinReference = z.object({
   pin_id: z.string().uuid(),
@@ -110,6 +115,7 @@ export function KarenCopilotPinnedDock({
   mutationControlsEnabled = false,
 }: KarenCopilotPinnedDockProps) {
   const [state, setState] = useState<DockState>({ kind: "loading" });
+  const [pinnedStopwatch, setPinnedStopwatch] = useState<StopwatchPresentationData | null>(null);
   const [pending, setPending] = useState(false);
   const [allowedOps, setAllowedOps] = useState<MutationAction[]>([]);
   const [message, setMessage] = useState<string | null>(null);
@@ -153,6 +159,21 @@ export function KarenCopilotPinnedDock({
       readGenerationRef.current += 1;
     };
   }, [refresh]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handlePin = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ pinned: boolean; state?: StopwatchPresentationData }>
+      ).detail;
+      if (!detail || typeof detail.pinned !== "boolean") return;
+      setPinnedStopwatch(detail.pinned && detail.state ? detail.state : null);
+    };
+    window.addEventListener(STOPWATCH_PIN_EVENT, handlePin);
+    return () => {
+      window.removeEventListener(STOPWATCH_PIN_EVENT, handlePin);
+    };
+  }, []);
 
   const mutate = useCallback(async (
     pin: PinReference, operation: MutationAction, destination?: number,
@@ -247,6 +268,15 @@ export function KarenCopilotPinnedDock({
       {message && <p role="status" data-testid="karen-pins-mutation-notice"
         className="px-3 py-2 text-xs text-muted-foreground">{message}</p>}
       <div className="karen-pinned-dock-scroll">
+        {pinnedStopwatch && (
+          <div className="px-3 pt-2">
+            <KarenStopwatchPresentation
+              data={pinnedStopwatch}
+              pinnedView
+              onUnpin={() => setPinnedStopwatch(null)}
+            />
+          </div>
+        )}
         {state.kind === "loading" && (
           <p role="status" data-testid="karen-pins-loading" className="p-4 text-xs text-muted-foreground">
             Checking your saved references…

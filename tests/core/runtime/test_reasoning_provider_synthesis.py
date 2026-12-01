@@ -16,6 +16,7 @@ import pytest
 from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime, _PremiseAssessmentExecution
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatStreamChunk
 from ai_karen_engine.core.runtime.contracts import ExecutionTopology
+from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision, RiskLevel
 
 
 def _mock_assessment_receipt(request, decision, meter, candidate, binding, proposal):
@@ -100,8 +101,6 @@ def _inputs(*, preferred: bool = True, risk: str = "low"):
         context=SimpleNamespace(correlation_id="corr-a"),
         messages=[{"role": "user", "content": "Assume A and if A then B."}],
     )
-    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision, RiskLevel
-
     decision = ExecutionDecision(
         topology=ExecutionTopology.REASONING,
         reasoning_modes=["verification"],

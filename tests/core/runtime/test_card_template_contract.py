@@ -83,7 +83,7 @@ def test_model_drafts_cannot_claim_facts_scope_or_system_authority(extra: dict) 
 
 
 @pytest.mark.parametrize("component", [
-    "code.artifact", "surface.composition", "unsafe.html", "action.execute", None,
+    "code.artifact", "surface.composition", "time.stopwatch", "unsafe.html", "action.execute", None,
 ])
 def test_templates_cannot_bypass_host_vocabulary_or_embed_revocable_code(component: object) -> None:
     assert validate_card_template_draft(draft(component=component)) is None
