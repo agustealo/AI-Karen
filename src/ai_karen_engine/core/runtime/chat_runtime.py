@@ -6829,6 +6829,12 @@ class ChatRuntime:
                     and receipt.evidence_refs == proposal.evidence_refs == expected_refs
                     and type(receipt.evidence_refs[0][0]) is int
                     and receipt.to_transport_projection() is not None
+                    # The projection verifies the original issuer's scope.
+                    # Also bind it to the current delivery caller by identity.
+                    and receipt.transport.admission.authenticated_context is request.context
+                    and receipt.transport.admission.plan is plan
+                    and receipt.transport.admission.request_id == request.context.request_id
+                    and receipt.transport.admission.correlation_id == request.context.correlation_id
                 ):
                     logger.warning("assessment_rejected:delivery_receipt")
                     proposal = None

@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime, _PremiseAssessmentExecution
+from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatStreamChunk
 from ai_karen_engine.core.runtime.contracts import ExecutionTopology
 from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision, RiskLevel
@@ -405,6 +405,7 @@ async def test_stream_preserves_real_provider_deltas_and_terminal_receipt() -> N
     "foreign_digest", "missing_receipt", "duplicate_receipt", "foreign_meter",
     "foreign_provider", "foreign_candidate", "zero_calls",
     "missing_transport", "foreign_transport", "mutated_transport", "replayed",
+    "copied_context", "foreign_context",
 ])
 @pytest.mark.parametrize("stream", [False, True])
 async def test_verification_delivery_requires_bound_supported_assessment(
@@ -449,6 +450,14 @@ async def test_verification_delivery_requires_bound_supported_assessment(
             proposal = replace(proposal, input_sha256="foreign")
         elif label == "mutated_transport":
             receipt.transport.result.text += " "
+        elif label in {"copied_context", "foreign_context"}:
+            # The original witness remains valid in its original context.
+            # Matching public identifiers cannot transfer that authority.
+            req.context = (
+                replace(req.context) if label == "copied_context"
+                else replace(req.context, request_id="different-request")
+            )
+            assert receipt.to_transport_projection() is not None
         return proposal
 
     runtime._assess_premise_candidate.side_effect = assess
