@@ -13,7 +13,7 @@ import os
 import ipaddress
 import socket
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
@@ -70,6 +70,10 @@ class StructuredTransportCompletion:
     policy_decision_id: str
     input_sha256: str
     output_sha256: str
+    wire_base_url: str | None = field(default=None, repr=False)
+    wire_registration: object | None = field(default=None, repr=False, compare=False)
+    wire_started_monotonic: float | None = field(default=None, repr=False)
+    wire_completed_monotonic: float | None = field(default=None, repr=False)
 
 
 class ProviderExecutionError(RuntimeError):
@@ -115,6 +119,7 @@ class _HttpExecutionObservation:
         self.transport = transport
         self.shared = shared and endpoint.tenant_scoped is False
         self.started: float | None = None
+        self.handoff_monotonic: float | None = None
         self.registration: object | None = None
         self.wire_base_url: str | None = None
         self.response_status: int | None = None
@@ -138,6 +143,7 @@ class _HttpExecutionObservation:
                 # Evidence failure cannot change execution admission.
                 self.registration = None
         self.started = time.perf_counter()
+        self.handoff_monotonic = time.monotonic()
 
     def note_http_error(self, exc: BaseException) -> None:
         import httpx
@@ -1018,7 +1024,7 @@ async def execute_provider_endpoint(
         except (ValueError, TypeError, RecursionError, SchemaError) as exc:
             raise ProviderExecutionError("provider_structured_schema_invalid") from exc
 
-    async def execute() -> tuple[ProviderExecutionResult, bool]:
+    async def execute() -> tuple[ProviderExecutionResult, _HttpExecutionObservation, float]:
         personal_key = (
             await _resolve_personal_transport_key(endpoint, model, personal_model_grant)
             if personal_model_grant is not None else None
@@ -1037,17 +1043,12 @@ async def execute_provider_endpoint(
                 **({"local_only": True} if local_only else {}),
                 **({"response_schema": response_schema} if response_schema is not None else {}),
             )
-            observed = (
-                observation.started is not None
-                and observation.wire_base_url is not None
-                and observation.response_status is not None
-                and 200 <= observation.response_status < 300
-            )
+            completed_monotonic = time.monotonic()
             observation.complete()
-            return result, observed
+            return result, observation, completed_monotonic
 
     if admission is None:
-        result, _ = await execute()
+        result, _, _ = await execute()
         return result
 
     # Failed attempts may retry on the original meter. Never replace a
@@ -1058,9 +1059,14 @@ async def execute_provider_endpoint(
     try:
         await admission.reserve_transport(endpoint, model=model)
         async with admission.admitted_execution_deadline():
-            result, observed = await execute()
+            result, observation, completed_monotonic = await execute()
             if not (
-                observed
+                observation.started is not None
+                and observation.handoff_monotonic is not None
+                and observation.handoff_monotonic <= completed_monotonic
+                and observation.wire_base_url is not None
+                and observation.response_status is not None
+                and 200 <= observation.response_status < 300
                 and type(result) is ProviderExecutionResult
                 and result.provider_id == endpoint.provider_id
                 and result.model == model
@@ -1088,6 +1094,10 @@ async def execute_provider_endpoint(
             policy_decision_id=admission.policy_decision_id,
             input_sha256=input_sha256,
             output_sha256=hashlib.sha256(result.text.encode("utf-8")).hexdigest(),
+            wire_base_url=observation.wire_base_url,
+            wire_registration=observation.registration,
+            wire_started_monotonic=observation.handoff_monotonic,
+            wire_completed_monotonic=completed_monotonic,
         )
         object.__setattr__(admission, "_structured_transport_completion", completion)
         return result

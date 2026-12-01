@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set, Type, Union
+from typing import Any, Dict, List, Literal, Optional, Set, Type, Union
 
 from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
@@ -468,8 +468,9 @@ class ProviderRegistryService:
 
     def observe_ollama_model_revisions(
         self, endpoint: ProviderEndpoint,
+        *, source: Literal["installed", "running"] = "installed",
     ) -> BoundOllamaRevisionInventory:
-        """Read shared local inventory with request-local registration provenance.
+        """Read installed or loaded inventory with original registration provenance.
 
         Caller owns network admission. This does not certify weights, health,
         semantic qualification, or execution permission.
@@ -479,7 +480,7 @@ class ProviderRegistryService:
             read_provider_inventory_json,
         )
 
-        fence = capture_ollama_revision_inventory_fence(self, endpoint)
+        fence = capture_ollama_revision_inventory_fence(self, endpoint, source=source)
         if fence is None:
             raise ProviderExecutionError("revision_inventory_not_eligible")
         # Never hold the registry lock during network I/O.

@@ -2985,6 +2985,10 @@ async def test_governed_structured_transport_issues_only_observed_completion(mon
         result = await invoke()
         receipt = admission.structured_transport_completion
         assert receipt is not None
+        assert receipt.wire_base_url is not None
+        assert receipt.wire_started_monotonic is not None
+        assert receipt.wire_completed_monotonic is not None
+        assert receipt.wire_started_monotonic <= receipt.wire_completed_monotonic
         assert receipt.task is task and receipt.result is result
         assert receipt.endpoint is endpoint
         assert receipt.output_sha256 == hashlib.sha256(output.encode("utf-8")).hexdigest()

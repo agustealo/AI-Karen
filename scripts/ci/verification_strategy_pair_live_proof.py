@@ -228,6 +228,16 @@ def require_semantic_calibration(observations: list[tuple[str, str, int, bool]])
         raise LiveStrategyProofError("semantic_calibration_failed")
 
 
+def _require_inventory_manifest(inventory, model: str) -> str:
+    matches = [row.manifest_sha256 for row in inventory.observations if row.model_id == model]
+    if len(matches) != 1 or not (
+        type(matches[0]) is str and len(matches[0]) == 64
+        and all(ch in "0123456789abcdef" for ch in matches[0])
+    ):
+        raise LiveStrategyProofError("calibration_revision_unverified")
+    return matches[0]
+
+
 def require_calibration_revision(registry, before, after, *, endpoint, model: str) -> str:
     """Require fresh, exact-model inventory bracketing, not weight attestation."""
     from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
@@ -236,6 +246,7 @@ def require_calibration_revision(registry, before, after, *, endpoint, model: st
     if not (
         type(before) is BoundOllamaRevisionInventory
         and type(after) is BoundOllamaRevisionInventory
+        and before.fence.source == after.fence.source == "installed"
         and before.fence.endpoint == after.fence.endpoint == endpoint
         and before.fence.registration is after.fence.registration
         and before.fence.wire_base_url == after.fence.wire_base_url
@@ -245,18 +256,45 @@ def require_calibration_revision(registry, before, after, *, endpoint, model: st
         and after.is_current(registry)
     ):
         raise LiveStrategyProofError("calibration_revision_unverified")
-    digests = []
-    for inventory in (before, after):
-        matches = [row.manifest_sha256 for row in inventory.observations if row.model_id == model]
-        if len(matches) != 1 or not (
-            type(matches[0]) is str and len(matches[0]) == 64
-            and all(ch in "0123456789abcdef" for ch in matches[0])
-        ):
-            raise LiveStrategyProofError("calibration_revision_unverified")
-        digests.append(matches[0])
-    if digests[0] != digests[1]:
+    digest = _require_inventory_manifest(before, model)
+    if digest != _require_inventory_manifest(after, model):
         raise LiveStrategyProofError("calibration_revision_unverified")
-    return digests[0]
+    return digest
+
+
+def require_calibration_running_revision(
+    registry, before, after, running, *, endpoint, model: str, completion,
+) -> str:
+    """Corroborate the loaded manifest at the exact observed wire registration.
+
+    A later /ps read cannot attest the weights used by an individual request.
+    This gate must never be treated as executing-revision or qualification proof.
+    """
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import BoundOllamaRevisionInventory
+    from ai_karen_engine.core.model_runtime.provider_execution import StructuredTransportCompletion
+
+    manifest = require_calibration_revision(registry, before, after, endpoint=endpoint, model=model)
+    if not (
+        type(completion) is StructuredTransportCompletion
+        and completion.endpoint == endpoint
+        and completion.result.provider_id == endpoint.provider_id
+        and completion.result.model == model
+        and completion.result.finish_reason == "stop"
+        and type(running) is BoundOllamaRevisionInventory
+        and running.fence.source == "running"
+        and running.fence.endpoint == endpoint
+        and before.fence.registration is completion.wire_registration is running.fence.registration
+        and before.fence.wire_base_url == completion.wire_base_url == running.fence.wire_base_url
+        and completion.wire_started_monotonic is not None
+        and completion.wire_completed_monotonic is not None
+        and before.observed_monotonic <= completion.wire_started_monotonic
+            <= completion.wire_completed_monotonic <= after.observed_monotonic
+            <= running.observed_monotonic
+        and running.is_current(registry)
+        and _require_inventory_manifest(running, model) == manifest
+    ):
+        raise LiveStrategyProofError("calibration_revision_unverified")
+    return manifest
 
 
 async def run_pair(
@@ -425,6 +463,16 @@ async def run_pair(
                     and receipt.actual_provider == endpoint.provider_id
                     and receipt.meter is meter
                 ):
+                    try:
+                        running = await asyncio.to_thread(
+                            registry.observe_ollama_model_revisions, endpoint, source="running",
+                        )
+                    except Exception:
+                        raise LiveStrategyProofError("calibration_revision_unverified") from None
+                    require_calibration_running_revision(
+                        registry, before, after, running, endpoint=endpoint, model=model,
+                        completion=receipt.transport.completion,
+                    )
                     raw = projection["provider_assessment_status"]
                     authority = projection["judgment_authority"]
             print(json.dumps({"semantic_calibration": {
@@ -433,7 +481,10 @@ async def run_pair(
                 "model_calls": meter.model_calls,
                 "matches": actual == expected and meter.model_calls == 1,
                 "provider_matches": raw == expected and meter.model_calls == 1,
-                "revision_scope": "matching_manifest_inventory_before_after",
+                "revision_scope": (
+                    "matching_installed_and_post_execution_loaded_manifest"
+                    if authority != "unavailable" else "unverified"
+                ),
                 "scope": "synthetic_candidate_live_assessor_observation",
             }}, sort_keys=True), file=sys.stderr)
             calibration_observations.append((case_id, actual, meter.model_calls, meter.exhausted))
@@ -570,7 +621,7 @@ async def run_pair(
         "independent_execution_count": len(observed),
         "executions": [row.public_result() for row in observed],
         "transcript_persistence": "not_attempted",
-        "calibration_revision_scope": "matching_manifest_inventory_before_after",
+        "calibration_revision_scope": "matching_installed_and_post_execution_loaded_manifest",
         "calibration_manifest_sha256": calibration_manifest,
         "executed_model_revision_proven": False,
         "independent_verification_proven": False,

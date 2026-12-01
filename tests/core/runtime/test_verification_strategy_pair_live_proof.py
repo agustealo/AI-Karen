@@ -420,3 +420,76 @@ def test_calibration_requires_matching_fresh_revision_inventory(monkeypatch, fau
     else:
         with pytest.raises(LiveStrategyProofError, match="calibration_revision_unverified"):
             require_calibration_revision(registry, before, after, endpoint=endpoint, model=model)
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "missing_loaded", "different_loaded_digest", "wrong_source",
+    "wire_destination", "wire_registration", "missing_wire_registration",
+    "before_dispatch", "after_observation", "stale_loaded",
+])
+def test_calibration_requires_loaded_revision_and_observed_wire_identity(monkeypatch, fault):
+    import time
+
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        BoundOllamaRevisionInventory, OllamaModelRevisionObservation,
+        capture_ollama_revision_inventory_fence,
+    )
+    from ai_karen_engine.core.model_runtime.provider_execution import (
+        ProviderExecutionResult, StructuredTransportCompletion,
+    )
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+    from scripts.ci.verification_strategy_pair_live_proof import require_calibration_running_revision
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    installed_fence = capture_ollama_revision_inventory_fence(registry, endpoint)
+    running_fence = capture_ollama_revision_inventory_fence(registry, endpoint, source="running")
+    assert installed_fence is not None and running_fence is not None
+    now = time.monotonic()
+    model = "fixture:latest"
+    rows = (OllamaModelRevisionObservation(model, "a" * 64),)
+    before = BoundOllamaRevisionInventory(installed_fence, rows, observed_monotonic=now - 4)
+    after = BoundOllamaRevisionInventory(installed_fence, rows, observed_monotonic=now - 1)
+    running = BoundOllamaRevisionInventory(running_fence, rows, observed_monotonic=now)
+    completion = StructuredTransportCompletion(
+        admission=None, task=None, endpoint=endpoint, task_id="fixture",
+        result=ProviderExecutionResult(
+            text="fixture", model=model, provider_id=endpoint.provider_id,
+            runtime_engine=endpoint.runtime_engine.value, finish_reason="stop",
+        ),
+        request_id="fixture", correlation_id="fixture", policy_decision_id="fixture",
+        input_sha256="b" * 64, output_sha256="c" * 64,
+        wire_base_url=installed_fence.wire_base_url,
+        wire_registration=installed_fence.registration,
+        wire_started_monotonic=now - 3, wire_completed_monotonic=now - 2,
+    )
+    if fault == "missing_loaded":
+        running = replace(running, observations=())
+    elif fault == "different_loaded_digest":
+        running = replace(running, observations=(OllamaModelRevisionObservation(model, "d" * 64),))
+    elif fault == "wrong_source":
+        running = replace(running, fence=installed_fence)
+    elif fault == "wire_destination":
+        completion = replace(completion, wire_base_url="http://localhost:11435/v1")
+    elif fault == "wire_registration":
+        completion = replace(completion, wire_registration=object())
+    elif fault == "missing_wire_registration":
+        completion = replace(completion, wire_registration=None)
+    elif fault == "before_dispatch":
+        completion = replace(completion, wire_started_monotonic=now - 5)
+    elif fault == "after_observation":
+        completion = replace(completion, wire_completed_monotonic=now)
+    elif fault == "stale_loaded":
+        running = replace(running, observed_monotonic=now - 31)
+
+    def check():
+        return require_calibration_running_revision(
+            registry, before, after, running, endpoint=endpoint, model=model, completion=completion,
+        )
+
+    if fault == "none":
+        assert check() == "a" * 64
+    else:
+        with pytest.raises(LiveStrategyProofError, match="calibration_revision_unverified"):
+            check()
