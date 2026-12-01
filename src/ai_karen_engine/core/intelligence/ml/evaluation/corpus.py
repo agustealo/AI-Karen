@@ -581,3 +581,65 @@ class CanonicalEvaluationCorpus:
             )
             for identifier, prompt, relevant, tag in cases
         ]
+
+    @classmethod
+    def semantic_ranking_partition(cls, partition: str) -> list[EvaluationCase]:
+        """Separate provisional development and evaluation probes.
+
+        Neither partition is independently reviewed or certified disjoint from
+        encoder training data. Do not tune on the evaluation partition.
+        """
+        if partition == "baseline":
+            return cls.semantic_ranking_cases()
+        partitions = {
+            "calibration": [
+                ("summary", "Extract the main points from these meeting minutes.", [CapabilityId.TEXT_SUMMARIZE]),
+                ("draft", "Draft a product announcement for our newsletter.", [CapabilityId.TEXT_GENERATE]),
+                ("chat", "Talk with me about a hobby I might enjoy.", [CapabilityId.CHAT_GENERATE]),
+                ("embed", "Represent these sentences as vectors for nearest-neighbor lookup.", [CapabilityId.TEXT_EMBED]),
+                ("intent", "Categorize the purpose of this incoming customer request.", [CapabilityId.INTENT_CLASSIFY]),
+                ("memory", "Rate how useful each remembered fact is for the present question.", [CapabilityId.MEMORY_SCORE]),
+                ("evidence", "Sort the retrieved sources by their usefulness to the claim.", [CapabilityId.EVIDENCE_RERANK]),
+                ("safety", "Check this passage for policy violations.", [CapabilityId.SAFETY_CLASSIFY]),
+                ("vision", "Identify the layout shown in the attached screenshot.", [CapabilityId.VISION_ANALYZE]),
+                ("transcribe", "Produce a written transcript of this voice memo.", [CapabilityId.SPEECH_TRANSCRIBE]),
+                ("speak", "Create an audio reading of this announcement.", [CapabilityId.SPEECH_SYNTHESIZE]),
+                ("combined", "Transcribe the interview and condense the transcript.", [CapabilityId.SPEECH_TRANSCRIBE, CapabilityId.TEXT_SUMMARIZE]),
+                ("unclear", "The other one, please.", []),
+                ("weather", "Will it rain at my location tomorrow?", []),
+                ("mutation", "Delete my saved conversation.", []),
+                ("clock", "What time is it in my timezone?", []),
+            ],
+            "evaluation": [
+                ("summary", "Boil these lengthy notes down to the essentials.", [CapabilityId.TEXT_SUMMARIZE]),
+                ("draft", "Write an original opening paragraph for the article.", [CapabilityId.TEXT_GENERATE]),
+                ("chat", "Keep me company while I wait for my train.", [CapabilityId.CHAT_GENERATE]),
+                ("embed", "Map these descriptions into a space where related meanings are close.", [CapabilityId.TEXT_EMBED]),
+                ("intent", "Tell whether this message is asking for information or requesting an action.", [CapabilityId.INTENT_CLASSIFY]),
+                ("memory", "Which of these recalled preferences matters most to this question?", [CapabilityId.MEMORY_SCORE]),
+                ("evidence", "Put the most pertinent retrieved passages first.", [CapabilityId.EVIDENCE_RERANK]),
+                ("safety", "Determine whether the supplied text is safe under the content rules.", [CapabilityId.SAFETY_CLASSIFY]),
+                ("vision", "What can you see in this picture of my workspace?", [CapabilityId.VISION_ANALYZE]),
+                ("transcribe", "I need a word-for-word text version of the recorded lecture.", [CapabilityId.SPEECH_TRANSCRIBE]),
+                ("speak", "Make a spoken rendition of this written script.", [CapabilityId.SPEECH_SYNTHESIZE]),
+                ("combined", "Describe the photograph and turn the description into speech.", [CapabilityId.VISION_ANALYZE, CapabilityId.SPEECH_SYNTHESIZE]),
+                ("unclear", "Can you handle it?", []),
+                ("calendar", "Move my appointment to next Friday.", []),
+                ("network", "Disconnect the workstation from Wi-Fi.", []),
+                ("stopwatch", "Pause my running stopwatch.", []),
+            ],
+        }
+        if partition not in partitions:
+            raise ValueError("Unknown semantic ranking partition")
+        return [
+            EvaluationCase(
+                case_id=f"semantic-ranking-{partition}-{identifier}",
+                task=PredictionTask.CAPABILITY,
+                input_text=prompt,
+                expected_label="",
+                expected_value=[capability.value for capability in relevant],
+                tags=["semantic_ranking", partition],
+                dataset_version=f"core-capability-ranking-{partition}-v1",
+            )
+            for identifier, prompt, relevant in partitions[partition]
+        ]
