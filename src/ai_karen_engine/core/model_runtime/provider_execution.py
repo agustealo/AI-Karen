@@ -30,6 +30,7 @@ from ai_karen_engine.core.model_runtime.runtime_engine import (
 
 if TYPE_CHECKING:
     from ai_karen_engine.core.expression.contracts import ExpressionTask
+    from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
     from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
 
@@ -58,6 +59,8 @@ def encode_structured_transport_inputs(task: ExpressionTask, model: str) -> str:
 class StructuredTransportCompletion:
     """In-process transport observation, not a serializable grant or verdict."""
 
+    # Bind the actual issuing admission, not the task's mutable admission slot.
+    admission: GovernedToolModelAdmission
     task: ExpressionTask
     result: ProviderExecutionResult
     endpoint: ProviderEndpoint
@@ -1079,7 +1082,7 @@ async def execute_provider_endpoint(
         # The original deadline scope has retired successfully and
         # revalidated authorization. Only now publish request-local evidence.
         completion = StructuredTransportCompletion(
-            task=governed_task, result=result, endpoint=endpoint,
+            admission=admission, task=governed_task, result=result, endpoint=endpoint,
             task_id=task_id, request_id=admission.request_id,
             correlation_id=admission.correlation_id,
             policy_decision_id=admission.policy_decision_id,

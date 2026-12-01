@@ -491,7 +491,15 @@ async def _assessment_transport_result(monkeypatch, task, candidate, outcome, te
     result = await engine.generate(task)
     admission = task.execution_admission
     assert admission.structured_transport_completion is not None
-    assert copy.copy(admission).consume_structured_completion(task, result) is None
+    copied = copy.copy(admission)
+    assert copied.consume_structured_completion(task, result) is None
+    # A shallow copy retains the completion and expression slots. Rebinding
+    # the mutable task must not transfer the original issuer's authority.
+    try:
+        task.execution_admission = copied
+        assert copied.consume_structured_completion(task, result) is None
+    finally:
+        task.execution_admission = admission
     if outcome == "wrong_model":
         result.model = "other-model"
     elif outcome == "fallback":
@@ -506,6 +514,12 @@ async def _assessment_transport_result(monkeypatch, task, candidate, outcome, te
     elif outcome == "replayed":
         assert admission.consume_structured_completion(task, result) is not None
         assert admission.consume_structured_completion(task, result) is None
+        # Copy created before consumption must not replay the issued result.
+        try:
+            task.execution_admission = copied
+            assert copied.consume_structured_completion(task, result) is None
+        finally:
+            task.execution_admission = admission
     return result
 
 

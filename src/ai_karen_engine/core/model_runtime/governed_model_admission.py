@@ -88,6 +88,7 @@ class GovernedToolModelAdmission:
             type(receipt) is StructuredTransportCompletion
             and type(task) is ExpressionTask
             and type(result) is ExpressionResult
+            and receipt.admission is self
             and task.execution_admission is self
             and receipt.task is task
             and receipt.task_id == task.task_id == result.task_id
@@ -150,6 +151,7 @@ class GovernedToolModelAdmission:
             or self._structured_completion_consumed
             or self._structured_expression_result is not result
             or self._structured_transport_completion is None
+            or self._structured_transport_completion.admission is not self
         ):
             return None
         object.__setattr__(self, "_structured_completion_consumed", True)
