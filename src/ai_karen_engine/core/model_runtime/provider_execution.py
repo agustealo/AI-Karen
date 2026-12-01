@@ -872,6 +872,13 @@ async def _request_text_chat(
     ):
         raise ProviderExecutionError("provider_response_invalid_finish_reason")
 
+    # A schema-constrained response is a judgment candidate, not ordinary
+    # partial chat text. A valid-looking JSON fragment is not evidence that
+    # generation completed. Require the explicit normal terminal reason at
+    # the wire boundary before returning it or observing transport success.
+    if response_schema is not None and finish_reason != "stop":
+        raise ProviderExecutionError("provider_structured_completion_unverified")
+
     raw_usage = body.get("usage")
     usage = None
     if isinstance(raw_usage, dict):

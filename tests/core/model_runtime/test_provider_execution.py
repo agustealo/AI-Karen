@@ -574,3 +574,53 @@ async def test_structured_text_transport_rejects_invalid_requests_before_http(
             model="local-model", max_tokens=64, temperature=0,
             response_schema=schema,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "finish_fields",
+    [
+        {},
+        {"finish_reason": None},
+        {"finish_reason": "length"},
+        {"finish_reason": "content_filter"},
+        {"finish_reason": "tool_calls"},
+        {"finish_reason": "unknown"},
+    ],
+)
+async def test_structured_text_requires_terminal_stop(monkeypatch, finish_fields):
+    from ai_karen_engine.core.model_runtime import provider_execution
+
+    def respond(request):
+        return httpx.Response(200, json={
+            "model": "local-model",
+            "choices": [{
+                "message": {"role": "assistant", "content": '{"label":"supported"}'},
+                **finish_fields,
+            }],
+        })
+
+    _mock_client(monkeypatch, respond)
+    endpoint = _endpoint("lmstudio-desktop")
+    kwargs = {
+        "messages": [{"role": "user", "content": "Assess."}],
+        "model": "local-model", "max_tokens": 64, "temperature": 0,
+    }
+    schema = {
+        "type": "object",
+        "properties": {"label": {"const": "supported"}},
+        "required": ["label"],
+        "additionalProperties": False,
+    }
+    with pytest.raises(
+        provider_execution.ProviderExecutionError,
+        match="^provider_structured_completion_unverified$",
+    ):
+        await provider_execution.execute_provider_endpoint(
+            endpoint, **kwargs, response_schema=schema,
+        )
+
+    # Preserve ordinary text response semantics, including partial output.
+    plain = await provider_execution.execute_provider_endpoint(endpoint, **kwargs)
+    assert plain.finish_reason == finish_fields.get("finish_reason")
+    assert plain.text == '{"label":"supported"}'
