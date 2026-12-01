@@ -825,11 +825,26 @@ class ConversationRuntimeGateway:
                     conversation_id=conversation_id,
                 )
 
+            get_messages_kwargs: Dict[str, Any] = {
+                "limit": requested_limit,
+                "offset": 0,
+            }
+            try:
+                import inspect
+
+                params = inspect.signature(self._repository.get_messages).parameters
+                supports_newest_first = "newest_first" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                supports_newest_first = False
+            if supports_newest_first:
+                get_messages_kwargs["newest_first"] = True
+
             result = await self._repository.get_messages(
                 conversation_id,
                 context.tenant_id,
-                limit=requested_limit,
-                offset=0,
+                **get_messages_kwargs,
             )
             if not result.success:
                 return TranscriptHistoryResult(
@@ -840,7 +855,10 @@ class ConversationRuntimeGateway:
 
             # Don't exclude a prior same-request row until AFTER checking
             # the scope. A private persona may claim only a truly empty shell.
-            all_messages = tuple(result.data or [])
+            raw_messages = list(result.data or [])
+            if supports_newest_first:
+                raw_messages.reverse()
+            all_messages = tuple(raw_messages)
             if stored_scope_id is None and persona_scope_id and all_messages:
                 raise PermissionError("conversation_persona_scope_mismatch")
             messages = tuple(
