@@ -63,7 +63,9 @@ jobs:
     timeout-minutes: 20
     environment: karen-sanitized-browser-acceptance
     env:
+      TARGET_SHA: ${{ inputs.target_sha }}
       KAREN_BASE_URL: ${{ vars.KAREN_HISTORY_ACCEPTANCE_URL }}
+      KAREN_VERCEL_ACCEPTANCE_TARGET: ${{ inputs.deployment_target }}
       KAREN_HISTORY_CONVERSATION_ID: ${{ vars.KAREN_HISTORY_CONVERSATION_ID }}
       KAREN_HISTORY_ACCEPTANCE_REQUIRED: "true"
       KAREN_UX_IDENTITY_REPLAY: "true"
@@ -75,9 +77,23 @@ jobs:
         working-directory: src/ui_launchers/Karen-AI-Theme
 
     steps:
+      - name: Require exact approved current main for history acceptance
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Expected exact reviewed main SHA"; exit 1; }
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$TARGET_SHA" = "$GITHUB_SHA"
+          current="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          test "$current" = "$TARGET_SHA"
+
       - name: Check out exact requested head
         uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.target_sha }}
           persist-credentials: false
 
       - name: Validate approved acceptance configuration
@@ -97,6 +113,21 @@ jobs:
             *) echo "::error::Acceptance URL must use HTTPS"; exit 1 ;;
           esac
 
+      - name: Verify independent deployment provenance before history browser proof
+        working-directory: .
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          python scripts/ci/verify_vercel_deployment.py
+          python scripts/ci/verify_deployment_revision.py
+
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
@@ -114,13 +145,41 @@ jobs:
         env:
           KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
           KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
         run: |
           set -euo pipefail
-          npx playwright test e2e/karen-durable-history-restoration.spec.ts \
+          # Browser assertion output can contain the approved user's saved
+          # messages or login state. Keep it private even on failure.
+          umask 077
+          private_log="$(mktemp "$RUNNER_TEMP/karen-history-acceptance.XXXXXX")"
+          trap 'rm -f -- "$private_log"' EXIT
+          if ! npx playwright test e2e/karen-durable-history-restoration.spec.ts \
             --config=e2e/playwright.config.ts \
             --project=chromium \
             --reporter=list \
-            --retries=0
+            --retries=0 >"$private_log" 2>&1; then
+            echo "::error::Protected history browser acceptance failed (private diagnostics suppressed)"
+            exit 1
+          fi
+          echo "Protected history browser acceptance passed."
+
+      - name: Reattest deployment and reviewed main after history acceptance
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: ${{ github.workspace }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          set -euo pipefail
+          python scripts/ci/verify_vercel_deployment.py
+          python scripts/ci/verify_deployment_revision.py
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          current="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          test "$current" = "$TARGET_SHA"
 
       # Intentionally no trace, video, screenshot, JSON/HTML artifact upload:
       # authenticated test credentials and user conversation content are sensitive.

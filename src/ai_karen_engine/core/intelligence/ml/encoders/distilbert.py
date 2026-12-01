@@ -102,6 +102,7 @@ class DistilBertSemanticEncoder(SemanticEncoder):
         self.registry = registry or MLModelRegistry()
         self.tokenizer = None
         self.model = None
+        self._loaded_model_source: Path | None = None
         self.device = None
         self.fallback_mode = False
         self.cache = TTLCache(maxsize=self.config.cache_size, ttl=self.config.cache_ttl)
@@ -160,6 +161,7 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                 return None, None
             if AutoTokenizer is None or AutoModel is None:
                 raise RuntimeError("Transformers library is unavailable")
+            resolved = str(Path(resolved).resolve(strict=True))
             tokenizer = AutoTokenizer.from_pretrained(
                 resolved,
                 local_files_only=True,
@@ -172,6 +174,7 @@ class DistilBertSemanticEncoder(SemanticEncoder):
             model.eval()
             for param in model.parameters():
                 param.requires_grad = False
+            self._loaded_model_source = Path(resolved)
             return tokenizer, model
         except Exception as exc:
             logger.error("Failed to load local DistilBERT model: %s", exc)
@@ -294,6 +297,14 @@ class DistilBertSemanticEncoder(SemanticEncoder):
         outputs = await loop.run_in_executor(None, self._model_forward, inputs)
         if self.config.pooling_strategy == "mean":
             embeddings = outputs.last_hidden_state.mean(dim=1).squeeze()
+        elif self.config.pooling_strategy == "masked_mean":
+            # Sentence-embedding models require attention-mask-aware pooling.
+            hidden = outputs.last_hidden_state
+            mask = inputs["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+            embeddings = (
+                (hidden * mask).sum(dim=1)
+                / mask.sum(dim=1).clamp(min=1e-9)
+            ).squeeze(0)
         elif self.config.pooling_strategy == "cls":
             embeddings = outputs.last_hidden_state[:, 0, :].squeeze()
         elif self.config.pooling_strategy == "max":
@@ -341,6 +352,17 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                 "error_count": self._error_count,
                 "last_error": self._last_error,
             }
+
+    async def observe_artifact_sha256(self) -> str | None:
+        """Hash the resolved local source on explicit diagnostic demand only.
+
+        This is an observation of disk content, not an attestation of loaded
+        weights or a guarantee against concurrent artifact replacement.
+        """
+        source = self._loaded_model_source
+        if source is None or self.model is None or self.fallback_mode:
+            return None
+        return await asyncio.to_thread(self.registry.compute_artifact_hash, source)
 
     async def metadata(self) -> dict[str, Any]:
         return {

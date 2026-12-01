@@ -1,4 +1,6 @@
-import { expect, test } from "@playwright/test";
+import type { Page, Locator } from "@playwright/test";
+import { expect, test } from "./fixtures/verified-search-deployment";
+import { randomUUID } from "node:crypto";
 
 // This test enters real credentials and reads persisted user content.
 // Never record its browser state, regardless of the runner configuration.
@@ -13,6 +15,27 @@ const required = process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED === "true";
 const email = process.env.KAREN_UX_EMAIL;
 const password = process.env.KAREN_UX_PASSWORD;
 const conversationId = process.env.KAREN_HISTORY_CONVERSATION_ID;
+
+type SearchHit = { conversation_id: string; match_kind: "title" | "message"; message_id: string | null; excerpt: string };
+type SearchPage = { hits: SearchHit[]; has_more: boolean };
+
+// Observe the genuine browser request; never intercept or synthesize search.
+async function submitSearch(page: Page, chat: Locator, origin: string, text: string): Promise<SearchPage> {
+  await chat.getByRole("searchbox", { name: "Find a conversation" }).fill(text);
+  const responsePromise = page.waitForResponse(response =>
+    new URL(response.url()).origin === origin &&
+    new URL(response.url()).pathname === "/api/conversations/search" &&
+    response.request().method() === "POST",
+  );
+  await chat.getByRole("button", { name: "Search", exact: true }).click();
+  const response = await responsePromise;
+  expect(response.ok(), "The real authenticated search must succeed").toBe(true);
+  expect(response.headers()["cache-control"]).toContain("no-store");
+  const result = await response.json() as SearchPage;
+  expect(Array.isArray(result.hits)).toBe(true);
+  expect(typeof result.has_more).toBe("boolean");
+  return result;
+}
 
 test("reopening an owned conversation preserves its saved answer and execution receipt", async ({ page }) => {
   // Verify the actual rendered assistant-ui, not a runner-side build flag.
@@ -48,7 +71,7 @@ test("reopening an owned conversation preserves its saved answer and execution r
   const stored = await response.json() as {
     id: string;
     title?: string;
-    messages?: Array<{ role: string; content: string; metadata?: Record<string, unknown>; structured_content?: { presentation?: { component_type?: string } } }>;
+    messages?: Array<{ id: string; role: string; content: string; metadata?: Record<string, unknown>; structured_content?: { presentation?: { component_type?: string } } }>;
   };
   expect(stored.id).toBe(conversationId);
   expect(Array.isArray(stored.messages)).toBe(true);
@@ -103,8 +126,35 @@ test("reopening an owned conversation preserves its saved answer and execution r
   const chat = page.getByTestId("karen-copilot-consumer-chat");
   await expect(chat).toBeVisible({ timeout: 30_000 });
   await chat.getByRole("button", { name: "Find conversations" }).click();
-  await chat.getByPlaceholder("Search conversation titles").fill(stored.title || "");
-  const ownedConversation = chat.locator('[data-conversation-id="' + conversationId + '"]');
+  // A title-only filter cannot satisfy this test. The approved sanitized
+  // fixture must contain a stored user-message phrase absent from its title.
+  const title = stored.title || "";
+  const phrase = (stored.messages || [])
+    .filter(message => message.role === "user" && typeof message.content === "string")
+    .map(message => Array.from(message.content.trim()).slice(0, 120).join("").trim())
+    .find(text => text.length >= 12 && !title.toLowerCase().includes(text.toLowerCase()));
+  if (!phrase) throw new Error("Approved history fixture needs a distinctive saved user-message phrase");
+  const missing = await submitSearch(page, chat, approved.origin, "recall-absent-" + randomUUID());
+  expect(missing.hits.length, "Absent search must return an empty authorized page").toBe(0);
+  expect(missing.has_more).toBe(false);
+  await expect(chat.getByText("No matching eligible conversations.")).toBeVisible();
+
+  const matching = await submitSearch(page, chat, approved.origin, phrase);
+  const hit = matching.hits.find(row => row.conversation_id === conversationId);
+  expect(!!hit, "Approved fixture message must be discoverable in the bounded first page").toBe(true);
+  if (!hit) throw new Error("Approved history fixture was not found by message content");
+  expect(hit.match_kind).toBe("message");
+  const matchingMessageIds = (stored.messages || [])
+    .filter(message => (message.role === "user" || message.role === "assistant") &&
+      typeof message.content === "string" && message.content.toLowerCase().includes(phrase.toLowerCase()))
+    .map(message => message.id);
+  expect(typeof hit.message_id === "string" && matchingMessageIds.includes(hit.message_id),
+    "Search must identify a real matching stored message").toBe(true);
+  expect(hit.excerpt.toLowerCase().includes(phrase.toLowerCase()),
+    "Returned excerpt must include the actual match").toBe(true);
+  const ownedConversation = chat.getByRole("group", { name: "Matching conversations" })
+    .locator('button[data-conversation-id="' + conversationId + '"]');
+  await expect(ownedConversation).toContainText("Message match");
   await expect(ownedConversation).toHaveCount(1);
   await ownedConversation.click();
 
@@ -138,8 +188,13 @@ test("reopening an owned conversation preserves its saved answer and execution r
   const reopened = page.getByTestId("karen-copilot-consumer-chat");
   await expect(reopened).toBeVisible({ timeout: 30_000 });
   await reopened.getByRole("button", { name: "Find conversations" }).click();
-  await reopened.getByPlaceholder("Search conversation titles").fill(stored.title || "");
-  const reopenedOwnedConversation = reopened.locator('[data-conversation-id="' + conversationId + '"]');
+  const replayedSearch = await submitSearch(page, reopened, approved.origin, phrase);
+  const replayedHit = replayedSearch.hits.find(row => row.conversation_id === conversationId);
+  expect(replayedHit?.match_kind).toBe("message");
+  expect(replayedHit?.message_id === hit.message_id,
+    "Read-only search must preserve matching message identity after reload").toBe(true);
+  const reopenedOwnedConversation = reopened.getByRole("group", { name: "Matching conversations" })
+    .locator('button[data-conversation-id="' + conversationId + '"]');
   await expect(reopenedOwnedConversation).toHaveCount(1);
   await reopenedOwnedConversation.click();
   await expect(reopened.getByText(assistant.content, { exact: true }))

@@ -27,7 +27,8 @@ const generatedDocumentAcceptance = process.env.KAREN_GENERATED_DOCUMENT_ACCEPTA
 const feedbackAcceptance = process.env.KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED === 'true';
 const kexpAcceptance = process.env.KAREN_KEXP_RETRY_ACCEPTANCE_REQUIRED === 'true' ||
   process.env.KAREN_KEXP_CONTENT_ACCEPTANCE_REQUIRED === 'true';
-const privateLifecycleAcceptance = participationAcceptance || inboxAcceptance || generatedDocumentAcceptance || feedbackAcceptance || kexpAcceptance;
+const historyAcceptance = process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED === 'true';
+const privateLifecycleAcceptance = participationAcceptance || inboxAcceptance || generatedDocumentAcceptance || historyAcceptance || feedbackAcceptance || kexpAcceptance;
 // Playwright 1.59.1 also captures failure accessibility snapshots independently
 // of trace/screenshot settings. Suppress those before workers start; remove
 // per-test output (including error-context.md) during normal runner teardown.
