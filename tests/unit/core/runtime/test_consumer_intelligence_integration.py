@@ -33,7 +33,7 @@ class TestStopwatchCapabilityRouting:
             "Resume stopwatch",
             "Reset stopwatch",
             "Stopwatch status",
-            "Start a 10 sec stop clock",
+            "Start a stop clock",
         ],
     )
     def test_stopwatch_routes_to_time_query_plugin(self, query: str) -> None:
@@ -43,6 +43,12 @@ class TestStopwatchCapabilityRouting:
         assert decision.capability == "time_query"
         assert decision.preferred_plugin == "time-query"
         assert decision.requires_tool is True
+
+    def test_duration_qualified_stop_clock_routes_to_timer_manage(self) -> None:
+        decision = resolve_capability_decision("Start a 10 sec stop clock")
+        assert decision is not None
+        assert decision.intent == "timer.manage"
+        assert decision.capability == "timer.schedule"
 
     @pytest.mark.parametrize(
         "query",
