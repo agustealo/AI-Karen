@@ -18,6 +18,7 @@ import re
 import uuid
 import logging
 import time
+import threading
 from urllib.parse import urljoin, urlsplit, parse_qs
 
 import httpx
@@ -43,6 +44,15 @@ from ai_karen_engine.core.logging.redaction import install_signed_storage_httpx_
 from ai_karen_engine.config.artifact_storage import ArtifactStorageConfig, StorageTLSPolicy
 
 logger = logging.getLogger(__name__)
+
+# Readiness is process-wide for the canonical platform. A timed-out caller
+# must not release admission while the synchronous SDK is still executing.
+_RESERVED_READINESS_SLOT = threading.Lock()
+
+
+def _observe_readiness_worker(future: asyncio.Future) -> None:
+    if not future.cancelled():
+        future.exception()
 
 
 class _HierarchyConflict(Exception):
@@ -508,7 +518,9 @@ class SupabaseArtifactStore(ArtifactStore):
                 return False
             parsed = urlsplit(origin)
             if (
-                parsed.scheme != "https" or not parsed.hostname
+                any(ord(ch) <= 32 or ord(ch) == 127 for ch in origin)
+                or parsed.scheme != "https" or not parsed.hostname
+                or (parsed.port is not None and not 1 <= parsed.port <= 65535)
                 or parsed.username is not None or parsed.password is not None
                 or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
             ):
@@ -526,10 +538,30 @@ class SupabaseArtifactStore(ArtifactStore):
                 getattr(bucket, "create_signed_url", None),
             )):
                 return False
-            async with asyncio.timeout(
-                ArtifactStorageConfig.from_environment().signed_range_total_timeout_seconds
-            ):
-                metadata = await asyncio.to_thread(get_bucket, "artifacts")
+            deadline = ArtifactStorageConfig.from_environment().signed_range_total_timeout_seconds
+            if not _RESERVED_READINESS_SLOT.acquire(blocking=False):
+                return False
+
+            def probe():
+                try:
+                    return get_bucket("artifacts")
+                finally:
+                    # Only the actual SDK worker may release a submitted slot.
+                    _RESERVED_READINESS_SLOT.release()
+
+            try:
+                worker = asyncio.get_running_loop().run_in_executor(None, probe)
+            except BaseException:
+                _RESERVED_READINESS_SLOT.release()
+                raise
+            worker.add_done_callback(_observe_readiness_worker)
+            async with asyncio.timeout(deadline):
+                metadata = await asyncio.shield(worker)
+            # A concurrent platform reset must not publish an old observation.
+            if (self._storage.storage is not storage
+                or self._storage.url != origin
+                or getattr(self._storage, "storage_tls_policy", None) is not policy):
+                return False
             if isinstance(metadata, dict):
                 return metadata.get("id") == "artifacts" and metadata.get("public") is False
             return (

@@ -498,6 +498,12 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-30 UTC: KFILE-UPLOAD-U2F2F Storage worker admission
+
+- **HISTORICAL_PROOF:** artifact workflow 46542820133 job 142285670791 at `d910a398caa677b9c2edf86451340e77fc7fa5cb` passed 233 tests, 2 live Storage opt-in skips in 17.47s. Separate lifecycle PostgreSQL suite not invoked.
+- **SOURCE_CANDIDATE:** process-wide nonblocking readiness admission retains the slot until actual synchronous SDK exit, shields the submitted future, consumes late exceptions, denies stale platform observations and malformed origins. Add cancellation/timeout and replaced-client regressions. Existing upload/signing paths unchanged. Existing plugin CI still requires separate execution admission; fresh artifact execution pending. No live Storage or consumer activation.
+
+
 ### 2026-11-30 UTC: KFILE-UPLOAD-U2F2E isolated proof admission
 
 - **SOURCE_CANDIDATE:** admit the existing artifact PostgreSQL workflow on pushes to the exact upload staging branch, retaining path filters, isolated database, existing assertions, read-only repository permission and main/PR triggers. No deployment workflow or runtime activation changed. Beta Provider Wiring Contract passed on prior `ed683842b9e0b4be9220992397a50acb2180e29b`; new head requires fresh proof. Live Storage and signed browser acceptance remain NOT_RUN.
