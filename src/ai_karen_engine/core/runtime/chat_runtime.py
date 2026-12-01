@@ -651,6 +651,46 @@ class ChatRuntime:
                         getattr(preferences, "enable_persona_memory_filtering", False)
                         and not getattr(preferences, "cross_persona_memory_sharing", False)
                     )
+                    raw_name = str(getattr(selected, "name", "") or "").strip()
+                    persona_name = " ".join(raw_name.split())[:100]
+                    raw_desc = str(getattr(selected, "description", "") or "").strip()
+                    declared_purpose = " ".join(
+                        "".join(ch for ch in raw_desc if ch.isprintable()).split()
+                    )[:240]
+                    raw_domains = getattr(selected, "domain_knowledge", None) or ()
+                    declared_specialties = tuple(
+                        " ".join("".join(ch for ch in str(item) if ch.isprintable()).split())[:48]
+                        for item in raw_domains[:8]
+                        if isinstance(item, str) and item.strip()
+                    )
+                    raw_updated = getattr(selected, "updated_at", None)
+                    definition_updated_at = (
+                        raw_updated.isoformat()
+                        if hasattr(raw_updated, "isoformat")
+                        else str(raw_updated or "").strip()[:64]
+                    )
+                    canonical_def = json.dumps(
+                        {
+                            "schema_version": "v2",
+                            "persona_id": str(active_id),
+                            "name": persona_name,
+                            "declared_purpose": declared_purpose,
+                            "declared_specialties": list(declared_specialties),
+                            "tone": str(selected.default_tone.value),
+                            "verbosity": str(selected.default_verbosity.value),
+                            "language_style": str(selected.default_language.value),
+                            "updated_at": definition_updated_at,
+                            "is_system_persona": bool(
+                                getattr(selected, "is_system_persona", False)
+                            ),
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    )
+                    definition_digest = hashlib.sha256(
+                        canonical_def.encode("utf-8")
+                    ).hexdigest()
                     snapshot = PersonaExecutionSnapshot(
                         user_id=str(principal.user_id),
                         tenant_id=str(principal.tenant_id),
@@ -661,6 +701,11 @@ class ChatRuntime:
                         verbosity=str(selected.default_verbosity.value),
                         language_style=str(selected.default_language.value),
                         memory_filter_required=filter_required,
+                        persona_name=persona_name,
+                        definition_updated_at=definition_updated_at,
+                        definition_digest=definition_digest,
+                        declared_purpose=declared_purpose,
+                        declared_specialties=declared_specialties,
                     )
         except Exception as exc:
             logger.warning(
@@ -7953,13 +7998,19 @@ class ChatRuntime:
         ):
             selected_persona_id = snapshot.persona_id
             selected_persona_revision = snapshot.selection_revision
+            selected_persona_definition_digest = snapshot.definition_digest or None
+            selected_persona_definition_updated_at = snapshot.definition_updated_at or None
         else:
             selected_persona_id = None
             selected_persona_revision = None
+            selected_persona_definition_digest = None
+            selected_persona_definition_updated_at = None
 
         return {
             "persona_id": selected_persona_id,
             "persona_selection_revision": selected_persona_revision,
+            "persona_definition_digest": selected_persona_definition_digest,
+            "persona_definition_updated_at": selected_persona_definition_updated_at,
             "correlation_id": ctx.correlation_id,
             "request_id": request_id,
             "response_id": response_id,

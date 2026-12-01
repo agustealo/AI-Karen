@@ -42,6 +42,12 @@ DEBUG_PREFIX_PATTERNS = [
 # Match schemes case-insensitively: browsers accept uppercase HTTPS, so a
 # lowercase-only scanner could miss a second, unauthorized link.
 _HTTP_CITATION = re.compile(r"https?://[^\s)\]>]+", re.IGNORECASE)
+_PLACEHOLDER_CITATION = re.compile(
+    r"\[\s*(?:verified\s+url\s+citation\s+needed|citation\s+needed|"
+    r"(?:verified\s+)?(?:url|source|link|citation)\s+(?:needed|required|missing|placeholder|here)|"
+    r"insert\s+(?:verified\s+)?(?:url|source|link|citation))\s*\]",
+    re.IGNORECASE,
+)
 
 # Narrow, explicit inline quotation followed by a bare parenthesized URL.
 # This is not a general Markdown quotation parser or semantic verifier.
@@ -364,6 +370,9 @@ class ResponseValidator:
         """
         if not text or not text.strip():
             return ValidationResult(valid=False, reason="empty_response")
+
+        if _PLACEHOLDER_CITATION.search(text):
+            return ValidationResult(valid=False, reason="placeholder_citation_detected")
 
         verified_citations: dict[str, None] = {}
         research_assessment_input: ResearchAssessmentInput | None = None

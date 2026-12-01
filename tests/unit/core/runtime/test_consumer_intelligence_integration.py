@@ -309,3 +309,22 @@ class TestOutcomeOrientedCapabilityResolution:
         assert decision.outcome_evidence.no_web_requested is True
         assert decision.outcome_evidence.freshness_required is True
         assert decision.outcome_evidence.execution_required is False
+
+    @pytest.mark.parametrize(
+        "fabricated_reply",
+        [
+            "Kenya's parliament passed a bill today. [Verified URL citation needed]",
+            "Breaking news in Detroit [citation needed]",
+            "According to local reports [URL needed], the event starts at noon.",
+            "Latest update [source placeholder] confirms the schedule.",
+        ],
+    )
+    def test_response_validator_rejects_placeholder_citations(
+        self, fabricated_reply: str,
+    ) -> None:
+        from types import SimpleNamespace
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        result = ResponseValidator().validate(fabricated_reply, SimpleNamespace())
+        assert result.valid is False
+        assert result.reason == "placeholder_citation_detected"

@@ -564,3 +564,75 @@ def test_terminal_receipt_uses_only_frozen_in_scope_persona_selection():
     unavailable = terminal()
     assert unavailable["persona_id"] is None
     assert unavailable["persona_selection_revision"] is None
+    assert unavailable["persona_definition_digest"] is None
+
+
+@pytest.mark.asyncio
+async def test_snapshot_captures_immutable_definition_digest_and_excludes_raw_system_prompt():
+    from datetime import datetime, timezone
+
+    prefs = SimpleNamespace(
+        active_persona_id="troy-design",
+        revision=4,
+        enable_persona_memory_filtering=True,
+        cross_persona_memory_sharing=False,
+    )
+    troy_v1 = SimpleNamespace(
+        id="troy-design",
+        name="Troy",
+        description="Luxury packaging and brand identity collaborator",
+        domain_knowledge=["branding", "typography"],
+        system_prompt="SECRET_RAW_SYSTEM_PROMPT_SHOULD_NOT_LEAK",
+        default_tone=SimpleNamespace(value="professional"),
+        default_verbosity=SimpleNamespace(value="balanced"),
+        default_language=SimpleNamespace(value="en-US"),
+        updated_at=datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc),
+        is_active=True,
+        is_system_persona=False,
+    )
+    troy_v2 = SimpleNamespace(
+        **{**troy_v1.__dict__, "description": "Updated minimalist packaging director"}
+    )
+    svc = SimpleNamespace(
+        get_user_preferences=AsyncMock(return_value=prefs),
+        get_persona=AsyncMock(side_effect=[troy_v1, troy_v2]),
+    )
+    with patch(
+        "ai_karen_engine.services.persona.persona_service.get_persona_service",
+        return_value=svc,
+    ):
+        req1 = _request()
+        snap1 = await ChatRuntime._freeze_persona_snapshot(req1)
+        req2 = _request()
+        snap2 = await ChatRuntime._freeze_persona_snapshot(req2)
+
+    assert snap1.status == "ready"
+    assert snap1.selection_revision == 4
+    assert snap2.selection_revision == 4
+    assert len(snap1.definition_digest) == 64
+    assert len(snap2.definition_digest) == 64
+    # Definition edit changes definition_digest even when selection_revision is unchanged.
+    assert snap1.definition_digest != snap2.definition_digest
+    assert snap1.declared_purpose == "Luxury packaging and brand identity collaborator"
+    assert snap1.declared_specialties == ("branding", "typography")
+    assert snap1.definition_updated_at == "2026-12-01T12:00:00+00:00"
+    assert "SECRET_RAW_SYSTEM_PROMPT" not in repr(snap1)
+
+    runtime = ChatRuntime.__new__(ChatRuntime)
+    decision = SimpleNamespace(
+        intent="general.chat",
+        is_graph_required=False,
+        topology_id="direct",
+        intent_confidence=0.9,
+        risk_level=SimpleNamespace(value="low"),
+        policy_constraints={},
+        reasoning_modes=[],
+    )
+    meta = runtime._build_stream_terminal_metadata(
+        req1, decision, {}, {}, {}, 10.0, "request-1", "response-1",
+    )
+    assert meta["persona_id"] == "troy-design"
+    assert meta["persona_selection_revision"] == 4
+    assert meta["persona_definition_digest"] == snap1.definition_digest
+    assert meta["persona_definition_updated_at"] == "2026-12-01T12:00:00+00:00"
+    assert "SECRET_RAW_SYSTEM_PROMPT" not in str(meta)
