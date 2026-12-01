@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KIQ-A03G.2B / KCON-211 inconsistent formal premise boundary (SOURCE_CANDIDATE)
+
+- After existing categorical fixed-point closure, detect positive/negative membership intersection for a named individual. Return an admitted insufficient-evidence assessment with explicit inconsistent_premises reason and contradictory-evidence uncertainty, no definitive evidence refs; preserve empty-class satisfiability and ordinary consistent counterexamples. Existing ChatRuntime and #1459 reconciliation both map this non-null verdict to insufficient_evidence, not provider fallback. Eleven direct/derived conflict regressions and one empty-class control in existing belief test owner. No prose grammar expansion, new runtime, model, permission, budget or acceptance change. Fresh exact-head CI and review required; no local repository test execution or competency claim. KCON-211 remains open.
+
 ### 2026-12-01 UTC: KIQ-A03G.1 / KCON-211 open-world universal witness (SOURCE_CANDIDATE)
 
 - Existing BeliefEngine categorical closure previously refuted a universal subset from bare disjointness, or bare disjointness from a subset relation, without an existential counterexample. Preserve open-world empty-class semantics: require an observed/derived shared member or negative membership witness for refutation. Add 14 independent positive, negative, missing-witness, transitive and empty-class regressions to the existing belief test owner. No grammar expansion, calibration answer mapping, new authority, provider or policy changes. Existing categorical proof, full quality CI and independent review required; no local execution or semantic qualification claimed. KCON-211 remains open.
