@@ -498,6 +498,11 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-11-30 UTC: KFILE-UPLOAD-U2F2E isolated proof admission
+
+- **SOURCE_CANDIDATE:** admit the existing artifact PostgreSQL workflow on pushes to the exact upload staging branch, retaining path filters, isolated database, existing assertions, read-only repository permission and main/PR triggers. No deployment workflow or runtime activation changed. Beta Provider Wiring Contract passed on prior `ed683842b9e0b4be9220992397a50acb2180e29b`; new head requires fresh proof. Live Storage and signed browser acceptance remain NOT_RUN.
+
+
 ### 2026-11-30 UTC: KFILE-UPLOAD-U2F2D mainline reconciliation
 
 - **SOURCE_CANDIDATE:** reconcile nine missing mainline commits at `a703db4a244eb3204604c0b36fee77dafebd10dd` using exact non-overlapping tree entries and separate ledger/policy hunks. Preserve upload lifecycle and reasoning-mode issuer restrictions. Fresh exact-head CI and live acceptance NOT_RUN; transfer discovery remains unavailable.

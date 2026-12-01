@@ -32,7 +32,7 @@ on:
       - "tests/integration/test_upload_session_rls_postgres.py"
       - ".github/workflows/ckgen-artifact-postgres-proof.yml"
   push:
-    branches: [main]
+    branches: [main, staging/kfile-upload-u2b2-runtime]
     paths:
       - "src/ai_karen_engine/config/artifact_storage.py"
       - "src/ai_karen_engine/services/database/repositories/supabase_artifact_store.py"
