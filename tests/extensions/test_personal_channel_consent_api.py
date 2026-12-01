@@ -1765,7 +1765,8 @@ async def test_telegram_reconciliation_refuses_fabricated_release():
 
 
 @pytest.mark.asyncio
-async def test_telegram_recovery_uses_explicit_runtime_policy_and_never_claims_live():
+@pytest.mark.parametrize("verified", [True, False])
+async def test_telegram_recovery_uses_explicit_runtime_policy_and_never_claims_live(verified):
     host, request = host_context()
     host.repository.get_enabled_connection = AsyncMock(return_value=ChannelConnection(
         connection_id=CONNECTION, tenant_id=TENANT,
@@ -1774,7 +1775,7 @@ async def test_telegram_recovery_uses_explicit_runtime_policy_and_never_claims_l
         revision=2, enabled=True,
     ))
     host.reconcile_uncertain_telegram_webhook = AsyncMock(return_value={
-        "claim_verified": True, "claim_released": False,
+        "claim_verified": verified, "claim_released": False,
         "bot_ownership_released": False, "live_connected": False,
     })
     result = await api.verify_uncertain_telegram_registration(
@@ -1782,7 +1783,7 @@ async def test_telegram_recovery_uses_explicit_runtime_policy_and_never_claims_l
         payload=api.TelegramRecoveryVerificationRequest(expected_revision=2),
         request=request, user=actor(roles=["admin"]),
     )
-    assert result.claim_verified is True
+    assert result.claim_verified is verified
     assert result.claim_released is False
     assert result.bot_ownership_released is False
     assert result.live_connected is False
