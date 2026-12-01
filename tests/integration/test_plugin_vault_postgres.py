@@ -430,6 +430,130 @@ async def test_live_plugin_secret_enrollment_rotation_revoke_and_audit_rollback(
             tenant_a,
         ) == 0
 
+        # KTELEGRAM-V2-02C: verify the actual channel snapshot boundary
+        # with the same restricted role and canonical migrated Vault schema.
+        channel_provider, channel_credential = uuid.uuid4(), uuid.uuid4()
+        await raw.execute(
+            "INSERT INTO public.identity_providers "
+            "(id, tenant_id, provider_id, display_name, provider_type, enabled) "
+            "VALUES ($1, $2, 'telegram-bot', 'Test Telegram', 'api_key', true)",
+            channel_provider, tenant_a,
+        )
+        await raw.execute(
+            "INSERT INTO public.credentials "
+            "(id, tenant_id, name, provider_id, status, credential_type, created_by) "
+            "VALUES ($1, $2, 'Test channel', $3, 'active', 'channel', $4)",
+            channel_credential, tenant_a, channel_provider, owner,
+        )
+        initial_bundle = {
+            "bot_token": "test-only-bot-token",
+            "webhook_secret": "test-only-signing-secret",
+        }
+        for kind, value in initial_bundle.items():
+            await raw.execute(
+                "INSERT INTO public.credential_secrets "
+                "(id, tenant_id, credential_id, secret_type, encrypted_value) "
+                "VALUES ($1, $2, $3, $4, $5)",
+                uuid.uuid4(), tenant_a, channel_credential, kind,
+                encrypt_data(value).decode("ascii"),
+            )
+        snapshot_args = {
+            "tenant_id": tenant_a,
+            "actor_user_id": owner,
+            "installation_id": "telegram-bot",
+            "credential_handle": f"vault://{channel_credential}",
+            "required_secret_types": frozenset(initial_bundle),
+        }
+        original_snapshot = await vault.resolve_channel_credential_snapshot(**snapshot_args)
+        assert dict(original_snapshot.secrets) == initial_bundle
+
+        # Pause the actual read at its audit boundary. NOWAIT probes on
+        # another physical PostgreSQL connection prove both parent locks are
+        # held, without relying on timing or sleep-based assertions.
+        audit_entered, audit_release = asyncio.Event(), asyncio.Event()
+        original_audit = vault._audit
+
+        async def paused_audit(*args, **kwargs):
+            audit_entered.set()
+            await audit_release.wait()
+            await original_audit(*args, **kwargs)
+
+        vault._audit = paused_audit
+        pending = asyncio.create_task(
+            vault.resolve_channel_credential_snapshot(**snapshot_args)
+        )
+        try:
+            await asyncio.wait_for(audit_entered.wait(), timeout=10)
+            assert not pending.done()
+            for table, identity in (
+                ("credentials", channel_credential),
+                ("identity_providers", channel_provider),
+            ):
+                with pytest.raises(asyncpg.LockNotAvailableError):
+                    await raw.fetchval(
+                        f"SELECT id FROM public.{table} WHERE id=$1 FOR UPDATE NOWAIT",
+                        identity,
+                    )
+        finally:
+            audit_release.set()
+            try:
+                locked_snapshot = await asyncio.wait_for(pending, timeout=10)
+            finally:
+                vault._audit = original_audit
+        assert locked_snapshot.version == original_snapshot.version
+        assert dict(locked_snapshot.secrets) == initial_bundle
+
+        # Rotation through the real canonical Vault mutator must change
+        # the observed generation even when the bot token is unchanged.
+        rotated_bundle = {
+            **initial_bundle,
+            "webhook_secret": "test-only-rotated-signing-secret",
+        }
+        result = await vault.rotate_credential(
+            channel_credential,
+            [
+                CredentialSecretCreate(secret_type=kind, encrypted_value=value)
+                for kind, value in rotated_bundle.items()
+            ],
+            tenant_a, owner,
+        )
+        assert result is not None
+        rotated_snapshot = await vault.resolve_channel_credential_snapshot(**snapshot_args)
+        assert rotated_snapshot.version != original_snapshot.version
+        assert dict(rotated_snapshot.secrets) == rotated_bundle
+        assert (
+            await vault.resolve_channel_credential_snapshot(**snapshot_args)
+        ).version == rotated_snapshot.version
+
+        with pytest.raises(PermissionError):
+            await vault.resolve_channel_credential_snapshot(
+                **{**snapshot_args, "tenant_id": tenant_b}
+            )
+        await raw.execute(
+            "UPDATE public.identity_providers SET enabled=false WHERE id=$1",
+            channel_provider,
+        )
+        with pytest.raises(PermissionError):
+            await vault.resolve_channel_credential_snapshot(**snapshot_args)
+        await raw.execute(
+            "UPDATE public.identity_providers SET enabled=true WHERE id=$1",
+            channel_provider,
+        )
+
+        await raw.execute(
+            f'REVOKE INSERT ON public.credential_audit_events FROM "{role}"'
+        )
+        try:
+            with pytest.raises(Exception, match="permission denied"):
+                await vault.resolve_channel_credential_snapshot(**snapshot_args)
+        finally:
+            await raw.execute(
+                f'GRANT INSERT ON public.credential_audit_events TO "{role}"'
+            )
+        assert dict(
+            (await vault.resolve_channel_credential_snapshot(**snapshot_args)).secrets
+        ) == rotated_bundle
+
     finally:
         if engine is not None:
             await engine.dispose()
