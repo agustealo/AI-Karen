@@ -615,3 +615,85 @@ def test_semantic_ranking_metrics_reject_duplicate_cases_and_invalid_oracles():
     outcome.expected_value = ["text.embed", "text.embed"]
     with pytest.raises(ValueError, match="oracle"):
         compute_semantic_ranking_metrics([outcome])
+
+
+def test_semantic_ranking_corpus_is_separate_and_covers_core_ids():
+    from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
+
+    cases = CanonicalEvaluationCorpus.semantic_ranking_cases()
+    assert len(cases) == 16
+    assert len({case.case_id for case in cases}) == len(cases)
+    assert {identifier for case in cases for identifier in case.expected_value} == {
+        identifier.value for identifier in CapabilityId
+    }
+    assert sum(not case.expected_value for case in cases) == 3
+    assert not ({case.case_id for case in cases} & {
+        case.case_id for case in CanonicalEvaluationCorpus.all_cases()
+    })
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "identity", "catalog", "unavailable", "exception", "mutation"])
+async def test_semantic_ranking_runner_is_diagnostic_only(monkeypatch, fault):
+    from types import SimpleNamespace
+
+    from ai_karen_engine.core.ai_runtime import capability_registry
+    from ai_karen_engine.core.ai_runtime.capability_types import (
+        CapabilityDefinition, CapabilityId,
+    )
+    from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
+        BenchmarkResult, SemanticRankingEvaluation,
+    )
+
+    registry = capability_registry.CapabilityRegistry()
+    for identifier in CapabilityId:
+        registry.register(CapabilityDefinition(identifier, identifier.value, "test description"))
+    monkeypatch.setattr(capability_registry, "get_capability_registry", lambda: registry)
+    cases = CanonicalEvaluationCorpus.semantic_ranking_cases()
+    calls = []
+
+    class Analysis:
+        async def analyze(self, text, *, capability_ranking_requested):
+            assert capability_ranking_requested is True
+            calls.append(text)
+            if fault == "exception":
+                raise RuntimeError("simulated analysis failure")
+            candidates = [(identifier.value, 0.5) for identifier in CapabilityId]
+            candidates.sort()
+            if fault == "catalog":
+                candidates.pop()
+            if fault == "mutation":
+                registry.clear()
+            evidence = _ranking_outcome(
+                "projection", [], candidates,
+                encoder_model_id="wrong" if fault == "identity" else "test-encoder",
+                status="unavailable" if fault == "unavailable" else "ranked_advisory",
+            ).prediction.metadata["semantic_candidates"]
+            return SimpleNamespace(semantic_features={"capability_candidates": evidence})
+
+    runner = BenchmarkRunner()
+    if fault == "mutation":
+        with pytest.raises(RuntimeError, match="catalog changed"):
+            await runner.run_semantic_ranking(
+                Analysis(), encoder_model_id="test-encoder", encoder_model_version="test-version",
+            )
+        return
+    result = await runner.run_semantic_ranking(
+        Analysis(), encoder_model_id="test-encoder", encoder_model_version="test-version",
+    )
+    assert isinstance(result, SemanticRankingEvaluation)
+    assert not isinstance(result, BenchmarkResult)
+    assert result.runtime_authorized is False
+    assert result.promotion_eligible is False
+    assert result.revision_immutable is False
+    assert calls == [case.input_text for case in cases]
+    assert result.sample_count == len(cases)
+    assert all(outcome.evaluated_case_sha256 for outcome in result.outcomes)
+    assert result.metrics["ranking_coverage"].value == (1 if fault is None else 0)
+    assert result.metrics["p95_latency_ms"].sample_count == len(cases)
+    assert "brier_score" not in result.metrics
+    assert "ece" not in result.metrics
+    if fault is None:
+        assert all(outcome.prediction.fallback_used for outcome in result.outcomes)
+    else:
+        assert all(outcome.prediction is None for outcome in result.outcomes)
