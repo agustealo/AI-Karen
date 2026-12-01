@@ -12,7 +12,10 @@ const backend = vi.hoisted(() => ({
 }));
 
 vi.mock("@copilotkit/react-core/v2", () => ({
-  CopilotChatAssistantMessage: () => null,
+  CopilotChatToolCallsView: () => null,
+  CopilotChatAssistantMessage: ({ message, toolCallsView: ToolCallsView }: {
+    message: { id: string }; toolCallsView?: React.ComponentType<{ message: { id: string } }>;
+  }) => ToolCallsView ? <ToolCallsView message={message} /> : null,
   CopilotChatUserMessage: () => null,
   useAgent: (options: {agentId: string;runtimeAgentId: string;threadId: string}) => {
     backend.agentOptions.push(options);
@@ -1095,11 +1098,15 @@ describe("CopilotKit canonical conversation hydration", () => {
     act(() => backend.callbacks?.onRunFinalized());
     await waitFor(() => expect(screen.getByRole("region", { name: "Previously verified citations" })).toBeTruthy());
     const links = () => screen.getAllByRole("link").map(link => link.getAttribute("href"));
+    expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show 2 sources" }));
     expect(links()).toEqual(urls);
     expect(backend.fetchConversation).toHaveBeenCalledTimes(2);
     first.unmount();
     render(component());
     await waitFor(() => expect(screen.getByRole("region", { name: "Previously verified citations" })).toBeTruthy());
+    expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show 2 sources" }));
     expect(links()).toEqual(urls);
     expect(backend.fetchConversation).toHaveBeenCalledTimes(3);
   });

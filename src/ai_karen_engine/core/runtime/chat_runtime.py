@@ -6639,9 +6639,10 @@ class ChatRuntime:
             *(generation_meta.get("execution_spans") or []),
         ]
         result["reasoning_generation_mode"] = "model_after_authorized_reasoning"
-        # Ensure the generation provenance is preserved when combining reasoning and generation metadata
-        if "provenance" in generation_meta:
-            result["provenance"] = generation_meta["provenance"]
+        # Only generation may supply a model receipt. A missing receipt
+        # cannot be filled from reasoning activation or preflight metadata.
+        if "provenance" not in generation_meta:
+            result.pop("provenance", None)
         return result
 
     @staticmethod
@@ -6997,7 +6998,7 @@ class ChatRuntime:
                     "reasoning_id", "reasoning_status",
                     "reasoning_model_calls", "reasoning_steps",
                     "verification_strategy_executed",
-                    "execution_spans",
+                    "execution_spans", "provenance",
                 }
             },
         }
@@ -7023,16 +7024,8 @@ class ChatRuntime:
                     for hypothesis in result.hypotheses[:6]
                 ],
             }
-        # Add a basic provenance object for reasoning-only responses
-        from ai_karen_engine.core.runtime.contracts import ResponseProvenance
-        provider_meta["provenance"] = ResponseProvenance(
-            response_source="reasoning",
-            provider="reasoning_executor",
-            model="reasoning",
-            engine="reasoning",
-            correlation_id=request.context.correlation_id,
-            decision_id=plan.policy_decision_id,
-        )
+        # Reasoning-only lineage is recorded above. It does not establish
+        # a provider generation receipt or an observed model identity.
         return text, provider_meta
 
     async def _run_reasoning_stream(
