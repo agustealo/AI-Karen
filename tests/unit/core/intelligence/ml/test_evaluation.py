@@ -518,3 +518,100 @@ async def test_governed_runner_rechecks_candidate_after_execution(tmp_path, monk
             registry=registry,
             actor=SimpleNamespace(tenant_id=tenant, user_id="operator"),
         )
+
+
+def _ranking_outcome(case_id, expected, candidates, **overrides):
+    evidence = {
+        "status": "ranked_advisory",
+        "source": "core_capability_registry",
+        "method": "cosine_similarity",
+        "calibrated": False,
+        "revision_immutable": False,
+        "encoder_model_id": "test-encoder",
+        "encoder_model_version": "test-version",
+        "candidates": [
+            {"capability_id": identifier, "relevance": relevance}
+            for identifier, relevance in candidates
+        ],
+    }
+    evidence.update(overrides)
+    return PredictionOutcome(
+        case_id=case_id,
+        task=PredictionTask.CAPABILITY,
+        prediction=Prediction(
+            task=PredictionTask.CAPABILITY,
+            fallback_used=True,
+            metadata={"semantic_candidates": evidence},
+        ),
+        expected_label="",
+        expected_value=expected,
+    )
+
+
+def test_semantic_ranking_metrics_count_unavailable_in_denominator():
+    from ai_karen_engine.core.intelligence.ml.evaluation.metrics import (
+        compute_semantic_ranking_metrics,
+    )
+
+    outcomes = [
+        _ranking_outcome("first", ["text.summarize"], [
+            ("text.summarize", 0.9), ("text.generate", 0.5),
+        ]),
+        _ranking_outcome("second", ["text.summarize", "text.embed"], [
+            ("text.generate", 0.9), ("text.summarize", 0.8),
+            ("vision.analyze", 0.7), ("text.embed", 0.6),
+        ]),
+        _ranking_outcome("missing", ["text.embed"], [], status="unavailable"),
+        _ranking_outcome("ambiguous", [], [
+            ("text.generate", 0.8), ("text.summarize", 0.8),
+        ]),
+        _ranking_outcome("abstained", [], [], status="unavailable"),
+    ]
+    metrics = compute_semantic_ranking_metrics(outcomes)
+    assert metrics["ranking_top1_accuracy"].value == pytest.approx(1 / 3)
+    assert metrics["ranking_recall_at_3"].value == pytest.approx(0.5)
+    assert metrics["ranking_mean_reciprocal_rank"].value == pytest.approx(0.5)
+    assert metrics["ranking_coverage"].value == pytest.approx(3 / 5)
+    assert metrics["ranking_unavailable_rate"].value == pytest.approx(2 / 5)
+    assert metrics["ranking_ambiguous_ranked_rate"].value == pytest.approx(0.5)
+    assert metrics["ranking_mean_margin"].value == pytest.approx(0.5 / 3)
+    assert metrics["ranking_top1_accuracy"].sample_count == 3
+    assert all(m.metadata["advisory_only"] for m in metrics.values())
+
+
+@pytest.mark.parametrize("candidates,overrides", [
+    ([("text.embed", float("nan"))], {}),
+    ([("text.embed", float("inf"))], {}),
+    ([("text.embed", True)], {}),
+    ([("text.embed", 1.1)], {}),
+    ([("text.embed", 0.8), ("text.embed", 0.7)], {}),
+    ([("text.embed", 0.5), ("text.generate", 0.9)], {}),
+    ([("text.embed", 0.8)], {"calibrated": True}),
+    ([("text.embed", 0.8)], {"encoder_model_id": ""}),
+    ([("text.embed", 0.8)], {"source": "unknown"}),
+])
+def test_semantic_ranking_metrics_reject_invalid_evidence(candidates, overrides):
+    from ai_karen_engine.core.intelligence.ml.evaluation.metrics import (
+        compute_semantic_ranking_metrics,
+    )
+
+    result = compute_semantic_ranking_metrics([
+        _ranking_outcome("invalid", ["text.embed"], candidates, **overrides),
+    ])
+    assert result["ranking_coverage"].value == 0
+    assert result["ranking_unavailable_rate"].value == 1
+    assert result["ranking_top1_accuracy"].value == 0
+    assert result["ranking_top1_accuracy"].sample_count == 1
+
+
+def test_semantic_ranking_metrics_reject_duplicate_cases_and_invalid_oracles():
+    from ai_karen_engine.core.intelligence.ml.evaluation.metrics import (
+        compute_semantic_ranking_metrics,
+    )
+
+    outcome = _ranking_outcome("same", ["text.embed"], [("text.embed", 0.9)])
+    with pytest.raises(ValueError, match="Duplicate"):
+        compute_semantic_ranking_metrics([outcome, outcome])
+    outcome.expected_value = ["text.embed", "text.embed"]
+    with pytest.raises(ValueError, match="oracle"):
+        compute_semantic_ranking_metrics([outcome])
