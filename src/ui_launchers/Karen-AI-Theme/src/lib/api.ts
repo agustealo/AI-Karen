@@ -991,6 +991,14 @@ class ApiClient {
     );
   }
 
+  /** Read-only discovery, fenced to the original authenticated browser session. */
+  async discoverOwnerUploadDestinations(principalScope: ApiPrincipalScope, signal: AbortSignal): Promise<unknown> {
+    if (!this.isBrowser() || !principalScope || !signal) throw new Error('Authenticated browser discovery required');
+    return this.request<unknown>('/api/artifacts/upload/destinations', {
+      method: 'GET', signal,
+    }, false, 'json', principalScope, true, 4096);
+  }
+
   async waitForInboxInvalidation(principalScope: ApiPrincipalScope, signal: AbortSignal): Promise<unknown> {
     if (!this.isBrowser() || !principalScope || !signal) throw new Error('Authenticated browser wait required');
     return this.request<unknown>('/api/communications-center/inbox/wait', {

@@ -498,6 +498,12 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KFILE-UPLOAD-U2F2K.1 scoped frontend discovery
+
+- **HISTORICAL_PROOF:** artifact workflow 46569049860 job 142375278276 at `202df899d545734df7501f1f2449b1248cf29b1d` passed 248 tests, 2 live Storage opt-in skips in 19.23s; nine repaired ASGI cases passed.
+- **SOURCE_CANDIDATE:** reuse existing bounded private API transport (4 KiB response, same origin, no retry/refresh/redirect), host principal/revision/page generation fences, cancellation and 30s client observation deadline. Controlled SharedFileExplorer reports checking, empty, denied, unavailable or validated disabled destination. No picker, write control or transfer execution. Management only, not attachment selection/Content Intelligence. Add existing host suite regressions for malformed evidence, denial, empty, stale principal and selection exclusion. Fresh plugin CI required; signed live acceptance NOT_RUN.
+
+
 ### 2026-12-01 UTC: KFILE-UPLOAD-U2F2J destination fixture repair
 
 - **HISTORICAL_FAILURE:** artifact workflow 46568268817 job 142372647589 at `57ad6dbe3fd8ac5350177c29088093c5f22c3457` reported 9 failed, 239 passed, 2 skipped. Nine direct-call cases failed in Starlette query_params before their assertions because the shared synthetic ASGI scope omitted query_string. Controlled ASGI request test passed. Add the required empty query_string to existing fixture; no production or assertion changes. Fresh exact-head CI required. Consumer integration and live acceptance remain gated.
