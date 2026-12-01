@@ -177,10 +177,12 @@ async def test_prompt_compilation_reuses_selection_without_requery():
         tone="professional", verbosity="balanced", language_style="en-US",
         memory_filter_required=True,
     )
-    decision = SimpleNamespace(
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+
+    decision = ExecutionDecision(
         intent="general_assist",
         memory_recall_required=False, tool_requirements=[],
-        workflow_id=None, workflow_version=None, requires_human_gate=False,
+        workflow_id=None, requires_human_gate=False,
         requires_resumability=False, token_budget=2048,
     )
     assembler = SimpleNamespace(
