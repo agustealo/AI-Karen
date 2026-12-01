@@ -357,3 +357,10 @@ admission. Trusted authentication composition, real human review, source
 exclusivity, atomic claim/revocation fence, expiry policy and real Storage
 integration remain outstanding. The adapter is not wired to public ingress.
 New regression tests are synthetic; exact-head execution pending.
+
+The existing disposable PostgreSQL oracle proof also exercises semantic
+confirmation/withdrawal event schema persistence, exact read-back, three
+distinct actor identifiers, duplicate rejection, forged metadata denial,
+cross-tenant RLS, wrong-user lookup isolation and numeric evidence isolation.
+This uses synthetic acknowledgment metadata, not independent human review
+or actual Storage custody. Fresh execution is pending.

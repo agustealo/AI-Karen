@@ -39,6 +39,7 @@ from ai_karen_engine.core.intelligence.ml.online_learning import MLOutcomeRecord
 from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
 from ai_karen_engine.core.runtime.outcome.contracts import (
     SEMANTIC_CUSTODY_PROPOSAL_SCHEMA, semantic_custody_proposal_id,
+    SEMANTIC_CUSTODY_REVIEW_SCHEMA, semantic_custody_review_id,
 )
 from ai_karen_engine.core.runtime.outcome.store import (
     OutcomeStoreError, PostgresOutcomeStore,
@@ -415,6 +416,84 @@ async def test_real_postgres_exact_oracle_reviewer_receipt_rls_and_replay(tmp_pa
                 "SELECT COUNT(*) FROM public.outcome_records WHERE outcome_id=$1",
                 proposal_id,
             ) == 1
+        numeric = await asyncio.to_thread(
+            store.list_scoped_ml_predictor_outcomes,
+            tenant_a, user_id=subject_a, limit=1,
+        )
+        assert len(numeric) == 1
+        assert numeric[0]["metadata"]["schema_version"] == "ml_predictor_evidence_v1"
+        # Three distinct real database identities, synthetic acknowledgment
+        # metadata only. Authenticated human review and live Storage remain
+        # separate acceptance requirements.
+        semantic_reviewer = str(uuid.uuid4())
+        await raw.execute(
+            "INSERT INTO public.auth_users(user_id, tenant_id) VALUES ($1,$2)",
+            uuid.UUID(semantic_reviewer), uuid.UUID(tenant_a),
+        )
+        from ai_karen_engine.core.intelligence.ml.evaluation.contracts import diagnostic_sha256
+
+        confirmation_id = semantic_custody_review_id(proposal_id, "confirmed")
+        semantic_withdrawal_id = semantic_custody_review_id(proposal_id, "withdrawn")
+        confirmation = {
+            "outcome_id": confirmation_id,
+            "tenant_id": tenant_a,
+            "user_id": subject_a,
+            "source": "intelligence.ml",
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "metadata": {
+                "schema_version": SEMANTIC_CUSTODY_REVIEW_SCHEMA,
+                "phase": "confirmed",
+                "proposal_outcome_id": proposal_id,
+                "proposal_sha256": diagnostic_sha256(proposal),
+                "reviewer_user_id": semantic_reviewer,
+                "evaluator_user_id": reviewer_a,
+                "holdout_sha256": "b" * 64,
+                "confirmation_outcome_id": confirmation_id,
+            },
+        }
+        await store.save_unique_outcome_async(confirmation)
+        with pytest.raises(OutcomeStoreError):
+            await store.save_unique_outcome_async(confirmation)
+        for metadata in (
+            {**confirmation["metadata"], "reviewer_user_id": reviewer_a},
+            {**confirmation["metadata"], "runtime_authorized": True},
+            {**confirmation["metadata"], "confirmation_outcome_id": "foreign"},
+        ):
+            with pytest.raises(OutcomeStoreError):
+                await store.save_unique_outcome_async({
+                    **confirmation, "metadata": metadata,
+                })
+        withdrawal = {
+            **confirmation,
+            "outcome_id": semantic_withdrawal_id,
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "metadata": {**confirmation["metadata"], "phase": "withdrawn"},
+        }
+        await store.save_unique_outcome_async(withdrawal)
+        with pytest.raises(OutcomeStoreError):
+            await store.save_unique_outcome_async(withdrawal)
+        ids = [proposal_id, confirmation_id, semantic_withdrawal_id]
+        persisted = await asyncio.to_thread(
+            store.list_scoped_outcomes_by_ids,
+            tenant_a, user_id=subject_a, source="intelligence.ml", outcome_ids=ids,
+        )
+        assert {row["outcome_id"]: row for row in persisted} == {
+            row["outcome_id"]: row for row in (proposal, confirmation, withdrawal)
+        }
+        for tenant, user in ((tenant_a, reviewer_a), (tenant_b, subject_b)):
+            assert await asyncio.to_thread(
+                store.list_scoped_outcomes_by_ids,
+                tenant, user_id=user, source="intelligence.ml", outcome_ids=ids,
+            ) == []
+        async with raw.transaction():
+            await raw.execute("SET LOCAL ROLE karen_kcm_oracle_ci_reader")
+            await raw.execute(
+                "SELECT set_config('app.current_tenant_id',$1,true)", tenant_b,
+            )
+            assert await raw.fetchval(
+                "SELECT COUNT(*) FROM public.outcome_records WHERE outcome_id=ANY($1::text[])",
+                ids,
+            ) == 0
         numeric = await asyncio.to_thread(
             store.list_scoped_ml_predictor_outcomes,
             tenant_a, user_id=subject_a, limit=1,
