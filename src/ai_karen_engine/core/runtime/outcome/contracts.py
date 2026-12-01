@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -223,3 +225,21 @@ def project_governed_tool_receipt(event: dict[str, Any]) -> dict[str, Any]:
         "execution_scope": "tool_runtime_acknowledgment",
         "independently_verified": False,
     }
+
+
+SEMANTIC_CUSTODY_PROPOSAL_SCHEMA = "semantic_custody_proposal_v1"
+
+
+def semantic_custody_proposal_id(
+    tenant_id: str, custodian_user_id: str, holdout_sha256: str,
+) -> str:
+    """One proposal per exact holdout commitment in a custodian's scope.
+
+    Deliberately excludes plan/evaluator identity to deny retargeting that
+    exact holdout within this scope. Not a global non-exposure guarantee.
+    """
+    canonical = json.dumps(
+        [SEMANTIC_CUSTODY_PROPOSAL_SCHEMA, tenant_id, custodian_user_id, holdout_sha256],
+        separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    return "semantic_custody_proposal_" + hashlib.sha256(canonical).hexdigest()

@@ -7,6 +7,7 @@ Host callers must provide principals from the trusted authentication boundary.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -17,7 +18,9 @@ from uuid import UUID
 from ai_karen_engine.core.intelligence.ml.contracts import PredictionTask
 from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     EvaluationCase,
+    SemanticCalibrationFreeze,
     SemanticCorpusArtifactRef,
+    SemanticCustodyProposal,
     SemanticCustodyObservation,
     SemanticQualificationPlan,
 )
@@ -25,6 +28,13 @@ from ai_karen_engine.core.intelligence.ml.evaluation.corpus import (
     CanonicalEvaluationCorpus,
     validate_known_semantic_development,
     validate_semantic_holdout_structure,
+)
+from ai_karen_engine.core.runtime.outcome.contracts import (
+    SEMANTIC_CUSTODY_PROPOSAL_SCHEMA,
+    semantic_custody_proposal_id,
+)
+from ai_karen_engine.core.runtime.outcome.store import (
+    OutcomeStore, OutcomeStoreError, PostgresOutcomeStore, get_outcome_store,
 )
 from ai_karen_engine.platform.security.principal import AuthenticatedPrincipal
 from ai_karen_engine.services.database.repositories.artifact_store import (
@@ -217,4 +227,112 @@ async def inspect_semantic_corpus_custody(
         evaluator_user_id=evaluator_identity[1], plan_sha256=expected_plan_sha256,
         development_artifacts=development_artifacts, holdout_artifacts=holdout_artifacts,
         corpus_integrity=integrity, observed_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+async def register_semantic_custody_proposal(
+    *,
+    store: ArtifactStore,
+    custodian: AuthenticatedPrincipal,
+    evaluator: AuthenticatedPrincipal,
+    plan: SemanticQualificationPlan,
+    frozen: SemanticCalibrationFreeze,
+    expected_plan_sha256: str,
+    development_artifacts: tuple[SemanticCorpusArtifactRef, ...],
+    holdout_artifacts: tuple[SemanticCorpusArtifactRef, ...],
+    outcome_store: OutcomeStore | None = None,
+) -> SemanticCustodyProposal:
+    """Append a non-authorizing proposal from freshly resolved corpus bytes.
+
+    Never consume a caller-supplied observation as evidence. The host must
+    authenticate both actors; this is not an external endpoint. The strict
+    append is the historical recording point, not a source lock or approval.
+    A lost response or expired actor after commit cannot erase the proposal.
+    """
+    custodian_identity, evaluator_identity = _authority(custodian), _authority(evaluator)
+    if (
+        not isinstance(plan, SemanticQualificationPlan)
+        or not isinstance(frozen, SemanticCalibrationFreeze)
+        or plan.sha256() != expected_plan_sha256
+        or frozen.sha256() != plan.calibration_freeze_sha256
+    ):
+        raise ValueError("Semantic custody calibration or plan commitment mismatch")
+    try:
+        frozen_at = datetime.fromisoformat(frozen.frozen_at)
+        plan_at = datetime.fromisoformat(plan.frozen_at)
+        if (
+            frozen_at.utcoffset() is None or plan_at.utcoffset() is None
+            or not frozen_at <= plan_at <= datetime.now(timezone.utc)
+        ):
+            raise ValueError("chronology")
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Invalid semantic custody plan chronology") from exc
+
+    observation = await inspect_semantic_corpus_custody(
+        store=store, custodian=custodian, evaluator=evaluator, plan=plan,
+        expected_plan_sha256=expected_plan_sha256,
+        development_artifacts=development_artifacts, holdout_artifacts=holdout_artifacts,
+    )
+    if (
+        _authority(custodian) != custodian_identity
+        or _authority(evaluator) != evaluator_identity
+    ):
+        raise PermissionError("Semantic custody proposal actor authority changed")
+    if (
+        plan.sha256() != expected_plan_sha256
+        or frozen.sha256() != plan.calibration_freeze_sha256
+    ):
+        raise ValueError("Semantic custody proposal commitment changed")
+
+    identifier = semantic_custody_proposal_id(
+        observation.tenant_id, observation.custodian_user_id,
+        observation.corpus_integrity.holdout_sha256,
+    )
+    recorded_at = datetime.now(timezone.utc).isoformat()
+    metadata = {
+        "schema_version": SEMANTIC_CUSTODY_PROPOSAL_SCHEMA,
+        "evaluator_user_id": observation.evaluator_user_id,
+        "plan_sha256": expected_plan_sha256,
+        "calibration_freeze_sha256": plan.calibration_freeze_sha256,
+        "development_sha256": observation.corpus_integrity.development_sha256,
+        "holdout_sha256": observation.corpus_integrity.holdout_sha256,
+        "source_snapshot_sha256": observation.source_sha256(),
+        "observed_at": observation.observed_at,
+    }
+    payload = {
+        "outcome_id": identifier,
+        "tenant_id": observation.tenant_id,
+        "user_id": observation.custodian_user_id,
+        "source": "intelligence.ml",
+        "recorded_at": recorded_at,
+        "metadata": metadata,
+    }
+    ledger = outcome_store if outcome_store is not None else get_outcome_store()
+    PostgresOutcomeStore._validated_identity(payload)
+    await ledger.save_unique_outcome_async(payload)
+    rows = await asyncio.to_thread(
+        ledger.list_scoped_outcomes_by_ids,
+        observation.tenant_id, user_id=observation.custodian_user_id,
+        source="intelligence.ml", outcome_ids=[identifier],
+    )
+    # Do not return any favorable evidence after scope or identity changes.
+    if (
+        _authority(custodian) != custodian_identity
+        or _authority(evaluator) != evaluator_identity
+    ):
+        raise PermissionError("Semantic custody proposal actor authority changed")
+    if not isinstance(rows, list) or len(rows) != 1 or rows[0] != payload:
+        raise OutcomeStoreError("Semantic custody proposal read-back mismatch")
+    PostgresOutcomeStore._validated_identity(rows[0])
+    return SemanticCustodyProposal(
+        outcome_id=identifier,
+        tenant_id=observation.tenant_id,
+        custodian_user_id=observation.custodian_user_id,
+        evaluator_user_id=observation.evaluator_user_id,
+        plan_sha256=expected_plan_sha256,
+        calibration_freeze_sha256=plan.calibration_freeze_sha256,
+        development_sha256=observation.corpus_integrity.development_sha256,
+        holdout_sha256=observation.corpus_integrity.holdout_sha256,
+        source_snapshot_sha256=observation.source_sha256(),
+        recorded_at=recorded_at,
     )

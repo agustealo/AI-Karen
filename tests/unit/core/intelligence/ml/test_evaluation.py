@@ -1285,3 +1285,133 @@ def test_semantic_custody_shards_reject_duplicate_keys_and_wrong_partition():
     ):
         with pytest.raises(ValueError, match="Invalid semantic corpus shard"):
             _parse_shard(body, "holdout")
+
+
+@pytest.mark.asyncio
+async def test_semantic_custody_proposal_binds_live_sources_and_denies_retargeting():
+    import hashlib
+    import json
+    from dataclasses import asdict, replace
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
+    from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
+        SemanticCorpusArtifactRef, SemanticRankingEvaluation, evaluation_case_sha256,
+    )
+    from ai_karen_engine.core.intelligence.ml.evaluation.corpus import semantic_grouped_cohort_sha256
+    from ai_karen_engine.core.intelligence.ml.evaluation.semantic_custody import register_semantic_custody_proposal
+    from ai_karen_engine.core.runtime.outcome.store import InMemoryOutcomeStore, OutcomeStoreError, PostgresOutcomeStore
+    from ai_karen_engine.platform.security.principal import AuthenticatedPrincipal
+    from ai_karen_engine.services.database.repositories.artifact_store import VerifiedArtifactText
+    from ai_karen_engine.services.database.repositories.base import RepositoryResult
+
+    tenant, owner, evaluator_id = (str(uuid4()) for _ in range(3))
+    custodian = AuthenticatedPrincipal(owner, tenant, session_id="custodian")
+    evaluator = AuthenticatedPrincipal(evaluator_id, tenant, session_id="evaluator")
+    development = [
+        replace(case, evaluation_group_id="development")
+        for partition in ("baseline", "calibration", "evaluation")
+        for case in CanonicalEvaluationCorpus.semantic_ranking_partition(partition)
+    ]
+    holdout = [replace(
+        development[0], case_id="proposal-holdout", input_text="PRIVATE PROPOSAL FIXTURE",
+        dataset_version="proposal-holdout-v1", evaluation_group_id="holdout",
+    )]
+    calibration = CanonicalEvaluationCorpus.semantic_ranking_partition("calibration")
+    outcomes = []
+    for case in calibration:
+        outcome = _ranking_outcome(case.case_id, case.expected_value, [
+            (identifier, 0.5) for identifier in sorted(item.value for item in CapabilityId)
+        ])
+        outcome.evaluated_case_sha256 = evaluation_case_sha256(case)
+        outcomes.append(outcome)
+    now = datetime.now(timezone.utc)
+    runner = BenchmarkRunner()
+    frozen = runner.freeze_semantic_calibration(SemanticRankingEvaluation(
+        dataset_version=calibration[0].dataset_version,
+        encoder_model_id="test-encoder", encoder_model_version="test-version",
+        sample_count=len(calibration), metrics={}, outcomes=tuple(outcomes),
+        evaluation_run_id="calibration", evaluation_started_at=now,
+        evaluation_finished_at=now, catalog_sha256="a" * 64,
+    ), artifact_sha256="b" * 64, config_sha256="c" * 64, source_revision="d" * 40)
+    plan = runner.freeze_semantic_qualification_plan(
+        frozen, expected_freeze_sha256=frozen.sha256(),
+        development_sha256=semantic_grouped_cohort_sha256(development),
+        holdout_sha256=semantic_grouped_cohort_sha256(holdout),
+        criteria=_qualification_criteria(),
+    )
+    rows = {}
+    def artifact(cases, partition):
+        body = json.dumps({
+            "schema_version": "semantic_corpus_shard_v1", "partition": partition,
+            "cases": [asdict(case) for case in cases],
+        })
+        ref = SemanticCorpusArtifactRef(str(uuid4()), hashlib.sha256(body.encode()).hexdigest())
+        rows[ref.artifact_id] = VerifiedArtifactText(
+            artifact_id=ref.artifact_id, tenant_id=tenant, user_id=owner,
+            filename="corpus.txt", mime_type="text/plain", sha256=ref.sha256, text=body,
+        )
+        return ref
+
+    dev_ref, hold_ref = artifact(development, "development"), artifact(holdout, "holdout")
+
+    class ArtifactReader:
+        async def read_owner_active_text_bounded(self, artifact_id, tenant_id, user_id, **kwargs):
+            assert (tenant_id, user_id) == (tenant, owner)
+            row = rows.get(artifact_id)
+            return RepositoryResult(success=row is not None, data=row)
+
+    ledger = InMemoryOutcomeStore()
+    async def register(selected_plan=plan, **overrides):
+        return await register_semantic_custody_proposal(**({
+            "store": ArtifactReader(), "custodian": custodian, "evaluator": evaluator,
+            "plan": selected_plan, "frozen": frozen,
+            "expected_plan_sha256": selected_plan.sha256(),
+            "development_artifacts": (dev_ref,), "holdout_artifacts": (hold_ref,),
+            "outcome_store": ledger,
+        } | overrides))
+
+    proposal = await register()
+    assert not proposal.reviewer_confirmed
+    assert not proposal.independent_evaluation_admitted
+    assert not proposal.runtime_authorized
+    assert not proposal.promotion_eligible
+    records = ledger.list_scoped_outcomes_by_ids(
+        tenant, user_id=owner, outcome_ids=[proposal.outcome_id], source="intelligence.ml",
+    )
+    assert len(records) == 1
+    PostgresOutcomeStore._validated_identity(records[0])
+    assert "PRIVATE PROPOSAL FIXTURE" not in repr(records)
+    assert records[0]["metadata"]["source_snapshot_sha256"] == proposal.source_snapshot_sha256
+    assert not ledger.list_scoped_outcomes_by_ids(
+        tenant, user_id=evaluator_id, outcome_ids=[proposal.outcome_id], source="intelligence.ml",
+    )
+    with pytest.raises(OutcomeStoreError):
+        await register()
+    # New criteria cannot mint a second proposal for the exact same holdout.
+    changed = replace(plan, criteria=replace(plan.criteria, minimum_groups=3))
+    with pytest.raises(OutcomeStoreError):
+        await register(changed)
+    with pytest.raises(ValueError, match="commitment"):
+        await register(frozen=replace(frozen, source_revision="e" * 40))
+    for mutation in (
+        {"reviewer_confirmed": True},
+        {"runtime_authorized": True},
+        {"evaluator_user_id": owner},
+    ):
+        with pytest.raises(OutcomeStoreError):
+            PostgresOutcomeStore._validated_identity({
+                **records[0], "metadata": {**records[0]["metadata"], **mutation},
+            })
+    with pytest.raises(OutcomeStoreError):
+        PostgresOutcomeStore._validated_identity({**records[0], "outcome_id": "foreign"})
+
+    class LostWriteStore(InMemoryOutcomeStore):
+        async def save_unique_outcome_async(self, payload):
+            pass
+
+    with pytest.raises(OutcomeStoreError, match="read-back"):
+        await register(outcome_store=LostWriteStore())
+    del rows[hold_ref.artifact_id]
+    with pytest.raises(ValueError, match="unavailable"):
+        await register(outcome_store=InMemoryOutcomeStore())

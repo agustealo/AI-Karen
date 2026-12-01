@@ -298,3 +298,28 @@ prerequisites. Existing owner artifact APIs are not a sealed-vault access
 policy. No new public ingress or executor wired; actual PostgreSQL/Storage
 integration and new exact-head CI still required. Tests use synthetic scoped
 artifact readbacks only.
+
+
+## KOSA-01B.2A.2D.4F: Durable non-authorizing custody proposal
+
+The canonical OutcomeStore now admits a narrow redacted
+semantic_custody_proposal_v1 envelope, with strict UUID actor scope,
+deterministic tenant/custodian/exact holdout identity, SHA-256 commitments,
+and chronological timestamps. No authority booleans or arbitrary payload
+fields are accepted. The adapter checks the existing calibration freeze and
+plan, resolves live custodian artifacts again rather than trusting supplied
+observations, rechecks principals, appends uniquely and verifies exact scoped
+read-back. Stable source commitment excludes the observation time and binds
+ordered artifact references plus structural inventory evidence. No raw cases
+or reviewer labels are persisted. Repeated or retargeted exact holdout within
+the same custodian scope conflicts; this is not global non-exposure proof.
+
+The only record is a historical proposal, not reviewer approval, execution
+claim or proof of external preregistration time. A committed proposal can
+remain after an uncertain response/expired session; it cannot be consumed as
+approval. Multi-artifact snapshots remain non-atomic. No new table, registry,
+API, provider execution or activation. Actual independent author/reviewer
+verification, confirmation/withdrawal and atomic claim are not implemented.
+Synthetic unit tests verify redaction, scoped readback, strict store schema,
+replay/retargeting, missing source and lost write. Real PostgreSQL and Storage
+integration for this schema and fresh exact-head CI remain required.

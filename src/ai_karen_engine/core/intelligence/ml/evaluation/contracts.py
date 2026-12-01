@@ -409,3 +409,29 @@ class SemanticCustodyObservation:
 
     def sha256(self) -> str:
         return diagnostic_sha256(asdict(self))
+
+    def source_sha256(self) -> str:
+        """Stable source commitment, excluding the observation clock."""
+        payload = asdict(self)
+        del payload["observed_at"]
+        return diagnostic_sha256(payload)
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticCustodyProposal:
+    """Read-back of a historical, non-authorizing preregistration proposal."""
+
+    outcome_id: str
+    tenant_id: str
+    custodian_user_id: str
+    evaluator_user_id: str
+    plan_sha256: str
+    calibration_freeze_sha256: str
+    development_sha256: str
+    holdout_sha256: str
+    source_snapshot_sha256: str
+    recorded_at: str
+    reviewer_confirmed: bool = field(default=False, init=False)
+    independent_evaluation_admitted: bool = field(default=False, init=False)
+    runtime_authorized: bool = field(default=False, init=False)
+    promotion_eligible: bool = field(default=False, init=False)

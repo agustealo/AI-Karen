@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import Any
@@ -13,6 +14,8 @@ from sqlalchemy import text
 from ai_karen_engine.core.runtime.outcome.contracts import (
     SpecialistParticipationPhase,
     SpecialistParticipationReceipt,
+    SEMANTIC_CUSTODY_PROPOSAL_SCHEMA,
+    semantic_custody_proposal_id,
 )
 
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope, transaction_scope
@@ -694,6 +697,58 @@ class PostgresOutcomeStore(OutcomeStore):
             raise OutcomeStoreError("Specialist participation identity or encoding mismatch")
 
     @staticmethod
+    def _validate_semantic_custody_proposal(
+        payload: dict[str, Any], metadata: dict[str, Any],
+    ) -> None:
+        """Accept only the redacted historical proposal; no approval fields."""
+        required = {
+            "schema_version", "evaluator_user_id", "plan_sha256",
+            "calibration_freeze_sha256", "development_sha256", "holdout_sha256",
+            "source_snapshot_sha256", "observed_at",
+        }
+        if (
+            set(payload) != {
+                "outcome_id", "tenant_id", "user_id", "source", "recorded_at", "metadata",
+            }
+            or set(metadata) != required
+            or metadata.get("schema_version") != SEMANTIC_CUSTODY_PROPOSAL_SCHEMA
+            or any(
+                not isinstance(metadata.get(key), str)
+                or re.fullmatch(r"[0-9a-f]{64}", metadata[key]) is None
+                for key in (
+                    "plan_sha256", "calibration_freeze_sha256", "development_sha256",
+                    "holdout_sha256", "source_snapshot_sha256",
+                )
+            )
+            or metadata["development_sha256"] == metadata["holdout_sha256"]
+        ):
+            raise OutcomeStoreError("Malformed semantic custody proposal")
+        try:
+            tenant, owner, evaluator = (
+                payload["tenant_id"], payload["user_id"], metadata["evaluator_user_id"],
+            )
+            if any(
+                not isinstance(value, str) or str(UUID(value)) != value or UUID(value).int == 0
+                for value in (tenant, owner, evaluator)
+            ) or owner == evaluator:
+                raise ValueError("scope")
+            if (
+                payload["outcome_id"] != semantic_custody_proposal_id(
+                    tenant, owner, metadata["holdout_sha256"],
+                )
+            ):
+                raise ValueError("identity")
+            observed = datetime.fromisoformat(metadata["observed_at"])
+            recorded = datetime.fromisoformat(payload["recorded_at"])
+            if (
+                observed.utcoffset() is None or recorded.utcoffset() is None
+                or not observed <= recorded <= datetime.now(timezone.utc)
+            ):
+                raise ValueError("chronology")
+        except (TypeError, ValueError, AttributeError, OverflowError) as exc:
+            raise OutcomeStoreError("Invalid semantic custody proposal identity or time") from exc
+
+    @staticmethod
     def _validated_identity(payload: dict[str, Any]) -> tuple[str, str]:
         tenant_id = PostgresOutcomeStore._require_tenant(payload.get("tenant_id"))
         source = str(payload.get("source") or "").strip()
@@ -705,6 +760,12 @@ class PostgresOutcomeStore(OutcomeStore):
             PostgresOutcomeStore._validate_specialist_participation(payload)
         if source == "intelligence.ml":
             metadata = payload.get("metadata")
+            if (
+                isinstance(metadata, dict)
+                and metadata.get("schema_version") == SEMANTIC_CUSTODY_PROPOSAL_SCHEMA
+            ):
+                PostgresOutcomeStore._validate_semantic_custody_proposal(payload, metadata)
+                return tenant_id, source
             if (
                 isinstance(metadata, dict)
                 and metadata.get("schema_version") == "ml_verification_review_v1"
