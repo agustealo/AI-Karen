@@ -1361,6 +1361,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                         features = get_runtime_settings().features
                         hooks.setattr(features, "enable_ag_ui_bridge", True)
                         hooks.setattr(features, "enable_ag_ui_durable_runs", True)
+                        hooks.setattr(features, "enable_ag_ui_attachment_submission", False)
                         hooks.setattr(features, "enable_ag_ui_event_journal", False)
 
                         from ai_karen_engine.core.runtime.chat_runtime_contract import (
@@ -1530,8 +1531,16 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                             # Denials must happen before runtime or durable admission.
                             anonymous = await client.post("/api/chat/ag-ui", json=payload)
                             assert anonymous.status_code == 401
+                            disabled = await client.post("/api/chat/ag-ui", headers=owner_headers, json=payload)
+                            assert disabled.status_code == 404
+                            assert disabled.json()["detail"] == "AG-UI attachment submission unavailable"
+                            assert await count_runs(run_id) == 0
+                            assert calls == [] and request is None
+                            # Explicitly opt into the existing rollout contract for this proof only.
+                            hooks.setattr(features, "enable_ag_ui_attachment_submission", True)
                             foreign = await client.post("/api/chat/ag-ui", headers=foreign_headers, json=payload)
                             assert foreign.status_code == 404
+                            assert foreign.json()["detail"] == "Conversation is unavailable"
                             assert await count_runs(run_id) == 0
                             assert calls == [] and request is None
                             invocation = asyncio.create_task(collect_wire())

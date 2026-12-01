@@ -234,3 +234,136 @@ async def test_reserved_writer_freezes_payload_before_claim(monkeypatch):
     assert bucket.objects == {f"{tenant}/{session_id}/content": b"first\nsecond"}
     assert result.data.metadata == {"generation": {"version": 1}}
     assert result.data.tenant_id == tenant
+
+
+@pytest.mark.asyncio
+async def test_reserved_writer_rechecks_host_after_spending_claim(monkeypatch):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from ai_karen_engine.services.database.repositories import supabase_artifact_store as module
+
+    tenant, owner, session_id, token = (str(uuid4()) for _ in range(4))
+    store, bucket = make_store(Session())
+    ledger = SimpleNamespace(
+        consume_write_claim=AsyncMock(return_value=SimpleNamespace(state="reconcile_required")),
+        reconcile_verified_text=AsyncMock(),
+    )
+    monkeypatch.setattr(module, "UploadSessionRepository", lambda factory: ledger)
+
+    async def revoked():
+        ledger.consume_write_claim.assert_awaited_once()
+        assert not bucket.uploads
+        raise PermissionError("session revoked")
+
+    upload = ArtifactUploadRequest(
+        tenant_id=tenant, user_id=owner, filename="generated.txt",
+        content_type="text/plain", data=b"verified",
+    )
+    with pytest.raises(PermissionError):
+        await store.upload_reserved_text(
+            upload, session_id=session_id, lease_token=token, before_write=revoked,
+        )
+    assert not bucket.uploads
+    ledger.reconcile_verified_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata,expected", [
+    ({"id": "artifacts", "public": False}, True),
+    ({"id": "artifacts", "public": True}, False),
+    ({"id": "different", "public": False}, False),
+    ({"id": "artifacts"}, False),
+    (None, False),
+])
+async def test_reserved_storage_readiness_observes_private_bucket_without_writes(metadata, expected):
+    from unittest.mock import Mock
+
+    store, bucket = make_store(Session())
+    store._storage.url = "https://storage.example.test"
+    bucket.create_signed_url = Mock()
+    store._storage.storage.get_bucket = Mock(return_value=metadata)
+    assert await store.reserved_text_storage_ready() is expected
+    store._storage.storage.get_bucket.assert_called_once_with("artifacts")
+    bucket.create_signed_url.assert_not_called()
+    assert bucket.uploads == []
+    assert bucket.removals == []
+
+
+@pytest.mark.asyncio
+async def test_reserved_storage_readiness_denies_insecure_origin_and_remote_failure():
+    from unittest.mock import Mock
+
+    store, bucket = make_store(Session())
+    store._storage.url = "http://storage.example.test"
+    bucket.create_signed_url = Mock()
+    store._storage.storage.get_bucket = Mock(side_effect=RuntimeError("private credential"))
+    assert await store.reserved_text_storage_ready() is False
+    store._storage.storage.get_bucket.assert_not_called()
+    store._storage.url = "https://storage.example.test"
+    assert await store.reserved_text_storage_ready() is False
+    store._storage.storage.get_bucket.assert_called_once_with("artifacts")
+    assert bucket.uploads == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_readiness_worker_retains_slot_until_real_sdk_exit(monkeypatch, cancel):
+    import asyncio
+    import threading
+    from unittest.mock import Mock
+    from ai_karen_engine.services.database.repositories import supabase_artifact_store as module
+
+    first, bucket = make_store(Session())
+    second, other_bucket = make_store(Session())
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocked(name):
+        started.set()
+        if not release.wait(10):
+            raise RuntimeError("test worker not released")
+        return {"id": "artifacts", "public": False}
+
+    for store, b in ((first, bucket), (second, other_bucket)):
+        store._storage.url = "https://storage.example.test"
+        b.create_signed_url = Mock()
+    first._storage.storage.get_bucket = Mock(side_effect=blocked)
+    second._storage.storage.get_bucket = Mock(return_value={"id": "artifacts", "public": False})
+    monkeypatch.setenv("KAREN_ARTIFACT_SIGNED_RANGE_DEADLINE_SECONDS", "1")
+    task = asyncio.create_task(first.reserved_text_storage_ready())
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert await task is False
+        assert await second.reserved_text_storage_ready() is False
+        second._storage.storage.get_bucket.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        async with asyncio.timeout(5):
+            while module._RESERVED_READINESS_SLOT.locked():
+                await asyncio.sleep(0.01)
+
+    assert await second.reserved_text_storage_ready() is True
+    second._storage.storage.get_bucket.assert_called_once_with("artifacts")
+    assert bucket.uploads == other_bucket.uploads == []
+
+
+@pytest.mark.asyncio
+async def test_readiness_discards_replaced_platform_client():
+    from unittest.mock import Mock
+
+    store, bucket = make_store(Session())
+    store._storage.url = "https://storage.example.test"
+    bucket.create_signed_url = Mock()
+
+    def replaced(name):
+        store._storage.storage = object()
+        return {"id": "artifacts", "public": False}
+
+    store._storage.storage.get_bucket = Mock(side_effect=replaced)
+    assert await store.reserved_text_storage_ready() is False

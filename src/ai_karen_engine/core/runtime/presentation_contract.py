@@ -72,7 +72,9 @@ PRESENTATION_COMPONENT_TYPES = frozenset({
     "chart.bar", "code.artifact", "document.artifact",
 })
 CARD_TEMPLATE_COMPONENT_TYPES = frozenset(
-    PRESENTATION_COMPONENT_TYPES - {"surface.composition", "code.artifact", "document.artifact"}
+    PRESENTATION_COMPONENT_TYPES - {
+        "surface.composition", "code.artifact", "document.artifact", "time.stopwatch",
+    }
 )
 
 

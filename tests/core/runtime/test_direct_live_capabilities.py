@@ -1705,10 +1705,12 @@ async def test_prompt_assembly_includes_authorized_typed_clarification_without_m
             assembler = PromptAssembler(PromptRegistry())
             return await assembler.assemble_prompt(assembly_request)
 
-    decision = SimpleNamespace(
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+
+    decision = ExecutionDecision(
         intent="general_assist",
         memory_recall_required=False, tool_requirements=[],
-        workflow_id=None, workflow_version=None, requires_human_gate=False,
+        workflow_id=None, requires_human_gate=False,
         requires_resumability=False, token_budget=4096,
     )
     with patch("ai_karen_engine.core.runtime.prompt.get_prompt_runtime_service",
