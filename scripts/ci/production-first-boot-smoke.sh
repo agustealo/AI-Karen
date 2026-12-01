@@ -216,6 +216,9 @@ start_api() {
       echo "timed out waiting for production API liveness" >&2
       fail_with_api_logs
     fi
+    if (( attempt % 25 == 0 )); then
+      echo "[smoke] api boot progress: attempt ${attempt}/${LIVENESS_ATTEMPTS} last: $(docker logs --tail 1 "${API_CONTAINER}" 2>&1 | tail -c 200)"
+    fi
     sleep 2
   done
 
