@@ -240,16 +240,30 @@ def semantic_calibration_summary(
 
     def report(rows: list[tuple[str, str, int, bool]]) -> dict[str, Any]:
         counts = {label: 0 for label in ("supported", "contradicted", "insufficient_evidence")}
-        seen = set()
+        occurrences: dict[str, int] = {}
+        for case_id, _, _, _ in rows:
+            occurrences[case_id] = occurrences.get(case_id, 0) + 1
         for case_id, label, calls, exhausted in rows:
             if (
-                case_id in expected and case_id not in seen
+                case_id in expected and occurrences[case_id] == 1
                 and label == expected[case_id]
                 and type(calls) is int and calls == 1 and exhausted is False
             ):
                 counts[label] += 1
-            seen.add(case_id)
-        return {"correct": sum(counts.values()), "correct_by_label": counts, "observed": len(rows)}
+        # Report exact coverage independently of label correctness. A duplicate
+        # cannot earn credit even if its first observation was correct.
+        missing = sum(case_id not in occurrences for case_id in expected)
+        duplicates = sum(count - 1 for count in occurrences.values())
+        unknown = sum(count for case_id, count in occurrences.items() if case_id not in expected)
+        return {
+            "correct": sum(counts.values()),
+            "correct_by_label": counts,
+            "observed": len(rows),
+            "missing_cases": missing,
+            "duplicate_observations": duplicates,
+            "unknown_observations": unknown,
+            "exact_coverage": missing == duplicates == unknown == 0,
+        }
 
     return {
         "version": SEMANTIC_CALIBRATION_VERSION,
