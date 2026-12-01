@@ -252,3 +252,49 @@ def test_scoped_history_filters_before_limit():
     assert store.list_scoped_model_operational_outcomes(
         TENANT, user_id=USER, task_type="research", limit=1,
     ) == [genuine]
+
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_model_manager_rejects_ineligible_baseline_independent_of_learning(
+    monkeypatch, enabled, adaptive,
+):
+    from ai_karen_engine.config import learning
+    from ai_karen_engine.core.model_runtime.model_manager import ModelManager
+    from ai_karen_engine.core.model_runtime.provider_contracts import ProviderNotAvailable
+
+    monkeypatch.setattr(
+        learning, "get_learning_settings",
+        lambda: SimpleNamespace(
+            model_routing_signals_enabled=enabled,
+            model_routing_adaptive_enabled=adaptive,
+            model_routing_min_samples=8,
+            model_routing_max_failure_rate=0.4,
+            model_routing_min_reliability_gain=0.2,
+        ),
+    )
+    # Selection requires no provider initialization or transport.
+    manager = object.__new__(ModelManager)
+    with pytest.raises(ProviderNotAvailable, match="Baseline outside registered model inventory"):
+        manager.choose_tool_model_from_learning(
+            provider_id="ollama-local", baseline_model="ghost",
+            eligible_models=["model-a"], tenant_id=TENANT, user_id=USER,
+            task_type="research", signals=None,
+        )
+
+
+def test_model_manager_preserves_eligible_baseline_when_learning_disabled(monkeypatch):
+    from ai_karen_engine.config import learning
+    from ai_karen_engine.core.model_runtime.model_manager import ModelManager
+
+    monkeypatch.setattr(
+        learning, "get_learning_settings",
+        lambda: SimpleNamespace(model_routing_signals_enabled=False),
+    )
+    manager = object.__new__(ModelManager)
+    assert manager.choose_tool_model_from_learning(
+        provider_id="ollama-local", baseline_model="model-a",
+        eligible_models=["model-a"], tenant_id=TENANT, user_id=USER,
+        task_type="research", signals=None,
+    ) == ("model-a", "baseline_learning_disabled")

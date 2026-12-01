@@ -497,3 +497,80 @@ def test_strict_inventory_never_uses_static_ids_or_ambient_key(monkeypatch, stat
         assert provider_execution.discover_openai_compatible_model_ids(
             "https://api.example.invalid/v1", api_key=key,
         ) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_id", ["lmstudio-desktop", "ollama-local"])
+async def test_structured_text_transport_propagates_schema_without_changing_plain_chat(monkeypatch, provider_id):
+    import json
+
+    from ai_karen_engine.core.model_runtime import provider_execution
+
+    schema = {
+        "type": "object",
+        "properties": {"label": {"type": "string", "enum": ["supported", "contradicted"]}},
+        "required": ["label"],
+        "additionalProperties": False,
+    }
+    requests = []
+
+    def capture(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "model": "local-model",
+            "choices": [{"message": {"role": "assistant", "content": '{"label":"supported"}'},
+                         "finish_reason": "stop"}],
+        })
+
+    _mock_client(monkeypatch, capture)
+    kwargs = {
+        "messages": [{"role": "user", "content": "Assess the supplied premise."}],
+        "model": "local-model", "max_tokens": 64, "temperature": 0,
+    }
+    endpoint = _endpoint(provider_id)
+    result = await provider_execution.execute_provider_endpoint(
+        endpoint, **kwargs, response_schema=schema,
+    )
+    assert result.model == "local-model"
+    assert json.loads(result.text) == {"label": "supported"}
+    assert requests[0]["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "structured_response", "strict": True, "schema": schema},
+    }
+    await provider_execution.execute_provider_endpoint(endpoint, **kwargs)
+    assert "response_format" not in requests[1]
+    assert {k: v for k, v in requests[0].items() if k != "response_format"} == requests[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_id,schema,code", [
+    ("ollama-local", {"type": "object"}, "provider_structured_output_unsupported"),
+    ("lmstudio-desktop", [], "provider_structured_schema_invalid"),
+    ("lmstudio-desktop", {"type": "array"}, "provider_structured_schema_invalid"),
+    ("lmstudio-desktop", {"type": "object", "required": "label"}, "provider_structured_schema_invalid"),
+    ("lmstudio-desktop", {"type": "object", "description": "x" * 65536}, "provider_structured_schema_invalid"),
+    ("lmstudio-desktop", {"type": "object", "default": float("nan")}, "provider_structured_schema_invalid"),
+])
+async def test_structured_text_transport_rejects_invalid_requests_before_http(
+    monkeypatch, provider_id, schema, code,
+):
+    from ai_karen_engine.core.model_runtime import provider_execution
+
+    def unexpected_request(request):
+        pytest.fail("Rejected structured request must not reach HTTP")
+
+    from dataclasses import replace
+
+    endpoint = _endpoint(provider_id)
+    if code == "provider_structured_output_unsupported":
+        endpoint = replace(endpoint, capabilities=tuple(
+            cap for cap in endpoint.capabilities if cap != "structured_output"
+        ))
+    _mock_client(monkeypatch, unexpected_request)
+    with pytest.raises(provider_execution.ProviderExecutionError, match=code):
+        await provider_execution.execute_provider_endpoint(
+            endpoint,
+            messages=[{"role": "user", "content": "Assess."}],
+            model="local-model", max_tokens=64, temperature=0,
+            response_schema=schema,
+        )

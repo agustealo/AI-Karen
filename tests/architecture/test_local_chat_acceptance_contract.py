@@ -337,7 +337,9 @@ def test_arm05c5b_private_participation_acceptance_suppresses_failure_context() 
     assert "const inboxAcceptance = process.env.KAREN_COMMS_INBOX_ACCEPTANCE === 'true';" in config
     assert "const generatedDocumentAcceptance = process.env.KAREN_GENERATED_DOCUMENT_ACCEPTANCE === 'true';" in config
     assert "const historyAcceptance = process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED === 'true';" in config
-    assert "const privateLifecycleAcceptance = participationAcceptance || inboxAcceptance || generatedDocumentAcceptance || historyAcceptance;" in config
+    assert "const privateLifecycleAcceptance = participationAcceptance || inboxAcceptance || generatedDocumentAcceptance || historyAcceptance || kexpAcceptance;" in config
+    assert "process.env.KAREN_KEXP_RETRY_ACCEPTANCE_REQUIRED === 'true'" in config
+    assert "process.env.KAREN_KEXP_CONTENT_ACCEPTANCE_REQUIRED === 'true'" in config
     retries = config.split("retries:", 1)[1].split("\n", 1)[0]
     assert "privateLifecycleAcceptance ? 0" in retries
     private_run = config.split("const privateBrowserRun =", 1)[1].split(";", 1)[0]
@@ -398,7 +400,22 @@ def test_research_continuity_requires_attested_grounded_turns_and_exact_citation
     assert "new Set(urls).size !== urls.length" in helper
     assert 'url.includes("example.invalid")' in helper
     assert ".toEqual(exactProof.urls)" in helper
-    assert helper.index("await expectRenderedResearchAnswer(bubble, exactProof.answer)") < helper.index("const links = bubble.getByRole")
+    # The source disclosure is now an explicit interaction. Keep proof of
+    # actual response prose BEFORE opening the message-bound citations, and
+    # require the same exact href comparison AFTER the disclosure opens.
+    order = [
+        "await expectRenderedResearchAnswer(bubble, exactProof.answer)",
+        'const region = bubble.getByRole("region", { name: "Previously verified citations", exact: true })',
+        'const toggle = region.getByRole("button"',
+        "await expect(toggle).toBeVisible",
+        'if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click()',
+        'await expect(toggle).toHaveAttribute("aria-expanded", "true")',
+        'const links = region.getByRole("link")',
+        'links.evaluateAll(nodes => nodes.map(node => node.getAttribute("href")))',
+        ".toEqual(exactProof.urls)",
+    ]
+    positions = [helper.index(item) for item in order]
+    assert positions == sorted(set(positions))
     rendered = source.split("async function expectRenderedResearchAnswer(", 1)[1].split("async function expectResearchTurnProof(", 1)[0]
     assert "bubble.evaluate" in rendered and "parent.closest(excluded)" in rendered
     assert "karen-copilot-assistant-speaker" in rendered

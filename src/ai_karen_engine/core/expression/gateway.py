@@ -108,6 +108,8 @@ class ExpressionGateway:
         }
 
     async def generate(self, task: ExpressionTask) -> ExpressionResult:
+        if task.response_schema is not None and task.token_sink is not None:
+            raise EngineUnavailableError("structured_response_streaming_unsupported")
         if task.remaining_execution_ms is None:
             # Existing non-runtime expression consumers retain their contract.
             return await self._generate(task)
@@ -258,6 +260,11 @@ class ExpressionGateway:
                 continue
 
             if task.execution_admission is not None and cfg.type != "openai_compatible":
+                continue
+            if task.response_schema is not None and cfg.type != "openai_compatible":
+                skipped_engines.append(
+                    {"engine_id": engine_id, "reason": "structured_response_engine_unsupported"}
+                )
                 continue
             if task.local_only and (engine_id == "cloud" or cfg.type != "openai_compatible"):
                 skipped_engines.append(

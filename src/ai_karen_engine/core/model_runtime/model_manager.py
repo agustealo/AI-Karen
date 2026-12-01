@@ -151,6 +151,9 @@ class ModelManager:
             choose_operationally_learned_model,
         )
 
+        if baseline_model not in eligible_models:
+            raise ProviderNotAvailable("Baseline outside registered model inventory")
+
         settings = get_learning_settings()
         if not settings.model_routing_signals_enabled:
             return baseline_model, "baseline_learning_disabled"

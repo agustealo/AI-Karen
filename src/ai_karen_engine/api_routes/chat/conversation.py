@@ -208,6 +208,29 @@ class AddMessageResponse(BaseModel):
     success: bool
 
 
+class ConversationTextSearchRequest(BaseModel):
+    """Search text stays in the request body, not access-log query strings."""
+    model_config = {"extra": "forbid"}
+    text: str = Field(..., strict=True, min_length=1, max_length=160)
+    limit: int = Field(default=20, strict=True, ge=1, le=50)
+    before_updated_at: Optional[datetime] = None
+    before_conversation_id: Optional[str] = Field(default=None, max_length=36)
+
+
+class ConversationTextSearchResult(BaseModel):
+    conversation_id: str
+    title: str
+    updated_at: datetime
+    match_kind: str
+    excerpt: str
+    message_id: Optional[str]
+
+
+class ConversationTextSearchResponse(BaseModel):
+    hits: List[ConversationTextSearchResult]
+    has_more: bool
+
+
 class ConversationListResponse(BaseModel):
     conversations: List[ConversationResponse]
     total_count: int
@@ -294,6 +317,46 @@ def _conversation_api_context(
 
 
 # Static GET routes must be registered before /{conversation_id}.
+@router.post("/search", response_model=ConversationTextSearchResponse)
+async def search_conversations(
+    request: ConversationTextSearchRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Read-only discovery; never authorize inference or replay."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        page = await conversation_gateway.search_owned_text(
+            _conversation_api_context(tenant_id=tenant_id, user_id=user_id),
+            text=request.text, limit=request.limit,
+            before_updated_at=request.before_updated_at,
+            before_conversation_id=request.before_conversation_id,
+        )
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid conversation search") from None
+    except Exception:
+        logger.warning("conversation_search_unavailable")
+        raise HTTPException(status_code=503, detail="Conversation search unavailable") from None
+    response = ConversationTextSearchResponse(
+        hits=[
+            ConversationTextSearchResult(
+                conversation_id=hit.conversation_id, title=hit.title,
+                updated_at=hit.updated_at, match_kind=hit.match_kind,
+                excerpt=hit.excerpt, message_id=hit.message_id,
+            )
+            for hit in page.hits
+        ],
+        has_more=page.has_more,
+    )
+    return JSONResponse(
+        content=response.model_dump(mode="json"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.get("/health")
 async def health_check() -> Dict[str, str]:
     return {

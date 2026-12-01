@@ -71,6 +71,26 @@ _PROFILE_SUMMARY_AFFIRMATIVE_FOLLOWUPS = frozenset({
 _PROFILE_SUMMARY_EXPANSION_FOLLOWUPS = frozenset({
     "tell me more", "anything else", "what else", "any more", "anything more",
 })
+_PROFILE_SUMMARY_EXPANSION_PATTERN = re.compile(
+    r"\b(?:tell\s+me\s+more(?:\s+about\s+(?:me|myself))?|"
+    r"(?:what|anything)\s+else(?:\s+do\s+you\s+(?:know|remember)\s+about\s+(?:me|myself))?|"
+    r"any\s+more|anything\s+more|"
+    r"more\s+(?:about\s+(?:me|myself)|details?|than\s+(?:just\s+)?facts)|"
+    r"beyond\s+(?:those|these|the)\s+facts|"
+    r"go\s+deeper(?:\s+about\s+(?:me|myself))?)\b"
+)
+
+
+def _prior_user_turn_is_profile_summary(messages: list[dict[str, object]]) -> bool:
+    """True when the most recent preceding user turn asked about their profile."""
+    for item in reversed(messages[:-1]):
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").casefold()
+        if role == "user":
+            prior = str(item.get("content") or "")
+            return is_profile_summary_request(prior)
+    return False
 
 
 def is_profile_summary_followup(
@@ -83,21 +103,16 @@ def is_profile_summary_followup(
     canonical runtime's authorized fact sufficiency checks.
     """
     utterance = normalize_personal_query(text).strip(" ?.!").strip()
-    if utterance not in (
-        _PROFILE_SUMMARY_AFFIRMATIVE_FOLLOWUPS
-        | _PROFILE_SUMMARY_EXPANSION_FOLLOWUPS
-    ):
+    is_affirmative = utterance in _PROFILE_SUMMARY_AFFIRMATIVE_FOLLOWUPS
+    is_expansion = (
+        utterance in _PROFILE_SUMMARY_EXPANSION_FOLLOWUPS
+        or bool(_PROFILE_SUMMARY_EXPANSION_PATTERN.search(utterance))
+    )
+    if not (is_affirmative or is_expansion):
         return False
     # The most recent preceding user request must be about their own profile.
     # An intervening unrelated user turn breaks discourse continuity.
-    for item in reversed(messages[:-1]):
-        if not isinstance(item, dict):
-            continue
-        role = str(item.get("role") or "").casefold()
-        if role == "user":
-            prior = str(item.get("content") or "")
-            return is_profile_summary_request(prior)
-    return False
+    return _prior_user_turn_is_profile_summary(messages)
 
 
 def is_profile_summary_expansion_followup(
@@ -106,8 +121,11 @@ def is_profile_summary_expansion_followup(
     """Distinguish new-profile-detail requests from affirmative recap offers."""
     utterance = normalize_personal_query(text).strip(" ?.!").strip()
     return (
-        utterance in _PROFILE_SUMMARY_EXPANSION_FOLLOWUPS
-        and is_profile_summary_followup(text, messages)
+        (
+            utterance in _PROFILE_SUMMARY_EXPANSION_FOLLOWUPS
+            or bool(_PROFILE_SUMMARY_EXPANSION_PATTERN.search(utterance))
+        )
+        and _prior_user_turn_is_profile_summary(messages)
     )
 
 

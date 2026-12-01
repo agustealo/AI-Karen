@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
 import base64
 import binascii
 import io
@@ -17,6 +18,7 @@ import re
 import uuid
 import logging
 import time
+import threading
 from urllib.parse import urljoin, urlsplit, parse_qs
 
 import httpx
@@ -33,6 +35,7 @@ from ai_karen_engine.services.database.repositories.artifact_store import (
     ArtifactFolder,
     ArtifactUploadRequest,
     VerifiedArtifactText,
+    validate_reserved_text_payload,
     RepositoryResult,
 )
 from ai_karen_engine.services.database.repositories.observability import instrument_repository
@@ -41,6 +44,15 @@ from ai_karen_engine.core.logging.redaction import install_signed_storage_httpx_
 from ai_karen_engine.config.artifact_storage import ArtifactStorageConfig, StorageTLSPolicy
 
 logger = logging.getLogger(__name__)
+
+# Readiness is process-wide for the canonical platform. A timed-out caller
+# must not release admission while the synchronous SDK is still executing.
+_RESERVED_READINESS_SLOT = threading.Lock()
+
+
+def _observe_readiness_worker(future: asyncio.Future) -> None:
+    if not future.cancelled():
+        future.exception()
 
 
 class _HierarchyConflict(Exception):
@@ -494,6 +506,75 @@ class SupabaseArtifactStore(ArtifactStore):
             logger.error("ArtifactStore health check failed: %s", exc)
             return RepositoryResult(success=False, error=str(exc))
 
+    async def reserved_text_storage_ready(self) -> bool:
+        """Read the canonical private bucket metadata without creating objects.
+
+        This observes current remote reachability and privacy only. It cannot
+        prove upload or signed readback permission for a future artifact.
+        """
+        try:
+            origin = getattr(self._storage, "url", None)
+            if not isinstance(origin, str):
+                return False
+            parsed = urlsplit(origin)
+            if (
+                any(ord(ch) <= 32 or ord(ch) == 127 for ch in origin)
+                or parsed.scheme != "https" or not parsed.hostname
+                or (parsed.port is not None and not 1 <= parsed.port <= 65535)
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+            ):
+                return False
+            policy = getattr(self._storage, "storage_tls_policy", None)
+            if policy is not None:
+                if not isinstance(policy, StorageTLSPolicy):
+                    return False
+                policy.verify_for_origin(origin)
+            storage = self._storage.storage
+            bucket = self._bucket()
+            get_bucket = getattr(storage, "get_bucket", None)
+            if not all(callable(method) for method in (
+                get_bucket, getattr(bucket, "upload", None),
+                getattr(bucket, "create_signed_url", None),
+            )):
+                return False
+            deadline = ArtifactStorageConfig.from_environment().signed_range_total_timeout_seconds
+            if not _RESERVED_READINESS_SLOT.acquire(blocking=False):
+                return False
+
+            def probe():
+                try:
+                    return get_bucket("artifacts")
+                finally:
+                    # Only the actual SDK worker may release a submitted slot.
+                    _RESERVED_READINESS_SLOT.release()
+
+            try:
+                worker = asyncio.get_running_loop().run_in_executor(None, probe)
+            except BaseException:
+                _RESERVED_READINESS_SLOT.release()
+                raise
+            worker.add_done_callback(_observe_readiness_worker)
+            async with asyncio.timeout(deadline):
+                metadata = await asyncio.shield(worker)
+            # A concurrent platform reset must not publish an old observation.
+            if (self._storage.storage is not storage
+                or self._storage.url != origin
+                or getattr(self._storage, "storage_tls_policy", None) is not policy):
+                return False
+            if isinstance(metadata, dict):
+                return metadata.get("id") == "artifacts" and metadata.get("public") is False
+            return (
+                getattr(metadata, "id", None) == "artifacts"
+                and getattr(metadata, "public", None) is False
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Reserved Storage readiness unavailable",
+                           extra={"error_type": type(exc).__name__})
+            return False
+
     @instrument_repository(operation="upload", repository="SupabaseArtifactStore")
     async def upload(self, request: ArtifactUploadRequest) -> RepositoryResult[Artifact]:
         """Publish canonical metadata only after an object upload succeeds.
@@ -509,6 +590,7 @@ class SupabaseArtifactStore(ArtifactStore):
     @instrument_repository(operation="upload_reserved_text", repository="SupabaseArtifactStore")
     async def upload_reserved_text(
         self, request: ArtifactUploadRequest, *, session_id: str, lease_token: str,
+        before_write: Callable[[], Awaitable[None]] | None = None,
     ) -> RepositoryResult[Artifact]:
         """Consume the existing ledger claim, write once, and prove readback.
 
@@ -523,23 +605,15 @@ class SupabaseArtifactStore(ArtifactStore):
                 isinstance(value, str) and self._canonical_uuid_value(value)
                 for value in (session_id, lease_token, request.tenant_id, request.user_id)
             )
-            or not isinstance(data, bytes)
-            or not 1 <= len(data) <= 65536
             or request.content_type != "text/plain"
-            or not isinstance(request.filename, str)
-            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,159}", request.filename) is None
-            or not request.filename.lower().endswith((".txt", ".md"))
         ):
             return RepositoryResult(success=False, error=unavailable)
         try:
             try:
-                body = data.decode("utf-8", errors="strict")
-            except UnicodeError:
+                validate_reserved_text_payload(request.filename, data)
+            except ValueError:
                 return RepositoryResult(success=False, error=unavailable)
-            if not body.strip() or any(
-                ord(char) < 32 and char not in "\n\r\t" for char in body
-            ):
-                return RepositoryResult(success=False, error=unavailable)
+            assert isinstance(data, bytes)
             # Freeze validated data and metadata before yielding to the ledger.
             # Another coroutine must not mutate the payload after digest admission.
             try:
@@ -560,6 +634,10 @@ class SupabaseArtifactStore(ArtifactStore):
             )
             if claimed is None:
                 return RepositoryResult(success=False, error=unavailable)
+            # A claim may have waited on another transaction. Revalidate
+            # the host authorization before dispatching the remote write.
+            if before_write is not None:
+                await before_write()
             written = await self._upload_object_and_metadata(
                 request, artifact_id=session_id, reserved=True,
             )
@@ -574,7 +652,7 @@ class SupabaseArtifactStore(ArtifactStore):
             ):
                 return RepositoryResult(success=False, error="reserved_upload_reconcile_required")
             return written
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, PermissionError):
             raise
         except Exception as exc:
             logger.warning(

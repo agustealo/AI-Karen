@@ -973,3 +973,80 @@ def test_historical_attachment_resolver_uses_exact_ordered_attested_pair():
     answer.metadata["verified_attachment_receipt_v1"]["references"].reverse()
     with pytest.raises(UnreplayableHistory):
         resolve()
+
+
+@pytest.mark.parametrize(
+    "response_source,degraded_mode,structured_content",
+    [
+        (
+            "capability_unavailable",
+            True,
+            {
+                "status": "unavailable",
+                "target": "web_search",
+                "next_action": "inspect_provider_attempts",
+                "required_capability": "web.search",
+            },
+        ),
+        (
+            "missing_context",
+            False,
+            {
+                "status": "needs_input",
+                "next_action": "ask_location",
+                "required_capability": "web.search",
+                "missing_fields": ["location.current"],
+            },
+        ),
+    ],
+)
+def test_attested_bounded_direct_capability_status_restores_without_forging_presentation(
+    response_source, degraded_mode, structured_content,
+):
+    snapshot = saved([assistant({
+        "source": "chat_runtime",
+        "request_id": REQUEST_ID,
+        "actual_provider": None,
+        "actual_model": None,
+        "runtime_engine": "direct_capability",
+        "response_source": response_source,
+        "degraded_mode": degraded_mode,
+        "structured_content": structured_content,
+    })])
+    projected = project_attested(snapshot)
+    assert len(projected["messages"]) == 1
+    assert projected["messages"][0]["content"] == "Verified original answer"
+    assert not any(
+        ev.get("name") == "karen.presentation.v1" for ev in projected["replayEvents"]
+    )
+
+    # Without completed-run attestation, it must still fail closed.
+    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
+        project_owned_history(snapshot, attestations={})
+
+
+def test_direct_capability_status_rejects_unbounded_or_mismatched_structured_content():
+    bad_cases = [
+        # Wrong status for capability_unavailable
+        ("capability_unavailable", True, {"status": "ok", "target": "web_search"}),
+        # Non-degraded capability_unavailable
+        ("capability_unavailable", False, {"status": "unavailable", "target": "web_search"}),
+        # Unexpected presentation payload smuggled into structured_content
+        ("missing_context", False, {"status": "needs_input", "presentation": presentation()}),
+        # Oversized / non-string field value
+        ("capability_unavailable", True, {"status": "unavailable", "target": {"nested": True}}),
+    ]
+    for response_source, degraded_mode, structured_content in bad_cases:
+        snapshot = saved([assistant({
+            "source": "chat_runtime",
+            "request_id": REQUEST_ID,
+            "actual_provider": None,
+            "actual_model": None,
+            "runtime_engine": "direct_capability",
+            "response_source": response_source,
+            "degraded_mode": degraded_mode,
+            "structured_content": structured_content,
+        })])
+        with pytest.raises(UnreplayableHistory, match="unsupported_rich_history"):
+            project_attested(snapshot)
+

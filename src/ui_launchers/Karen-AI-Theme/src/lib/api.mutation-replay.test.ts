@@ -479,3 +479,94 @@ describe("historical attachment private read transport", () => {
       .rejects.toThrow("Private response exceeds its byte bound");
   });
 });
+
+
+describe("owner upload destination private read transport", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem("access_token", "existing-token");
+    localStorage.setItem("refresh_token", "must-not-rotate");
+    vi.mocked(authService.getCurrentUser).mockReturnValue(
+      { tenant_id: "tenant", user_id: "owner" } as ReturnType<typeof authService.getCurrentUser>,
+    );
+    vi.mocked(authService.getAuthenticationRevision).mockReturnValue(1);
+    vi.mocked(authService.clearAuth).mockClear();
+  });
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); });
+
+  it("uses one same-origin bounded authenticated GET", async () => {
+    const scope = captureApiPrincipalScope("tenant", "owner")!;
+    const controller = new AbortController();
+    const fetchMock = vi.fn().mockResolvedValue(new Response("[]"));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(apiClient.discoverOwnerUploadDestinations(scope, controller.signal)).resolves.toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/artifacts/upload/destinations");
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({
+      method: "GET", cache: "no-store", redirect: "error", credentials: "include",
+      signal: controller.signal, headers: { Authorization: "Bearer existing-token" },
+    });
+  });
+
+  it.each([401, 403, 404, 502, 503])("does not refresh or replay after HTTP %i", async (status) => {
+    const scope = captureApiPrincipalScope("tenant", "owner")!;
+    const refresh = vi.spyOn(clientInternals, "refreshAccessToken");
+    const fetchMock = vi.fn().mockResolvedValue(new Response("private denial", { status }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(apiClient.discoverOwnerUploadDestinations(scope, new AbortController().signal))
+      .rejects.toMatchObject({ status, message: "Private read unavailable" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(authService.clearAuth).not.toHaveBeenCalled();
+    expect(localStorage.getItem("refresh_token")).toBe("must-not-rotate");
+  });
+
+  it("accepts the exact response ceiling but rejects one extra byte before parsing", async () => {
+    const scope = captureApiPrincipalScope("tenant", "owner")!;
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response("[]".padEnd(4096, " ")))
+      .mockResolvedValueOnce(new Response("[]".padEnd(4097, " ")));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(apiClient.discoverOwnerUploadDestinations(scope, new AbortController().signal)).resolves.toEqual([]);
+    await expect(apiClient.discoverOwnerUploadDestinations(scope, new AbortController().signal))
+      .rejects.toThrow("Private response exceeds its byte bound");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not send an aborted request or accept a late response after cancellation", async () => {
+    const scope = captureApiPrincipalScope("tenant", "owner")!;
+    const controller = new AbortController();
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    controller.abort();
+    await expect(apiClient.discoverOwnerUploadDestinations(scope, controller.signal))
+      .rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    let release!: (response: Response) => void;
+    fetchMock.mockReturnValue(new Promise<Response>(resolve => { release = resolve; }));
+    const live = new AbortController();
+    const pending = apiClient.discoverOwnerUploadDestinations(scope, live.signal);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    live.abort();
+    release(new Response("[]"));
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a pending response after the authentication revision changes", async () => {
+    const scope = captureApiPrincipalScope("tenant", "owner")!;
+    let release!: (response: Response) => void;
+    const fetchMock = vi.fn().mockReturnValue(new Promise<Response>(resolve => { release = resolve; }));
+    vi.stubGlobal("fetch", fetchMock);
+    const signal = new AbortController().signal;
+    const pending = apiClient.discoverOwnerUploadDestinations(scope, signal);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    vi.mocked(authService.getAuthenticationRevision).mockReturnValue(2);
+    release(new Response("[]"));
+    await expect(pending).rejects.toThrow("Authenticated request scope changed");
+    await expect(apiClient.discoverOwnerUploadDestinations(scope, signal))
+      .rejects.toThrow("Authenticated request scope changed");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
