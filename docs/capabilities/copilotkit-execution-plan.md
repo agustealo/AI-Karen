@@ -498,6 +498,12 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KFILE-UPLOAD-U2F2G lifecycle proof admission
+
+- **HISTORICAL_PROOF:** artifact workflow 46565515635 job 142363315734 at `0abde9e413ba3d0f39bbe73949385792b9262465` passed 236 tests, 2 live Storage opt-in skips in 17.62s, including the three new readiness worker cases. No live SDK proof.
+- **SOURCE_CANDIDATE:** admit existing Plugin Ecosystem CI on the exact upload staging branch; preserve main/develop/PR triggers and path filters, read-only permissions, isolated PostgreSQL lifecycle database, all existing jobs/assertions. Add backend checkout SHA assertion. No production activation or deployment. Fresh lifecycle proof pending.
+
+
 ### 2026-11-30 UTC: KFILE-UPLOAD-U2F2F Storage worker admission
 
 - **HISTORICAL_PROOF:** artifact workflow 46542820133 job 142285670791 at `d910a398caa677b9c2edf86451340e77fc7fa5cb` passed 233 tests, 2 live Storage opt-in skips in 17.47s. Separate lifecycle PostgreSQL suite not invoked.

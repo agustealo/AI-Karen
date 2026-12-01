@@ -2,7 +2,7 @@ name: Plugin Ecosystem CI/CD
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, staging/kfile-upload-u2b2-runtime]
     paths:
       - 'src/ai_karen_engine/extensions/**'
       - 'src/ai_karen_engine/extensions/platform/api_routes/plugin_store_routes.py'
@@ -239,6 +239,9 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Assert exact checked-out revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: Set up Python
         uses: actions/setup-python@v5
