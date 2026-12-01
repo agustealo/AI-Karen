@@ -1412,6 +1412,51 @@ async def test_semantic_custody_proposal_binds_live_sources_and_denies_retargeti
 
     with pytest.raises(OutcomeStoreError, match="read-back"):
         await register(outcome_store=LostWriteStore())
+    from ai_karen_engine.auth.rbac_middleware import Permission
+    from ai_karen_engine.core.intelligence.ml.evaluation.semantic_custody import GovernedSemanticCustodyReview
+
+    reviewer = AuthenticatedPrincipal(
+        str(uuid4()), tenant, session_id="reviewer",
+        permissions=[Permission.BENCHMARK_ORACLE_REVIEW.value],
+    )
+    service = GovernedSemanticCustodyReview(artifact_store=ArtifactReader(), outcome_store=ledger)
+    kwargs = dict(
+        custodian=custodian, evaluator=evaluator, reviewer=reviewer, plan=plan,
+        frozen=frozen, expected_plan_sha256=plan.sha256(),
+        development_artifacts=(dev_ref,), holdout_artifacts=(hold_ref,),
+    )
+    assert await service.inspect_review(**kwargs) is None
+    with pytest.raises(PermissionError):
+        await service.confirm_review(**(kwargs | {"reviewer": evaluator}))
+    with pytest.raises(PermissionError):
+        await service.confirm_review(**(kwargs | {"reviewer": AuthenticatedPrincipal(
+            str(uuid4()), tenant, session_id="no-permission",
+        )}))
+    observation = await service.confirm_review(**kwargs)
+    assert observation.exact_proposal_acknowledged
+    assert not observation.independent_evaluation_admitted
+    assert not observation.runtime_authorized
+    assert await service.inspect_review(**kwargs) == observation
+    with pytest.raises(OutcomeStoreError, match="already confirmed"):
+        await service.confirm_review(**kwargs)
+    withdraw = dict(
+        custodian=custodian, evaluator=evaluator, reviewer=reviewer,
+        holdout_sha256=plan.holdout_sha256, expected_plan_sha256=plan.sha256(),
+    )
+    other = AuthenticatedPrincipal(
+        str(uuid4()), tenant, session_id="other-reviewer",
+        permissions=[Permission.BENCHMARK_ORACLE_REVIEW.value],
+    )
+    with pytest.raises(PermissionError, match="original"):
+        await service.withdraw_review(**(withdraw | {"reviewer": other}))
     del rows[hold_ref.artifact_id]
+    with pytest.raises(ValueError, match="unavailable"):
+        await service.inspect_review(**kwargs)
+    # Restrictive withdrawal must not depend on a still-readable corpus.
+    withdrawal_id = await service.withdraw_review(**withdraw)
+    assert withdrawal_id
+    assert await service.inspect_review(**kwargs) is None
+    with pytest.raises(OutcomeStoreError, match="already withdrawn"):
+        await service.withdraw_review(**withdraw)
     with pytest.raises(ValueError, match="unavailable"):
         await register(outcome_store=InMemoryOutcomeStore())

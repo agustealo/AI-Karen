@@ -243,3 +243,15 @@ def semantic_custody_proposal_id(
         separators=(",", ":"), ensure_ascii=False,
     ).encode("utf-8")
     return "semantic_custody_proposal_" + hashlib.sha256(canonical).hexdigest()
+
+
+SEMANTIC_CUSTODY_REVIEW_SCHEMA = "semantic_custody_review_v1"
+
+
+def semantic_custody_review_id(proposal_id: str, phase: str) -> str:
+    if phase not in {"confirmed", "withdrawn"}:
+        raise ValueError("Invalid semantic review phase")
+    return "semantic_custody_review_" + hashlib.sha256(
+        json.dumps([SEMANTIC_CUSTODY_REVIEW_SCHEMA, proposal_id, phase],
+                   separators=(",", ":")).encode("utf-8")
+    ).hexdigest()

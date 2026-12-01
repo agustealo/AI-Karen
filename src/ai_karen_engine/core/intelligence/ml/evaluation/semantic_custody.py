@@ -21,6 +21,8 @@ from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     SemanticCalibrationFreeze,
     SemanticCorpusArtifactRef,
     SemanticCustodyProposal,
+    SemanticCustodyReviewObservation,
+    diagnostic_sha256,
     SemanticCustodyObservation,
     SemanticQualificationPlan,
 )
@@ -31,6 +33,8 @@ from ai_karen_engine.core.intelligence.ml.evaluation.corpus import (
 )
 from ai_karen_engine.core.runtime.outcome.contracts import (
     SEMANTIC_CUSTODY_PROPOSAL_SCHEMA,
+    SEMANTIC_CUSTODY_REVIEW_SCHEMA,
+    semantic_custody_review_id,
     semantic_custody_proposal_id,
 )
 from ai_karen_engine.core.runtime.outcome.store import (
@@ -341,3 +345,228 @@ async def register_semantic_custody_proposal(
         source_snapshot_sha256=observation.source_sha256(),
         recorded_at=recorded_at,
     )
+
+
+class GovernedSemanticCustodyReview:
+    """Review exact preregistration sources using existing benchmark RBAC.
+
+    Internal adapter only. The host MUST resolve all three principals through
+    trusted auth, not deserialize identities from a request. A confirmation
+    acknowledges an exact proposal and live source observation, not authorship,
+    independent oracle truth, execution admission, or statistical qualification.
+    """
+
+    def __init__(
+        self, *, artifact_store: ArtifactStore, outcome_store: OutcomeStore | None = None,
+    ) -> None:
+        self._artifacts = artifact_store
+        self._ledger = outcome_store if outcome_store is not None else get_outcome_store()
+
+    @staticmethod
+    def _actors(custodian, evaluator, reviewer) -> tuple:
+        from ai_karen_engine.auth.rbac_middleware import Permission
+
+        identities = tuple(_authority(actor) for actor in (custodian, evaluator, reviewer))
+        if (
+            len({identity[0] for identity in identities}) != 1
+            or len({identity[1] for identity in identities}) != 3
+            or not reviewer.has_permission(Permission.BENCHMARK_ORACLE_REVIEW.value)
+        ):
+            raise PermissionError("Semantic benchmark reviewer authority denied")
+        return identities
+
+    async def _read(self, tenant: str, owner: str, ids: list[str]) -> dict:
+        rows = await asyncio.to_thread(
+            self._ledger.list_scoped_outcomes_by_ids,
+            tenant, user_id=owner, source="intelligence.ml", outcome_ids=ids,
+        )
+        if not isinstance(rows, list):
+            raise OutcomeStoreError("Semantic review receipts unavailable")
+        indexed = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise OutcomeStoreError("Malformed semantic review receipt")
+            identifier = row.get("outcome_id")
+            if (
+                identifier not in ids or identifier in indexed
+                or row.get("tenant_id") != tenant or row.get("user_id") != owner
+                or row.get("source") != "intelligence.ml"
+            ):
+                raise OutcomeStoreError("Semantic review receipt scope mismatch")
+            PostgresOutcomeStore._validated_identity(row)
+            indexed[identifier] = row
+        return indexed
+
+    @staticmethod
+    def _proposal(row, *, evaluator_id: str, plan_sha256: str, holdout_sha256: str):
+        if row is None:
+            raise OutcomeStoreError("Semantic custody proposal unavailable")
+        metadata = row["metadata"]
+        if (
+            metadata.get("schema_version") != SEMANTIC_CUSTODY_PROPOSAL_SCHEMA
+            or metadata.get("evaluator_user_id") != evaluator_id
+            or metadata.get("plan_sha256") != plan_sha256
+            or metadata.get("holdout_sha256") != holdout_sha256
+        ):
+            raise OutcomeStoreError("Semantic custody proposal commitment mismatch")
+        return metadata
+
+    @staticmethod
+    def _review_payload(proposal: dict, reviewer_id: str, phase: str) -> dict:
+        proposal_id = proposal["outcome_id"]
+        return {
+            "outcome_id": semantic_custody_review_id(proposal_id, phase),
+            "tenant_id": proposal["tenant_id"],
+            "user_id": proposal["user_id"],
+            "source": "intelligence.ml",
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "metadata": {
+                "schema_version": SEMANTIC_CUSTODY_REVIEW_SCHEMA,
+                "phase": phase,
+                "proposal_outcome_id": proposal_id,
+                "proposal_sha256": diagnostic_sha256(proposal),
+                "reviewer_user_id": reviewer_id,
+                "evaluator_user_id": proposal["metadata"]["evaluator_user_id"],
+                "holdout_sha256": proposal["metadata"]["holdout_sha256"],
+                "confirmation_outcome_id": semantic_custody_review_id(proposal_id, "confirmed"),
+            },
+        }
+
+    @staticmethod
+    def _confirmation_matches(proposal: dict, confirmation: dict, reviewer_id: str) -> bool:
+        expected = GovernedSemanticCustodyReview._review_payload(proposal, reviewer_id, "confirmed")
+        return (
+            confirmation["metadata"] == expected["metadata"]
+            and confirmation["outcome_id"] == expected["outcome_id"]
+            and datetime.fromisoformat(confirmation["recorded_at"])
+            >= datetime.fromisoformat(proposal["recorded_at"])
+        )
+
+    async def _observe(
+        self, *, custodian: AuthenticatedPrincipal, evaluator: AuthenticatedPrincipal,
+        reviewer: AuthenticatedPrincipal, plan: SemanticQualificationPlan,
+        frozen: SemanticCalibrationFreeze, expected_plan_sha256: str,
+        development_artifacts: tuple[SemanticCorpusArtifactRef, ...],
+        holdout_artifacts: tuple[SemanticCorpusArtifactRef, ...],
+        confirm: bool,
+    ) -> SemanticCustodyReviewObservation | None:
+        identities = self._actors(custodian, evaluator, reviewer)
+        tenant, owner = identities[0][:2]
+        evaluator_id, reviewer_id = identities[1][1], identities[2][1]
+
+        def fence() -> None:
+            if self._actors(custodian, evaluator, reviewer) != identities:
+                raise PermissionError("Semantic review actor authority changed")
+            if (
+                not isinstance(plan, SemanticQualificationPlan)
+                or not isinstance(frozen, SemanticCalibrationFreeze)
+                or plan.sha256() != expected_plan_sha256
+                or frozen.sha256() != plan.calibration_freeze_sha256
+            ):
+                raise ValueError("Semantic review commitment changed")
+
+        fence()
+        proposal_id = semantic_custody_proposal_id(tenant, owner, plan.holdout_sha256)
+        confirmation_id = semantic_custody_review_id(proposal_id, "confirmed")
+        withdrawal_id = semantic_custody_review_id(proposal_id, "withdrawn")
+        ids = [proposal_id, confirmation_id, withdrawal_id]
+        rows = await self._read(tenant, owner, ids)
+        fence()
+        if withdrawal_id in rows:
+            return None
+        if proposal_id not in rows:
+            return None
+        proposal = rows[proposal_id]
+        metadata = self._proposal(
+            proposal, evaluator_id=evaluator_id, plan_sha256=expected_plan_sha256,
+            holdout_sha256=plan.holdout_sha256,
+        )
+        if not confirm and confirmation_id not in rows:
+            return None
+        if confirm and confirmation_id in rows:
+            raise OutcomeStoreError("Semantic custody proposal already confirmed")
+        if (
+            metadata["calibration_freeze_sha256"] != frozen.sha256()
+            or metadata["development_sha256"] != plan.development_sha256
+        ):
+            raise OutcomeStoreError("Semantic review calibration or development mismatch")
+
+        observed = await inspect_semantic_corpus_custody(
+            store=self._artifacts, custodian=custodian, evaluator=evaluator, plan=plan,
+            expected_plan_sha256=expected_plan_sha256,
+            development_artifacts=development_artifacts, holdout_artifacts=holdout_artifacts,
+        )
+        fence()
+        if observed.source_sha256() != metadata["source_snapshot_sha256"]:
+            raise OutcomeStoreError("Semantic custody source snapshot changed")
+        latest = await self._read(tenant, owner, ids)
+        fence()
+        if latest != rows:
+            raise OutcomeStoreError("Semantic review ledger changed")
+        if confirm:
+            event = self._review_payload(proposal, reviewer_id, "confirmed")
+            PostgresOutcomeStore._validated_identity(event)
+            await self._ledger.save_unique_outcome_async(event)
+            fence()
+            latest = await self._read(tenant, owner, ids)
+            fence()
+            if latest != {**rows, confirmation_id: event}:
+                raise OutcomeStoreError("Semantic review confirmation read-back mismatch")
+        confirmation = latest.get(confirmation_id)
+        if confirmation is None or not self._confirmation_matches(proposal, confirmation, reviewer_id):
+            return None
+        return SemanticCustodyReviewObservation(
+            proposal_outcome_id=proposal_id, confirmation_outcome_id=confirmation_id,
+            tenant_id=tenant, custodian_user_id=owner, evaluator_user_id=evaluator_id,
+            reviewer_user_id=reviewer_id, proposal_sha256=diagnostic_sha256(proposal),
+            reviewed_at=confirmation["recorded_at"],
+        )
+
+    async def confirm_review(self, **kwargs) -> SemanticCustodyReviewObservation:
+        observed = await self._observe(confirm=True, **kwargs)
+        if observed is None:
+            raise OutcomeStoreError("Semantic custody proposal is not confirmable")
+        return observed
+
+    async def inspect_review(self, **kwargs) -> SemanticCustodyReviewObservation | None:
+        """Fresh source and revocation observation, never an execution fence."""
+        return await self._observe(confirm=False, **kwargs)
+
+    async def withdraw_review(
+        self, *, custodian: AuthenticatedPrincipal, evaluator: AuthenticatedPrincipal,
+        reviewer: AuthenticatedPrincipal, holdout_sha256: str, expected_plan_sha256: str,
+    ) -> str:
+        """Original authorized reviewer may restrict evidence even if source vanished."""
+        identities = self._actors(custodian, evaluator, reviewer)
+        tenant, owner = identities[0][:2]
+        evaluator_id, reviewer_id = identities[1][1], identities[2][1]
+        if any(
+            not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+            for value in (holdout_sha256, expected_plan_sha256)
+        ):
+            raise ValueError("Invalid semantic withdrawal commitment")
+        proposal_id = semantic_custody_proposal_id(tenant, owner, holdout_sha256)
+        confirmation_id = semantic_custody_review_id(proposal_id, "confirmed")
+        withdrawal_id = semantic_custody_review_id(proposal_id, "withdrawn")
+        ids = [proposal_id, confirmation_id, withdrawal_id]
+        rows = await self._read(tenant, owner, ids)
+        if self._actors(custodian, evaluator, reviewer) != identities:
+            raise PermissionError("Semantic review actor authority changed")
+        proposal = rows.get(proposal_id)
+        self._proposal(
+            proposal, evaluator_id=evaluator_id, plan_sha256=expected_plan_sha256,
+            holdout_sha256=holdout_sha256,
+        )
+        confirmation = rows.get(confirmation_id)
+        if confirmation is None or not self._confirmation_matches(proposal, confirmation, reviewer_id):
+            raise PermissionError("Only the original authorized reviewer may withdraw")
+        if withdrawal_id in rows:
+            raise OutcomeStoreError("Semantic review already withdrawn")
+        event = self._review_payload(proposal, reviewer_id, "withdrawn")
+        PostgresOutcomeStore._validated_identity(event)
+        await self._ledger.save_unique_outcome_async(event)
+        latest = await self._read(tenant, owner, ids)
+        if latest != {**rows, withdrawal_id: event}:
+            raise OutcomeStoreError("Semantic review withdrawal read-back mismatch")
+        # A restrictive event remains committed even if a session expires.
+        return withdrawal_id

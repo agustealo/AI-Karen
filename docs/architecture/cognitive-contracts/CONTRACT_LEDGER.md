@@ -330,3 +330,30 @@ That test now exercises the semantic proposal schema with synthetic redacted
 payloads: strict append, exact read-back, replay and forged approval denial,
 tenant RLS, same-tenant wrong-user scoped lookup, and numeric evidence isolation.
 This is pending execution and does not prove the real corpus Storage path.
+
+
+## KOSA-01B.2A.2D.4G: Scoped semantic proposal acknowledgment and withdrawal
+
+Previous head c58299fdb23e0741133b05432fff231c3e7c399a passed Training
+Engine Proof 46577479523 (147 regression passes, 3 skips) and Cognitive
+Review PostgreSQL Proof 46577479542 including the actual oracle integration
+test and synthetic proposal schema. Cognitive Proof still fails the shared
+reasoning paths, repaired separately on #1459. No merge or independent review.
+
+The internal GovernedSemanticCustodyReview adapter uses existing benchmark
+oracle-review permission, same-tenant three-distinct session-bound actors,
+exact scoped proposal reads, fresh live artifact observation and frozen
+calibration/plan checks. Redacted semantic_custody_review_v1 events bind
+the exact proposal digest, original reviewer, evaluator, holdout commitment
+and deterministic confirmation/withdrawal identities. Confirmation is strict
+append and exact read-back. Consumption rechecks live sources and the final
+ledger snapshot; withdrawal is restrictive and does not require a readable
+artifact. No favorable authority fields are accepted. The original authorized
+reviewer can append one withdrawal; malformed/foreign evidence fails closed.
+
+This is a reviewer acknowledgment only, not actual independent authorship,
+group truth, prior non-exposure, statistical qualification, or execution
+admission. Trusted authentication composition, real human review, source
+exclusivity, atomic claim/revocation fence, expiry policy and real Storage
+integration remain outstanding. The adapter is not wired to public ingress.
+New regression tests are synthetic; exact-head execution pending.

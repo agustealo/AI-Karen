@@ -15,6 +15,8 @@ from ai_karen_engine.core.runtime.outcome.contracts import (
     SpecialistParticipationPhase,
     SpecialistParticipationReceipt,
     SEMANTIC_CUSTODY_PROPOSAL_SCHEMA,
+    SEMANTIC_CUSTODY_REVIEW_SCHEMA,
+    semantic_custody_review_id,
     semantic_custody_proposal_id,
 )
 
@@ -750,6 +752,53 @@ class PostgresOutcomeStore(OutcomeStore):
             raise OutcomeStoreError("Invalid semantic custody proposal identity or time") from exc
 
     @staticmethod
+    def _validate_semantic_custody_review(
+        payload: dict[str, Any], metadata: dict[str, Any],
+    ) -> None:
+        """Strict non-authorizing semantic review event, never predictor evidence."""
+        if (
+            set(payload) != {
+                "outcome_id", "tenant_id", "user_id", "source", "recorded_at", "metadata",
+            }
+            or payload.get("source") != "intelligence.ml"
+            or set(metadata) != {
+                "schema_version", "phase", "proposal_outcome_id", "proposal_sha256",
+                "reviewer_user_id", "evaluator_user_id", "holdout_sha256",
+                "confirmation_outcome_id",
+            }
+            or metadata.get("schema_version") != SEMANTIC_CUSTODY_REVIEW_SCHEMA
+            or metadata.get("phase") not in ("confirmed", "withdrawn")
+            or any(
+                not isinstance(metadata.get(key), str)
+                or re.fullmatch(r"[0-9a-f]{64}", metadata[key]) is None
+                for key in ("proposal_sha256", "holdout_sha256")
+            )
+        ):
+            raise OutcomeStoreError("Malformed semantic custody review event")
+        try:
+            tenant, owner, evaluator, reviewer = (
+                payload["tenant_id"], payload["user_id"],
+                metadata["evaluator_user_id"], metadata["reviewer_user_id"],
+            )
+            if any(
+                not isinstance(value, str) or str(UUID(value)) != value or UUID(value).int == 0
+                for value in (tenant, owner, evaluator, reviewer)
+            ) or len({owner, evaluator, reviewer}) != 3:
+                raise ValueError("scope")
+            proposal_id = semantic_custody_proposal_id(tenant, owner, metadata["holdout_sha256"])
+            if (
+                metadata["proposal_outcome_id"] != proposal_id
+                or metadata["confirmation_outcome_id"] != semantic_custody_review_id(proposal_id, "confirmed")
+                or payload["outcome_id"] != semantic_custody_review_id(proposal_id, metadata["phase"])
+            ):
+                raise ValueError("identity")
+            recorded = datetime.fromisoformat(payload["recorded_at"])
+            if recorded.utcoffset() is None or recorded > datetime.now(timezone.utc):
+                raise ValueError("chronology")
+        except (TypeError, ValueError, AttributeError, OverflowError) as exc:
+            raise OutcomeStoreError("Invalid semantic custody review identity or time") from exc
+
+    @staticmethod
     def _validated_identity(payload: dict[str, Any]) -> tuple[str, str]:
         tenant_id = PostgresOutcomeStore._require_tenant(payload.get("tenant_id"))
         source = str(payload.get("source") or "").strip()
@@ -761,6 +810,12 @@ class PostgresOutcomeStore(OutcomeStore):
             PostgresOutcomeStore._validate_specialist_participation(payload)
         if source == "intelligence.ml":
             metadata = payload.get("metadata")
+            if (
+                isinstance(metadata, dict)
+                and metadata.get("schema_version") == SEMANTIC_CUSTODY_REVIEW_SCHEMA
+            ):
+                PostgresOutcomeStore._validate_semantic_custody_review(payload, metadata)
+                return tenant_id, source
             if (
                 isinstance(metadata, dict)
                 and metadata.get("schema_version") == SEMANTIC_CUSTODY_PROPOSAL_SCHEMA

@@ -435,3 +435,24 @@ class SemanticCustodyProposal:
     independent_evaluation_admitted: bool = field(default=False, init=False)
     runtime_authorized: bool = field(default=False, init=False)
     promotion_eligible: bool = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticCustodyReviewObservation:
+    """Acknowledgment of exact current sources, not a qualification grant."""
+
+    proposal_outcome_id: str
+    confirmation_outcome_id: str
+    tenant_id: str
+    custodian_user_id: str
+    evaluator_user_id: str
+    reviewer_user_id: str
+    proposal_sha256: str
+    reviewed_at: str
+    exact_proposal_acknowledged: bool = field(default=True, init=False)
+    independent_evaluation_admitted: bool = field(default=False, init=False)
+    independent_groups_verified: bool = field(default=False, init=False)
+    author_verified: bool = field(default=False, init=False)
+    pre_exposure_verified: bool = field(default=False, init=False)
+    runtime_authorized: bool = field(default=False, init=False)
+    promotion_eligible: bool = field(default=False, init=False)
