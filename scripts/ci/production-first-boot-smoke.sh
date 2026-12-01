@@ -923,9 +923,18 @@ import sys
 response = json.loads(sys.argv[1])
 metadata = response.get("metadata") or {}
 assert sys.argv[3] in str(response.get("content") or ""), response
-assert metadata.get("actual_provider") == sys.argv[2], metadata
 assert metadata.get("response_source") not in {"emergency", "unavailable"}, metadata
 assert int(metadata.get("memory_recall_count") or 0) > 0, metadata
+# The stage proves durable profile recall, not provider routing (already
+# proven by the two-turn stage). Accept either a provider-executed answer
+# or the runtime's direct authorized-memory answer, which must carry the
+# explicit grounding flags, never an emergency or degraded fallback.
+provider_executed = metadata.get("actual_provider") == sys.argv[2]
+memory_grounded = (
+    metadata.get("response_source") == "authorized_memory_evidence"
+    and metadata.get("personal_recall_grounded") is True
+)
+assert provider_executed or memory_grounded, metadata
 PY
   # Consumer incident regression: a short follow-up must not cause a long
   # invented biography. Keep this on the real authenticated ChatRuntime path.
