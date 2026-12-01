@@ -73,6 +73,9 @@ class GovernedToolModelAdmission:
     _structured_completion_consumed: bool = field(
         default=False, init=False, repr=False, compare=False,
     )
+    _structured_completion_verified: bool = field(
+        default=False, init=False, repr=False, compare=False,
+    )
 
     @property
     def structured_transport_completion(self) -> StructuredTransportCompletion | None:
@@ -157,7 +160,22 @@ class GovernedToolModelAdmission:
         object.__setattr__(self, "_structured_completion_consumed", True)
         if not self._matches_structured_expression(task, result):
             return None
+        object.__setattr__(self, "_structured_completion_verified", True)
         return self._structured_transport_completion
+
+    def verifies_consumed_structured_completion(
+        self, completion: StructuredTransportCompletion, result: ExpressionResult,
+    ) -> bool:
+        """Inspect successful consumption; never grant another inference."""
+        return (
+            self._structured_completion_consumed
+            and self._structured_completion_verified
+            and type(completion) is StructuredTransportCompletion
+            and completion.admission is self
+            and self._structured_transport_completion is completion
+            and self._structured_expression_result is result
+            and self._matches_structured_expression(completion.task, result)
+        )
 
     def _require_scope(self, *, external: bool = False) -> None:
         from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext

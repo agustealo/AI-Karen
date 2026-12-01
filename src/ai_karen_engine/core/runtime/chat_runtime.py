@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.core.cortex.routing_intents import ATTACHED_DOCUMENT_INTENT
@@ -82,6 +82,11 @@ from ai_karen_engine.services.approvals import (
     get_approval_service,
 )
 
+if TYPE_CHECKING:
+    from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
+    from ai_karen_engine.core.model_runtime.provider_execution import StructuredTransportCompletion
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
 logger = get_logger(__name__)
 
 GATE_RESPONSES = (
@@ -149,6 +154,15 @@ def _stream_fallback_allowed(emitted_text: str) -> bool:
     return not emitted_text
 
 
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _ConsumedAssessmentTransport:
+    """Private reference to the exact successfully consumed execution."""
+
+    admission: GovernedToolModelAdmission
+    completion: StructuredTransportCompletion
+    result: ExpressionResult
+
+
 @dataclass(frozen=True, slots=True)
 class _PremiseAssessmentExecution:
     """Runtime-local immutable observation; not an independent attestation."""
@@ -166,6 +180,59 @@ class _PremiseAssessmentExecution:
     meter: ExecutionBudgetMeter = field(repr=False, compare=False)
     schema_version: str = "premise_assessment_execution_v1"
     independent_verification_proven: bool = False
+    transport: Optional[_ConsumedAssessmentTransport] = field(
+        default=None, repr=False, compare=False,
+    )
+    binding: Optional[PremiseAssessmentInput] = field(
+        default=None, repr=False, compare=False,
+    )
+    judgment_authority: Optional[str] = None
+
+    def to_transport_projection(self) -> Optional[Dict[str, Any]]:
+        """Project consumed wire evidence, not private prompts or a truth claim."""
+        from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
+        from ai_karen_engine.core.model_runtime.provider_execution import StructuredTransportCompletion
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+        from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        transport, binding = self.transport, self.binding
+        if not (
+            type(transport) is _ConsumedAssessmentTransport
+            and type(transport.admission) is GovernedToolModelAdmission
+            and type(transport.completion) is StructuredTransportCompletion
+            and type(binding) is PremiseAssessmentInput
+            and transport.admission.meter is self.meter
+            and transport.admission.policy_decision_id == self.policy_decision_id
+            and binding.answer_sha256 == self.candidate_sha256
+            and binding.input_sha256 == self.input_sha256
+            and transport.completion.task_id == self.task_id
+            and transport.completion.result.provider_id == self.actual_provider
+            and transport.completion.result.model == self.actual_model
+            and transport.result.response_source == self.response_source
+            and transport.completion.task.messages
+                == ResponsePromptBuilder.build_premise_assessment_messages(binding)
+            and transport.completion.task.response_schema == binding.to_response_schema()
+            and transport.admission.verifies_consumed_structured_completion(
+                transport.completion, transport.result,
+            )
+            and self.judgment_authority in {"provider", "belief_engine"}
+        ):
+            return None
+        raw = ResponseValidator.parse_premise_assessment(transport.result.text, binding)
+        if self.judgment_authority == "provider" and not (
+            raw is not None and raw.label == self.assessment_status
+            and raw.evidence_refs == self.evidence_refs
+        ):
+            return None
+        return {
+            "schema_version": "consumed_structured_transport_v1",
+            "input_sha256": transport.completion.input_sha256,
+            "output_sha256": transport.completion.output_sha256,
+            "finish_reason": "stop",
+            "provider_assessment_status": raw.label if raw is not None else "unparseable",
+            "judgment_authority": self.judgment_authority,
+        }
 
     def to_projection(self) -> Dict[str, Any]:
         return {
@@ -5612,12 +5679,15 @@ class ChatRuntime:
         if type(binding) is not PremiseAssessmentInput:
             return None
         calls_before = meter.model_calls
+        consumed: list[_ConsumedAssessmentTransport] = []
         result = await self._execute_bound_assessment(
             request, decision, plan, meter, candidate, binding=binding,
+            consumed_evidence=consumed,
         )
-        if result is None:
+        if result is None or len(consumed) != 1:
             return None
         proposal = ResponseValidator.parse_premise_assessment(result.text, binding)
+        judgment_authority = "provider"
         # Reconcile formal categorical/propositional premises through Karen's
         # canonical BeliefEngine so open-world logical entailment is enforced
         # deterministically rather than left to an uncalibrated chat model.
@@ -5625,6 +5695,7 @@ class ChatRuntime:
             binding.premises, binding.candidate,
         )
         if belief_assessment is not None:
+            judgment_authority = "belief_engine"
             if belief_assessment.verdict is BeliefVerdict.ACTIVE:
                 belief_label = "supported"
                 belief_refs = tuple(
@@ -5671,11 +5742,15 @@ class ChatRuntime:
                 assessment_model_calls=meter.model_calls - calls_before,
                 evidence_refs=tuple(proposal.evidence_refs),
                 meter=meter,
+                transport=consumed[0],
+                binding=binding,
+                judgment_authority=judgment_authority,
             ))
         return proposal
 
     async def _execute_bound_assessment(
         self, request, decision, plan, meter, candidate, *, binding,
+        consumed_evidence: Optional[list[_ConsumedAssessmentTransport]] = None,
     ):
         """Canonical assessment execution; admit only known typed contracts.
 
@@ -5809,12 +5884,17 @@ class ChatRuntime:
         ):
             logger.warning("assessment_rejected:execution_receipt", extra={"stage": "execution_receipt", "assessment_kind": mode, "charged_inference": meter.model_calls > calls_before})
             return None
-        if admission.consume_structured_completion(task, result) is None:
+        completion = admission.consume_structured_completion(task, result)
+        if completion is None:
             logger.warning(
                 "assessment_rejected:transport_completion",
                 extra={"stage": "transport_completion", "assessment_kind": mode},
             )
             return None
+        if consumed_evidence is not None:
+            consumed_evidence.append(_ConsumedAssessmentTransport(
+                admission=admission, completion=completion, result=result,
+            ))
         return result
 
     @staticmethod
@@ -6734,6 +6814,7 @@ class ChatRuntime:
                     and 0 < calls_before < meter.model_calls <= decision.max_model_calls
                     and receipt.evidence_refs == proposal.evidence_refs == expected_refs
                     and type(receipt.evidence_refs[0][0]) is int
+                    and (receipt.transport is None or receipt.to_transport_projection() is not None)
                 ):
                     logger.warning("assessment_rejected:delivery_receipt")
                     proposal = None
@@ -7617,6 +7698,8 @@ class ChatRuntime:
         # nonleased, failed and unverified persistence paths.
         md.extra.pop("verified_citation_receipt_v1", None)
         md.extra.pop("_grounded_memory_ids", None)
+        # Private admission and prompt/result references must not reach clients.
+        md.extra.pop("premise_assessment_execution", None)
         md.extra["consumer_insights"] = build_consumer_insights(
             prompt_telemetry=normalized.get("prompt_telemetry"),
             provider_usage=normalized.get("usage"),
@@ -8914,6 +8997,7 @@ class ChatRuntime:
             and len(refs[0]["content_sha256"]) == 64
             and all(ch in "0123456789abcdef" for ch in refs[0]["content_sha256"])
         )
+        transport_projection = receipt.to_transport_projection() if execution_matches else None
         return {
             "schema_version": "premise_assessment_delivery_v1",
             "policy_decision_id": decision.policy_decision_id,
@@ -8922,8 +9006,9 @@ class ChatRuntime:
             "assessment_status": "supported",
             "transcript_durable": True,
             "independent_verification_proven": False,
-            # A matching runtime projection is not yet immutable execution proof.
-            "assessment_execution_receipt_proven": False,
+            # Transport proof in this outcome payload, not model accuracy,
+            # model-revision qualification or independent database read-back.
+            "assessment_execution_receipt_proven": transport_projection is not None,
             **(
                 {"assessment_execution": {
                     key: execution[key] for key in (
@@ -8932,7 +9017,10 @@ class ChatRuntime:
                         "candidate_sha256", "input_sha256", "assessment_status",
                         "assessment_model_calls", "independent_verification_proven",
                     )
-                } | {"evidence_refs": [dict(refs[0])]}}
+                } | {"evidence_refs": [dict(refs[0])]} | (
+                    {"transport_completion": transport_projection}
+                    if transport_projection is not None else {}
+                )}
                 if execution_matches else {}
             ),
         }

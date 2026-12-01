@@ -720,13 +720,68 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypa
 
     gateway.generate.side_effect = generate
     selected_plan = replace(plan) if outcome == "foreign_plan" else plan
+    execution_evidence = []
     result = await runtime._assess_premise_candidate(
         request, decision, selected_plan, meter, candidate, binding,
+        execution_evidence=execution_evidence,
     )
     assert (result is not None) is (outcome in {"supported", "contradicted", "insufficient_evidence"})
     if result is not None:
         assert result.label == outcome
         assert result.input_sha256 == binding.input_sha256
+        assert len(execution_evidence) == 1
+        receipt = execution_evidence[0]
+        projection = receipt.to_transport_projection()
+        assert projection is not None
+        assert projection["finish_reason"] == "stop"
+        assert projection["provider_assessment_status"] == outcome
+        assert projection["judgment_authority"] in {"provider", "belief_engine"}
+        assert projection["output_sha256"] == hashlib.sha256(
+            receipt.transport.result.text.encode("utf-8")
+        ).hexdigest()
+        assert set(projection) == {
+            "schema_version", "input_sha256", "output_sha256", "finish_reason",
+            "provider_assessment_status", "judgment_authority",
+        }
+        if outcome == "supported":
+            from ai_karen_engine.core.runtime.contracts import ResponseProvenance, ResponseSource
+
+            meta = {
+                "premise_assessment_status": "supported",
+                "premise_assessment_candidate_sha256": binding.answer_sha256,
+                "premise_assessment_input_sha256": binding.input_sha256,
+                "premise_assessment_execution": receipt,
+                "actual_provider": candidate.provider,
+                "actual_model": candidate.model,
+                "degraded_mode": False, "fallback_level": 0,
+                "provenance": ResponseProvenance(
+                    response_source=ResponseSource.MODEL,
+                    provider=candidate.provider, model=candidate.model,
+                    engine="local", fallback_level=0, degradation_reason=None,
+                    correlation_id=context.correlation_id,
+                    decision_id=decision.policy_decision_id,
+                ),
+            }
+
+            def inspect():
+                return ChatRuntime._inspect_premise_assessment_delivery(
+                    decision, meta, text=answer, success=True, transcript_status="persisted",
+                    observed_model_calls=meter.model_calls,
+                    correlation_id=context.correlation_id, execution_meter=meter,
+                )
+
+            durable = inspect()
+            assert durable["assessment_execution_receipt_proven"] is True
+            assert durable["independent_verification_proven"] is False
+            assert durable["assessment_execution"]["transport_completion"] == projection
+            json.dumps(durable)
+            meta["premise_assessment_execution"] = replace(receipt, transport=None)
+            assert inspect()["assessment_execution_receipt_proven"] is False
+            meta["premise_assessment_execution"] = receipt
+            receipt.transport.result.text += " "
+            assert inspect()["assessment_execution_receipt_proven"] is False
+    else:
+        assert execution_evidence == []
     if outcome in {"denied_mode", "foreign_plan", "foreign_premise"}:
         gateway.generate.assert_not_awaited()
         assert meter.model_calls == 1
