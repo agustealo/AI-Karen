@@ -304,3 +304,23 @@ def test_render_beta_blueprint_never_invents_production_credentials() -> None:
         assert f"      - key: {key}\n        generateValue: true" in text
     assert "autoDeployTrigger: off" in text
     assert 'value: "true"\n      - key: KARI_AUTH_BYPASS' not in text
+
+
+def test_production_attachment_activation_flags_are_api_only_and_default_off() -> None:
+    compose = PROD_COMPOSE.read_text(encoding="utf-8")
+    api = _service_block(compose, "api")
+    web = _service_block(compose, "web")
+    signed = (REPO_ROOT / "deploy/compose/docker-compose.signed-release.yml").read_text(encoding="utf-8")
+    template = PROD_ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
+    for flag in (
+        "KARI_ENABLE_AG_UI_BRIDGE",
+        "KARI_ENABLE_AG_UI_DURABLE_RUNS",
+        "KARI_ENABLE_AG_UI_ATTACHMENT_SUBMISSION",
+    ):
+        # Preserve explicit invalid/empty values for typed runtime validation;
+        # never infer enabled from another flag or inherit development env files.
+        assert api.count(f'{flag}: "${{{flag}-false}}"') == 1
+        assert flag not in web
+        assert flag not in signed
+        assert template.count(f"{flag}=false") == 1
+    assert "env_file: !reset []" in api

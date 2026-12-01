@@ -193,6 +193,8 @@ class FeatureFlags:
     enable_ag_ui_bridge: bool = False
     # CK-07A: opt-in only after migration 43 and live multiworker proof.
     enable_ag_ui_durable_runs: bool = False
+    # KEXP: independently opt in to consumer attached sends, not a permission grant.
+    enable_ag_ui_attachment_submission: bool = False
     # KCOMM-02C: opt-in only after canonical marker migration and recovery proof.
     enable_communications_terminal_producer: bool = False
     # KCOMM-03E: best-effort internal invalidation only, no client delivery.
@@ -222,6 +224,14 @@ class FeatureFlags:
     extension_require_https: bool = True
     db_pool_pre_ping: bool = True
     graceful_shutdown: bool = True
+
+
+def ag_ui_attachment_submission_enabled(features: FeatureFlags) -> bool:
+    """One fail-closed transport activation projection; no execution grant."""
+    return all(getattr(features, name, False) is True for name in (
+        "enable_ag_ui_bridge", "enable_ag_ui_durable_runs",
+        "enable_ag_ui_attachment_submission",
+    ))
 
 
 @dataclass
@@ -475,6 +485,13 @@ class RuntimeSettings:
         if env_ag_ui_run_ledger is not None:
             self.features.enable_ag_ui_durable_runs = as_bool(env_ag_ui_run_ledger)
 
+        env_attachment_submission = env("KARI_ENABLE_AG_UI_ATTACHMENT_SUBMISSION")
+        if env_attachment_submission is not None:
+            normalized = env_attachment_submission.strip().lower()
+            if normalized not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
+                raise ValueError("KARI_ENABLE_AG_UI_ATTACHMENT_SUBMISSION must be a boolean")
+            self.features.enable_ag_ui_attachment_submission = normalized in {"1", "true", "yes", "on"}
+
         env_communications = env("KARI_ENABLE_COMMUNICATIONS_TERMINAL_PRODUCER")
         if env_communications is not None:
             normalized = env_communications.strip().lower()
@@ -636,6 +653,11 @@ class RuntimeSettings:
 
         if not 2400 <= self.task_verification.max_answer_chars <= 262144:
             issues.append("Task review answer limit must be between 2400 and 262144 characters")
+
+        if not isinstance(self.features.enable_ag_ui_attachment_submission, bool):
+            issues.append("AG-UI attachment submission flag must be boolean")
+        elif self.features.enable_ag_ui_attachment_submission and not ag_ui_attachment_submission_enabled(self.features):
+            issues.append("AG-UI attachment submission requires bridge and durable runs")
 
         if not isinstance(self.features.enable_chat_document_operations, bool):
             issues.append("Chat document operations flag must be boolean")
