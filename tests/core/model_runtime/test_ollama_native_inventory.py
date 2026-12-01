@@ -389,3 +389,52 @@ def test_registry_revision_read_rejects_unknown_source_before_io(monkeypatch):
     monkeypatch.setattr(provider_execution, "read_provider_inventory_json", forbidden)
     with pytest.raises(provider_execution.ProviderExecutionError, match="revision_inventory_not_eligible"):
         registry.observe_ollama_model_revisions(endpoint, source="unknown")
+
+
+@pytest.mark.parametrize(
+    "observed,max_age,started,completed,current,expected,fence_calls",
+    [
+        (100.0, 30.0, 129.99, 130.01, True, False, 1),
+        (100.0, 30.0, 129.99, 130.0, True, True, 1),
+        (100.0, 30.0, 130.0, 130.0, True, True, 1),
+        (100.0, 30.0, 130.01, 130.01, True, False, 0),
+        (100.0, 30.0, 101.0, 100.5, True, False, 1),
+        (100.0, 30.0, 101.0, 102.0, False, False, 1),
+        (100.0, True, 100.0, 100.0, True, False, 0),
+        (100.0, None, 100.0, 100.0, True, False, 0),
+        (100.0, "30", 100.0, 100.0, True, False, 0),
+        (100.0, 10**400, 100.0, 100.0, True, False, 0),
+        (100.0, float("nan"), 100.0, 100.0, True, False, 0),
+        (100.0, float("inf"), 100.0, 100.0, True, False, 0),
+        (True, 30.0, 100.0, 100.0, True, False, 0),
+        (None, 30.0, 100.0, 100.0, True, False, 0),
+        (10**400, 30.0, 100.0, 100.0, True, False, 0),
+        (float("nan"), 30.0, 100.0, 100.0, True, False, 0),
+        (101.0, 30.0, 100.0, 100.0, True, False, 0),
+        (100.0, 1, 100.0, 101.0, True, True, 1),
+    ],
+)
+def test_bound_revision_inventory_rechecks_freshness_after_registration(
+    monkeypatch, observed, max_age, started, completed, current, expected, fence_calls,
+):
+    from ai_karen_engine.core.model_runtime import ollama_model_inventory as inventory
+
+    now = [started]
+    calls = []
+    registry = object()
+    fence = object()
+    bound = inventory.BoundOllamaRevisionInventory(
+        fence=fence, observations=(), observed_monotonic=observed,
+    )
+    monkeypatch.setattr(inventory.time, "monotonic", lambda: now[0])
+
+    def check_registration(actual_registry, actual_fence):
+        assert actual_registry is registry
+        assert actual_fence is fence
+        calls.append(True)
+        now[0] = completed
+        return current
+
+    monkeypatch.setattr(inventory, "ollama_revision_inventory_fence_is_current", check_registration)
+    assert bound.is_current(registry, max_age_seconds=max_age) is expected
+    assert len(calls) == fence_calls

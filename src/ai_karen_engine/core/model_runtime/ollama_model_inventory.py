@@ -6,7 +6,6 @@ imports that concrete adapter. API projections reuse this selection policy.
 
 from __future__ import annotations
 
-import math
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -222,10 +221,17 @@ class BoundOllamaRevisionInventory:
         self, registry: ProviderRegistryService, *, max_age_seconds: float = 30.0,
     ) -> bool:
         """Check bounded freshness and original registration, not model execution."""
-        age = time.monotonic() - self.observed_monotonic
-        return (
-            math.isfinite(max_age_seconds)
-            and 0 < max_age_seconds <= 30.0
-            and 0 <= age <= max_age_seconds
-            and ollama_revision_inventory_fence_is_current(registry, self.fence)
-        )
+        if type(max_age_seconds) not in (int, float) or not 0 < max_age_seconds <= 30.0:
+            return False
+        observed = self.observed_monotonic
+        if type(observed) not in (int, float):
+            return False
+        started = time.monotonic()
+        if not started - max_age_seconds <= observed <= started:
+            return False
+        if not ollama_revision_inventory_fence_is_current(registry, self.fence):
+            return False
+        # Registration checks can take time. Reject expiry or a regressing
+        # clock before returning an affirmative freshness observation.
+        completed = time.monotonic()
+        return started <= completed and completed - max_age_seconds <= observed <= completed
