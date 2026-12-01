@@ -10,6 +10,7 @@ from __future__ import annotations
 import hmac
 import json
 import re
+import secrets
 from urllib.parse import urlsplit
 from typing import Any, Mapping, Protocol
 
@@ -51,7 +52,10 @@ class MainExtension(ExtensionBase):
         self._native_body_limit = channel.max_native_body_bytes
         self._secret_resolver: HostSecretResolver | None = None
         self._http_client: httpx.AsyncClient | None = None
-        self._started: set[tuple[str, str, int]] = set()
+        # Process-local proof of the exact Vault bundle authorized at start.
+        # Retain no plaintext credentials or unkeyed credential hashes.
+        self._activation_digest_key = secrets.token_bytes(32)
+        self._started: dict[tuple[str, str, int], bytes] = {}
 
     def bind_host_services(
         self, *, secret_resolver: HostSecretResolver, http_client: httpx.AsyncClient,
@@ -84,7 +88,7 @@ class MainExtension(ExtensionBase):
         if settings.get("private_chats_only", True) is not True:
             raise ValueError("Only authenticated private text chats are supported")
 
-    async def _secrets(self, connection: ChannelConnection) -> tuple[str, str]:
+    async def _resolve_secrets(self, connection: ChannelConnection) -> tuple[str, str]:
         if self._secret_resolver is None:
             raise PermissionError("Host-governed credential resolution is unavailable")
         bundle = await self._secret_resolver(
@@ -104,6 +108,31 @@ class MainExtension(ExtensionBase):
             raise PermissionError("Telegram channel credentials are incomplete")
         return webhook_secret, bot_token
 
+    def _credential_digest(
+        self, connection: ChannelConnection, bundle: tuple[str, str],
+    ) -> bytes:
+        payload = json.dumps(
+            [connection.credential_handle, *bundle], ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("ascii")
+        return hmac.digest(self._activation_digest_key, payload, "sha256")
+
+    async def _secrets(self, connection: ChannelConnection) -> tuple[str, str]:
+        self._require_active(connection)
+        key = self._activation_key(connection)
+        expected = self._started[key]
+        bundle = await self._resolve_secrets(connection)
+        # The host may have stopped or replaced the activation while Vault
+        # was awaited. A changed bundle never inherits an older activation.
+        current = self._started.get(key)
+        if (
+            current is None
+            or not hmac.compare_digest(current, expected)
+            or not hmac.compare_digest(expected, self._credential_digest(connection, bundle))
+        ):
+            raise PermissionError("Telegram activation credentials changed or revoked")
+        return bundle
+
     @staticmethod
     def _activation_key(connection: ChannelConnection) -> tuple[str, str, int]:
         return connection.tenant_id, connection.connection_id, connection.revision
@@ -119,7 +148,13 @@ class MainExtension(ExtensionBase):
     async def start(self, *, connection: ChannelConnection) -> None:
         if not connection.enabled or self._http_client is None:
             raise PermissionError("Host must provision an enabled connection and network client")
-        _, token = await self._secrets(connection)
+        bundle = await self._resolve_secrets(connection)
+        _, token = bundle
+        key = self._activation_key(connection)
+        digest = self._credential_digest(connection, bundle)
+        existing = self._started.get(key)
+        if existing is not None and not hmac.compare_digest(existing, digest):
+            raise PermissionError("Telegram activation credentials changed or revoked")
         # Host authorization is not a claim that Telegram recognizes this bot.
         # Probe read-only identity before the channel activation CAS may commit.
         # The host-owned client enforces the configured network timeout and TLS.
@@ -143,11 +178,14 @@ class MainExtension(ExtensionBase):
         except Exception:
             # Never leak bot tokens, native request URLs or provider body text.
             raise PermissionError("Telegram provider identity check failed") from None
-        self._started.add(self._activation_key(connection))
+        existing = self._started.get(key)
+        if existing is not None and not hmac.compare_digest(existing, digest):
+            raise PermissionError("Telegram activation credentials changed or revoked")
+        self._started[key] = digest
 
     async def stop(self, *, connection: ChannelConnection) -> None:
         self._started = {
-            key for key in self._started
+            key: digest for key, digest in self._started.items()
             if key[:2] != (connection.tenant_id, connection.connection_id)
         }
 
