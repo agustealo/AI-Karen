@@ -470,3 +470,22 @@ class SemanticEvaluationReservation:
     independent_evaluation_admitted: bool = field(default=False, init=False)
     runtime_authorized: bool = field(default=False, init=False)
     promotion_eligible: bool = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticReservationRecovery:
+    """Exact ledger observation after an uncertain reservation response.
+
+    No execution or terminal outcome is inferred from a spent slot.
+    """
+
+    reservation_outcome_id: str
+    proposal_outcome_id: str
+    plan_sha256: str
+    recorded_at: str
+    review_withdrawn: bool
+    reservation_spent: bool = field(default=True, init=False)
+    execution_outcome: str = field(default="unknown", init=False)
+    retry_authorized: bool = field(default=False, init=False)
+    runtime_authorized: bool = field(default=False, init=False)
+    promotion_eligible: bool = field(default=False, init=False)

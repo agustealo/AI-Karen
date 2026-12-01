@@ -23,6 +23,7 @@ from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     SemanticCustodyProposal,
     SemanticCustodyReviewObservation,
     SemanticEvaluationReservation,
+    SemanticReservationRecovery,
     diagnostic_sha256,
     SemanticCustodyObservation,
     SemanticQualificationPlan,
@@ -380,26 +381,7 @@ class GovernedSemanticCustodyReview:
         return identities
 
     async def _read(self, tenant: str, owner: str, ids: list[str]) -> dict:
-        rows = await asyncio.to_thread(
-            self._ledger.list_scoped_outcomes_by_ids,
-            tenant, user_id=owner, source="intelligence.ml", outcome_ids=ids,
-        )
-        if not isinstance(rows, list):
-            raise OutcomeStoreError("Semantic review receipts unavailable")
-        indexed = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                raise OutcomeStoreError("Malformed semantic review receipt")
-            identifier = row.get("outcome_id")
-            if (
-                identifier not in ids or identifier in indexed
-                or row.get("tenant_id") != tenant or row.get("user_id") != owner
-                or row.get("source") != "intelligence.ml"
-            ):
-                raise OutcomeStoreError("Semantic review receipt scope mismatch")
-            PostgresOutcomeStore._validated_identity(row)
-            indexed[identifier] = row
-        return indexed
+        return await _read_scoped_semantic_rows(self._ledger, tenant, owner, ids)
 
     @staticmethod
     def _proposal(row, *, evaluator_id: str, plan_sha256: str, holdout_sha256: str):
@@ -650,3 +632,101 @@ class GovernedSemanticCustodyReview:
         return SemanticEvaluationReservation(
             reservation_id, proposal_id, confirmation_id, expected_plan_sha256, recorded,
         )
+
+
+async def _read_scoped_semantic_rows(ledger: OutcomeStore, tenant: str, owner: str, ids: list[str]) -> dict:
+    rows = await asyncio.to_thread(
+        ledger.list_scoped_outcomes_by_ids,
+        tenant, user_id=owner, source="intelligence.ml", outcome_ids=ids,
+    )
+    if not isinstance(rows, list):
+        raise OutcomeStoreError("Semantic review receipts unavailable")
+    indexed = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise OutcomeStoreError("Malformed semantic review receipt")
+        identifier = row.get("outcome_id")
+        if (
+            identifier not in ids or identifier in indexed
+            or row.get("tenant_id") != tenant or row.get("user_id") != owner
+            or row.get("source") != "intelligence.ml"
+        ):
+            raise OutcomeStoreError("Semantic review receipt scope mismatch")
+        PostgresOutcomeStore._validated_identity(row)
+        indexed[identifier] = row
+    return indexed
+
+
+
+async def recover_semantic_reservation(
+    *, custodian: AuthenticatedPrincipal, holdout_sha256: str,
+    expected_plan_sha256: str, outcome_store: OutcomeStore | None = None,
+) -> SemanticReservationRecovery | None:
+    """Recover an exact historical spent-slot observation after uncertain I/O.
+
+    Requires the authenticated owner, not current corpus access, evaluator
+    presence or reviewer permission. The exact scoped read is a single ledger
+    snapshot, not a live authorization or revocation fence. Missing evidence
+    never permits retry. No inferred success, failure or cancellation.
+    """
+    identity = _authority(custodian)
+    tenant, owner = identity[:2]
+    if any(
+        not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+        for value in (holdout_sha256, expected_plan_sha256)
+    ):
+        raise ValueError("Invalid semantic recovery commitment")
+    ledger = outcome_store if outcome_store is not None else get_outcome_store()
+    if not isinstance(ledger, PostgresOutcomeStore):
+        raise OutcomeStoreError("Semantic reservation recovery requires canonical PostgreSQL store")
+    proposal_id = semantic_custody_proposal_id(tenant, owner, holdout_sha256)
+    confirmation_id = semantic_custody_review_id(proposal_id, "confirmed")
+    withdrawal_id = semantic_custody_review_id(proposal_id, "withdrawn")
+    reservation_id = semantic_evaluation_reservation_id(proposal_id)
+    rows = await _read_scoped_semantic_rows(
+        ledger, tenant, owner, [proposal_id, confirmation_id, withdrawal_id, reservation_id],
+    )
+    if _authority(custodian) != identity:
+        raise PermissionError("Semantic recovery actor authority changed")
+    reservation = rows.get(reservation_id)
+    if reservation is None:
+        return None
+    proposal, confirmation = rows.get(proposal_id), rows.get(confirmation_id)
+    if proposal is None or confirmation is None:
+        raise OutcomeStoreError("Semantic recovery lineage incomplete")
+    meta = reservation["metadata"]
+    if (
+        meta.get("schema_version") != SEMANTIC_EVALUATION_RESERVATION_SCHEMA
+        or proposal["metadata"].get("schema_version") != SEMANTIC_CUSTODY_PROPOSAL_SCHEMA
+        or confirmation["metadata"].get("schema_version") != SEMANTIC_CUSTODY_REVIEW_SCHEMA
+        or meta["plan_sha256"] != expected_plan_sha256
+        or meta["holdout_sha256"] != holdout_sha256
+        or proposal["metadata"]["plan_sha256"] != expected_plan_sha256
+        or proposal["metadata"]["holdout_sha256"] != holdout_sha256
+        or proposal["metadata"]["evaluator_user_id"] != meta["evaluator_user_id"]
+        or proposal["metadata"]["source_snapshot_sha256"] != meta["source_snapshot_sha256"]
+        or meta["proposal_sha256"] != semantic_custody_payload_sha256(proposal)
+        or meta["confirmation_sha256"] != semantic_custody_payload_sha256(confirmation)
+        or not GovernedSemanticCustodyReview._confirmation_matches(
+            proposal, confirmation, meta["reviewer_user_id"],
+        )
+        or datetime.fromisoformat(reservation["recorded_at"])
+            < datetime.fromisoformat(confirmation["recorded_at"])
+    ):
+        raise OutcomeStoreError("Semantic recovery commitment mismatch")
+    withdrawal = rows.get(withdrawal_id)
+    if withdrawal is not None:
+        expected = GovernedSemanticCustodyReview._review_payload(
+            proposal, meta["reviewer_user_id"], "withdrawn",
+        )
+        if (
+            withdrawal["metadata"] != expected["metadata"]
+            or datetime.fromisoformat(withdrawal["recorded_at"])
+                < datetime.fromisoformat(confirmation["recorded_at"])
+        ):
+            raise OutcomeStoreError("Semantic recovery withdrawal lineage mismatch")
+    return SemanticReservationRecovery(
+        reservation_outcome_id=reservation_id, proposal_outcome_id=proposal_id,
+        plan_sha256=expected_plan_sha256, recorded_at=reservation["recorded_at"],
+        review_withdrawn=withdrawal is not None,
+    )

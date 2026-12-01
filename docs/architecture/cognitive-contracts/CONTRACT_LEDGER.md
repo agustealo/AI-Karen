@@ -398,3 +398,30 @@ even after a lost response; no retry may silently create a second one.
 Existing disposable PostgreSQL test adds concurrent duplicate reservation,
 strict-path/commitment denial, withdrawal after reservation and replay
 denial, exact read-back and RLS isolation. Pending exact-head execution.
+
+
+## KOSA-01B.2A.2D.4I.1: Ordered ledger races and conservative response recovery
+
+Reconciled head 37cf8889728f3a8f01346ae1bef738cba39d97b1 passed 13/14
+workflows including Main Quality, Cognitive Proof, Training Engine and
+Cognitive Review PostgreSQL. Ollama Settings Live E2E 46595078457 failed
+gateway_provenance_unverified at reasoned_response. No merge or bypass.
+
+Reuse canonical strict scoped OutcomeStore reads for owner-only historical
+reservation recovery. Exact proposal, confirmation, reservation and optional
+withdrawal identities/digests must reconcile; the resulting observation says
+only spent slot and unknown execution outcome, with retry/runtime/promotion
+authority false. No corpus/source read, new storage, new schema, terminal
+receipt fabrication or provider execution. Absence is not retry permission.
+Caller must obtain the owner principal from trusted authentication.
+Withdrawal clocks are not commit order; a later committed withdrawal may
+carry an earlier event clock than a reservation. Source/reviewer freshness
+is not inferred from historical recovery. Real source release, executor
+admission and actual terminal evidence remain outstanding.
+
+Extend the existing disposable PostgreSQL test with both ordered
+withdrawal/reservation interleavings: hold the winner's proposal row lock,
+start the contender in a separate canonical transaction, observe the actual
+pg_blocking_pids wait edge before committing, assert exact persisted events
+and conservative recovery. Also cover owner-only recovery, altered plan
+digest, withdrawn state and unknown outcome. New tests pending execution.

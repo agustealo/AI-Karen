@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 import asyncpg
 import pytest
+from sqlalchemy import text
 
 from ai_karen_engine.auth.rbac_middleware import Permission
 from ai_karen_engine.core.intelligence.ml.contracts import (
@@ -47,6 +48,8 @@ from ai_karen_engine.core.runtime.outcome.store import (
     OutcomeStoreError, PostgresOutcomeStore,
 )
 from ai_karen_engine.platform.security.principal import AuthenticatedPrincipal
+from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+from ai_karen_engine.core.intelligence.ml.evaluation.semantic_custody import recover_semantic_reservation
 
 _ROOT = Path(__file__).resolve().parents[2]
 _MIGRATIONS = (
@@ -501,6 +504,31 @@ async def test_real_postgres_exact_oracle_reviewer_receipt_rls_and_replay(tmp_pa
             store.list_scoped_outcomes_by_ids,
             tenant_a, user_id=subject_a, source="intelligence.ml", outcome_ids=[reservation_id],
         ) == [reservation]
+        recovery_actor = AuthenticatedPrincipal(
+            user_id=subject_a, tenant_id=tenant_a, session_id="custodian-recovery",
+        )
+        recovered = await recover_semantic_reservation(
+            custodian=recovery_actor, holdout_sha256="b" * 64,
+            expected_plan_sha256="c" * 64, outcome_store=store,
+        )
+        assert recovered is not None and recovered.reservation_spent
+        assert recovered.reservation_outcome_id == reservation_id
+        assert recovered.execution_outcome == "unknown"
+        assert not recovered.review_withdrawn
+        assert not recovered.retry_authorized
+        assert not recovered.runtime_authorized
+        assert not recovered.promotion_eligible
+        with pytest.raises(OutcomeStoreError, match="commitment"):
+            await recover_semantic_reservation(
+                custodian=recovery_actor, holdout_sha256="b" * 64,
+                expected_plan_sha256="f" * 64, outcome_store=store,
+            )
+        assert await recover_semantic_reservation(
+            custodian=AuthenticatedPrincipal(
+                user_id=reviewer_a, tenant_id=tenant_a, session_id="other-owner",
+            ), holdout_sha256="b" * 64, expected_plan_sha256="c" * 64,
+            outcome_store=store,
+        ) is None
         withdrawal = {
             **confirmation,
             "outcome_id": semantic_withdrawal_id,
@@ -540,6 +568,105 @@ async def test_real_postgres_exact_oracle_reviewer_receipt_rls_and_replay(tmp_pa
         )
         assert len(numeric) == 1
         assert numeric[0]["metadata"]["schema_version"] == "ml_predictor_evidence_v1"
+        recovered = await recover_semantic_reservation(
+            custodian=recovery_actor, holdout_sha256="b" * 64,
+            expected_plan_sha256="c" * 64, outcome_store=store,
+        )
+        assert recovered is not None and recovered.review_withdrawn
+        assert recovered.execution_outcome == "unknown"
+        assert not recovered.retry_authorized
+
+        # Prove both orderings with real concurrent transactions. Do not
+        # infer blocking from a sleep: observe the wait edge in PostgreSQL.
+        for withdrawal_first, holdout_digest in ((True, "1" * 64), (False, "2" * 64)):
+            pid = semantic_custody_proposal_id(tenant_a, subject_a, holdout_digest)
+            cid = semantic_custody_review_id(pid, "confirmed")
+            wid = semantic_custody_review_id(pid, "withdrawn")
+            rid = semantic_evaluation_reservation_id(pid)
+            ordered_proposal = {
+                **proposal, "outcome_id": pid,
+                "metadata": {**proposal["metadata"], "holdout_sha256": holdout_digest},
+            }
+            await store.save_unique_outcome_async(ordered_proposal)
+            ordered_confirmation = {
+                **confirmation, "outcome_id": cid,
+                "metadata": {
+                    **confirmation["metadata"], "proposal_outcome_id": pid,
+                    "confirmation_outcome_id": cid, "holdout_sha256": holdout_digest,
+                    "proposal_sha256": semantic_custody_payload_sha256(ordered_proposal),
+                },
+            }
+            await store.save_unique_outcome_async(ordered_confirmation)
+            # Both event clocks are generated before lock acquisition.
+            # Commit order, not caller timestamps, decides the winner.
+            ordered_withdrawal = {
+                **ordered_confirmation, "outcome_id": wid,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+                "metadata": {**ordered_confirmation["metadata"], "phase": "withdrawn"},
+            }
+            ordered_reservation = {
+                **reservation, "outcome_id": rid,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+                "metadata": {
+                    **reservation["metadata"], "proposal_outcome_id": pid,
+                    "confirmation_outcome_id": cid, "holdout_sha256": holdout_digest,
+                    "proposal_sha256": semantic_custody_payload_sha256(ordered_proposal),
+                    "confirmation_sha256": semantic_custody_payload_sha256(ordered_confirmation),
+                },
+            }
+            winner, contender = (
+                (ordered_withdrawal, ordered_reservation) if withdrawal_first
+                else (ordered_reservation, ordered_withdrawal)
+            )
+            contender_pids = asyncio.Queue(maxsize=1)
+
+            async def append_contender():
+                async with async_transaction_scope(tenant_a) as session:
+                    backend = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                    await contender_pids.put(backend)
+                    await store.append_in_transaction(session, contender)
+
+            task = None
+            try:
+                async with async_transaction_scope(tenant_a) as session:
+                    holder = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                    await store.append_in_transaction(session, winner)
+                    task = asyncio.create_task(append_contender())
+                    contender_pid = await asyncio.wait_for(contender_pids.get(), timeout=10)
+                    async with asyncio.timeout(10):
+                        while holder not in await raw.fetchval(
+                            "SELECT pg_blocking_pids($1)", contender_pid,
+                        ):
+                            assert not task.done(), "Contender bypassed proposal row lock"
+                            await asyncio.sleep(0.02)
+                    assert not task.done()
+                if withdrawal_first:
+                    with pytest.raises(OutcomeStoreError, match="withdrawn"):
+                        await asyncio.wait_for(task, timeout=10)
+                else:
+                    await asyncio.wait_for(task, timeout=10)
+            finally:
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            observed = await asyncio.to_thread(
+                store.list_scoped_outcomes_by_ids,
+                tenant_a, user_id=subject_a, source="intelligence.ml",
+                outcome_ids=[pid, cid, wid, rid],
+            )
+            assert {row["outcome_id"] for row in observed} == (
+                {pid, cid, wid} if withdrawal_first else {pid, cid, wid, rid}
+            )
+            recovered = await recover_semantic_reservation(
+                custodian=recovery_actor, holdout_sha256=holdout_digest,
+                expected_plan_sha256="c" * 64, outcome_store=store,
+            )
+            if withdrawal_first:
+                assert recovered is None
+            else:
+                assert recovered is not None and recovered.review_withdrawn
+                assert recovered.execution_outcome == "unknown"
+                assert not recovered.retry_authorized
     finally:
         await raw.close()
 
