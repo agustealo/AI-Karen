@@ -11,6 +11,7 @@ on:
       - "scripts/ci/verification_strategy_pair_live_proof.py"
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
+      - "tests/ci/test_ollama_revision_workflow.py"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
@@ -30,6 +31,7 @@ on:
       - "scripts/ci/verification_strategy_pair_live_proof.py"
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
+      - "tests/ci/test_ollama_revision_workflow.py"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
@@ -95,6 +97,12 @@ jobs:
           done
           docker system prune --all --force --volumes
           df -h /
+
+      - name: Exercise revision provenance capture and comparison without a daemon
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src python -m unittest discover -s tests/ci -p test_ollama_revision_workflow.py
 
       - name: Start a real Ollama daemon and install a small model
         shell: bash
