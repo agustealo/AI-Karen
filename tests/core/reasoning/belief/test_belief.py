@@ -11,6 +11,7 @@ import pytest
 from ai_karen_engine.core.reasoning.belief.contracts import (
     BeliefClaim,
     BeliefVerdict,
+    UncertaintySource,
     ClaimStatus,
     ClaimScope,
     ClaimTemporalValidity,
@@ -608,6 +609,41 @@ class TestCategoricalEntailmentReconciliation:
         if expected is BeliefVerdict.INSUFFICIENT_EVIDENCE:
             assert not result.evidence_refs
             assert not result.contradictions
+
+    @pytest.mark.parametrize(
+        ("premises", "candidate"),
+        [
+            (("X is A. X is not A.",), "X is A."),
+            (("X is A. X is not A.",), "X is not A."),
+            (("X is A.", "X is not A.", "Y is C."), "Y is C."),
+            (("X is A. X is not A.",), "Y is Z."),
+            (("All A are B. X is A. X is not B.",), "X is B."),
+            (("All A are B. All B are C. X is A. X is not C.",), "X is C."),
+            (("No A is B. X is A. X is B.",), "No A is B."),
+            (("All A are B. No B is C. X is A. X is C.",), "X is C."),
+            (("No A is A. X is A.",), "All A are A."),
+            (("All A are B. All B are A. X is B. X is not A.",), "X is A."),
+            (("X is A.", "x IS NOT a."), "X is A."),
+        ],
+    )
+    def test_inconsistent_formal_premises_abstain_without_provider_fallback(
+        self, premises: tuple[str, ...], candidate: str
+    ) -> None:
+        result = BeliefEngine().assess_categorical_entailment(premises, candidate)
+        assert result is not None
+        assert result.verdict is BeliefVerdict.INSUFFICIENT_EVIDENCE
+        assert "inconsistent_premises" in result.reason_codes
+        assert UncertaintySource.CONTRADICTORY_EVIDENCE in result.uncertainty_sources
+        assert not result.evidence_refs
+        assert not result.contradictions
+
+    def test_empty_class_rules_are_not_inconsistent_without_a_witness(self):
+        result = BeliefEngine().assess_categorical_entailment(
+            ("All A are B. No A is B.",), "No A is B."
+        )
+        assert result is not None
+        assert result.verdict is BeliefVerdict.ACTIVE
+        assert "inconsistent_premises" not in result.reason_codes
 
     def test_non_supporting_qualifying_evidence_returns_insufficient_evidence(self):
         engine = BeliefEngine()
