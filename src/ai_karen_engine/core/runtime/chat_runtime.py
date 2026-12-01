@@ -6639,6 +6639,10 @@ class ChatRuntime:
             *(generation_meta.get("execution_spans") or []),
         ]
         result["reasoning_generation_mode"] = "model_after_authorized_reasoning"
+        # Only generation may supply a model receipt. A missing receipt
+        # cannot be filled from reasoning activation or preflight metadata.
+        if "provenance" not in generation_meta:
+            result.pop("provenance", None)
         return result
 
     @staticmethod
@@ -6994,7 +6998,7 @@ class ChatRuntime:
                     "reasoning_id", "reasoning_status",
                     "reasoning_model_calls", "reasoning_steps",
                     "verification_strategy_executed",
-                    "execution_spans",
+                    "execution_spans", "provenance",
                 }
             },
         }
@@ -7020,6 +7024,8 @@ class ChatRuntime:
                     for hypothesis in result.hypotheses[:6]
                 ],
             }
+        # Reasoning-only lineage is recorded above. It does not establish
+        # a provider generation receipt or an observed model identity.
         return text, provider_meta
 
     async def _run_reasoning_stream(

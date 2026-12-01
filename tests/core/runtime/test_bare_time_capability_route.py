@@ -20,7 +20,7 @@ from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
 
 @pytest.mark.parametrize(
     "prompt",
-    ["time", "Time", "TIME?", " time ", "time.", "current time", "time now"],
+    ["time", "Time", "TIME?", " time ", "time.", "current time", "time now", "The hour", "hour?"],
 )
 def test_bare_clock_requests_require_governed_time_query(prompt: str) -> None:
     decision = resolve_capability_decision(prompt)
@@ -41,6 +41,7 @@ def test_bare_clock_requests_require_governed_time_query(prompt: str) -> None:
         "time complexity",
         "what is time complexity",
         "time in physics",
+        "the hour of the wolf",
         "time in literature",
         "time series forecasting",
     ],

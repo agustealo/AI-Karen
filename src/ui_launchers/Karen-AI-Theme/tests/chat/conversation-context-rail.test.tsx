@@ -5,6 +5,45 @@ import ConversationContextRail from '@/components/chat/ConversationContextRail';
 import type { AgentStepEvent } from '@/lib/types';
 
 describe('ConversationContextRail', () => {
+  it('consolidates absent embedded diagnostics without inventing resource or capability state', () => {
+    render(<ConversationContextRail embedded metadata={{
+      actual_provider: 'ollama-local',
+      actual_model: 'namespace/long-model:tag',
+      response_source: 'provider_runtime',
+      fallback_level: 1,
+      degraded_mode: true,
+    }} agentSteps={[]} />);
+    const notice = screen.getByTestId('karen-unreported-response-context');
+    expect(notice.textContent).toContain('memory and intent context');
+    expect(notice.textContent).toContain('request-scoped permissions');
+    expect(notice.textContent).toContain('does not establish');
+    expect(screen.queryByText('Turn intelligence')).toBeNull();
+    expect(screen.queryByText('Guardrails & capabilities')).toBeNull();
+    expect(screen.queryByText('resources idle')).toBeNull();
+    expect(screen.getByText('namespace/long-model:tag')).toBeTruthy();
+    expect(screen.getByText('fallback L1')).toBeTruthy();
+    expect(screen.getAllByText('degraded').length).toBeGreaterThan(0);
+  });
+
+  it('retains reported memory, policy and approval evidence in the embedded deck', () => {
+    render(<ConversationContextRail embedded metadata={{
+      memory_recall_status: 'completed',
+      capability_receipt: {
+        allowed_capabilities: ['memory.read'],
+        forbidden_capabilities: ['external.write'],
+        requires_human_gate: true,
+      },
+    }} agentSteps={[]} />);
+    expect(screen.queryByTestId('karen-unreported-response-context')).toBeNull();
+    expect(screen.getByText('Turn intelligence')).toBeTruthy();
+    expect(screen.getByText('memory completed')).toBeTruthy();
+    expect(screen.queryByText(/No memory, intent, or continuity insight/)).toBeNull();
+    expect(screen.getByText('Guardrails & capabilities')).toBeTruthy();
+    expect(screen.getByText('memory.read')).toBeTruthy();
+    expect(screen.getByText('external.write')).toBeTruthy();
+    expect(screen.getByText('Human attention')).toBeTruthy();
+  });
+
   it('contrasts requested and actual backend-reported model identities', () => {
     render(<ConversationContextRail metadata={{
       requested_provider: 'ollama',

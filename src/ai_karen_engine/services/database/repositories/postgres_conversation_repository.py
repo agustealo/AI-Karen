@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Sequence, TYPE_CHECKING
 
@@ -27,6 +28,9 @@ from ai_karen_engine.services.database.repositories.conversation_repository impo
     COMPLETED_ATTACHMENT_RECEIPT_KEY,
     Conversation,
     ConversationQuery,
+    ConversationTextSearchHit,
+    ConversationTextSearchPage,
+    ConversationTextSearchQuery,
     ConversationRepository,
     Message,
     RepositoryResult,
@@ -379,6 +383,102 @@ class PostgresConversationRepository(ConversationRepository):
                 return RepositoryResult(success=True, data=conversations)
         except Exception as exc:
             return _repository_failure("list_conversations", exc)
+
+    @instrument_repository(
+        operation="search_owned_text", repository="PostgresConversationRepository"
+    )
+    async def search_owned_text(self, query: ConversationTextSearchQuery) -> RepositoryResult:
+        """Read a bounded ordinary-history page; no metadata or model access.
+
+        The caller must establish authenticated authority. Private-persona
+        discovery is excluded. Ordering is deterministic, not a cross-request
+        MVCC snapshot.
+        """
+        try:
+            query.validate()
+            tenant_id = str(uuid.UUID(query.tenant_id))
+            user_id = str(uuid.UUID(query.user_id))
+            before_id = str(uuid.UUID(query.before_conversation_id)) if query.before_conversation_id else None
+        except (ValueError, TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_search_query")
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        try:
+            async with await self._session() as session:
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+                await apply_authenticated_transaction_context(
+                    session, tenant_id=tenant_id, user_id=user_id,
+                )
+                await session.execute(text("SET LOCAL statement_timeout = '1500ms'"))
+                result = await session.execute(
+                    text("""
+                        WITH owned AS (
+                            SELECT c.conversation_id, c.title,
+                                   COALESCE(c.updated_at, c.created_at,
+                                            TIMESTAMP '1970-01-01') AS sort_at,
+                                   strpos(lower(COALESCE(c.title, '')), lower(:needle)) AS title_position
+                            FROM conversations c
+                            WHERE c.tenant_id = :tenant_id AND c.user_id = :user_id
+                              AND c.is_active IS TRUE
+                              AND jsonb_typeof(COALESCE(c.conversation_metadata, '{}'::jsonb)) = 'object'
+                              AND COALESCE(c.conversation_metadata->'persona_scope_id',
+                                           'null'::jsonb) = 'null'::jsonb
+                        )
+                        SELECT c.conversation_id, left(COALESCE(c.title, ''), 240) AS title,
+                               c.sort_at,
+                               CASE WHEN c.title_position > 0 THEN 'title' ELSE 'message' END AS match_kind,
+                               CASE WHEN c.title_position > 0 THEN
+                                   substring(c.title FROM greatest(1, c.title_position - 40) FOR 240)
+                                   ELSE m.excerpt END AS excerpt,
+                               m.message_id
+                        FROM owned c
+                        LEFT JOIN LATERAL (
+                            SELECT msg.message_id,
+                                   substring(msg.content FROM greatest(
+                                       1, strpos(lower(msg.content), lower(:needle)) - 40
+                                   ) FOR 240) AS excerpt
+                            FROM messages msg
+                            WHERE msg.conversation_id = c.conversation_id AND c.title_position = 0
+                              AND msg.role IN ('user', 'assistant')
+                              AND jsonb_typeof(COALESCE(msg.message_metadata, '{}'::jsonb)) = 'object'
+                              AND COALESCE(msg.message_metadata->'persona_scope_id',
+                                           'null'::jsonb) = 'null'::jsonb
+                              AND strpos(lower(msg.content), lower(:needle)) > 0
+                            ORDER BY msg.created_at DESC NULLS LAST, msg.message_id DESC
+                            LIMIT 1
+                        ) m ON TRUE
+                        WHERE (c.title_position > 0 OR m.message_id IS NOT NULL)
+                          AND (CAST(:before_at AS timestamp) IS NULL OR
+                               (c.sort_at, c.conversation_id) <
+                               (CAST(:before_at AS timestamp), CAST(:before_id AS uuid)))
+                        ORDER BY c.sort_at DESC, c.conversation_id DESC
+                        LIMIT :fetch_limit
+                    """),
+                    {
+                        "tenant_id": tenant_id, "user_id": user_id,
+                        "needle": query.text.strip(),
+                        "before_at": query.before_updated_at, "before_id": before_id,
+                        "fetch_limit": query.limit + 1,
+                    },
+                )
+                rows = result.fetchall()
+                hits = tuple(
+                    ConversationTextSearchHit(
+                        conversation_id=str(row.conversation_id), title=row.title,
+                        updated_at=row.sort_at, match_kind=row.match_kind, excerpt=row.excerpt,
+                        message_id=str(row.message_id) if row.message_id else None,
+                    )
+                    for row in rows[:query.limit]
+                )
+                return RepositoryResult(
+                    success=True,
+                    data=ConversationTextSearchPage(hits=hits, has_more=len(rows) > query.limit),
+                )
+        except Exception as exc:
+            return _repository_failure("search_owned_text", exc)
 
     @instrument_repository(
         operation="count_conversations",
