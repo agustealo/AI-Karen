@@ -198,32 +198,36 @@ jobs:
           # the exact weights used by an individual inference.
           capture_revision() {
             local phase="$1"
-            local image_id
-            image_id="$(docker inspect --format '{{.Image}}' karen-ci-ollama)"
+            local image_identity
+            image_identity="$(docker inspect --format '{{.Id}} {{.Image}}' karen-ci-ollama)"
             curl --fail --silent --show-error --max-time 10 --max-filesize 4194304 \
               http://127.0.0.1:11434/api/tags | \
-              python -c 'import json, os, re, sys
+              PYTHONPATH=src python -c 'import json, os, re, sys
           from pathlib import Path
-          phase, image_id = sys.argv[1:]
+          from ai_karen_engine.core.model_runtime.ollama_model_inventory import parse_ollama_revision_inventory
+
+          phase, image_identity = sys.argv[1:]
+          container_id, image_id = image_identity.split()
           wanted = os.environ["OLLAMA_CI_MODEL"]
           payload = json.load(sys.stdin)
-          assert isinstance(payload, dict) and payload.get("error") is None
-          models = payload["models"]
-          assert isinstance(models, list)
-          matches = [item for item in models if isinstance(item, dict) and item.get("name") == wanted]
-          assert len(matches) == 1, "Expected exactly one installed model record"
-          item = matches[0]
-          assert item.get("model", wanted) == wanted, "Conflicting model identity"
-          digest = item.get("digest")
-          assert isinstance(digest, str) and re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", digest), "Missing or invalid native manifest digest"
+          observations = parse_ollama_revision_inventory(payload)
+          # Keep the live fixture stricter than general inventory discovery:
+          # the requested name must appear in exactly one native record.
+          records = [item for item in payload["models"] if item.get("name") == wanted or item.get("model") == wanted]
+          assert len(records) == 1 and records[0].get("name") == wanted, "Expected exactly one installed model record"
+          assert records[0].get("model", wanted) == wanted, "Conflicting model identity"
+          matches = [item for item in observations if item.model_id == wanted]
+          assert len(matches) == 1 and matches[0].manifest_sha256 is not None, "Missing or invalid native manifest digest"
+          assert re.fullmatch(r"[0-9a-f]{64}", container_id), "Invalid container identity"
           assert re.fullmatch(r"sha256:[0-9a-f]{64}", image_id), "Invalid container image identity"
           evidence = {"scope": "ci_native_inventory_observation_not_execution_attestation",
                       "checkout_sha": os.environ["GITHUB_SHA"],
                       "model": wanted,
-                      "manifest_sha256": digest.removeprefix("sha256:").lower(),
+                      "manifest_sha256": matches[0].manifest_sha256,
+                      "container_id": container_id,
                       "container_image_id": image_id}
           Path("build/ollama-revision-" + phase + ".json").write_text(json.dumps(evidence, sort_keys=True) + "\\n")
-          print(json.dumps({"phase": phase, **evidence}, sort_keys=True))' "$phase" "$image_id"
+          print(json.dumps({"phase": phase, **evidence}, sort_keys=True))' "$phase" "$image_identity"
           }
 
           capture_revision before
