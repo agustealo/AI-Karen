@@ -219,6 +219,39 @@ provider mutation. There is no automatic Telegram retry or webhook
 registration in this slice. Failure and revision conflicts never return a
 token, provider response body, native URL or Vault reference.
 
+## Governed local Telegram deactivation (KTELEGRAM-V2-02A)
+
+The Telegram host forwards the operator's exact expected revision to the
+existing locked activation service. A revision changed between ingress and
+the service's durable read is rejected before starting the transport.
+
+A verified channel operator may request ordinary local deactivation using
+`POST /api/channels/personal/operator/telegram/connections/{connection_id}/deactivate`
+with only a strict positive `expected_revision`. The existing host and
+RuntimePolicy issue and revalidate `channel.deactivate`; the canonical
+activation service performs the durable disable CAS before stopping the
+process-local adapter. This operation requires an installed eligible host
+and does not bypass unresolved registration claim or other SQL guards.
+
+A success response identifies only the exact disabled connection and new
+revision, with `provider_unlink_verified=false`,
+`credential_erasure_verified=false`, and `live_connected=false`.
+These are bounded evidence states, not assertions about remote cleanup.
+No deleteWebhook request, bot ownership transfer, credential removal,
+retirement request, or automatic resume is performed. Already dispatched
+provider operations cannot be recalled.
+
+A blocked or uncertain webhook registration claim must be reconciled
+through existing authorized recovery; do not clear or bypass it. A
+durably enabled connection whose host restarted is not automatically
+resumed. Re-registration, safe revision reconciliation and credential
+replacement remain separate acceptance slices, not implied by deactivation.
+
+Verify the existing host lifecycle and personal channel API suites,
+including exact revision forwarding, wrong tenant/connection/adapter,
+policy denial, invalid persistence projection and masked failures.
+Require exact-head CI and independent review before merging.
+
 ## Canonical public webhook origin (provider mutation prerequisite)
 
 `KAREN_TELEGRAM_WEBHOOK_PUBLIC_ORIGIN` is an optional, operator-controlled,
