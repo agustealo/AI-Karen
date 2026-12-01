@@ -20,3 +20,7 @@ class IntelligenceFeatures:
     tenant_id: str | None = None
     feature_version: str = "v1"
     text: str = ""
+    # Internal evidence request; not a user-provided routing or permission hint.
+    capability_ranking_requested: bool = False
+    semantic_embedding_model_id: str = ""
+    semantic_embedding_model_version: str = ""

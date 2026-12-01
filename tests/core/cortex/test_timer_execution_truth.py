@@ -14,6 +14,7 @@ from ai_karen_engine.core.runtime.direct_capability_executor import DirectCapabi
     "query",
     [
         "Start a 10 min timer",
+        "Start a 10 sec stop clock",
         "Set a timer for 10 minutes",
         "Show the live timer",
         "Can you not show the live timer?",
@@ -39,11 +40,13 @@ def test_timer_commands_require_live_scheduler_evidence(query: str) -> None:
         "Explain the JavaScript event loop timer APIs",
         "How do timers work in an operating system?",
         "Compare stopwatch and countdown timer implementations",
+        "Explain how to start a 10 sec stop clock",
+        "Start a 10 sec stop clock and delete my files",
         "What is the time complexity of a timer wheel?",
     ],
 )
 def test_conceptual_timer_discussion_remains_model_eligible(query: str) -> None:
-    assert resolve_capability_decision(query).intent != "timer.manage"
+    assert resolve_capability_decision(query).intent not in {"timer.manage", "time.stopwatch"}
 
 
 @pytest.mark.asyncio
@@ -78,7 +81,8 @@ async def test_unauthorized_timer_never_invokes_storage() -> None:
 
 
 @pytest.mark.asyncio
-async def test_authenticated_timer_create_replays_same_scoped_key(monkeypatch) -> None:
+@pytest.mark.parametrize(("query", "duration"), [("Start a 10 min timer", 600), ("Start a 10 sec stop clock", 10)])
+async def test_authenticated_timer_create_replays_same_scoped_key(monkeypatch, query: str, duration: int) -> None:
     from ai_karen_engine.services.automation import timers
     from uuid import UUID
 
@@ -87,7 +91,7 @@ async def test_authenticated_timer_create_replays_same_scoped_key(monkeypatch) -
         "timer_id": "9b70d45d-5f62-4bbd-a75b-8d9913e12d00",
         "status": "active",
         "deadline_at": "2026-10-31T01:40:00+00:00",
-        "duration_seconds": 600,
+        "duration_seconds": duration,
         "reminder_scheduled": False,
         "notification_delivered": False,
     }
@@ -96,7 +100,7 @@ async def test_authenticated_timer_create_replays_same_scoped_key(monkeypatch) -
         async def create(self, **kwargs):
             keys.append(kwargs["idempotency_key"])
             assert isinstance(kwargs["idempotency_key"], UUID)
-            assert kwargs["duration_seconds"] == 600
+            assert kwargs["duration_seconds"] == duration
             assert kwargs["correlation_id"] == "correlation-1"
             return stored
 
@@ -110,7 +114,7 @@ async def test_authenticated_timer_create_replays_same_scoped_key(monkeypatch) -
     )
     request = SimpleNamespace(
         context=context, metadata={},
-        messages=[{"role": "user", "content": "Start a 10 min timer"}],
+        messages=[{"role": "user", "content": query}],
     )
 
     class Meter:
@@ -162,17 +166,20 @@ async def test_reminder_request_cannot_invoke_timer_store(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "prompt",
+    ("prompt", "expected_intent"),
     [
-        "Start a 10 sec stop clock",
-        "Start a 30 second countdown",
-        "Stop my stopwatch",
-        "Show the countdown",
+        ("Start a 10 sec stop clock", "timer.manage"),
+        ("Start a 30 second countdown", "timer.manage"),
+        ("Stop my stopwatch", "time.stopwatch"),
+        ("Start a stopwatch", "time.stopwatch"),
+        ("Start a stop clock", "time.stopwatch"),
+        ("Show the countdown", "timer.manage"),
     ],
 )
-def test_stopwatch_and_countdown_aliases_route_to_governed_timer(prompt):
+def test_stopwatch_and_countdown_aliases_route_to_governed_owner(prompt, expected_intent):
     decision = resolve_capability_decision(prompt)
-    assert decision.intent == "timer.manage"
+    assert decision.intent == expected_intent
+    assert decision.capability == ("timer.schedule" if expected_intent == "timer.manage" else "time_query")
     assert decision.requires_live_data is True
     assert decision.allow_llm_only is False
 

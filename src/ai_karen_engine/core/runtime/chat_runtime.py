@@ -7113,7 +7113,7 @@ class ChatRuntime:
                     "reasoning_id", "reasoning_status",
                     "reasoning_model_calls", "reasoning_steps",
                     "verification_strategy_executed",
-                    "execution_spans",
+                    "execution_spans", "provenance",
                 }
             },
         }
@@ -7139,6 +7139,8 @@ class ChatRuntime:
                     for hypothesis in result.hypotheses[:6]
                 ],
             }
+        # Reasoning-only lineage is recorded above. It does not establish
+        # a provider generation receipt or an observed model identity.
         return text, provider_meta
 
     async def _run_reasoning_stream(

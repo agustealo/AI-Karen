@@ -12,6 +12,7 @@ on:
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
+      - "tests/ci/test_ollama_revision_workflow.py"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
@@ -34,6 +35,7 @@ on:
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
+      - "tests/ci/test_ollama_revision_workflow.py"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
@@ -104,6 +106,12 @@ jobs:
           done
           docker system prune --all --force --volumes
           df -h /
+
+      - name: Exercise revision provenance capture and comparison without a daemon
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=src python -m unittest discover -s tests/ci -p test_ollama_revision_workflow.py
 
       - name: Start a real Ollama daemon and install a small model
         shell: bash
@@ -201,4 +209,63 @@ jobs:
         run: |
           set -euo pipefail
           export KAREN_SMOKE_LIVE_MODEL_NAME="$OLLAMA_CI_MODEL"
-          bash scripts/ci/production-first-boot-smoke.sh
+          mkdir -p build
+          # Observe the actual image and native manifest on both sides of
+          # semantic execution. This is inventory provenance, not proof of
+          # the exact weights used by an individual inference.
+          capture_revision() {
+            local phase="$1"
+            local image_identity
+            image_identity="$(docker inspect --format '{{.Id}} {{.Image}}' karen-ci-ollama)"
+            curl --fail --silent --show-error --max-time 10 --max-filesize 4194304 \
+              http://127.0.0.1:11434/api/tags | \
+              PYTHONPATH=src python -c 'import json, os, re, sys
+          from pathlib import Path
+          from ai_karen_engine.core.model_runtime.ollama_model_inventory import parse_ollama_revision_inventory
+
+          phase, image_identity = sys.argv[1:]
+          container_id, image_id = image_identity.split()
+          wanted = os.environ["OLLAMA_CI_MODEL"]
+          payload = json.load(sys.stdin)
+          observations = parse_ollama_revision_inventory(payload)
+          # Keep the live fixture stricter than general inventory discovery:
+          # the requested name must appear in exactly one native record.
+          records = [item for item in payload["models"] if item.get("name") == wanted or item.get("model") == wanted]
+          assert len(records) == 1 and records[0].get("name") == wanted, "Expected exactly one installed model record"
+          assert records[0].get("model", wanted) == wanted, "Conflicting model identity"
+          matches = [item for item in observations if item.model_id == wanted]
+          assert len(matches) == 1 and matches[0].manifest_sha256 is not None, "Missing or invalid native manifest digest"
+          assert re.fullmatch(r"[0-9a-f]{64}", container_id), "Invalid container identity"
+          assert re.fullmatch(r"sha256:[0-9a-f]{64}", image_id), "Invalid container image identity"
+          evidence = {"scope": "ci_native_inventory_observation_not_execution_attestation",
+                      "checkout_sha": os.environ["GITHUB_SHA"],
+                      "model": wanted,
+                      "manifest_sha256": matches[0].manifest_sha256,
+                      "container_id": container_id,
+                      "container_image_id": image_id}
+          Path("build/ollama-revision-" + phase + ".json").write_text(json.dumps(evidence, sort_keys=True) + "\n")
+          print(json.dumps({"phase": phase, **evidence}, sort_keys=True))' "$phase" "$image_identity"
+          }
+
+          capture_revision before
+          smoke_status=0
+          bash scripts/ci/production-first-boot-smoke.sh || smoke_status=$?
+          capture_revision after
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          before = json.loads(Path("build/ollama-revision-before.json").read_text())
+          after = json.loads(Path("build/ollama-revision-after.json").read_text())
+          assert before == after, "Ollama image or native model revision changed across smoke execution"
+          PY
+          exit "$smoke_status"
+
+      - name: Preserve sanitized model revision observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollama-live-revision-observations
+          path: build/ollama-revision-*.json
+          if-no-files-found: warn
+          retention-days: 14

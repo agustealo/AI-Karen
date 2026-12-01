@@ -401,6 +401,69 @@ async def test_closed_transport_marks_owned_run_cancelled() -> None:
     ]
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+async def test_disconnect_level_cancellation_preserves_strict_retirement(cleanup_fails):
+    """An ASGI-style cancelled scope must not cancel the cleanup checkpoints."""
+    import anyio
+
+    repo = MemoryLedger()
+    coordinator = ChatRunCoordinator(repo)
+    lease = await coordinator.admit(context(), "run-disconnect-scope")
+    entered = asyncio.Event()
+    retired = asyncio.Event()
+    committed = asyncio.Event()
+    original_finish = repo.finish
+
+    async def finish_after_checkpoint(*args, **kwargs):
+        assert retired.is_set()
+        await anyio.sleep(0)
+        result = await original_finish(*args, **kwargs)
+        committed.set()
+        return result
+
+    repo.finish = finish_after_checkpoint
+
+    async def upstream():
+        try:
+            entered.set()
+            await asyncio.Event().wait()
+            yield content("must-not-escape")
+        finally:
+            await anyio.sleep(0)
+            await anyio.sleep(0)
+            if cleanup_fails:
+                raise RuntimeError("disconnect_retirement_failed")
+            retired.set()
+
+    async def consume():
+        with anyio.CancelScope() as scope:
+            async def disconnect():
+                await entered.wait()
+                scope.cancel()
+
+            # Separate task, as with the ASGI disconnect listener.
+            listener = asyncio.create_task(disconnect())
+            try:
+                async for _ in coordinator.stream(upstream(), lease=lease):
+                    pytest.fail("disconnected upstream emitted content")
+            finally:
+                assert listener.done()
+                listener.result()
+
+    if cleanup_fails:
+        with pytest.raises(RuntimeError, match="disconnect_retirement_failed"):
+            await asyncio.wait_for(consume(), timeout=2)
+        assert not retired.is_set() and not committed.is_set()
+        assert repo.finalized == []
+    else:
+        await asyncio.wait_for(consume(), timeout=2)
+        assert retired.is_set() and committed.is_set()
+        assert repo.finalized == [
+            ("run-disconnect-scope", "cancelled", "CHAT_STREAM_CANCELLED"),
+        ]
+
+
+@pytest.mark.asyncio
 async def test_only_owned_run_can_be_cancelled() -> None:
     repo = MemoryLedger()
     coordinator = ChatRunCoordinator(repo)

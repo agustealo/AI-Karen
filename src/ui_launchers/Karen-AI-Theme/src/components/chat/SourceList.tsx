@@ -5,6 +5,8 @@ import type { Citation } from '@/lib/types';
 
 interface SourceListProps {
   citations?: Citation[];
+  /** Exact URL-only evidence, admitted by the canonical verified-history parser. */
+  verifiedUrls?: readonly string[];
 }
 
 const DEFAULT_SOURCE_TITLE = 'Untitled source';
@@ -88,7 +90,7 @@ const getSourceCountLabel = (count: number): string => {
   return `${count} source${count === 1 ? '' : 's'}`;
 };
 
-export default function SourceList({ citations }: SourceListProps) {
+export default function SourceList({ citations, verifiedUrls }: SourceListProps) {
   const [isExpanded, setIsExpanded] = useState(false);
   const contentId = useId();
 
@@ -96,28 +98,29 @@ export default function SourceList({ citations }: SourceListProps) {
     return Array.isArray(citations) ? citations.filter(Boolean) : [];
   }, [citations]);
 
-  if (safeCitations.length === 0) {
-    return null;
-  }
+  // URL-only receipts contain no page titles or snippets. Do not invent either.
+  const verified = verifiedUrls !== undefined;
+  const count = verifiedUrls?.length ?? safeCitations.length;
+  if (count === 0) return null;
 
-  const sourceCountLabel = getSourceCountLabel(safeCitations.length);
+  const sourceCountLabel = getSourceCountLabel(count);
 
   /*
    * SourceList renders citations that are already attached to the message.
    * It must not fetch, enrich, deduplicate, or invent sources in the UI layer.
    */
   return (
-    <div data-testid="chat-source-list" className="mt-4 border-t border-gray-200 pt-3 dark:border-gray-700">
+    <div data-testid="chat-source-list" className={verified ? "my-3 min-w-0 border-t border-border/60 pt-2" : "mt-4 border-t border-gray-200 pt-3 dark:border-gray-700"}>
       <button
         type="button"
         onClick={() => setIsExpanded((current) => !current)}
-        className="flex items-center gap-2 text-sm text-gray-600 transition-colors hover:text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-1 dark:text-gray-400 dark:hover:text-gray-200"
+        className={verified ? "flex min-h-11 items-center gap-2 rounded-md px-2 text-sm font-medium text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring motion-reduce:transition-none" : "flex items-center gap-2 text-sm text-gray-600 transition-colors hover:text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-1 dark:text-gray-400 dark:hover:text-gray-200"}
         aria-expanded={isExpanded}
         aria-controls={contentId}
         aria-label={isExpanded ? `Hide ${sourceCountLabel}` : `Show ${sourceCountLabel}`}
       >
         <svg
-          className={`h-4 w-4 transform transition-transform ${
+          className={`h-4 w-4 transform transition-transform motion-reduce:transition-none ${
             isExpanded ? 'rotate-180' : ''
           }`}
           fill="none"
@@ -133,10 +136,32 @@ export default function SourceList({ citations }: SourceListProps) {
           />
         </svg>
 
-        <span>Sources ({safeCitations.length})</span>
+        <span>Sources ({count})</span>
       </button>
 
-      {isExpanded && (
+      {verifiedUrls !== undefined ? (
+        <div id={contentId} hidden={!isExpanded}>
+          {isExpanded && <>
+            <p className="mb-2 text-xs text-muted-foreground">Historical fetched sources. Current availability is not verified.</p>
+            <ol className="space-y-1">
+              {verifiedUrls.map((url, index) => {
+                // The verified-history owner already enforces public URL policy.
+                // Preserve the original href; do not normalize paths or queries.
+                const parsed = getSafeUrl(url) ? new URL(url) : null;
+                return <li key={url} className="flex min-w-0 items-start gap-2 text-sm">
+                  <span aria-hidden="true" className="shrink-0 tabular-nums text-muted-foreground">{index + 1}.</span>
+                  {parsed && !parsed.username && !parsed.password ? (
+                    <a href={url} target="_blank" rel="noopener noreferrer" aria-label={url} title={url}
+                      className="min-w-0 rounded-sm underline decoration-border underline-offset-2 hover:decoration-current focus-visible:outline-2 focus-visible:outline-ring [overflow-wrap:anywhere]">
+                      {parsed.hostname}<span className="text-muted-foreground">{parsed.pathname === "/" ? "" : parsed.pathname}</span>
+                    </a>
+                  ) : <span className="text-muted-foreground">Source link unavailable</span>}
+                </li>;
+              })}
+            </ol>
+          </>}
+        </div>
+      ) : isExpanded && (
         <div id={contentId} className="mt-2 space-y-2">
           {safeCitations.map((citation, index) => {
             const sourceNumber = index + 1;
