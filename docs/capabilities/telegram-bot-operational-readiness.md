@@ -95,6 +95,38 @@ CI/static tests cannot substitute for a real bot account and real network
 acceptance. Until that evidence exists, report **source candidate**, not
 consumer-ready or live connected.
 
+## Durable Vault snapshot authority (KTELEGRAM-V2-02C)
+
+The canonical Identity Vault resolves an internal channel credential snapshot
+from its existing provider, credential and encrypted secret rows. The existing
+`resolve_channel_secrets` API remains a compatibility projection of that single
+read owner. No channel-specific secret store or migration is introduced.
+
+The Vault locks the credential and provider rows using the existing personal
+model-key access pattern, refreshes ORM state, rechecks tenant, provider,
+status, expiry and secret parent ownership, and commits the existing access
+audit before returning the snapshot. A deterministic, versioned equality
+identifier covers tenant, installation, credential and provider IDs, current
+durable update timestamps, exact requested secret types, secret row IDs and
+SHA-256 digests of encrypted (not plaintext) values. Ordering is canonical.
+Rotation, re-encryption and metadata updates conservatively change the version.
+Neither version nor decrypted material belongs in ordinary logs or HTTP views.
+
+This is a snapshot of the stored credential bundle, not a durable activation
+or authorization grant. The SQL locks end at audit commit; later credential
+changes remain possible. The existing registration claim does not yet record
+this version, and existing registrations cannot be retroactively attested.
+Before restart recovery, bind the exact snapshot used by the provider mutation
+to its durable claim, fence the completion and recovery against rotation,
+and reject legacy claims without sufficient version evidence. Matching
+getMe/getWebhookInfo responses alone cannot verify the remote signing secret.
+No new resume or provider mutation path is introduced here.
+
+Acceptance requires the existing channel secret-resolution and resolver test
+suites plus real PostgreSQL concurrent read/rotation, provider disable and
+audit rollback proof. The version contract is deterministic but is not a
+monotonic database sequence; never interpret version order as freshness.
+
 ## Source verification commands
 
 Run the targeted native transport and channel contract tests before relying on
