@@ -2884,3 +2884,121 @@ async def test_unissued_reasoning_mode_cannot_enter_original_model_binding(mutat
         context.bind_runtime_model_authority(plan, meter)
     assert meter.model_calls == 0
     assert context.original_runtime_model_plan(meter) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["success", "foreign_request", "foreign_endpoint", "fabricated",
+             "partial", "mutation", "cancelled"],
+)
+async def test_governed_structured_transport_issues_only_observed_completion(monkeypatch, case):
+    import hashlib
+
+    from ai_karen_engine.core.expression.contracts import ExpressionTask
+    from ai_karen_engine.core.model_runtime import provider_execution, provider_registry_service
+
+    admission = _scope(calls=2)
+    endpoint = ProviderEndpoint(
+        provider_id="ollama-local", display_name="Ollama",
+        endpoint_type=ProviderEndpointType.OPENAI_COMPATIBLE,
+        base_url="http://127.0.0.1:11434/v1", default_model="model-a",
+        capabilities=("chat_completion", "text_generation", "structured_output"),
+    )
+    registry = SimpleNamespace(
+        get_provider_endpoint=lambda provider: endpoint if provider == endpoint.provider_id else None,
+    )
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", lambda: registry)
+    task = ExpressionTask(
+        task_id="assessment", kind="chat", messages=[{"role": "user", "content": "Assess."}],
+        response_mode="text", required_capabilities=[], forbidden_capabilities=[],
+        preferred_provider=endpoint.provider_id, preferred_model="model-a",
+        max_tokens=64, temperature=0,
+        request_id=admission.request_id, correlation_id=admission.correlation_id,
+        response_schema={"type": "object"}, execution_admission=admission,
+        remaining_execution_ms=admission.meter.remaining_duration_ms,
+    )
+    output = '{"label":"supported"}'
+    requests = []
+    entered = asyncio.Event()
+
+    async def respond(request):
+        requests.append(json.loads(request.content))
+        entered.set()
+        if case == "cancelled":
+            await asyncio.Event().wait()
+        if case == "mutation":
+            task.messages[0]["content"] = "Substitute."
+        return httpx.Response(200, json={
+            "model": "model-a",
+            "choices": [{
+                "message": {"role": "assistant", "content": output},
+                "finish_reason": "length" if case == "partial" else "stop",
+            }],
+        })
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    if case == "foreign_request":
+        task.request_id = "foreign"
+    if case == "fabricated":
+        async def fabricated(*args, **kwargs):
+            return ProviderExecutionResult(
+                text=output, model="model-a", provider_id=endpoint.provider_id,
+                runtime_engine=endpoint.runtime_engine.value, finish_reason="stop",
+            )
+        monkeypatch.setattr(provider_execution, "_request_text_chat", fabricated)
+
+    async def invoke():
+        return await provider_execution.execute_provider_endpoint(
+            replace(endpoint, base_url="http://127.0.0.1:1234/v1")
+            if case == "foreign_endpoint" else endpoint,
+            messages=task.messages, model=task.preferred_model,
+            max_tokens=task.max_tokens, temperature=task.temperature,
+            response_schema=task.response_schema, governed_task=task,
+        )
+
+    if case in {"foreign_request", "foreign_endpoint"}:
+        with pytest.raises(PermissionError):
+            await invoke()
+        assert admission.meter.model_calls == 0
+        assert not requests
+    elif case in {"fabricated", "partial", "mutation"}:
+        with pytest.raises(provider_execution.ProviderExecutionError, match="completion_unverified"):
+            await invoke()
+        assert admission.meter.model_calls == 1
+        assert len(requests) == int(case != "fabricated")
+    elif case == "cancelled":
+        pending = asyncio.create_task(invoke())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            with pytest.raises(PermissionError, match="already_active_or_issued"):
+                await invoke()
+        finally:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        assert len(requests) == admission.meter.model_calls == 1
+    else:
+        result = await invoke()
+        receipt = admission.structured_transport_completion
+        assert receipt is not None
+        assert receipt.wire_base_url is not None
+        assert receipt.wire_started_monotonic is not None
+        assert receipt.wire_completed_monotonic is not None
+        assert receipt.wire_started_monotonic <= receipt.wire_completed_monotonic
+        assert receipt.task is task and receipt.result is result
+        assert receipt.endpoint is endpoint
+        assert receipt.output_sha256 == hashlib.sha256(output.encode("utf-8")).hexdigest()
+        assert receipt.task_id == task.task_id
+        assert receipt.request_id == admission.request_id
+        assert receipt.policy_decision_id == admission.policy_decision_id
+        assert replace(admission).structured_transport_completion is None
+        with pytest.raises(PermissionError, match="already_active_or_issued"):
+            await invoke()
+        assert len(requests) == admission.meter.model_calls == 1
+        return
+    assert admission.structured_transport_completion is None
+    assert admission._structured_transport_active is False

@@ -6,12 +6,11 @@ imports that concrete adapter. API projections reuse this selection policy.
 
 from __future__ import annotations
 
-import math
 import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, TYPE_CHECKING
+from typing import Any, Literal, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint
@@ -136,11 +135,14 @@ class OllamaRevisionInventoryFence:
     wire_base_url: str = field(repr=False)
     inventory_url: str = field(repr=False)
     registration: object = field(repr=False)
+    source: Literal["installed", "running"] = "installed"
 
 
 def capture_ollama_revision_inventory_fence(
     registry: ProviderRegistryService,
     endpoint: ProviderEndpoint,
+    *,
+    source: Literal["installed", "running"] = "installed",
 ) -> OllamaRevisionInventoryFence | None:
     """Capture identity only; the authorized caller owns network admission."""
     from ai_karen_engine.core.model_runtime.provider_execution import (
@@ -155,7 +157,8 @@ def capture_ollama_revision_inventory_fence(
     )
 
     if (
-        endpoint.runtime_engine is not RuntimeEngine.OLLAMA
+        source not in ("installed", "running")
+        or endpoint.runtime_engine is not RuntimeEngine.OLLAMA
         or endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE
         or endpoint.tenant_scoped is not False
         or endpoint.api_key_env
@@ -167,7 +170,9 @@ def capture_ollama_revision_inventory_fence(
         or _resolved_destination_requires_external_permission(endpoint, wire_url)
     ):
         return None
-    inventory_url = normalize_ollama_native_base_url(wire_url) + "/tags"
+    inventory_url = normalize_ollama_native_base_url(wire_url) + (
+        "/tags" if source == "installed" else "/ps"
+    )
     try:
         _require_safe_provider_destination(wire_url)
         _require_safe_provider_destination(inventory_url)
@@ -179,7 +184,7 @@ def capture_ollama_revision_inventory_fence(
     if registration is None:
         return None
     return OllamaRevisionInventoryFence(
-        endpoint, wire_url, inventory_url, registration,
+        endpoint, wire_url, inventory_url, registration, source,
     )
 
 
@@ -188,7 +193,9 @@ def ollama_revision_inventory_fence_is_current(
     fence: OllamaRevisionInventoryFence,
 ) -> bool:
     """Recheck at completion and every later use; never publish health."""
-    current = capture_ollama_revision_inventory_fence(registry, fence.endpoint)
+    current = capture_ollama_revision_inventory_fence(
+        registry, fence.endpoint, source=fence.source,
+    )
     return (
         current is not None
         and current.registration is fence.registration
@@ -214,10 +221,17 @@ class BoundOllamaRevisionInventory:
         self, registry: ProviderRegistryService, *, max_age_seconds: float = 30.0,
     ) -> bool:
         """Check bounded freshness and original registration, not model execution."""
-        age = time.monotonic() - self.observed_monotonic
-        return (
-            math.isfinite(max_age_seconds)
-            and 0 < max_age_seconds <= 30.0
-            and 0 <= age <= max_age_seconds
-            and ollama_revision_inventory_fence_is_current(registry, self.fence)
-        )
+        if type(max_age_seconds) not in (int, float) or not 0 < max_age_seconds <= 30.0:
+            return False
+        observed = self.observed_monotonic
+        if type(observed) not in (int, float):
+            return False
+        started = time.monotonic()
+        if not started - max_age_seconds <= observed <= started:
+            return False
+        if not ollama_revision_inventory_fence_is_current(registry, self.fence):
+            return False
+        # Registration checks can take time. Reject expiry or a regressing
+        # clock before returning an affirmative freshness observation.
+        completed = time.monotonic()
+        return started <= completed and completed - max_age_seconds <= observed <= completed

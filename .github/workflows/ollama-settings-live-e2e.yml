@@ -11,12 +11,15 @@ on:
       - "scripts/ci/verification_strategy_pair_live_proof.py"
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
+      - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
       - "tests/ci/test_ollama_revision_workflow.py"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
       - "src/ai_karen_engine/core/model_runtime/**"
       - "src/ai_karen_engine/core/runtime/**"
+      - "src/ai_karen_engine/core/expression/**"
+      - "src/ai_karen_engine/services/response/**"
       - "src/ai_karen_engine/core/memory/signals/memory_signal_extractor.py"
       - "tests/core/memory/test_signal_pipeline_async.py"
       - "src/ai_karen_engine/platform/memory/postgres/graph_repository.py"
@@ -31,12 +34,15 @@ on:
       - "scripts/ci/verification_strategy_pair_live_proof.py"
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
+      - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
       - "tests/ci/test_ollama_revision_workflow.py"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
       - "src/ai_karen_engine/core/model_runtime/**"
       - "src/ai_karen_engine/core/runtime/**"
+      - "src/ai_karen_engine/core/expression/**"
+      - "src/ai_karen_engine/services/response/**"
       - "src/ai_karen_engine/core/memory/signals/memory_signal_extractor.py"
       - "tests/core/memory/test_signal_pipeline_async.py"
       - "src/ai_karen_engine/platform/memory/postgres/graph_repository.py"
@@ -58,11 +64,14 @@ jobs:
       # Instruction-following fixture for full verifier + synthesis; the former
       # 135M model never terminated at 256, 512 or 1024 output tokens.
       # Keep C3D truncation rejection strict instead of inflating budgets.
-      # KIQ: 0.5B admitted all three calibration judgments but returned
-      # contradicted for every case at 3bf3bdf; compare the same contract
-      # with the next instruction-tuned capacity tier. No gate changes.
-      OLLAMA_CI_MODEL: qwen2.5:1.5b-instruct-q4_K_M
-      OLLAMA_CI_IMAGE: ollama/ollama:latest
+      # KIQ: 1.5B completed all 12 v2 cases with valid wire contracts but
+      # raw 6/12, effective 9/12 (run 46575699386). Compare an Apache-2.0
+      # licensed 4B instruction fixture, not a production default change.
+      # Keep suite, daemon digest, call/time budgets and acceptance gates.
+      OLLAMA_CI_MODEL: qwen3:4b-instruct
+      # Resolved digest observed in exact-head live run 46572198759.
+      # Pin the daemon; model manifest consistency is checked separately.
+      OLLAMA_CI_IMAGE: ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
 
     steps:
       - uses: actions/checkout@v4

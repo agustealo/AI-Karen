@@ -13,24 +13,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime, _PremiseAssessmentExecution
+from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatStreamChunk
 from ai_karen_engine.core.runtime.contracts import ExecutionTopology
 from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision, RiskLevel
-
-
-def _mock_assessment_receipt(request, decision, meter, candidate, binding, proposal):
-    """Simulate a charged assessor receipt, not a live inference proof."""
-    meter.model_calls += 1
-    return _PremiseAssessmentExecution(
-        policy_decision_id=decision.policy_decision_id,
-        task_id=f"premise_assessment_{request.context.correlation_id}",
-        actual_provider=candidate.provider, actual_model=candidate.model,
-        response_source=candidate.response_source,
-        candidate_sha256=binding.answer_sha256, input_sha256=binding.input_sha256,
-        assessment_status=proposal.label, assessment_model_calls=1,
-        evidence_refs=proposal.evidence_refs, meter=meter,
-    )
 
 
 def _runtime(*, status: str = "abstained", modes: list[str] | None = None,
@@ -62,7 +48,13 @@ def _runtime(*, status: str = "abstained", modes: list[str] | None = None,
     )
 
     async def generate(*args, candidate_sink=None, **kwargs):
-        args[3].model_calls += 1
+        from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+        meter = args[3]
+        if isinstance(meter, ExecutionBudgetMeter):
+            assert await meter.consume_model_call()
+        else:
+            meter.model_calls += 1
         if candidate_sink is not None:
             candidate_sink(candidate)
         return candidate.text, {
@@ -75,22 +67,9 @@ def _runtime(*, status: str = "abstained", modes: list[str] | None = None,
         }
 
     runtime._run_simple = AsyncMock(side_effect=generate)
-    async def assess(request, decision, plan, meter, received_candidate, binding, *, execution_evidence=None):
-        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentProposal
-
-        assert received_candidate is candidate
-        assert binding.candidate == candidate.text
-        assert binding.premises == (request.messages[-1]["content"],)
-        proposal = PremiseAssessmentProposal(
-            binding.input_sha256, "supported",
-            ((0, binding.to_assessor_payload()["premises"][0]["content_sha256"]),),
-        )
-        execution_evidence.append(_mock_assessment_receipt(
-            request, decision, meter, received_candidate, binding, proposal,
-        ))
-        return proposal
-
-    runtime._assess_premise_candidate = AsyncMock(side_effect=assess)
+    runtime._assess_premise_candidate = AsyncMock(
+        side_effect=AssertionError("assessment requires governed delivery fixture"),
+    )
     return runtime
 
 
@@ -101,6 +80,8 @@ def _inputs(*, preferred: bool = True, risk: str = "low"):
         context=SimpleNamespace(correlation_id="corr-a"),
         messages=[{"role": "user", "content": "Assume A and if A then B."}],
     )
+    # Use the actual CORTEX decision contract. The candidate-assessment
+    # eligibility predicate also reads graph, tool, plugin and recall fields.
     decision = ExecutionDecision(
         topology=ExecutionTopology.REASONING,
         reasoning_modes=["verification"],
@@ -115,6 +96,83 @@ def _inputs(*, preferred: bool = True, risk: str = "low"):
     plan.policy_decision_id = decision.policy_decision_id
     # Mocked transport accounts for simulated calls only.
     meter = SimpleNamespace(model_calls=0)
+    return request, decision, plan, meter
+
+
+async def _governed_delivery_inputs(runtime, monkeypatch, assessment_transport_result, *, label="supported"):
+    """Real issued scope, budget, assessor and mock HTTP transport.
+
+    Only reasoning preflight and candidate generation are simulated here.
+    The assessment must obtain its own genuine, consumed transport witness.
+    """
+    import json
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+    from ai_karen_engine.core.runtime.policy.runtime_policy import (
+        PolicyEvaluationRequest, RuntimePolicyEnforcer,
+    )
+
+    request, decision, _, _ = _inputs()
+    issuer = RuntimePolicyEnforcer()
+    context = ChatExecutionContext(
+        user_id="delivery-user", tenant_id="delivery-tenant",
+        session_id="delivery-session", request_id="delivery-request",
+        correlation_id="corr-a",
+        authenticated_user=UserData(
+            user_id="delivery-user", tenant_id="delivery-tenant",
+            roles=["user"], permissions=[], is_active=True, is_verified=True,
+        ),
+    )
+    issued = await issuer.evaluate(PolicyEvaluationRequest(
+        user_id=context.user_id, tenant_id=context.tenant_id,
+        session_id=context.session_id, correlation_id=context.correlation_id,
+        action="general_assist", requested_capabilities=[],
+        requested_reasoning_modes=["verification"], max_model_calls=2,
+    ))
+    assert issued.allowed and issued.allowed_reasoning_modes == ["verification"]
+    plan = issued.to_authorized_plan()
+    plan.topology = ExecutionTopology.REASONING
+    meter = ExecutionBudgetMeter(plan.budget)
+    issuer.bind_chat_model_policy(context=context, decision=issued)
+    context.bind_runtime_model_authority(plan, meter)
+    meter.start()
+    request.context = context
+    request.runtime_run_lease = None
+    request.attachment_references = []
+    request.max_tokens = 160
+    decision.intent = "general_assist"
+    decision.policy_decision_id = issued.decision_id
+
+    async def generate(task):
+        assert task.execution_admission.plan is plan
+        assert task.execution_admission.meter is meter
+        assert task.execution_admission.authenticated_context is context
+        assert meter.model_calls == 1
+        payload = json.loads(task.messages[-1]["content"])
+        premise = payload["premises"][0]
+        proposal = {
+            "schema_version": payload["schema_version"],
+            "input_sha256": payload["input_sha256"],
+            "label": label if label in {"contradicted", "insufficient_evidence"} else "supported",
+            "evidence_refs": [{
+                "ordinal": premise["ordinal"], "content_sha256": premise["content_sha256"],
+            }],
+        }
+        candidate = SimpleNamespace(provider=task.preferred_provider, model=task.preferred_model)
+        return await assessment_transport_result(
+            monkeypatch, task, candidate, "replayed" if label == "replayed" else "supported",
+            "not json" if label == "unavailable" else json.dumps(proposal),
+        )
+
+    runtime._composition = SimpleNamespace(
+        runtime_policy=issuer,
+        expression_gateway=SimpleNamespace(generate=AsyncMock(side_effect=generate)),
+    )
+    runtime._resolve_chat_generation_max_tokens = lambda request, plan: 160
+    runtime._assess_premise_candidate = AsyncMock(
+        wraps=ChatRuntime._assess_premise_candidate.__get__(runtime, ChatRuntime),
+    )
     return request, decision, plan, meter
 
 
@@ -209,9 +267,11 @@ def test_generic_deep_reasoning_does_not_invent_causal_authority() -> None:
 
 
 @pytest.mark.asyncio
-async def test_nonstream_selected_model_generates_after_reasoning() -> None:
+async def test_nonstream_selected_model_generates_after_reasoning(monkeypatch, assessment_transport_result) -> None:
     runtime = _runtime()
-    request, decision, plan, meter = _inputs()
+    request, decision, plan, meter = await _governed_delivery_inputs(
+        runtime, monkeypatch, assessment_transport_result,
+    )
     content, meta = await runtime._run_reasoning_with_model_synthesis(
         request, decision, plan, meter,
     )
@@ -231,6 +291,8 @@ async def test_nonstream_selected_model_generates_after_reasoning() -> None:
     runtime._run_simple.assert_awaited_once()
     runtime._assess_premise_candidate.assert_awaited_once()
     assert meta["premise_assessment_status"] == "supported"
+    assert meta["premise_assessment_execution"].to_transport_projection() is not None
+    assert meter.model_calls == 2
     call = runtime._run_simple.await_args
     assert call.kwargs["reasoning_preflight"]["verification_incomplete"] is True
     assert call.kwargs["reasoning_preflight"]["causal_effect_identified"] is False
@@ -342,43 +404,79 @@ async def test_stream_preserves_real_provider_deltas_and_terminal_receipt() -> N
     "supported", "contradicted", "insufficient_evidence", "unavailable",
     "foreign_digest", "missing_receipt", "duplicate_receipt", "foreign_meter",
     "foreign_provider", "foreign_candidate", "zero_calls",
+    "missing_transport", "foreign_transport", "mutated_transport", "replayed",
+    "copied_context", "foreign_context",
 ])
 @pytest.mark.parametrize("stream", [False, True])
-async def test_verification_delivery_requires_bound_supported_assessment(label, stream):
-    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentProposal
+async def test_verification_delivery_requires_bound_supported_assessment(
+    label, stream, monkeypatch, assessment_transport_result,
+):
+    from dataclasses import replace
 
     runtime = _runtime()
-    request, decision, plan, meter = _inputs()
+    request, decision, plan, meter = await _governed_delivery_inputs(
+        runtime, monkeypatch, assessment_transport_result, label=label,
+    )
+    canonical_assess = ChatRuntime._assess_premise_candidate.__get__(runtime, ChatRuntime)
 
     async def assess(req, dec, authorized, budget, candidate, binding, *, execution_evidence=None):
         assert (req, dec, authorized, budget) == (request, decision, plan, meter)
         assert binding.candidate == candidate.text
         assert binding.premises == (request.messages[-1]["content"],)
-        if label == "unavailable":
-            return None
-        from dataclasses import replace
-
-        proposal = PremiseAssessmentProposal(
-            "foreign" if label == "foreign_digest" else binding.input_sha256,
-            label if label in {"contradicted", "insufficient_evidence"} else "supported",
-            ((0, binding.to_assessor_payload()["premises"][0]["content_sha256"]),),
+        proposal = await canonical_assess(
+            req, dec, authorized, budget, candidate, binding,
+            execution_evidence=execution_evidence,
         )
-        receipt = _mock_assessment_receipt(req, dec, budget, candidate, binding, proposal)
+        if proposal is None:
+            return None
+        assert len(execution_evidence) == 1
+        receipt = execution_evidence[0]
+        assert receipt.to_transport_projection() is not None
         mutations = {
             "foreign_meter": {"meter": SimpleNamespace(model_calls=2)},
             "foreign_provider": {"actual_provider": "foreign"},
             "foreign_candidate": {"candidate_sha256": "a" * 64},
             "zero_calls": {"assessment_model_calls": 0},
+            "missing_transport": {"transport": None},
+            "foreign_transport": {"transport": object()},
         }
         if label in mutations:
-            receipt = replace(receipt, **mutations[label])
-        if label != "missing_receipt":
+            execution_evidence[0] = replace(receipt, **mutations[label])
+        if label == "missing_receipt":
+            execution_evidence.clear()
+        elif label == "duplicate_receipt":
             execution_evidence.append(receipt)
-        if label == "duplicate_receipt":
-            execution_evidence.append(receipt)
+        elif label == "foreign_digest":
+            proposal = replace(proposal, input_sha256="foreign")
+        elif label == "mutated_transport":
+            receipt.transport.result.text += " "
+        elif label in {"copied_context", "foreign_context"}:
+            # The original witness remains valid in its original context.
+            # Matching public identifiers cannot transfer that authority.
+            req.context = (
+                replace(req.context) if label == "copied_context"
+                else replace(req.context, request_id="different-request")
+            )
+            assert receipt.to_transport_projection() is not None
         return proposal
 
     runtime._assess_premise_candidate.side_effect = assess
+    # Both upstream sources are deliberately contaminated with stale evidence.
+    stale = {
+        "premise_assessment_status": "supported",
+        "premise_assessment_candidate_sha256": "stale-candidate",
+        "premise_assessment_input_sha256": "stale-input",
+        "premise_assessment_execution": object(),
+    }
+    reasoning_text, reasoning_meta = runtime._run_reasoning.return_value
+    runtime._run_reasoning.return_value = (reasoning_text, {**reasoning_meta, **stale})
+    generate = runtime._run_simple.side_effect
+
+    async def contaminated_generation(*args, **kwargs):
+        content, metadata = await generate(*args, **kwargs)
+        return content, {**metadata, **stale}
+
+    runtime._run_simple.side_effect = contaminated_generation
     if stream:
         meta = {}
         chunks = [chunk async for chunk in runtime._run_reasoning_stream(
@@ -398,11 +496,20 @@ async def test_verification_delivery_requires_bound_supported_assessment(label, 
     )
     if label == "supported":
         assert meta["premise_assessment_execution"].meter is meter
+        assert meta["premise_assessment_execution"].to_transport_projection() is not None
+        assert meter.model_calls == 2
+        assert meta["premise_assessment_candidate_sha256"] != "stale-candidate"
+        assert meta["premise_assessment_input_sha256"] != "stale-input"
         assert content == "Generated by the selected model."
         assert meta["actual_provider"] == "ollama"
         assert meta["actual_model"] == "local-model"
         assert meta["degraded_mode"] is False
     else:
+        assert not any(key in meta for key in (
+            "premise_assessment_candidate_sha256",
+            "premise_assessment_input_sha256",
+            "premise_assessment_execution",
+        ))
         assert content == "I could not establish that the answer follows from the supplied premises."
         assert meta["actual_provider"] is None
         assert meta["actual_model"] is None
@@ -602,3 +709,25 @@ def test_durable_premise_execution_projection_rejects_invalid_evidence(mutation)
     assert ChatRuntime._inspect_premise_assessment_delivery(
         decision, meta, text=text, success=True, transcript_status="failed",
     ) is None
+
+@pytest.mark.parametrize("has_generation_receipt", [False, True])
+def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
+    from ai_karen_engine.core.runtime.contracts import ResponseProvenance, ResponseSource
+
+    stale = ResponseProvenance(
+        response_source=ResponseSource.MODEL, provider="stale", model="stale",
+    )
+    receipt = ResponseProvenance(
+        response_source=ResponseSource.MODEL, provider="actual", model="actual",
+    )
+    reasoning = {"reasoning_id": "analysis", "provenance": stale}
+    generation = {"actual_provider": "actual", "actual_model": "actual"}
+    if has_generation_receipt:
+        generation["provenance"] = receipt
+    combined = ChatRuntime._combine_reasoning_and_generation_receipts(reasoning, generation)
+    assert combined["reasoning_id"] == "analysis"
+    assert reasoning["provenance"] is stale
+    if has_generation_receipt:
+        assert combined["provenance"] is receipt
+    else:
+        assert "provenance" not in combined

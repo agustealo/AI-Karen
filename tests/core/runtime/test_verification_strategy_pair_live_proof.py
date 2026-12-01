@@ -7,6 +7,7 @@ budget contracts without falsely claiming to run a model.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -329,7 +330,91 @@ def _calibration_observations():
         ("direct_support", "supported", 1, False),
         ("explicit_conflict", "contradicted", 1, False),
         ("missing_information", "insufficient_evidence", 1, False),
+        ("chain_support", "supported", 1, False),
+        ("chain_conflict", "contradicted", 1, False),
+        ("reverse_inference", "insufficient_evidence", 1, False),
+        ("quantity_support", "supported", 1, False),
+        ("quantity_conflict", "contradicted", 1, False),
+        ("quantity_unknown", "insufficient_evidence", 1, False),
+        ("conditional_support", "supported", 1, False),
+        ("conditional_conflict", "contradicted", 1, False),
+        ("conditional_unknown", "insufficient_evidence", 1, False),
     ]
+
+
+def test_versioned_calibration_inventory_identity_and_balance():
+    from collections import Counter
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        SEMANTIC_CALIBRATION_CASES, SEMANTIC_CALIBRATION_VERSION,
+        semantic_calibration_inventory_sha256,
+    )
+
+    assert SEMANTIC_CALIBRATION_VERSION == "premise_calibration_v2"
+    assert semantic_calibration_inventory_sha256() == (
+        "8fa0b6d460fc34049ba895847b2593f98d4b9b80fe5850cd5f1b6c7252425068"
+    )
+    assert [(case[0], case[3]) for case in SEMANTIC_CALIBRATION_CASES] == [
+        (row[0], row[1]) for row in _calibration_observations()
+    ]
+    assert Counter(case[3] for case in SEMANTIC_CALIBRATION_CASES) == {
+        "supported": 4, "contradicted": 4, "insufficient_evidence": 4,
+    }
+
+
+def test_calibration_summary_keeps_provider_and_reconciled_scores_separate():
+    from scripts.ci.verification_strategy_pair_live_proof import semantic_calibration_summary
+
+    effective = _calibration_observations()
+    provider = [(row[0], "unparseable", row[2], row[3]) for row in effective]
+    summary = semantic_calibration_summary(effective, provider)
+    assert summary["case_count"] == 12
+    assert summary["effective"]["correct"] == 12
+    assert summary["provider"]["correct"] == 0
+    with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
+        require_semantic_calibration(provider)
+
+
+@pytest.mark.parametrize("fault,correct,missing,duplicates,unknown", [
+    ("duplicate", 11, 0, 1, 0),
+    ("conflicting_duplicate", 11, 0, 1, 0),
+    ("unknown", 12, 0, 0, 1),
+    ("missing", 11, 1, 0, 0),
+    ("empty", 0, 12, 0, 0),
+])
+def test_calibration_summary_does_not_overstate_invalid_inventory(
+    fault, correct, missing, duplicates, unknown,
+):
+    from scripts.ci.verification_strategy_pair_live_proof import semantic_calibration_summary
+
+    effective = _calibration_observations()
+    provider = list(effective)
+    if fault == "duplicate":
+        provider.append(provider[0])
+    elif fault == "conflicting_duplicate":
+        provider.append((provider[0][0], "contradicted", 1, False))
+    elif fault == "unknown":
+        provider.append(("private-unknown-case", "supported", 1, False))
+    elif fault == "missing":
+        provider.pop()
+    else:
+        provider.clear()
+    summary = semantic_calibration_summary(effective, provider)
+    assert summary["effective"]["correct"] == 12
+    assert summary["effective"]["exact_coverage"] is True
+    score = summary["provider"]
+    assert score["correct"] == correct
+    assert score["missing_cases"] == missing
+    assert score["duplicate_observations"] == duplicates
+    assert score["unknown_observations"] == unknown
+    assert score["exact_coverage"] is False
+    assert "private-unknown-case" not in str(summary)
+    with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
+        require_semantic_calibration(provider)
+
+
+def test_original_three_cases_cannot_pass_expanded_inventory():
+    with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
+        require_semantic_calibration(_calibration_observations()[:3])
 
 
 def test_complete_semantic_calibration_is_accepted():
@@ -369,3 +454,194 @@ def test_semantic_calibration_requires_exact_inventory(fault):
         rows.clear()
     with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
         require_semantic_calibration(rows)
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "missing", "missing_digest", "different_digest", "foreign_model",
+    "stale", "registration_replaced", "foreign_endpoint", "reversed_time",
+])
+def test_calibration_requires_matching_fresh_revision_inventory(monkeypatch, fault):
+    import time
+
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        BoundOllamaRevisionInventory, OllamaModelRevisionObservation,
+        capture_ollama_revision_inventory_fence,
+    )
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+    from scripts.ci.verification_strategy_pair_live_proof import require_calibration_revision
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    fence = capture_ollama_revision_inventory_fence(registry, endpoint)
+    assert fence is not None
+    now = time.monotonic()
+    model = "fixture:latest"
+    rows = (OllamaModelRevisionObservation(model, "a" * 64),)
+    before = BoundOllamaRevisionInventory(fence, rows, observed_monotonic=now - 1)
+    after = BoundOllamaRevisionInventory(fence, rows, observed_monotonic=now)
+    if fault == "missing":
+        after = replace(after, observations=())
+    elif fault == "missing_digest":
+        after = replace(after, observations=(OllamaModelRevisionObservation(model, None),))
+    elif fault == "different_digest":
+        after = replace(after, observations=(OllamaModelRevisionObservation(model, "b" * 64),))
+    elif fault == "foreign_model":
+        after = replace(after, observations=(OllamaModelRevisionObservation("other", "a" * 64),))
+    elif fault == "stale":
+        before = replace(before, observed_monotonic=now - 31)
+    elif fault == "registration_replaced":
+        registry.register_provider_endpoint(replace(endpoint, default_model="other"))
+        registry.register_provider_endpoint(endpoint)
+    elif fault == "foreign_endpoint":
+        endpoint = replace(endpoint, base_url="http://localhost:11435/v1")
+    elif fault == "reversed_time":
+        before = replace(before, observed_monotonic=now)
+        after = replace(after, observed_monotonic=now - 1)
+    if fault == "none":
+        assert require_calibration_revision(
+            registry, before, after, endpoint=endpoint, model=model,
+        ) == "a" * 64
+    else:
+        with pytest.raises(LiveStrategyProofError, match="calibration_revision_unverified"):
+            require_calibration_revision(registry, before, after, endpoint=endpoint, model=model)
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "missing_loaded", "different_loaded_digest", "wrong_source",
+    "wire_destination", "wire_registration", "missing_wire_registration",
+    "before_dispatch", "after_observation", "stale_loaded",
+])
+def test_calibration_requires_loaded_revision_and_observed_wire_identity(monkeypatch, fault):
+    import time
+
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        BoundOllamaRevisionInventory, OllamaModelRevisionObservation,
+        capture_ollama_revision_inventory_fence,
+    )
+    from ai_karen_engine.core.model_runtime.provider_execution import (
+        ProviderExecutionResult, StructuredTransportCompletion,
+    )
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+    from scripts.ci.verification_strategy_pair_live_proof import require_calibration_running_revision
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    installed_fence = capture_ollama_revision_inventory_fence(registry, endpoint)
+    running_fence = capture_ollama_revision_inventory_fence(registry, endpoint, source="running")
+    assert installed_fence is not None and running_fence is not None
+    now = time.monotonic()
+    model = "fixture:latest"
+    rows = (OllamaModelRevisionObservation(model, "a" * 64),)
+    before = BoundOllamaRevisionInventory(installed_fence, rows, observed_monotonic=now - 4)
+    after = BoundOllamaRevisionInventory(installed_fence, rows, observed_monotonic=now - 1)
+    running = BoundOllamaRevisionInventory(running_fence, rows, observed_monotonic=now)
+    completion = StructuredTransportCompletion(
+        admission=None, task=None, endpoint=endpoint, task_id="fixture",
+        result=ProviderExecutionResult(
+            text="fixture", model=model, provider_id=endpoint.provider_id,
+            runtime_engine=endpoint.runtime_engine.value, finish_reason="stop",
+        ),
+        request_id="fixture", correlation_id="fixture", policy_decision_id="fixture",
+        input_sha256="b" * 64, output_sha256="c" * 64,
+        wire_base_url=installed_fence.wire_base_url,
+        wire_registration=installed_fence.registration,
+        wire_started_monotonic=now - 3, wire_completed_monotonic=now - 2,
+    )
+    if fault == "missing_loaded":
+        running = replace(running, observations=())
+    elif fault == "different_loaded_digest":
+        running = replace(running, observations=(OllamaModelRevisionObservation(model, "d" * 64),))
+    elif fault == "wrong_source":
+        running = replace(running, fence=installed_fence)
+    elif fault == "wire_destination":
+        completion = replace(completion, wire_base_url="http://localhost:11435/v1")
+    elif fault == "wire_registration":
+        completion = replace(completion, wire_registration=object())
+    elif fault == "missing_wire_registration":
+        completion = replace(completion, wire_registration=None)
+    elif fault == "before_dispatch":
+        completion = replace(completion, wire_started_monotonic=now - 5)
+    elif fault == "after_observation":
+        completion = replace(completion, wire_completed_monotonic=now)
+    elif fault == "stale_loaded":
+        running = replace(running, observed_monotonic=now - 31)
+
+    def check():
+        return require_calibration_running_revision(
+            registry, before, after, running, endpoint=endpoint, model=model, completion=completion,
+        )
+
+    if fault == "none":
+        assert check() == "a" * 64
+    else:
+        with pytest.raises(LiveStrategyProofError, match="calibration_revision_unverified"):
+            check()
+
+
+def test_live_ollama_workflow_triggers_on_assessment_contract_owners() -> None:
+    """Isolated changes to the assessment owners must trigger live proof."""
+    from pathlib import Path
+
+    workflow = (
+        Path(__file__).resolve().parents[3]
+        / ".github/workflows/ollama-settings-live-e2e.yml"
+    ).read_text(encoding="utf-8")
+    pull, push = workflow.split("  pull_request:\n", 1)[1].split("  push:\n", 1)
+    push = push.split("\npermissions:", 1)[0]
+    required = {
+        "src/ai_karen_engine/core/model_runtime/**",
+        "src/ai_karen_engine/core/runtime/**",
+        "src/ai_karen_engine/core/expression/**",
+        "src/ai_karen_engine/services/response/**",
+        "scripts/ci/verification_strategy_pair_live_proof.py",
+        "scripts/ci/verification_strategy_durable_live_proof.py",
+        "tests/core/runtime/test_verification_strategy_pair_live_proof.py",
+        "tests/core/runtime/test_verification_strategy_durable_live_proof.py",
+    }
+    for event in (pull, push):
+        paths = event.split("    paths:\n", 1)[1]
+        assert all(f'      - "{path}"' in paths.splitlines() for path in required)
+
+
+@pytest.mark.parametrize(
+    ("stage", "case_id", "expected_case"),
+    [
+        ("semantic_calibration", "direct_support", "direct_support"),
+        ("semantic_calibration", "private-unknown-case", None),
+        ("direct_response", None, None),
+        ("reasoned_response", None, None),
+        ("stream_verification", None, None),
+    ],
+)
+def test_inference_deadline_diagnostics_are_bounded(stage, case_id, expected_case, capsys):
+    from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
+    from scripts.ci.verification_strategy_pair_live_proof import _observe_inference_deadline
+
+    meter = SimpleNamespace(model_calls=1, exhausted=True)
+    with pytest.raises(LiveStrategyProofError) as caught:
+        with _observe_inference_deadline(stage, meter, case_id=case_id):
+            raise ExecutionDeadlineExceeded("private-provider-detail")
+    assert str(caught.value) == f"{stage}:execution_deadline_exceeded"
+    captured = capsys.readouterr()
+    report = json.loads(captured.err)["inference_deadline_diagnostics"]
+    assert report["stage"] == stage
+    assert report["case_id"] == expected_case
+    assert report["elapsed_ms"] >= 0
+    assert report["model_calls"] == 1
+    assert report["meter_exhausted"] is True
+    assert report["error_type"] == "ExecutionDeadlineExceeded"
+    assert "private-" not in captured.err
+
+
+def test_inference_deadline_diagnostics_preserve_unrelated_failures(capsys):
+    from scripts.ci.verification_strategy_pair_live_proof import _observe_inference_deadline
+
+    meter = SimpleNamespace(model_calls=0, exhausted=False)
+    with _observe_inference_deadline("direct_response", meter):
+        pass
+    with pytest.raises(ValueError, match="unrelated"):
+        with _observe_inference_deadline("direct_response", meter):
+            raise ValueError("unrelated")
+    assert capsys.readouterr().err == ""

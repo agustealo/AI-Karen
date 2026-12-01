@@ -147,6 +147,15 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class PremiseAssessmentInspection:
+    """Bounded parser observation, not an admitted judgment or execution grant."""
+
+    proposal: PremiseAssessmentProposal | None
+    contract_status: str
+    reported_label: ResearchAssessmentLabel | None = None
+
+
 class ResponseValidator:
     """Validates LLM responses against generic quality and format contracts."""
 
@@ -154,22 +163,31 @@ class ResponseValidator:
     def parse_premise_assessment(
         raw: str, binding: PremiseAssessmentInput,
     ) -> PremiseAssessmentProposal | None:
-        """Return a conditional judgment proposal, never an execution receipt."""
+        """Compatibility parser; governed wire assessment also checks its schema."""
+        return ResponseValidator.inspect_premise_assessment(
+            raw, binding, require_wire_schema=False,
+        ).proposal
+
+    @staticmethod
+    def inspect_premise_assessment(
+        raw: str, binding: PremiseAssessmentInput, *, require_wire_schema: bool = True,
+    ) -> PremiseAssessmentInspection:
+        """Classify structural rejection without exposing private provider output."""
         if (
             type(raw) is not str or not raw or len(raw) > 65536
             or type(binding) is not PremiseAssessmentInput
         ):
             logger.warning("premise_assessment_rejected:invalid_input")
-            return None
+            return PremiseAssessmentInspection(None, "invalid_input")
         try:
             payload = json.loads(raw, object_pairs_hook=_unique_json_object)
             digest = binding.input_sha256
         except (ValueError, TypeError, RecursionError):
             logger.warning("premise_assessment_rejected:invalid_json_or_binding")
-            return None
+            return PremiseAssessmentInspection(None, "invalid_json_or_binding")
         if type(payload) is not dict:
             logger.warning("premise_assessment_rejected:root_not_object")
-            return None
+            return PremiseAssessmentInspection(None, "root_not_object")
         expected_keys = {"schema_version", "input_sha256", "label", "evidence_refs"}
         observed_keys = set(payload)
         if observed_keys != expected_keys:
@@ -181,25 +199,28 @@ class ResponseValidator:
                 ",".join(sorted(expected_keys - observed_keys)),
                 len(observed_keys - expected_keys),
             )
-            return None
+            return PremiseAssessmentInspection(None, "property_set_mismatch")
         if payload["schema_version"] != "premise_assessment_v1":
             logger.warning("premise_assessment_rejected:schema_version_mismatch")
-            return None
+            return PremiseAssessmentInspection(None, "schema_version_mismatch")
         if payload["input_sha256"] != digest:
             logger.warning("premise_assessment_rejected:input_digest_mismatch")
-            return None
+            return PremiseAssessmentInspection(None, "input_digest_mismatch")
         if (
             type(payload["label"]) is not str
             or payload["label"] not in {"supported", "contradicted", "insufficient_evidence"}
         ):
             logger.warning("premise_assessment_rejected:invalid_label")
-            return None
+            return PremiseAssessmentInspection(None, "invalid_label")
+        # Only an allowlisted label on an exact-input-bound envelope is
+        # reportable. It never becomes a proposal until all checks succeed.
+        reported = cast(ResearchAssessmentLabel, payload["label"])
         if (
             type(payload["evidence_refs"]) is not list
             or len(payload["evidence_refs"]) > len(binding.premises)
         ):
             logger.warning("premise_assessment_rejected:invalid_reference_collection")
-            return None
+            return PremiseAssessmentInspection(None, "invalid_reference_collection", reported)
         refs: list[tuple[int, str]] = []
         for ref in payload["evidence_refs"]:
             if (
@@ -210,23 +231,33 @@ class ResponseValidator:
                 or type(ref["content_sha256"]) is not str
             ):
                 logger.warning("premise_assessment_rejected:invalid_reference_identity")
-                return None
+                return PremiseAssessmentInspection(None, "invalid_reference_identity", reported)
             ordinal = ref["ordinal"]
             expected = sha256(binding.premises[ordinal].encode("utf-8")).hexdigest()
             identity = (ordinal, expected)
             if ref["content_sha256"] != expected:
                 logger.warning("premise_assessment_rejected:reference_digest_mismatch")
-                return None
+                return PremiseAssessmentInspection(None, "reference_digest_mismatch", reported)
             if identity in refs:
                 logger.warning("premise_assessment_rejected:duplicate_reference")
-                return None
+                return PremiseAssessmentInspection(None, "duplicate_reference", reported)
             refs.append(identity)
         if payload["label"] != "insufficient_evidence" and not refs:
+            # Keep the existing fixed log contract. The bound inspection
+            # carries the allowlisted label separately for CI diagnostics.
             logger.warning("premise_assessment_rejected:missing_required_evidence")
-            return None
-        return PremiseAssessmentProposal(
-            input_sha256=digest, label=cast(ResearchAssessmentLabel, payload["label"]),
-            evidence_refs=tuple(refs),
+            return PremiseAssessmentInspection(None, "missing_required_evidence", reported)
+        if require_wire_schema:
+            from jsonschema import Draft202012Validator
+
+            if not Draft202012Validator(binding.to_response_schema()).is_valid(payload):
+                logger.warning("premise_assessment_rejected:wire_schema_mismatch")
+                return PremiseAssessmentInspection(None, "wire_schema_mismatch", reported)
+        return PremiseAssessmentInspection(
+            PremiseAssessmentProposal(
+                input_sha256=digest, label=reported, evidence_refs=tuple(refs),
+            ),
+            "valid", reported,
         )
 
     @staticmethod

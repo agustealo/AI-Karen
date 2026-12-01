@@ -59,8 +59,15 @@ class ResponsePromptBuilder:
                 "and evidence_refs. Copy schema_version and input_sha256 from input. "
                 "Each evidence reference has exactly ordinal and content_sha256 "
                 "copied from a supplied premise. Supported and contradicted require "
-                "at least one reference; insufficient_evidence may use an empty list. "
-                "No confidence, authority, or truth claims."
+                "at least one reference. "
+                + (
+                    "Exactly one premise is supplied: return its ordinal and content_sha256 "
+                    "in evidence_refs for every label, including insufficient_evidence. "
+                    "This identifies the premise assessed, not proof that it entails the candidate. "
+                    if len(binding.premises) == 1 else
+                    "For insufficient_evidence an empty evidence_refs list is permitted. "
+                )
+                + "No confidence, authority, or truth claims."
             )},
             {"role": "user", "content": json.dumps(
                 {**binding.to_assessor_payload(), "input_sha256": binding.input_sha256},

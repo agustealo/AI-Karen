@@ -138,28 +138,36 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                 if effective_model == "auto":
                     effective_model = None
                 await task.require_remaining_execution_ms()
-                await admission.reserve_transport(endpoint, model=effective_model)
-                async with admission.admitted_execution_deadline():
-                    await task.require_remaining_execution_ms()
-                    # Entering the adapter is not proof of network dispatch.
-                    # The transport owner must observe actual I/O separately.
+                if task.response_schema is not None:
+                    # Reservation and issuance are owned by the structured
+                    # transport; do not reserve a second time here.
                     transport_entered = True
                     execution = await execute_provider_endpoint(
                         endpoint, messages=task.messages, model=effective_model,
                         max_tokens=task.max_tokens, temperature=task.temperature,
-                        **({"local_only": True} if task.local_only else {}),
-                        **({"response_schema": task.response_schema} if task.response_schema is not None else {}),
+                        local_only=task.local_only,
+                        response_schema=task.response_schema, governed_task=task,
                     )
-                    await task.require_remaining_execution_ms()
-                    if (
-                        execution.provider_id != endpoint.provider_id
-                        or execution.runtime_engine != endpoint.runtime_engine.value
-                        or not isinstance(execution.model, str)
-                        or not execution.model.strip()
-                        or execution.model.strip().lower() == "auto"
-                        or (effective_model is not None and execution.model != effective_model)
-                    ):
-                        raise ProviderExecutionError("inference_execution_provenance_unavailable")
+                else:
+                    await admission.reserve_transport(endpoint, model=effective_model)
+                    async with admission.admitted_execution_deadline():
+                        await task.require_remaining_execution_ms()
+                        transport_entered = True
+                        execution = await execute_provider_endpoint(
+                            endpoint, messages=task.messages, model=effective_model,
+                            max_tokens=task.max_tokens, temperature=task.temperature,
+                            **({"local_only": True} if task.local_only else {}),
+                        )
+                        await task.require_remaining_execution_ms()
+                if (
+                    execution.provider_id != endpoint.provider_id
+                    or execution.runtime_engine != endpoint.runtime_engine.value
+                    or not isinstance(execution.model, str)
+                    or not execution.model.strip()
+                    or execution.model.strip().lower() == "auto"
+                    or (effective_model is not None and execution.model != effective_model)
+                ):
+                    raise ProviderExecutionError("inference_execution_provenance_unavailable")
             elif task.token_sink is not None and endpoint.supports_streaming:
                 # The same registered/authorized provider is used for both
                 # transports. Forward only verified model SSE deltas, and
@@ -322,7 +330,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
             "provider_first_delta_ms": provider_first_delta_ms,
         }
 
-        return ExpressionResult(
+        result = ExpressionResult(
             task_id=task.task_id,
             text=text,
             provider=actual_provider,
@@ -338,6 +346,13 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
             degradation_reason=degradation_reason,
             metadata=metadata,
         )
+        if (
+            task.execution_admission is not None
+            and task.response_schema is not None
+            and not result.degraded
+        ):
+            task.execution_admission._bind_structured_expression(task, execution, result)
+        return result
 
     def _resolve_provider(
         self, task: ExpressionTask, is_cloud: bool, registry: Any
