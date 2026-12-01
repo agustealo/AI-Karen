@@ -80,6 +80,8 @@ def meter(p: AuthorizedExecutionPlan) -> ExecutionBudgetMeter:
 
 @pytest.mark.parametrize("text", [
     "First what are your unique capabilities?",
+    "Create an example of a daily task to showcase your abilities",
+    "Show me an example of a daily task to demonstrate your capabilities",
     "what tools do you currently have available?",
     "What can you actually do?",
     "Can you access tools?",
@@ -100,6 +102,8 @@ def test_exact_questions_route_to_observation_not_generating_a_guess(text: str) 
     "Tell me everything you know about me",
     "Which plugins can you use?",
     "What are your capabilities and delete all files?",
+    "Create an example of a daily task to showcase your abilities and send email",
+    "Create a daily task to stretch",
     "Describe runtime introspection in an essay.",
     "Which model should we use for capability planning?",
 ])
@@ -220,6 +224,8 @@ async def test_catalog_answer_reports_only_observed_registration_with_scope_limi
     assert snapshot["core"]["count"] == 2
     assert "automation.create" in snapshot["routed_actions"]["names"]
     assert "automation.create" in observed.text
+    assert "Example daily task:" in observed.text
+    assert "No task was created by this example." in observed.text
     assert snapshot["routed_actions"]["status"] == "registered_not_execution_verified"
     assert snapshot["tools"]["marked_available"] == 2
     assert snapshot["tools"]["allowed_for_inspection"] == []

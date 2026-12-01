@@ -12,6 +12,8 @@ from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
 from ai_karen_engine.services.database.repositories.conversation_repository import (
     Conversation,
     ConversationQuery,
+    ConversationTextSearchPage,
+    ConversationTextSearchQuery,
     ConversationRepository,
     Message,
     RepositoryResult,
@@ -1506,3 +1508,47 @@ async def test_unleased_turn_cannot_mint_private_attachment_receipt():
     )
     assert result.success
     assert COMPLETED_ATTACHMENT_RECEIPT_KEY not in repository.messages[-1].metadata
+
+
+@pytest.mark.asyncio
+async def test_search_uses_only_context_principal_and_preserves_typed_page() -> None:
+    class SearchRepository(_Repository):
+        async def search_owned_text(self, query: ConversationTextSearchQuery):
+            self.query = query
+            return RepositoryResult(success=True, data=page)
+
+    page = ConversationTextSearchPage(hits=(), has_more=False)
+    repository = SearchRepository()
+    context = _context(
+        tenant_id="11111111-1111-1111-1111-111111111111",
+        user_id="22222222-2222-2222-2222-222222222222",
+        conversation_id=None,
+    )
+    gateway = ConversationRuntimeGateway(repository=repository)
+    assert await gateway.search_owned_text(context, text="Wa a gwaan?", limit=2) is page
+    assert repository.query == ConversationTextSearchQuery(
+        tenant_id=context.tenant_id, user_id=context.user_id, text="Wa a gwaan?", limit=2,
+    )
+
+
+@pytest.mark.asyncio
+async def test_search_missing_scope_invalid_query_and_adapter_failure_fail_closed() -> None:
+    class BrokenSearchRepository(_Repository):
+        async def search_owned_text(self, query):
+            raise RuntimeError("private database parameters")
+
+    gateway = ConversationRuntimeGateway(repository=BrokenSearchRepository())
+    context = _context(
+        tenant_id="11111111-1111-1111-1111-111111111111",
+        user_id="22222222-2222-2222-2222-222222222222",
+    )
+    with pytest.raises(ValueError, match="conversation_scope_identity_incomplete"):
+        await gateway.search_owned_text(_context(user_id=""), text="needle")
+    with pytest.raises(ValueError, match="invalid_conversation_search_query"):
+        await gateway.search_owned_text(context, text=" ")
+    with pytest.raises(RuntimeError, match="^conversation_search_unavailable$"):
+        await gateway.search_owned_text(context, text="needle")
+    with pytest.raises(RuntimeError, match="^conversation_search_unavailable$"):
+        await ConversationRuntimeGateway(repository=_Repository()).search_owned_text(
+            context, text="needle",
+        )

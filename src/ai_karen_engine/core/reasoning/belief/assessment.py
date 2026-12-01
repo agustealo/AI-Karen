@@ -402,6 +402,15 @@ class BeliefEngine:
                             neg[s].add(p)
                             changed = True
 
+        # A named member cannot simultaneously belong and not belong to a
+        # class in this formal fragment. Universal rules alone may still be
+        # consistent with empty classes. Do not select a side or fall back to
+        # the provider when the admitted premise set itself is inconsistent.
+        inconsistent_premises = any(
+            memberships & neg.get(subject, set())
+            for subject, memberships in pos.items()
+        )
+
         # Check each candidate clause against open-world closure.
         all_supported = True
         any_contradicted = False
@@ -438,6 +447,8 @@ class BeliefEngine:
             if any_contradicted
             else (EvidenceRelation.SUPPORTS if all_supported else None)
         )
+        if inconsistent_premises:
+            relation = None
         now = datetime.now(timezone.utc)
         temporal = ClaimTemporalValidity(
             asserted_at=now,
@@ -487,7 +498,13 @@ class BeliefEngine:
             if relation is not None
             else []
         )
-        return self.assess(claim, evidence)
+        assessment = self.assess(claim, evidence)
+        if inconsistent_premises:
+            assessment.reason_codes.append("inconsistent_premises")
+            assessment.uncertainty_sources.append(
+                UncertaintySource.CONTRADICTORY_EVIDENCE
+            )
+        return assessment
 
 
 __all__ = ["BeliefEngine"]

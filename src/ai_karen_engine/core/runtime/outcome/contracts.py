@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -223,3 +225,52 @@ def project_governed_tool_receipt(event: dict[str, Any]) -> dict[str, Any]:
         "execution_scope": "tool_runtime_acknowledgment",
         "independently_verified": False,
     }
+
+
+SEMANTIC_CUSTODY_PROPOSAL_SCHEMA = "semantic_custody_proposal_v1"
+
+
+def semantic_custody_proposal_id(
+    tenant_id: str, custodian_user_id: str, holdout_sha256: str,
+) -> str:
+    """One proposal per exact holdout commitment in a custodian's scope.
+
+    Deliberately excludes plan/evaluator identity to deny retargeting that
+    exact holdout within this scope. Not a global non-exposure guarantee.
+    """
+    canonical = json.dumps(
+        [SEMANTIC_CUSTODY_PROPOSAL_SCHEMA, tenant_id, custodian_user_id, holdout_sha256],
+        separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    return "semantic_custody_proposal_" + hashlib.sha256(canonical).hexdigest()
+
+
+SEMANTIC_CUSTODY_REVIEW_SCHEMA = "semantic_custody_review_v1"
+
+
+def semantic_custody_review_id(proposal_id: str, phase: str) -> str:
+    if phase not in {"confirmed", "withdrawn"}:
+        raise ValueError("Invalid semantic review phase")
+    return "semantic_custody_review_" + hashlib.sha256(
+        json.dumps([SEMANTIC_CUSTODY_REVIEW_SCHEMA, proposal_id, phase],
+                   separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+SEMANTIC_EVALUATION_RESERVATION_SCHEMA = "semantic_evaluation_reservation_v1"
+
+
+def semantic_evaluation_reservation_id(proposal_id: str) -> str:
+    """One immutable reservation per exact scoped proposal, not a runtime lease."""
+    return "semantic_evaluation_reservation_" + hashlib.sha256(
+        json.dumps([SEMANTIC_EVALUATION_RESERVATION_SCHEMA, proposal_id],
+                   separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def semantic_custody_payload_sha256(payload: dict[str, Any]) -> str:
+    """Bind the exact redacted ledger payload, including its original clock."""
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")).hexdigest()
