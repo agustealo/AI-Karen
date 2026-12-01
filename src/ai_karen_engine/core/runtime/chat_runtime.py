@@ -6639,6 +6639,9 @@ class ChatRuntime:
             *(generation_meta.get("execution_spans") or []),
         ]
         result["reasoning_generation_mode"] = "model_after_authorized_reasoning"
+        # Ensure the generation provenance is preserved when combining reasoning and generation metadata
+        if "provenance" in generation_meta:
+            result["provenance"] = generation_meta["provenance"]
         return result
 
     @staticmethod
@@ -7020,6 +7023,16 @@ class ChatRuntime:
                     for hypothesis in result.hypotheses[:6]
                 ],
             }
+        # Add a basic provenance object for reasoning-only responses
+        from ai_karen_engine.core.runtime.contracts import ResponseProvenance
+        provider_meta["provenance"] = ResponseProvenance(
+            response_source="reasoning",
+            provider="reasoning_executor",
+            model="reasoning",
+            engine="reasoning",
+            correlation_id=request.context.correlation_id,
+            decision_id=plan.policy_decision_id,
+        )
         return text, provider_meta
 
     async def _run_reasoning_stream(
