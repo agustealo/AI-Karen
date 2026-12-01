@@ -363,7 +363,12 @@ def run(
         "chat_response_mode": "non_streaming",
     }
     saved = _request(
-        f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file,
+        f"{api}/api/settings/model",
+        # The save verifies the selection by executing one minimal real
+        # generation (warm probe), so the save may legitimately take a cold
+        # model load. Client tolerance only; assertions unchanged.
+        timeout=max(timeout, 300),
+        cookies=cookie_file,
         method="PUT", body=update,
     )
     assert_saved_selection(saved, selected)

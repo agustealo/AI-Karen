@@ -477,6 +477,21 @@ class ConsumerModelChatConsentReceipt(BaseModel):
     runtime_authorized: bool = False
 
 
+def _generate_ollama_warm_probe(model: str) -> str:
+    """Verify a selected Ollama model by one minimal real generation.
+
+    Loading weights here means the next governed chat call is warm: the
+    execution deadline stays unchanged and boot/save owns the cold-load
+    cost instead. Bounded; callers treat failure as non-fatal.
+    """
+    from ai_karen_engine.integrations.providers.ollama_provider import OllamaProvider
+
+    provider = OllamaProvider(model=str(model or "").strip(), timeout=150)
+    if provider.initialization_error:
+        raise RuntimeError(provider.initialization_error)
+    return provider.generate_text("Reply with the single word: ready", max_tokens=8)
+
+
 def _consumer_key_identity(user: Any) -> tuple[uuid.UUID, str]:
     """Use the authenticated user and tenant from get_current_user only."""
     if not isinstance(user, dict):
@@ -1000,13 +1015,38 @@ async def update_model_settings(
         except: pass
 
     settings._save_settings()
-    
+
     # Final global invalidation to be sure
     if request.provider:
         try:
             from ai_karen_engine.integrations.llm_registry import get_registry
             get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
         except: pass
+
+    # Selection is verified by execution: one minimal real generation loads
+    # the model weights so the next governed chat call is warm. The
+    # execution deadline is unchanged; this save-time probe is bounded and
+    # a failed warm never rejects an otherwise valid save.
+    if (
+        request.provider
+        and request.model
+        and _normalize_provider_id(request.provider) == "ollama"
+    ):
+        warm_started = time.monotonic()
+        try:
+            await asyncio.to_thread(_generate_ollama_warm_probe, request.model)
+            logger.info(
+                "Saved Ollama selection verified and warm after %.2fs: %s",
+                time.monotonic() - warm_started,
+                request.model,
+            )
+        except Exception as e:
+            logger.warning(
+                "Saved Ollama selection warm probe failed after %.2fs for %s: %s",
+                time.monotonic() - warm_started,
+                request.model,
+                e,
+            )
 
     return await build_model_settings_payload()
 

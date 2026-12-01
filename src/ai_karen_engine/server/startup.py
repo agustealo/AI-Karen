@@ -852,6 +852,32 @@ async def _authentication_degradation_handler() -> None:
         logger.error("Authentication degradation handler failed: %s", e)
 
 
+def _warm_configured_local_weights(settings_manager: Any) -> str | None:
+    """Load the configured Ollama model weights with one minimal real generation.
+
+    The governed execution deadline is intentionally unchanged: the first
+    chat call must be warm, so boot pays the cold-load cost here instead.
+    Bounded and failure-tolerant; a failed warm never blocks startup.
+    """
+    active_provider = (
+        str(settings_manager.get_setting("provider", "") or "").strip().lower()
+    )
+    if active_provider != "ollama":
+        return None
+    selected_model = str(settings_manager.get_setting("model", "") or "").strip()
+    if not selected_model:
+        logger.warning("Local weight warmup skipped: no model selected")
+        return None
+    from ai_karen_engine.integrations.providers.ollama_provider import OllamaProvider
+
+    provider = OllamaProvider(model=selected_model, timeout=150)
+    if provider.initialization_error:
+        raise RuntimeError(provider.initialization_error)
+    provider.generate_text("Reply with the single word: ready", max_tokens=8)
+    logger.info("Local model weights warm: %s", selected_model)
+    return selected_model
+
+
 async def warm_local_llm_stack(app: FastAPI) -> None:
     """Warm the local chat/LLM stack during startup so first chat request does not time out."""
     if not _truthy_env("KARI_WARM_LOCAL_LLM_ON_STARTUP", "false"):
@@ -886,13 +912,16 @@ async def warm_local_llm_stack(app: FastAPI) -> None:
         logger.info("Warming local chat stack for provider: %s", active_provider)
 
         def _warm() -> None:
+            # get_langgraph_orchestrator no longer exists on the copilot
+            # module; the canonical accessor is the chat runtime service.
             from ai_karen_engine.api_routes.chat.copilot import (
-                get_langgraph_orchestrator,
+                get_chat_runtime_service,
             )
             from ai_karen_engine.llm_orchestrator import get_orchestrator
 
-            get_langgraph_orchestrator()
+            get_chat_runtime_service()
             get_orchestrator()._ensure_minimum_models_registered()
+            _warm_configured_local_weights(settings_manager)
 
         await asyncio.to_thread(_warm)
         app.state.local_llm_warmed = True
