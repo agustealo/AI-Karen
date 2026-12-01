@@ -48,7 +48,9 @@ def test_default_branch_only_exposes_reviewed_history_scenario() -> None:
 
 def test_browser_credentials_never_reach_dependency_setup() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-    job = workflow.split("  authenticated-history-restoration:", 1)[1]
+    job = workflow.split("  authenticated-history-restoration:", 1)[1].split(
+        "\n  authenticated-search-replay:", 1
+    )[0]
     job_scope = job.split("\n    steps:", 1)[0]
     for name in ("KAREN_UX_EMAIL", "KAREN_UX_PASSWORD"):
         binding = name + ": " + chr(36) + "{{ secrets." + name + " }}"
@@ -62,6 +64,60 @@ def test_browser_credentials_never_reach_dependency_setup() -> None:
         for step in ("Install pinned dependencies", "Install Chromium and system dependencies"):
             block = job.split("      - name: " + step, 1)[1].split("\n      - ", 1)[0]
             assert binding not in block
+
+
+def test_history_dispatch_attests_exact_revision_before_and_after_search() -> None:
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    job = workflow.split("  authenticated-history-restoration:", 1)[1].split(
+        "\n  authenticated-search-replay:", 1
+    )[0]
+    assert "environment: karen-sanitized-browser-acceptance" in job
+    assert "TARGET_SHA: ${{ inputs.target_sha }}" in job
+    assert "KAREN_VERCEL_ACCEPTANCE_TARGET: ${{ inputs.deployment_target }}" in job
+    assert 'test "$TARGET_SHA" = "$GITHUB_SHA"' in job
+    assert "ref: ${{ inputs.target_sha }}" in job
+    assert "persist-credentials: false" in job
+    assert job.count('test "$current" = "$TARGET_SHA"') == 2
+    assert job.count("python scripts/ci/verify_vercel_deployment.py") == 2
+    assert job.count("python scripts/ci/verify_deployment_revision.py") == 2
+    browser = job.index("npx playwright test e2e/karen-durable-history-restoration.spec.ts")
+    for verifier in ("verify_vercel_deployment.py", "verify_deployment_revision.py"):
+        assert job.index(verifier) < browser < job.rindex(verifier)
+    for title in (
+        "Verify independent deployment provenance before history browser proof",
+        "Reattest deployment and reviewed main after history acceptance",
+        "Install pinned dependencies",
+        "Install Chromium and system dependencies",
+    ):
+        block = job.split("      - name: " + title, 1)[1].split("\n      - ", 1)[0]
+        assert "secrets.KAREN_UX_EMAIL" not in block
+        assert "secrets.KAREN_UX_PASSWORD" not in block
+    for title in ("Install pinned dependencies", "Install Chromium and system dependencies"):
+        block = job.split("      - name: " + title, 1)[1].split("\n      - ", 1)[0]
+        assert "VERCEL_AUTOMATION_BYPASS_SECRET" not in block
+        assert "VERCEL_TOKEN" not in block
+    assert "upload-artifact" not in job
+    assert "umask 077" in job
+    assert 'trap \'rm -f -- "$private_log"\' EXIT' in job
+    assert '>"$private_log" 2>&1' in job
+    assert "private diagnostics suppressed" in job
+    assert 'cat "$private_log"' not in job
+    source = E2E_PATH.read_text(encoding="utf-8")
+    assert 'from "./fixtures/verified-search-deployment"' in source
+    fixture = (E2E_PATH.parent / "fixtures/verified-search-deployment.ts").read_text(encoding="utf-8")
+    assert "process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED !== 'true'" in fixture
+    config = (E2E_PATH.parent / "playwright.config.ts").read_text(encoding="utf-8")
+    assert "const historyAcceptance = process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED === 'true';" in config
+    assert "generatedDocumentAcceptance || historyAcceptance" in config
+    assert "preserveOutput: privateLifecycleAcceptance ? 'never' : 'always'" in config
+    assert "page.route(" not in source
+    assert "route.fulfill(" not in source
+    assert 'response.request().method() === "POST"' in source
+    assert 'new URL(response.url()).pathname === "/api/conversations/search"' in source
+    assert 'new URL(response.url()).origin === origin' in source
+    assert 'expect(hit.match_kind).toBe("message")' in source
+    assert "matchingMessageIds.includes(hit.message_id)" in source
+    assert "replayedHit?.message_id === hit.message_id" in source
 
 
 def test_login_enforces_approved_origin_before_password_submission() -> None:
