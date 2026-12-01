@@ -390,7 +390,7 @@ Definitions: **TAKE** = adopt native CopilotKit behavior/hooks/UI where availabl
 ### Wave 9 — UX / visual / accessibility / deployment / cleanup (P0 for release)
 
 - [ ] **KCON-900** Perform signed-in human UX review on desktop/tablet/mobile: navigation, layout, font sizes, scroll parity, sticky composer, focus, keyboard, reduced motion, loading/error states, colors, contrast, message density and tool discoverability. **Proof:** screenshots + manual report at deployed SHA.
-- [ ] **KCON-901** Confirm first-time user can discover and execute Chat, Personas, Agent tasks, Planner, registered tools, model selection, Settings, history, voice and available presentation without seeking hidden admin pages. **Proof:** 10 real consumer scenarios with success receipts.
+- [ ] **KCON-901** Confirm first-time user can discover and execute Chat, Personas, Agent tasks, Planner, registered tools, model selection, Settings, history, voice and available presentation without seeking hidden admin pages. **Proof:** 10 real consumer scenarios with success receipts. **KUX-03A SOURCE_CANDIDATE (2026-11-28):** existing shared tab speech owner is authoritative for both dock and inline control; distinguish preparation from actual browser start event or local play-promise completion, return to preparing for subsequent chunks, fence stale chunk/session start callbacks, keep explicit cancellation during preparation and current no-autoplay/no-fallback behavior. Existing speech unit tests expanded; fresh CI, real device playback and signed-in accessibility acceptance pending. No new speech runtime, storage, pause/resume claim or deployment.
 - [ ] **KCON-902** Respect offline/local-first degradation, feature flags, unavailable provider/tool and reconnect without dishonest generated answers. **Proof:** controlled network/drop, disabled-feature and outage tests.
 - [ ] **KCON-910** Preserve reproducible pnpm/npm lock authority and SDK stylesheet compatibility; no wholesale Tailwind/React upgrades solely for CopilotKit. **Proof:** clean install, typecheck, tests, bundle and CSS screenshot.
 - [ ] **KCON-920** Require exact-head Main Quality Gate, Chat System Burn, Presentation Contract, production auth, migration/schema and front-end tests. Ensure path triggers cover changed scoped files. **Proof:** CI run URLs at one SHA.
@@ -498,6 +498,9 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KIQ-A03G.1 / KCON-211 open-world universal witness (SOURCE_CANDIDATE)
+
+- Existing BeliefEngine categorical closure previously refuted a universal subset from bare disjointness, or bare disjointness from a subset relation, without an existential counterexample. Preserve open-world empty-class semantics: require an observed/derived shared member or negative membership witness for refutation. Add 14 independent positive, negative, missing-witness, transitive and empty-class regressions to the existing belief test owner. No grammar expansion, calibration answer mapping, new authority, provider or policy changes. Existing categorical proof, full quality CI and independent review required; no local execution or semantic qualification claimed. KCON-211 remains open.
 ### 2026-12-01 UTC: KFILE-UPLOAD-U2F2K.3 signed discovery dispatch admission
 
 - **HISTORICAL_PROOF:** plugin workflow 46571147459 at `d2ff71736f64a611c07d1d77885e9ec612e0ffbe` all four jobs passed; frontend 1723 tests (85 Explorer host, 44 API transport), backend 2376 runtime and 1 real lifecycle PostgreSQL test. Previous workflow 46570352114 all jobs passed. No signed browser execution.
