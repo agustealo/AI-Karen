@@ -222,6 +222,63 @@ async function enterWorkspace(page: Page) {
   await workspace.click();
 }
 
+// Independent read-only discovery acceptance; never enable transfer to satisfy this test.
+test("KFILE-UPLOAD-DISCOVERY-LIVE: authenticated disabled destination projection", async ({ page }) => {
+  test.skip(!enabled || process.env.KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_ACCEPTANCE !== "true",
+    "Requires explicitly opted-in authenticated upload discovery acceptance");
+  test.setTimeout(120_000);
+  if (!email || !password) throw new Error("Dedicated KAREN_UX_EMAIL / KAREN_UX_PASSWORD required");
+  const origin = trustedOrigin();
+  const expectedReason = process.env.KAREN_FILE_EXPLORER_UPLOAD_EXPECTED_REASON;
+  const reasonText: Record<string, string> = {
+    transfer_ingress_disabled: "File transfer is disabled.",
+    transfer_acceptance_pending: "File transfer is awaiting runtime acceptance.",
+  };
+  if (!expectedReason || !Object.prototype.hasOwnProperty.call(reasonText, expectedReason)) {
+    throw new Error("Explicit disabled or acceptance-pending upload expectation required");
+  }
+  await page.setViewportSize(widths[0]);
+  await signInApprovedKaren(page, email, password, {
+    allowLocalLoopback: process.env.KAREN_LOCAL_CHAT_ACCEPTANCE === "1",
+  });
+
+  const writes: Request[] = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    if (url.origin === origin.origin && request.method() === "POST" &&
+        (url.pathname === "/api/artifacts/upload" || url.pathname === "/api/artifacts/upload/text")) {
+      writes.push(request);
+    }
+  });
+  const pending = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === origin.origin && url.pathname === "/api/artifacts/upload/destinations" &&
+      response.request().method() === "GET";
+  }, { timeout: 45_000 });
+  await enterWorkspace(page);
+  const response = await pending;
+  expect(response.status()).toBe(200);
+  expect(response.headers()["cache-control"]).toContain("no-store");
+  expect(new URL(response.url()).search).toBe("");
+  const body: unknown = await response.json();
+  expect(Array.isArray(body)).toBe(true);
+  if (!Array.isArray(body) || body.length !== 1) throw new Error("Expected one real owner destination");
+  const destination = body[0];
+  expect(destination).toEqual({
+    id: "explorer", kind: "owner_library", recipes: ["store_only"],
+    mime_types: ["text/plain"], extensions: [".txt", ".md"],
+    max_bytes: expect.any(Number), transfer_available: false, unavailable_reason: expectedReason,
+  });
+  expect(Number.isSafeInteger(destination.max_bytes) && destination.max_bytes > 0).toBe(true);
+  const panel = page.getByRole("region", { name: "File upload availability" });
+  await expect(panel).toBeVisible();
+  await expect(panel.getByText("File Explorer · " + reasonText[expectedReason])).toBeVisible();
+  await expect(panel.getByText(/Reported formats: .txt, .md · Limit:/)).toBeVisible();
+  await expect(panel.locator('input[type="file"]')).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: /upload/i })).toHaveCount(0);
+  expect(writes).toHaveLength(0);
+});
+
 test("KFILE-LIVE: authenticated owner files, pagination, refresh, layout and keyboard", async (
   { page }, info: TestInfo,
 ) => {

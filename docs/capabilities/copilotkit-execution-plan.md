@@ -498,6 +498,12 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KFILE-UPLOAD-U2F2K.2 discovery transport and signed-browser proof contract
+
+- **HISTORICAL_PROOF:** plugin frontend job 142379928473 on `b128ef3211f542ed2689f927846ee5205dd3d037` passed TypeScript, ESLint and 1714 tests across 143 files; lint/security job passed. Backend lifecycle job still running at observation.
+- **SOURCE_CANDIDATE:** add direct canonical API transport tests for one same-origin GET, terminal HTTP errors/no refresh or replay, exact 4 KiB bound, cancellation and stale auth revision. Extend existing opt-in signed File Explorer Playwright suite with real disabled destination projection, no-store response and no file transfer. Explicit expected disabled/acceptance-pending reason required; no mock routes, no deployment, no activation. Existing plugin CI path filters cover both proof files. Fresh exact-head tests and actual signed browser execution pending.
+
+
 ### 2026-12-01 UTC: KFILE-UPLOAD-U2F2K.1 scoped frontend discovery
 
 - **HISTORICAL_PROOF:** artifact workflow 46569049860 job 142375278276 at `202df899d545734df7501f1f2449b1248cf29b1d` passed 248 tests, 2 live Storage opt-in skips in 19.23s; nine repaired ASGI cases passed.
