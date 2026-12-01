@@ -11,10 +11,10 @@ import asyncio
 import logging
 import re
 from uuid import UUID, uuid4
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 
 from ai_karen_engine.auth.session import get_current_user
@@ -41,6 +41,25 @@ class ArtifactUploadResponse(BaseModel):
     mime_type: str
     size_bytes: int
     sha256: str
+
+
+class OwnerUploadDestinationResponse(BaseModel):
+    """Bounded discovery projection, not a transfer authorization."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    id: Literal["explorer"]
+    kind: Literal["owner_library"]
+    recipes: list[Literal["store_only"]] = Field(min_length=1, max_length=1)
+    mime_types: list[Literal["text/plain"]] = Field(min_length=1, max_length=1)
+    extensions: list[Literal[".txt", ".md"]] = Field(min_length=1, max_length=2)
+    max_bytes: int = Field(gt=0)
+    transfer_available: Literal[False]
+    unavailable_reason: Literal[
+        "transfer_ingress_disabled", "upload_ledger_unavailable",
+        "upload_storage_unavailable", "upload_readiness_unavailable",
+        "transfer_acceptance_pending",
+    ]
 
 
 class OwnerTextTransferResponse(BaseModel):
@@ -101,6 +120,44 @@ async def _require_owned_artifact(store, artifact_id: str, tenant_id: str, user_
     ):
         raise HTTPException(status_code=404, detail="Artifact not found")
     return artifact
+
+
+@router.get("/upload/destinations", response_model=list[OwnerUploadDestinationResponse])
+async def discover_owner_upload_destinations(
+    request: Request,
+    response: Response,
+    current_user=Depends(get_chat_execution_context),
+):
+    """Return only the canonical host's authenticated readiness projection."""
+    headers = {"Cache-Control": "private, no-store"}
+    response.headers.update(headers)
+    if request.query_params:
+        raise HTTPException(status_code=422, detail="Upload query parameters are not supported",
+                            headers=headers)
+    context = _artifact_access_context(request, current_user, write=True)
+    if not context.request_id:
+        context.request_id = str(uuid4())
+    try:
+        await context.revalidate_runtime_artifact_write_session()
+        service = await get_plugin_service()
+        destinations = await service.discover_owner_upload_destinations(context)
+        if not isinstance(destinations, list) or len(destinations) > 1:
+            raise ValueError("Invalid destination projection")
+        result = []
+        for destination in destinations:
+            if (not isinstance(destination, dict)
+                or destination.get("transfer_available") is not False):
+                raise ValueError("Invalid destination projection")
+            result.append(OwnerUploadDestinationResponse.model_validate(destination))
+        return result
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Upload access denied", headers=headers) from None
+    except Exception as exc:
+        logger.warning("Upload destination discovery unavailable",
+                       extra={"error_type": type(exc).__name__,
+                              "request_id": context.request_id})
+        raise HTTPException(status_code=503, detail="Upload discovery unavailable",
+                            headers=headers) from None
 
 
 @router.post("/upload/text", response_model=OwnerTextTransferResponse)

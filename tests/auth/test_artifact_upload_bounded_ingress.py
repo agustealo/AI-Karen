@@ -280,3 +280,92 @@ def test_raw_transfer_has_no_framework_body_parser():
     route = next(route for route in routes.router.routes if route.path == "/artifacts/upload/text")
     assert route.body_field is None
     assert routes.get_chat_execution_context in [d.call for d in route.dependant.dependencies]
+
+
+@pytest.fixture
+def destination_discovery(scoped, monkeypatch):
+    projection = {
+        "id": "explorer", "kind": "owner_library", "recipes": ["store_only"],
+        "mime_types": ["text/plain"], "extensions": [".txt", ".md"],
+        "max_bytes": 4, "transfer_available": False,
+        "unavailable_reason": "transfer_acceptance_pending",
+    }
+    service = SimpleNamespace(
+        discover_owner_upload_destinations=AsyncMock(return_value=[projection]),
+        transfer_owner_text=AsyncMock(),
+    )
+    resolve = AsyncMock(return_value=service)
+    monkeypatch.setattr(routes, "get_plugin_service", resolve)
+    return SimpleNamespace(scoped=scoped, service=service, resolve=resolve, projection=projection)
+
+
+@pytest.mark.asyncio
+async def test_destination_discovery_http_projection(destination_discovery):
+    import httpx
+    from fastapi import FastAPI
+
+    d = destination_discovery
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[routes.get_chat_execution_context] = lambda: d.scoped.principal
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://test") as client:
+        response = await client.get("/artifacts/upload/destinations")
+        assert response.status_code == 200
+        assert response.json() == [d.projection]
+        assert response.headers["cache-control"] == "private, no-store"
+        context = d.service.discover_owner_upload_destinations.await_args.args[0]
+        assert context.authenticated_user is d.scoped.principal
+        assert (context.tenant_id, context.user_id) == ("tenant-a", "owner-a")
+        assert context.request_id
+        assert (await client.get("/artifacts/upload/destinations?tenant_id=foreign")).status_code == 422
+        d.service.discover_owner_upload_destinations.assert_awaited_once()
+        d.service.discover_owner_upload_destinations.return_value = []
+        assert (await client.get("/artifacts/upload/destinations")).json() == []
+    d.service.transfer_owner_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", ["rbac", "revoked", "policy"])
+async def test_destination_discovery_denies_before_publication(destination_discovery, denial):
+    from fastapi import Response
+
+    d = destination_discovery
+    if denial == "rbac":
+        d.scoped.rbac.has_permission.return_value = False
+    elif denial == "revoked":
+        d.scoped.revalidate.side_effect = PermissionError()
+    else:
+        d.service.discover_owner_upload_destinations.side_effect = PermissionError()
+    with pytest.raises(HTTPException) as exc:
+        await routes.discover_owner_upload_destinations(_request(), Response(), d.scoped.principal)
+    assert exc.value.status_code == 403
+    if denial != "policy":
+        d.resolve.assert_not_awaited()
+    d.service.transfer_owner_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [
+    {"transfer_available": True}, {"transfer_available": 0},
+    {"unavailable_reason": "secret-key"}, {"internal_token": "secret-key"},
+    {"id": "external"}, {"max_bytes": "4"},
+])
+async def test_destination_discovery_rejects_invalid_projection(destination_discovery, invalid):
+    from fastapi import Response
+
+    d = destination_discovery
+    d.service.discover_owner_upload_destinations.return_value = [{**d.projection, **invalid}]
+    with pytest.raises(HTTPException) as exc:
+        await routes.discover_owner_upload_destinations(_request(), Response(), d.scoped.principal)
+    assert exc.value.status_code == 503
+    assert "secret-key" not in str(exc.value.detail)
+    assert exc.value.headers["Cache-Control"] == "private, no-store"
+
+
+def test_destination_discovery_uses_witness_ingress_without_body_parser():
+    route = next(route for route in routes.router.routes
+                 if route.path == "/artifacts/upload/destinations")
+    assert route.methods == {"GET"}
+    assert route.body_field is None
+    assert routes.get_chat_execution_context in [d.call for d in route.dependant.dependencies]

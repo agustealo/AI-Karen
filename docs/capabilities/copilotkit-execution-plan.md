@@ -498,6 +498,12 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KFILE-UPLOAD-U2F2I authenticated destination ingress
+
+- **HISTORICAL_PROOF:** artifact workflow 46567062559 job 142368580585 at `55569a5d1b59549d8ca73c0745338b07a152693e` passed 237 tests, 2 live Storage opt-in skips. Plugin workflow 46566583460 at `37c22c1bc9f4314f82a4878bed80d31eaca2d985` passed all jobs; backend runtime 2376 passed, real lifecycle PostgreSQL 1 passed (job 142367105585). Different heads; not combined release proof.
+- **SOURCE_CANDIDATE:** existing artifact router GET /upload/destinations reuses witness ingress, owner-create RBAC and PluginService discovery; strict bounded response admits only unavailable owner-library projection. Reject query scope substitution and malformed/available output; no body parser, no transfer or activation. Add controlled ASGI and denial/shape tests in existing artifact suite. Fresh exact-head CI pending; signed consumer/live Storage acceptance NOT_RUN.
+
+
 ### 2026-12-01 UTC: KFILE-UPLOAD-U2F2H HTTPS transport convergence
 
 - **SOURCE_CANDIDATE:** inspected pinned upstream supabase-py v2.32.0 tree `837cf3aa754922380f94d4812bac48cb1ab29ab5`: default SyncStorageClient follows redirects; supplied HTTPX client is reused. Reuse existing origin-bound TLS policy and HTTPX transport for public-CA HTTPS with certifi trust, disabled environment inheritance and redirects, preserved private CA selection. Legacy HTTP behavior unchanged and governed readiness continues to deny it. Real SDK controlled-transport tests cover public/private CA, same origin, foreign request rejection and redirect non-following; live Storage NOT_RUN. Prior plugin CI 46566583460 lint green, lifecycle proof not yet observed. Fresh artifact CI required.
