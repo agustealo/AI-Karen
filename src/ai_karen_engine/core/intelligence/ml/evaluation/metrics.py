@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from typing import Any
+from collections.abc import Sequence
 
 from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     CalibrationBin,
     MetricResult,
     PredictionOutcome,
+    SelectiveAbstentionReason,
     SelectiveRankingCase,
     SelectiveRankingSummary,
     SelectiveRankingThreshold,
@@ -240,7 +241,7 @@ def semantic_ranked_candidates(
 ) -> tuple[tuple[str, float], ...]:
     """Single validation owner for observed advisory ranking metadata."""
     prediction = outcome.prediction
-    if outcome.error or prediction is None:
+    if outcome.error or prediction is None or not isinstance(prediction.metadata, dict):
         return ()
     evidence = prediction.metadata.get("semantic_candidates")
     if (
@@ -279,6 +280,19 @@ def semantic_ranked_candidates(
     return tuple(ranked)
 
 
+def _validate_ranking_oracles(outcomes: Sequence[PredictionOutcome]) -> None:
+    if len({outcome.case_id for outcome in outcomes}) != len(outcomes):
+        raise ValueError("Duplicate ranking evaluation case")
+    for outcome in outcomes:
+        expected = outcome.expected_value
+        if (
+            not isinstance(expected, list)
+            or any(not isinstance(item, str) or not item for item in expected)
+            or len(set(expected)) != len(expected)
+        ):
+            raise ValueError("Invalid ranking oracle")
+
+
 def compute_semantic_ranking_metrics(
     outcomes: list[PredictionOutcome],
 ) -> dict[str, MetricResult]:
@@ -289,17 +303,12 @@ def compute_semantic_ranking_metrics(
     but included in coverage and ambiguity diagnostics. Missing or invalid
     rankings receive zero relevance credit, not a reduced denominator.
     """
-    if len({o.case_id for o in outcomes}) != len(outcomes):
-        raise ValueError("Duplicate ranking evaluation case")
+    _validate_ranking_oracles(outcomes)
     relevant_count = available = ambiguous_count = ambiguous_ranked = 0
     top1 = recall3 = reciprocal = 0.0
     margins: list[float] = []
     for outcome in outcomes:
         expected = outcome.expected_value
-        if not isinstance(expected, list) or any(
-            not isinstance(item, str) or not item for item in expected
-        ) or len(set(expected)) != len(expected):
-            raise ValueError("Invalid ranking oracle")
         relevant = set(expected)
         relevant_count += bool(relevant)
         ambiguous_count += not relevant
@@ -343,26 +352,16 @@ def compute_semantic_ranking_metrics(
 def _selective_rows(
     outcomes: tuple[PredictionOutcome, ...],
 ) -> tuple[tuple[PredictionOutcome, tuple[tuple[str, float], ...]], ...]:
-    # Reuse the canonical oracle and duplicate-case validation.
     if not outcomes:
         raise ValueError("Selective evaluation requires cases")
-    if len({outcome.case_id for outcome in outcomes}) != len(outcomes):
-        raise ValueError("Duplicate ranking evaluation case")
-    for outcome in outcomes:
-        expected = outcome.expected_value
-        if (
-            not isinstance(expected, list)
-            or any(not isinstance(item, str) or not item for item in expected)
-            or len(set(expected)) != len(expected)
-        ):
-            raise ValueError("Invalid ranking oracle")
+    _validate_ranking_oracles(outcomes)
     return tuple((outcome, semantic_ranked_candidates(outcome)) for outcome in outcomes)
 
 
 def _selection(
     ranked: tuple[tuple[str, float], ...],
     threshold: SelectiveRankingThreshold | None,
-) -> tuple[str | None, Any]:
+) -> tuple[str | None, SelectiveAbstentionReason | None]:
     # Decisions use scores only; the oracle is consulted AFTER selection.
     if not ranked:
         return None, "ranking_unavailable"

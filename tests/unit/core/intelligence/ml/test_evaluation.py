@@ -855,12 +855,14 @@ def test_selective_ranking_report_admission_is_provisional_and_case_bound():
         SemanticRankingEvaluation, evaluation_case_sha256,
     )
 
+    from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
+
     def report(partition):
         cases = CanonicalEvaluationCorpus.semantic_ranking_partition(partition)
         outcomes = []
         for case in cases:
             outcome = _ranking_outcome(case.case_id, case.expected_value, [
-                ("a", 0.8), ("b", 0.2),
+                (identifier, 0.5) for identifier in sorted(item.value for item in CapabilityId)
             ])
             outcome.evaluated_case_sha256 = evaluation_case_sha256(case)
             outcomes.append(outcome)
@@ -895,6 +897,12 @@ def test_selective_ranking_report_admission_is_provisional_and_case_bound():
         runner.evaluate_selective_ranking(calibration, replace(
             evaluation, outcomes=tuple(reversed(evaluation.outcomes)),
         ))
+    ranking = evaluation.outcomes[0].prediction.metadata["semantic_candidates"]
+    original = ranking["candidates"]
+    ranking["candidates"] = [{"capability_id": "foreign", "relevance": 0.9}]
+    with pytest.raises(ValueError, match="catalog mismatch"):
+        runner.evaluate_selective_ranking(calibration, evaluation)
+    ranking["candidates"] = original
     evaluation.outcomes[0].evaluated_case_sha256 = "forged"
     with pytest.raises(ValueError, match="case mismatch"):
         runner.evaluate_selective_ranking(calibration, evaluation)

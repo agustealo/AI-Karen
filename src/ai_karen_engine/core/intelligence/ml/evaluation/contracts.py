@@ -178,6 +178,12 @@ class SelectiveRankingThreshold:
     minimum_margin: float
 
 
+SelectiveAbstentionReason = Literal[
+    "ranking_unavailable", "margin_unavailable", "no_calibrated_rule",
+    "below_similarity", "below_margin",
+]
+
+
 @dataclass(frozen=True, slots=True)
 class SelectiveRankingCase:
     case_id: str
@@ -190,10 +196,7 @@ class SelectiveRankingCase:
     margin: float | None
     selected_id: str | None
     selection_correct: bool | None
-    abstention_reason: Literal[
-        "ranking_unavailable", "margin_unavailable", "no_calibrated_rule",
-        "below_similarity", "below_margin",
-    ] | None
+    abstention_reason: SelectiveAbstentionReason | None
 
 
 @dataclass(frozen=True, slots=True)

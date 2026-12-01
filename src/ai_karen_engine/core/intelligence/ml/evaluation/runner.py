@@ -244,6 +244,7 @@ class BenchmarkRunner:
             for partition in ("calibration", "evaluation")
         ]
         all_cases = [case for group in partition_cases for case in group]
+        catalog_ids = {identifier for case in all_cases for identifier in case.expected_value}
         if (
             len({case.case_id for case in all_cases}) != len(all_cases)
             or len({case.input_text.strip().casefold() for case in all_cases}) != len(all_cases)
@@ -268,7 +269,10 @@ class BenchmarkRunner:
                     or outcome.evaluated_case_sha256 != digest
                 ):
                     raise ValueError("Selective ranking case mismatch")
-                if semantic_ranked_candidates(outcome):
+                ranked = semantic_ranked_candidates(outcome)
+                if ranked:
+                    if {identifier for identifier, _ in ranked} != catalog_ids:
+                        raise ValueError("Selective ranking candidate catalog mismatch")
                     evidence = outcome.prediction.metadata["semantic_candidates"]
                     if (
                         evidence["encoder_model_id"] != report.encoder_model_id
