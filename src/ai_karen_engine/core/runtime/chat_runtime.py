@@ -6735,6 +6735,14 @@ class ChatRuntime:
         meta = self._combine_reasoning_and_generation_receipts(
             reasoning_meta, generation_meta,
         )
+        # Assessment evidence belongs exclusively to this admission boundary.
+        # Neither reasoning nor generation metadata may supply a stale receipt.
+        for key in (
+            "premise_assessment_candidate_sha256",
+            "premise_assessment_input_sha256",
+            "premise_assessment_execution",
+        ):
+            meta.pop(key, None)
         meta["premise_assessment_status"] = proposal.label if proposal else "unavailable"
         # Report only fixed labels and counts; never log private binding data.
         outcome = meta["premise_assessment_status"]
