@@ -1779,3 +1779,8 @@ completion, content-size or presentation validation to silence the UI.
 - **Reconciliation:** prior exact head `3b83c95454352b667d97f9e99e8d15139b932fb0` passed 17/17 distinct source workflows. Preserve all eleven non-ledger candidate blobs against main `31fa5ba729a3b36c40ccb1a22522edd847506230`; fresh combined-head CI and independent review required. No deployment or migration execution.
 
 - **Reconciliation:** prior exact head `080427dc0750d264b5269579e8a35a180fccf1d0` passed 17/17 source workflows; all eleven non-ledger candidate blobs preserved against main `47a19e13f7b1a8a590907329bc10d8b2b9058a4a`, no competing migration 79. Fresh combined-head CI and review required; production and consumer holds unchanged.
+
+
+### KINT-08 / KCON-211 mainline provenance regression (2026-12-01, SOURCE_CANDIDATE)
+
+- Direct commit `9d8a9903de53f5c7ec62dd51ae013c80350658b8` introduced a synthetic reasoning-only ResponseProvenance with noncanonical source and unobserved provider/model. Main `fdca976ac700c125e5ec081abc49e72e22496123` failed Main Quality job 142478727317 (24 failed, 60 passed) and Cognitive Proof job 142478725736 (24 failed, 229 passed) at reasoning attribution tests. Remove fabricated receipt, exclude activation-supplied provenance, and prevent preflight receipt inheritance when generation provides none. Preserve genuine generation receipt and explicit reasoning lineage. Existing 24 attribution cases strengthened with a forged typed receipt plus three combine regressions. No fixture bypass, enum expansion, inference budget or acceptance relaxation. Fresh exact-head CI required; real Ollama and durable acceptance remain unresolved. Coordinate overlap with #1459 after this narrow mainline repair; production HOLD.
