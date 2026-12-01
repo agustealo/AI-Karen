@@ -123,6 +123,7 @@ class IntelligenceRuntime:
         context: dict[str, Any] | None = None,
         *,
         tenant_id: str | None = None,
+        capability_ranking_requested: bool = False,
     ) -> IntelligenceAnalysisResult:
         start = time.time()
         context = context or {}
@@ -134,7 +135,10 @@ class IntelligenceRuntime:
 
         await self.initialize()
         signals: list[IntelligenceSignal] = []
-        features = IntelligenceFeatures(text=text, tenant_id=tenant_id)
+        features = IntelligenceFeatures(
+            text=text, tenant_id=tenant_id,
+            capability_ranking_requested=capability_ranking_requested is True,
+        )
 
         if self._linguistic is not None:
             try:
@@ -192,6 +196,8 @@ class IntelligenceRuntime:
             )
             if embedding_available:
                 features.semantic_embedding = semantic_encoding.vector
+                features.semantic_embedding_model_id = semantic_encoding.model_id
+                features.semantic_embedding_model_version = semantic_encoding.model_version
                 signals.append(
                     IntelligenceSignal(
                         signal_type=SignalType.EMBEDDING,
@@ -278,6 +284,10 @@ class IntelligenceRuntime:
             elif task == PredictionTask.MEMORY_RELEVANCE:
                 result.memory_relevance = float(pred.value or 0.0)
             elif task == PredictionTask.CAPABILITY:
+                # Advisory evidence only; never fold cosine relevance into policy hints.
+                candidate_evidence = pred.metadata.get("semantic_candidates")
+                if isinstance(candidate_evidence, dict):
+                    result.semantic_features["capability_candidates"] = candidate_evidence
                 cap_value = pred.value or {}
                 if isinstance(cap_value, dict):
                     result.capability_hints = {

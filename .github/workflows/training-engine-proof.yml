@@ -9,6 +9,8 @@ on:
       - "tests/core/intelligence/test_*worker*"
       - "tests/unit/core/intelligence/ml/**"
       - "requirements/ci/runtime-contract.txt"
+      - "scripts/ci/semantic_capability_ranking_live_proof.py"
+      - "config_assets/model_download_recommendations.json"
       - ".github/workflows/training-engine-proof.yml"
   push:
     branches: [main]
@@ -18,6 +20,8 @@ on:
       - "tests/core/intelligence/test_*worker*"
       - "tests/unit/core/intelligence/ml/**"
       - "requirements/ci/runtime-contract.txt"
+      - "scripts/ci/semantic_capability_ranking_live_proof.py"
+      - "config_assets/model_download_recommendations.json"
       - ".github/workflows/training-engine-proof.yml"
   workflow_dispatch:
 
@@ -57,3 +61,118 @@ jobs:
           pytest tests/core/intelligence/test_temporal_real_worker_acceptance.py -q
           pytest tests/core/intelligence/test_training_fit_observation.py -q --tb=short
           pytest tests/unit/core/intelligence/ml/test_training.py tests/unit/core/intelligence/ml/test_evaluation.py tests/unit/core/intelligence/ml/test_promotion.py -q
+
+
+  semantic-encoder-diagnostic:
+    # Disposable hosted fixture only: no production installation, secrets,
+    # deployment, promotion or tenant model-download authority.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fixture: distilbert
+            model: distilbert/distilbert-base-uncased
+            reported_id: distilbert-base-uncased
+            revision: "12040accade4e8a0f71eabdb258fecc2e7e948be"
+          - fixture: minilm
+            model: sentence-transformers/all-MiniLM-L6-v2
+            reported_id: sentence-transformers/all-MiniLM-L6-v2
+            revision: "c9745ed1d9f207416be6d2e6f8de32d1f16199bf"
+    env:
+      PYTHONPATH: src
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+      # Public upstream fixture revision; not a runtime default.
+      KAREN_PROOF_ENCODER_REVISION: ${{ matrix.revision }}
+      KAREN_PROOF_ENCODER_MODEL: ${{ matrix.model }}
+      KAREN_PROOF_ENCODER_ID: ${{ matrix.reported_id }}
+      KAREN_PROOF_ENCODER_FIXTURE: ${{ matrix.fixture }}
+      SPACY_DOWNLOAD_MISSING: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install real CPU encoder dependencies
+        run: |
+          python -m pip install -r requirements/ci/runtime-contract.txt
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+          python -m pip install transformers==4.51.3 safetensors==0.5.3
+      - name: Provision pinned public test fixture with canonical transfer
+        shell: bash
+        env:
+          PROOF_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PROOF_SHA"
+          # Reuse bounded transport in an empty runner-owned fixture tree.
+          # No application download job, registry publication or credential.
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from ai_karen_engine.core.model_runtime.management.direct_https_model_transport import download_direct_https
+          from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
+          from ai_karen_engine.core.intelligence.ml.distilbert_config import DistilBertConfig
+
+          config = DistilBertConfig()
+          catalog = json.loads(Path("config_assets/model_download_recommendations.json").read_text())
+          item = next(x for x in catalog["recommendations"] if x["id"] == "distilbert-semantic-encoder")
+          model_id = os.environ["KAREN_PROOF_ENCODER_MODEL"]
+          if item["license"] != "Apache-2.0" or item.get("gated", False):
+              raise SystemExit("Public fixture license/admission changed")
+          fixture = os.environ["KAREN_PROOF_ENCODER_FIXTURE"]
+          if fixture == "distilbert":
+              if model_id != item["model_id"] or model_id.rsplit("/", 1)[-1] != config.model_name:
+                  raise SystemExit("Configured default encoder differs from fixture")
+          elif fixture != "minilm" or model_id != "sentence-transformers/all-MiniLM-L6-v2":
+              raise SystemExit("Unrecognized comparative fixture")
+          revision = os.environ["KAREN_PROOF_ENCODER_REVISION"]
+          root = Path(config.local_model_root)
+          source = root / model_id.replace("/", "--") / revision
+          if root.exists() and any(root.iterdir()):
+              raise SystemExit("Fixture root is not empty; refusing ambiguous model discovery")
+          download_direct_https(
+              model_id=model_id, revision=revision, directory=source,
+              include_patterns=item["include_patterns"], exclude_patterns=None, token=None,
+          )
+          digest = MLModelRegistry().compute_artifact_hash(source)
+          if not digest:
+              raise SystemExit("Cannot observe provisioned fixture digest")
+          # Baseline of fetched fixture, not independent publisher attestation.
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"KAREN_PROOF_ARTIFACT_SHA256={digest}\n")
+          print(f"fixture_revision={revision} fixture_digest={digest}")
+          PY
+      - name: Execute real encoder ranking diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          options=()
+          if [[ "$KAREN_PROOF_ENCODER_FIXTURE" == "minilm" ]]; then
+            options+=(--sentence-encoder)
+          fi
+          for partition in baseline calibration evaluation; do
+            python scripts/ci/semantic_capability_ranking_live_proof.py \
+              --encoder-model-id "$KAREN_PROOF_ENCODER_ID" \
+              --encoder-model-version current \
+              --artifact-sha256 "$KAREN_PROOF_ARTIFACT_SHA256" \
+              --source-revision "$(git rev-parse HEAD)" \
+              --partition "$partition" "${options[@]}" | tee "semantic-ranking-$partition.json"
+          done
+      - name: Retain observed diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantic-ranking-${{ matrix.fixture }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: semantic-ranking-*.json
+          if-no-files-found: warn
+          retention-days: 7
