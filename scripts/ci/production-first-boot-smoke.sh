@@ -38,6 +38,12 @@ LIVE_MODEL_NAME="${KAREN_SMOKE_LIVE_MODEL_NAME:-}"
 LIVE_MODEL_TIMEOUT_SECONDS="${KAREN_SMOKE_LIVE_MODEL_TIMEOUT_SECONDS:-90}"
 OLLAMA_SETTINGS_ONLY="${KAREN_SMOKE_ONLY_OLLAMA_SETTINGS:-false}"
 COMMS_BROWSER_PROOF="${KAREN_SMOKE_COMMS_BROWSER_PROOF:-false}"
+# Environment tolerance only, not an acceptance predicate. CI keeps the
+# historical 90-attempt budget; slower local disks/networks may override.
+LIVENESS_ATTEMPTS="${KAREN_SMOKE_LIVENESS_ATTEMPTS:-90}"
+case "${LIVENESS_ATTEMPTS}" in
+  ''|*[!0-9]*) echo "Invalid KAREN_SMOKE_LIVENESS_ATTEMPTS: ${LIVENESS_ATTEMPTS}" >&2; exit 1 ;;
+esac
 if [[ "${COMMS_BROWSER_PROOF}" != "true" && "${COMMS_BROWSER_PROOF}" != "false" ]]; then
   echo "Invalid disposable Communications browser proof flag" >&2
   exit 1
@@ -191,7 +197,7 @@ start_api() {
     "${api_env[@]}" \
     "${API_IMAGE}" >/dev/null
 
-  for ((attempt = 1; attempt <= 90; attempt++)); do
+  for ((attempt = 1; attempt <= LIVENESS_ATTEMPTS; attempt++)); do
     if curl -fsS "${BASE_URL}/health/live" >/dev/null 2>&1; then
       break
     fi
@@ -199,7 +205,7 @@ start_api() {
       echo "production API container exited before liveness" >&2
       fail_with_api_logs
     fi
-    if [[ "${attempt}" -eq 90 ]]; then
+    if [[ "${attempt}" -eq "${LIVENESS_ATTEMPTS}" ]]; then
       echo "timed out waiting for production API liveness" >&2
       fail_with_api_logs
     fi
