@@ -323,3 +323,10 @@ verification, confirmation/withdrawal and atomic claim are not implemented.
 Synthetic unit tests verify redaction, scoped readback, strict store schema,
 replay/retargeting, missing source and lost write. Real PostgreSQL and Storage
 integration for this schema and fresh exact-head CI remain required.
+
+The existing Cognitive Review PostgreSQL Proof runs
+test_kcm_curated_oracle_postgres.py against its dedicated disposable database.
+That test now exercises the semantic proposal schema with synthetic redacted
+payloads: strict append, exact read-back, replay and forged approval denial,
+tenant RLS, same-tenant wrong-user scoped lookup, and numeric evidence isolation.
+This is pending execution and does not prove the real corpus Storage path.

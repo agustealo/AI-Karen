@@ -37,6 +37,9 @@ from ai_karen_engine.core.intelligence.ml.evaluation.reviewed_oracle_evidence im
 from ai_karen_engine.core.intelligence.ml.evaluation.runner import BenchmarkRunner
 from ai_karen_engine.core.intelligence.ml.online_learning import MLOutcomeRecord
 from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
+from ai_karen_engine.core.runtime.outcome.contracts import (
+    SEMANTIC_CUSTODY_PROPOSAL_SCHEMA, semantic_custody_proposal_id,
+)
 from ai_karen_engine.core.runtime.outcome.store import (
     OutcomeStoreError, PostgresOutcomeStore,
 )
@@ -355,6 +358,69 @@ async def test_real_postgres_exact_oracle_reviewer_receipt_rls_and_replay(tmp_pa
             tenant_b, user_id=subject_b, source="intelligence.ml",
             outcome_ids=[withdrawal_id],
         ) == []
+        # Synthetic proposal through real PostgreSQL, not real Storage or
+        # independent corpus review evidence.
+        now = datetime.now(timezone.utc).isoformat()
+        proposal_id = semantic_custody_proposal_id(tenant_a, subject_a, "b" * 64)
+        proposal = {
+            "outcome_id": proposal_id,
+            "tenant_id": tenant_a,
+            "user_id": subject_a,
+            "source": "intelligence.ml",
+            "recorded_at": now,
+            "metadata": {
+                "schema_version": SEMANTIC_CUSTODY_PROPOSAL_SCHEMA,
+                "evaluator_user_id": reviewer_a,
+                "plan_sha256": "c" * 64,
+                "calibration_freeze_sha256": "d" * 64,
+                "development_sha256": "a" * 64,
+                "holdout_sha256": "b" * 64,
+                "source_snapshot_sha256": "e" * 64,
+                "observed_at": now,
+            },
+        }
+        await store.save_unique_outcome_async(proposal)
+        assert await asyncio.to_thread(
+            store.list_scoped_outcomes_by_ids,
+            tenant_a, user_id=subject_a, source="intelligence.ml",
+            outcome_ids=[proposal_id],
+        ) == [proposal]
+        with pytest.raises(OutcomeStoreError):
+            await store.save_unique_outcome_async(proposal)
+        with pytest.raises(OutcomeStoreError):
+            await store.save_unique_outcome_async({
+                **proposal, "metadata": {
+                    **proposal["metadata"], "reviewer_confirmed": True,
+                },
+            })
+        for tenant, user in ((tenant_a, reviewer_a), (tenant_b, subject_b)):
+            assert await asyncio.to_thread(
+                store.list_scoped_outcomes_by_ids,
+                tenant, user_id=user, source="intelligence.ml",
+                outcome_ids=[proposal_id],
+            ) == []
+        async with raw.transaction():
+            await raw.execute("SET LOCAL ROLE karen_kcm_oracle_ci_reader")
+            await raw.execute(
+                "SELECT set_config('app.current_tenant_id',$1,true)", tenant_b,
+            )
+            assert await raw.fetchval(
+                "SELECT COUNT(*) FROM public.outcome_records WHERE outcome_id=$1",
+                proposal_id,
+            ) == 0
+            await raw.execute(
+                "SELECT set_config('app.current_tenant_id',$1,true)", tenant_a,
+            )
+            assert await raw.fetchval(
+                "SELECT COUNT(*) FROM public.outcome_records WHERE outcome_id=$1",
+                proposal_id,
+            ) == 1
+        numeric = await asyncio.to_thread(
+            store.list_scoped_ml_predictor_outcomes,
+            tenant_a, user_id=subject_a, limit=1,
+        )
+        assert len(numeric) == 1
+        assert numeric[0]["metadata"]["schema_version"] == "ml_predictor_evidence_v1"
     finally:
         await raw.close()
 

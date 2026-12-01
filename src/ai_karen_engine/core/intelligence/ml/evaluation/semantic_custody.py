@@ -321,6 +321,11 @@ async def register_semantic_custody_proposal(
         or _authority(evaluator) != evaluator_identity
     ):
         raise PermissionError("Semantic custody proposal actor authority changed")
+    if (
+        plan.sha256() != expected_plan_sha256
+        or frozen.sha256() != metadata["calibration_freeze_sha256"]
+    ):
+        raise ValueError("Semantic custody proposal commitment changed after append")
     if not isinstance(rows, list) or len(rows) != 1 or rows[0] != payload:
         raise OutcomeStoreError("Semantic custody proposal read-back mismatch")
     PostgresOutcomeStore._validated_identity(rows[0])

@@ -710,6 +710,7 @@ class PostgresOutcomeStore(OutcomeStore):
             set(payload) != {
                 "outcome_id", "tenant_id", "user_id", "source", "recorded_at", "metadata",
             }
+            or payload.get("source") != "intelligence.ml"
             or set(metadata) != required
             or metadata.get("schema_version") != SEMANTIC_CUSTODY_PROPOSAL_SCHEMA
             or any(
