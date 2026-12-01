@@ -6724,6 +6724,9 @@ class ChatRuntime:
     ) -> Dict[str, Any]:
         """Retain analysis lineage; the provider receipt owns actual model truth."""
         result = {**reasoning_meta, **generation_meta}
+        # A reasoning-only observation cannot substitute for a generation receipt.
+        if "provenance" not in generation_meta:
+            result.pop("provenance", None)
         for key in (
             "reasoning_id",
             "reasoning_status",
