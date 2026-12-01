@@ -228,6 +228,37 @@ def require_semantic_calibration(observations: list[tuple[str, str, int, bool]])
         raise LiveStrategyProofError("semantic_calibration_failed")
 
 
+def require_calibration_revision(registry, before, after, *, endpoint, model: str) -> str:
+    """Require fresh, exact-model inventory bracketing, not weight attestation."""
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        BoundOllamaRevisionInventory,
+    )
+    if not (
+        type(before) is BoundOllamaRevisionInventory
+        and type(after) is BoundOllamaRevisionInventory
+        and before.fence.endpoint == after.fence.endpoint == endpoint
+        and before.fence.registration is after.fence.registration
+        and before.fence.wire_base_url == after.fence.wire_base_url
+        and before.fence.inventory_url == after.fence.inventory_url
+        and before.observed_monotonic <= after.observed_monotonic
+        and before.is_current(registry)
+        and after.is_current(registry)
+    ):
+        raise LiveStrategyProofError("calibration_revision_unverified")
+    digests = []
+    for inventory in (before, after):
+        matches = [row.manifest_sha256 for row in inventory.observations if row.model_id == model]
+        if len(matches) != 1 or not (
+            type(matches[0]) is str and len(matches[0]) == 64
+            and all(ch in "0123456789abcdef" for ch in matches[0])
+        ):
+            raise LiveStrategyProofError("calibration_revision_unverified")
+        digests.append(matches[0])
+    if digests[0] != digests[1]:
+        raise LiveStrategyProofError("calibration_revision_unverified")
+    return digests[0]
+
+
 async def run_pair(
     *,
     user_id: str,
@@ -268,6 +299,12 @@ async def run_pair(
     # Synthetic labeled inputs isolate assessor quality from candidate generation.
     # They are never delivered, persisted, or counted as generated candidates.
     calibration_observations: list[tuple[str, str, int, bool]] = []
+    provider_calibration_observations: list[tuple[str, str, int, bool]] = []
+    from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
+
+    registry = get_provider_registry_service()
+    calibration_registration = None
+    calibration_manifest = None
     for action, stream, calibration in (
         *(("verify_then_respond", False, case) for case in SEMANTIC_CALIBRATION_CASES),
         ("respond_direct", False, None),
@@ -344,18 +381,63 @@ async def run_pair(
                 attempts=[], skipped=[], latency_ms=0.0,
             )
             binding = PremiseAssessmentInput(candidate_text, (premise,))
+            # The explicitly enabled isolated CI harness owns these bounded
+            # local inventory reads. They are not chat inference reservations
+            # and must never be interpreted as authorization or health proof.
+            endpoint = registry.get_provider_endpoint("ollama-local")
+            if endpoint is None:
+                raise LiveStrategyProofError("calibration_revision_unverified")
+            try:
+                before = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
+            except Exception:
+                raise LiveStrategyProofError("calibration_revision_unverified") from None
             # Use the canonical authorized assessor; only its real call is charged.
+            evidence = []
             proposal = await runtime._assess_premise_candidate(
                 request, decision, plan, meter, candidate, binding,
+                execution_evidence=evidence,
             )
+            try:
+                after = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
+            except Exception:
+                raise LiveStrategyProofError("calibration_revision_unverified") from None
+            manifest = require_calibration_revision(
+                registry, before, after, endpoint=endpoint, model=model,
+            )
+            if calibration_registration is None:
+                calibration_registration = before.fence.registration
+                calibration_manifest = manifest
+            elif (
+                calibration_registration is not before.fence.registration
+                or calibration_manifest != manifest
+            ):
+                raise LiveStrategyProofError("calibration_revision_unverified")
             actual = proposal.label if proposal is not None else "unavailable"
+            raw = "unavailable"
+            authority = "unavailable"
+            if len(evidence) == 1:
+                receipt = evidence[0]
+                projection = receipt.to_transport_projection()
+                if (
+                    projection is not None
+                    and receipt.transport.completion.endpoint == endpoint
+                    and receipt.actual_model == model
+                    and receipt.actual_provider == endpoint.provider_id
+                    and receipt.meter is meter
+                ):
+                    raw = projection["provider_assessment_status"]
+                    authority = projection["judgment_authority"]
             print(json.dumps({"semantic_calibration": {
                 "case_id": case_id, "expected": expected, "actual": actual,
+                "provider_actual": raw, "judgment_authority": authority,
                 "model_calls": meter.model_calls,
                 "matches": actual == expected and meter.model_calls == 1,
+                "provider_matches": raw == expected and meter.model_calls == 1,
+                "revision_scope": "matching_manifest_inventory_before_after",
                 "scope": "synthetic_candidate_live_assessor_observation",
             }}, sort_keys=True), file=sys.stderr)
             calibration_observations.append((case_id, actual, meter.model_calls, meter.exhausted))
+            provider_calibration_observations.append((case_id, raw, meter.model_calls, meter.exhausted))
             # Calibration observations never substitute for the existing pair gate.
             continue
         started = time.perf_counter()
@@ -466,6 +548,8 @@ async def run_pair(
         )
 
     require_semantic_calibration(calibration_observations)
+    # Reconciliation cannot qualify a provider that emitted the wrong verdict.
+    require_semantic_calibration(provider_calibration_observations)
     direct, reasoned, streamed = observed
     if not (
         len({row.policy_decision_id for row in observed}) == 3
@@ -486,6 +570,9 @@ async def run_pair(
         "independent_execution_count": len(observed),
         "executions": [row.public_result() for row in observed],
         "transcript_persistence": "not_attempted",
+        "calibration_revision_scope": "matching_manifest_inventory_before_after",
+        "calibration_manifest_sha256": calibration_manifest,
+        "executed_model_revision_proven": False,
         "independent_verification_proven": False,
         "dual_action_eligibility_established": False,
         "randomized_selection": False,
@@ -525,6 +612,7 @@ def main() -> int:
             "nonpersisted_strategy_receipt_was_promoted",
             "independent_strategy_execution_not_equivalent",
             "semantic_calibration_failed",
+            "calibration_revision_unverified",
         })
         reported = str(exc) if isinstance(exc, LiveStrategyProofError) else ""
         parts = reported.split(":", 1)

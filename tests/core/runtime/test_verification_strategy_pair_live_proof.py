@@ -369,3 +369,54 @@ def test_semantic_calibration_requires_exact_inventory(fault):
         rows.clear()
     with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
         require_semantic_calibration(rows)
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "missing", "missing_digest", "different_digest", "foreign_model",
+    "stale", "registration_replaced", "foreign_endpoint", "reversed_time",
+])
+def test_calibration_requires_matching_fresh_revision_inventory(monkeypatch, fault):
+    import time
+
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        BoundOllamaRevisionInventory, OllamaModelRevisionObservation,
+        capture_ollama_revision_inventory_fence,
+    )
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+    from scripts.ci.verification_strategy_pair_live_proof import require_calibration_revision
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    fence = capture_ollama_revision_inventory_fence(registry, endpoint)
+    assert fence is not None
+    now = time.monotonic()
+    model = "fixture:latest"
+    rows = (OllamaModelRevisionObservation(model, "a" * 64),)
+    before = BoundOllamaRevisionInventory(fence, rows, observed_monotonic=now - 1)
+    after = BoundOllamaRevisionInventory(fence, rows, observed_monotonic=now)
+    if fault == "missing":
+        after = replace(after, observations=())
+    elif fault == "missing_digest":
+        after = replace(after, observations=(OllamaModelRevisionObservation(model, None),))
+    elif fault == "different_digest":
+        after = replace(after, observations=(OllamaModelRevisionObservation(model, "b" * 64),))
+    elif fault == "foreign_model":
+        after = replace(after, observations=(OllamaModelRevisionObservation("other", "a" * 64),))
+    elif fault == "stale":
+        before = replace(before, observed_monotonic=now - 31)
+    elif fault == "registration_replaced":
+        registry.register_provider_endpoint(replace(endpoint, default_model="other"))
+        registry.register_provider_endpoint(endpoint)
+    elif fault == "foreign_endpoint":
+        endpoint = replace(endpoint, base_url="http://localhost:11435/v1")
+    elif fault == "reversed_time":
+        before = replace(before, observed_monotonic=now)
+        after = replace(after, observed_monotonic=now - 1)
+    if fault == "none":
+        assert require_calibration_revision(
+            registry, before, after, endpoint=endpoint, model=model,
+        ) == "a" * 64
+    else:
+        with pytest.raises(LiveStrategyProofError, match="calibration_revision_unverified"):
+            require_calibration_revision(registry, before, after, endpoint=endpoint, model=model)
