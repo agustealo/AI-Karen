@@ -586,6 +586,17 @@ class TestCategoricalEntailmentReconciliation:
             (("All A are B.",), "All A are B.", BeliefVerdict.ACTIVE),
             (("No A is B.",), "No A is B.", BeliefVerdict.ACTIVE),
             (("All A are B. X is B.",), "No A is B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            # Bounded transitive & symmetric exclusion (valid under empty-class semantics):
+            (("All A are B. No B is C.",), "No A is C.", BeliefVerdict.ACTIVE),
+            (("All A are B. No C is B.",), "No A is C.", BeliefVerdict.ACTIVE),
+            (("All A are B. No B is C.",), "No C is A.", BeliefVerdict.ACTIVE),
+            (("All A are B. All B are C. No C is D.",), "No A is D.", BeliefVerdict.ACTIVE),
+            (("All A are B. All C are D. No B is D.",), "No A is C.", BeliefVerdict.ACTIVE),
+            # Invalid converse (disjointness does not propagate upward to supersets):
+            (("All A are B. No A is C.",), "No B is C.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            # Empty-class non-refutation preserved even with derived exclusion:
+            (("All A are B. No B is C.",), "All A are C.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            (("All A are B. No B is C. X is A.",), "All A are C.", BeliefVerdict.CONFLICTING),
         ],
     )
     def test_universal_refutation_requires_a_witness(
