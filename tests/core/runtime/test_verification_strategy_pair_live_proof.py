@@ -329,7 +329,53 @@ def _calibration_observations():
         ("direct_support", "supported", 1, False),
         ("explicit_conflict", "contradicted", 1, False),
         ("missing_information", "insufficient_evidence", 1, False),
+        ("chain_support", "supported", 1, False),
+        ("chain_conflict", "contradicted", 1, False),
+        ("reverse_inference", "insufficient_evidence", 1, False),
+        ("quantity_support", "supported", 1, False),
+        ("quantity_conflict", "contradicted", 1, False),
+        ("quantity_unknown", "insufficient_evidence", 1, False),
+        ("conditional_support", "supported", 1, False),
+        ("conditional_conflict", "contradicted", 1, False),
+        ("conditional_unknown", "insufficient_evidence", 1, False),
     ]
+
+
+def test_versioned_calibration_inventory_identity_and_balance():
+    from collections import Counter
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        SEMANTIC_CALIBRATION_CASES, SEMANTIC_CALIBRATION_VERSION,
+        semantic_calibration_inventory_sha256,
+    )
+
+    assert SEMANTIC_CALIBRATION_VERSION == "premise_calibration_v2"
+    assert semantic_calibration_inventory_sha256() == (
+        "8fa0b6d460fc34049ba895847b2593f98d4b9b80fe5850cd5f1b6c7252425068"
+    )
+    assert [(case[0], case[3]) for case in SEMANTIC_CALIBRATION_CASES] == [
+        (row[0], row[1]) for row in _calibration_observations()
+    ]
+    assert Counter(case[3] for case in SEMANTIC_CALIBRATION_CASES) == {
+        "supported": 4, "contradicted": 4, "insufficient_evidence": 4,
+    }
+
+
+def test_calibration_summary_keeps_provider_and_reconciled_scores_separate():
+    from scripts.ci.verification_strategy_pair_live_proof import semantic_calibration_summary
+
+    effective = _calibration_observations()
+    provider = [(row[0], "unparseable", row[2], row[3]) for row in effective]
+    summary = semantic_calibration_summary(effective, provider)
+    assert summary["case_count"] == 12
+    assert summary["effective"]["correct"] == 12
+    assert summary["provider"]["correct"] == 0
+    with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
+        require_semantic_calibration(provider)
+
+
+def test_original_three_cases_cannot_pass_expanded_inventory():
+    with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
+        require_semantic_calibration(_calibration_observations()[:3])
 
 
 def test_complete_semantic_calibration_is_accepted():

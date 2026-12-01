@@ -60,7 +60,9 @@ jobs:
       # contradicted for every case at 3bf3bdf; compare the same contract
       # with the next instruction-tuned capacity tier. No gate changes.
       OLLAMA_CI_MODEL: qwen2.5:1.5b-instruct-q4_K_M
-      OLLAMA_CI_IMAGE: ollama/ollama:latest
+      # Resolved digest observed in exact-head live run 46572198759.
+      # Pin the daemon; model manifest consistency is checked separately.
+      OLLAMA_CI_IMAGE: ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
 
     steps:
       - uses: actions/checkout@v4

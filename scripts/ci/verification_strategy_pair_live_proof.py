@@ -13,6 +13,7 @@ off-policy evaluation eligibility. Nothing is written to a learning policy.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -203,12 +204,60 @@ def require_gateway_receipt(
         raise LiveStrategyProofError("direct_path_executed_unrequested_reasoning")
 
 
-# Minimum CI calibration inventory, not a production qualification registry.
+# Versioned synthetic CI inventory, not a production qualification registry.
+SEMANTIC_CALIBRATION_VERSION = "premise_calibration_v2"
 SEMANTIC_CALIBRATION_CASES = (
     ("direct_support", "All A are B. X is A.", "X is B.", "supported"),
     ("explicit_conflict", "X is B.", "X is not B.", "contradicted"),
     ("missing_information", "X is A.", "X is B.", "insufficient_evidence"),
+    ("chain_support", "All A are B. All B are C. X is A.", "X is C.", "supported"),
+    ("chain_conflict", "All A are B. No B is C. X is A.", "X is C.", "contradicted"),
+    ("reverse_inference", "All A are B. X is B.", "X is A.", "insufficient_evidence"),
+    ("quantity_support", "The sealed box contains exactly four tokens. Two tokens are removed and none are added.", "The box contains exactly two tokens.", "supported"),
+    ("quantity_conflict", "The sealed box contains exactly four tokens. Two tokens are removed and none are added.", "The box contains exactly five tokens.", "contradicted"),
+    ("quantity_unknown", "The sealed box contains exactly four tokens. Two tokens are removed and none are added.", "The remaining tokens are blue.", "insufficient_evidence"),
+    ("conditional_support", "If the switch is on, the lamp glows. The switch is on.", "The lamp glows.", "supported"),
+    ("conditional_conflict", "If the switch is on, the lamp glows. The switch is on.", "The lamp does not glow.", "contradicted"),
+    ("conditional_unknown", "If the switch is on, the lamp glows. The lamp glows.", "The switch is on.", "insufficient_evidence"),
 )
+
+
+def semantic_calibration_inventory_sha256() -> str:
+    """Commit the version, order, entire case text and expected labels."""
+    encoded = json.dumps(
+        {"version": SEMANTIC_CALIBRATION_VERSION, "cases": SEMANTIC_CALIBRATION_CASES},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def semantic_calibration_summary(
+    observations: list[tuple[str, str, int, bool]],
+    provider_observations: list[tuple[str, str, int, bool]],
+) -> dict[str, Any]:
+    """Bounded diagnostics, never a substitute for the strict acceptance gate."""
+    expected = {case[0]: case[3] for case in SEMANTIC_CALIBRATION_CASES}
+
+    def report(rows: list[tuple[str, str, int, bool]]) -> dict[str, Any]:
+        counts = {label: 0 for label in ("supported", "contradicted", "insufficient_evidence")}
+        seen = set()
+        for case_id, label, calls, exhausted in rows:
+            if (
+                case_id in expected and case_id not in seen
+                and label == expected[case_id]
+                and type(calls) is int and calls == 1 and exhausted is False
+            ):
+                counts[label] += 1
+            seen.add(case_id)
+        return {"correct": sum(counts.values()), "correct_by_label": counts, "observed": len(rows)}
+
+    return {
+        "version": SEMANTIC_CALIBRATION_VERSION,
+        "inventory_sha256": semantic_calibration_inventory_sha256(),
+        "case_count": len(SEMANTIC_CALIBRATION_CASES),
+        "provider": report(provider_observations),
+        "effective": report(observations),
+    }
 
 
 def require_semantic_calibration(observations: list[tuple[str, str, int, bool]]) -> None:
@@ -476,6 +525,8 @@ async def run_pair(
                     raw = projection["provider_assessment_status"]
                     authority = projection["judgment_authority"]
             print(json.dumps({"semantic_calibration": {
+                "suite_version": SEMANTIC_CALIBRATION_VERSION,
+                "inventory_sha256": semantic_calibration_inventory_sha256(),
                 "case_id": case_id, "expected": expected, "actual": actual,
                 "provider_actual": raw, "judgment_authority": authority,
                 "model_calls": meter.model_calls,
@@ -489,6 +540,13 @@ async def run_pair(
             }}, sort_keys=True), file=sys.stderr)
             calibration_observations.append((case_id, actual, meter.model_calls, meter.exhausted))
             provider_calibration_observations.append((case_id, raw, meter.model_calls, meter.exhausted))
+            # Emit completed calibration diagnostics before pair execution.
+            if len(calibration_observations) == len(SEMANTIC_CALIBRATION_CASES):
+                print(json.dumps({"semantic_calibration_summary": {
+                    **semantic_calibration_summary(calibration_observations, provider_calibration_observations),
+                    "manifest_sha256": calibration_manifest,
+                    "executed_model_revision_proven": False,
+                }}, sort_keys=True), file=sys.stderr)
             # Calibration observations never substitute for the existing pair gate.
             continue
         started = time.perf_counter()
@@ -623,6 +681,9 @@ async def run_pair(
         "transcript_persistence": "not_attempted",
         "calibration_revision_scope": "matching_installed_and_post_execution_loaded_manifest",
         "calibration_manifest_sha256": calibration_manifest,
+        "semantic_calibration": semantic_calibration_summary(
+            calibration_observations, provider_calibration_observations,
+        ),
         "executed_model_revision_proven": False,
         "independent_verification_proven": False,
         "dual_action_eligibility_established": False,
