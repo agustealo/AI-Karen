@@ -428,6 +428,44 @@ class ChannelHostServices:
             user_id=user_id, session_id=session_id,
             authorized_plan=authorized_plan, adapter=adapter,
             settings={"private_chats_only": True},
+            expected_revision=expected_revision,
+        )
+
+    async def deactivate_telegram_connection(
+        self, *, tenant_id: str, connection_id: str, user_id: str,
+        session_id: str, authorized_plan: AuthorizedExecutionPlan,
+        expected_revision: int,
+    ):
+        """Revoke the exact persisted connection revision, not the remote webhook."""
+        if not self._initialized or self._closed or self.activation is None:
+            raise PermissionError("Channel activation host is unavailable")
+        if type(expected_revision) is not int or expected_revision < 1:
+            raise ValueError("Expected connection revision required")
+        connection = await self.repository.get_connection(
+            tenant_id=tenant_id, connection_id=connection_id,
+        )
+        if (
+            connection is None or connection.tenant_id != tenant_id
+            or connection.connection_id != connection_id
+            or connection.installation_id != "telegram-bot"
+            or not connection.enabled or connection.revision != expected_revision
+        ):
+            raise PermissionError("Telegram connection is unavailable for deactivation")
+        adapter = self._installed.get(connection.installation_id)
+        if (
+            adapter is None
+            or not self.kernel.is_canonical_channel_adapter(
+                connection.installation_id, adapter
+            )
+        ):
+            raise PermissionError("Canonical Telegram transport unavailable")
+        # Revocation must remain available when the installation is no longer
+        # eligible for activation. The canonical service owns policy and CAS.
+        return await self.activation.deactivate(
+            tenant_id=tenant_id, connection_id=connection_id,
+            user_id=user_id, session_id=session_id,
+            authorized_plan=authorized_plan, adapter=adapter,
+            expected_revision=expected_revision,
         )
 
     async def register_telegram_webhook(
