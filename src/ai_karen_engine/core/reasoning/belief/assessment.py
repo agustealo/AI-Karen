@@ -374,6 +374,17 @@ class BeliefEngine:
                         if r not in subset[p]:
                             subset[p].add(r)
                             changed = True
+                    # Bounded transitive & symmetric exclusion:
+                    # All P are Q and No Q is R entails No P is R (and No R is P),
+                    # even under empty-class semantics (vacuously true if P is empty).
+                    # Never propagates upward (All P are Q and No P is R does not entail No Q is R).
+                    for r in list(disjoint.get(q, ())):
+                        if r not in disjoint.setdefault(p, set()):
+                            disjoint[p].add(r)
+                            changed = True
+                        if p not in disjoint.setdefault(r, set()):
+                            disjoint[r].add(p)
+                            changed = True
             for s in list(pos):
                 for p in list(pos[s]):
                     for q in subset.get(p, ()):
@@ -403,13 +414,17 @@ class BeliefEngine:
                 refuted = right in pos.get(left, set())
             elif kind == "all":
                 entailed = left == right or right in subset.get(left, set())
-                refuted = right in disjoint.get(left, set()) or any(
+                # Disjointness alone does not establish that the subject class
+                # has members. Refute a universal only with a counterexample.
+                refuted = any(
                     left in pos.get(s, set()) and right in neg.get(s, set())
                     for s in pos
                 )
             else:  # "no"
                 entailed = right in disjoint.get(left, set())
-                refuted = right in subset.get(left, set()) or any(
+                # A subset relation can hold for an empty class. A shared
+                # member, not the relation itself, refutes disjointness.
+                refuted = any(
                     left in pos.get(s, set()) and right in pos.get(s, set())
                     for s in pos
                 )

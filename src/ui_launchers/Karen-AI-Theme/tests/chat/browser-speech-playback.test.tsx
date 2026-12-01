@@ -24,6 +24,7 @@ const voices = [
 let spoken: Array<{
   text: string;
   voice?: (typeof voices)[number];
+  onstart?: () => void;
   onend?: () => void;
   onerror?: () => void;
 }>;
@@ -50,7 +51,8 @@ beforeEach(() => {
     voice: { engine_id: null, voice_id: null }, available: false,
   });
   spoken = [];
-  speak = vi.fn();
+  // Normal test utterances simulate the browser start event, not just enqueue.
+  speak = vi.fn((utterance: (typeof spoken)[number]) => utterance.onstart?.());
   cancel = vi.fn();
   Object.defineProperty(window, "speechSynthesis", {
     configurable: true,
@@ -60,6 +62,7 @@ beforeEach(() => {
     text: string;
     voice?: (typeof voices)[number];
     lang?: string;
+    onstart?: () => void;
     onend?: () => void;
     onerror?: () => void;
     constructor(text: string) {
@@ -88,6 +91,42 @@ describe("canonical assistant speech playback", () => {
     fireEvent.click(screen.getByRole("button", { name: "Stop reading Karen's reply" }));
     expect(cancel).toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Read Karen's reply aloud" })).toBeTruthy();
+  });
+
+  it("does not announce speaking until browser start and ignores a retired start callback", async () => {
+    speak.mockImplementation(() => undefined);
+    render(<><KarenBrowserSpeechPlayback message={{ content: "Queued reply" }} compact /><PlaybackDock /></>);
+    fireEvent.click(screen.getByRole("button", { name: "Read Karen's reply aloud" }));
+    await waitFor(() => expect(spoken).toHaveLength(1));
+    expect(screen.getByTestId("active-speech-phase").textContent).toBe("preparing");
+    expect(screen.getByRole("status").textContent).toBe("Preparing speech…");
+    expect(screen.queryByRole("button", { name: "Stop reading Karen's reply" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel speech preparation" }));
+    act(() => spoken[0].onstart?.());
+    expect(screen.getByTestId("active-speech-phase").textContent).toBe("idle");
+    expect(screen.getByRole("button", { name: "Read Karen's reply aloud" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Read Karen's reply aloud" }));
+    await waitFor(() => expect(spoken).toHaveLength(2));
+    act(() => spoken[0].onstart?.());
+    expect(screen.getByTestId("active-speech-phase").textContent).toBe("preparing");
+    act(() => spoken[1].onstart?.());
+    expect(screen.getByTestId("active-speech-phase").textContent).toBe("speaking");
+    expect(screen.getByRole("button", { name: "Stop reading Karen's reply" })).toBeTruthy();
+  });
+
+  it("reports preparation again between browser chunks until the next start event", async () => {
+    speak.mockImplementation(() => undefined);
+    render(<><KarenBrowserSpeechPlayback message={{ content: "word ".repeat(230) }} /><PlaybackDock /></>);
+    fireEvent.click(screen.getByRole("button", { name: "Read Karen's reply aloud" }));
+    await waitFor(() => expect(spoken).toHaveLength(1));
+    act(() => spoken[0].onstart?.());
+    expect(screen.getByTestId("active-speech-phase").textContent).toBe("speaking");
+    act(() => spoken[0].onend?.());
+    await waitFor(() => expect(spoken).toHaveLength(2));
+    act(() => spoken[0].onstart?.());
+    expect(screen.getByTestId("active-speech-phase").textContent).toBe("preparing");
+    act(() => spoken[1].onstart?.());
+    expect(screen.getByTestId("active-speech-phase").textContent).toBe("speaking");
   });
 
   it("reads SDK text parts, never non-text presentations", async () => {
@@ -270,6 +309,7 @@ describe("canonical assistant speech playback", () => {
     fireEvent.click(screen.getByRole("button", { name: "Read Karen's reply aloud" }));
     await waitFor(() => expect(screen.getByTestId("active-speech-phase").textContent).toBe("preparing"));
     expect(speak).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Cancel speech preparation" })).toBeTruthy();
     await act(async () => resolvePreference({
       voice: { engine_id: null, voice_id: null }, available: false,
     }));
@@ -299,6 +339,7 @@ describe("canonical assistant speech playback", () => {
     fireEvent.click(screen.getByRole("button", { name: "Read Karen's reply aloud" }));
     await waitFor(() => expect(api.synthesizeLocalVoice).toHaveBeenCalledTimes(1));
     expect(screen.getByTestId("active-speech-phase").textContent).toBe("preparing");
+    expect(screen.getByRole("button", { name: "Cancel speech preparation" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Stop speech from dock" }));
     expect(api.synthesizeLocalVoice.mock.calls[0][3].aborted).toBe(true);
     await act(async () => deliver(new Blob([new Uint8Array(48)], { type: "audio/wav" })));
