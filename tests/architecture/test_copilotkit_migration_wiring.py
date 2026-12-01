@@ -23,11 +23,19 @@ def fixture(root: Path, *, copilot: bool = False) -> None:
         target.write_text("canonical owner\n", encoding="utf-8")
 
     config = root / AUDITOR.OWNERS["runtime_config"]
-    config.write_text("enable_ag_ui_bridge: bool = False\n", encoding="utf-8")
+    config.write_text(
+        "enable_ag_ui_bridge: bool = False\n"
+        "enable_ag_ui_attachment_submission: bool = False\n"
+        "def ag_ui_attachment_submission_enabled(features):\n",
+        encoding="utf-8",
+    )
     ingress = root / AUDITOR.OWNERS["ag_ui_ingress"]
     ingress.write_text(
         '@router.post("/chat/ag-ui")\n'
-        "get_runtime_settings().features.enable_ag_ui_bridge\n"
+        "features = get_runtime_settings().features\n"
+        "if not features.enable_ag_ui_bridge:\n"
+        '"attachment_draft_submission": ag_ui_attachment_submission_enabled(features)\n'
+        "if (selected_attachments or attachment_digest is not None) and not ag_ui_attachment_submission_enabled(features):\n"
         "if request.tools or request.state or request.context:\n"
         "get_chat_runtime()\n",
         encoding="utf-8",
@@ -537,3 +545,24 @@ def test_strict_cutover_rejects_unrestored_agent_activity(tmp_path: Path) -> Non
         "history parity incomplete" in issue for issue in changed["violations"]
     )
     assert changed["consumer_cutover"]["release_ready"] is False
+
+
+def test_attachment_activation_gate_and_projection_cannot_disappear(tmp_path: Path) -> None:
+    fixture(tmp_path)
+    ingress = tmp_path / AUDITOR.OWNERS["ag_ui_ingress"]
+    original = ingress.read_text(encoding="utf-8")
+    for token in (
+        "if not features.enable_ag_ui_bridge:",
+        '"attachment_draft_submission": ag_ui_attachment_submission_enabled(features)',
+        "if (selected_attachments or attachment_digest is not None) and not ag_ui_attachment_submission_enabled(features):",
+    ):
+        assert token in original
+        ingress.write_text(original.replace(token, ""), encoding="utf-8")
+        assert any(token in violation for violation in AUDITOR.audit(tmp_path)["violations"])
+    ingress.write_text(original, encoding="utf-8")
+    config = tmp_path / AUDITOR.OWNERS["runtime_config"]
+    config.write_text(config.read_text(encoding="utf-8").replace(
+        "enable_ag_ui_attachment_submission: bool = False",
+        "enable_ag_ui_attachment_submission: bool = True",
+    ), encoding="utf-8")
+    assert any("Canonical AG-UI feature gate missing" in item for item in AUDITOR.audit(tmp_path)["violations"])

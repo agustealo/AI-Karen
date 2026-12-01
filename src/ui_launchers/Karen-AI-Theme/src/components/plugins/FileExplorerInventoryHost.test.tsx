@@ -10,6 +10,7 @@ import { ContentIntelligenceWorkspace } from './ContentIntelligenceWorkspace';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
+  discoverOwnerUploadDestinations: vi.fn(),
   post: vi.fn(),
   patch: vi.fn(),
   delete: vi.fn(),
@@ -19,7 +20,8 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/api', () => ({
-  apiClient: { get: mocks.get, post: mocks.post, patch: mocks.patch, delete: mocks.delete },
+  apiClient: { get: mocks.get, post: mocks.post, patch: mocks.patch, delete: mocks.delete,
+    discoverOwnerUploadDestinations: mocks.discoverOwnerUploadDestinations },
   captureApiPrincipalScope: mocks.captureApiPrincipalScope,
   isCurrentApiPrincipalScope: mocks.isCurrentApiPrincipalScope,
 }));
@@ -132,6 +134,7 @@ function transportScope(): TransportScope | null {
 beforeEach(() => {
   transportOverride = undefined;
   mocks.get.mockReset();
+  mocks.discoverOwnerUploadDestinations.mockReset().mockResolvedValue([]);
   mocks.post.mockReset();
   mocks.patch.mockReset();
   mocks.delete.mockReset();
@@ -1388,5 +1391,68 @@ describe('KEXP-003F capacity transition isolation', () => {
     act(() => stale.onSelect([ref]));
     expect(latest.selectedSourceIds).toEqual([]);
     expect(mocks.get).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+describe('governed owner upload discovery projection', () => {
+  const inventory = { available: true, request_id: 'request', correlation_id: 'correlation',
+    breadcrumbs: [], folders: [], files: [], has_more: false, next_folder_id: null,
+    files_has_more: false, next_file_cursor: null };
+  const projection = { id: 'explorer', kind: 'owner_library', recipes: ['store_only'],
+    mime_types: ['text/plain'], extensions: ['.txt', '.md'], max_bytes: 4096,
+    transfer_available: false, unavailable_reason: 'transfer_acceptance_pending' };
+  function View({ mode = 'analysis' }: { mode?: 'analysis' | 'selection' }) {
+    return <FileExplorerInventoryHost hierarchy mode={mode}>
+      {props => <SharedFileExplorer {...props} />}
+    </FileExplorerInventoryHost>;
+  }
+  it('reports only backend-observed restrictions without exposing transfer controls', async () => {
+    mocks.get.mockResolvedValue(inventory);
+    mocks.discoverOwnerUploadDestinations.mockResolvedValue([projection]);
+    render(<View />);
+    await waitFor(() => expect(screen.getByText(/File transfer is awaiting runtime acceptance/)).toBeTruthy());
+    expect(screen.getByText(/Reported formats: .txt, .md/)).toBeTruthy();
+    expect(mocks.discoverOwnerUploadDestinations).toHaveBeenCalledWith(ownerScope, expect.any(AbortSignal));
+    expect(screen.queryByRole('button', { name: /upload file/i })).toBeNull();
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+  it.each([{ ...projection, transfer_available: true }, { ...projection, internal_token: 'secret' }])(
+    'fails closed for malformed destination evidence', async invalid => {
+      mocks.get.mockResolvedValue(inventory);
+      mocks.discoverOwnerUploadDestinations.mockResolvedValue([invalid]);
+      render(<View />);
+      await waitFor(() => expect(screen.getByText(/Upload discovery unavailable/)).toBeTruthy());
+      expect(screen.queryByText(/Reported formats/)).toBeNull();
+      expect(screen.queryByText(/secret/)).toBeNull();
+    });
+  it('distinguishes an empty observation from explicit denial', async () => {
+    mocks.get.mockResolvedValue(inventory);
+    mocks.discoverOwnerUploadDestinations.mockResolvedValueOnce([]).mockRejectedValueOnce({ status: 403 });
+    render(<View />);
+    await waitFor(() => expect(screen.getByText('No upload destinations currently reported.')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(screen.getByText('Upload access denied.')).toBeTruthy());
+  });
+  it('aborts obsolete discovery and never publishes a former principal result', async () => {
+    mocks.get.mockResolvedValue(inventory);
+    let complete!: (value: unknown) => void;
+    mocks.discoverOwnerUploadDestinations.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    const view = render(<View />);
+    await waitFor(() => expect(screen.getByText('Checking upload destinations…')).toBeTruthy());
+    const signal = mocks.discoverOwnerUploadDestinations.mock.calls[0][1] as AbortSignal;
+    mocks.useAuth.mockReturnValue(auth('owner-two'));
+    view.rerender(<View />);
+    await waitFor(() => expect(screen.getByText('No upload destinations currently reported.')).toBeTruthy());
+    expect(signal.aborted).toBe(true);
+    await act(async () => complete([projection]));
+    expect(screen.queryByText(/File transfer is awaiting runtime acceptance/)).toBeNull();
+  });
+  it('does not discover upload destinations in selection mode', async () => {
+    mocks.get.mockResolvedValue(inventory);
+    render(<View mode="selection" />);
+    await waitFor(() => expect(screen.getByRole('region', { name: 'Shared File Explorer' })).toBeTruthy());
+    expect(mocks.discoverOwnerUploadDestinations).not.toHaveBeenCalled();
+    expect(screen.queryByRole('region', { name: 'File upload availability' })).toBeNull();
   });
 });

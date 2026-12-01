@@ -55,6 +55,11 @@ services:
       KAREN_BUILTIN_VLLM_ENABLED: "false"
       HTTP_TRUSTED_PROXY_HOSTS: "web"
 
+      # Explicit operator opt-in only; signed releases inherit this boundary.
+      KARI_ENABLE_AG_UI_BRIDGE: "${KARI_ENABLE_AG_UI_BRIDGE-false}"
+      KARI_ENABLE_AG_UI_DURABLE_RUNS: "${KARI_ENABLE_AG_UI_DURABLE_RUNS-false}"
+      KARI_ENABLE_AG_UI_ATTACHMENT_SUBMISSION: "${KARI_ENABLE_AG_UI_ATTACHMENT_SUBMISSION-false}"
+
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required for production}
       AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:?AUTH_SECRET_KEY is required for production}
       AUTH_JWT_SECRET_KEY: ${AUTH_JWT_SECRET_KEY:?AUTH_JWT_SECRET_KEY is required for production}

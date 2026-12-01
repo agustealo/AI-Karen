@@ -63,7 +63,7 @@ _VERIFIED_PRESENTATION_CONTEXT_KEYS = frozenset({
     "time", "date", "timezone", "resolved_timezone", "label",
     "extractedData", "insights", "required_capability", "target",
     "next_action", "provider", "search_providers", "crawl_provider",
-    "timer_receipt",
+    "timer_receipt", "stopwatch", "action",
 })
 
 _RUNTIME_RECEIPT = frozenset({

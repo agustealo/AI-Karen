@@ -426,14 +426,20 @@ class CortexExecutionDecider:
         # broad profile question. Follow-ups without a named predicate remain
         # eligible for authorized memory and ordinary model synthesis.
         policy_constraints.pop("personal_evidence_identity_summary_requested", None)
-        if is_profile_summary_request(user_content):
+        policy_constraints.pop("personal_evidence_expansion_requested", None)
+        from ai_karen_engine.core.intelligence.profile_attribute import (
+            is_profile_summary_expansion_followup,
+        )
+        if is_profile_summary_expansion_followup(user_content, request.messages):
+            policy_constraints["personal_evidence_expansion_requested"] = True
+            memory_recall_required = True
+            memory_top_k = max(memory_top_k, 12)
+            reason_codes.append("explicit_identity_expansion_followup")
+        elif is_profile_summary_request(user_content):
             policy_constraints["personal_evidence_identity_summary_requested"] = True
             reason_codes.append("explicit_identity_summary_requested")
         # The intelligence-owned resolver is deterministic and remains available
         # when ML analysis degrades or does not populate the semantic envelope.
-        from ai_karen_engine.core.intelligence.profile_attribute import (
-            requested_profile_attribute,
-        )
         semantic_attribute = (
             resolved_discourse_attribute
             if personal_recall_query else None
@@ -758,7 +764,7 @@ class CortexExecutionDecider:
         tool_requirements = topology.setdefault("tool_requirements", [])
         if (
             handler
-            and capability_decision.intent != "time.current"
+            and capability_decision.intent not in {"time.current", "time.stopwatch"}
             and handler not in tool_requirements
         ):
             tool_requirements.append(handler)

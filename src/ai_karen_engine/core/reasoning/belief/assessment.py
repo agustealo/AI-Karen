@@ -6,6 +6,7 @@ Evaluates claims against evidence using pure cognitive logic only.
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timezone
 
 from .contracts import (
@@ -16,12 +17,15 @@ from .contracts import (
     BeliefClaim,
     BeliefContradiction,
     BeliefVerdict,
+    ClaimScope,
     ClaimStatus,
+    ClaimTemporalValidity,
     ConfidenceMetrics,
     ContradictionKind,
     ContradictionNature,
     Evidence,
     EvidenceRelation,
+    EvidenceStrength,
     EvidenceType,
     UncertaintySource,
     make_contradiction_id,
@@ -235,11 +239,255 @@ class BeliefEngine:
             )
         if contradictions:
             return BeliefVerdict.CONFLICTING
+        if not any(
+            item.relation in (EvidenceRelation.SUPPORTS, EvidenceRelation.CORROBORATES)
+            for item in evidence
+        ):
+            return BeliefVerdict.INSUFFICIENT_EVIDENCE
         if confidence < 0.2:
             return BeliefVerdict.INSUFFICIENT_EVIDENCE
         if claim.temporal.is_expired():
             return BeliefVerdict.STALE_EVIDENCE
         return BeliefVerdict.ACTIVE
+
+    @staticmethod
+    def _parse_categorical_clauses(
+        text: str,
+    ) -> list[tuple[str, str, str]] | None:
+        """Parse unambiguous open-world categorical statements.
+
+        Returns a list of ``(kind, left, right)`` tuples where ``kind`` is one of:
+        - ``"all"``: ``All <left> are <right>`` / ``Every <left> is <right>``
+        - ``"no"``: ``No <left> is/are <right>``
+        - ``"is"``: ``<left> is [a|an] <right>``
+        - ``"is_not"``: ``<left> is not [a|an] <right>``
+
+        Returns ``None`` if any non-empty sentence falls outside unambiguous
+        categorical form (e.g. general natural-language prose).
+        """
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+        sentences = [
+            s.strip() for s in re.split(r"[.!?;]+", raw) if s.strip()
+        ]
+        if not sentences:
+            return None
+        term = r"([A-Za-z0-9][A-Za-z0-9 _-]{0,40})"
+        all_re = re.compile(
+            rf"^(?:all|every)\s+{term}\s+(?:are|is)\s+(?:a\s+|an\s+)?{term}$",
+            re.IGNORECASE,
+        )
+        no_re = re.compile(
+            rf"^no\s+{term}\s+(?:are|is)\s+(?:a\s+|an\s+)?{term}$",
+            re.IGNORECASE,
+        )
+        is_not_re = re.compile(
+            rf"^{term}\s+is\s+not\s+(?:a\s+|an\s+)?{term}$",
+            re.IGNORECASE,
+        )
+        is_re = re.compile(
+            rf"^{term}\s+is\s+(?:a\s+|an\s+)?{term}$",
+            re.IGNORECASE,
+        )
+        # Disallow conditional/modal/compound prose words inside atomic terms.
+        prose_stop = re.compile(
+            r"\b(?:if|then|because|therefore|since|or|and|not|unless|might|may|could|should|would|can|cannot|will)\b",
+            re.IGNORECASE,
+        )
+        parsed: list[tuple[str, str, str]] = []
+        for sentence in sentences:
+            match = all_re.match(sentence)
+            if match:
+                kind = "all"
+            else:
+                match = no_re.match(sentence)
+                if match:
+                    kind = "no"
+                else:
+                    match = is_not_re.match(sentence)
+                    if match:
+                        kind = "is_not"
+                    else:
+                        match = is_re.match(sentence)
+                        if match:
+                            kind = "is"
+                        else:
+                            return None
+            left = " ".join(match.group(1).strip().casefold().split())
+            right = " ".join(match.group(2).strip().casefold().split())
+            if not left or not right or prose_stop.search(left) or prose_stop.search(right):
+                return None
+            parsed.append((kind, left, right))
+        return parsed
+
+    def assess_categorical_entailment(
+        self,
+        premises: tuple[str, ...],
+        candidate: str,
+    ) -> BeliefAssessment | None:
+        """Assess open-world categorical entailment via canonical BeliefEngine.
+
+        Returns a ``BeliefAssessment`` only when every sentence in ``premises``
+        and ``candidate`` is an unambiguous categorical/propositional clause.
+        Returns ``None`` for general natural-language prose so the governed
+        model assessor handles it.
+        """
+        cand_clauses = self._parse_categorical_clauses(candidate)
+        if not cand_clauses:
+            return None
+        premise_clauses: list[tuple[int, str, str, str]] = []
+        for ordinal, premise in enumerate(premises):
+            clauses = self._parse_categorical_clauses(premise)
+            if not clauses:
+                return None
+            for kind, left, right in clauses:
+                premise_clauses.append((ordinal, kind, left, right))
+
+        # Build open-world deductive closure:
+        # subset[P] = {Q | All P are Q}
+        # disjoint[P] = {Q | No P is Q} (symmetric)
+        # pos[S] = {P | S is P}
+        # neg[S] = {P | S is not P}
+        subset: dict[str, set[str]] = {}
+        disjoint: dict[str, set[str]] = {}
+        pos: dict[str, set[str]] = {}
+        neg: dict[str, set[str]] = {}
+        for _ord, kind, left, right in premise_clauses:
+            if kind == "all":
+                subset.setdefault(left, set()).add(right)
+            elif kind == "no":
+                disjoint.setdefault(left, set()).add(right)
+                disjoint.setdefault(right, set()).add(left)
+            elif kind == "is":
+                pos.setdefault(left, set()).add(right)
+            elif kind == "is_not":
+                neg.setdefault(left, set()).add(right)
+
+        # Fixed-point transitive closure (bounded by finite predicate/subject set).
+        changed = True
+        while changed:
+            changed = False
+            for p in list(subset):
+                for q in list(subset[p]):
+                    for r in subset.get(q, ()):
+                        if r not in subset[p]:
+                            subset[p].add(r)
+                            changed = True
+                    # Bounded transitive & symmetric exclusion:
+                    # All P are Q and No Q is R entails No P is R (and No R is P),
+                    # even under empty-class semantics (vacuously true if P is empty).
+                    # Never propagates upward (All P are Q and No P is R does not entail No Q is R).
+                    for r in list(disjoint.get(q, ())):
+                        if r not in disjoint.setdefault(p, set()):
+                            disjoint[p].add(r)
+                            changed = True
+                        if p not in disjoint.setdefault(r, set()):
+                            disjoint[r].add(p)
+                            changed = True
+            for s in list(pos):
+                for p in list(pos[s]):
+                    for q in subset.get(p, ()):
+                        if q not in pos[s]:
+                            pos[s].add(q)
+                            changed = True
+                    for q in disjoint.get(p, ()):
+                        if q not in neg.setdefault(s, set()):
+                            neg[s].add(q)
+                            changed = True
+            for s in list(neg):
+                for q in list(neg[s]):
+                    for p, qs in subset.items():
+                        if q in qs and p not in neg[s]:
+                            neg[s].add(p)
+                            changed = True
+
+        # Check each candidate clause against open-world closure.
+        all_supported = True
+        any_contradicted = False
+        for kind, left, right in cand_clauses:
+            if kind == "is":
+                entailed = right in pos.get(left, set())
+                refuted = right in neg.get(left, set())
+            elif kind == "is_not":
+                entailed = right in neg.get(left, set())
+                refuted = right in pos.get(left, set())
+            elif kind == "all":
+                entailed = left == right or right in subset.get(left, set())
+                # Disjointness alone does not establish that the subject class
+                # has members. Refute a universal only with a counterexample.
+                refuted = any(
+                    left in pos.get(s, set()) and right in neg.get(s, set())
+                    for s in pos
+                )
+            else:  # "no"
+                entailed = right in disjoint.get(left, set())
+                # A subset relation can hold for an empty class. A shared
+                # member, not the relation itself, refutes disjointness.
+                refuted = any(
+                    left in pos.get(s, set()) and right in pos.get(s, set())
+                    for s in pos
+                )
+            if refuted:
+                any_contradicted = True
+            if not entailed:
+                all_supported = False
+
+        relation: EvidenceRelation | None = (
+            EvidenceRelation.CONTRADICTS
+            if any_contradicted
+            else (EvidenceRelation.SUPPORTS if all_supported else None)
+        )
+        now = datetime.now(timezone.utc)
+        temporal = ClaimTemporalValidity(
+            asserted_at=now,
+            observed_at=now,
+            valid_from=None,
+            valid_until=None,
+            last_verified_at=now,
+        )
+        claim = BeliefClaim(
+            claim_id="categorical_candidate",
+            subject=cand_clauses[0][1],
+            predicate=cand_clauses[0][0],
+            object=cand_clauses[0][2],
+            status=ClaimStatus.INFERRED,
+            source=EvidenceType.SYSTEM_INFERENCE,
+            source_ref="premise_assessment",
+            scope=ClaimScope.SESSION,
+            confidence=0.8,
+            tenant_id="runtime",
+            user_id="runtime",
+            claim_format="categorical",
+            provenance="belief_engine_categorical",
+            evidence_ids=[],
+            contradictions=[],
+            superseded_by=None,
+            version=1,
+            temporal=temporal,
+        )
+        evidence = (
+            [
+                Evidence(
+                    evidence_id=f"premise:{ordinal}",
+                    type=EvidenceType.OBSERVATION,
+                    relation=relation,
+                    strength=EvidenceStrength.DEFINITIVE,
+                    confidence=1.0,
+                    observed_at=now,
+                    tenant_id="runtime",
+                    user_id="runtime",
+                    source="premise_input",
+                    source_ref=f"premise:{ordinal}",
+                    content=premise[:200],
+                    summary=premise[:200],
+                )
+                for ordinal, premise in enumerate(premises)
+            ]
+            if relation is not None
+            else []
+        )
+        return self.assess(claim, evidence)
 
 
 __all__ = ["BeliefEngine"]
