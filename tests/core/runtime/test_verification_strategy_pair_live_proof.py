@@ -373,6 +373,44 @@ def test_calibration_summary_keeps_provider_and_reconciled_scores_separate():
         require_semantic_calibration(provider)
 
 
+@pytest.mark.parametrize("fault,correct,missing,duplicates,unknown", [
+    ("duplicate", 11, 0, 1, 0),
+    ("conflicting_duplicate", 11, 0, 1, 0),
+    ("unknown", 12, 0, 0, 1),
+    ("missing", 11, 1, 0, 0),
+    ("empty", 0, 12, 0, 0),
+])
+def test_calibration_summary_does_not_overstate_invalid_inventory(
+    fault, correct, missing, duplicates, unknown,
+):
+    from scripts.ci.verification_strategy_pair_live_proof import semantic_calibration_summary
+
+    effective = _calibration_observations()
+    provider = list(effective)
+    if fault == "duplicate":
+        provider.append(provider[0])
+    elif fault == "conflicting_duplicate":
+        provider.append((provider[0][0], "contradicted", 1, False))
+    elif fault == "unknown":
+        provider.append(("private-unknown-case", "supported", 1, False))
+    elif fault == "missing":
+        provider.pop()
+    else:
+        provider.clear()
+    summary = semantic_calibration_summary(effective, provider)
+    assert summary["effective"]["correct"] == 12
+    assert summary["effective"]["exact_coverage"] is True
+    score = summary["provider"]
+    assert score["correct"] == correct
+    assert score["missing_cases"] == missing
+    assert score["duplicate_observations"] == duplicates
+    assert score["unknown_observations"] == unknown
+    assert score["exact_coverage"] is False
+    assert "private-unknown-case" not in str(summary)
+    with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
+        require_semantic_calibration(provider)
+
+
 def test_original_three_cases_cannot_pass_expanded_inventory():
     with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
         require_semantic_calibration(_calibration_observations()[:3])
