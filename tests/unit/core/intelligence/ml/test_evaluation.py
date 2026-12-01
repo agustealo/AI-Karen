@@ -672,6 +672,12 @@ async def test_semantic_ranking_runner_is_diagnostic_only(monkeypatch, fault):
             return SimpleNamespace(semantic_features={"capability_candidates": evidence})
 
     runner = BenchmarkRunner()
+    with pytest.raises(ValueError, match="catalog changed before evaluation"):
+        await runner.run_semantic_ranking(
+            Analysis(), encoder_model_id="test-encoder", encoder_model_version="test-version",
+            expected_catalog_sha256="0" * 64,
+        )
+    assert not calls
     if fault == "mutation":
         with pytest.raises(RuntimeError, match="catalog changed"):
             await runner.run_semantic_ranking(
@@ -905,7 +911,7 @@ def test_selective_ranking_report_admission_is_provisional_and_case_bound():
     with pytest.raises(ValueError, match="partition"):
         replay(replace(evaluation, dataset_version="sealed"))
     with pytest.raises(ValueError, match="case mismatch"):
-        runner.evaluate_selective_ranking(calibration, replace(
+        replay(replace(
             evaluation, outcomes=tuple(reversed(evaluation.outcomes)),
         ))
     ranking = evaluation.outcomes[0].prediction.metadata["semantic_candidates"]

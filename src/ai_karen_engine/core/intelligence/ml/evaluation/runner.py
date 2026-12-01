@@ -122,6 +122,7 @@ class BenchmarkRunner:
         encoder_model_id: str,
         encoder_model_version: str,
         partition: str = "baseline",
+        expected_catalog_sha256: str | None = None,
     ) -> SemanticRankingEvaluation:
         """Run fixed synthetic probes through the existing analysis path.
 
@@ -146,6 +147,9 @@ class BenchmarkRunner:
 
         cases = self._corpus.semantic_ranking_partition(partition)
         catalog = catalog_snapshot()
+        catalog_digest = diagnostic_sha256(catalog)
+        if expected_catalog_sha256 is not None and expected_catalog_sha256 != catalog_digest:
+            raise ValueError("Capability catalog changed before evaluation")
         catalog_ids = {item[0] for item in catalog}
         expected_ids = {identifier for case in cases for identifier in case.expected_value}
         if not cases or not expected_ids.issubset(catalog_ids):
@@ -215,7 +219,7 @@ class BenchmarkRunner:
             evaluation_run_id=uuid4().hex,
             evaluation_started_at=started,
             evaluation_finished_at=datetime.now(timezone.utc),
-            catalog_sha256=diagnostic_sha256(catalog),
+            catalog_sha256=catalog_digest,
         )
 
     def _validate_semantic_report(

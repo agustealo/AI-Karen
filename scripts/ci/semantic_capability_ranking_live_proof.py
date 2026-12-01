@@ -141,6 +141,7 @@ async def run(
         encoder_model_id=model_id,
         encoder_model_version=model_version,
         partition=partition,
+        expected_catalog_sha256=frozen.catalog_sha256 if frozen is not None else None,
     )
     coverage = result.metrics["ranking_coverage"]
     final_failure = encoder_preflight(
