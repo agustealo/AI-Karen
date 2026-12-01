@@ -7,16 +7,18 @@ and purge operations through the canonical ArtifactStore contract.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from uuid import UUID
-from typing import List, Optional
+from uuid import UUID, uuid4
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.requests import ClientDisconnect
 
 from ai_karen_engine.auth.session import get_current_user
-from ai_karen_engine.core.services.dependencies import get_chat_execution_context
+from ai_karen_engine.core.services.dependencies import get_chat_execution_context, get_plugin_service
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
 from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
 from ai_karen_engine.database.factory import DatabaseServiceFactory
@@ -39,6 +41,33 @@ class ArtifactUploadResponse(BaseModel):
     mime_type: str
     size_bytes: int
     sha256: str
+
+
+class OwnerUploadDestinationResponse(BaseModel):
+    """Bounded discovery projection, not a transfer authorization."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    id: Literal["explorer"]
+    kind: Literal["owner_library"]
+    recipes: list[Literal["store_only"]] = Field(min_length=1, max_length=1)
+    mime_types: list[Literal["text/plain"]] = Field(min_length=1, max_length=1)
+    extensions: list[Literal[".txt", ".md"]] = Field(min_length=1, max_length=2)
+    max_bytes: int = Field(gt=0)
+    transfer_available: Literal[False]
+    unavailable_reason: Literal[
+        "transfer_ingress_disabled", "upload_ledger_unavailable",
+        "upload_storage_unavailable", "upload_readiness_unavailable",
+        "transfer_acceptance_pending",
+    ]
+
+
+class OwnerTextTransferResponse(BaseModel):
+    session_id: str
+    artifact_id: str
+    filename: str
+    sha256: str
+    size_bytes: int
 
 
 class ArtifactMetadataResponse(BaseModel):
@@ -93,16 +122,167 @@ async def _require_owned_artifact(store, artifact_id: str, tenant_id: str, user_
     return artifact
 
 
+@router.get("/upload/destinations", response_model=list[OwnerUploadDestinationResponse])
+async def discover_owner_upload_destinations(
+    request: Request,
+    response: Response,
+    current_user=Depends(get_chat_execution_context),
+):
+    """Return only the canonical host's authenticated readiness projection."""
+    headers = {"Cache-Control": "private, no-store"}
+    response.headers.update(headers)
+    if request.query_params:
+        raise HTTPException(status_code=422, detail="Upload query parameters are not supported",
+                            headers=headers)
+    context = _artifact_access_context(request, current_user, write=True)
+    if not context.request_id:
+        context.request_id = str(uuid4())
+    try:
+        await context.revalidate_runtime_artifact_write_session()
+        service = await get_plugin_service()
+        destinations = await service.discover_owner_upload_destinations(context)
+        if not isinstance(destinations, list) or len(destinations) > 1:
+            raise ValueError("Invalid destination projection")
+        result = []
+        for destination in destinations:
+            if (not isinstance(destination, dict)
+                or destination.get("transfer_available") is not False):
+                raise ValueError("Invalid destination projection")
+            result.append(OwnerUploadDestinationResponse.model_validate(destination))
+        return result
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Upload access denied", headers=headers) from None
+    except Exception as exc:
+        logger.warning("Upload destination discovery unavailable",
+                       extra={"error_type": type(exc).__name__,
+                              "request_id": context.request_id})
+        raise HTTPException(status_code=503, detail="Upload discovery unavailable",
+                            headers=headers) from None
+
+
+@router.post("/upload/text", response_model=OwnerTextTransferResponse)
+async def transfer_owner_text(
+    request: Request,
+    response: Response,
+    current_user=Depends(get_chat_execution_context),
+):
+    """Bounded raw UTF-8 ingress; delegate every durable operation to runtime.
+
+    This narrowly scoped, default-off contract is not a general multipart
+    upload API. Headers identify the exact destination, recipe and retry key,
+    never the authenticated owner, session or conversation.
+    """
+    from ai_karen_engine.core.runtime.owner_text_upload import OwnerTextUploadReceipt
+    from ai_karen_engine.services.database.repositories.upload_session import UploadSessionConflict
+
+    try:
+        config = ArtifactStorageConfig.from_environment()
+    except ValueError:
+        raise HTTPException(status_code=503, detail="Upload unavailable") from None
+    if not config.governed_text_upload_ingress_enabled:
+        raise HTTPException(status_code=404, detail="Upload unavailable")
+    context = _artifact_access_context(request, current_user, write=True)
+    if not context.request_id:
+        context.request_id = str(uuid4())
+
+    def required_header(name: str, max_length: int) -> str:
+        values = request.headers.getlist(name)
+        if len(values) != 1 or not 1 <= len(values[0]) <= max_length:
+            raise HTTPException(status_code=422, detail="Invalid upload headers")
+        return values[0]
+
+    if request.query_params:
+        raise HTTPException(status_code=422, detail="Upload query parameters are not supported")
+    content_type = required_header("content-type", 80).lower()
+    if content_type not in {"text/plain", "text/plain; charset=utf-8"}:
+        raise HTTPException(status_code=415, detail="Only UTF-8 plain text is supported")
+    if request.headers.getlist("content-encoding"):
+        raise HTTPException(status_code=415, detail="Encoded upload bodies are not supported")
+    filename = required_header("x-upload-filename", 160)
+    key = required_header("idempotency-key", 36)
+    destination = required_header("x-upload-destination", 32)
+    recipe = required_header("x-upload-recipe", 32)
+    try:
+        if str(UUID(key)) != key:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid upload idempotency key") from None
+    limit = config.governed_text_upload_max_bytes
+    declared = request.headers.getlist("content-length")
+    if declared:
+        if len(declared) != 1 or re.fullmatch(r"[0-9]{1,20}", declared[0]) is None:
+            raise HTTPException(status_code=422, detail="Invalid upload content length")
+        if int(declared[0]) > limit:
+            raise HTTPException(status_code=413, detail="Upload exceeds byte limit")
+
+    # Authenticate before consuming any body bytes. No FastAPI File/Body
+    # dependency is used: the bounded stream is the only body consumer.
+    try:
+        await context.revalidate_runtime_artifact_write_session()
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Upload access denied") from None
+    data = bytearray()
+    try:
+        async with asyncio.timeout(config.governed_text_upload_deadline_seconds):
+            async for chunk in request.stream():
+                if len(chunk) > limit - len(data):
+                    raise HTTPException(status_code=413, detail="Upload exceeds byte limit")
+                data.extend(chunk)
+    except TimeoutError:
+        raise HTTPException(status_code=408, detail="Upload body deadline exceeded") from None
+    except ClientDisconnect:
+        raise HTTPException(status_code=400, detail="Upload body interrupted") from None
+    if declared and len(data) != int(declared[0]):
+        raise HTTPException(status_code=422, detail="Upload content length mismatch")
+    try:
+        await context.revalidate_runtime_artifact_write_session()
+        service = await get_plugin_service()
+        receipt = await service.transfer_owner_text(
+            context, destination=destination, recipe=recipe, filename=filename,
+            data=bytes(data), idempotency_key=key,
+        )
+        if not isinstance(receipt, OwnerTextUploadReceipt):
+            raise RuntimeError("Unverified transfer receipt")
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Upload access denied") from None
+    except UploadSessionConflict:
+        raise HTTPException(status_code=409, detail="Upload key conflicts with existing transfer") from None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid upload payload") from None
+    except Exception as exc:
+        logger.warning("Owner upload outcome unavailable", extra={
+            "request_id": context.request_id, "correlation_id": context.correlation_id,
+            "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Upload outcome unavailable; reuse the same key") from None
+
+    response.headers["Cache-Control"] = "no-store"
+    return OwnerTextTransferResponse(
+        session_id=receipt.session_id, artifact_id=receipt.artifact_id,
+        filename=receipt.filename, sha256=receipt.sha256, size_bytes=receipt.size_bytes,
+    )
+
+
 @router.post("/upload", response_model=ArtifactUploadResponse)
 async def upload_artifact(
+    request: Request,
     file: UploadFile = File(...),
     conversation_id: Optional[str] = None,
     message_id: Optional[str] = None,
     kind: str = "attachment",
-    current_user = Depends(get_current_user),
+    current_user = Depends(get_chat_execution_context),
 ):
-    """Upload an artifact."""
-    tenant_id, user_id = _artifact_principal(current_user)
+    """Legacy bounded upload: owner library only, not conversation attachment."""
+    context = _artifact_access_context(request, current_user, write=True)
+    # The legacy writer cannot durably bind an artifact to a message or
+    # conversation. Reject even an owned binding instead of reporting a save
+    # that the canonical metadata does not represent.
+    if conversation_id is not None or message_id is not None:
+        raise HTTPException(status_code=422, detail="Legacy upload does not support conversation binding")
+    try:
+        await context.revalidate_runtime_artifact_write_session()
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Artifact access denied") from None
     try:
         limit = ArtifactStorageConfig.from_environment().max_legacy_upload_bytes
     except ValueError:
@@ -114,19 +294,23 @@ async def upload_artifact(
     data = await file.read(limit + 1)
     if len(data) > limit:
         raise HTTPException(status_code=413, detail="Artifact exceeds upload limit")
+    # Body reads can suspend; require fresh account and owner-create permission
+    # again before invoking the only canonical Storage writer.
+    try:
+        await context.revalidate_runtime_artifact_write_session()
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Artifact access denied") from None
     store = _get_artifact_store()
     from ai_karen_engine.services.database.repositories.artifact_store import ArtifactUploadRequest
-    request = ArtifactUploadRequest(
-        tenant_id=str(tenant_id),
-        user_id=str(user_id),
-        conversation_id=conversation_id,
-        message_id=message_id,
+    upload = ArtifactUploadRequest(
+        tenant_id=context.tenant_id,
+        user_id=context.user_id,
         kind=kind,
         filename=file.filename or "uploaded",
         content_type=file.content_type or "application/octet-stream",
         data=data,
     )
-    result = await store.upload(request)
+    result = await store.upload(upload)
     if not result.success or not result.data:
         logger.error("Artifact upload repository rejected request")
         raise HTTPException(status_code=503, detail="Artifact upload failed")
@@ -251,17 +435,20 @@ async def list_owned_artifact_page(
     )
 
 
-def _artifact_text_context(request: Request, current_user, *, conversation_id=None):
+def _artifact_access_context(request: Request, current_user, *, conversation_id=None, write=False):
     tenant_id, user_id = _artifact_principal(current_user)
     rbac = get_rbac_manager()
-    allowed = rbac.has_permission(current_user, Permission.DATA_READ)
-    rbac.audit_access_attempt(
-        current_user, Permission.DATA_READ, resource=request.url.path,
-        granted=allowed, request=request,
-        additional_context={"operation": "artifact_owner_text_read"},
-    )
-    if not allowed:
-        raise HTTPException(status_code=403, detail="Artifact access denied")
+    permissions = (Permission.DATA_READ, Permission.ARTIFACT_CREATE_OWN) if write else (Permission.DATA_READ,)
+    operation = "artifact_owner_upload" if write else "artifact_owner_text_read"
+    for permission in permissions:
+        allowed = rbac.has_permission(current_user, permission)
+        rbac.audit_access_attempt(
+            current_user, permission, resource=request.url.path,
+            granted=allowed, request=request,
+            additional_context={"operation": operation},
+        )
+        if not allowed:
+            raise HTTPException(status_code=403, detail="Artifact access denied")
     return ChatExecutionContext(
         user_id=user_id, tenant_id=tenant_id, authenticated_user=current_user,
         conversation_id=conversation_id,
@@ -327,7 +514,7 @@ async def read_artifact_text(
     revision: str | None = None,
 ):
     """Return currently authorized owner text, optionally pinned to a revision."""
-    context = _artifact_text_context(request, current_user)
+    context = _artifact_access_context(request, current_user)
     return await _read_verified_artifact_text(context, artifact_id, revision, response)
 
 
@@ -354,7 +541,7 @@ async def read_historical_attachment_text(
             raise ValueError("invalid attachment ordinal")
     except (ValueError, TypeError):
         raise HTTPException(status_code=404, detail="Artifact text unavailable") from None
-    context = _artifact_text_context(request, current_user, conversation_id=thread_id)
+    context = _artifact_access_context(request, current_user, conversation_id=thread_id)
     await _revalidate_artifact_text_context(context)
     try:
         reference = await read_owned_historical_attachment_reference(

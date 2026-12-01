@@ -16,6 +16,7 @@ PyYAML
 python-dotenv
 prometheus_client
 fastapi==0.136.1
+python-multipart
 httpx==0.28.1
 aiohttp
 aiofiles
@@ -25,3 +26,5 @@ requests
 tenacity
 redis
 fakeredis
+# Real Supabase Storage SDK signing and origin-bound transport proof.
+supabase==2.32.0

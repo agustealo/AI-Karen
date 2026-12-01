@@ -61,7 +61,22 @@ export interface ExplorerManagement {
   destination?: ExplorerDestinationBrowser;
 }
 
+export type ExplorerUploadDiscovery =
+  | { status: 'checking' | 'empty' | 'denied' | 'unavailable' }
+  | { status: 'reported'; maxBytes: number; extensions: string[]; reason:
+      'transfer_ingress_disabled' | 'upload_ledger_unavailable' |
+      'upload_storage_unavailable' | 'upload_readiness_unavailable' | 'transfer_acceptance_pending' };
+
+const UPLOAD_REASON_TEXT = {
+  transfer_ingress_disabled: 'File transfer is disabled.',
+  upload_ledger_unavailable: 'File transfer storage records are unavailable.',
+  upload_storage_unavailable: 'File storage is unavailable.',
+  upload_readiness_unavailable: 'File transfer readiness could not be verified.',
+  transfer_acceptance_pending: 'File transfer is awaiting runtime acceptance.',
+} as const;
+
 export interface FileExplorerProps {
+  uploadDiscovery?: ExplorerUploadDiscovery;
   authorized?: boolean;
   items?: ExplorerItem[];
   loading?: boolean;
@@ -138,6 +153,7 @@ function FileExplorerView({
   onNextPage,
   hierarchy,
   management,
+  uploadDiscovery,
   onPageTransition,
 }: FileExplorerProps & { onPageTransition?: () => void }) {
   const [parentId, setParentId] = useState<string | null>(null);
@@ -364,6 +380,19 @@ function FileExplorerView({
       </div>
       {onRefresh && <button type="button" disabled={busy || editing} className="rounded border px-3 py-2 text-sm" onClick={refresh}>Refresh</button>}
     </header>
+    {uploadDiscovery && <section aria-label="File upload availability" className="rounded-lg border p-3 text-sm">
+      <h3 className="font-medium">File uploads</h3>
+      <div role="status" className="mt-1 text-xs text-muted-foreground">
+        {uploadDiscovery.status === 'checking' ? 'Checking upload destinations…' :
+          uploadDiscovery.status === 'empty' ? 'No upload destinations currently reported.' :
+          uploadDiscovery.status === 'denied' ? 'Upload access denied.' :
+          uploadDiscovery.status === 'unavailable' ? 'Upload discovery unavailable. Refresh to recheck.' :
+          uploadDiscovery.status === 'reported' ? <>
+            <p>File Explorer · {UPLOAD_REASON_TEXT[uploadDiscovery.reason]}</p>
+            <p>Reported formats: {uploadDiscovery.extensions.join(', ')} · Limit: {prettyBytes(uploadDiscovery.maxBytes)}</p>
+          </> : null}
+      </div>
+    </section>}
     {management && <div className="flex flex-wrap items-center gap-2">
       <button type="button" aria-describedby={capabilityId} disabled={busy || editing || !can('file_explorer.folder.create')} className="rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={event => openEditor(event.currentTarget, 'create')}>New folder</button>
       <p id={capabilityId} role="status" className="w-full text-xs text-muted-foreground">
