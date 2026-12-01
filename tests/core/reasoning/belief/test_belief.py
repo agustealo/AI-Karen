@@ -569,6 +569,35 @@ class TestCategoricalEntailmentReconciliation:
             assert res is not None
             assert res.verdict is BeliefVerdict.INSUFFICIENT_EVIDENCE
 
+    @pytest.mark.parametrize(
+        ("premises", "candidate", "expected"),
+        [
+            (("All A are B.",), "No A is B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            (("No A is B.",), "All A are B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            (("All A are B. All B are C.",), "No A is C.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            (("All A are B.", "X is A."), "No A is B.", BeliefVerdict.CONFLICTING),
+            (("No A is B.", "X is A."), "All A are B.", BeliefVerdict.CONFLICTING),
+            (("All A are B. All B are C. X is A.",), "No A is C.", BeliefVerdict.CONFLICTING),
+            (("X is A. X is not B.",), "All A are B.", BeliefVerdict.CONFLICTING),
+            (("X is A. X is B.",), "No A is B.", BeliefVerdict.CONFLICTING),
+            (("All A are B. No A is B.",), "All A are B.", BeliefVerdict.ACTIVE),
+            (("All A are B. No A is B.",), "No A is B.", BeliefVerdict.ACTIVE),
+            (("No A is A.",), "All A are A.", BeliefVerdict.ACTIVE),
+            (("All A are B.",), "All A are B.", BeliefVerdict.ACTIVE),
+            (("No A is B.",), "No A is B.", BeliefVerdict.ACTIVE),
+            (("All A are B. X is B.",), "No A is B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+        ],
+    )
+    def test_universal_refutation_requires_a_witness(
+        self, premises: tuple[str, ...], candidate: str, expected: BeliefVerdict
+    ) -> None:
+        result = BeliefEngine().assess_categorical_entailment(premises, candidate)
+        assert result is not None
+        assert result.verdict is expected
+        if expected is BeliefVerdict.INSUFFICIENT_EVIDENCE:
+            assert not result.evidence_refs
+            assert not result.contradictions
+
     def test_non_supporting_qualifying_evidence_returns_insufficient_evidence(self):
         engine = BeliefEngine()
         claim = make_claim(
