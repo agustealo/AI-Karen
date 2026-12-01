@@ -1168,3 +1168,120 @@ def test_semantic_group_numerical_targets_can_be_met_without_authorizing_executi
     assert all(item.group_count >= 60 for item in endpoints)
     assert all(item.failure_count == 0 for item in endpoints)
     assert all(item.numerical_target_met for item in endpoints)
+
+
+@pytest.mark.asyncio
+async def test_semantic_custody_resolves_only_owner_bound_artifacts_and_redacts_cases():
+    import hashlib
+    import json
+    from dataclasses import asdict, replace
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
+        SemanticCorpusArtifactRef, SemanticQualificationPlan,
+    )
+    from ai_karen_engine.core.intelligence.ml.evaluation.corpus import semantic_grouped_cohort_sha256
+    from ai_karen_engine.core.intelligence.ml.evaluation.semantic_custody import inspect_semantic_corpus_custody
+    from ai_karen_engine.platform.security.principal import AuthenticatedPrincipal
+    from ai_karen_engine.services.database.repositories.artifact_store import VerifiedArtifactText
+    from ai_karen_engine.services.database.repositories.base import RepositoryResult
+
+    tenant, owner, evaluator_id = (str(uuid4()) for _ in range(3))
+    custodian = AuthenticatedPrincipal(owner, tenant, session_id="custodian-session")
+    evaluator = AuthenticatedPrincipal(evaluator_id, tenant, session_id="evaluator-session")
+    development = [
+        replace(case, evaluation_group_id="development")
+        for partition in ("baseline", "calibration", "evaluation")
+        for case in CanonicalEvaluationCorpus.semantic_ranking_partition(partition)
+    ]
+    holdout = [replace(
+        development[0], case_id="synthetic-holdout", input_text="PRIVATE SYNTHETIC FIXTURE",
+        dataset_version="test-holdout-v1", evaluation_group_id="holdout",
+    )]
+    plan = SemanticQualificationPlan(
+        calibration_freeze_sha256="a" * 64,
+        development_sha256=semantic_grouped_cohort_sha256(development),
+        holdout_sha256=semantic_grouped_cohort_sha256(holdout),
+        criteria=_qualification_criteria(),
+        frozen_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+    def artifact(cases, partition):
+        text = json.dumps({
+            "schema_version": "semantic_corpus_shard_v1", "partition": partition,
+            "cases": [asdict(case) for case in cases],
+        })
+        ref = SemanticCorpusArtifactRef(str(uuid4()), hashlib.sha256(text.encode()).hexdigest())
+        return ref, VerifiedArtifactText(
+            artifact_id=ref.artifact_id, tenant_id=tenant, user_id=owner,
+            filename="corpus.txt", mime_type="text/plain", sha256=ref.sha256, text=text,
+        )
+
+    dev_ref, dev = artifact(development, "development")
+    hold_ref, held = artifact(holdout, "holdout")
+
+    class Store:
+        rows = {dev_ref.artifact_id: dev, hold_ref.artifact_id: held}
+        calls = []
+        mutate = False
+
+        async def read_owner_active_text_bounded(self, artifact_id, tenant_id, user_id, **kwargs):
+            assert (tenant_id, user_id) == (tenant, owner)
+            assert kwargs["max_bytes"] == 65536
+            self.calls.append(artifact_id)
+            if self.mutate:
+                evaluator.session_id = "changed"
+            row = self.rows.get(artifact_id)
+            assert row is None or kwargs["expected_sha256"] == row.sha256
+            return RepositoryResult(success=row is not None, data=row)
+
+    store = Store()
+    async def inspect(**overrides):
+        return await inspect_semantic_corpus_custody(**({
+            "store": store, "custodian": custodian, "evaluator": evaluator,
+            "plan": plan, "expected_plan_sha256": plan.sha256(),
+            "development_artifacts": (dev_ref,), "holdout_artifacts": (hold_ref,),
+        } | overrides))
+
+    observation = await inspect()
+    assert observation.corpus_integrity.development_case_count == 48
+    assert observation.corpus_integrity.holdout_case_count == 1
+    assert observation.independent_evaluation_admitted is False
+    assert observation.author_verified is False
+    assert observation.pre_exposure_verified is False
+    assert observation.runtime_authorized is False
+    assert "PRIVATE SYNTHETIC FIXTURE" not in repr(observation)
+    assert store.calls == [dev_ref.artifact_id, hold_ref.artifact_id]
+    with pytest.raises(PermissionError):
+        await inspect(evaluator=custodian)
+    with pytest.raises(PermissionError):
+        await inspect(evaluator=AuthenticatedPrincipal(evaluator_id, str(uuid4()), session_id="foreign"))
+    with pytest.raises(ValueError, match="replay or overlap"):
+        await inspect(holdout_artifacts=(dev_ref,))
+    with pytest.raises(ValueError, match="plan commitment"):
+        await inspect(expected_plan_sha256="b" * 64)
+    store.rows[hold_ref.artifact_id] = replace(held, text=held.text + " ")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        await inspect()
+    store.rows[hold_ref.artifact_id] = replace(held, user_id=evaluator_id)
+    with pytest.raises(ValueError, match="unavailable"):
+        await inspect()
+    del store.rows[hold_ref.artifact_id]
+    with pytest.raises(ValueError, match="unavailable"):
+        await inspect()
+    store.rows[hold_ref.artifact_id] = held
+    store.mutate = True
+    with pytest.raises(PermissionError, match="authority changed"):
+        await inspect()
+
+
+def test_semantic_custody_shards_reject_duplicate_keys_and_wrong_partition():
+    from ai_karen_engine.core.intelligence.ml.evaluation.semantic_custody import _parse_shard
+
+    for body in (
+        '{"schema_version":"semantic_corpus_shard_v1","partition":"holdout","partition":"development","cases":[]}',
+        '{"schema_version":"semantic_corpus_shard_v1","partition":"holdout","cases":[NaN]}',
+        '{"schema_version":"semantic_corpus_shard_v1","partition":"development","cases":[{}]}',
+    ):
+        with pytest.raises(ValueError, match="Invalid semantic corpus shard"):
+            _parse_shard(body, "holdout")

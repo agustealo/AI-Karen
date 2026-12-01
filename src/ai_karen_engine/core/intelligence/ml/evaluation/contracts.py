@@ -378,3 +378,34 @@ class SemanticQualificationDiagnostic:
     independent_groups_verified: bool = field(default=False, init=False)
     runtime_authorized: bool = field(default=False, init=False)
     promotion_eligible: bool = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticCorpusArtifactRef:
+    """Opaque existing owner-scoped artifact reference and exact byte digest."""
+
+    artifact_id: str
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticCustodyObservation:
+    """Redacted live artifact observation, not a durable custody receipt."""
+
+    tenant_id: str
+    custodian_user_id: str
+    evaluator_user_id: str
+    plan_sha256: str
+    development_artifacts: tuple[SemanticCorpusArtifactRef, ...]
+    holdout_artifacts: tuple[SemanticCorpusArtifactRef, ...]
+    corpus_integrity: SemanticCorpusIntegrity
+    observed_at: str
+    independent_evaluation_admitted: bool = field(default=False, init=False)
+    independent_groups_verified: bool = field(default=False, init=False)
+    author_verified: bool = field(default=False, init=False)
+    pre_exposure_verified: bool = field(default=False, init=False)
+    runtime_authorized: bool = field(default=False, init=False)
+    promotion_eligible: bool = field(default=False, init=False)
+
+    def sha256(self) -> str:
+        return diagnostic_sha256(asdict(self))

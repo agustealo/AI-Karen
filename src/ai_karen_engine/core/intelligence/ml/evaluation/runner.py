@@ -5,7 +5,6 @@ import logging
 import math
 import re
 import time
-from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -29,6 +28,7 @@ from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
 )
 from ai_karen_engine.core.intelligence.ml.evaluation.corpus import (
     CanonicalEvaluationCorpus, validate_semantic_holdout_structure,
+    validate_known_semantic_development,
 )
 from ai_karen_engine.core.intelligence.ml.evaluation.metrics import (
     compute_brier_score,
@@ -444,20 +444,7 @@ class BenchmarkRunner:
         # inventory. Group annotations may be assigned by the custodian;
         # no other field may silently change. Unknown prior exposures remain
         # outside what this local check can prove.
-        exposed = [
-            case for partition in ("baseline", "calibration", "evaluation")
-            for case in self._corpus.semantic_ranking_partition(partition)
-        ]
-        development_fingerprints = {
-            case.case_id: evaluation_case_sha256(replace(case, evaluation_group_id=None))
-            for case in development
-        }
-        if any(
-            development_fingerprints.get(case.case_id)
-            != evaluation_case_sha256(replace(case, evaluation_group_id=None))
-            for case in exposed
-        ):
-            raise ValueError("Semantic qualification known development inventory incomplete")
+        validate_known_semantic_development(self._corpus, development)
         calibration_cases = self._corpus.semantic_ranking_partition("calibration")
         if (
             not calibration_cases

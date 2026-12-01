@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+from dataclasses import replace
 from collections.abc import Sequence
 import re
 import unicodedata
@@ -723,3 +724,24 @@ def validate_semantic_holdout_structure(
         development_digest, holdout_digest, len(development), len(holdout),
         len(groups[0]), len(groups[1]),
     )
+
+
+def validate_known_semantic_development(
+    corpus: CanonicalEvaluationCorpus,
+    development: Sequence[EvaluationCase],
+) -> None:
+    """Require every exposed canonical semantic probe, allowing group annotation only."""
+    exposed = [
+        case for partition in ("baseline", "calibration", "evaluation")
+        for case in corpus.semantic_ranking_partition(partition)
+    ]
+    fingerprints = {
+        case.case_id: evaluation_case_sha256(replace(case, evaluation_group_id=None))
+        for case in development
+    }
+    if any(
+        fingerprints.get(case.case_id)
+        != evaluation_case_sha256(replace(case, evaluation_group_id=None))
+        for case in exposed
+    ):
+        raise ValueError("Semantic qualification known development inventory incomplete")

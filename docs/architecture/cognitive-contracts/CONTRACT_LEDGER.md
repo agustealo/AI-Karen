@@ -263,3 +263,38 @@ only group annotations to differ from the canonical case fingerprints. It
 rechecks the exact calibration corpus against the freeze. Unknown external
 exposures remain unproven. Synthetic positive and negative statistical tests
 exercise numerical target satisfaction without granting independent admission.
+
+
+## KOSA-01B.2A.2D.4E: Owner-scoped semantic corpus source preflight
+
+Previous head ebad55be2325b6861145dc38c338358ec89b0509 Training Engine Proof
+46575927995 completed 3/3 jobs (144 regression passes, 3 skips).
+The independent review and merge gates remain outstanding.
+
+Reuse the canonical ArtifactStore.read_owner_active_text_bounded contract
+(Supabase implementation verifies owner, active file row, expected digest,
+bounded streamed bytes and actual digest). KCM dataset manifests and
+TrainingEvidenceResolver are training-specific; do not repurpose training
+consent/verification or classifier/OPE receipts as semantic custody. No new
+storage backend, dataset registry, file API or promotion authority.
+
+The internal semantic custody preflight resolves ordered existing text artifact
+references as the authenticated custodian, requires a distinct same-tenant
+session-bound evaluator, rechecks both principal snapshots across each await,
+validates actual byte digests, strict versioned inert JSON shard envelopes,
+canonical case fields, exact committed ordered cohort fingerprints, known
+exposed development inventory and group/identity/text separation. Up to 32
+bounded 64 KiB shards and 1000 cases per cohort; never bypass the existing
+bounded text reader. Returns only a redacted immutable observation and
+fingerprints, not prompts, labels, source bytes or execution permission.
+The canonical development inventory check is shared with qualification.
+
+This is a non-atomic current source observation, NOT a trusted sealed corpus
+registration, proof of authorship, source exclusivity, prior non-exposure,
+reviewer independence or training disjointness. No caller-supplied principal
+may bypass the trusted authentication boundary. A real custodian, independent
+reviewer, durable preregistration/withdrawal and atomic execution claim remain
+prerequisites. Existing owner artifact APIs are not a sealed-vault access
+policy. No new public ingress or executor wired; actual PostgreSQL/Storage
+integration and new exact-head CI still required. Tests use synthetic scoped
+artifact readbacks only.
