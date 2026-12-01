@@ -743,11 +743,14 @@ print(json.dumps(payload))
 PY
 )"
 
-  first_response="$(curl -fsS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
+  first_response="$(curl --fail-with-body -sS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
     -b "${COOKIE_JAR}" \
     -H 'Content-Type: application/json' \
     -d "${first_payload}" \
-    "${BASE_URL}/api/chat")"
+    "${BASE_URL}/api/chat")" || {
+    echo "[smoke] first-turn response body: ${first_response:-<empty>}"
+    exit 1
+  }
 
   "${PYTHON_BIN}" - "${first_response}" "${LIVE_MODEL_PROVIDER}" "${LIVE_MODEL_NAME}" "${live_token}" <<'PY'
 import json
@@ -792,7 +795,7 @@ print(json.dumps(payload))
 PY
 )"
 
-  second_response="$(curl -fsS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
+  second_response="$(curl --fail-with-body -sS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
     -b "${COOKIE_JAR}" \
     -H 'Content-Type: application/json' \
     -d "${second_payload}" \
