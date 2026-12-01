@@ -697,3 +697,39 @@ async def test_semantic_ranking_runner_is_diagnostic_only(monkeypatch, fault):
         assert all(outcome.prediction.fallback_used for outcome in result.outcomes)
     else:
         assert all(outcome.prediction is None for outcome in result.outcomes)
+
+
+@pytest.mark.parametrize(
+    "health_override,metadata_override,expected",
+    [
+        ({}, {}, None),
+        ({"status": "degraded"}, {}, "local_encoder_not_ready"),
+        ({"model_loaded": False}, {}, "local_encoder_not_ready"),
+        ({"fallback_mode": True}, {}, "local_encoder_not_ready"),
+        ({}, {"fallback_used": True}, "local_encoder_not_ready"),
+        ({"model_loaded": 1}, {}, "local_encoder_not_ready"),
+        ({}, {"fallback_used": None}, "local_encoder_not_ready"),
+        ({}, {"model_id": "wrong-model"}, "encoder_identity_mismatch"),
+        ({}, {"model_version": "wrong-version"}, "encoder_identity_mismatch"),
+    ],
+)
+def test_live_ranking_encoder_preflight(health_override, metadata_override, expected):
+    from pathlib import Path
+    from runpy import run_path
+
+    script = (
+        Path(__file__).resolve().parents[5]
+        / "scripts/ci/semantic_capability_ranking_live_proof.py"
+    )
+    preflight = run_path(str(script))["encoder_preflight"]
+    health = {"status": "ready", "model_loaded": True, "fallback_mode": False}
+    metadata = {
+        "model_id": "distilbert-base-uncased",
+        "model_version": "current",
+        "fallback_used": False,
+    }
+    health.update(health_override)
+    metadata.update(metadata_override)
+    assert preflight(
+        health, metadata, "distilbert-base-uncased", "current",
+    ) == expected
