@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KIQ-A03G.1 / KCON-211 open-world universal witness (SOURCE_CANDIDATE)
+
+- Existing BeliefEngine categorical closure previously refuted a universal subset from bare disjointness, or bare disjointness from a subset relation, without an existential counterexample. Preserve open-world empty-class semantics: require an observed/derived shared member or negative membership witness for refutation. Add 14 independent positive, negative, missing-witness, transitive and empty-class regressions to the existing belief test owner. No grammar expansion, calibration answer mapping, new authority, provider or policy changes. Existing categorical proof, full quality CI and independent review required; no local execution or semantic qualification claimed. KCON-211 remains open.
+
 ### 2026-11-30: KEXP-A.7R73 rejected prompt experiment (LIVE ACCEPTANCE BLOCKED)
 
 - At `665dc7562f5ca53e21fe1d3592f78b93591929ba`, 18/19 workflows passed; Ollama run 46369633510 job 141683226412 observed qwen2.5:1.5b-instruct-q4_K_M labeling all three calibration cases contradicted (1/3 correct versus prior 2/3). Reject prompt-only experiment `f4bae9aaf76c2c5398e4924faec8cbe545395e90` and its text-specific test; restore prior prompt without changing calibration inventory, parser, policy, research schema, or budget. This rollback is not a semantic competency certification. Require fresh exact-head checks and model qualification evidence.
