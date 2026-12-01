@@ -799,7 +799,10 @@ PY
     -b "${COOKIE_JAR}" \
     -H 'Content-Type: application/json' \
     -d "${second_payload}" \
-    "${BASE_URL}/api/chat")"
+    "${BASE_URL}/api/chat")" || {
+    echo "[smoke] second-turn response body: ${second_response:-<empty>}"
+    exit 1
+  }
 
   "${PYTHON_BIN}" - "${second_response}" "${LIVE_MODEL_PROVIDER}" "${live_token}" <<'PY'
 import json
@@ -814,8 +817,11 @@ assert metadata.get("actual_provider") == expected_provider, metadata
 assert metadata.get("response_source") not in {"emergency", "unavailable"}, metadata
 PY
 
-  transcript_json="$(curl -fsS -b "${COOKIE_JAR}" \
-    "${BASE_URL}/api/conversations/by-session/${live_session}")"
+  transcript_json="$(curl --fail-with-body -sS -b "${COOKIE_JAR}" \
+    "${BASE_URL}/api/conversations/by-session/${live_session}")" || {
+    echo "[smoke] transcript response body: ${transcript_json:-<empty>}"
+    exit 1
+  }
 
   "${PYTHON_BIN}" - "${transcript_json}" "${live_token}" <<'PY'
 import json
