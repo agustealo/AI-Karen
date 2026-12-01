@@ -47,3 +47,46 @@ Scope: `core/memory/`, `core/neuro_recall/`, `core/personalization/`, `core/reas
 | verification requirement  | Independent logic in meta and behavior | Meta recommends; behavior decides; single VerificationRequirement contract |
 | salience                  | Clean boundary; adaptive owns it | Keep |
 | goal snapshot             | GoalSnapshot exists in goals | Export through personalization contracts to cortex |
+
+## KOSA-01B.2A.2C: Core capability ranking evidence (2026-11-30)
+
+**Status: OBSERVED_DIAGNOSTIC; semantic fitness HOLD; no CORTEX activation.**
+Owner: IntelligenceRuntime / MLRuntime / CapabilityPredictor; advisory ranking
+of enabled core ML definitions only. Operational routes, plugins, health and
+authorization remain owned by their existing runtime contracts.
+
+[PR #1455](https://github.com/agustealo/AI-Karen/pull/1455),
+exact candidate head `39e68ab07afa4b706ae815dc14e8230514154a1b`.
+[Training Engine Proof run 46569266225](https://github.com/agustealo/AI-Karen/actions/runs/46569266225),
+job 142376009801 succeeded; artifact 15450195175.
+Observed run ID `17d9fa0f1860433ca3c1fb93622f7836`.
+Dataset `core-capability-ranking-v1`, 16 synthetic curated cases, 13 with
+nonempty relevant sets, 3 ambiguous/out-of-catalog cases. These are not an
+independently reviewed holdout or proof of training disjointness.
+
+- CPU DistilBERT, reported model `distilbert-base-uncased`, version `current`;
+  fixture revision `12040accade4e8a0f71eabdb258fecc2e7e948be`.
+- Registry-format observed artifact SHA-256
+  `85a629bb563460819a19652b7a3d489218b2dc6f6ce64a612fec1b044ca75dab`
+  matched the fixture baseline at start/end; same encoder instance and
+  completion readiness observed. This is not loaded-weight attestation.
+- Coverage 16/16; top-1 8/13 (0.6153846154); recall@3 0.8076923077;
+  MRR 0.7481684982; unavailable rate 0/16; all 3 ambiguity/out-of-catalog
+  cases ranked; mean top-two margin 0.0252236643.
+- Analysis latency p50 609.163346 ms, p95 663.530417 ms on this runner.
+  This is end-to-end analysis time, not isolated incremental ranking cost.
+- Ordinary analysis reported ranking not requested. No authorization,
+  promotion, calibrated confidence or immutable revision was claimed.
+- Observed errors include summary and drafting ranked as safety
+  classification, intent and read-aloud ranked as speech transcription,
+  and timer request ranked as transcription despite being outside the core
+  catalog. Raw similarity is insufficient for routing or abstention.
+
+Next gate: preserve this baseline; evaluate semantic-specific alternatives
+through the existing encoder/model registry, on separately reviewed calibration
+and held-out cases, including negative/ambiguous requests, paraphrases and
+multi-capability cases. Report coverage, selective error, ranking and latency
+without tuning thresholds against this diagnostic and then calling it held-out
+proof. Keep explicit internal demand, default OFF, and RuntimePolicy authority.
+No promotion or production release until independent evidence and applicable
+exact-head acceptance are complete.
