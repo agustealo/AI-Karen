@@ -19,10 +19,12 @@ import os
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
 from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
 from ai_karen_engine.core.runtime.chat_runtime import get_chat_runtime
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
@@ -220,6 +222,26 @@ SEMANTIC_CALIBRATION_CASES = (
     ("conditional_conflict", "If the switch is on, the lamp glows. The switch is on.", "The lamp does not glow.", "contradicted"),
     ("conditional_unknown", "If the switch is on, the lamp glows. The lamp glows.", "The switch is on.", "insufficient_evidence"),
 )
+
+
+@contextmanager
+def _observe_inference_deadline(
+    stage: str, meter: ExecutionBudgetMeter, *, case_id: str | None = None,
+) -> Iterator[None]:
+    """Preserve fixed-stage timing evidence without changing execution budgets."""
+    started = time.perf_counter()
+    try:
+        yield
+    except ExecutionDeadlineExceeded:
+        print(json.dumps({"inference_deadline_diagnostics": {
+            "stage": stage,
+            "case_id": case_id if case_id in {case[0] for case in SEMANTIC_CALIBRATION_CASES} else None,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "model_calls": meter.model_calls,
+            "meter_exhausted": meter.exhausted,
+            "error_type": "ExecutionDeadlineExceeded",
+        }}, sort_keys=True), file=sys.stderr)
+        raise LiveStrategyProofError(f"{stage}:execution_deadline_exceeded") from None
 
 
 def semantic_calibration_inventory_sha256() -> str:
@@ -494,10 +516,13 @@ async def run_pair(
                 raise LiveStrategyProofError("calibration_revision_unverified") from None
             # Use the canonical authorized assessor; only its real call is charged.
             evidence = []
-            proposal = await runtime._assess_premise_candidate(
-                request, decision, plan, meter, candidate, binding,
-                execution_evidence=evidence,
-            )
+            assessor_started = time.perf_counter()
+            with _observe_inference_deadline("semantic_calibration", meter, case_id=case_id):
+                proposal = await runtime._assess_premise_candidate(
+                    request, decision, plan, meter, candidate, binding,
+                    execution_evidence=evidence,
+                )
+            assessor_elapsed_ms = (time.perf_counter() - assessor_started) * 1000.0
             try:
                 after = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
             except Exception:
@@ -552,6 +577,7 @@ async def run_pair(
                 "provider_contract_status": provider_contract_status,
                 "provider_reported_label": provider_reported_label,
                 "model_calls": meter.model_calls,
+                "assessor_elapsed_ms": round(assessor_elapsed_ms, 2),
                 "matches": actual == expected and meter.model_calls == 1,
                 "provider_matches": raw == expected and meter.model_calls == 1,
                 "revision_scope": (
@@ -572,24 +598,30 @@ async def run_pair(
             # Calibration observations never substitute for the existing pair gate.
             continue
         started = time.perf_counter()
-        if action == "respond_direct":
-            text, metadata = await runtime._run_simple(
-                request, decision, plan, meter
-            )
-        elif stream:
-            metadata = {}
-            chunks = [
-                part.content
-                async for part in runtime._run_reasoning_stream(
-                    request, decision, plan, meter, _meta=metadata,
+        stage = (
+            "stream_verification" if stream
+            else "reasoned_response" if action == "verify_then_respond"
+            else "direct_response"
+        )
+        with _observe_inference_deadline(stage, meter):
+            if action == "respond_direct":
+                text, metadata = await runtime._run_simple(
+                    request, decision, plan, meter
                 )
-                if part.type == "content"
-            ]
-            text = "".join(chunks)
-        else:
-            text, metadata = await runtime._run_reasoning_with_model_synthesis(
-                request, decision, plan, meter
-            )
+            elif stream:
+                metadata = {}
+                chunks = [
+                    part.content
+                    async for part in runtime._run_reasoning_stream(
+                        request, decision, plan, meter, _meta=metadata,
+                    )
+                    if part.type == "content"
+                ]
+                text = "".join(chunks)
+            else:
+                text, metadata = await runtime._run_reasoning_with_model_synthesis(
+                    request, decision, plan, meter
+                )
         duration_ms = (time.perf_counter() - started) * 1000.0
 
         try:
@@ -603,12 +635,7 @@ async def run_pair(
                 verification=action == "verify_then_respond",
             )
         except LiveStrategyProofError as exc:
-            # No input text or identifiers enter this fixed stage label.
-            stage = (
-                "stream_verification" if stream
-                else "reasoned_response" if action == "verify_then_respond"
-                else "direct_response"
-            )
+            # No input text or identifiers enter the fixed stage label.
             # Fixed enums and predicates only: distinguish semantic abstention
             # from missing generation provenance without leaking model output.
             assessment = metadata.get("premise_assessment_status")
@@ -747,13 +774,14 @@ def main() -> int:
             "independent_strategy_execution_not_equivalent",
             "semantic_calibration_failed",
             "calibration_revision_unverified",
+            "execution_deadline_exceeded",
         })
         reported = str(exc) if isinstance(exc, LiveStrategyProofError) else ""
         parts = reported.split(":", 1)
         stage = (
             parts[0]
             if len(parts) == 2
-            and parts[0] in {"direct_response", "reasoned_response", "stream_verification"}
+            and parts[0] in {"direct_response", "reasoned_response", "stream_verification", "semantic_calibration"}
             else "unclassified"
         )
         code = parts[-1] if parts[-1] in public_codes else "unclassified"
