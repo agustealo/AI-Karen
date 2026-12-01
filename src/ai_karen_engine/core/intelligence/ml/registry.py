@@ -182,17 +182,23 @@ class MLModelRegistry:
             return False
         if not manifest.artifact_hash:
             return True
-        algorithm = getattr(hashlib, "sha256", None)
-        h = hashlib.new("sha256")
+        return self.compute_artifact_hash(path) == manifest.artifact_hash
+
+    def compute_artifact_hash(self, path: Path) -> str | None:
+        """Observe artifact content using the existing registry hash format.
+
+        A digest is not an assertion of immutable storage or publisher trust.
+        """
+        h = hashlib.sha256()
         if path.is_file():
             with path.open("rb") as f:
                 for chunk in iter(lambda: f.read(8192), b""):
                     h.update(chunk)
-            return h.hexdigest() == manifest.artifact_hash
+            return h.hexdigest()
         if path.is_dir():
             self._hash_directory(path, h)
-            return h.hexdigest() == manifest.artifact_hash
-        return False
+            return h.hexdigest()
+        return None
 
     def _hash_directory(self, directory: Path, hasher: Any) -> None:
         entries = []
