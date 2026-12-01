@@ -222,7 +222,13 @@ class ResponseValidator:
                 return None
             refs.append(identity)
         if payload["label"] != "insufficient_evidence" and not refs:
-            logger.warning("premise_assessment_rejected:missing_required_evidence")
+            # The label has already passed the exact allowlist above.
+            # Preserve the raw categorical choice for diagnosis without
+            # emitting model text, premise content, hashes or unknown values.
+            logger.warning(
+                "premise_assessment_rejected:missing_required_evidence label=%s",
+                payload["label"],
+            )
             return None
         return PremiseAssessmentProposal(
             input_sha256=digest, label=cast(ResearchAssessmentLabel, payload["label"]),
