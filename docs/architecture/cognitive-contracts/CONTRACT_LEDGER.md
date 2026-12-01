@@ -90,3 +90,70 @@ without tuning thresholds against this diagnostic and then calling it held-out
 proof. Keep explicit internal demand, default OFF, and RuntimePolicy authority.
 No promotion or production release until independent evidence and applicable
 exact-head acceptance are complete.
+
+## KOSA-01B.2A.2D: Comparative ranking and selective accuracy (2026-11-30)
+
+**Status: OBSERVED_DIAGNOSTIC; operational routing HOLD.** Both CPU encoder
+jobs and the existing spaCy/sklearn regression job completed successfully in
+[Training Engine Proof 46570437977](https://github.com/agustealo/AI-Karen/actions/runs/46570437977)
+at exact source head `b1a88f3081f2a2016387656e28e7c9bd4007273e`. No model promotion, runtime default change,
+or independent oracle approval. The three provisional partitions contain 16
+cases each; 13/12/12 have relevant sets, respectively. Each encoder executed
+all 48 cases; coverage 100% and unavailable rate 0% across all six reports.
+All 3/4/4 empty-oracle cases received rankings for each encoder.
+
+| Encoder | Partition | Top-1 | Recall@3 | MRR | Mean margin | P50/P95 analysis ms |
+|---|---|---:|---:|---:|---:|---:|
+| DistilBERT | baseline | 8/13 | 0.807692 | 0.748168 | 0.025224 | 444.900 / 465.639 |
+| DistilBERT | calibration | 7/12 | 0.750000 | 0.706944 | 0.021728 | 446.342 / 465.251 |
+| DistilBERT | evaluation | 4/12 | 0.791667 | 0.590278 | 0.019162 | 447.421 / 459.042 |
+| MiniLM | baseline | 7/13 | 1.000000 | 0.756410 | 0.095036 | 221.040 / 229.781 |
+| MiniLM | calibration | 9/12 | 1.000000 | 0.861111 | 0.083534 | 181.646 / 185.893 |
+| MiniLM | evaluation | 8/12 | 1.000000 | 0.805556 | 0.067661 | 182.383 / 194.755 |
+
+Evidence: DistilBERT job 142379957502, artifact 15449637996, observed
+SHA-256 `85a629bb563460819a19652b7a3d489218b2dc6f6ce64a612fec1b044ca75dab`;
+MiniLM job 142379957341, artifact 15450282666, observed SHA-256
+`fdd4fe8a3b820a87c647846109e66fe865f8b74b9e7017f660cccd19ff4dc6bc`.
+Both digests matched the respective provisioned fixture baseline at start/end.
+The comparison uses different hosted runners, not paired latency measurements;
+the default mean pooling baseline and candidate masked mean are intentional
+model-specific configurations. These are content observations, not loaded
+weight attestation or signed benchmark evidence.
+
+### Exploratory single-candidate abstention analysis
+
+Offline analysis of the recorded case-level rankings (no new inference).
+For each encoder separately, enumerate score floors from -1 and observed
+calibration top scores, margin floors from 0 and observed calibration top-two
+margins. Admit only score >= floor AND margin >= floor. Require at least one
+admission and zero incorrect calibration admissions; maximize admitted count,
+breaking ties by larger score floor then larger margin floor. A selection is
+correct only if the oracle contains exactly one relevant ID and the top-ranked
+ID matches it; multi-capability requests and empty oracles require abstention
+for this single-selection experiment. Freeze these thresholds before computing
+the separate evaluation counts; do not fit against evaluation rows. This
+post-hoc exploratory procedure is not a preregistered independent test.
+
+| Encoder | Score floor | Margin floor | Calibration accepted/correct | Evaluation accepted/correct | Evaluation coverage | Accepted error |
+|---|---:|---:|---:|---:|---:|---:|
+| DistilBERT | 0.7946776821613155 | 0.020073317438583094 | 4/4 | 4/2 | 25% | 50% |
+| MiniLM | 0.44519098721490313 | 0.10762518715429248 | 5/5 | 1/1 | 6.25% | 0/1 |
+
+Both rules abstained on all four empty-oracle and the one multi-capability
+evaluation case. MiniLM's single correct evaluation admission was memory
+scoring; DistilBERT's incorrect admissions were drafting and speech synthesis.
+Zero errors on one accepted example cannot establish reliability. Unfiltered
+single-candidate correct counts on evaluation were 4/16 and 7/16 respectively.
+The top-1 relevance metrics above allow partial relevance on multi-capability
+requests and therefore have different denominators and semantics.
+
+Decision: retain MiniLM as a diagnostic shortlist candidate, not a promoted
+model. Keep ranking demand disabled by default and CORTEX consumption blocked.
+Do not encode the exploratory thresholds in runtime policy or retune them on
+this now-observed evaluation partition. Next: executable selective evaluation
+using the existing ranking evidence validation, explicit no-admission semantics,
+case-group-aware independent review, and a new sealed evaluation partition.
+Assess advisory shortlist utility separately from operational single-selection
+accuracy and composed actions. Full exact-head acceptance and independent
+review remain necessary; no production readiness claim.
