@@ -3,7 +3,10 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@copilotkit/react-core/v2", () => ({
-  CopilotChatAssistantMessage: () => <div />,
+  CopilotChatToolCallsView: () => null,
+  CopilotChatAssistantMessage: ({ message, toolCallsView: ToolCallsView }: {
+    message: { id: string }; toolCallsView?: React.ComponentType<{ message: { id: string } }>;
+  }) => ToolCallsView ? <ToolCallsView message={message} /> : <div />,
   CopilotChatUserMessage: () => null,
 }));
 
