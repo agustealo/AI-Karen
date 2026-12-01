@@ -55,13 +55,15 @@ class MainExtension(ExtensionBase):
         # Process-local proof of the exact Vault bundle authorized at start.
         # Retain no plaintext credentials or unkeyed credential hashes.
         self._activation_digest_key = secrets.token_bytes(32)
-        self._started: dict[tuple[str, str, int], bytes] = {}
+        # Each proof has a unique generation even for identical credentials.
+        self._started: dict[tuple[str, str, int], tuple[object, bytes]] = {}
+        self._starting: dict[tuple[str, str, int], object] = {}
 
     def bind_host_services(
         self, *, secret_resolver: HostSecretResolver, http_client: httpx.AsyncClient,
     ) -> None:
         """Called by the future host Gateway, not by API routes or user prompts."""
-        if self._started:
+        if self._started or self._starting:
             raise RuntimeError("Cannot replace transport services while active")
         if not callable(secret_resolver) or not callable(getattr(http_client, "post", None)):
             raise TypeError("Validated host secret resolver and HTTP client are required")
@@ -70,9 +72,11 @@ class MainExtension(ExtensionBase):
 
     async def initialize(self) -> None:
         """Extension installed; no automatic credential lookup or provider call."""
+        self._starting.clear()
         self._started.clear()
 
     async def shutdown(self) -> None:
+        self._starting.clear()
         self._started.clear()
 
     async def execute_hook(
@@ -126,9 +130,8 @@ class MainExtension(ExtensionBase):
         # was awaited. A changed bundle never inherits an older activation.
         current = self._started.get(key)
         if (
-            current is None
-            or not hmac.compare_digest(current, expected)
-            or not hmac.compare_digest(expected, self._credential_digest(connection, bundle))
+            current is not expected
+            or not hmac.compare_digest(expected[1], self._credential_digest(connection, bundle))
         ):
             raise PermissionError("Telegram activation credentials changed or revoked")
         return bundle
@@ -148,45 +151,62 @@ class MainExtension(ExtensionBase):
     async def start(self, *, connection: ChannelConnection) -> None:
         if not connection.enabled or self._http_client is None:
             raise PermissionError("Host must provision an enabled connection and network client")
-        bundle = await self._resolve_secrets(connection)
-        _, token = bundle
         key = self._activation_key(connection)
-        digest = self._credential_digest(connection, bundle)
+        if key in self._starting:
+            raise PermissionError("Telegram activation already in progress")
+        attempt = object()
         existing = self._started.get(key)
-        if existing is not None and not hmac.compare_digest(existing, digest):
-            raise PermissionError("Telegram activation credentials changed or revoked")
-        # Host authorization is not a claim that Telegram recognizes this bot.
-        # Probe read-only identity before the channel activation CAS may commit.
-        # The host-owned client enforces the configured network timeout and TLS.
-        probe = getattr(self._http_client, "get", None)
-        if not callable(probe):
-            raise PermissionError("Telegram provider identity check unavailable")
+        self._starting[key] = attempt
         try:
-            response = await probe(f"{_TELEGRAM_API_BASE}/bot{token}/getMe")
-            if response.status_code != 200:
-                raise PermissionError("Telegram provider identity check failed")
-            data = response.json()
-            identity = data.get("result") if isinstance(data, dict) else None
+            bundle = await self._resolve_secrets(connection)
+            if self._starting.get(key) is not attempt:
+                raise PermissionError("Telegram activation revoked during startup")
+            _, token = bundle
+            digest = self._credential_digest(connection, bundle)
+            if existing is not None and not hmac.compare_digest(existing[1], digest):
+                raise PermissionError("Telegram activation credentials changed or revoked")
+            # Probe read-only identity before the host activation CAS may commit.
+            probe = getattr(self._http_client, "get", None)
+            if not callable(probe):
+                raise PermissionError("Telegram provider identity check unavailable")
+            try:
+                response = await probe(f"{_TELEGRAM_API_BASE}/bot{token}/getMe")
+                if response.status_code != 200:
+                    raise PermissionError("Telegram provider identity check failed")
+                data = response.json()
+                identity = data.get("result") if isinstance(data, dict) else None
+                if (
+                    not isinstance(data, dict)
+                    or data.get("ok") is not True
+                    or not isinstance(identity, dict)
+                    or type(identity.get("id")) is not int
+                    or not 0 < identity["id"] < 2**63
+                    or identity.get("is_bot") is not True
+                ):
+                    raise PermissionError("Telegram provider identity check failed")
+            except Exception:
+                # Never leak token-bearing URLs or native response bodies.
+                raise PermissionError("Telegram provider identity check failed") from None
             if (
-                data.get("ok") is not True
-                or not isinstance(identity, dict)
-                or type(identity.get("id")) is not int
-                or identity["id"] <= 0
-                or identity.get("is_bot") is not True
+                self._starting.get(key) is not attempt
+                or self._started.get(key) is not existing
             ):
-                raise PermissionError("Telegram provider identity check failed")
-        except Exception:
-            # Never leak bot tokens, native request URLs or provider body text.
-            raise PermissionError("Telegram provider identity check failed") from None
-        existing = self._started.get(key)
-        if existing is not None and not hmac.compare_digest(existing, digest):
-            raise PermissionError("Telegram activation credentials changed or revoked")
-        self._started[key] = digest
+                raise PermissionError("Telegram activation revoked during startup")
+            self._started[key] = (attempt, digest)
+        finally:
+            # Do not remove a newer attempt after stop/start on the same key.
+            if self._starting.get(key) is attempt:
+                self._starting.pop(key)
 
     async def stop(self, *, connection: ChannelConnection) -> None:
+        scope = connection.tenant_id, connection.connection_id
+        self._starting = {
+            key: attempt for key, attempt in self._starting.items()
+            if key[:2] != scope
+        }
         self._started = {
-            key: digest for key, digest in self._started.items()
-            if key[:2] != (connection.tenant_id, connection.connection_id)
+            key: proof for key, proof in self._started.items()
+            if key[:2] != scope
         }
 
     async def health(self, *, connection: ChannelConnection) -> Mapping[str, Any]:
