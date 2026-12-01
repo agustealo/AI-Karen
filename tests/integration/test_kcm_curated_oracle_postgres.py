@@ -40,6 +40,8 @@ from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
 from ai_karen_engine.core.runtime.outcome.contracts import (
     SEMANTIC_CUSTODY_PROPOSAL_SCHEMA, semantic_custody_proposal_id,
     SEMANTIC_CUSTODY_REVIEW_SCHEMA, semantic_custody_review_id,
+    SEMANTIC_EVALUATION_RESERVATION_SCHEMA, semantic_evaluation_reservation_id,
+    semantic_custody_payload_sha256,
 )
 from ai_karen_engine.core.runtime.outcome.store import (
     OutcomeStoreError, PostgresOutcomeStore,
@@ -463,6 +465,42 @@ async def test_real_postgres_exact_oracle_reviewer_receipt_rls_and_replay(tmp_pa
                 await store.save_unique_outcome_async({
                     **confirmation, "metadata": metadata,
                 })
+        reservation_id = semantic_evaluation_reservation_id(proposal_id)
+        reservation = {
+            "outcome_id": reservation_id, "tenant_id": tenant_a, "user_id": subject_a,
+            "source": "intelligence.ml", "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "metadata": {
+                "schema_version": SEMANTIC_EVALUATION_RESERVATION_SCHEMA,
+                "proposal_outcome_id": proposal_id,
+                "proposal_sha256": semantic_custody_payload_sha256(proposal),
+                "confirmation_outcome_id": confirmation_id,
+                "confirmation_sha256": semantic_custody_payload_sha256(confirmation),
+                "holdout_sha256": "b" * 64,
+                "plan_sha256": "c" * 64,
+                "source_snapshot_sha256": "e" * 64,
+                "reviewer_user_id": semantic_reviewer,
+                "evaluator_user_id": reviewer_a,
+            },
+        }
+        with pytest.raises(OutcomeStoreError):
+            await store.save_outcome_async(reservation)
+        with pytest.raises(OutcomeStoreError):
+            await store.save_unique_outcome_async({
+                **reservation, "metadata": {
+                    **reservation["metadata"], "confirmation_sha256": "f" * 64,
+                },
+            })
+        results = await asyncio.gather(
+            store.save_unique_outcome_async(reservation),
+            store.save_unique_outcome_async(reservation),
+            return_exceptions=True,
+        )
+        assert sum(result is None for result in results) == 1
+        assert sum(isinstance(result, OutcomeStoreError) for result in results) == 1
+        assert await asyncio.to_thread(
+            store.list_scoped_outcomes_by_ids,
+            tenant_a, user_id=subject_a, source="intelligence.ml", outcome_ids=[reservation_id],
+        ) == [reservation]
         withdrawal = {
             **confirmation,
             "outcome_id": semantic_withdrawal_id,
@@ -472,13 +510,15 @@ async def test_real_postgres_exact_oracle_reviewer_receipt_rls_and_replay(tmp_pa
         await store.save_unique_outcome_async(withdrawal)
         with pytest.raises(OutcomeStoreError):
             await store.save_unique_outcome_async(withdrawal)
-        ids = [proposal_id, confirmation_id, semantic_withdrawal_id]
+        with pytest.raises(OutcomeStoreError, match="withdrawn"):
+            await store.save_unique_outcome_async(reservation)
+        ids = [proposal_id, confirmation_id, semantic_withdrawal_id, reservation_id]
         persisted = await asyncio.to_thread(
             store.list_scoped_outcomes_by_ids,
             tenant_a, user_id=subject_a, source="intelligence.ml", outcome_ids=ids,
         )
         assert {row["outcome_id"]: row for row in persisted} == {
-            row["outcome_id"]: row for row in (proposal, confirmation, withdrawal)
+            row["outcome_id"]: row for row in (proposal, confirmation, withdrawal, reservation)
         }
         for tenant, user in ((tenant_a, reviewer_a), (tenant_b, subject_b)):
             assert await asyncio.to_thread(

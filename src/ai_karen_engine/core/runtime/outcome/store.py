@@ -17,6 +17,9 @@ from ai_karen_engine.core.runtime.outcome.contracts import (
     SEMANTIC_CUSTODY_PROPOSAL_SCHEMA,
     SEMANTIC_CUSTODY_REVIEW_SCHEMA,
     semantic_custody_review_id,
+    SEMANTIC_EVALUATION_RESERVATION_SCHEMA,
+    semantic_evaluation_reservation_id,
+    semantic_custody_payload_sha256,
     semantic_custody_proposal_id,
 )
 
@@ -799,6 +802,142 @@ class PostgresOutcomeStore(OutcomeStore):
             raise OutcomeStoreError("Invalid semantic custody review identity or time") from exc
 
     @staticmethod
+    def _validate_semantic_evaluation_reservation(
+        payload: dict[str, Any], metadata: dict[str, Any],
+    ) -> None:
+        required = {
+            "schema_version", "proposal_outcome_id", "proposal_sha256",
+            "confirmation_outcome_id", "confirmation_sha256", "holdout_sha256",
+            "plan_sha256", "source_snapshot_sha256", "reviewer_user_id", "evaluator_user_id",
+        }
+        if (
+            set(metadata) != required
+            or metadata.get("schema_version") != SEMANTIC_EVALUATION_RESERVATION_SCHEMA
+            or any(
+                not isinstance(metadata.get(key), str)
+                or re.fullmatch(r"[0-9a-f]{64}", metadata[key]) is None
+                for key in ("confirmation_sha256", "plan_sha256", "source_snapshot_sha256")
+            )
+            or payload.get("outcome_id") != semantic_evaluation_reservation_id(
+                metadata.get("proposal_outcome_id", ""),
+            )
+        ):
+            raise OutcomeStoreError("Malformed semantic evaluation reservation")
+        # Reuse the exact identity, actor and chronology checks of review events.
+        review = {
+            key: metadata[key] for key in (
+                "proposal_outcome_id", "proposal_sha256", "reviewer_user_id",
+                "evaluator_user_id", "holdout_sha256", "confirmation_outcome_id",
+            )
+        }
+        review.update(schema_version=SEMANTIC_CUSTODY_REVIEW_SCHEMA, phase="confirmed")
+        PostgresOutcomeStore._validate_semantic_custody_review(
+            {**payload, "outcome_id": metadata["confirmation_outcome_id"], "metadata": review},
+            review,
+        )
+
+    @staticmethod
+    def _semantic_custody_schema(payload: dict[str, Any]) -> str | None:
+        metadata = payload.get("metadata")
+        schema = metadata.get("schema_version") if isinstance(metadata, dict) else None
+        return schema if schema in (
+            SEMANTIC_CUSTODY_PROPOSAL_SCHEMA, SEMANTIC_CUSTODY_REVIEW_SCHEMA,
+            SEMANTIC_EVALUATION_RESERVATION_SCHEMA,
+        ) else None
+
+    @staticmethod
+    async def _fence_semantic_custody_append(session: Any, payload: dict[str, Any]) -> None:
+        """Serialize review/withdrawal/reservation on the existing proposal row.
+
+        A new statement after acquiring the row lock must see the last
+        committed events. Deny other isolation levels instead of trusting
+        an earlier repeatable-read snapshot. No external I/O under the lock.
+        """
+        schema = PostgresOutcomeStore._semantic_custody_schema(payload)
+        if schema not in (SEMANTIC_CUSTODY_REVIEW_SCHEMA, SEMANTIC_EVALUATION_RESERVATION_SCHEMA):
+            return
+        metadata = payload["metadata"]
+        proposal_id = metadata["proposal_outcome_id"]
+        confirmation_id = semantic_custody_review_id(proposal_id, "confirmed")
+        withdrawal_id = semantic_custody_review_id(proposal_id, "withdrawn")
+        reservation_id = semantic_evaluation_reservation_id(proposal_id)
+        scope = {"tenant": payload["tenant_id"], "owner": payload["user_id"]}
+        isolation = await session.execute(text("SHOW transaction_isolation"))
+        if isolation.scalar_one() != "read committed":
+            raise OutcomeStoreError("Semantic custody requires read committed transaction")
+        locked = await session.execute(text("""
+            SELECT payload FROM public.outcome_records
+            WHERE tenant_id=CAST(:tenant AS uuid) AND user_id=CAST(:owner AS uuid)
+              AND source='intelligence.ml' AND outcome_id=:proposal
+            FOR UPDATE
+        """), {**scope, "proposal": proposal_id})
+        if locked.scalar_one_or_none() is None:
+            raise OutcomeStoreError("Semantic custody proposal unavailable under lock")
+        result = await session.execute(text("""
+            SELECT outcome_id, payload FROM public.outcome_records
+            WHERE tenant_id=CAST(:tenant AS uuid) AND user_id=CAST(:owner AS uuid)
+              AND source='intelligence.ml'
+              AND outcome_id=ANY(CAST(:ids AS text[]))
+        """), {**scope, "ids": [proposal_id, confirmation_id, withdrawal_id, reservation_id]})
+        rows = {}
+        for row in result.mappings().all():
+            event = PostgresOutcomeStore._payload_from_row(row["payload"])
+            PostgresOutcomeStore._validated_identity(event)
+            if (
+                event["outcome_id"] != row["outcome_id"]
+                or event["tenant_id"] != scope["tenant"] or event["user_id"] != scope["owner"]
+                or event["source"] != "intelligence.ml"
+            ):
+                raise OutcomeStoreError("Semantic custody ledger scope mismatch")
+            rows[event["outcome_id"]] = event
+        proposal = rows.get(proposal_id)
+        if (
+            proposal is None
+            or PostgresOutcomeStore._semantic_custody_schema(proposal) != SEMANTIC_CUSTODY_PROPOSAL_SCHEMA
+            or semantic_custody_payload_sha256(proposal) != metadata["proposal_sha256"]
+            or proposal["metadata"]["evaluator_user_id"] != metadata["evaluator_user_id"]
+            or proposal["metadata"]["holdout_sha256"] != metadata["holdout_sha256"]
+            or datetime.fromisoformat(payload["recorded_at"]) < datetime.fromisoformat(proposal["recorded_at"])
+        ):
+            raise OutcomeStoreError("Semantic custody proposal changed")
+        if withdrawal_id in rows:
+            raise OutcomeStoreError("Semantic custody review withdrawn")
+        confirmation = rows.get(confirmation_id)
+        if schema == SEMANTIC_CUSTODY_REVIEW_SCHEMA and metadata["phase"] == "confirmed":
+            if confirmation is not None or reservation_id in rows:
+                raise OutcomeStoreError("Semantic custody confirmation already exists")
+            return
+        if (
+            confirmation is None
+            or PostgresOutcomeStore._semantic_custody_schema(confirmation) != SEMANTIC_CUSTODY_REVIEW_SCHEMA
+            or confirmation["metadata"]["phase"] != "confirmed"
+            or any(confirmation["metadata"][key] != metadata[key] for key in (
+                "proposal_outcome_id", "proposal_sha256", "reviewer_user_id",
+                "evaluator_user_id", "holdout_sha256", "confirmation_outcome_id",
+            ))
+            or not datetime.fromisoformat(proposal["recorded_at"])
+                <= datetime.fromisoformat(confirmation["recorded_at"])
+                <= datetime.fromisoformat(payload["recorded_at"])
+        ):
+            raise OutcomeStoreError("Semantic custody confirmation changed or absent")
+        if schema == SEMANTIC_CUSTODY_REVIEW_SCHEMA:
+            # A withdrawal remains possible after a reservation. It is not
+            # a cancellation of a provider call; no executor exists here.
+            return
+        if (
+            reservation_id in rows
+            or semantic_custody_payload_sha256(confirmation) != metadata["confirmation_sha256"]
+            or proposal["metadata"]["plan_sha256"] != metadata["plan_sha256"]
+            or proposal["metadata"]["source_snapshot_sha256"] != metadata["source_snapshot_sha256"]
+        ):
+            raise OutcomeStoreError("Semantic evaluation reservation replay or commitment mismatch")
+        from ai_karen_engine.config.learning import get_learning_settings
+        age = get_learning_settings().kcm_benchmark_max_evidence_age_seconds
+        elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(confirmation["recorded_at"])).total_seconds()
+        if not 0 <= elapsed < age:
+            raise OutcomeStoreError("Semantic custody review expired")
+
+    @staticmethod
     def _validated_identity(payload: dict[str, Any]) -> tuple[str, str]:
         tenant_id = PostgresOutcomeStore._require_tenant(payload.get("tenant_id"))
         source = str(payload.get("source") or "").strip()
@@ -806,10 +945,27 @@ class PostgresOutcomeStore(OutcomeStore):
             "runtime.execution", "user.feedback", "intelligence.ml",
         }:
             raise OutcomeStoreError(f"Unsupported outcome source: {source or 'missing'}")
+        # Reserved identifiers cannot be minted through generic outcome shapes.
+        identifier = payload.get("outcome_id")
+        schema = PostgresOutcomeStore._semantic_custody_schema(payload)
+        prefixes = (
+            ("semantic_custody_proposal_", SEMANTIC_CUSTODY_PROPOSAL_SCHEMA),
+            ("semantic_custody_review_", SEMANTIC_CUSTODY_REVIEW_SCHEMA),
+            ("semantic_evaluation_reservation_", SEMANTIC_EVALUATION_RESERVATION_SCHEMA),
+        )
+        if isinstance(identifier, str) and any(
+            identifier.startswith(prefix) and schema != expected for prefix, expected in prefixes
+        ):
+            raise OutcomeStoreError("Reserved semantic outcome identity")
+        if schema is not None and source != "intelligence.ml":
+            raise OutcomeStoreError("Semantic custody requires governed ML source")
         if PostgresOutcomeStore._is_specialist_participation(payload):
             PostgresOutcomeStore._validate_specialist_participation(payload)
         if source == "intelligence.ml":
             metadata = payload.get("metadata")
+            if schema == SEMANTIC_EVALUATION_RESERVATION_SCHEMA:
+                PostgresOutcomeStore._validate_semantic_evaluation_reservation(payload, metadata)
+                return tenant_id, source
             if (
                 isinstance(metadata, dict)
                 and metadata.get("schema_version") == SEMANTIC_CUSTODY_REVIEW_SCHEMA
@@ -902,6 +1058,8 @@ class PostgresOutcomeStore(OutcomeStore):
         tenant_id, source = self._validated_identity(payload)
         if self._is_specialist_participation(payload):
             raise OutcomeStoreError("Specialist participation requires strict append")
+        if self._semantic_custody_schema(payload) is not None:
+            raise OutcomeStoreError("Semantic custody requires strict append")
         try:
             with transaction_scope(tenant_id) as session:
                 session.execute(
@@ -986,6 +1144,7 @@ class PostgresOutcomeStore(OutcomeStore):
         transaction, and duplicate deterministic receipt IDs fail closed.
         """
         tenant, source = PostgresOutcomeStore._validated_identity(payload)
+        await PostgresOutcomeStore._fence_semantic_custody_append(session, payload)
         result = await session.execute(
             PostgresOutcomeStore._insert_statement(),
             PostgresOutcomeStore._insert_params(
@@ -1262,6 +1421,8 @@ class PostgresOutcomeStore(OutcomeStore):
         tenant_id, source = self._validated_identity(payload)
         if self._is_specialist_participation(payload):
             raise OutcomeStoreError("Specialist participation requires strict append")
+        if self._semantic_custody_schema(payload) is not None:
+            raise OutcomeStoreError("Semantic custody requires strict append")
         try:
             async with async_transaction_scope(tenant_id) as session:
                 await session.execute(

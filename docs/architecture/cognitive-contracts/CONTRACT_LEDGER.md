@@ -364,3 +364,37 @@ distinct actor identifiers, duplicate rejection, forged metadata denial,
 cross-tenant RLS, wrong-user lookup isolation and numeric evidence isolation.
 This uses synthetic acknowledgment metadata, not independent human review
 or actual Storage custody. Fresh execution is pending.
+
+
+## KOSA-01B.2A.2D.4H: Atomic ledger reservation (non-authorizing)
+
+Previous exact head 2d4614caf021d556f4fc7c083b94d1380a824eef passed
+Training Engine Proof 46578795626 and Cognitive Review PostgreSQL Proof
+46578795613. Shared reasoning Cognitive Proof remains blocked on this branch.
+No independent human review or live Storage evidence follows.
+
+Reuse canonical async_transaction_scope and strict append_in_transaction.
+Semantic confirmation, withdrawal and reservation now serialize on the existing
+scoped proposal row (FOR UPDATE, read committed only); re-read exact rows
+after lock acquisition, validate proposal/confirmation digests and actor/
+plan/source commitments, deny withdrawal-before-reservation and duplicate
+reservation. Reject generic non-strict saves and reserved-ID spoofing.
+Reuse the existing benchmark evidence age setting for confirmation freshness
+at reservation. A withdrawal after reservation remains restrictive; no
+provider cancellation or runtime lease is implied.
+
+Internal reserve_evaluation re-inspects live owner sources and the exact
+review pair, then appends one deterministic semantic_evaluation_reservation_v1
+record via PostgreSQL and verifies scoped read-back. It cannot use the
+in-memory store. The record is historical, not a capability token; all
+independent admission, runtime authorization and promotion flags remain false.
+No new migration/store, public endpoint or holdout inference. Source access
+and actor session revocation are not in the same transaction; actual reviewer
+independence, auth composition, controlled access, execution lease/terminal
+recovery and integration proof remain required. DB-direct writes by privileged
+actors are outside this application fence. A committed reservation is spent
+even after a lost response; no retry may silently create a second one.
+
+Existing disposable PostgreSQL test adds concurrent duplicate reservation,
+strict-path/commitment denial, withdrawal after reservation and replay
+denial, exact read-back and RLS isolation. Pending exact-head execution.

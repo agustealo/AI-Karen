@@ -255,3 +255,22 @@ def semantic_custody_review_id(proposal_id: str, phase: str) -> str:
         json.dumps([SEMANTIC_CUSTODY_REVIEW_SCHEMA, proposal_id, phase],
                    separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+SEMANTIC_EVALUATION_RESERVATION_SCHEMA = "semantic_evaluation_reservation_v1"
+
+
+def semantic_evaluation_reservation_id(proposal_id: str) -> str:
+    """One immutable reservation per exact scoped proposal, not a runtime lease."""
+    return "semantic_evaluation_reservation_" + hashlib.sha256(
+        json.dumps([SEMANTIC_EVALUATION_RESERVATION_SCHEMA, proposal_id],
+                   separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def semantic_custody_payload_sha256(payload: dict[str, Any]) -> str:
+    """Bind the exact redacted ledger payload, including its original clock."""
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")).hexdigest()

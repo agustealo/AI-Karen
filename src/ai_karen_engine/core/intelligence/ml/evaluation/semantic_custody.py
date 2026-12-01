@@ -22,6 +22,7 @@ from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     SemanticCorpusArtifactRef,
     SemanticCustodyProposal,
     SemanticCustodyReviewObservation,
+    SemanticEvaluationReservation,
     diagnostic_sha256,
     SemanticCustodyObservation,
     SemanticQualificationPlan,
@@ -35,6 +36,9 @@ from ai_karen_engine.core.runtime.outcome.contracts import (
     SEMANTIC_CUSTODY_PROPOSAL_SCHEMA,
     SEMANTIC_CUSTODY_REVIEW_SCHEMA,
     semantic_custody_review_id,
+    SEMANTIC_EVALUATION_RESERVATION_SCHEMA,
+    semantic_evaluation_reservation_id,
+    semantic_custody_payload_sha256,
     semantic_custody_proposal_id,
 )
 from ai_karen_engine.core.runtime.outcome.store import (
@@ -570,3 +574,79 @@ class GovernedSemanticCustodyReview:
             raise OutcomeStoreError("Semantic review withdrawal read-back mismatch")
         # A restrictive event remains committed even if a session expires.
         return withdrawal_id
+
+
+    async def reserve_evaluation(
+        self, *, custodian: AuthenticatedPrincipal, evaluator: AuthenticatedPrincipal,
+        reviewer: AuthenticatedPrincipal, plan: SemanticQualificationPlan,
+        frozen: SemanticCalibrationFreeze, expected_plan_sha256: str,
+        development_artifacts: tuple[SemanticCorpusArtifactRef, ...],
+        holdout_artifacts: tuple[SemanticCorpusArtifactRef, ...],
+    ) -> SemanticEvaluationReservation:
+        """Spend one ledger reservation after fresh acknowledgment inspection.
+
+        Only the PostgreSQL store can enforce the transaction fence. This
+        method deliberately does NOT expose cases, invoke an encoder or
+        authorize inference. A lost response cannot unspend the reservation.
+        """
+        if not isinstance(self._ledger, PostgresOutcomeStore):
+            raise OutcomeStoreError("Semantic reservation requires canonical PostgreSQL store")
+        identities = self._actors(custodian, evaluator, reviewer)
+        tenant, owner = identities[0][:2]
+
+        def fence() -> None:
+            if self._actors(custodian, evaluator, reviewer) != identities:
+                raise PermissionError("Semantic reservation actor authority changed")
+            if plan.sha256() != expected_plan_sha256 or frozen.sha256() != plan.calibration_freeze_sha256:
+                raise ValueError("Semantic reservation commitment changed")
+
+        reviewed = await self.inspect_review(
+            custodian=custodian, evaluator=evaluator, reviewer=reviewer, plan=plan,
+            frozen=frozen, expected_plan_sha256=expected_plan_sha256,
+            development_artifacts=development_artifacts, holdout_artifacts=holdout_artifacts,
+        )
+        fence()
+        if reviewed is None:
+            raise OutcomeStoreError("Current semantic review acknowledgment required")
+        proposal_id = reviewed.proposal_outcome_id
+        confirmation_id = reviewed.confirmation_outcome_id
+        withdrawal_id = semantic_custody_review_id(proposal_id, "withdrawn")
+        reservation_id = semantic_evaluation_reservation_id(proposal_id)
+        ids = [proposal_id, confirmation_id, withdrawal_id, reservation_id]
+        rows = await self._read(tenant, owner, ids)
+        fence()
+        if set(rows) != {proposal_id, confirmation_id}:
+            raise OutcomeStoreError("Semantic reservation unavailable or already spent")
+        proposal, confirmation = rows[proposal_id], rows[confirmation_id]
+        if (
+            semantic_custody_payload_sha256(proposal) != reviewed.proposal_sha256
+            or confirmation["recorded_at"] != reviewed.reviewed_at
+            or not self._confirmation_matches(proposal, confirmation, identities[2][1])
+        ):
+            raise OutcomeStoreError("Semantic reservation review changed")
+        recorded = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "outcome_id": reservation_id, "tenant_id": tenant, "user_id": owner,
+            "source": "intelligence.ml", "recorded_at": recorded,
+            "metadata": {
+                "schema_version": SEMANTIC_EVALUATION_RESERVATION_SCHEMA,
+                "proposal_outcome_id": proposal_id,
+                "proposal_sha256": reviewed.proposal_sha256,
+                "confirmation_outcome_id": confirmation_id,
+                "confirmation_sha256": semantic_custody_payload_sha256(confirmation),
+                "holdout_sha256": plan.holdout_sha256,
+                "plan_sha256": expected_plan_sha256,
+                "source_snapshot_sha256": proposal["metadata"]["source_snapshot_sha256"],
+                "reviewer_user_id": identities[2][1],
+                "evaluator_user_id": identities[1][1],
+            },
+        }
+        await self._ledger.save_unique_outcome_async(payload)
+        fence()
+        latest = await self._read(tenant, owner, ids)
+        fence()
+        if latest != {**rows, reservation_id: payload}:
+            raise OutcomeStoreError("Semantic reservation read-back changed or withdrawn")
+        return SemanticEvaluationReservation(
+            reservation_id, proposal_id, confirmation_id, expected_plan_sha256, recorded,
+        )

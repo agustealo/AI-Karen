@@ -456,3 +456,17 @@ class SemanticCustodyReviewObservation:
     pre_exposure_verified: bool = field(default=False, init=False)
     runtime_authorized: bool = field(default=False, init=False)
     promotion_eligible: bool = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticEvaluationReservation:
+    """Historical single-use ledger reservation, deliberately not a lease."""
+
+    outcome_id: str
+    proposal_outcome_id: str
+    confirmation_outcome_id: str
+    plan_sha256: str
+    recorded_at: str
+    independent_evaluation_admitted: bool = field(default=False, init=False)
+    runtime_authorized: bool = field(default=False, init=False)
+    promotion_eligible: bool = field(default=False, init=False)
