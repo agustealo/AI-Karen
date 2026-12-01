@@ -1,0 +1,65 @@
+name: KUX Feedback PostgreSQL Proof
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "supabase/migrations/*response_feedback.sql"
+      - "src/ai_karen_engine/persistence/repositories/response_feedback_repository.py"
+      - "tests/integration/test_response_feedback_postgres.py"
+      - "tests/core/runtime/test_response_feedback*.py"
+      - "tests/api_routes/test_response_feedback_mutation_route.py"
+      - "src/ai_karen_engine/api_routes/chat/runtime.py"
+      - "src/ai_karen_engine/config/runtime.py"
+      - "src/ai_karen_engine/core/runtime/response_feedback*.py"
+      - "src/ai_karen_engine/core/runtime/chat_runtime_contract.py"
+      - "src/ai_karen_engine/core/runtime/policy/runtime_policy.py"
+      - "src/ai_karen_engine/auth/rbac_middleware.py"
+      - "config_assets/permissions.json"
+      - ".github/workflows/kux-feedback-postgres-proof.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  feedback-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONPATH: src
+      KAREN_TEST_FEEDBACK_POSTGRES: "1"
+      KAREN_TEST_DISPOSABLE_DATABASE: "1"
+      KAREN_TEST_FEEDBACK_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/karen_response_feedback_test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify checked-out revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Start canonical disposable PostgreSQL container
+        env:
+          KAREN_CI_DOCKERHUB_USERNAME: ${{ secrets.KAREN_CI_DOCKERHUB_USERNAME }}
+          KAREN_CI_DOCKERHUB_TOKEN: ${{ secrets.KAREN_CI_DOCKERHUB_TOKEN }}
+          KAREN_CI_POSTGRES_IMAGE: ${{ vars.KAREN_CI_POSTGRES_IMAGE || 'pgvector/pgvector:pg16' }}
+        run: bash scripts/ci/start-postgres-container.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements/ci/*.txt
+      - run: python -m pip install --disable-pip-version-check -r requirements/ci/chat.txt
+      - name: Create fresh feedback test database
+        run: |
+          python - <<'PY'
+          import asyncio
+          import asyncpg
+
+          async def prepare():
+              conn = await asyncpg.connect("postgresql://postgres:postgres@127.0.0.1:5432/ai_karen")
+              try:
+                  await conn.execute("CREATE DATABASE karen_response_feedback_test")
+              finally:
+                  await conn.close()
+
+          asyncio.run(prepare())
+          PY
+      - name: Execute feedback contract and live schema tests
+        run: |
+          pytest tests/core/runtime/test_response_feedback_contract.py tests/core/runtime/test_response_feedback_repository.py tests/core/runtime/test_response_feedback_mutation.py tests/api_routes/test_response_feedback_mutation_route.py -q
+          pytest tests/integration/test_response_feedback_postgres.py -q -rs

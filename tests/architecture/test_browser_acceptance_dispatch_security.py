@@ -142,7 +142,7 @@ def test_copilotkit_main_only_browser_dispatch_is_exact_revision_attested() -> N
     job = workflow.split("  authenticated-copilotkit-protocol:", 1)[1].split(
         "\n  docker-provenance-before:", 1
     )[0]
-    assert "if: (inputs.scenario == 'copilotkit-protocol' || inputs.scenario == 'copilotkit-native' || inputs.scenario == 'copilotkit-native-stop' || inputs.scenario == 'copilotkit-consumer' || inputs.scenario == 'copilotkit-context' || inputs.scenario == 'copilotkit-failure' || inputs.scenario == 'copilotkit-persona') && github.ref == 'refs/heads/main'" in job
+    assert "if: (inputs.scenario == 'copilotkit-protocol' || inputs.scenario == 'copilotkit-native' || inputs.scenario == 'copilotkit-native-stop' || inputs.scenario == 'copilotkit-consumer' || inputs.scenario == 'copilotkit-context' || inputs.scenario == 'copilotkit-failure' || inputs.scenario == 'copilotkit-persona' || inputs.scenario == 'copilotkit-feedback') && github.ref == 'refs/heads/main'" in job
     assert "environment: karen-sanitized-browser-acceptance" in job
     assert "ref: ${{ inputs.target_sha }}" in job
     assert "persist-credentials: false" in job
@@ -799,3 +799,57 @@ def test_ordinary_specialist_has_distinct_report_identity() -> None:
     assert "await expectFreshSpecialistIsolation(page, target, id!" in source
     assert "Authorization probes must not start inference" in source
     assert "Foreign principal must not read the actual fresh run or conversation" in source
+
+
+def test_feedback_browser_dispatch_is_preview_only_and_explicit() -> None:
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    job = workflow.split("  authenticated-copilotkit-protocol:", 1)[1].split(
+        "\n  docker-provenance-before:", 1
+    )[0]
+    assert "          - copilotkit-feedback" in workflow
+    assert "|| inputs.scenario == 'copilotkit-feedback') && github.ref == 'refs/heads/main'" in job
+    assert "environment: karen-sanitized-browser-acceptance" in job
+    assert 'test "$TARGET_SHA" = "$GITHUB_SHA"' in job
+    assert job.count("python ../../../scripts/ci/verify_vercel_deployment.py") == 2
+    assert job.count("python ../../../scripts/ci/verify_deployment_revision.py") == 2
+    assert 'test "$KAREN_FEEDBACK_CONVERSATION_ID" != "$KAREN_HISTORY_CONVERSATION_ID"' in job
+    assert 'test "$KAREN_FEEDBACK_CONVERSATION_ID" != "$KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID"' in job
+    condition = "        if: inputs.scenario == 'copilotkit-feedback'"
+    assert job.count(condition) == 1
+    at = job.index(condition)
+    start = job.rfind("      - name: ", 0, at)
+    end = job.find("\n      - name:", at)
+    assert start >= 0 and end > at
+    step = job[start:end]
+    assert 'KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED: "true"' in step
+    assert 'KAREN_COPILOTKIT_NATIVE_ACCEPTANCE_REQUIRED: "true"' in step
+    assert 'test "$KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED" = "true"' in step
+    assert 'test "$KAREN_VERCEL_ACCEPTANCE_TARGET" = "preview"' in step
+    assert "--grep 'CK-FEEDBACK-01 authenticated rating persists across reload and clears'" in step
+    assert "--retries=0" in step
+    assert "umask 077" in step
+    assert 'mktemp "$RUNNER_TEMP/karen-feedback-acceptance.XXXXXX"' in step
+    assert 'trap \'rm -f -- "$private_log"\' EXIT' in step
+    assert "if ! npx playwright test" in step
+    assert '>"$private_log" 2>&1; then' in step
+    assert "private diagnostics suppressed" in step
+    assert "exit 1" in step
+    assert 'cat "$private_log"' not in step
+    assert "upload-artifact" not in job
+    assert job.index("python -m scripts.ci.verify_backend_target") < start
+    assert job.rindex("python ../../../scripts/ci/verify_vercel_deployment.py") > end
+    for secret in ("KAREN_UX_EMAIL", "KAREN_UX_PASSWORD", "VERCEL_AUTOMATION_BYPASS_SECRET"):
+        assert "secrets." + secret in step
+        assert "secrets." + secret not in job.split("\n    steps:", 1)[0]
+        for installer in ("Install pinned dependencies", "Install Chromium and system dependencies"):
+            setup = job.split("      - name: " + installer, 1)[1].split("\n      - ", 1)[0]
+            assert "secrets." + secret not in setup
+    source = (ROOT / "src/ui_launchers/Karen-AI-Theme/e2e/karen-copilotkit-native-acceptance.spec.ts").read_text(encoding="utf-8")
+    body = source.split('test("CK-FEEDBACK-01', 1)[1]
+    assert 'process.env.KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED === "true"' in body
+    assert "fixture === conversationId" in body
+    assert "await signInApprovedKaren(page, email, password)" in body
+    assert "page.route(" not in body
+    assert "route.fulfill(" not in body
+    assert "expect(writes).toBe(2)" in body
+    assert "expect(inference).toBe(0)" in body

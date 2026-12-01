@@ -291,8 +291,17 @@ class ChatExecutionContext:
         """Generated artifact writes require read and owner-create RBAC."""
         await self._revalidate_runtime_data_session(require_write=True)
 
+    async def revalidate_runtime_feedback_session(self, *, db_session: Any) -> None:
+        """Feedback requires its own entitlement and an active transaction."""
+        if db_session is None or not db_session.in_transaction():
+            raise PermissionError("feedback_transaction_required")
+        await self._revalidate_runtime_data_session(
+            db_session=db_session, require_feedback_write=True,
+        )
+
     async def _revalidate_runtime_data_session(
         self, *, db_session: Any = None, require_write: bool = False,
+        require_feedback_write: bool = False,
     ) -> None:
         """Shared original session-witness and durable permission boundary."""
         from ai_karen_engine.auth.models import UserData
@@ -303,6 +312,10 @@ class ChatExecutionContext:
         manager = get_rbac_manager()
         if require_write and not manager.has_permission(principal, Permission.ARTIFACT_CREATE_OWN):
             raise PermissionError("generated_artifact_write_permission_denied")
+        if require_feedback_write and not manager.has_permission(
+            principal, Permission.RESPONSE_FEEDBACK_WRITE_OWN,
+        ):
+            raise PermissionError("feedback_write_permission_denied")
         grant = vars(principal).get("_runtime_session_witness")
         if (
             not isinstance(grant, tuple) or len(grant) != 2
@@ -358,6 +371,11 @@ class ChatExecutionContext:
             or not manager.has_permission(fresh, Permission.ARTIFACT_CREATE_OWN)
         ):
             raise PermissionError("generated_artifact_write_permission_revoked")
+        if require_feedback_write and (
+            not manager.has_permission(principal, Permission.RESPONSE_FEEDBACK_WRITE_OWN)
+            or not manager.has_permission(fresh, Permission.RESPONSE_FEEDBACK_WRITE_OWN)
+        ):
+            raise PermissionError("feedback_write_permission_revoked")
 
     def bind_runtime_attachment_scope(
         self, plan: Any, meter: Any, references: list[dict[str, str]],

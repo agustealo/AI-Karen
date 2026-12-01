@@ -3,6 +3,7 @@
 import { CopilotKitProvider } from "@copilotkit/react-core/v2";
 import type { ReactNode } from "react";
 import { useAuth } from "@/lib/useAuth";
+import { useFeedbackCapability } from "./useFeedbackCapability";
 import { KarenCopilotHistoryGate } from "./KarenCopilotHistoryGate";
 import { KarenCopilotControlledChat } from "./KarenCopilotControlledChat";
 import { KarenCopilotVerifiedRail } from "./KarenCopilotVerifiedRail";
@@ -59,6 +60,11 @@ export function KarenCopilotChat({
   onStartNewConversation,
 }: KarenCopilotChatProps) {
   const { user, isAuthenticated, isLoading } = useAuth();
+  const feedbackEnabled = useFeedbackCapability(
+    isAuthenticated && !isLoading && CONVERSATION_UUID.test(conversationId) ? user?.tenant_id : undefined,
+    isAuthenticated && !isLoading && CONVERSATION_UUID.test(conversationId) ? user?.user_id : undefined,
+    conversationId,
+  );
   if (isLoading || !isAuthenticated || !user ||
       typeof user.user_id !== "string" || !user.user_id.trim() ||
       typeof user.tenant_id !== "string" || !user.tenant_id.trim()) {
@@ -113,6 +119,7 @@ export function KarenCopilotChat({
         messageFilter={karenCanonicalRunMessageFilter}
         enableInspector={false} properties={forwardedProperties}>
         <KarenCopilotHistoryGate conversationId={conversationId}
+          feedbackControlsEnabled={feedbackEnabled}
           onStartNewConversation={onStartNewConversation}>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
             <div data-testid="karen-copilot-conversation-column"

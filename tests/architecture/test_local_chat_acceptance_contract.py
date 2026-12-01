@@ -336,8 +336,9 @@ def test_arm05c5b_private_participation_acceptance_suppresses_failure_context() 
     assert "const participationAcceptance = process.env.KAREN_SPECIALIST_PARTICIPATION_ACCEPTANCE === 'true';" in config
     assert "const inboxAcceptance = process.env.KAREN_COMMS_INBOX_ACCEPTANCE === 'true';" in config
     assert "const generatedDocumentAcceptance = process.env.KAREN_GENERATED_DOCUMENT_ACCEPTANCE === 'true';" in config
+    assert "const feedbackAcceptance = process.env.KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED === 'true';" in config
     assert "const historyAcceptance = process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED === 'true';" in config
-    assert "const privateLifecycleAcceptance = participationAcceptance || inboxAcceptance || generatedDocumentAcceptance || historyAcceptance || kexpAcceptance;" in config
+    assert "const privateLifecycleAcceptance = participationAcceptance || inboxAcceptance || generatedDocumentAcceptance || historyAcceptance || feedbackAcceptance || kexpAcceptance;" in config
     assert "process.env.KAREN_KEXP_RETRY_ACCEPTANCE_REQUIRED === 'true'" in config
     assert "process.env.KAREN_KEXP_CONTENT_ACCEPTANCE_REQUIRED === 'true'" in config
     retries = config.split("retries:", 1)[1].split("\n", 1)[0]

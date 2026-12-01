@@ -1048,3 +1048,109 @@ test("CK-CONSUMER-02 unavailable scoped conversation cannot become a new thread"
   expect(forbidden, "Failed strict load cannot create a replacement or execute inference")
     .toEqual([]);
 });
+
+
+// Explicit opt-in only; the fixture must be a dedicated disposable conversation.
+// Never rate an existing customer answer or run this as part of read-only acceptance.
+test("CK-FEEDBACK-01 authenticated rating persists across reload and clears", async ({ page }) => {
+  const enabled = process.env.KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED === "true";
+  test.skip(!enabled, "Requires explicit disposable feedback acceptance");
+  const fixture = process.env.KAREN_FEEDBACK_CONVERSATION_ID;
+  if (!email || !password || !fixture || !UUID.test(fixture) || fixture === conversationId) {
+    throw new Error("Feedback acceptance requires credentials and a distinct disposable conversation");
+  }
+  await signInApprovedKaren(page, email, password);
+  const historyUrl = "/api/copilotkit/threads/" + encodeURIComponent(fixture) + "/messages";
+  const readHistory = async () => {
+    const response = await page.request.get(historyUrl);
+    expect(response.status()).toBe(200);
+    const history = await response.json() as {
+      threadId: string; messages: Array<{ id: string; role: string; content: string }>;
+    };
+    expect(history.threadId).toBe(fixture);
+    expect(Array.isArray(history.messages)).toBe(true);
+    return history;
+  };
+  const original = await readHistory();
+  const assistants = original.messages.filter(message => message.role === "assistant");
+  expect(assistants.length, "Disposable fixture must have exactly one assistant response").toBe(1);
+  const messageId = assistants[0].id;
+  expect(UUID.test(messageId)).toBe(true);
+  const target = "/api/chat/ag-ui/feedback/" + encodeURIComponent(fixture) + "/" + encodeURIComponent(messageId);
+  const readRating = async () => {
+    const response = await page.request.get(target);
+    expect(response.status()).toBe(200);
+    const state = await response.json() as {
+      schema_version: number; conversation_id: string; assistant_message_id: string;
+      rating: string | null; revision: number;
+    };
+    expect(state.schema_version).toBe(1);
+    expect(state.conversation_id === fixture && state.assistant_message_id === messageId).toBe(true);
+    expect(Number.isSafeInteger(state.revision) && state.revision >= 0).toBe(true);
+    return state;
+  };
+  const initial = await readRating();
+  expect(initial.rating, "Only an unrated disposable response may be modified").toBeNull();
+  expect(initial.revision).toBeLessThan(Number.MAX_SAFE_INTEGER - 1);
+  let inference = 0;
+  let writes = 0;
+  page.context().on("request", request => {
+    if (request.method() !== "POST") return;
+    if (isInferenceRequest(request.url())) inference++;
+    if (new URL(request.url()).pathname === "/api/chat/ag-ui/feedback/mutations") writes++;
+  });
+  await page.goto("/acceptance/copilotkit-consumer/" + encodeURIComponent(fixture));
+  const chat = page.getByTestId("karen-copilot-consumer-chat");
+  await expect(chat).toHaveAttribute("data-conversation-id", fixture);
+  const assistant = chat.getByTestId("karen-copilot-assistant-message");
+  await expect(assistant).toHaveCount(1);
+  await expect(assistant.getByTestId("karen-restored-execution-receipt")).toBeVisible();
+  const feedback = assistant.getByRole("group", { name: "Response feedback" });
+  const helpful = feedback.getByRole("button", { name: "Helpful", exact: true });
+  const unhelpful = feedback.getByRole("button", { name: "Not helpful", exact: true });
+  await expect(helpful).toHaveAttribute("aria-pressed", "false");
+  await expect(unhelpful).toHaveAttribute("aria-pressed", "false");
+  await expect(helpful).toHaveAttribute("aria-disabled", "false");
+  const mutate = async (rating: "helpful" | null, revision: number) => {
+    const responsePromise = page.waitForResponse(response =>
+      new URL(response.url()).pathname === "/api/chat/ag-ui/feedback/mutations" &&
+      response.request().method() === "POST");
+    await helpful.focus();
+    await helpful.press("Space");
+    const response = await responsePromise;
+    expect(response.status()).toBe(200);
+    const body = response.request().postDataJSON();
+    expect(body.conversation_id === fixture && body.assistant_message_id === messageId).toBe(true);
+    expect(body.rating).toBe(rating);
+    expect(body.expected_revision).toBe(revision);
+    expect(UUID.test(body.idempotency_key)).toBe(true);
+    const receipt = await response.json();
+    expect(receipt.committed).toBe(true);
+    expect(receipt.receipt.idempotency_key === body.idempotency_key).toBe(true);
+    expect(receipt.receipt.revision).toBe(revision + 1);
+    await expect(assistant.getByText("Feedback saved.", { exact: true })).toBeVisible();
+    await expect(helpful).toBeFocused();
+    await expect(helpful).toHaveAttribute("aria-pressed", String(rating === "helpful"));
+    const state = await readRating();
+    expect(state.rating).toBe(rating);
+    expect(state.revision).toBe(revision + 1);
+  };
+  await mutate("helpful", initial.revision);
+  await page.reload();
+  await expect(chat).toHaveAttribute("data-conversation-id", fixture);
+  await expect(helpful).toHaveAttribute("aria-pressed", "true");
+  await expect(helpful).toHaveAttribute("aria-disabled", "false");
+  expect((await readRating()).revision).toBe(initial.revision + 1);
+  await mutate(null, initial.revision + 1);
+  await page.reload();
+  await expect(helpful).toHaveAttribute("aria-pressed", "false");
+  await expect(unhelpful).toHaveAttribute("aria-pressed", "false");
+  const cleared = await readRating();
+  expect(cleared.rating).toBeNull();
+  expect(cleared.revision).toBe(initial.revision + 2);
+  // Compare privately: failed assertions must not print transcript content.
+  expect(JSON.stringify(await readHistory()) === JSON.stringify(original),
+    "Canonical history must remain unchanged by feedback").toBe(true);
+  expect(inference).toBe(0);
+  expect(writes).toBe(2);
+});

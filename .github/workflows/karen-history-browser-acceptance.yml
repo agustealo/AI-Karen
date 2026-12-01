@@ -24,6 +24,7 @@ on:
           - copilotkit-context
           - copilotkit-failure
           - copilotkit-persona
+          - copilotkit-feedback
           - settings
           - navigation
           - file-explorer
@@ -324,7 +325,7 @@ jobs:
   # consumer suite includes multiple first-turn live source/reload checks;
   # leave enough job time for all scenarios without changing test deadlines.
   authenticated-copilotkit-protocol:
-    if: (inputs.scenario == 'copilotkit-protocol' || inputs.scenario == 'copilotkit-native' || inputs.scenario == 'copilotkit-native-stop' || inputs.scenario == 'copilotkit-consumer' || inputs.scenario == 'copilotkit-context' || inputs.scenario == 'copilotkit-failure' || inputs.scenario == 'copilotkit-persona') && github.ref == 'refs/heads/main'
+    if: (inputs.scenario == 'copilotkit-protocol' || inputs.scenario == 'copilotkit-native' || inputs.scenario == 'copilotkit-native-stop' || inputs.scenario == 'copilotkit-consumer' || inputs.scenario == 'copilotkit-context' || inputs.scenario == 'copilotkit-failure' || inputs.scenario == 'copilotkit-persona' || inputs.scenario == 'copilotkit-feedback') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     environment: karen-sanitized-browser-acceptance
@@ -336,6 +337,7 @@ jobs:
       KAREN_COPILOTKIT_PERSONA_MUTATION_REQUIRED: ${{ inputs.scenario == 'copilotkit-native' && vars.KAREN_COPILOTKIT_PERSONA_MUTATION_REQUIRED || 'false' }}
       KAREN_COPILOTKIT_LIVE_STOP_REQUIRED: ${{ inputs.scenario == 'copilotkit-native-stop' && 'true' || 'false' }}
       KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID: ${{ vars.KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID }}
+      KAREN_FEEDBACK_CONVERSATION_ID: ${{ vars.KAREN_FEEDBACK_CONVERSATION_ID }}
       KAREN_HISTORY_CONVERSATION_ID: ${{ vars.KAREN_COPILOTKIT_CONVERSATION_ID }}
       KAREN_COPILOTKIT_OBSERVED_RUN_ID: ${{ vars.KAREN_COPILOTKIT_OBSERVED_RUN_ID }}
       KAREN_E2E_CAPTURE_VIDEO: "false"
@@ -398,6 +400,12 @@ jobs:
           fi
           if test "${{ inputs.scenario }}" = "copilotkit-protocol"; then
             test -n "$KAREN_COPILOTKIT_OBSERVED_RUN_ID" || { echo "::error::Missing observed run ID"; exit 1; }
+          fi
+          if test "${{ inputs.scenario }}" = "copilotkit-feedback"; then
+            test "$KAREN_VERCEL_ACCEPTANCE_TARGET" = "preview" || { echo "::error::Feedback mutation acceptance requires a reviewed preview"; exit 1; }
+            [[ "$KAREN_FEEDBACK_CONVERSATION_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "::error::Missing canonical disposable feedback conversation UUID"; exit 1; }
+            test "$KAREN_FEEDBACK_CONVERSATION_ID" != "$KAREN_HISTORY_CONVERSATION_ID" || { echo "::error::Feedback fixture must be distinct from history"; exit 1; }
+            test "$KAREN_FEEDBACK_CONVERSATION_ID" != "$KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID" || { echo "::error::Feedback fixture must be distinct from Stop"; exit 1; }
           fi
           if test "${{ inputs.scenario }}" = "copilotkit-native-stop"; then
             test "$KAREN_COPILOTKIT_LIVE_STOP_REQUIRED" = "true" || { echo "::error::Live Stop acceptance cannot skip"; exit 1; }
@@ -595,6 +603,33 @@ jobs:
             --grep 'two authenticated personas preserve the same user evidence and verified model receipts' \
             --config=e2e/playwright.config.ts --project=chromium \
             --reporter=list --retries=0
+
+      # Explicitly approved disposable feedback mutation; never run on production.
+      - name: Prove authenticated feedback persistence and clearing
+        if: inputs.scenario == 'copilotkit-feedback'
+        shell: bash
+        env:
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          KAREN_COPILOTKIT_NATIVE_ACCEPTANCE_REQUIRED: "true"
+          KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED: "true"
+        run: |
+          set -euo pipefail
+          test "$KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED" = "true"
+          test "$KAREN_VERCEL_ACCEPTANCE_TARGET" = "preview"
+          # Keep assertion diagnostics private, including on browser failure.
+          umask 077
+          private_log="$(mktemp "$RUNNER_TEMP/karen-feedback-acceptance.XXXXXX")"
+          trap 'rm -f -- "$private_log"' EXIT
+          if ! npx playwright test e2e/karen-copilotkit-native-acceptance.spec.ts \
+            --grep 'CK-FEEDBACK-01 authenticated rating persists across reload and clears' \
+            --config=e2e/playwright.config.ts --project=chromium \
+            --reporter=list --retries=0 >"$private_log" 2>&1; then
+            echo "::error::Protected feedback browser acceptance failed (private diagnostics suppressed)"
+            exit 1
+          fi
+          echo "Protected feedback browser acceptance passed."
 
       # Mutating model acceptance has its own explicit operator dispatch.
       # Grep selects ONLY the positive test; a skipped test cannot make a

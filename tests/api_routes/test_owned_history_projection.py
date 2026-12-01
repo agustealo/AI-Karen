@@ -665,6 +665,45 @@ def test_edited_attested_message_is_never_restored_as_verified_rich_evidence():
             )
 
 
+@pytest.mark.parametrize("text_continuation", [False, True])
+@pytest.mark.parametrize("feedback", ["positive", "negative", None])
+def test_response_feedback_must_not_mutate_completed_assistant_metadata(
+    text_continuation, feedback,
+):
+    """A post-completion rating is not part of the attested transcript."""
+    original = assistant(receipt())
+    proof = attested(saved([original]))
+    before = project_owned_history(
+        saved([original]), attestations=proof, text_continuation=text_continuation,
+    )
+    changed = assistant({**original.metadata, "user_feedback": feedback})
+    assert changed.content == original.content
+    assert canonical_message_digest(changed) != proof[ASSISTANT_ID][1]
+    with pytest.raises(UnreplayableHistory, match="modified_attested_message"):
+        project_owned_history(
+            saved([changed]), attestations=proof, text_continuation=text_continuation,
+        )
+    # Keep the original ledger evidence and transcript intact, not re-attested.
+    assert project_owned_history(
+        saved([original]), attestations=proof, text_continuation=text_continuation,
+    ) == before
+
+
+@pytest.mark.parametrize("text_continuation", [False, True])
+def test_unattested_legacy_feedback_is_not_a_verified_rating(
+    text_continuation,
+):
+    snapshot = saved([assistant({"user_feedback": "positive"})])
+    result = project_owned_history(
+        snapshot, attestations={}, text_continuation=text_continuation,
+    )
+    assert result["messages"] == [
+        {"id": ASSISTANT_ID, "role": "assistant", "content": "Verified original answer"}
+    ]
+    assert result["replayEvents"] == []
+    assert "user_feedback" not in result
+
+
 def test_plaintext_history_remains_compatible_without_model_or_run_receipts():
     snapshot = saved([
         Message(id="m1", tenant_id=TENANT, conversation_id=THREAD,
