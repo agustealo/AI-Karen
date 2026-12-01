@@ -498,6 +498,12 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KFILE-UPLOAD-U2F2K.3 signed discovery dispatch admission
+
+- **HISTORICAL_PROOF:** plugin workflow 46571147459 at `d2ff71736f64a611c07d1d77885e9ec612e0ffbe` all four jobs passed; frontend 1723 tests (85 Explorer host, 44 API transport), backend 2376 runtime and 1 real lifecycle PostgreSQL test. Previous workflow 46570352114 all jobs passed. No signed browser execution.
+- **SOURCE_CANDIDATE:** add `docker-kfile-upload-discovery` to existing protected main-only before/browser/after Docker provenance chain, exact backend checks, explicit sanitized account and discovery approval, operator-selected disabled reason, hosted step-only credentials, private one-pass no-skip report validation. No staging credentials or deployment changes. Update canonical architecture regression and existing plugin CI path/test coverage. Protected dispatch requires reviewed main, signed matching images and configured approved environment; connector has no workflow-dispatch action. Signed discovery remains NOT_RUN.
+
+
 ### 2026-12-01 UTC: KFILE-UPLOAD-U2F2K.2 discovery transport and signed-browser proof contract
 
 - **HISTORICAL_PROOF:** plugin frontend job 142379928473 on `b128ef3211f542ed2689f927846ee5205dd3d037` passed TypeScript, ESLint and 1714 tests across 143 files; lint/security job passed. Backend lifecycle job still running at observation.

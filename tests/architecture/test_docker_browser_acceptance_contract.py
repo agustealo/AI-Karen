@@ -45,7 +45,7 @@ def test_docker_scenario_reuses_existing_protected_acceptance_workflow() -> None
     before = _job(workflow, "docker-provenance-before")
     browser = _job(workflow, "authenticated-docker-search-replay")
     after = _job(workflow, "docker-provenance-after")
-    guard = "(inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content') && github.ref == 'refs/heads/main'"
+    guard = "(inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content' || inputs.scenario == 'docker-kfile-upload-discovery') && github.ref == 'refs/heads/main'"
     for job in (before, browser, after):
         assert guard in job
         assert "ref: " + chr(36) + "{{ inputs.target_sha }}" in job
@@ -112,7 +112,7 @@ def test_browser_is_hosted_and_credentials_are_only_available_to_proof_step() ->
     for secret in ("KAREN_UX_EMAIL", "KAREN_UX_PASSWORD"):
         binding = secret + ": " + chr(36) + "{{ secrets." + secret + " }}"
         assert binding not in job_scope
-        assert browser.count(binding) == 4
+        assert browser.count(binding) == 5
         assert binding in proof
 
     for step in (
@@ -268,3 +268,28 @@ def test_signed_docker_kexp_reuses_exact_host_chain_and_scoped_approval() -> Non
         assert name in proof
         assert name not in _job(workflow, "docker-provenance-before")
         assert name not in _job(workflow, "docker-provenance-after")
+
+
+def test_signed_docker_upload_discovery_is_read_only_and_exactly_observed() -> None:
+    workflow = WORKFLOW.read_text()
+    scenario = "docker-kfile-upload-discovery"
+    assert f"          - {scenario}\n" in workflow
+    for name in ("docker-provenance-before", "authenticated-docker-search-replay", "docker-provenance-after"):
+        assert f"inputs.scenario == '{scenario}'" in _job(workflow, name)
+    browser = _job(workflow, "authenticated-docker-search-replay")
+    proof = browser.split("      - name: Prove signed Docker read-only upload discovery", 1)[1].split("\n      - ", 1)[0]
+    assert f"if: inputs.scenario == '{scenario}'" in proof
+    assert 'test "$KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_APPROVED" = true' in proof
+    assert 'test "$KAREN_SANITIZED_ACCOUNT" = true' in proof
+    assert 'KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_ACCEPTANCE: "true"' in proof
+    assert "transfer_ingress_disabled|transfer_acceptance_pending" in proof
+    assert "KFILE-UPLOAD-DISCOVERY-LIVE:" in proof
+    assert "--workers=1 --reporter=json --retries=0 --forbid-only" in proof
+    assert "validate_report(report, (sys.argv[2],), Path(sys.argv[3]).name)" in proof
+    assert "umask 077" in proof and 'trap \'rm -rf -- "$evidence"\' EXIT' in proof
+    assert '>"$evidence/runner.log" 2>&1' in proof
+    assert "KAREN_GOVERNED_TEXT_UPLOAD_INGRESS_ENABLED" not in proof
+    assert "upload-artifact" not in proof
+    for name in ("KAREN_UX_EMAIL", "KAREN_UX_PASSWORD"):
+        assert name + ": " + chr(36) + "{{ secrets." + name + " }}" in proof
+    assert browser.count("python -m scripts.ci.verify_backend_target") == 2

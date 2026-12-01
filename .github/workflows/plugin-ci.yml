@@ -69,6 +69,8 @@ on:
       - 'docker/Dockerfile.plugins'
       - 'deploy/compose/docker-compose.plugins.yml'
       - '.github/workflows/plugin-ci.yml'
+      - '.github/workflows/karen-history-browser-acceptance.yml'
+      - 'tests/architecture/test_docker_browser_acceptance_contract.py'
   pull_request:
     branches: [main, develop]
     paths:
@@ -137,6 +139,8 @@ on:
       - 'docker/Dockerfile.plugins'
       - 'deploy/compose/docker-compose.plugins.yml'
       - '.github/workflows/plugin-ci.yml'
+      - '.github/workflows/karen-history-browser-acceptance.yml'
+      - 'tests/architecture/test_docker_browser_acceptance_contract.py'
   workflow_dispatch:
 
 concurrency:
@@ -308,6 +312,7 @@ jobs:
             tests/services/test_runtime_search_citation_validator.py \
             tests/architecture/test_grounded_article_reference_boundary.py \
             tests/architecture/test_extension_lifecycle_authority.py \
+            tests/architecture/test_docker_browser_acceptance_contract.py \
             tests/architecture/test_extension_route_authority.py \
             tests/architecture/test_shared_file_explorer_ui_boundary.py \
             tests/architecture/test_plugin_lifecycle_ingress_fence.py \

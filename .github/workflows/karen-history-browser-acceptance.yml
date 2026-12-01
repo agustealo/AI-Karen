@@ -16,6 +16,7 @@ on:
           - docker-specialist-ordinary-chat
           - docker-kexp-retry
           - docker-kexp-content
+          - docker-kfile-upload-discovery
           - copilotkit-protocol
           - copilotkit-native
           - copilotkit-native-stop
@@ -581,7 +582,7 @@ jobs:
   # Operator-controlled Docker host proof. NEVER npm install or type browser
   # credentials on this production-capable runner.
   docker-provenance-before:
-    if: (inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content') && github.ref == 'refs/heads/main'
+    if: (inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content' || inputs.scenario == 'docker-kfile-upload-discovery') && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, X64, karen-consumer-release]
     timeout-minutes: 20
     environment: karen-sanitized-browser-acceptance
@@ -624,7 +625,7 @@ jobs:
   # Credentials and untrusted npm/Playwright setup are isolated on a GitHub-
   # hosted runner with no operator-host Docker socket or production env file.
   authenticated-docker-search-replay:
-    if: (inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content') && github.ref == 'refs/heads/main'
+    if: (inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content' || inputs.scenario == 'docker-kfile-upload-discovery') && github.ref == 'refs/heads/main'
     needs: docker-provenance-before
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -668,7 +669,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           python scripts/ci/verify_deployment_revision.py
-          if [[ "${{ inputs.scenario }}" == "docker-specialist-participation" || "${{ inputs.scenario }}" == "docker-specialist-ordinary-chat" || "${{ inputs.scenario }}" == "docker-kexp-retry" || "${{ inputs.scenario }}" == "docker-kexp-content" ]]; then
+          if [[ "${{ inputs.scenario }}" == "docker-specialist-participation" || "${{ inputs.scenario }}" == "docker-specialist-ordinary-chat" || "${{ inputs.scenario }}" == "docker-kexp-retry" || "${{ inputs.scenario }}" == "docker-kexp-content" || "${{ inputs.scenario }}" == "docker-kfile-upload-discovery" ]]; then
             python -m scripts.ci.verify_backend_target --base-url "$KAREN_BASE_URL"
           fi
 
@@ -825,6 +826,56 @@ jobs:
           print("KEXP browser scenario passed exactly once; zero skips, retries or failures")
           PY
 
+      - name: Prove signed Docker read-only upload discovery
+        if: inputs.scenario == 'docker-kfile-upload-discovery'
+        shell: bash
+        env:
+          KAREN_FILE_EXPLORER_ACCEPTANCE: "true"
+          KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_ACCEPTANCE: "true"
+          KAREN_FILE_EXPLORER_UPLOAD_EXPECTED_REASON: ${{ vars.KAREN_FILE_EXPLORER_UPLOAD_EXPECTED_REASON }}
+          KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_APPROVED: ${{ vars.KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_APPROVED }}
+          KAREN_SANITIZED_ACCOUNT: ${{ vars.KAREN_SANITIZED_ACCOUNT }}
+          KAREN_UX_EMAIL: ${{ secrets.KAREN_UX_EMAIL }}
+          KAREN_UX_PASSWORD: ${{ secrets.KAREN_UX_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test "$KAREN_FILE_EXPLORER_UPLOAD_DISCOVERY_APPROVED" = true
+          test "$KAREN_SANITIZED_ACCOUNT" = true
+          test -n "$KAREN_UX_EMAIL"
+          test -n "$KAREN_UX_PASSWORD"
+          if [[ -v VERCEL_AUTOMATION_BYPASS_SECRET ]]; then exit 2; fi
+          case "$KAREN_FILE_EXPLORER_UPLOAD_EXPECTED_REASON" in
+            transfer_ingress_disabled|transfer_acceptance_pending) ;;
+            *) echo 'Explicit read-only discovery expectation required' >&2; exit 2 ;;
+          esac
+          umask 077
+          evidence="$(mktemp -d "${RUNNER_TEMP:?}/kfile-discovery.XXXXXXXX")"
+          trap 'rm -rf -- "$evidence"' EXIT
+          export PLAYWRIGHT_NO_COPY_PROMPT=1
+          unset PW_TEST_REPORTER PLAYWRIGHT_JSON_ONLY_FAILURES
+          export PLAYWRIGHT_JSON_OUTPUT_FILE="$evidence/result.json"
+          spec=e2e/file-explorer-real-acceptance.spec.ts
+          pattern='KFILE-UPLOAD-DISCOVERY-LIVE:'
+          if ! npx playwright test "$spec" --config=e2e/playwright.config.ts \
+              --project=chromium --grep "$pattern" --workers=1 --reporter=json --retries=0 --forbid-only \
+              --output="$evidence/artifacts" >"$evidence/runner.log" 2>&1; then
+            echo 'KFILE_DISCOVERY_BROWSER_EXECUTION_FAILED' >&2
+            exit 1
+          fi
+          PYTHONPATH="$GITHUB_WORKSPACE" python - "$evidence/result.json" "$pattern" "$spec" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from scripts.ci.verify_local_browser_report import validate_report
+
+          try:
+              report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+              validate_report(report, (sys.argv[2],), Path(sys.argv[3]).name)
+          except (OSError, ValueError, TypeError, KeyError):
+              raise SystemExit("KFILE_DISCOVERY_BROWSER_EVIDENCE_REJECTED") from None
+          print("KFILE discovery passed exactly once; zero skips, retries or failures")
+          PY
+
       - name: Recheck public Docker revision and main after browser replay
         working-directory: .
         shell: bash
@@ -833,7 +884,7 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/ci/verify_deployment_revision.py
-          if [[ "${{ inputs.scenario }}" == "docker-specialist-participation" || "${{ inputs.scenario }}" == "docker-specialist-ordinary-chat" || "${{ inputs.scenario }}" == "docker-kexp-retry" || "${{ inputs.scenario }}" == "docker-kexp-content" ]]; then
+          if [[ "${{ inputs.scenario }}" == "docker-specialist-participation" || "${{ inputs.scenario }}" == "docker-specialist-ordinary-chat" || "${{ inputs.scenario }}" == "docker-kexp-retry" || "${{ inputs.scenario }}" == "docker-kexp-content" || "${{ inputs.scenario }}" == "docker-kfile-upload-discovery" ]]; then
             python -m scripts.ci.verify_backend_target --base-url "$KAREN_BASE_URL"
           fi
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
@@ -845,7 +896,7 @@ jobs:
   # Recheck the exact Docker signatures and running images only after the
   # credentialed browser has demonstrated durable citations and replay.
   docker-provenance-after:
-    if: (inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content') && github.ref == 'refs/heads/main'
+    if: (inputs.scenario == 'docker-search' || inputs.scenario == 'docker-specialist-participation' || inputs.scenario == 'docker-specialist-ordinary-chat' || inputs.scenario == 'docker-kexp-retry' || inputs.scenario == 'docker-kexp-content' || inputs.scenario == 'docker-kfile-upload-discovery') && github.ref == 'refs/heads/main'
     needs: authenticated-docker-search-replay
     runs-on: [self-hosted, Linux, X64, karen-consumer-release]
     timeout-minutes: 20
