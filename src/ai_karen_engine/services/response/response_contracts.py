@@ -227,6 +227,9 @@ class PremiseAssessmentInput:
                 "evidence_refs": {
                     "type": "array",
                     "items": references[0] if len(references) == 1 else {"anyOf": references},
+                    # The sole premise identifies the assessed scope, even
+                    # for an insufficient-evidence verdict; it is not proof.
+                    **({"minItems": 1} if len(references) == 1 else {}),
                     "maxItems": len(references),
                     "uniqueItems": True,
                 },

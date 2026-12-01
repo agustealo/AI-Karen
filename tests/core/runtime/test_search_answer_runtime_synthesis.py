@@ -712,7 +712,7 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypa
             "supported", "contradicted", "insufficient_evidence",
         ]
         refs = schema["properties"]["evidence_refs"]
-        assert refs["maxItems"] == 1
+        assert refs["minItems"] == refs["maxItems"] == 1
         assert refs["items"]["properties"]["ordinal"]["const"] == 0
         assert refs["items"]["properties"]["content_sha256"]["const"] == (
             hashlib.sha256(binding.premises[0].encode("utf-8")).hexdigest()
@@ -841,3 +841,47 @@ def test_premise_missing_evidence_diagnostic_is_bounded_and_never_admits_decisiv
         assert "premise_assessment_rejected:invalid_label" in caplog.text
     for private in (binding.candidate, binding.premises[0], binding.input_sha256, "private-unknown-label"):
         assert private not in caplog.text
+
+
+
+@pytest.mark.parametrize("label", ["supported", "contradicted", "insufficient_evidence"])
+def test_single_premise_wire_schema_requires_exact_assessed_reference(label):
+    """Reference cardinality is structural, never a semantic verdict."""
+    import json
+    from jsonschema import Draft202012Validator
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+    from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+    binding = PremiseAssessmentInput("Ada is a pilot.", ("Ada is a teacher.",))
+    schema = binding.to_response_schema()
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    payload = {
+        "schema_version": "premise_assessment_v1",
+        "input_sha256": binding.input_sha256,
+        "label": label,
+        "evidence_refs": [],
+    }
+    assert not validator.is_valid(payload)
+    empty = ResponseValidator.parse_premise_assessment(json.dumps(payload), binding)
+    assert (empty is not None) is (label == "insufficient_evidence")
+    ref = {
+        "ordinal": 0,
+        "content_sha256": hashlib.sha256(binding.premises[0].encode()).hexdigest(),
+    }
+    payload["evidence_refs"] = [ref]
+    assert validator.is_valid(payload)
+    proposal = ResponseValidator.parse_premise_assessment(json.dumps(payload), binding)
+    assert proposal is not None and proposal.label == label
+    assert proposal.evidence_refs == ((0, ref["content_sha256"]),)
+    for invalid in [[dict(ref, ordinal=1)], [dict(ref, content_sha256="0" * 64)], [ref, ref]]:
+        payload["evidence_refs"] = invalid
+        assert not validator.is_valid(payload)
+        assert ResponseValidator.parse_premise_assessment(json.dumps(payload), binding) is None
+    messages = ResponsePromptBuilder.build_premise_assessment_messages(binding)
+    assert "for every label, including insufficient_evidence" in messages[0]["content"]
+    assert "not proof that it entails the candidate" in messages[0]["content"]
+    multi = PremiseAssessmentInput(binding.candidate, ("Ada is a teacher.", "Ada is a person."))
+    assert "minItems" not in multi.to_response_schema()["properties"]["evidence_refs"]
+    assert "an empty evidence_refs list is permitted" in ResponsePromptBuilder.build_premise_assessment_messages(multi)[0]["content"]
