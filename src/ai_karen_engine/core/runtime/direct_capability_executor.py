@@ -2035,6 +2035,22 @@ class DirectCapabilityExecutor:
                 return result
             return self._unavailable(started, capability, tool_name, "Resource tool unavailable or unauthorized.", attempts)
 
+        if decision.intent == "time.stopwatch":
+            result = await run_plugin()
+            if result is not None:
+                return result
+            reason = self._last_attempt_error(
+                attempts,
+                "Time Query stopwatch is not authorized or available for this chat.",
+            )
+            return self._unavailable(
+                started,
+                capability,
+                preferred_plugin or "time-query",
+                reason,
+                attempts,
+            )
+
         if decision.intent == "time.current":
             result = await run_plugin()
             if result is not None:
@@ -2139,6 +2155,9 @@ class DirectCapabilityExecutor:
 
         if intent == "system.resources":
             return isinstance(payload.get("memory"), dict) and bool(payload["memory"].get("available"))
+
+        if intent == "time.stopwatch":
+            return isinstance(payload.get("stopwatch"), dict)
 
         if intent == "time.current":
             return any(
@@ -2385,6 +2404,26 @@ class DirectCapabilityExecutor:
         mode: Optional[str],
         resolved_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        if intent == "time.stopwatch":
+            q_lower = " ".join(str(query or "").casefold().split())
+            if re.search(r"\bpause\b", q_lower):
+                sw_action = "pause"
+            elif re.search(r"\b(?:resume|continue)\b", q_lower):
+                sw_action = "resume"
+            elif re.search(r"\b(?:reset|clear)\b", q_lower):
+                sw_action = "reset"
+            elif re.search(r"\bstop\s+(?:the\s+|my\s+|our\s+)?(?:stop\s*watch|stop\s*clock|it)\b", q_lower):
+                sw_action = "stop"
+            elif re.search(r"\b(?:start|begin|run)\b", q_lower):
+                sw_action = "start"
+            else:
+                sw_action = "status"
+            return {
+                "mode": "stopwatch",
+                "action": sw_action,
+                "context": dict(request.metadata or {}),
+            }
+
         if intent == "time.current":
             is_date_query = bool(re.search(r"\bdate\b", query, re.IGNORECASE))
             location = self._extract_time_location(query)
@@ -2473,6 +2512,32 @@ class DirectCapabilityExecutor:
             if isinstance(total, (int, float)) and not isinstance(total, bool):
                 return f"Available {requested}: {remaining_gib:.2f} GiB of {total / (1024 ** 3):.2f} GiB."
             return f"Available {requested}: {remaining_gib:.2f} GiB."
+        if intent == "time.stopwatch":
+            sw = payload.get("stopwatch")
+            if isinstance(sw, dict):
+                elapsed_ms = int(sw.get("elapsed_ms") or 0)
+                total_secs = elapsed_ms // 1000
+                mins, secs = divmod(total_secs, 60)
+                hrs, mins = divmod(mins, 60)
+                centis = (elapsed_ms % 1000) // 10
+                formatted = (
+                    f"{hrs:02d}:{mins:02d}:{secs:02d}.{centis:02d}"
+                    if hrs
+                    else f"{mins:02d}:{secs:02d}.{centis:02d}"
+                )
+                running = bool(sw.get("running"))
+                paused = bool(sw.get("paused"))
+                if running and not paused:
+                    state_label = "running"
+                elif paused:
+                    state_label = "paused"
+                else:
+                    state_label = "ready"
+                return (
+                    f"Stopwatch is {state_label} ({formatted}). "
+                    "Use the interactive stopwatch card below to start, pause, stop, reset, or pin it to the side."
+                )
+
         if intent == "time.current":
             if payload.get("mode") == "date":
                 date_value = payload.get("date") or payload.get("value")

@@ -41,13 +41,12 @@ def test_timer_commands_require_live_scheduler_evidence(query: str) -> None:
         "How do timers work in an operating system?",
         "Compare stopwatch and countdown timer implementations",
         "Explain how to start a 10 sec stop clock",
-        "Start a stopwatch",
         "Start a 10 sec stop clock and delete my files",
         "What is the time complexity of a timer wheel?",
     ],
 )
 def test_conceptual_timer_discussion_remains_model_eligible(query: str) -> None:
-    assert resolve_capability_decision(query).intent != "timer.manage"
+    assert resolve_capability_decision(query).intent not in {"timer.manage", "time.stopwatch"}
 
 
 @pytest.mark.asyncio
@@ -164,3 +163,23 @@ async def test_reminder_request_cannot_invoke_timer_store(monkeypatch) -> None:
     assert result.success is False
     assert result.error == "timer_notification_unavailable"
     assert result.payload["reminder_delivered"] is False
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected_intent"),
+    [
+        ("Start a 10 sec stop clock", "timer.manage"),
+        ("Start a 30 second countdown", "timer.manage"),
+        ("Stop my stopwatch", "time.stopwatch"),
+        ("Start a stopwatch", "time.stopwatch"),
+        ("Start a stop clock", "time.stopwatch"),
+        ("Show the countdown", "timer.manage"),
+    ],
+)
+def test_stopwatch_and_countdown_aliases_route_to_governed_owner(prompt, expected_intent):
+    decision = resolve_capability_decision(prompt)
+    assert decision.intent == expected_intent
+    assert decision.capability == ("timer.schedule" if expected_intent == "timer.manage" else "time_query")
+    assert decision.requires_live_data is True
+    assert decision.allow_llm_only is False
+
