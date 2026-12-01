@@ -715,8 +715,8 @@ fi
 
 if [[ -n "${LIVE_MODEL_BASE_URL}" ]]; then
   echo "[smoke] proving two-turn ChatRuntime execution against configured live model"
-  live_session="beta_live_${GITHUB_RUN_ID:-local}_$"
-  live_token="KAREN_${GITHUB_RUN_ID:-local}_$_CONTINUITY"
+  live_session="beta_live_${SMOKE_ID}"
+  live_token="KAREN_${SMOKE_ID}_continuity"
 
   first_payload="$("${PYTHON_BIN}" - "${live_session}" "${LIVE_MODEL_PROVIDER}" "${LIVE_MODEL_NAME}" "${live_token}" <<'PY'
 import json
