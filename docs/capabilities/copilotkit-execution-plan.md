@@ -498,6 +498,9 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KIQ-A03G.1 / KCON-211 open-world universal witness (SOURCE_CANDIDATE)
+
+- Existing BeliefEngine categorical closure previously refuted a universal subset from bare disjointness, or bare disjointness from a subset relation, without an existential counterexample. Preserve open-world empty-class semantics: require an observed/derived shared member or negative membership witness for refutation. Add 14 independent positive, negative, missing-witness, transitive and empty-class regressions to the existing belief test owner. No grammar expansion, calibration answer mapping, new authority, provider or policy changes. Existing categorical proof, full quality CI and independent review required; no local execution or semantic qualification claimed. KCON-211 remains open.
 ### 2026-12-01 UTC: KFILE-UPLOAD-U2F2K.3 signed discovery dispatch admission
 
 - **HISTORICAL_PROOF:** plugin workflow 46571147459 at `d2ff71736f64a611c07d1d77885e9ec612e0ffbe` all four jobs passed; frontend 1723 tests (85 Explorer host, 44 API transport), backend 2376 runtime and 1 real lifecycle PostgreSQL test. Previous workflow 46570352114 all jobs passed. No signed browser execution.
