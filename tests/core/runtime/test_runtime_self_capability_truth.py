@@ -459,3 +459,24 @@ async def test_autonomous_task_demonstration_executes_bounded_inspection_with_re
     assert "Observed execution lifecycle:" in observed.text
     assert "No recurring schedule or personal planner item was created automatically." in observed.text
     assert "def mark_as_complete" not in observed.text
+    proposal = observed.payload.get("action_proposal")
+    assert isinstance(proposal, dict)
+    assert proposal["status"] == "offered"
+    assert proposal["capability"] == "automation.create"
+    assert proposal["authorization_granted"] is False
+
+
+@pytest.mark.asyncio
+async def test_default_core_capabilities_bootstrap_registers_all_contracts() -> None:
+    from ai_karen_engine.core.ai_runtime.capability_registry import get_capability_registry
+    from ai_karen_engine.core.ai_runtime.default_capabilities import (
+        DEFAULT_CAPABILITY_DEFINITIONS,
+        register_default_capabilities,
+    )
+
+    registry = register_default_capabilities()
+    assert registry is get_capability_registry()
+    listed = registry.list()
+    assert len(listed) >= len(DEFAULT_CAPABILITY_DEFINITIONS)
+    expected_ids = {item.id for item in DEFAULT_CAPABILITY_DEFINITIONS}
+    assert expected_ids.issubset({item.id for item in listed})

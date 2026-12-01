@@ -3975,7 +3975,55 @@ class ChatRuntime:
         import re
 
         payload = getattr(result, "payload", None)
-        if not isinstance(payload, dict) or payload.get("status") != "needs_input":
+        if not isinstance(payload, dict):
+            return None
+
+        # Bounded, server-generated action proposals offered during read-only
+        # inspection (e.g. runtime.inspect) bind to the authenticated actor,
+        # tenant, conversation and expiry. Offering a proposal grants zero
+        # execution authority until the user accepts and RuntimePolicy admits it.
+        proposal = payload.get("action_proposal")
+        if (
+            isinstance(proposal, dict)
+            and proposal.get("status") == "offered"
+            and proposal.get("authorization_granted") is False
+            and proposal.get("capability") == "automation.create"
+        ):
+            from datetime import datetime, timedelta, timezone
+
+            suggested_purpose = str(proposal.get("suggested_purpose") or "").strip()
+            canonical_command = str(proposal.get("canonical_command") or "").strip()
+            original = next(
+                (str(message.get("content") or "").strip()
+                 for message in reversed(request.messages)
+                 if str(message.get("role") or "").lower() == "user"),
+                "",
+            )
+            if (
+                original and len(original) <= 4000
+                and suggested_purpose and len(suggested_purpose) <= 240
+                and canonical_command and len(canonical_command) <= 320
+                and str(proposal.get("user_id") or "") == str(request.context.user_id)
+                and str(proposal.get("tenant_id") or "") == str(request.context.tenant_id)
+            ):
+                expires_at = (
+                    datetime.now(timezone.utc) + timedelta(minutes=30)
+                ).isoformat()
+                return {
+                    "status": "awaiting_user",
+                    "slot": "action_proposal.automation.create",
+                    "original_request": original,
+                    "proposal_id": str(proposal.get("proposal_id") or "")[:128],
+                    "proposal_capability": "automation.create",
+                    "suggested_purpose": suggested_purpose,
+                    "canonical_command": canonical_command,
+                    "owner_user_id": str(request.context.user_id),
+                    "owner_tenant_id": str(request.context.tenant_id),
+                    "owner_conversation_id": str(request.context.conversation_id or ""),
+                    "expires_at": expires_at,
+                }
+
+        if payload.get("status") != "needs_input":
             return None
         slot = str(payload.get("missing_requirement") or "").strip()
         original = next(
@@ -4086,7 +4134,102 @@ class ChatRuntime:
             for item in messages[:-2]
         ):
             return False
-        if slot == "automation.details":
+        if slot == "action_proposal.automation.create":
+            from datetime import datetime, timezone
+            from ai_karen_engine.core.cortex.routing_intents import (
+                _is_educational_or_code_request,
+                _is_quoted_or_attributed_request,
+                resolve_capability_decision,
+            )
+
+            # Fail closed on cross-user, cross-tenant, cross-conversation,
+            # expired, or forged proposal metadata.
+            owner_user = str(pending.get("owner_user_id") or "")
+            owner_tenant = str(pending.get("owner_tenant_id") or "")
+            owner_conv = str(pending.get("owner_conversation_id") or "")
+            current_conv = str(request.context.conversation_id or "")
+            if (
+                not owner_user or owner_user != str(request.context.user_id)
+                or not owner_tenant or owner_tenant != str(request.context.tenant_id)
+                or (owner_conv and current_conv and owner_conv != current_conv)
+                or (owner_conv and not current_conv)
+            ):
+                return False
+            raw_expires = str(pending.get("expires_at") or "").strip()
+            try:
+                expires_dt = datetime.fromisoformat(raw_expires)
+                if expires_dt.tzinfo is None:
+                    expires_dt = expires_dt.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) > expires_dt:
+                    return False
+            except ValueError:
+                return False
+
+            proposal_cap = str(pending.get("proposal_capability") or "")
+            canonical_command = str(pending.get("canonical_command") or "").strip()
+            suggested_purpose = str(pending.get("suggested_purpose") or "").strip()
+            if (
+                proposal_cap != "automation.create"
+                or not canonical_command or len(canonical_command) > 320
+                or not suggested_purpose or len(suggested_purpose) > 240
+                or resolve_capability_decision(canonical_command).intent != "automation.create"
+            ):
+                return False
+
+            if _is_quoted_or_attributed_request(answer):
+                return False
+            normalized_answer = " ".join(
+                answer.casefold().replace("\u2019", "'").strip().split()
+            )
+            if (
+                _is_educational_or_code_request(normalized_answer)
+                or normalized_answer in {
+                    "no", "no thanks", "nope", "skip", "not now", "pass",
+                }
+            ):
+                return False
+
+            # Recognize explicit acceptance, purpose repetition/paraphrase, or
+            # schedule/time refinement of the offered briefing proposal.
+            acceptance_re = re.compile(
+                r"^(?:yes(?:,?\s*please)?|yeah|yep|sure|ok(?:ay)?|do\s+it|"
+                r"go\s+ahead|set\s+(?:that|it)\s+up|sounds\s+good|"
+                r"let'?s\s+do\s+(?:it|that)|use\s+the\s+first\s+option|"
+                r"create\s+(?:it|that)|schedule\s+(?:it|that))[?!.]*$",
+                re.IGNORECASE,
+            )
+            refinement_re = re.compile(
+                r"^(?:(?:yes|sure|ok|go\s+ahead|set\s+(?:that|it)\s+up)[,\s]+)?"
+                r"(?:every\s+(?:morning|day)|daily|at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b",
+                re.IGNORECASE,
+            )
+            purpose_tokens = {
+                tok for tok in re.findall(r"[a-z]{3,}", suggested_purpose.casefold())
+                if tok not in {"the", "and", "for", "with", "that", "this"}
+            }
+            answer_tokens = set(re.findall(r"[a-z]{3,}", normalized_answer))
+            overlap = len(purpose_tokens & answer_tokens)
+            repeats_purpose = (
+                overlap >= min(3, len(purpose_tokens))
+                and not re.match(r"^(?:what|why|how|explain|describe|tell me about)\b", normalized_answer)
+            )
+
+            if acceptance_re.fullmatch(normalized_answer):
+                request.metadata["clarification_effective_query"] = canonical_command
+            elif refinement_re.match(normalized_answer):
+                request.metadata["clarification_effective_query"] = (
+                    f"{canonical_command} {answer}"
+                )
+            elif repeats_purpose:
+                if re.search(r"\b(?:at\s+\d|\d{1,2}:\d{2}|am\b|pm\b|[A-Za-z]+/[A-Za-z_]+)", answer, re.I):
+                    request.metadata["clarification_effective_query"] = (
+                        f"Create a daily task to {answer}"
+                    )
+                else:
+                    request.metadata["clarification_effective_query"] = canonical_command
+            else:
+                return False
+        elif slot == "automation.details":
             from ai_karen_engine.core.cortex.routing_intents import (
                 resolve_capability_decision,
             )

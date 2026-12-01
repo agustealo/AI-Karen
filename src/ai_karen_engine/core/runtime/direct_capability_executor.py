@@ -1154,6 +1154,21 @@ class DirectCapabilityExecutor:
             "required_capability": "runtime.inspect",
             "capability_snapshot": snapshot,
         }
+        if "automation.create" in route_names:
+            payload["action_proposal"] = {
+                "status": "offered",
+                "proposal_id": f"runtime-inspect-automation-{request.context.request_id}",
+                "capability": "automation.create",
+                "suggested_purpose": "prepare a morning briefing of relevant news",
+                "canonical_command": (
+                    "Create a daily task to prepare a morning briefing of relevant news"
+                ),
+                "user_id": str(principal.user_id),
+                "tenant_id": str(principal.tenant_id),
+                "conversation_id": str(request.context.conversation_id or ""),
+                "requires_user_acceptance": True,
+                "authorization_granted": False,
+            }
         if demo_receipt is not None:
             payload["demonstration_execution"] = demo_receipt
         return DirectCapabilityResult(

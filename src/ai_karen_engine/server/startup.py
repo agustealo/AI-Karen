@@ -627,6 +627,22 @@ async def on_startup(settings: Any, app: Optional[FastAPI] = None) -> None:
 
     logger.info("Starting Kari AI Server in %s mode", settings.environment)
 
+    try:
+        from ai_karen_engine.core.ai_runtime.default_capabilities import (
+            register_default_capabilities,
+        )
+
+        capability_registry = register_default_capabilities()
+        logger.info(
+            "Registered %d default core capability contracts",
+            len(capability_registry.list()),
+        )
+    except Exception as cap_error:
+        logger.warning(
+            "Default core capability registration failed (%s)",
+            type(cap_error).__name__,
+        )
+
     if app is not None:
         app.state.settings = settings
         await init_database(app)
@@ -910,6 +926,22 @@ async def on_startup_with_extensions(settings: Any, app: FastAPI) -> None:
     require_database_recovery_not_held()
 
     logger.info("Starting Kari AI Server in %s mode", settings.environment)
+
+    try:
+        from ai_karen_engine.core.ai_runtime.default_capabilities import (
+            register_default_capabilities,
+        )
+
+        capability_registry = register_default_capabilities()
+        logger.info(
+            "Registered %d default core capability contracts",
+            len(capability_registry.list()),
+        )
+    except Exception as cap_error:
+        logger.warning(
+            "Default core capability registration failed (%s)",
+            type(cap_error).__name__,
+        )
 
     app.state.settings = settings
     await init_database(app)

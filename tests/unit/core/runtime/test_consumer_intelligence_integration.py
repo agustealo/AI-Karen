@@ -328,3 +328,191 @@ class TestOutcomeOrientedCapabilityResolution:
         result = ResponseValidator().validate(fabricated_reply, SimpleNamespace())
         assert result.valid is False
         assert result.reason == "placeholder_citation_detected"
+
+
+class TestConversationalActionProposalContinuity:
+    """CONT-01/02/03/04/09 multi-turn action proposal continuation & security proofs."""
+
+    @staticmethod
+    def _offered_pending(
+        *,
+        user_id: str = "u-owner",
+        tenant_id: str = "t-owner",
+        conversation_id: str = "conv-1",
+        expires_at: str | None = None,
+        capability: str = "automation.create",
+    ) -> dict:
+        from datetime import datetime, timedelta, timezone
+
+        req = ChatExecutionRequest(
+            messages=[{"role": "user", "content": "What are your capabilities?"}],
+            context=ChatExecutionContext(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                request_id="req-inspect-1",
+                correlation_id="corr-inspect-1",
+            ),
+        )
+        result = type("Result", (), {
+            "payload": {
+                "status": "observed",
+                "required_capability": "runtime.inspect",
+                "action_proposal": {
+                    "status": "offered",
+                    "proposal_id": "runtime-inspect-automation-req-inspect-1",
+                    "capability": capability,
+                    "suggested_purpose": "prepare a morning briefing of relevant news",
+                    "canonical_command": "Create a daily task to prepare a morning briefing of relevant news",
+                    "user_id": user_id,
+                    "tenant_id": tenant_id,
+                    "conversation_id": conversation_id,
+                    "requires_user_acceptance": True,
+                    "authorization_granted": False,
+                },
+            }
+        })()
+        pending = ChatRuntime._pending_clarification_from_result(req, result)
+        if pending is not None and expires_at is not None:
+            pending["expires_at"] = expires_at
+        return pending
+
+    @pytest.mark.parametrize(
+        "followup",
+        [
+            "prepare a morning briefing of relevant news",
+            "Morning news briefing",
+            "Yes",
+            "Do it",
+            "Go ahead",
+            "Set that up",
+            "Use the first option",
+            "Every morning",
+            "Every morning at 7:00 AM America/Detroit",
+            "prepare a morning briefing of relevant news at 7:00 AM America/Detroit",
+        ],
+    )
+    def test_accepting_or_refining_offered_briefing_routes_to_automation_create(
+        self, followup: str,
+    ) -> None:
+        pending = self._offered_pending()
+        assert pending is not None
+        req = ChatExecutionRequest(
+            messages=[
+                {"role": "user", "content": "What are your capabilities?"},
+                {
+                    "role": "assistant",
+                    "content": "Example daily task: prepare a morning briefing of relevant news.",
+                    "metadata": {"pending_clarification": pending},
+                },
+                {"role": "user", "content": followup},
+            ],
+            context=ChatExecutionContext(
+                tenant_id="t-owner",
+                user_id="u-owner",
+                conversation_id="conv-1",
+                request_id="req-2",
+                correlation_id="corr-2",
+            ),
+            metadata={},
+        )
+        assert ChatRuntime._resolve_typed_pending_clarification(req) is True
+        effective = req.metadata["clarification_effective_query"]
+        assert resolve_capability_decision(effective).intent == "automation.create"
+
+    @pytest.mark.parametrize(
+        "non_acceptance",
+        [
+            "cancel",
+            "no thanks",
+            "never mind",
+            '"prepare a morning briefing of relevant news"',
+            'He said "prepare a morning briefing of relevant news"',
+            "Explain how morning briefings work",
+            "Write a Python script to prepare a morning briefing",
+            "What is 2 + 2?",
+        ],
+    )
+    def test_cancellation_quote_educational_or_unrelated_does_not_accept_proposal(
+        self, non_acceptance: str,
+    ) -> None:
+        pending = self._offered_pending()
+        assert pending is not None
+        req = ChatExecutionRequest(
+            messages=[
+                {"role": "user", "content": "What are your capabilities?"},
+                {
+                    "role": "assistant",
+                    "content": "Example daily task: prepare a morning briefing of relevant news.",
+                    "metadata": {"pending_clarification": pending},
+                },
+                {"role": "user", "content": non_acceptance},
+            ],
+            context=ChatExecutionContext(
+                tenant_id="t-owner",
+                user_id="u-owner",
+                conversation_id="conv-1",
+                request_id="req-2",
+                correlation_id="corr-2",
+            ),
+            metadata={},
+        )
+        assert ChatRuntime._resolve_typed_pending_clarification(req) is False
+        assert "clarification_effective_query" not in req.metadata
+
+    def test_cross_user_cross_conversation_expired_and_forged_proposals_fail_closed(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        # Forged capability rejected at creation time
+        assert self._offered_pending(capability="shell.exec") is None
+
+        # Expired proposal fails closed
+        expired = self._offered_pending(
+            expires_at=(datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        )
+        req_expired = ChatExecutionRequest(
+            messages=[
+                {"role": "user", "content": "What are your capabilities?"},
+                {"role": "assistant", "content": "Example", "metadata": {"pending_clarification": expired}},
+                {"role": "user", "content": "Yes"},
+            ],
+            context=ChatExecutionContext(
+                tenant_id="t-owner", user_id="u-owner", conversation_id="conv-1",
+                request_id="r", correlation_id="c",
+            ),
+            metadata={},
+        )
+        assert ChatRuntime._resolve_typed_pending_clarification(req_expired) is False
+
+        # Cross-user acceptance fails closed
+        valid = self._offered_pending()
+        req_other_user = ChatExecutionRequest(
+            messages=[
+                {"role": "user", "content": "What are your capabilities?"},
+                {"role": "assistant", "content": "Example", "metadata": {"pending_clarification": valid}},
+                {"role": "user", "content": "Yes"},
+            ],
+            context=ChatExecutionContext(
+                tenant_id="t-owner", user_id="u-intruder", conversation_id="conv-1",
+                request_id="r", correlation_id="c",
+            ),
+            metadata={},
+        )
+        assert ChatRuntime._resolve_typed_pending_clarification(req_other_user) is False
+
+        # Cross-conversation acceptance fails closed
+        req_other_conv = ChatExecutionRequest(
+            messages=[
+                {"role": "user", "content": "What are your capabilities?"},
+                {"role": "assistant", "content": "Example", "metadata": {"pending_clarification": valid}},
+                {"role": "user", "content": "Yes"},
+            ],
+            context=ChatExecutionContext(
+                tenant_id="t-owner", user_id="u-owner", conversation_id="conv-other",
+                request_id="r", correlation_id="c",
+            ),
+            metadata={},
+        )
+        assert ChatRuntime._resolve_typed_pending_clarification(req_other_conv) is False
