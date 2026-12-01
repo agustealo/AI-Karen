@@ -159,3 +159,20 @@ async def test_reminder_request_cannot_invoke_timer_store(monkeypatch) -> None:
     assert result.success is False
     assert result.error == "timer_notification_unavailable"
     assert result.payload["reminder_delivered"] is False
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "Start a 10 sec stop clock",
+        "Start a 30 second countdown",
+        "Stop my stopwatch",
+        "Show the countdown",
+    ],
+)
+def test_stopwatch_and_countdown_aliases_route_to_governed_timer(prompt):
+    decision = resolve_capability_decision(prompt)
+    assert decision.intent == "timer.manage"
+    assert decision.requires_live_data is True
+    assert decision.allow_llm_only is False
+

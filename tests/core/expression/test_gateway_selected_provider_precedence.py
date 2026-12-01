@@ -480,3 +480,33 @@ def test_runtime_capability_hints_do_not_exclude_ollama(monkeypatch):
     assert OpenAICompatibleEngine()._resolve_provider(task, False, registry) == "ollama-local"
     assert task.required_capabilities == ["memory.write", "artifact.code.read"]
     assert task.forbidden_capabilities == ["tools"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_structured_gateway_never_invokes_incompatible_engine(streaming):
+    settings = ExpressionSettings(active_engine="local", engine_fallback_order=[])
+    settings.engines["local"] = EngineConfig(enabled=True, type="builtin_provider_engine")
+    task = ExpressionTask(
+        task_id="structured-engine-fence",
+        kind="chat",
+        messages=[{"role": "user", "content": "Assess."}],
+        response_mode="text",
+        required_capabilities=[],
+        forbidden_capabilities=[],
+        response_schema={"type": "object"},
+    )
+
+    async def sink(_delta):
+        pytest.fail("Structured response must not stream")
+
+    if streaming:
+        task.token_sink = sink
+    with patch("ai_karen_engine.core.expression.gateway.get_engine") as factory:
+        with pytest.raises(
+            EngineUnavailableError,
+            match="structured_response_streaming_unsupported" if streaming
+            else "No model engine produced",
+        ):
+            await ExpressionGateway(settings).generate(task)
+        factory.assert_not_called()

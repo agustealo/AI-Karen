@@ -63,7 +63,7 @@ _VERIFIED_PRESENTATION_CONTEXT_KEYS = frozenset({
     "time", "date", "timezone", "resolved_timezone", "label",
     "extractedData", "insights", "required_capability", "target",
     "next_action", "provider", "search_providers", "crawl_provider",
-    "timer_receipt",
+    "timer_receipt", "stopwatch", "action",
 })
 
 _RUNTIME_RECEIPT = frozenset({
@@ -111,6 +111,55 @@ def _carries_value(value: Any) -> bool:
         return False
     if isinstance(value, (list, dict)):
         return bool(value)
+    return True
+
+
+_DIRECT_CAPABILITY_STATUS_KEYS = frozenset({
+    "status", "target", "next_action", "required_capability",
+    "missing_fields", "mode", "query",
+})
+
+
+def _is_bounded_direct_capability_status_context(metadata: Mapping[str, Any]) -> bool:
+    """Allow bounded status-only diagnostics from unavailable or clarification turns.
+
+    DirectCapabilityExecutor persists small text-only status hints (e.g.
+    capability_unavailable / missing_context) inside structured_content with no
+    presentation, attachment, or private tool payload. Allowing these bounded
+    diagnostics avoids permanently locking out ordinary conversations while still
+    requiring exact completed-run digest attestation in project_owned_history.
+    """
+    structured = metadata.get("structured_content")
+    if (
+        metadata.get("source") != "chat_runtime"
+        or not isinstance(metadata.get("request_id"), str)
+        or not metadata["request_id"]
+        or metadata.get("runtime_engine") != "direct_capability"
+        or metadata.get("actual_provider") is not None
+        or metadata.get("actual_model") is not None
+        or metadata.get("verified_presentations_v1") is not None
+        or not isinstance(structured, Mapping)
+        or not set(structured).issubset(_DIRECT_CAPABILITY_STATUS_KEYS)
+    ):
+        return False
+    resp = metadata.get("response_source")
+    status = structured.get("status")
+    valid_pair = (
+        (resp == "capability_unavailable" and metadata.get("degraded_mode") is True and status == "unavailable")
+        or (resp == "missing_context" and status == "needs_input")
+    )
+    if not valid_pair:
+        return False
+    for key, value in structured.items():
+        if key == "missing_fields":
+            if (
+                not isinstance(value, list)
+                or len(value) > 10
+                or any(not isinstance(item, str) or len(item) > 120 for item in value)
+            ):
+                return False
+        elif not isinstance(value, str) or len(value) > 200:
+            return False
     return True
 
 
@@ -488,6 +537,10 @@ def project_owned_history(
             elif _is_degraded_direct_search_context(metadata):
                 # Bounded degraded search diagnostics; raw sources remain
                 # withheld and exact completed-run attestation still runs below.
+                pass
+            elif _is_bounded_direct_capability_status_context(metadata):
+                # Bounded text-only unavailable/clarification status diagnostics;
+                # exact completed-run digest attestation still runs below.
                 pass
             else:
                 captured = metadata.get("verified_presentations_v1")
