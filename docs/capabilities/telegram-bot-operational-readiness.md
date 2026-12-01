@@ -549,8 +549,13 @@ or durable bot-ownership authority.
 
 Native authentication, delivery and provider inspections/mutations that resolve
 credentials must reject drift before native work. The adapter rechecks its
-activation after the asynchronous Vault read, so a stopped activation cannot
-authorize a new provider call from that read. A changed bundle is not accepted
+activation generation after the asynchronous Vault read, so a stopped
+activation cannot authorize a new provider call from that read, even if the
+same credentials are subsequently reactivated. A pending start is scoped to
+the tenant, connection and revision and is invalidated by stop, initialize
+or shutdown. A late Vault or provider identity response cannot publish a
+revoked activation or overwrite a newer attempt. Parallel starts of the
+same key and host-service rebinding during startup are rejected. A changed bundle is not accepted
 by another start at the same active revision. Rotate credentials through a
 separately authorized lifecycle transition and fresh activation; do not edit a
 running credential and assume the webhook or bot is still verified. An already
@@ -565,6 +570,32 @@ Regression evidence required: existing Telegram transport suite, including
 same-revision bot token, webhook secret and handle drift, new-revision
 activation, and stop during Vault resolution. Exact-head CI and independent
 review are required before merging.
+
+### Restart recovery prerequisite (KTELEGRAM-V2-02B)
+
+An enabled connection after process restart is not an active transport.
+The existing process-local credential digest is intentionally not durable.
+The existing registration claim and numeric bot ownership records must
+match the persisted connection revision. Telegram getMe and getWebhookInfo
+can attest the bot identity and configured destination with one resolved
+token, but getWebhookInfo does not attest the registered webhook signing
+secret. Existing recovery methods require an already active transport.
+
+Do not call ordinary start as a substitute for resume, or mark a restarted
+connection active merely because the bot and URL match. Audit the existing
+Vault credential version/rotation contract and durable registration
+evidence before implementing a staged, separately authorized resume that
+publishes local activation only after evidence is verified. The design
+must address stale or uncertain claims without automatically issuing
+setWebhook, releasing ownership, bypassing database guards or exposing
+credentials. A verified registration at an older revision is not a
+fresh claim. No restart endpoint or live-connectivity claim is added by
+the activation-generation correction.
+
+Regression tests additionally cover startup interrupted by stop,
+initialize or shutdown at either the Vault or provider boundary,
+same-credential stop/restart during an outstanding Vault read, stale
+start completion, duplicate startup and host-service rebinding.
 
 ### First-class channel development sequence (proposed, not acceptance)
 
