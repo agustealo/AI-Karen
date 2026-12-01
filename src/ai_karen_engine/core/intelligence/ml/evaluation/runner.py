@@ -16,6 +16,7 @@ from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     EvaluationCase,
     MetricResult,
     PredictionOutcome,
+    SemanticRankingEvaluation,
     evaluation_case_sha256,
 )
 from ai_karen_engine.core.intelligence.ml.evaluation.corpus import CanonicalEvaluationCorpus
@@ -25,6 +26,7 @@ from ai_karen_engine.core.intelligence.ml.evaluation.metrics import (
     compute_classification_metrics,
     compute_ece,
     compute_latency_metrics,
+    compute_semantic_ranking_metrics,
 )
 
 logger = logging.getLogger(__name__)
@@ -104,6 +106,107 @@ class BenchmarkRunner:
             evaluation_run_id=evaluation_run_id,
             evaluation_started_at=evaluation_started_at,
             evaluation_finished_at=evaluation_finished_at,
+        )
+
+    async def run_semantic_ranking(
+        self,
+        intelligence: Any,
+        *,
+        encoder_model_id: str,
+        encoder_model_version: str,
+    ) -> SemanticRankingEvaluation:
+        """Run fixed synthetic probes through the existing analysis path.
+
+        This offline diagnostic never issues a promotion receipt, records
+        learning outcomes, dispatches capabilities or grants authorization.
+        The reported encoder identity is checked but is not an artifact hash.
+        """
+        from ai_karen_engine.core.ai_runtime.capability_registry import get_capability_registry
+        from ai_karen_engine.core.ai_runtime.capability_types import CapabilityStatus
+
+        if not all(isinstance(value, str) and value.strip() for value in (
+            encoder_model_id, encoder_model_version,
+        )):
+            raise ValueError("Expected encoder identity is required")
+
+        def catalog_snapshot() -> tuple[tuple[str, str, str], ...]:
+            return tuple(
+                (item.id.value, item.name, item.description)
+                for item in get_capability_registry().list()
+                if item.status is CapabilityStatus.ENABLED
+            )
+
+        cases = self._corpus.semantic_ranking_cases()
+        catalog = catalog_snapshot()
+        catalog_ids = {item[0] for item in catalog}
+        expected_ids = {identifier for case in cases for identifier in case.expected_value}
+        if not cases or not expected_ids.issubset(catalog_ids):
+            raise ValueError("Ranking evaluation requires the enabled core catalog")
+        started = datetime.now(timezone.utc)
+        outcomes: list[PredictionOutcome] = []
+        for case in cases:
+            start = time.perf_counter()
+            prediction = None
+            error = None
+            try:
+                analysis = await intelligence.analyze(
+                    case.input_text, capability_ranking_requested=True,
+                )
+                evidence = analysis.semantic_features.get("capability_candidates")
+                if isinstance(evidence, dict) and evidence.get("status") == "ranked_advisory":
+                    candidates = evidence.get("candidates")
+                    if (
+                        evidence.get("encoder_model_id") != encoder_model_id
+                        or evidence.get("encoder_model_version") != encoder_model_version
+                    ):
+                        error = "encoder_identity_mismatch"
+                    elif (
+                        not isinstance(candidates, list)
+                        or len(candidates) != len(catalog_ids)
+                        or any(not isinstance(item, dict) for item in candidates)
+                        or any(not isinstance(item.get("capability_id"), str) for item in candidates)
+                        or {item["capability_id"] for item in candidates} != catalog_ids
+                    ):
+                        error = "candidate_catalog_mismatch"
+                    else:
+                        # Diagnostic projection of observed metadata only. It is
+                        # deliberately ineligible as a trained-model prediction.
+                        prediction = Prediction(
+                            task=PredictionTask.CAPABILITY,
+                            label="advisory_ranking",
+                            fallback_used=True,
+                            inference_method="advisory_diagnostic_projection",
+                            metadata={"semantic_candidates": evidence},
+                        )
+            except Exception as exc:
+                error = "ranking_analysis_failed"
+                logger.debug("Ranking probe %s failed: %s", case.case_id, type(exc).__name__)
+            latency = (time.perf_counter() - start) * 1000.0
+            if catalog_snapshot() != catalog:
+                raise RuntimeError("Capability catalog changed during evaluation")
+            outcomes.append(PredictionOutcome(
+                case_id=case.case_id,
+                task=case.task,
+                prediction=prediction,
+                expected_label=case.expected_label,
+                expected_value=case.expected_value,
+                fallback_used=prediction is not None,
+                error=error,
+                latency_ms=latency,
+                evaluated_case_sha256=evaluation_case_sha256(case) or "",
+            ))
+        metrics = compute_semantic_ranking_metrics(outcomes)
+        metrics.update(compute_latency_metrics(outcomes))
+        return SemanticRankingEvaluation(
+            dataset_version=self._corpus.SEMANTIC_RANKING_DATASET_VERSION,
+            encoder_model_id=encoder_model_id,
+            encoder_model_version=encoder_model_version,
+            sample_count=len(cases),
+            metrics=metrics,
+            outcomes=tuple(outcomes),
+            evaluation_run_id=uuid4().hex,
+            evaluation_started_at=started,
+            evaluation_finished_at=datetime.now(timezone.utc),
         )
 
     async def run_and_record(
