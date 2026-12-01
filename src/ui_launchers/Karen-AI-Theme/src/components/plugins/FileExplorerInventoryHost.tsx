@@ -13,7 +13,7 @@ import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope, type A
 import { useAuth } from '@/lib/useAuth';
 import { MAX_DRAFT_ATTACHMENTS, type DraftAttachment } from '../chat/copilotkit/useKarenPersistedDraft';
 import { ContentIntelligenceSelectionPanel } from './ContentIntelligenceSelectionPanel';
-import type { ExplorerCapability, ExplorerDestinationBrowser, ExplorerManagement, ExplorerMutation, ExplorerOperation } from '@/plugin_repo/file-explorer/FileExplorerPage';
+import type { ExplorerCapability, ExplorerDestinationBrowser, ExplorerManagement, ExplorerMutation, ExplorerOperation, ExplorerUploadDiscovery } from '@/plugin_repo/file-explorer/FileExplorerPage';
 
 interface ExplorerItem {
   source_id: string;
@@ -99,6 +99,7 @@ export interface FileExplorerInventoryProps extends Record<string, unknown> {
   pageKey: string;
   hierarchy?: HierarchyLocation;
   management?: ExplorerManagement;
+  uploadDiscovery?: ExplorerUploadDiscovery;
 }
 
 export type InventoryConsumer = 'file-explorer' | 'content-intelligence';
@@ -107,6 +108,28 @@ const INVENTORY_ENDPOINTS: Record<InventoryConsumer, string> = {
   'file-explorer': '/api/plugins/file-explorer/inventory',
   'content-intelligence': '/api/plugins/content-intelligence/inventory',
 };
+
+function uploadDiscoveryResponse(data: unknown): ExplorerUploadDiscovery {
+  if (!Array.isArray(data) || data.length > 1) throw new Error('Invalid upload discovery');
+  if (data.length === 0) return { status: 'empty' };
+  const item = data[0];
+  if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid upload discovery');
+  const keys = ['id', 'kind', 'recipes', 'mime_types', 'extensions', 'max_bytes', 'transfer_available', 'unavailable_reason'];
+  if (Object.keys(item).length !== keys.length || !keys.every(key => Object.prototype.hasOwnProperty.call(item, key)) ||
+      item.id !== 'explorer' || item.kind !== 'owner_library' || item.transfer_available !== false ||
+      !Array.isArray(item.recipes) || item.recipes.length !== 1 || item.recipes[0] !== 'store_only' ||
+      !Array.isArray(item.mime_types) || item.mime_types.length !== 1 || item.mime_types[0] !== 'text/plain' ||
+      !Array.isArray(item.extensions) || item.extensions.length < 1 || item.extensions.length > 2 ||
+      !item.extensions.every((ext: unknown) => ext === '.txt' || ext === '.md') ||
+      new Set(item.extensions).size !== item.extensions.length ||
+      !Number.isSafeInteger(item.max_bytes) || item.max_bytes < 1 ||
+      !['transfer_ingress_disabled', 'upload_ledger_unavailable', 'upload_storage_unavailable',
+        'upload_readiness_unavailable', 'transfer_acceptance_pending'].includes(item.unavailable_reason)) {
+    throw new Error('Invalid upload discovery');
+  }
+  return { status: 'reported', maxBytes: item.max_bytes, extensions: [...item.extensions],
+    reason: item.unavailable_reason };
+}
 
 const HEX_SHA256 = /^[a-f0-9]{64}$/;
 const MAX_PAGE_SIZE = 200;
@@ -357,6 +380,7 @@ export function FileExplorerInventoryHost({
   const [loading, setLoading] = useState(false);
   const generationRef = useRef(0);
   const managementEnabled = hierarchy && consumer === 'file-explorer' && mode === 'analysis';
+  const [uploadObservation, setUploadObservation] = useState<{ generation: number; scope: ApiPrincipalScope; value: ExplorerUploadDiscovery } | null>(null);
   const [capability, setCapability] = useState<{ generation: number; operations: ExplorerManagement['capabilities'] } | null>(null);
   const [mutationState, setMutationState] = useState<{ principalKey: string; message: string | null; busy: boolean } | null>(null);
   const mutationRef = useRef<{ generation: number; principalKey: string } | null>(null);
@@ -476,6 +500,32 @@ export function FileExplorerInventoryHost({
         if (!cancelled && generationRef.current === generation) setCapability({ generation, operations: {} });
       });
     return () => { cancelled = true; };
+  }, [managementEnabled, currentPage]);
+
+  useEffect(() => {
+    if (!managementEnabled || !currentPage?.principalScope || !isCurrentApiPrincipalScope(currentPage.principalScope)) return;
+    const scope = currentPage.principalScope;
+    const generation = currentPage.generation;
+    const controller = new AbortController();
+    let cancelled = false;
+    const publish = (value: ExplorerUploadDiscovery) => {
+      if (!cancelled && generationRef.current === generation && isCurrentApiPrincipalScope(scope)) {
+        setUploadObservation({ generation, scope, value });
+      }
+    };
+    const deadline = window.setTimeout(() => {
+      controller.abort();
+      publish({ status: 'unavailable' });
+    }, 30_000);
+    void apiClient.discoverOwnerUploadDestinations(scope, controller.signal)
+      .then(data => { if (!controller.signal.aborted) publish(uploadDiscoveryResponse(data)); })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        const status = error && typeof error === 'object' && 'status' in error ? error.status : undefined;
+        publish({ status: status === 401 || status === 403 ? 'denied' : 'unavailable' });
+      })
+      .finally(() => window.clearTimeout(deadline));
+    return () => { cancelled = true; window.clearTimeout(deadline); controller.abort(); };
   }, [managementEnabled, currentPage]);
 
   const attachedIds = useMemo(() => new Set(existingAttachments.map(item => item.source_id)), [existingAttachments]);
@@ -786,6 +836,11 @@ export function FileExplorerInventoryHost({
     onNextPage,
     pageKey: principalKey + ':' + (currentPage?.generation ?? 'pending'),
     hierarchy: currentPage?.hierarchy ? { ...currentPage.hierarchy, onNavigate, onNextFolders } : undefined,
+    uploadDiscovery: managementEnabled && currentPage?.principalScope &&
+      isCurrentApiPrincipalScope(currentPage.principalScope) ?
+        uploadObservation?.generation === currentPage.generation &&
+        isCurrentApiPrincipalScope(uploadObservation.scope) ? uploadObservation.value : { status: 'checking' }
+      : undefined,
     management: managementEnabled && currentPage?.hierarchy ? {
       capabilities: capability?.generation === currentPage.generation ? capability.operations : {},
       capabilityStatus: capability?.generation !== currentPage.generation ? 'checking' :
