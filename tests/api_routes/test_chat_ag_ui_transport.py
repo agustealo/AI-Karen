@@ -569,15 +569,18 @@ async def test_ag_ui_capabilities_are_derived_from_canonical_feature_flag(monkey
         "attachment_draft_submission": False,
     }
     for bridge in (False, True):
-        monkeypatch.setattr(
-            chat_ingress, "get_runtime_settings",
-            lambda: SimpleNamespace(features=SimpleNamespace(
-                enable_ag_ui_bridge=bridge, enable_ag_ui_durable_runs=True,
-            )),
-        )
-        capabilities = await chat_ingress.get_ag_ui_transport_capabilities(user=identity)
-        assert capabilities["attachment_draft_submission"] is bridge
-        assert capabilities["governed_history"] is bridge
+        for durable in (False, True):
+            for activated in (False, True):
+                monkeypatch.setattr(
+                    chat_ingress, "get_runtime_settings",
+                    lambda: SimpleNamespace(features=SimpleNamespace(
+                        enable_ag_ui_bridge=bridge, enable_ag_ui_durable_runs=durable,
+                        enable_ag_ui_attachment_submission=activated,
+                    )),
+                )
+                capabilities = await chat_ingress.get_ag_ui_transport_capabilities(user=identity)
+                assert capabilities["attachment_draft_submission"] is (bridge and durable and activated)
+                assert capabilities["governed_history"] is (bridge and durable)
 
 
 @pytest.mark.asyncio
@@ -1018,6 +1021,7 @@ def test_durable_user_submission_identity_is_validated(value):
 @pytest.mark.parametrize("scenario", [
     "valid", "missing", "substituted", "reordered", "stale",
     "foreign", "legacy", "v1", "opaque", "malformed", "transformed",
+    "activation_disabled", "activation_missing_refs", "activation_truthy_string",
 ])
 async def test_attachment_bound_ag_ui_handoff(monkeypatch, scenario):
     from ai_karen_engine.core.runtime import chat_run_lifecycle as lifecycle
@@ -1038,7 +1042,7 @@ async def test_attachment_bound_ag_ui_handoff(monkeypatch, scenario):
     ]
     submission = "draft-v2-7-" + draft_attachment_selection_digest(refs)
     selected = [dict(item) for item in refs]
-    if scenario == "missing":
+    if scenario in {"missing", "activation_missing_refs"}:
         selected = []
     elif scenario == "substituted":
         selected[0]["revision"] = "c" * 64
@@ -1064,6 +1068,9 @@ async def test_attachment_bound_ag_ui_handoff(monkeypatch, scenario):
         chat_ingress, "get_runtime_settings",
         lambda: SimpleNamespace(features=SimpleNamespace(
             enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=scenario != "legacy",
+            enable_ag_ui_attachment_submission=(
+                "true" if scenario == "activation_truthy_string" else not scenario.startswith("activation_")
+            ),
         )),
     )
     seen = []
@@ -1121,9 +1128,63 @@ async def test_attachment_bound_ag_ui_handoff(monkeypatch, scenario):
             await chat_ingress.stream_ag_ui_chat(
                 request=req, http_request=SimpleNamespace(headers={}), user=identity,
             )
-        expected = 404 if scenario == "foreign" else (
+        expected = 404 if scenario == "foreign" or scenario.startswith("activation_") else (
             409 if scenario in {"missing", "substituted", "reordered", "stale"} else 422
         )
         assert exc.value.status_code == expected
         assert not projected
         assert len(seen) == (1 if expected == 409 else 0)
+        if scenario.startswith("activation_"):
+            ownership.get_owned_snapshot.assert_not_awaited()
+            ownership.require_owned_conversation.assert_not_awaited()
+
+
+@pytest.mark.parametrize("value,expected", [(None, False), ("false", False), ("true", True)])
+def test_attachment_activation_is_explicit_and_requires_durable_transport(monkeypatch, value, expected):
+    from ai_karen_engine.config.runtime import RuntimeSettings, ag_ui_attachment_submission_enabled
+
+    monkeypatch.setenv("KARI_ENABLE_AG_UI_BRIDGE", "true")
+    monkeypatch.setenv("KARI_ENABLE_AG_UI_DURABLE_RUNS", "true")
+    if value is None:
+        monkeypatch.delenv("KARI_ENABLE_AG_UI_ATTACHMENT_SUBMISSION", raising=False)
+    else:
+        monkeypatch.setenv("KARI_ENABLE_AG_UI_ATTACHMENT_SUBMISSION", value)
+    settings = RuntimeSettings()
+    settings.apply_env_overrides()
+    assert ag_ui_attachment_submission_enabled(settings.features) is expected
+    settings.features.enable_ag_ui_durable_runs = False
+    assert not ag_ui_attachment_submission_enabled(settings.features)
+    if expected:
+        assert "AG-UI attachment submission requires bridge and durable runs" in settings.validate()
+
+
+def test_attachment_activation_rejects_invalid_environment_value(monkeypatch):
+    from ai_karen_engine.config.runtime import RuntimeSettings
+
+    monkeypatch.setenv("KARI_ENABLE_AG_UI_ATTACHMENT_SUBMISSION", "invalid")
+    with pytest.raises(ValueError, match="KARI_ENABLE_AG_UI_ATTACHMENT_SUBMISSION must be a boolean"):
+        RuntimeSettings().apply_env_overrides()
+
+
+@pytest.mark.asyncio
+async def test_disabled_attachment_retry_mutation_never_reaches_coordinator(monkeypatch):
+    from unittest.mock import Mock
+    from ai_karen_engine.services.database.repositories.conversation_repository import (
+        draft_attachment_selection_digest,
+    )
+
+    refs = [{"source_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "revision": "a" * 64}]
+    submission = "draft-v2-7-" + draft_attachment_selection_digest(refs)
+    monkeypatch.setattr(chat_ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=True),
+    ))
+    coordinator = Mock()
+    monkeypatch.setattr(chat_ingress, "get_chat_run_coordinator", coordinator)
+    payload = chat_ingress.AGUIDraftRetryRequest(submitted_text="Retained", attachment_references=refs)
+    with pytest.raises(HTTPException) as error:
+        await chat_ingress._ag_ui_draft_retry(
+            "7e76d870-5314-40ae-9478-513b843a9fd0", submission,
+            {"user_id": USER, "tenant_id": TENANT_A}, payload,
+        )
+    assert error.value.status_code == 404
+    coordinator.assert_not_called()

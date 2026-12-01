@@ -2,7 +2,7 @@ name: Plugin Ecosystem CI/CD
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, staging/kfile-upload-u2b2-runtime]
     paths:
       - 'src/ai_karen_engine/extensions/**'
       - 'src/ai_karen_engine/extensions/platform/api_routes/plugin_store_routes.py'
@@ -20,6 +20,8 @@ on:
       - 'supabase/migrations/*plugin_settings*.sql'
       - 'src/ui_launchers/Karen-AI-Theme/src/lib/PluginStoreService.ts'
       - 'src/ui_launchers/Karen-AI-Theme/src/lib/api.ts'
+      - 'src/ui_launchers/Karen-AI-Theme/src/lib/api.mutation-replay.test.ts'
+      - 'src/ui_launchers/Karen-AI-Theme/e2e/file-explorer-real-acceptance.spec.ts'
       - 'src/ui_launchers/Karen-AI-Theme/src/types/plugin.ts'
       - 'src/ui_launchers/Karen-AI-Theme/src/stores/PluginStore.ts'
       - 'src/ui_launchers/Karen-AI-Theme/src/components/plugins/**'
@@ -67,6 +69,8 @@ on:
       - 'docker/Dockerfile.plugins'
       - 'deploy/compose/docker-compose.plugins.yml'
       - '.github/workflows/plugin-ci.yml'
+      - '.github/workflows/karen-history-browser-acceptance.yml'
+      - 'tests/architecture/test_docker_browser_acceptance_contract.py'
   pull_request:
     branches: [main, develop]
     paths:
@@ -86,6 +90,8 @@ on:
       - 'supabase/migrations/*plugin_settings*.sql'
       - 'src/ui_launchers/Karen-AI-Theme/src/lib/PluginStoreService.ts'
       - 'src/ui_launchers/Karen-AI-Theme/src/lib/api.ts'
+      - 'src/ui_launchers/Karen-AI-Theme/src/lib/api.mutation-replay.test.ts'
+      - 'src/ui_launchers/Karen-AI-Theme/e2e/file-explorer-real-acceptance.spec.ts'
       - 'src/ui_launchers/Karen-AI-Theme/src/types/plugin.ts'
       - 'src/ui_launchers/Karen-AI-Theme/src/stores/PluginStore.ts'
       - 'src/ui_launchers/Karen-AI-Theme/src/components/plugins/**'
@@ -133,6 +139,8 @@ on:
       - 'docker/Dockerfile.plugins'
       - 'deploy/compose/docker-compose.plugins.yml'
       - '.github/workflows/plugin-ci.yml'
+      - '.github/workflows/karen-history-browser-acceptance.yml'
+      - 'tests/architecture/test_docker_browser_acceptance_contract.py'
   workflow_dispatch:
 
 concurrency:
@@ -240,6 +248,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Assert exact checked-out revision
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -301,6 +312,7 @@ jobs:
             tests/services/test_runtime_search_citation_validator.py \
             tests/architecture/test_grounded_article_reference_boundary.py \
             tests/architecture/test_extension_lifecycle_authority.py \
+            tests/architecture/test_docker_browser_acceptance_contract.py \
             tests/architecture/test_extension_route_authority.py \
             tests/architecture/test_shared_file_explorer_ui_boundary.py \
             tests/architecture/test_plugin_lifecycle_ingress_fence.py \
