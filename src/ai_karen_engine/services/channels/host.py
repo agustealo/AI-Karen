@@ -459,8 +459,8 @@ class ChannelHostServices:
             )
         ):
             raise PermissionError("Canonical Telegram transport unavailable")
-        # Revocation must remain available when the installation is no longer
-        # eligible for activation. The canonical service owns policy and CAS.
+        # The canonical service owns policy, durable CAS and local stop.
+        # This path does not grant policy exceptions for unavailable installations.
         return await self.activation.deactivate(
             tenant_id=tenant_id, connection_id=connection_id,
             user_id=user_id, session_id=session_id,
