@@ -34,7 +34,10 @@ def encoder_preflight(
     return None
 
 
-async def run(model_id: str, model_version: str, artifact_sha256: str) -> int:
+async def run(
+    model_id: str, model_version: str, artifact_sha256: str,
+    *, partition: str = "baseline", sentence_encoder: bool = False,
+) -> int:
     # This standalone process must not fetch a missing model from the network.
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -46,6 +49,14 @@ async def run(model_id: str, model_version: str, artifact_sha256: str) -> int:
 
     register_default_capabilities()
     intelligence = IntelligenceRuntime()
+    if sentence_encoder:
+        from ai_karen_engine.core.intelligence.ml.distilbert_config import DistilBertConfig
+
+        # Explicit offline diagnostic override, never a runtime promotion.
+        await intelligence._ml_runtime.initialize(DistilBertConfig(
+            model_name=model_id, pooling_strategy="masked_mean",
+            max_length=256, embedding_dimension=384, enable_fallback=False,
+        ))
     await intelligence.initialize()
     encoder = intelligence._ml_runtime.get_encoder("default")
     failure = "local_encoder_not_registered"
@@ -87,6 +98,7 @@ async def run(model_id: str, model_version: str, artifact_sha256: str) -> int:
         intelligence,
         encoder_model_id=model_id,
         encoder_model_version=model_version,
+        partition=partition,
     )
     coverage = result.metrics["ranking_coverage"]
     final_failure = encoder_preflight(
@@ -112,6 +124,9 @@ async def run(model_id: str, model_version: str, artifact_sha256: str) -> int:
     report = {
         "status": "observed_diagnostic" if complete else "incomplete_evidence",
         "dataset_version": result.dataset_version,
+        "partition": partition,
+        "pooling_strategy": encoder.config.pooling_strategy,
+        "max_length": encoder.config.max_length,
         "run_id": result.evaluation_run_id,
         "started_at": result.evaluation_started_at.isoformat(),
         "finished_at": result.evaluation_finished_at.isoformat(),
@@ -156,10 +171,15 @@ def main() -> int:
     parser.add_argument("--encoder-model-id", required=True)
     parser.add_argument("--encoder-model-version", required=True)
     parser.add_argument("--artifact-sha256", required=True, help="Expected registry-format digest of approved local artifact")
+    parser.add_argument("--partition", choices=("baseline", "calibration", "evaluation"), default="baseline")
+    parser.add_argument("--sentence-encoder", action="store_true", help="Use diagnostic-only sentence-encoder pooling configuration")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{64}", args.artifact_sha256):
         parser.error("--artifact-sha256 must be a lowercase SHA-256 digest")
-    return asyncio.run(run(args.encoder_model_id, args.encoder_model_version, args.artifact_sha256))
+    return asyncio.run(run(
+        args.encoder_model_id, args.encoder_model_version, args.artifact_sha256,
+        partition=args.partition, sentence_encoder=args.sentence_encoder,
+    ))
 
 
 if __name__ == "__main__":

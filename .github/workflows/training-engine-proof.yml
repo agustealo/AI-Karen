@@ -68,6 +68,18 @@ jobs:
     # deployment, promotion or tenant model-download authority.
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fixture: distilbert
+            model: distilbert/distilbert-base-uncased
+            reported_id: distilbert-base-uncased
+            revision: "12040accade4e8a0f71eabdb258fecc2e7e948be"
+          - fixture: minilm
+            model: sentence-transformers/all-MiniLM-L6-v2
+            reported_id: sentence-transformers/all-MiniLM-L6-v2
+            revision: "c9745ed1d9f207416be6d2e6f8de32d1f16199bf"
     env:
       PYTHONPATH: src
       OMP_NUM_THREADS: "2"
@@ -76,7 +88,11 @@ jobs:
       TRANSFORMERS_OFFLINE: "1"
       HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
       # Public upstream fixture revision; not a runtime default.
-      KAREN_PROOF_ENCODER_REVISION: "12040accade4e8a0f71eabdb258fecc2e7e948be"
+      KAREN_PROOF_ENCODER_REVISION: ${{ matrix.revision }}
+      KAREN_PROOF_ENCODER_MODEL: ${{ matrix.model }}
+      KAREN_PROOF_ENCODER_ID: ${{ matrix.reported_id }}
+      KAREN_PROOF_ENCODER_FIXTURE: ${{ matrix.fixture }}
+      SPACY_DOWNLOAD_MISSING: "false"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -110,11 +126,15 @@ jobs:
           config = DistilBertConfig()
           catalog = json.loads(Path("config_assets/model_download_recommendations.json").read_text())
           item = next(x for x in catalog["recommendations"] if x["id"] == "distilbert-semantic-encoder")
-          model_id = item["model_id"]
+          model_id = os.environ["KAREN_PROOF_ENCODER_MODEL"]
           if item["license"] != "Apache-2.0" or item.get("gated", False):
               raise SystemExit("Public fixture license/admission changed")
-          if model_id.rsplit("/", 1)[-1] != config.model_name:
-              raise SystemExit("Configured default encoder differs from fixture")
+          fixture = os.environ["KAREN_PROOF_ENCODER_FIXTURE"]
+          if fixture == "distilbert":
+              if model_id != item["model_id"] or model_id.rsplit("/", 1)[-1] != config.model_name:
+                  raise SystemExit("Configured default encoder differs from fixture")
+          elif fixture != "minilm" or model_id != "sentence-transformers/all-MiniLM-L6-v2":
+              raise SystemExit("Unrecognized comparative fixture")
           revision = os.environ["KAREN_PROOF_ENCODER_REVISION"]
           root = Path(config.local_model_root)
           source = root / model_id.replace("/", "--") / revision
@@ -136,15 +156,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/ci/semantic_capability_ranking_live_proof.py \
-            --encoder-model-id distilbert-base-uncased \
-            --encoder-model-version current \
-            --artifact-sha256 "$KAREN_PROOF_ARTIFACT_SHA256" | tee semantic-ranking-diagnostic.json
+          options=()
+          if [[ "$KAREN_PROOF_ENCODER_FIXTURE" == "minilm" ]]; then
+            options+=(--sentence-encoder)
+          fi
+          for partition in baseline calibration evaluation; do
+            python scripts/ci/semantic_capability_ranking_live_proof.py \
+              --encoder-model-id "$KAREN_PROOF_ENCODER_ID" \
+              --encoder-model-version current \
+              --artifact-sha256 "$KAREN_PROOF_ARTIFACT_SHA256" \
+              --partition "$partition" "${options[@]}" | tee "semantic-ranking-$partition.json"
+          done
       - name: Retain observed diagnostic report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: semantic-ranking-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
-          path: semantic-ranking-diagnostic.json
+          name: semantic-ranking-${{ matrix.fixture }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: semantic-ranking-*.json
           if-no-files-found: warn
           retention-days: 7

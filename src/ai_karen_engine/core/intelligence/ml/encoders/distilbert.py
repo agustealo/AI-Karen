@@ -297,6 +297,14 @@ class DistilBertSemanticEncoder(SemanticEncoder):
         outputs = await loop.run_in_executor(None, self._model_forward, inputs)
         if self.config.pooling_strategy == "mean":
             embeddings = outputs.last_hidden_state.mean(dim=1).squeeze()
+        elif self.config.pooling_strategy == "masked_mean":
+            # Sentence-embedding models require attention-mask-aware pooling.
+            hidden = outputs.last_hidden_state
+            mask = inputs["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+            embeddings = (
+                (hidden * mask).sum(dim=1)
+                / mask.sum(dim=1).clamp(min=1e-9)
+            ).squeeze(0)
         elif self.config.pooling_strategy == "cls":
             embeddings = outputs.last_hidden_state[:, 0, :].squeeze()
         elif self.config.pooling_strategy == "max":
