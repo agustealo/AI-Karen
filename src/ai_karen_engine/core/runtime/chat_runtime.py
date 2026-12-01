@@ -6828,7 +6828,7 @@ class ChatRuntime:
                     and 0 < calls_before < meter.model_calls <= decision.max_model_calls
                     and receipt.evidence_refs == proposal.evidence_refs == expected_refs
                     and type(receipt.evidence_refs[0][0]) is int
-                    and (receipt.transport is None or receipt.to_transport_projection() is not None)
+                    and receipt.to_transport_projection() is not None
                 ):
                     logger.warning("assessment_rejected:delivery_receipt")
                     proposal = None
