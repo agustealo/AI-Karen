@@ -596,9 +596,10 @@ async def test_remote_session_revocation_requires_scoped_committed_write(commit_
 
 @pytest.mark.asyncio
 async def test_remote_session_revocation_refuses_current_and_foreign_targets():
+    current_token = token()
     current = SimpleNamespace(
         session_token=uuid.uuid4(),
-        access_token=token(),
+        access_token=current_token,
         is_active=True,
     )
     db = FakeDbSession(current)
@@ -607,7 +608,7 @@ async def test_remote_session_revocation_refuses_current_and_foreign_targets():
     svc._emit_audit_event = AsyncMock()
     with pytest.raises(ValueError, match="Use Sign out"):
         await svc.revoke_account_session(
-            USER_ID, TENANT_ID, str(current.session_token), token()
+            USER_ID, TENANT_ID, str(current.session_token), current_token
         )
     assert db.committed is False
     assert current.is_active is True
