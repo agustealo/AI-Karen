@@ -122,6 +122,33 @@ and reject legacy claims without sufficient version evidence. Matching
 getMe/getWebhookInfo responses alone cannot verify the remote signing secret.
 No new resume or provider mutation path is introduced here.
 
+The host-bound `ChannelVaultSecretResolver.resolve_snapshot` now exposes
+the single audited snapshot for trusted callers requiring generation evidence.
+Do not separately resolve a version and a plaintext bundle, or fall back to
+unversioned reads on snapshot failure. Existing transport mapping callers
+remain compatible.
+
+The existing disposable `tests/integration/test_plugin_vault_postgres.py`
+scenario now exercises the channel snapshot under its restricted database
+role. A paused access audit and independent PostgreSQL NOWAIT probes check
+that both credential and provider rows remain locked, followed by canonical
+rotation, cross-tenant denial, disabled-provider denial and failed-audit
+checks. This is submitted test coverage, not a claim of passing live proof.
+
+### Registration-binding prerequisite (KTELEGRAM-V2-02D)
+
+Extend the existing registration claim rather than create a second ledger.
+The claim must bind the exact audited snapshot used for the native POST,
+not a separate preflight version read. Revalidate that generation at
+completion and resume; keep unresolved claims and global bot ownership
+fenced. Legacy claims without version evidence must remain ineligible for
+restart authorization. An uncertain POST followed by a matching URL
+does not independently attest the signing secret, even if the local
+credential version matches: a pre-existing webhook can have that URL.
+Distinguish provider acceptance of the exact secret-bearing mutation from
+read-only reconciliation. A version field alone cannot upgrade uncertain
+or legacy evidence to trusted restart proof.
+
 Acceptance requires the existing channel secret-resolution and resolver test
 suites plus real PostgreSQL concurrent read/rotation, provider disable and
 audit rollback proof. The version contract is deterministic but is not a
