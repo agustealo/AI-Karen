@@ -13,6 +13,9 @@ from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     SelectiveRankingSummary,
     SelectiveRankingThreshold,
     SelectiveRiskPoint,
+    EvaluationCase,
+    SemanticGroupEndpoint,
+    SemanticQualificationCriteria,
 )
 
 
@@ -477,3 +480,134 @@ def calibrate_selective_ranking(
         None,
     )
     return selected, curve
+
+
+def exact_binomial_upper_bound(failures: int, trials: int, alpha: float) -> float | None:
+    """One-sided Clopper-Pearson upper limit, conditional on independent trials.
+
+    Invert P(X <= failures | p) = alpha. Bound the cohort and use log-space
+    terms to avoid underflow/overflow at the endpoints. No observations yield
+    no bound, not a favorable zero.
+    """
+    if (
+        type(failures) is not int or type(trials) is not int
+        or not 0 <= failures <= trials <= 1000
+        or type(alpha) not in (int, float) or not 0 < alpha < 1
+    ):
+        raise ValueError("Invalid binomial bound inputs")
+    if trials == 0:
+        return None
+    if failures == trials:
+        return 1.0
+    if failures == 0:
+        return -math.expm1(math.log(alpha) / trials)
+    log_coefficients = [
+        math.lgamma(trials + 1) - math.lgamma(k + 1) - math.lgamma(trials - k + 1)
+        for k in range(failures + 1)
+    ]
+    low, high = 0.0, 1.0
+    for _ in range(55):
+        probability = (low + high) / 2
+        if probability == low or probability == high:
+            break
+        log_p = math.log(probability)
+        log_q = math.log1p(-probability)
+        cdf = math.fsum(
+            math.exp(coefficient + k * log_p + (trials - k) * log_q)
+            for k, coefficient in enumerate(log_coefficients)
+        )
+        if cdf > alpha:
+            low = probability
+        else:
+            high = probability
+    return high
+
+
+def compute_semantic_group_endpoints(
+    cases: tuple[EvaluationCase, ...],
+    outcomes: tuple[PredictionOutcome, ...],
+    threshold: SelectiveRankingThreshold | None,
+    criteria: SemanticQualificationCriteria,
+) -> tuple[SemanticGroupEndpoint, ...]:
+    """Count each declared group once per endpoint, with worst-case failures.
+
+    Caller must validate exact case/report identity and corpus commitments.
+    Group labels alone cannot establish statistical independence. Intervals
+    are hypothetical under independent, representative group trials.
+    """
+    from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
+
+    if not isinstance(criteria, SemanticQualificationCriteria):
+        raise ValueError("Explicit qualification criteria required")
+    if not 1 <= len(cases) == len(outcomes) <= 1000:
+        raise ValueError("Qualification requires complete bounded observations")
+    summary = summarize_selective_ranking(outcomes, threshold)
+    groups: dict[str, list[SelectiveRankingCase]] = defaultdict(list)
+    for case, observation in zip(cases, summary.cases, strict=True):
+        if (
+            case.case_id != observation.case_id
+            or tuple(case.expected_value) != observation.expected_ids
+            or not isinstance(case.evaluation_group_id, str)
+            or not case.evaluation_group_id
+        ):
+            raise ValueError("Qualification group or case mismatch")
+        groups[case.evaluation_group_id].append(observation)
+
+    # Endpoint events are group-wide: any applicable failure makes the group
+    # a failure, so paraphrase replication cannot inflate independent counts.
+    # Selection coverage concerns singleton requests, not necessary abstention
+    # on empty or multi-capability oracles.
+    events: dict[str, tuple[list[bool], float]] = {
+        "accepted_group_error": ([], criteria.maximum_accepted_group_error),
+        "singleton_coverage_failure": ([], criteria.maximum_singleton_coverage_failure),
+        "negative_admission": ([], criteria.maximum_negative_admission),
+        "multi_admission": ([], criteria.maximum_multi_admission),
+        "shortlist_failure": ([], criteria.maximum_shortlist_failure),
+        "multi_shortlist_failure": ([], criteria.maximum_multi_shortlist_failure),
+    }
+    capability_ids = sorted(item.value for item in CapabilityId)
+    for identifier in capability_ids:
+        events[f"shortlist_capability:{identifier}"] = (
+            [], criteria.maximum_per_capability_shortlist_failure,
+        )
+    for rows in groups.values():
+        accepted = [row for row in rows if row.selected_id is not None]
+        singleton = [row for row in rows if row.oracle_kind == "single"]
+        negative = [row for row in rows if row.oracle_kind == "empty"]
+        multi = [row for row in rows if row.oracle_kind == "multi"]
+        relevant = [row for row in rows if row.expected_ids]
+        for name, eligible, failed in (
+            ("accepted_group_error", accepted, any(row.selection_correct is not True for row in accepted)),
+            ("singleton_coverage_failure", singleton, any(row.selected_id is None for row in singleton)),
+            ("negative_admission", negative, any(row.selected_id is not None for row in negative)),
+            ("multi_admission", multi, any(row.selected_id is not None for row in multi)),
+            ("shortlist_failure", relevant, any(row.shortlist_complete is not True for row in relevant)),
+            ("multi_shortlist_failure", multi, any(row.shortlist_complete is not True for row in multi)),
+        ):
+            if eligible:
+                events[name][0].append(failed)
+        for identifier in capability_ids:
+            applicable = [row for row in relevant if identifier in row.expected_ids]
+            if applicable:
+                events[f"shortlist_capability:{identifier}"][0].append(
+                    any(identifier not in row.shortlist for row in applicable)
+                )
+
+    # Count all predeclared endpoints, even those with no observations, in
+    # the family-wise error budget. Do not drop inconvenient subgroups.
+    alpha = criteria.family_alpha / len(events)
+    endpoints = []
+    for name, (values, ceiling) in events.items():
+        trials = len(values)
+        failures = sum(values)
+        upper = exact_binomial_upper_bound(failures, trials, alpha)
+        endpoints.append(SemanticGroupEndpoint(
+            name=name, group_count=trials, failure_count=failures,
+            observed_failure_rate=failures / trials if trials else None,
+            conditional_upper_bound=upper, endpoint_alpha=alpha,
+            maximum_failure_rate=ceiling, minimum_groups=criteria.minimum_groups,
+            numerical_target_met=(
+                trials >= criteria.minimum_groups and upper is not None and upper <= ceiling
+            ),
+        ))
+    return tuple(endpoints)

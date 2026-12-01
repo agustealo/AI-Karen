@@ -297,3 +297,84 @@ class SemanticCorpusIntegrity:
     holdout_group_count: int
     independent_evaluation_admitted: bool = field(default=False, init=False)
     runtime_authorized: bool = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticQualificationCriteria:
+    """Explicit proposed numerical targets, never default production policy.
+
+    Failure ceilings apply to conservative group-level events. Each endpoint
+    must have at least minimum_groups eligible declared groups.
+    """
+
+    minimum_groups: int
+    family_alpha: float
+    maximum_accepted_group_error: float
+    maximum_singleton_coverage_failure: float
+    maximum_negative_admission: float
+    maximum_multi_admission: float
+    maximum_shortlist_failure: float
+    maximum_multi_shortlist_failure: float
+    maximum_per_capability_shortlist_failure: float
+
+    def __post_init__(self) -> None:
+        if type(self.minimum_groups) is not int or not 1 <= self.minimum_groups <= 1000:
+            raise ValueError("Invalid qualification group minimum")
+        if (
+            type(self.family_alpha) not in (int, float)
+            or not 0 < self.family_alpha < 1
+        ):
+            raise ValueError("Invalid qualification family alpha")
+        ceilings = (
+            self.maximum_accepted_group_error, self.maximum_singleton_coverage_failure,
+            self.maximum_negative_admission, self.maximum_multi_admission,
+            self.maximum_shortlist_failure, self.maximum_multi_shortlist_failure,
+            self.maximum_per_capability_shortlist_failure,
+        )
+        if any(type(value) not in (int, float) or not 0 < value < 1 for value in ceilings):
+            raise ValueError("Invalid qualification failure ceiling")
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticQualificationPlan:
+    """Local preregistration projection, not an approved qualification policy."""
+
+    calibration_freeze_sha256: str
+    development_sha256: str
+    holdout_sha256: str
+    criteria: SemanticQualificationCriteria
+    frozen_at: str
+    method_version: str = field(default="group_failure_exact_bonferroni_v1", init=False)
+
+    def sha256(self) -> str:
+        return diagnostic_sha256(asdict(self))
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticGroupEndpoint:
+    name: str
+    group_count: int
+    failure_count: int
+    observed_failure_rate: float | None
+    conditional_upper_bound: float | None
+    endpoint_alpha: float
+    maximum_failure_rate: float
+    minimum_groups: int
+    numerical_target_met: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticQualificationDiagnostic:
+    """Conditional statistics; never an independent qualification receipt."""
+
+    plan_sha256: str
+    evaluation_run_id: str
+    corpus_integrity: SemanticCorpusIntegrity
+    evidence_complete: bool
+    endpoints: tuple[SemanticGroupEndpoint, ...]
+    shortlist_numerical_targets_met: bool
+    selection_numerical_targets_met: bool
+    independent_evaluation_admitted: bool = field(default=False, init=False)
+    independent_groups_verified: bool = field(default=False, init=False)
+    runtime_authorized: bool = field(default=False, init=False)
+    promotion_eligible: bool = field(default=False, init=False)

@@ -19,11 +19,16 @@ from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     PredictionOutcome,
     SemanticRankingEvaluation,
     SemanticCalibrationFreeze,
+    SemanticQualificationCriteria,
+    SemanticQualificationPlan,
+    SemanticQualificationDiagnostic,
     diagnostic_sha256,
     SelectiveRankingEvaluation,
     evaluation_case_sha256,
 )
-from ai_karen_engine.core.intelligence.ml.evaluation.corpus import CanonicalEvaluationCorpus
+from ai_karen_engine.core.intelligence.ml.evaluation.corpus import (
+    CanonicalEvaluationCorpus, validate_semantic_holdout_structure,
+)
 from ai_karen_engine.core.intelligence.ml.evaluation.metrics import (
     compute_brier_score,
     compute_capability_metrics,
@@ -31,6 +36,7 @@ from ai_karen_engine.core.intelligence.ml.evaluation.metrics import (
     compute_ece,
     compute_latency_metrics,
     compute_semantic_ranking_metrics,
+    compute_semantic_group_endpoints,
     calibrate_selective_ranking,
     semantic_ranked_candidates,
     summarize_selective_ranking,
@@ -223,7 +229,7 @@ class BenchmarkRunner:
         )
 
     def _validate_semantic_report(
-        self, report: SemanticRankingEvaluation, partition: str,
+        self, report: SemanticRankingEvaluation, cases: list[EvaluationCase],
     ) -> None:
         if (
             not isinstance(report, SemanticRankingEvaluation)
@@ -237,8 +243,9 @@ class BenchmarkRunner:
             or report.evaluation_finished_at > datetime.now(timezone.utc)
         ):
             raise ValueError("Selective ranking report identity or window mismatch")
-        cases = self._corpus.semantic_ranking_partition(partition)
-        catalog_ids = {identifier for case in cases for identifier in case.expected_value}
+        from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
+
+        catalog_ids = {identifier.value for identifier in CapabilityId}
         if (
             not cases
             or report.sample_count != len(cases)
@@ -283,7 +290,7 @@ class BenchmarkRunner:
             or re.fullmatch(r"[0-9a-f]{40}", source_revision) is None
         ):
             raise ValueError("Invalid calibration execution identity")
-        self._validate_semantic_report(calibration, "calibration")
+        self._validate_semantic_report(calibration, self._corpus.semantic_ranking_partition("calibration"))
         if not all(semantic_ranked_candidates(outcome) for outcome in calibration.outcomes):
             raise ValueError("Incomplete calibration ranking evidence")
         threshold, curve = calibrate_selective_ranking(calibration.outcomes)
@@ -327,7 +334,7 @@ class BenchmarkRunner:
             or frozen.sha256() != expected_freeze_sha256
         ):
             raise ValueError("Selective ranking freeze mismatch")
-        self._validate_semantic_report(evaluation, "evaluation")
+        self._validate_semantic_report(evaluation, self._corpus.semantic_ranking_partition("evaluation"))
         if (
             evaluation.evaluation_run_id == frozen.calibration_run_id
             or (frozen.encoder_model_id, frozen.encoder_model_version)
@@ -369,6 +376,103 @@ class BenchmarkRunner:
             calibration_curve=frozen.calibration_curve,
             calibration=frozen.calibration,
             evaluation=summarize_selective_ranking(evaluation.outcomes, frozen.threshold),
+        )
+
+    def freeze_semantic_qualification_plan(
+        self,
+        frozen: SemanticCalibrationFreeze,
+        *,
+        expected_freeze_sha256: str,
+        development_sha256: str,
+        holdout_sha256: str,
+        criteria: SemanticQualificationCriteria,
+    ) -> SemanticQualificationPlan:
+        """Predeclare numerical targets without accessing holdout contents."""
+        if (
+            not isinstance(frozen, SemanticCalibrationFreeze)
+            or frozen.sha256() != expected_freeze_sha256
+            or not isinstance(criteria, SemanticQualificationCriteria)
+            or any(
+                not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                for value in (development_sha256, holdout_sha256)
+            )
+            or development_sha256 == holdout_sha256
+            or datetime.fromisoformat(frozen.frozen_at) > datetime.now(timezone.utc)
+        ):
+            raise ValueError("Invalid semantic qualification plan")
+        return SemanticQualificationPlan(
+            calibration_freeze_sha256=expected_freeze_sha256,
+            development_sha256=development_sha256,
+            holdout_sha256=holdout_sha256,
+            criteria=criteria,
+            frozen_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    def assess_semantic_qualification(
+        self,
+        plan: SemanticQualificationPlan,
+        frozen: SemanticCalibrationFreeze,
+        evaluation: SemanticRankingEvaluation,
+        *,
+        expected_plan_sha256: str,
+        development: list[EvaluationCase],
+        holdout: list[EvaluationCase],
+        artifact_sha256: str,
+        config_sha256: str,
+        source_revision: str,
+    ) -> SemanticQualificationDiagnostic:
+        """Analyze supplied observations; never issue independent admission.
+
+        No holdout execution path is introduced. Trusted custody, complete
+        development inventory, actual reviewer and artifact attestation
+        remain separate prerequisites, not inferred from local hashes.
+        """
+        if (
+            not isinstance(plan, SemanticQualificationPlan)
+            or plan.sha256() != expected_plan_sha256
+            or not isinstance(frozen, SemanticCalibrationFreeze)
+            or frozen.sha256() != plan.calibration_freeze_sha256
+        ):
+            raise ValueError("Semantic qualification commitment mismatch")
+        integrity = validate_semantic_holdout_structure(
+            development, holdout,
+            expected_development_sha256=plan.development_sha256,
+            expected_holdout_sha256=plan.holdout_sha256,
+        )
+        self._validate_semantic_report(evaluation, holdout)
+        if (
+            evaluation.evaluation_run_id == frozen.calibration_run_id
+            or (evaluation.encoder_model_id, evaluation.encoder_model_version)
+            != (frozen.encoder_model_id, frozen.encoder_model_version)
+            or evaluation.catalog_sha256 != frozen.catalog_sha256
+            or (artifact_sha256, config_sha256, source_revision)
+            != (frozen.artifact_sha256, frozen.config_sha256, frozen.source_revision)
+        ):
+            raise ValueError("Semantic qualification execution identity mismatch")
+        if not (
+            datetime.fromisoformat(frozen.frozen_at)
+            <= datetime.fromisoformat(plan.frozen_at)
+            <= evaluation.evaluation_started_at
+        ):
+            raise ValueError("Semantic qualification plan must precede evaluation")
+        evidence_complete = all(semantic_ranked_candidates(outcome) for outcome in evaluation.outcomes)
+        endpoints = compute_semantic_group_endpoints(
+            tuple(holdout), evaluation.outcomes, frozen.threshold, plan.criteria,
+        )
+        shortlist = [item for item in endpoints if "shortlist" in item.name]
+        selection = [item for item in endpoints if "shortlist" not in item.name]
+        return SemanticQualificationDiagnostic(
+            plan_sha256=expected_plan_sha256,
+            evaluation_run_id=evaluation.evaluation_run_id,
+            corpus_integrity=integrity,
+            evidence_complete=evidence_complete,
+            endpoints=endpoints,
+            shortlist_numerical_targets_met=evidence_complete and all(
+                item.numerical_target_met for item in shortlist
+            ),
+            selection_numerical_targets_met=evidence_complete and all(
+                item.numerical_target_met for item in selection
+            ),
         )
 
     async def run_and_record(

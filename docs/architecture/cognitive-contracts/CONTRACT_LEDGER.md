@@ -218,3 +218,41 @@ Existing exposed probes are not independently reviewed and cannot be promoted.
 No new store, registry, runtime selection or approval path. Independent
 custodian, genuinely unseen cases, reviewer and preregistered statistical
 targets remain outstanding. New exact-head tests/CI pending.
+
+
+## KOSA-01B.2A.2D.4C: Conditional grouped statistical qualification
+
+**Implementation candidate; independent qualification HOLD.** Previous head
+c5c3254bc3f3a9d08a50c91ea0ea64236a320e8b passed all three Training Engine
+Proof 46574427648 jobs (140 regression passes, 3 skips). Both real encoders
+emitted a calibration freeze before evaluation inference, with matching
+configuration and artifact observations. MiniLM seal
+da85935582f1f29c6e3743c945f2efd8c6d0c8fe4b193d735855c528b6873c08;
+DistilBERT seal
+c3d0d5341682298accebc7f91ce75e146a987d4b00bc793ea0b23c7e22e38d43.
+Artifacts 15451708603 and 15452427514, respectively. Selective correct
+admissions remained 1/1 and 2/4. No independent review.
+
+Explicit proposed criteria and local plan digest bind the existing calibration
+freeze, ordered development/holdout commitments, endpoint ceilings, minimum
+eligible group counts, family alpha and method version before evaluation.
+No default production thresholds or automatic approval. The canonical runner
+can assess supplied exact case-bound observations, without opening a new
+holdout execution path. Separate group-level endpoints count any failure in a
+declared group: accepted selection error, singleton coverage failure, negative
+admissions, multi-capability single-selection admissions, complete shortlist
+failure, multi-capability shortlist failure and each canonical capability's
+shortlist omission. All declared endpoints share a Bonferroni error budget;
+one-sided exact binomial upper bounds are conditional on independent,
+representative group trials. Missing denominators yield null, missing rankings
+block both numerical target summaries, and duplicated paraphrases within a
+group do not increase its statistical count. Shortlist and selection numerical
+targets are separate, not execution permission or promotion.
+
+The local plan cannot prove independent custody, complete development inventory,
+reviewer truth, representative sampling or training disjointness. The supplied
+report is not a trusted external receipt. All independent/admission/promotion
+flags remain false regardless of numerical targets. Independently agreed
+criteria, reviewed groups, trusted pre-exposure commitments, a governed holdout
+execution path and actual independent evidence remain outstanding. No change to
+runtime routing or release gates. New exact-head regression execution pending.

@@ -975,3 +975,146 @@ def test_semantic_holdout_structure_rejects_overlap_and_commitment_drift():
             validate_semantic_holdout_structure(
                 development, [replace(holdout[0], **change)], **commitments,
             )
+
+
+def test_exact_binomial_upper_bound_is_conservative_and_handles_empty():
+    from ai_karen_engine.core.intelligence.ml.evaluation.metrics import exact_binomial_upper_bound
+
+    assert exact_binomial_upper_bound(0, 0, 0.05) is None
+    assert exact_binomial_upper_bound(0, 1, 0.05) == pytest.approx(0.95)
+    assert exact_binomial_upper_bound(0, 59, 0.05) < 0.05
+    assert exact_binomial_upper_bound(1, 2, 0.05) == pytest.approx(0.95 ** 0.5)
+    assert exact_binomial_upper_bound(5, 5, 0.05) == 1
+    assert exact_binomial_upper_bound(500, 1000, 0.05) == pytest.approx(0.526482, abs=1e-5)
+    for invalid in ((True, 3, 0.05), (4, 3, 0.05), (0, 1001, 0.05), (0, 3, float("nan"))):
+        with pytest.raises(ValueError):
+            exact_binomial_upper_bound(*invalid)
+
+
+def _qualification_criteria():
+    from ai_karen_engine.core.intelligence.ml.evaluation.contracts import SemanticQualificationCriteria
+
+    return SemanticQualificationCriteria(
+        minimum_groups=2, family_alpha=0.05,
+        maximum_accepted_group_error=0.1, maximum_singleton_coverage_failure=0.2,
+        maximum_negative_admission=0.1, maximum_multi_admission=0.1,
+        maximum_shortlist_failure=0.1, maximum_multi_shortlist_failure=0.1,
+        maximum_per_capability_shortlist_failure=0.1,
+    )
+
+
+def test_semantic_group_statistics_count_worst_case_not_paraphrases():
+    from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
+        EvaluationCase, SelectiveRankingThreshold,
+    )
+    from ai_karen_engine.core.intelligence.ml.evaluation.metrics import compute_semantic_group_endpoints
+
+    def case(identifier, group, expected):
+        return EvaluationCase(
+            identifier, PredictionTask.CAPABILITY, identifier, "",
+            expected_value=expected, evaluation_group_id=group,
+        )
+
+    cases = (
+        case("a", "shared", ["text.embed"]),
+        case("b", "shared", ["text.embed"]),
+        case("c", "negative", []),
+        case("d", "multi", ["text.embed", "text.generate"]),
+        case("e", "missing", ["text.embed"]),
+    )
+    outcomes = (
+        _ranking_outcome("a", ["text.embed"], [("text.embed", 0.9), ("text.generate", 0.2)]),
+        _ranking_outcome("b", ["text.embed"], [("text.generate", 0.9), ("text.embed", 0.2)]),
+        _ranking_outcome("c", [], [("text.embed", 0.9), ("text.generate", 0.2)]),
+        _ranking_outcome("d", ["text.embed", "text.generate"], [("text.embed", 0.9), ("text.generate", 0.2)]),
+        _ranking_outcome("e", ["text.embed"], [], status="unavailable"),
+    )
+    result = compute_semantic_group_endpoints(
+        cases, outcomes, SelectiveRankingThreshold(0.5, 0.1), _qualification_criteria(),
+    )
+    endpoints = {item.name: item for item in result}
+    assert endpoints["accepted_group_error"].group_count == 3
+    assert endpoints["accepted_group_error"].failure_count == 3
+    assert endpoints["singleton_coverage_failure"].group_count == 2
+    assert endpoints["singleton_coverage_failure"].failure_count == 1
+    assert endpoints["negative_admission"].failure_count == 1
+    assert endpoints["multi_admission"].failure_count == 1
+    assert endpoints["multi_shortlist_failure"].failure_count == 0
+    assert endpoints["shortlist_failure"].failure_count == 1
+    assert endpoints["shortlist_capability:text.embed"].group_count == 3
+    assert endpoints["shortlist_capability:text.embed"].failure_count == 1
+    assert endpoints["shortlist_capability:text.generate"].group_count == 1
+    assert all(not item.numerical_target_met for item in result)
+    assert sum(item.endpoint_alpha for item in result) == pytest.approx(0.05)
+    assert any(item.group_count == 0 and item.conditional_upper_bound is None for item in result)
+
+
+def test_semantic_qualification_plan_binds_targets_and_stays_diagnostic():
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
+    from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
+        SemanticRankingEvaluation, evaluation_case_sha256,
+    )
+    from ai_karen_engine.core.intelligence.ml.evaluation.corpus import semantic_grouped_cohort_sha256
+
+    runner = BenchmarkRunner()
+    catalog = sorted(item.value for item in CapabilityId)
+    identity = dict(artifact_sha256="b" * 64, config_sha256="c" * 64, source_revision="d" * 40)
+
+    def report(cases, run_id):
+        outcomes = []
+        for case in cases:
+            outcome = _ranking_outcome(case.case_id, case.expected_value, [
+                (identifier, 0.5) for identifier in catalog
+            ])
+            outcome.evaluated_case_sha256 = evaluation_case_sha256(case)
+            outcomes.append(outcome)
+        now = datetime.now(timezone.utc)
+        return SemanticRankingEvaluation(
+            dataset_version=cases[0].dataset_version, encoder_model_id="test-encoder",
+            encoder_model_version="test-version", sample_count=len(cases),
+            metrics={}, outcomes=tuple(outcomes), evaluation_run_id=run_id,
+            evaluation_started_at=now, evaluation_finished_at=now, catalog_sha256="a" * 64,
+        )
+
+    calibration_cases = CanonicalEvaluationCorpus.semantic_ranking_partition("calibration")
+    frozen = runner.freeze_semantic_calibration(report(calibration_cases, "cal"), **identity)
+    development = [replace(case, evaluation_group_id="development") for case in calibration_cases]
+    holdout = [replace(
+        calibration_cases[0], case_id="new-test", input_text="Synthetic contract fixture only",
+        dataset_version="fixture-holdout-v1", evaluation_group_id="new-group",
+    )]
+    criteria = _qualification_criteria()
+    plan = runner.freeze_semantic_qualification_plan(
+        frozen, expected_freeze_sha256=frozen.sha256(),
+        development_sha256=semantic_grouped_cohort_sha256(development),
+        holdout_sha256=semantic_grouped_cohort_sha256(holdout), criteria=criteria,
+    )
+    evaluation = report(holdout, "eval")
+
+    def assess(selected_plan=plan, observed=evaluation, **overrides):
+        return runner.assess_semantic_qualification(
+            selected_plan, frozen, observed, expected_plan_sha256=plan.sha256(),
+            development=development, holdout=holdout, **(identity | overrides),
+        )
+
+    result = assess()
+    assert result.evidence_complete is True
+    assert result.shortlist_numerical_targets_met is False
+    assert result.selection_numerical_targets_met is False
+    assert result.independent_evaluation_admitted is False
+    assert result.independent_groups_verified is False
+    assert result.runtime_authorized is False
+    assert result.promotion_eligible is False
+    with pytest.raises(ValueError, match="commitment"):
+        assess(replace(plan, criteria=replace(criteria, minimum_groups=1)))
+    with pytest.raises(ValueError, match="execution identity"):
+        assess(artifact_sha256="e" * 64)
+    with pytest.raises(ValueError, match="precede evaluation"):
+        assess(observed=replace(
+            evaluation, evaluation_started_at=datetime.fromisoformat(frozen.frozen_at),
+        ))
+    evaluation.outcomes[0].prediction = None
+    assert assess().evidence_complete is False
+    assert assess().shortlist_numerical_targets_met is False
