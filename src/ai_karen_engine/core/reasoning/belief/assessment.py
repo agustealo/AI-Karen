@@ -403,13 +403,17 @@ class BeliefEngine:
                 refuted = right in pos.get(left, set())
             elif kind == "all":
                 entailed = left == right or right in subset.get(left, set())
-                refuted = right in disjoint.get(left, set()) or any(
+                # Disjointness alone does not establish that the subject class
+                # has members. Refute a universal only with a counterexample.
+                refuted = any(
                     left in pos.get(s, set()) and right in neg.get(s, set())
                     for s in pos
                 )
             else:  # "no"
                 entailed = right in disjoint.get(left, set())
-                refuted = right in subset.get(left, set()) or any(
+                # A subset relation can hold for an empty class. A shared
+                # member, not the relation itself, refutes disjointness.
+                refuted = any(
                     left in pos.get(s, set()) and right in pos.get(s, set())
                     for s in pos
                 )
