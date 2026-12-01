@@ -13,6 +13,8 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any, Optional
 
+import anyio
+
 from ai_karen_engine.config.runtime import get_runtime_settings
 from ai_karen_engine.core.logging import get_structured_logger
 from ai_karen_engine.core.model_runtime.provider_contracts import NativeRetirementUnverified
@@ -463,32 +465,37 @@ class ChatRunCoordinator:
         except BaseException as exc:
             # Connection cancellation must not become a successful assistant
             # turn. The runtime generator itself owns provider cleanup.
-            if not terminal and (not cleanup_attempted or upstream_closed):
-                await close_upstream(strict=True)
-                try:
-                    await self._repository.finish(
-                        lease,
-                        status="cancelled" if isinstance(
-                            exc, (asyncio.CancelledError, GeneratorExit)
-                        ) else "failed",
-                        error_code=(
-                            "CHAT_STREAM_CANCELLED"
-                            if isinstance(exc, (asyncio.CancelledError, GeneratorExit))
-                            else "CHAT_RUN_LEASE_LOST"
-                        ),
-                    )
-                except Exception as cleanup_exc:
-                    logger.error(
-                        "Chat run terminal cleanup failed",
-                        extra={
-                            "execution_id": lease.execution_id,
-                            "correlation_id": lease.correlation_id,
-                            "error_type": type(cleanup_exc).__name__,
-                        },
-                    )
+            # ASGI disconnects cancel an AnyIO scope at every checkpoint.
+            # Shield retirement AND the fenced terminal transaction together;
+            # shielding only the child await leaves the durable run unresolved.
+            with anyio.CancelScope(shield=True):
+                if not terminal and (not cleanup_attempted or upstream_closed):
+                    await close_upstream(strict=True)
+                    try:
+                        await self._repository.finish(
+                            lease,
+                            status="cancelled" if isinstance(
+                                exc, (asyncio.CancelledError, GeneratorExit)
+                            ) else "failed",
+                            error_code=(
+                                "CHAT_STREAM_CANCELLED"
+                                if isinstance(exc, (asyncio.CancelledError, GeneratorExit))
+                                else "CHAT_RUN_LEASE_LOST"
+                            ),
+                        )
+                    except Exception as cleanup_exc:
+                        logger.error(
+                            "Chat run terminal cleanup failed",
+                            extra={
+                                "execution_id": lease.execution_id,
+                                "correlation_id": lease.correlation_id,
+                                "error_type": type(cleanup_exc).__name__,
+                            },
+                        )
             raise
         finally:
-            await close_upstream()
+            with anyio.CancelScope(shield=True):
+                await close_upstream()
 
 
 def get_chat_run_coordinator() -> ChatRunCoordinator:
