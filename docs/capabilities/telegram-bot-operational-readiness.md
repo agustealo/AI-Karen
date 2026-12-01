@@ -430,8 +430,9 @@ accepts only `{"expected_revision": 2}`. It requires an authenticated,
 active verified operator and a fresh `channel.recover` RBAC, RuntimePolicy
 and action-gate decision. The trusted host checks the enabled tenant-scoped
 Telegram connection, exact revision, and durable claim. Only an **expired
-`uncertain`** claim is eligible. A pending, unexpired, absent, or previously
-verified claim is not promoted.
+`uncertain`** claim is eligible for provider verification. An expired
+`in_flight` claim is eligible only for SQL quarantine, as described below.
+An unexpired, absent, or previously verified claim is not promoted.
 
 The canonical adapter resolves one bot token from the host-governed Vault,
 performs read-only `getMe` and `getWebhookInfo` using that **same token**,
@@ -449,8 +450,25 @@ inbound messages, successful model execution or delivery of an outbound
 reply. It never issues `setWebhook`, `deleteWebhook`, retries an unknown
 POST, deletes a claim, changes the owner, or erases credentials.
 
-An interrupted `in_flight` claim remains blocked and requires a separate
-governed recovery design; a claim expiry alone never authorizes a retry.
+### KTELEGRAM-V2-02D1: abandoned claim quarantine
+
+The same authorized recovery endpoint can atomically transition an expired
+`in_flight` claim to `uncertain`. This path requires the matching enabled
+Telegram connection revision and its retained global bot owner. It does
+not require an active adapter or configured public webhook origin and makes
+no provider call. The response is strictly
+`{"claim_verified":false,"claim_released":false,"bot_ownership_released":false,"live_connected":false}`.
+A false verification result here means quarantine committed, not provider
+acceptance. A concurrent winner or stale transition is reported as unverified.
+A separate authorized call is required for any read-only provider recovery.
+
+The claim token and owner remain unchanged; late completions cannot promote
+an already quarantined claim. An expired lease alone does not authorize a
+retry, ownership release, or credential-bound runtime attestation. A matching
+provider URL also does not prove the exact registered signing secret.
+The real PostgreSQL claim-concurrency suite covers quarantine races, stale
+scope, late completion and continued mutation/lifecycle denial. Execution
+and independent review are required before acceptance.
 No cross-tenant bot ownership transfer is provided. An external operator
 could change Telegram's webhook after any observation, so real inbound
 and outbound acceptance remains mandatory before declaring the channel live.
