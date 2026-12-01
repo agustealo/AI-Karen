@@ -1,5 +1,7 @@
 "use client";
 
+import SourceList from "@/components/chat/SourceList";
+
 /**
  * CopilotKit v2 assistant-message slot for backend-attested saved CUSTOM events.
  * CopilotKit owns text/toolbar/scroll/composer; existing Karen presentation
@@ -7,6 +9,7 @@
  */
 import {
   CopilotChatAssistantMessage,
+  CopilotChatToolCallsView,
   CopilotChatUserMessage,
 } from "@copilotkit/react-core/v2";
 import { useAuth } from "@/lib/useAuth";
@@ -380,7 +383,12 @@ export function KarenCopilotUserMessage(
       >
         {speaker}
       </p>
-      <CopilotChatUserMessage {...props} />
+      {/* Native edit/branch callbacks are not a Karen conversation mutation
+          contract. Keep the saved message immutable until one is verified. */}
+      <CopilotChatUserMessage {...props}
+        onEditMessage={undefined} editButton={undefined}
+        onSwitchToBranch={undefined} branchNavigation={undefined}
+        branchIndex={undefined} numberOfBranches={undefined} />
     </div>
   );
 }
@@ -536,6 +544,48 @@ function HistoricalAttachments({ count, messageId }: { count: number; messageId:
   );
 }
 
+/**
+ * Pinned SDK toolCallsView is rendered after native Markdown/tool calls and
+ * before its toolbar. Keep the native tool renderer and add only the already
+ * validated response parts; no new message store or execution path.
+ */
+function KarenCopilotResponseContent(props: ComponentProps<typeof CopilotChatToolCallsView>) {
+  const parts = useContext(VerifiedHistoryContext).get(props.message.id) || [];
+  const receiptPart = parts.find(part => part.type === "receipt");
+  const receipt = receiptPart?.type === "receipt" ? receiptPart.value : null;
+  // Stable order within each group; never render empty agent-step wrappers.
+  // Agent steps remain owned by the response context rail.
+  const indexed = parts.map((part, index) => ({ part, index }));
+  const orderedParts = [
+    ...indexed.filter(({ part }) => part.type === "presentation" ||
+      part.type === "attachment_history" || part.type === "plugin_management"),
+    ...indexed.filter(({ part }) => part.type === "citations"),
+    ...indexed.filter(({ part }) => part.type === "integrity"),
+  ];
+  return (
+    <>
+      <CopilotChatToolCallsView {...props} />
+      {orderedParts.map(({ part, index }) => (
+        <div key={index} data-testid="karen-copilot-verified-part">
+          {part.type === "presentation" &&
+            <KarenSafePresentation data={part.value} />}
+          {part.type === "citations" &&
+            <section aria-label="Previously verified citations">
+              <SourceList verifiedUrls={part.value.urls} />
+            </section>}
+          {part.type === "attachment_history" &&
+            <HistoricalAttachments count={part.value.attachment_count} messageId={props.message.id} />}
+          {part.type === "integrity" &&
+            <KarenResponseIntegrity data={part.value} />}
+          {part.type === "plugin_management" &&
+            <KarenPluginManagementPreflight data={part.value} />}
+        </div>
+      ))}
+      {receipt && <KarenExecutionNotice data={receipt} />}
+    </>
+  );
+}
+
 export function KarenCopilotAssistantMessage(
   props: ComponentProps<typeof CopilotChatAssistantMessage>,
 ) {
@@ -556,39 +606,24 @@ export function KarenCopilotAssistantMessage(
       >
         Karen
       </p>
-      <CopilotChatAssistantMessage {...props} additionalToolbarItems={<>
+      {/* Native optional buttons render when a callback OR slot is supplied.
+          Neither is an authorized mutation/feedback contract. Speech stays
+          with Karen's existing authenticated preference and playback owner. */}
+      <CopilotChatAssistantMessage {...props}
+        onRegenerate={undefined} regenerateButton={undefined}
+        onThumbsUp={undefined} thumbsUpButton={undefined}
+        onThumbsDown={undefined} thumbsDownButton={undefined}
+        onReadAloud={undefined} readAloudButton={undefined}
+        toolCallsView={KarenCopilotResponseContent} additionalToolbarItems={<>
         {props.additionalToolbarItems}
         <KarenBrowserSpeechPlayback key={props.message.id} message={props.message} compact />
         {receipt && toolbarShows && <div data-testid="karen-copilot-verified-part">
           <KarenRestoredExecutionReceipt data={receipt} compact />
         </div>}
       </>} />
-      {receipt && <KarenExecutionNotice data={receipt} />}
-      {parts.map((part, index) => part.type === "receipt" && toolbarShows ? null : (
-        <div key={index} data-testid="karen-copilot-verified-part">
-          {part.type === "presentation" &&
-            <KarenSafePresentation data={part.value} />}
-          {part.type === "citations" &&
-            <section aria-label="Previously verified citations" className="my-3 rounded-xl border border-border/70 p-3">
-              <h3 className="font-semibold text-sm">Previously verified citations</h3>
-              <p className="text-xs text-muted-foreground">Historical fetched sources. Current availability is not verified.</p>
-              <ul className="space-y-1 mt-2">
-                {part.value.urls.map(url => <li key={url}>
-                  <a href={url} target="_blank" rel="noopener noreferrer"
-                    className="break-all underline text-sm">{url}</a>
-                </li>)}
-              </ul>
-            </section>}
-          {part.type === "attachment_history" &&
-            <HistoricalAttachments count={part.value.attachment_count} messageId={props.message.id} />}
-          {part.type === "receipt" &&
-            <KarenRestoredExecutionReceipt data={part.value} />}
-          {part.type === "integrity" &&
-            <KarenResponseIntegrity data={part.value} />}
-          {part.type === "plugin_management" &&
-            <KarenPluginManagementPreflight data={part.value} />}
-        </div>
-      ))}
+      {receipt && !toolbarShows && <div data-testid="karen-copilot-verified-part">
+        <KarenRestoredExecutionReceipt data={receipt} />
+      </div>}
     </div>
   );
 }

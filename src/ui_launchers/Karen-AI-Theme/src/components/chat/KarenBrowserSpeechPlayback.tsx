@@ -11,7 +11,6 @@ import { apiClient } from "@/lib/api";
 import { readPreferredBrowserVoiceURI } from "@/lib/browser-voice-preference";
 
 type SpeechPart = { type?: unknown; text?: unknown };
-type SpeechState = "idle" | "speaking";
 
 /**
  * Per-tab shared output lifecycle. This is the already-existing playback
@@ -124,9 +123,13 @@ function speechChunks(text: string): string[] {
 }
 
 export function KarenBrowserSpeechPlayback({ message, compact = false }: { message: unknown; compact?: boolean }) {
-  const [state, setState] = useState<SpeechState>("idle");
+  const [active, setActive] = useState(false);
+  const playbackPhase = useAssistantPlaybackPhase();
   const [error, setError] = useState<string | null>(null);
   const session = useRef<(() => void) | null>(null);
+  // The shared output owner supplies the phase; local state only identifies
+  // whether this button owns that session, including batched owner transfers.
+  const state = active && session.current === activePlayback ? playbackPhase : "idle";
   const text = extractAssistantSpeech(message);
   const eligible = text.length > 0 && text.length <= 8000;
 
@@ -170,7 +173,7 @@ export function KarenBrowserSpeechPlayback({ message, compact = false }: { messa
       releaseVoiceOutput?.();
       releaseVoiceOutput = null;
       if (session.current === stopSession) session.current = null;
-      setState("idle");
+      setActive(false);
     };
     const beginChunk = (resolve: () => void, reject: (error: SafeSpeechError) => void) => {
       let settled = false;
@@ -187,13 +190,22 @@ export function KarenBrowserSpeechPlayback({ message, compact = false }: { messa
       pendingResolve = done;
       return {
         done,
+        started: () => {
+          if (!stopped && !settled && pendingResolve === done) {
+            markVoiceOutputSpeaking(stopSession);
+          }
+        },
         fail: (message: string) => settle(new SafeSpeechError(message)),
       };
     };
 
     session.current = stopSession;
     releaseVoiceOutput = claimVoiceOutput(stopSession, "preparing");
-    setState("speaking");
+    setActive(true);
+
+    const preparing = () => {
+      if (!stopped && activePlayback === stopSession) publishPlaybackPhase("preparing");
+    };
 
     const playBrowser = async (chunks: string[]) => {
       if (!synth || typeof SpeechSynthesisUtterance === "undefined") {
@@ -212,16 +224,17 @@ export function KarenBrowserSpeechPlayback({ message, compact = false }: { messa
       }
       for (const chunk of chunks) {
         if (stopped) break;
+        preparing();
         await new Promise<void>((resolve, reject) => {
           const completion = beginChunk(resolve, reject);
           const utterance = new SpeechSynthesisUtterance(chunk);
           utterance.voice = selected;
           utterance.lang = selected.lang;
+          utterance.onstart = completion.started;
           utterance.onend = completion.done;
           utterance.onerror = () => completion.fail("Browser speech playback failed.");
           try {
             synth.speak(utterance);
-            if (!stopped) markVoiceOutputSpeaking(stopSession);
           } catch {
             completion.fail("The browser could not start speech playback.");
           }
@@ -232,6 +245,7 @@ export function KarenBrowserSpeechPlayback({ message, compact = false }: { messa
     const playLocal = async (engineId: string, voiceId: string, chunks: string[]) => {
       for (const chunk of chunks) {
         if (stopped) break;
+        preparing();
         const wav = await apiClient.synthesizeLocalVoice(engineId, voiceId, chunk, abort.signal);
         if (stopped) break;
         objectUrl = URL.createObjectURL(wav);
@@ -241,9 +255,7 @@ export function KarenBrowserSpeechPlayback({ message, compact = false }: { messa
           const completion = beginChunk(resolve, reject);
           playing.onended = completion.done;
           playing.onerror = () => completion.fail("Karen's local speech could not be played.");
-          void playing.play().then(() => {
-            if (!stopped) markVoiceOutputSpeaking(stopSession);
-          }).catch(() => completion.fail("Karen's local speech could not be played."));
+          void playing.play().then(completion.started).catch(() => completion.fail("Karen's local speech could not be played."));
         });
         if (stopped) break;
         playing.pause();
@@ -291,15 +303,18 @@ export function KarenBrowserSpeechPlayback({ message, compact = false }: { messa
       <button
         type="button"
         onClick={play}
-        aria-label={state === "speaking" ? "Stop reading Karen's reply" : "Read Karen's reply aloud"}
-        title={state === "speaking" ? "Stop reading" : "Read aloud using your saved local speech engine or browser voice."}
+        aria-label={state === "preparing" ? "Cancel speech preparation" : state === "speaking" ? "Stop reading Karen's reply" : "Read Karen's reply aloud"}
+        title={state === "preparing" ? "Cancel speech preparation" : state === "speaking" ? "Stop reading" : "Read aloud using your saved local speech engine or browser voice."}
         className={compact ? "inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none sm:h-9 sm:w-9" : "inline-flex h-9 items-center gap-2 rounded-lg border border-border/70 px-3 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"}
       >
-        {state === "speaking"
+        {state !== "idle"
           ? <Square className={compact ? "h-[18px] w-[18px]" : "h-3.5 w-3.5"} aria-hidden="true" />
           : <Volume2 className={compact ? "h-[18px] w-[18px]" : "h-3.5 w-3.5"} aria-hidden="true" />}
-        {!compact && (state === "speaking" ? "Stop reading" : "Read aloud")}
+        {!compact && (state === "preparing" ? "Cancel preparation" : state === "speaking" ? "Stop reading" : "Read aloud")}
       </button>
+      <span role="status" className={state === "preparing" ? "text-xs text-muted-foreground" : "sr-only"}>
+        {state === "preparing" ? "Preparing speech…" : state === "speaking" ? "Reading aloud" : ""}
+      </span>
       {error && <p role="alert" className="min-w-0 break-words text-xs text-destructive">{error}</p>}
     </div>
   );

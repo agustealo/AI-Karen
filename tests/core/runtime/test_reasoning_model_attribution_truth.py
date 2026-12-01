@@ -9,6 +9,7 @@ import pytest
 
 
 from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+from ai_karen_engine.core.runtime.contracts import ResponseProvenance, ResponseSource
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
     ChatExecutionRequest,
@@ -63,6 +64,13 @@ async def test_reasoning_strategy_cannot_forge_observed_model_provenance(
             "soft_reasoning_model": "configured-not-observed",
             "actual_provider": "forged-model-provider",
             "actual_model": "forged-model",
+            "provenance": ResponseProvenance(
+                response_source=ResponseSource.MODEL,
+                provider="forged-model-provider",
+                model="forged-model",
+                correlation_id=request.context.correlation_id,
+                decision_id="policy-1",
+            ),
             "response_source": "model",
             "fallback_level": 0,
             "verification_strategy_executed": not verifier_executed,
@@ -115,6 +123,7 @@ async def test_reasoning_strategy_cannot_forge_observed_model_provenance(
     assert metadata["actual_provider"] is None
     assert metadata["actual_model"] is None
     assert metadata["response_source"] == "reasoning"
+    assert "provenance" not in metadata
     expected_calls = reported_calls if reserved_calls is None else reserved_calls
     assert metadata["reasoning_model_calls"] == expected_calls
     assert meter.consume_model_call.await_count == (
@@ -136,3 +145,25 @@ async def test_reasoning_strategy_cannot_forge_observed_model_provenance(
     assert activation_calls[0]["decision"] is decision
     assert activation_calls[0]["authenticated_context"] is request.context
     assert activation_calls[0]["execution_meter"] is meter
+
+
+@pytest.mark.parametrize("generation_receipt", ["absent", "none", "observed"])
+def test_combined_reasoning_generation_never_inherits_preflight_provenance(generation_receipt):
+    forged = ResponseProvenance(
+        response_source=ResponseSource.MODEL, provider="preflight", model="forged",
+    )
+    observed = ResponseProvenance(
+        response_source=ResponseSource.MODEL, provider="ollama-local", model="observed",
+    )
+    reasoning = {"provenance": forged, "reasoning_id": "reason-1"}
+    generation = {"actual_provider": "ollama-local", "actual_model": "observed"}
+    if generation_receipt != "absent":
+        generation["provenance"] = observed if generation_receipt == "observed" else None
+    combined = ChatRuntime._combine_reasoning_and_generation_receipts(reasoning, generation)
+    assert combined["reasoning_id"] == "reason-1"
+    if generation_receipt == "absent":
+        assert "provenance" not in combined
+    else:
+        assert combined["provenance"] is generation["provenance"]
+    assert reasoning["provenance"] is forged
+    assert combined["actual_model"] == "observed"
