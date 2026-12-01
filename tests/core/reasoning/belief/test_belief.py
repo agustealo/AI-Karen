@@ -591,6 +591,128 @@ class TestCategoricalEntailmentReconciliation:
         ) is None
 
 
+class TestQuantityEntailmentReconciliation:
+    def test_removal_entailment_is_active(self):
+        engine = BeliefEngine()
+        res = engine.assess_quantity_entailment(
+            ("The sealed box contains exactly four tokens. Two tokens are removed and none are added.",),
+            "The box contains exactly two tokens.",
+        )
+        assert res is not None
+        assert res.verdict is BeliefVerdict.ACTIVE
+
+    def test_addition_entailment_is_active(self):
+        engine = BeliefEngine()
+        res = engine.assess_quantity_entailment(
+            ("The crate contains exactly two bottles. Three bottles are added and none are removed.",),
+            "The crate contains exactly five bottles.",
+        )
+        assert res is not None
+        assert res.verdict is BeliefVerdict.ACTIVE
+
+    def test_digit_counts_derive_the_same_way(self):
+        engine = BeliefEngine()
+        res = engine.assess_quantity_entailment(
+            ("The sealed box contains exactly 4 tokens. 2 tokens are removed.",),
+            "The box contains exactly 2 tokens.",
+        )
+        assert res is not None
+        assert res.verdict is BeliefVerdict.ACTIVE
+
+    def test_explicit_count_conflict_is_conflicting(self):
+        engine = BeliefEngine()
+        for claimed in ("exactly five tokens", "exactly six tokens", "exactly zero tokens"):
+            res = engine.assess_quantity_entailment(
+                ("The sealed box contains exactly four tokens. Two tokens are removed and none are added.",),
+                f"The box contains {claimed}.",
+            )
+            assert res is not None
+            assert res.verdict is BeliefVerdict.CONFLICTING
+
+    def test_word_numbers_of_any_scale_derive(self):
+        engine = BeliefEngine()
+        res = engine.assess_quantity_entailment(
+            ("The vault contains exactly two thousand four hundred coins. One hundred five coins are removed and none are added.",),
+            "The vault contains exactly two thousand two hundred ninety-five coins.",
+        )
+        assert res is not None
+        assert res.verdict is BeliefVerdict.ACTIVE
+
+    def test_predicate_quantity_mismatch_is_conflicting(self):
+        engine = BeliefEngine()
+        res = engine.assess_quantity_entailment(
+            ("The sealed box contains exactly four tokens. Two tokens are removed and none are added.",),
+            "The box contains exactly two rubies.",
+        )
+        assert res is None
+
+    def test_modifier_introducing_candidate_referent_is_refused(self):
+        engine = BeliefEngine()
+        res = engine.assess_quantity_entailment(
+            ("The sealed box contains exactly four tokens. Two tokens are removed and none are added.",),
+            "The red box contains exactly two tokens.",
+        )
+        assert res is None
+
+    def test_candidate_with_its_own_delta_is_refused(self):
+        engine = BeliefEngine()
+        res = engine.assess_quantity_entailment(
+            ("The sealed box contains exactly four tokens.",),
+            "The sealed box contains exactly four tokens and two tokens are removed.",
+        )
+        assert res is None
+
+    def test_approximate_and_bounded_modes_are_refused(self):
+        engine = BeliefEngine()
+        for premise in (
+            "The sealed box contains about four tokens.",
+            "The sealed box contains at least four tokens.",
+            "The sealed box contains at most four tokens.",
+            "The sealed box contains roughly four tokens.",
+        ):
+            assert engine.assess_quantity_entailment(
+                (premise,), "The box contains exactly four tokens.",
+            ) is None
+
+    def test_qualified_predicate_prose_is_refused(self):
+        engine = BeliefEngine()
+        assert engine.assess_quantity_entailment(
+            ("The sealed box contains exactly four tokens. The remaining tokens are blue.",),
+            "The box contains exactly four tokens.",
+        ) is None
+
+    def test_general_prose_returns_none_for_model_assessor(self):
+        engine = BeliefEngine()
+        assert engine.assess_quantity_entailment(
+            ("All bottles contain 500 ml. This bottle contains 500 ml.",),
+            "This bottle contains 500 ml.",
+        ) is None
+
+    def test_cross_referenced_delta_noun_is_refused(self):
+        engine = BeliefEngine()
+        res = engine.assess_quantity_entailment(
+            ("The crate contains exactly four bottles. Two tokens are removed.",),
+            "The crate contains exactly two bottles.",
+        )
+        assert res is None
+
+    def test_conflicting_base_counts_are_refused(self):
+        engine = BeliefEngine()
+        res = engine.assess_quantity_entailment(
+            ("The crate contains exactly four bottles. The crate contains exactly nine bottles.",),
+            "The crate contains exactly two bottles.",
+        )
+        assert res is None
+
+    def test_no_subject_match_is_refused(self):
+        engine = BeliefEngine()
+        res = engine.assess_quantity_entailment(
+            ("The sealed box contains exactly four tokens. Two tokens are removed and none are added.",),
+            "The crate contains exactly two tokens.",
+        )
+        assert res is None
+
+
 __all__ = [
     "TestClaimAssessment",
     "TestTemporalTruth",
@@ -600,4 +722,5 @@ __all__ = [
     "TestTenantIsolation",
     "TestConfidenceMetrics",
     "TestCategoricalEntailmentReconciliation",
+    "TestQuantityEntailmentReconciliation",
 ]

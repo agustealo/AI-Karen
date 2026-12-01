@@ -169,6 +169,10 @@ def _resolve_premise_judgment(
         binding.premises, binding.candidate,
     )
     if belief_assessment is None:
+        belief_assessment = BeliefEngine().assess_quantity_entailment(
+            binding.premises, binding.candidate,
+        )
+    if belief_assessment is None:
         return proposal, "provider"
     if belief_assessment.verdict is BeliefVerdict.ACTIVE:
         label = "supported"
