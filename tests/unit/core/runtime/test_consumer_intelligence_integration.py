@@ -242,6 +242,18 @@ class TestOutcomeOrientedCapabilityResolution:
             ('He said "I want the latest news about Kenya"', "general.chat", None, None),
             ("Write a Python example of a task manager class", "general.chat", None, None),
             ("Teach me how to create a task in Python", "general.chat", None, None),
+            ("Write a Python script to search the web for Kenya news", "general.chat", None, None),
+            ("Teach me how to search the web", "general.chat", None, None),
+            ("What's the weather in Detroit without searching online?", "general.chat", None, None),
+            ("Give me the latest news about Kenya and send email", "general.chat", None, None),
+            ("I want the latest news about Kenya and send an email to Alice", "general.chat", None, None),
+            ("Current events in Detroit and delete all tasks", "general.chat", None, None),
+            (
+                "I want you to create a simple task to monitor logs and send an email",
+                "general.chat",
+                None,
+                None,
+            ),
             # Distinct task types: personal commitment vs recurring automation vs bounded demo
             ("Create a task to review notes", "planner.create", "planner.create", None),
             ("I want you to create a task to review notes", "planner.create", "planner.create", None),

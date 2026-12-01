@@ -858,6 +858,20 @@ def _strip_leading_courtesy(text: str) -> str:
     return value
 
 
+_COMPOUND_SIDE_EFFECT = re.compile(
+    r"\b(?:"
+    r"send\s+(?:an?\s+)?(?:email|message|slack|sms|notification)"
+    r"|email\s+(?:it|them|this|me|to)"
+    r"|delete|remove|drop|wipe|post\s+to|publish"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _has_compound_side_effect(q: str) -> bool:
+    return bool(q and _COMPOUND_SIDE_EFFECT.search(q))
+
+
 def _is_quoted_or_attributed_request(query: str) -> bool:
     raw = str(query or "").strip()
     if not raw:
@@ -907,6 +921,7 @@ def _resolve_public_current_info_outcome(
         or _is_quoted_or_attributed_request(query)
         or _is_educational_or_code_request(q)
         or _is_private_resource_query(q)
+        or _has_compound_side_effect(q)
     ):
         return None
 
@@ -989,9 +1004,9 @@ def _resolve_task_outcome(
     ):
         return None
     normalized = _strip_leading_courtesy(q)
-    if re.search(
-        r"\b(?:daily|recurring|every\s*day|send\s+email|delete|remove|drop|example\s+of)\b",
-        normalized,
+    if (
+        _has_compound_side_effect(normalized)
+        or re.search(r"\b(?:daily|recurring|every\s*day|example\s+of)\b", normalized)
     ):
         return None
     if (
@@ -1127,7 +1142,10 @@ def resolve_capability_decision(
         if intent == "search.general" and (
             private_update
             or private_happening
-            or (handoff_question is None and (private_resource or no_web_requested))
+            or (
+                handoff_question is None
+                and (private_resource or no_web_requested or _is_educational_or_code_request(q))
+            )
         ):
             matched = False
         if intent == "time.current":
@@ -1138,6 +1156,8 @@ def resolve_capability_decision(
                 or _looks_like_location_first_weather(query)
                 or _looks_like_forecast_target(query)
             )
+            if handoff_question is None and no_web_requested:
+                matched = False
         if matched:
             return CapabilityDecision(
                 intent=intent,
