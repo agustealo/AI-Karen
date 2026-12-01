@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 from typing import Any
+from collections.abc import Sequence
+import re
+import unicodedata
 
 from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
 from ai_karen_engine.core.intelligence.ml.contracts import PredictionTask
-from ai_karen_engine.core.intelligence.ml.evaluation.contracts import EvaluationCase
+from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
+    EvaluationCase, SemanticCorpusIntegrity, diagnostic_sha256, evaluation_case_sha256,
+)
 
 
 class CanonicalEvaluationCorpus:
@@ -643,3 +648,78 @@ class CanonicalEvaluationCorpus:
             )
             for identifier, prompt, relevant in partitions[partition]
         ]
+
+
+def semantic_grouped_cohort_sha256(cases: Sequence[EvaluationCase]) -> str:
+    """Hash the ordered exact case inventory, including declared group IDs."""
+    digests = [evaluation_case_sha256(case) for case in cases]
+    if not digests or any(digest is None for digest in digests):
+        raise ValueError("Invalid semantic cohort fingerprint")
+    return diagnostic_sha256(digests)
+
+
+def validate_semantic_holdout_structure(
+    development: Sequence[EvaluationCase],
+    holdout: Sequence[EvaluationCase],
+    *,
+    expected_development_sha256: str,
+    expected_holdout_sha256: str,
+) -> SemanticCorpusIntegrity:
+    """Check externally committed inventories, not custody or oracle truth.
+
+    Development must include all exposed cases, with reviewed group mappings
+    supplied by the future custodian. This pure check cannot verify that claim
+    or reviewer identity and never admits independent evidence.
+    """
+    if not 1 <= len(development) <= 1000 or not 1 <= len(holdout) <= 1000:
+        raise ValueError("Semantic cohort size outside bounds")
+    ids: set[str] = set()
+    texts: set[str] = set()
+    groups: list[set[str]] = []
+    versions: list[set[str]] = []
+    allowed = {item.value for item in CapabilityId}
+    for cases in (development, holdout):
+        cohort_groups: set[str] = set()
+        cohort_versions: set[str] = set()
+        for case in cases:
+            if (
+                not isinstance(case, EvaluationCase)
+                or case.task is not PredictionTask.CAPABILITY
+                or not isinstance(case.case_id, str)
+                or not case.case_id.strip()
+                or not isinstance(case.input_text, str)
+                or not case.input_text.strip()
+                or not isinstance(case.dataset_version, str)
+                or not case.dataset_version.strip()
+                or not isinstance(case.evaluation_group_id, str)
+                or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", case.evaluation_group_id) is None
+                or not isinstance(case.expected_value, list)
+                or any(not isinstance(item, str) or item not in allowed for item in case.expected_value)
+                or len(set(case.expected_value)) != len(case.expected_value)
+            ):
+                raise ValueError("Invalid grouped semantic case")
+            identity = unicodedata.normalize("NFKC", case.case_id).strip().casefold()
+            prompt = " ".join(unicodedata.normalize("NFKC", case.input_text).casefold().split())
+            if identity in ids or prompt in texts:
+                raise ValueError("Semantic case identity or text overlap")
+            ids.add(identity)
+            texts.add(prompt)
+            cohort_groups.add(case.evaluation_group_id)
+            cohort_versions.add(case.dataset_version)
+        groups.append(cohort_groups)
+        versions.append(cohort_versions)
+    if groups[0] & groups[1]:
+        raise ValueError("Semantic group overlap")
+    if len(versions[1]) != 1 or versions[0] & versions[1]:
+        raise ValueError("Semantic holdout dataset version overlap")
+    development_digest = semantic_grouped_cohort_sha256(development)
+    holdout_digest = semantic_grouped_cohort_sha256(holdout)
+    if (
+        development_digest != expected_development_sha256
+        or holdout_digest != expected_holdout_sha256
+    ):
+        raise ValueError("Semantic cohort commitment mismatch")
+    return SemanticCorpusIntegrity(
+        development_digest, holdout_digest, len(development), len(holdout),
+        len(groups[0]), len(groups[1]),
+    )

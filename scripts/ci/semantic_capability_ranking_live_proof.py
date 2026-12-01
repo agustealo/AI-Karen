@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 from dataclasses import asdict
 from typing import Any
 
@@ -37,7 +38,7 @@ def encoder_preflight(
 
 async def run(
     model_id: str, model_version: str, artifact_sha256: str,
-    *, partition: str = "baseline", sentence_encoder: bool = False,
+    *, source_revision: str, partition: str = "baseline", sentence_encoder: bool = False,
 ) -> int:
     # This standalone process must not fetch a missing model from the network.
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -46,6 +47,7 @@ async def run(
     from ai_karen_engine.core.ai_runtime import register_default_capabilities
     from ai_karen_engine.core.intelligence.intelligence_runtime import IntelligenceRuntime
     from ai_karen_engine.core.intelligence.ml.evaluation.runner import BenchmarkRunner
+    from ai_karen_engine.core.intelligence.ml.evaluation.contracts import diagnostic_sha256
     from ai_karen_engine.core.intelligence.ml.encoders.distilbert import DistilBertSemanticEncoder
 
     register_default_capabilities()
@@ -98,12 +100,42 @@ async def run(
     runner = BenchmarkRunner()
     # Repeat calibration in the same offline process before the exposed
     # evaluation partition. Never fit a threshold against evaluation cases.
-    calibration = None
+    def config_digest() -> str:
+        # Bind the actual encoder configuration without disclosing local paths.
+        return diagnostic_sha256(encoder.config.model_dump(mode="json"))
+
+    config_sha256 = config_digest()
+    frozen = None
+    freeze_sha256 = None
+    calibration_complete = True
     if partition == "evaluation":
         calibration = await runner.run_semantic_ranking(
             intelligence, encoder_model_id=model_id,
             encoder_model_version=model_version, partition="calibration",
         )
+        calibration_complete = (
+            calibration.sample_count > 0
+            and calibration.metrics["ranking_coverage"].sample_count == calibration.sample_count
+            and calibration.metrics["ranking_coverage"].value == 1.0
+        )
+        # Observe actual artifact and encoder identity again at the freeze
+        # boundary, before any evaluation case enters the analysis path.
+        if (
+            not calibration_complete
+            or intelligence._ml_runtime.get_encoder("default") is not encoder
+            or encoder_preflight(await encoder.health(), await encoder.metadata(), model_id, model_version)
+            or await encoder.observe_artifact_sha256() != observed_digest
+            or config_digest() != config_sha256
+        ):
+            print(json.dumps({"status": "incomplete_evidence", "reason": "calibration_freeze_preflight_failed"}))
+            return 1
+        frozen = runner.freeze_semantic_calibration(
+            calibration, artifact_sha256=observed_digest,
+            config_sha256=config_sha256, source_revision=source_revision,
+        )
+        freeze_sha256 = frozen.sha256()
+        # Emit before evaluation; local ordering, not independent timestamp.
+        print("semantic_calibration_freeze_sha256=" + freeze_sha256, file=sys.stderr, flush=True)
     result = await runner.run_semantic_ranking(
         intelligence,
         encoder_model_id=model_id,
@@ -111,12 +143,6 @@ async def run(
         partition=partition,
     )
     coverage = result.metrics["ranking_coverage"]
-    selective = runner.evaluate_selective_ranking(calibration, result) if calibration is not None else None
-    calibration_complete = calibration is None or (
-        calibration.sample_count > 0
-        and calibration.metrics["ranking_coverage"].sample_count == calibration.sample_count
-        and calibration.metrics["ranking_coverage"].value == 1.0
-    )
     final_failure = encoder_preflight(
         await encoder.health(), await encoder.metadata(), model_id, model_version,
     )
@@ -128,12 +154,22 @@ async def run(
         except OSError:
             final_failure = "artifact_unreadable"
     artifact_matches = final_digest == observed_digest == artifact_sha256
+    config_matches = config_digest() == config_sha256
+    selective = None
+    if frozen is not None and artifact_matches and config_matches and same_encoder and final_failure is None:
+        selective = runner.evaluate_selective_ranking(
+            frozen, result, expected_freeze_sha256=freeze_sha256,
+            artifact_sha256=final_digest, config_sha256=config_digest(),
+            source_revision=source_revision,
+        )
     complete = (
         result.sample_count > 0
         and coverage.sample_count == result.sample_count
         and coverage.value == 1.0
         and demand_gate_ok
         and calibration_complete
+        and config_matches
+        and (partition != "evaluation" or selective is not None)
         and final_failure is None
         and same_encoder
         and artifact_matches
@@ -151,6 +187,12 @@ async def run(
         "expected_encoder_model_version": result.encoder_model_version,
         "sample_count": result.sample_count,
         "selective_evaluation": asdict(selective) if selective is not None else None,
+        "calibration_freeze": asdict(frozen) if frozen is not None else None,
+        "calibration_freeze_sha256": freeze_sha256,
+        "catalog_sha256": result.catalog_sha256,
+        "config_sha256": config_sha256,
+        "config_observation_matches": config_matches,
+        "source_revision": source_revision,
         "selective_calibration_complete": calibration_complete,
         "ordinary_ranking_not_requested": demand_gate_ok,
         "encoder_ready_at_completion": final_failure is None,
@@ -190,14 +232,17 @@ def main() -> int:
     parser.add_argument("--encoder-model-id", required=True)
     parser.add_argument("--encoder-model-version", required=True)
     parser.add_argument("--artifact-sha256", required=True, help="Expected registry-format digest of approved local artifact")
+    parser.add_argument("--source-revision", required=True, help="Observed checkout commit SHA")
     parser.add_argument("--partition", choices=("baseline", "calibration", "evaluation"), default="baseline")
     parser.add_argument("--sentence-encoder", action="store_true", help="Use diagnostic-only sentence-encoder pooling configuration")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{64}", args.artifact_sha256):
         parser.error("--artifact-sha256 must be a lowercase SHA-256 digest")
+    if not re.fullmatch(r"[0-9a-f]{40}", args.source_revision):
+        parser.error("--source-revision must be a lowercase Git commit SHA")
     return asyncio.run(run(
         args.encoder_model_id, args.encoder_model_version, args.artifact_sha256,
-        partition=args.partition, sentence_encoder=args.sentence_encoder,
+        source_revision=args.source_revision, partition=args.partition, sentence_encoder=args.sentence_encoder,
     ))
 
 

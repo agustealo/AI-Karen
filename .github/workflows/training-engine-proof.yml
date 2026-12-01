@@ -165,6 +165,7 @@ jobs:
               --encoder-model-id "$KAREN_PROOF_ENCODER_ID" \
               --encoder-model-version current \
               --artifact-sha256 "$KAREN_PROOF_ARTIFACT_SHA256" \
+              --source-revision "$(git rev-parse HEAD)" \
               --partition "$partition" "${options[@]}" | tee "semantic-ranking-$partition.json"
           done
       - name: Retain observed diagnostic report

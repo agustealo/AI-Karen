@@ -877,22 +877,33 @@ def test_selective_ranking_report_admission_is_provisional_and_case_bound():
             evaluation_run_id=partition,
             evaluation_started_at=now,
             evaluation_finished_at=now,
+            catalog_sha256="a" * 64,
         )
 
-    calibration, evaluation = report("calibration"), report("evaluation")
+    calibration = report("calibration")
     runner = BenchmarkRunner()
-    result = runner.evaluate_selective_ranking(calibration, evaluation)
+    identity = dict(artifact_sha256="b" * 64, config_sha256="c" * 64, source_revision="d" * 40)
+    frozen = runner.freeze_semantic_calibration(calibration, **identity)
+    seal = frozen.sha256()
+    evaluation = report("evaluation")
+
+    def replay(report, freeze=frozen, **overrides):
+        return runner.evaluate_selective_ranking(
+            freeze, report, expected_freeze_sha256=seal, **(identity | overrides),
+        )
+
+    result = replay(evaluation)
     assert result.independent_evaluation_admitted is False
     assert result.promotion_eligible is False
     assert result.runtime_authorized is False
     assert result.calibration.sample_count == result.evaluation.sample_count == 16
     assert result.threshold is None
     with pytest.raises(ValueError, match="identity"):
-        runner.evaluate_selective_ranking(calibration, calibration)
+        replay(replace(evaluation, evaluation_run_id=calibration.evaluation_run_id))
     with pytest.raises(ValueError, match="identity"):
-        runner.evaluate_selective_ranking(calibration, replace(evaluation, encoder_model_id="other"))
+        replay(replace(evaluation, encoder_model_id="other"))
     with pytest.raises(ValueError, match="partition"):
-        runner.evaluate_selective_ranking(calibration, replace(evaluation, dataset_version="sealed"))
+        replay(replace(evaluation, dataset_version="sealed"))
     with pytest.raises(ValueError, match="case mismatch"):
         runner.evaluate_selective_ranking(calibration, replace(
             evaluation, outcomes=tuple(reversed(evaluation.outcomes)),
@@ -901,8 +912,60 @@ def test_selective_ranking_report_admission_is_provisional_and_case_bound():
     original = ranking["candidates"]
     ranking["candidates"] = [{"capability_id": "foreign", "relevance": 0.9}]
     with pytest.raises(ValueError, match="catalog mismatch"):
-        runner.evaluate_selective_ranking(calibration, evaluation)
+        replay(evaluation)
     ranking["candidates"] = original
     evaluation.outcomes[0].evaluated_case_sha256 = "forged"
     with pytest.raises(ValueError, match="case mismatch"):
-        runner.evaluate_selective_ranking(calibration, evaluation)
+        replay(evaluation)
+
+    with pytest.raises(ValueError, match="freeze mismatch"):
+        replay(report("evaluation"), replace(frozen, source_revision="e" * 40))
+    with pytest.raises(ValueError, match="execution identity"):
+        replay(report("evaluation"), artifact_sha256="e" * 64)
+    with pytest.raises(ValueError, match="execution identity"):
+        replay(replace(report("evaluation"), catalog_sha256="e" * 64))
+    with pytest.raises(ValueError, match="precede evaluation"):
+        replay(replace(
+            report("evaluation"),
+            evaluation_started_at=calibration.evaluation_started_at,
+        ))
+    with pytest.raises(ValueError, match="execution identity"):
+        replay(report("evaluation"), config_sha256="e" * 64)
+    # A mutable original calibration report cannot change the frozen rule.
+    calibration.outcomes[0].expected_value.clear()
+    assert replay(report("evaluation")).threshold == frozen.threshold
+
+
+def test_semantic_holdout_structure_rejects_overlap_and_commitment_drift():
+    from dataclasses import replace
+    from ai_karen_engine.core.intelligence.ml.evaluation.corpus import (
+        semantic_grouped_cohort_sha256, validate_semantic_holdout_structure,
+    )
+
+    case = CanonicalEvaluationCorpus.semantic_ranking_cases()[0]
+    development = [replace(case, evaluation_group_id="dev-family")]
+    holdout = [replace(
+        case, case_id="heldout-1", input_text="Novel held-out example",
+        dataset_version="heldout-v1", evaluation_group_id="holdout-family",
+    )]
+    commitments = dict(
+        expected_development_sha256=semantic_grouped_cohort_sha256(development),
+        expected_holdout_sha256=semantic_grouped_cohort_sha256(holdout),
+    )
+    result = validate_semantic_holdout_structure(development, holdout, **commitments)
+    assert result.holdout_group_count == 1
+    assert result.independent_evaluation_admitted is False
+    assert result.runtime_authorized is False
+    for change, match in [
+        ({"evaluation_group_id": "dev-family"}, "group overlap"),
+        ({"evaluation_group_id": None}, "Invalid grouped"),
+        ({"input_text": "  " + case.input_text.upper() + "  "}, "text overlap"),
+        ({"case_id": case.case_id.upper()}, "identity or text overlap"),
+        ({"dataset_version": case.dataset_version}, "version overlap"),
+        ({"input_text": "Changed held-out example"}, "commitment mismatch"),
+        ({"expected_value": ["foreign"]}, "Invalid grouped"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            validate_semantic_holdout_structure(
+                development, [replace(holdout[0], **change)], **commitments,
+            )

@@ -185,3 +185,36 @@ A fresh sealed group-reviewed oracle and trustworthy provenance are still
 required. No runtime selector, model default, authorization or promotion
 changes. Existing gates remain mandatory. New tests are pending exact-head
 execution; no test success or new real-encoder measurements claimed.
+
+
+## KOSA-01B.2A.2D.4B: Local calibration freeze and cohort integrity
+
+**Implementation candidate; no independent admission.** At previous head
+394038501e3c2172022d57d015bd6b4c09fcebe4 Training Engine Proof
+46573588891 completed 3/3 jobs (139 regression passes, 3 skips; 128 encoder
+probes). DistilBERT reproduced 2/4 correct admissions on evaluation, MiniLM
+1/1. Existing evidence and qualification prerequisites are recorded in
+PR #1455 comment 7300488935. The previous head's Cognitive Proof failed in
+shared reasoning fixtures; repair remains with #1459.
+
+The canonical runner now freezes the calibration-only threshold, exact case
+fingerprints, ranking scores digest, catalog digest, observed artifact and
+config fingerprints, checkout revision, run ID and local time BEFORE evaluation
+inference. Replay consumes the immutable projection and original seal; it does
+not invoke threshold fitting. It checks evaluation identity and ordering,
+calibration corpus drift and catalog consistency. The existing offline script
+rechecks encoder readiness/artifact/config at the freeze boundary and completion,
+emits the local seal before evaluation, and retains the full freeze in the JSON
+artifact. Local timestamps, checkout claims and SHA-256 are not external
+attestation, loaded-weight proof or independent custody.
+
+A bounded structural grouped-corpus validator checks exact ordered commitments,
+nonempty declared groups, normalized ID/text overlap, group overlap, distinct
+holdout version and core capability oracle IDs. It is a pure preflight, not a
+holdout executor or reviewer authority. The caller must supply the complete
+exposed development inventory and externally controlled commitments; this
+function cannot prove completeness of that inventory or semantic independence.
+Existing exposed probes are not independently reviewed and cannot be promoted.
+No new store, registry, runtime selection or approval path. Independent
+custodian, genuinely unseen cases, reviewer and preregistered statistical
+targets remain outstanding. New exact-head tests/CI pending.

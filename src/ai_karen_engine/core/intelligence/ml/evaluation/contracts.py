@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from ai_karen_engine.core.intelligence.features import IntelligenceFeatures
@@ -170,6 +170,7 @@ class SemanticRankingEvaluation:
     runtime_authorized: bool = field(default=False, init=False)
     promotion_eligible: bool = field(default=False, init=False)
     revision_immutable: bool = field(default=False, init=False)
+    catalog_sha256: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,3 +246,54 @@ class SelectiveRankingEvaluation:
     )
     runtime_authorized: bool = field(default=False, init=False)
     promotion_eligible: bool = field(default=False, init=False)
+
+
+def diagnostic_sha256(value: Any) -> str:
+    """Deterministic local integrity digest, not a signature or timestamp."""
+    return hashlib.sha256(json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticCalibrationFreeze:
+    """Immutable local projection created before evaluation inference.
+
+    The hash detects drift against the originally observed seal, not a
+    malicious caller who can regenerate the seal. Never a review receipt.
+    """
+
+    encoder_model_id: str
+    encoder_model_version: str
+    artifact_sha256: str
+    config_sha256: str
+    source_revision: str
+    catalog_sha256: str
+    calibration_run_id: str
+    calibration_dataset_version: str
+    calibration_case_sha256: tuple[str, ...]
+    calibration_ranking_sha256: str
+    calibration_finished_at: str
+    frozen_at: str
+    threshold: SelectiveRankingThreshold | None
+    calibration_curve: tuple[SelectiveRiskPoint, ...]
+    calibration: SelectiveRankingSummary
+    algorithm_version: str = field(default="semantic_single_selection_v1", init=False)
+
+    def sha256(self) -> str:
+        return diagnostic_sha256(asdict(self))
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticCorpusIntegrity:
+    """Structural evidence only; group independence is NOT established."""
+
+    development_sha256: str
+    holdout_sha256: str
+    development_case_count: int
+    holdout_case_count: int
+    development_group_count: int
+    holdout_group_count: int
+    independent_evaluation_admitted: bool = field(default=False, init=False)
+    runtime_authorized: bool = field(default=False, init=False)

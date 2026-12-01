@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -17,6 +18,8 @@ from ai_karen_engine.core.intelligence.ml.evaluation.contracts import (
     MetricResult,
     PredictionOutcome,
     SemanticRankingEvaluation,
+    SemanticCalibrationFreeze,
+    diagnostic_sha256,
     SelectiveRankingEvaluation,
     evaluation_case_sha256,
 )
@@ -212,86 +215,156 @@ class BenchmarkRunner:
             evaluation_run_id=uuid4().hex,
             evaluation_started_at=started,
             evaluation_finished_at=datetime.now(timezone.utc),
+            catalog_sha256=diagnostic_sha256(catalog),
+        )
+
+    def _validate_semantic_report(
+        self, report: SemanticRankingEvaluation, partition: str,
+    ) -> None:
+        if (
+            not isinstance(report, SemanticRankingEvaluation)
+            or not report.evaluation_run_id
+            or not report.encoder_model_id
+            or not report.encoder_model_version
+            or re.fullmatch(r"[0-9a-f]{64}", report.catalog_sha256) is None
+            or report.evaluation_started_at.utcoffset() is None
+            or report.evaluation_finished_at.utcoffset() is None
+            or report.evaluation_finished_at < report.evaluation_started_at
+            or report.evaluation_finished_at > datetime.now(timezone.utc)
+        ):
+            raise ValueError("Selective ranking report identity or window mismatch")
+        cases = self._corpus.semantic_ranking_partition(partition)
+        catalog_ids = {identifier for case in cases for identifier in case.expected_value}
+        if (
+            not cases
+            or report.sample_count != len(cases)
+            or len(report.outcomes) != len(cases)
+            or any(case.dataset_version != report.dataset_version for case in cases)
+        ):
+            raise ValueError("Selective ranking partition mismatch")
+        for outcome, case in zip(report.outcomes, cases, strict=True):
+            digest = evaluation_case_sha256(case)
+            if (
+                not digest
+                or outcome.case_id != case.case_id
+                or outcome.task != case.task
+                or outcome.expected_label != case.expected_label
+                or outcome.expected_value != case.expected_value
+                or outcome.evaluated_case_sha256 != digest
+            ):
+                raise ValueError("Selective ranking case mismatch")
+            ranked = semantic_ranked_candidates(outcome)
+            if ranked:
+                if {identifier for identifier, _ in ranked} != catalog_ids:
+                    raise ValueError("Selective ranking candidate catalog mismatch")
+                evidence = outcome.prediction.metadata["semantic_candidates"]
+                if (
+                    evidence["encoder_model_id"] != report.encoder_model_id
+                    or evidence["encoder_model_version"] != report.encoder_model_version
+                ):
+                    raise ValueError("Selective ranking encoder identity mismatch")
+
+    def freeze_semantic_calibration(
+        self,
+        calibration: SemanticRankingEvaluation,
+        *,
+        artifact_sha256: str,
+        config_sha256: str,
+        source_revision: str,
+    ) -> SemanticCalibrationFreeze:
+        """Create a local immutable rule before any evaluation inference."""
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", artifact_sha256) is None
+            or re.fullmatch(r"[0-9a-f]{64}", config_sha256) is None
+            or re.fullmatch(r"[0-9a-f]{40}", source_revision) is None
+        ):
+            raise ValueError("Invalid calibration execution identity")
+        self._validate_semantic_report(calibration, "calibration")
+        if not all(semantic_ranked_candidates(outcome) for outcome in calibration.outcomes):
+            raise ValueError("Incomplete calibration ranking evidence")
+        threshold, curve = calibrate_selective_ranking(calibration.outcomes)
+        return SemanticCalibrationFreeze(
+            encoder_model_id=calibration.encoder_model_id,
+            encoder_model_version=calibration.encoder_model_version,
+            artifact_sha256=artifact_sha256,
+            config_sha256=config_sha256,
+            source_revision=source_revision,
+            catalog_sha256=calibration.catalog_sha256,
+            calibration_run_id=calibration.evaluation_run_id,
+            calibration_dataset_version=calibration.dataset_version,
+            calibration_case_sha256=tuple(outcome.evaluated_case_sha256 for outcome in calibration.outcomes),
+            calibration_ranking_sha256=diagnostic_sha256([
+                semantic_ranked_candidates(outcome) for outcome in calibration.outcomes
+            ]),
+            calibration_finished_at=calibration.evaluation_finished_at.isoformat(),
+            frozen_at=datetime.now(timezone.utc).isoformat(),
+            threshold=threshold,
+            calibration_curve=curve,
+            calibration=summarize_selective_ranking(calibration.outcomes, threshold),
         )
 
     def evaluate_selective_ranking(
         self,
-        calibration: SemanticRankingEvaluation,
+        frozen: SemanticCalibrationFreeze,
         evaluation: SemanticRankingEvaluation,
+        *,
+        expected_freeze_sha256: str,
+        artifact_sha256: str,
+        config_sha256: str,
+        source_revision: str,
     ) -> SelectiveRankingEvaluation:
-        """Replay a calibration-only rule on the exposed canonical partition.
+        """Replay only the frozen rule, never refit after observing evaluation.
 
-        Exact case fingerprints and matching encoder identity are required.
-        Distinct case IDs/text are not independent group or training proof.
-        Only the two known provisional partitions are admitted here; this
-        contract cannot accept or attest an independently reviewed holdout.
+        Local consistency, not independent custody or trusted timestamps.
+        Only the already exposed canonical evaluation partition is accepted.
         """
         if (
-            not isinstance(calibration, SemanticRankingEvaluation)
-            or not isinstance(evaluation, SemanticRankingEvaluation)
-            or not calibration.evaluation_run_id
-            or not evaluation.evaluation_run_id
-            or calibration.evaluation_run_id == evaluation.evaluation_run_id
-            or (calibration.encoder_model_id, calibration.encoder_model_version)
-            != (evaluation.encoder_model_id, evaluation.encoder_model_version)
-            or not calibration.encoder_model_id
-            or not calibration.encoder_model_version
+            not isinstance(frozen, SemanticCalibrationFreeze)
+            or frozen.sha256() != expected_freeze_sha256
         ):
-            raise ValueError("Selective ranking report identity mismatch")
-
-        partition_cases = [
-            self._corpus.semantic_ranking_partition(partition)
-            for partition in ("calibration", "evaluation")
-        ]
-        all_cases = [case for group in partition_cases for case in group]
-        catalog_ids = {identifier for case in all_cases for identifier in case.expected_value}
+            raise ValueError("Selective ranking freeze mismatch")
+        self._validate_semantic_report(evaluation, "evaluation")
+        if (
+            evaluation.evaluation_run_id == frozen.calibration_run_id
+            or (frozen.encoder_model_id, frozen.encoder_model_version)
+            != (evaluation.encoder_model_id, evaluation.encoder_model_version)
+            or frozen.catalog_sha256 != evaluation.catalog_sha256
+            or (frozen.artifact_sha256, frozen.config_sha256, frozen.source_revision)
+            != (artifact_sha256, config_sha256, source_revision)
+        ):
+            raise ValueError("Selective ranking execution identity mismatch")
+        if not (
+            datetime.fromisoformat(frozen.calibration_finished_at)
+            <= datetime.fromisoformat(frozen.frozen_at)
+            <= evaluation.evaluation_started_at
+        ):
+            raise ValueError("Selective ranking freeze must precede evaluation")
+        calibration_cases = self._corpus.semantic_ranking_partition("calibration")
+        evaluation_cases = self._corpus.semantic_ranking_partition("evaluation")
+        if (
+            not calibration_cases
+            or any(case.dataset_version != frozen.calibration_dataset_version for case in calibration_cases)
+            or tuple(evaluation_case_sha256(case) for case in calibration_cases)
+            != frozen.calibration_case_sha256
+        ):
+            raise ValueError("Selective ranking calibration corpus drift")
+        all_cases = calibration_cases + evaluation_cases
         if (
             len({case.case_id for case in all_cases}) != len(all_cases)
             or len({case.input_text.strip().casefold() for case in all_cases}) != len(all_cases)
         ):
             raise ValueError("Selective ranking partitions overlap")
-        for report, cases in zip((calibration, evaluation), partition_cases, strict=True):
-            if (
-                not cases
-                or report.sample_count != len(cases)
-                or len(report.outcomes) != len(cases)
-                or any(case.dataset_version != report.dataset_version for case in cases)
-            ):
-                raise ValueError("Selective ranking partition mismatch")
-            for outcome, case in zip(report.outcomes, cases, strict=True):
-                digest = evaluation_case_sha256(case)
-                if (
-                    not digest
-                    or outcome.case_id != case.case_id
-                    or outcome.task != case.task
-                    or outcome.expected_label != case.expected_label
-                    or outcome.expected_value != case.expected_value
-                    or outcome.evaluated_case_sha256 != digest
-                ):
-                    raise ValueError("Selective ranking case mismatch")
-                ranked = semantic_ranked_candidates(outcome)
-                if ranked:
-                    if {identifier for identifier, _ in ranked} != catalog_ids:
-                        raise ValueError("Selective ranking candidate catalog mismatch")
-                    evidence = outcome.prediction.metadata["semantic_candidates"]
-                    if (
-                        evidence["encoder_model_id"] != report.encoder_model_id
-                        or evidence["encoder_model_version"] != report.encoder_model_version
-                    ):
-                        raise ValueError("Selective ranking encoder identity mismatch")
-
-        threshold, curve = calibrate_selective_ranking(calibration.outcomes)
         return SelectiveRankingEvaluation(
-            encoder_model_id=calibration.encoder_model_id,
-            encoder_model_version=calibration.encoder_model_version,
-            calibration_run_id=calibration.evaluation_run_id,
+            encoder_model_id=frozen.encoder_model_id,
+            encoder_model_version=frozen.encoder_model_version,
+            calibration_run_id=frozen.calibration_run_id,
             evaluation_run_id=evaluation.evaluation_run_id,
-            calibration_dataset_version=calibration.dataset_version,
+            calibration_dataset_version=frozen.calibration_dataset_version,
             evaluation_dataset_version=evaluation.dataset_version,
-            threshold=threshold,
-            calibration_curve=curve,
-            calibration=summarize_selective_ranking(calibration.outcomes, threshold),
-            evaluation=summarize_selective_ranking(evaluation.outcomes, threshold),
+            threshold=frozen.threshold,
+            calibration_curve=frozen.calibration_curve,
+            calibration=frozen.calibration,
+            evaluation=summarize_selective_ranking(evaluation.outcomes, frozen.threshold),
         )
 
     async def run_and_record(
