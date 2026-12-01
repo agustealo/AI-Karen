@@ -44,6 +44,16 @@ class ProviderExecutionResult:
     finish_reason: str | None = None
 
 
+def encode_structured_transport_inputs(task: ExpressionTask, model: str) -> str:
+    """Canonical input snapshot shared by issuance and consumption."""
+    return json.dumps(
+        {"messages": task.messages, "schema": task.response_schema,
+         "model": model, "max_tokens": task.max_tokens,
+         "temperature": task.temperature, "local_only": task.local_only},
+        sort_keys=True, separators=(",", ":"), allow_nan=False,
+    )
+
+
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class StructuredTransportCompletion:
     """In-process transport observation, not a serializable grant or verdict."""
@@ -938,14 +948,6 @@ async def execute_provider_endpoint(
     input_sha256 = None
     task_id = None
 
-    def encode_inputs(task: ExpressionTask) -> str:
-        return json.dumps(
-            {"messages": task.messages, "schema": task.response_schema,
-             "model": model, "max_tokens": task.max_tokens,
-             "temperature": task.temperature, "local_only": task.local_only},
-            sort_keys=True, separators=(",", ":"), allow_nan=False,
-        )
-
     if governed_task is not None:
         from ai_karen_engine.core.expression.contracts import ExpressionTask
         from ai_karen_engine.core.model_runtime.governed_model_admission import (
@@ -981,7 +983,7 @@ async def execute_provider_endpoint(
             raise PermissionError("governed_structured_endpoint_not_registered")
         task_id = governed_task.task_id
         try:
-            encoded = encode_inputs(governed_task)
+            encoded = encode_structured_transport_inputs(governed_task, model)
             snapshot = json.loads(encoded)
         except (TypeError, ValueError, RecursionError):
             raise ProviderExecutionError("governed_structured_input_invalid") from None
@@ -1069,7 +1071,7 @@ async def execute_provider_endpoint(
             ):
                 raise ProviderExecutionError("governed_structured_completion_unverified")
             try:
-                unchanged = encode_inputs(governed_task) == encoded
+                unchanged = encode_structured_transport_inputs(governed_task, model) == encoded
             except (TypeError, ValueError, RecursionError):
                 unchanged = False
             if not unchanged:

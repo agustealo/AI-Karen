@@ -330,7 +330,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
             "provider_first_delta_ms": provider_first_delta_ms,
         }
 
-        return ExpressionResult(
+        result = ExpressionResult(
             task_id=task.task_id,
             text=text,
             provider=actual_provider,
@@ -346,6 +346,13 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
             degradation_reason=degradation_reason,
             metadata=metadata,
         )
+        if (
+            task.execution_admission is not None
+            and task.response_schema is not None
+            and not result.degraded
+        ):
+            task.execution_admission._bind_structured_expression(task, execution, result)
+        return result
 
     def _resolve_provider(
         self, task: ExpressionTask, is_cloud: bool, registry: Any

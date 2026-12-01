@@ -9,23 +9,29 @@ prompts and facade dictionaries cannot issue permission or reset a budget.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ai_karen_engine.core.model_runtime.provider_contracts import (
     NativeRetirementUnverified, ProviderNotAvailable,
 )
 from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint, ProviderEndpointType
 from ai_karen_engine.core.model_runtime.provider_execution import (
-    StructuredTransportCompletion, provider_endpoint_requires_external_permission,
+    ProviderExecutionResult, StructuredTransportCompletion,
+    encode_structured_transport_inputs, provider_endpoint_requires_external_permission,
 )
 from ai_karen_engine.core.model_runtime.runtime_engine import (
     EndpointKind, EndpointProtocol, Locality, RuntimeEngine,
 )
+
+
+if TYPE_CHECKING:
+    from ai_karen_engine.core.expression.contracts import ExpressionResult, ExpressionTask
 
 
 _T = TypeVar("_T")
@@ -61,8 +67,94 @@ class GovernedToolModelAdmission:
         default=None, init=False, repr=False, compare=False,
     )
 
+    _structured_expression_result: ExpressionResult | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+    _structured_completion_consumed: bool = field(
+        default=False, init=False, repr=False, compare=False,
+    )
+
     @property
     def structured_transport_completion(self) -> StructuredTransportCompletion | None:
+        return self._structured_transport_completion
+
+    def _matches_structured_expression(
+        self, task: ExpressionTask, result: ExpressionResult,
+    ) -> bool:
+        from ai_karen_engine.core.expression.contracts import ExpressionResult, ExpressionTask
+
+        receipt = self._structured_transport_completion
+        if not (
+            type(receipt) is StructuredTransportCompletion
+            and type(task) is ExpressionTask
+            and type(result) is ExpressionResult
+            and task.execution_admission is self
+            and receipt.task is task
+            and receipt.task_id == task.task_id == result.task_id
+            and receipt.request_id == task.request_id == self.request_id
+            and receipt.correlation_id == task.correlation_id == self.correlation_id
+            and receipt.policy_decision_id == self.policy_decision_id
+            and type(receipt.result) is ProviderExecutionResult
+            and receipt.result.provider_id == receipt.endpoint.provider_id == result.provider
+            and receipt.result.model == result.model
+            and isinstance(result.model, str) and bool(result.model)
+            and receipt.result.runtime_engine == receipt.endpoint.runtime_engine.value == result.runtime_engine
+            and receipt.result.finish_reason == "stop"
+            and result.response_source == "provider_runtime"
+            and result.degraded is False
+            and type(result.metadata) is dict
+            and type(result.metadata.get("fallback_level")) is int
+            and result.metadata["fallback_level"] == 0
+            and result.metadata.get("finish_reason") == "stop"
+            and result.metadata.get("output_truncated") is False
+            and type(result.text) is str and result.text == receipt.result.text
+        ):
+            return False
+        try:
+            self._require_scope()
+            input_digest = hashlib.sha256(
+                encode_structured_transport_inputs(task, result.model).encode("utf-8")
+            ).hexdigest()
+            output_digest = hashlib.sha256(result.text.encode("utf-8")).hexdigest()
+        except (PermissionError, TypeError, ValueError, RecursionError):
+            return False
+        return receipt.input_sha256 == input_digest and receipt.output_sha256 == output_digest
+
+    def _bind_structured_expression(
+        self, task: ExpressionTask, transport_result: ProviderExecutionResult,
+        result: ExpressionResult,
+    ) -> None:
+        """Bind the canonical engine's exact projection, not matching metadata."""
+        receipt = self._structured_transport_completion
+        if not (
+            receipt is not None
+            and receipt.result is transport_result
+            and self._structured_expression_result is None
+            and not self._structured_completion_consumed
+            and self._matches_structured_expression(task, result)
+        ):
+            raise PermissionError("governed_structured_expression_unverified")
+        object.__setattr__(self, "_structured_expression_result", result)
+
+    def consume_structured_completion(
+        self, task: ExpressionTask, result: ExpressionResult,
+    ) -> StructuredTransportCompletion | None:
+        """Consume once on the original request, without an await or new grant.
+
+        A copied admission cannot own the task. A failed verification on the
+        exact bound result is terminal too; do not allow mutation and retry.
+        The caller must enforce the original execution deadline before use.
+        """
+        if (
+            task.execution_admission is not self
+            or self._structured_completion_consumed
+            or self._structured_expression_result is not result
+            or self._structured_transport_completion is None
+        ):
+            return None
+        object.__setattr__(self, "_structured_completion_consumed", True)
+        if not self._matches_structured_expression(task, result):
+            return None
         return self._structured_transport_completion
 
     def _require_scope(self, *, external: bool = False) -> None:

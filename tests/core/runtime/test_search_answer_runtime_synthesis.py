@@ -434,12 +434,88 @@ async def test_research_paper_rejects_uncited_prose_without_model_retry(continua
     meter.consume_model_call.assert_awaited_once()
 
 
+async def _assessment_transport_result(monkeypatch, task, candidate, outcome, text):
+    """Exercise the canonical engine and HTTP boundary with a mock wire only."""
+    import copy
+    from dataclasses import replace
+
+    import httpx
+
+    from ai_karen_engine.core.expression.contracts import ExpressionResult
+    from ai_karen_engine.core.expression.engines.openai_compatible_engine import OpenAICompatibleEngine
+    from ai_karen_engine.core.model_runtime import provider_registry_service
+    from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint, ProviderEndpointType
+
+    if outcome in {"uncharged", "fabricated"}:
+        if outcome == "fabricated":
+            assert await task.execution_admission.meter.reserve_model_execution()
+        return ExpressionResult(
+            task_id=task.task_id, provider=candidate.provider, model=candidate.model,
+            engine_id="local", engine_mode="openai_compatible",
+            runtime_engine="custom", response_source="provider_runtime",
+            attempts=[], skipped=[], latency_ms=0, degraded=False,
+            metadata={"fallback_level": 0, "finish_reason": "stop", "output_truncated": False},
+            text=text,
+        )
+
+    endpoint = ProviderEndpoint(
+        provider_id=candidate.provider, display_name="Fixture endpoint",
+        endpoint_type=ProviderEndpointType.OPENAI_COMPATIBLE,
+        base_url="http://127.0.0.1:11434/v1", default_model=candidate.model,
+        capabilities=("chat_completion", "text_generation", "structured_output"),
+    )
+    registry = SimpleNamespace(
+        get_provider_endpoint=lambda provider: endpoint if provider == endpoint.provider_id else None,
+        get_provider_status=lambda _: SimpleNamespace(is_available=True),
+        resolve_capable_targets=lambda **_: [endpoint],
+        canonicalize_provider_id=lambda value: value,
+    )
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", lambda: registry)
+
+    def respond(request):
+        return httpx.Response(200, json={
+            "model": candidate.model,
+            "choices": [{
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }],
+        })
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    engine = OpenAICompatibleEngine()
+    engine.engine_id = "local"
+    result = await engine.generate(task)
+    admission = task.execution_admission
+    assert admission.structured_transport_completion is not None
+    assert copy.copy(admission).consume_structured_completion(task, result) is None
+    if outcome == "wrong_model":
+        result.model = "other-model"
+    elif outcome == "fallback":
+        result.degraded = True
+        result.metadata["fallback_level"] = 1
+    elif outcome == "fallback_source":
+        result.response_source = "fallback_provider_runtime"
+    elif outcome == "substituted":
+        result = replace(result)
+    elif outcome == "mutated":
+        result.text += " "
+    elif outcome == "replayed":
+        assert admission.consume_structured_completion(task, result) is not None
+        assert admission.consume_structured_completion(task, result) is None
+    return result
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
     "supported", "contradicted", "insufficient_evidence", "malformed",
-    "wrong_model", "fallback", "fallback_source", "uncharged", "denied_mode", "foreign_plan",
+    "wrong_model", "fallback", "fallback_source", "uncharged", "fabricated", "substituted", "mutated", "replayed",
+    "denied_mode", "foreign_plan",
 ])
-async def test_research_assessment_uses_original_issued_scope_and_budget(outcome):
+async def test_research_assessment_uses_original_issued_scope_and_budget(monkeypatch, outcome):
     import json
     from dataclasses import replace
     from ai_karen_engine.auth.models import UserData
@@ -498,8 +574,6 @@ async def test_research_assessment_uses_original_issued_scope_and_budget(outcome
         assert task.execution_admission.authenticated_context is context
         assert task.preferred_model == candidate.model
         assert meter.model_calls == 1
-        if outcome != "uncharged":
-            assert await meter.reserve_model_execution()
         payload = json.loads(task.messages[-1]["content"])
         assert task.response_schema == binding.to_response_schema()
         assert task.response_schema["properties"]["input_sha256"]["const"] == binding.input_sha256
@@ -515,13 +589,9 @@ async def test_research_assessment_uses_original_issued_scope_and_budget(outcome
                 }],
             }],
         }
-        return SimpleNamespace(
-            task_id=task.task_id, provider=candidate.provider,
-            model="other-model" if outcome == "wrong_model" else candidate.model,
-            response_source=("fallback_provider_runtime" if outcome == "fallback_source" else "provider_runtime"),
-            degraded=outcome == "fallback",
-            metadata={"fallback_level": 1 if outcome == "fallback" else 0},
-            text="not json" if outcome == "malformed" else json.dumps(proposal),
+        return await _assessment_transport_result(
+            monkeypatch, task, candidate, outcome,
+            "not json" if outcome == "malformed" else json.dumps(proposal),
         )
 
     gateway.generate.side_effect = generate
@@ -543,10 +613,11 @@ async def test_research_assessment_uses_original_issued_scope_and_budget(outcome
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
     "supported", "contradicted", "insufficient_evidence", "malformed",
-    "wrong_model", "fallback", "fallback_source", "uncharged", "denied_mode",
+    "wrong_model", "fallback", "fallback_source", "uncharged", "fabricated",
+    "substituted", "mutated", "replayed", "denied_mode",
     "foreign_plan", "foreign_premise",
 ])
-async def test_premise_assessment_uses_original_issued_scope_and_budget(outcome):
+async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypatch, outcome):
     import json
     from dataclasses import replace
     from ai_karen_engine.auth.models import UserData
@@ -605,8 +676,6 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(outcome)
         assert task.execution_admission.authenticated_context is context
         assert task.preferred_model == candidate.model
         assert meter.model_calls == 1
-        if outcome != "uncharged":
-            assert await meter.reserve_model_execution()
         payload = json.loads(task.messages[-1]["content"])
         assert task.response_schema == binding.to_response_schema()
         schema = task.response_schema
@@ -630,13 +699,9 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(outcome)
                 "content_sha256": hashlib.sha256(binding.premises[0].encode("utf-8")).hexdigest(),
             }],
         }
-        return SimpleNamespace(
-            task_id=task.task_id, provider=candidate.provider,
-            model="other-model" if outcome == "wrong_model" else candidate.model,
-            response_source=("fallback_provider_runtime" if outcome == "fallback_source" else "provider_runtime"),
-            degraded=outcome == "fallback",
-            metadata={"fallback_level": 1 if outcome == "fallback" else 0},
-            text="not json" if outcome == "malformed" else json.dumps(proposal),
+        return await _assessment_transport_result(
+            monkeypatch, task, candidate, outcome,
+            "not json" if outcome == "malformed" else json.dumps(proposal),
         )
 
     gateway.generate.side_effect = generate

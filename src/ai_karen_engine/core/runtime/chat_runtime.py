@@ -5798,6 +5798,7 @@ class ChatRuntime:
             and context.original_runtime_model_plan(meter) is plan
             and self._composition.runtime_policy.verifies_chat_model_policy(context=context, plan=plan)
             and meter.model_calls > calls_before
+            and type(result) is ExpressionResult
             and result.task_id == task.task_id
             and result.provider == candidate.provider
             and result.model == candidate.model
@@ -5807,6 +5808,12 @@ class ChatRuntime:
             and result.metadata.get("output_truncated") is not True
         ):
             logger.warning("assessment_rejected:execution_receipt", extra={"stage": "execution_receipt", "assessment_kind": mode, "charged_inference": meter.model_calls > calls_before})
+            return None
+        if admission.consume_structured_completion(task, result) is None:
+            logger.warning(
+                "assessment_rejected:transport_completion",
+                extra={"stage": "transport_completion", "assessment_kind": mode},
+            )
             return None
         return result
 
