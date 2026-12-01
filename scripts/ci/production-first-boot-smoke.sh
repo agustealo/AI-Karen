@@ -850,8 +850,8 @@ PY
 
   # A fresh session must resolve the user's name from durable profile memory,
   # not from messages in the same conversation. No mocked profile or answer.
-  name_session="beta_name_${GITHUB_RUN_ID:-local}_$"
-  recall_session="beta_recall_${GITHUB_RUN_ID:-local}_$"
+  name_session="beta_name_${GITHUB_RUN_ID:-local}_$$"
+  recall_session="beta_recall_${GITHUB_RUN_ID:-local}_$$"
   expected_name="Aurelia${GITHUB_RUN_ID:-local}Proof"
 
   name_write_payload="$("${PYTHON_BIN}" - "${name_session}" "${LIVE_MODEL_PROVIDER}" "${LIVE_MODEL_NAME}" "${expected_name}" <<'PY'
@@ -929,7 +929,7 @@ assert int(metadata.get("memory_recall_count") or 0) > 0, metadata
 PY
   # Consumer incident regression: a short follow-up must not cause a long
   # invented biography. Keep this on the real authenticated ChatRuntime path.
-  context_session="beta_context_${GITHUB_RUN_ID:-local}_$"
+  context_session="beta_context_${GITHUB_RUN_ID:-local}_$$"
   context_payload="$("${PYTHON_BIN}" - "${context_session}" "${LIVE_MODEL_PROVIDER}" "${LIVE_MODEL_NAME}" <<'PY'
 import json
 import sys
