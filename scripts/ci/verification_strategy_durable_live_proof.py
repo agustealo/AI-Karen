@@ -225,6 +225,10 @@ _VERIFICATION_PREDICATES = (
     "empty_reason_codes",
     "selected_path_observed",
     "no_independent_verification_claim",
+    "assessment_delivery_present",
+    "assessment_candidate_matches_transcript",
+    "assessment_execution_projection_present",
+    "assessment_execution_receipt_proven",
 )
 _VERIFICATION_STATUSES = frozenset({
     "success", "completed", "partial", "abstained", "failed",
@@ -472,8 +476,24 @@ def verify_persisted_chain(
             failure = DurableLineageProofError("verification_execution_receipt_unverified")
             # Store fixed predicates and only a known status, never the raw
             # reasoning ID, answer, reason codes or persisted receipt.
+            # Assessment delivery is a different observation from preflight
+            # success. Diagnose the existing durable projection without using
+            # it to waive any of the original acceptance predicates.
+            assessment = metadata.get("premise_assessment_delivery")
+            assessment = assessment if isinstance(assessment, dict) else {}
             failure.observed_verification_diagnostics = {
                 **predicates,
+                "assessment_delivery_present": bool(assessment),
+                "assessment_candidate_matches_transcript": (
+                    assessment.get("candidate_sha256")
+                    == hashlib.sha256(messages[1].content.encode("utf-8")).hexdigest()
+                ),
+                "assessment_execution_projection_present": isinstance(
+                    assessment.get("assessment_execution"), dict
+                ),
+                "assessment_execution_receipt_proven": (
+                    assessment.get("assessment_execution_receipt_proven") is True
+                ),
                 "reasoning_status": (
                     reasoning_status if type(reasoning_status) is str
                     and reasoning_status in _VERIFICATION_STATUSES else "unknown"

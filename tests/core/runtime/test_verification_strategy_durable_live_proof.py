@@ -520,8 +520,38 @@ def test_c3d_diagnostic_preserves_strict_failure_without_private_values(status, 
             "empty_reason_codes": False,
             "selected_path_observed": True,
             "no_independent_verification_claim": True,
+            "assessment_delivery_present": False,
+            "assessment_candidate_matches_transcript": False,
+            "assessment_execution_projection_present": False,
+            "assessment_execution_receipt_proven": False,
         },
     }
+    assert "private-" not in str(observation)
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_c3d_assessment_projection_diagnostic_does_not_waive_preflight(matching):
+    import hashlib
+    from scripts.ci.verification_strategy_durable_live_proof import _bounded_verification_observation
+
+    evidence = _verified_durable_evidence()
+    metadata = evidence["outcomes"][0]["metadata"]
+    metadata["selected_strategy_execution"]["reasoning_status"] = "abstained"
+    metadata["premise_assessment_delivery"] = {
+        "candidate_sha256": hashlib.sha256(
+            evidence["snapshot"].messages[1].content.encode("utf-8")
+        ).hexdigest() if matching else "private-foreign-digest",
+        "assessment_execution": {"private-content": "never emitted"},
+        "assessment_execution_receipt_proven": False,
+    }
+    with pytest.raises(DurableLineageProofError, match="verification_execution_receipt_unverified") as failure:
+        verify_persisted_chain(**evidence, expected_action="verify_then_respond")
+    observation = _bounded_verification_observation(failure.value.observed_verification_diagnostics)
+    assert observation["predicates"]["reasoning_success"] is False
+    assert observation["predicates"]["assessment_delivery_present"] is True
+    assert observation["predicates"]["assessment_candidate_matches_transcript"] is matching
+    assert observation["predicates"]["assessment_execution_projection_present"] is True
+    assert observation["predicates"]["assessment_execution_receipt_proven"] is False
     assert "private-" not in str(observation)
 
 
