@@ -82,3 +82,80 @@ async def test_fallback_extraction_cannot_claim_loaded_spacy_model():
     assert signal.fallback_used is True
     assert signal.model_id == "unavailable"
     assert signal.confidence == 0.0
+
+
+@pytest.mark.asyncio
+async def test_linguistic_exception_marks_observable_degradation_without_leaking_text(caplog):
+    class _AvailableML:
+        async def encode(self, text, model_id):
+            return SemanticEncoding(
+                vector=[1.0, 0.0],
+                dimensions=2,
+                model_id="test-encoder",
+                model_version="sha256:abc123",
+                fallback_used=False,
+            )
+
+        async def predict(self, features, task):
+            return None
+
+    secret_canary = "PRIVATE-CANARY-TEXT-9911"
+    runtime = IntelligenceRuntime()
+    runtime.initialize = AsyncMock()
+    runtime._ml_runtime = _AvailableML()
+    runtime._linguistic = type("BrokenAnalyzer", (), {
+        "parse": AsyncMock(side_effect=RuntimeError(f"boom on {secret_canary}")),
+        "metadata": AsyncMock(),
+    })()
+
+    with caplog.at_level("WARNING"):
+        result = await runtime.analyze(secret_canary, tenant_id="tenant-a")
+
+    assert result.degraded is True
+    assert result.semantic_features["linguistic_degraded"] is True
+    assert result.semantic_features["linguistic_error_type"] == "RuntimeError"
+    assert result.entities == []
+    assert secret_canary not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_uncalibrated_intent_similarity_never_populates_interpretation_confidence():
+    from ai_karen_engine.core.intelligence.ml.contracts import Prediction, PredictionTask
+
+    class _UncalibratedIntentML:
+        async def encode(self, text, model_id):
+            return SemanticEncoding(
+                vector=[1.0, 0.0],
+                dimensions=2,
+                model_id="test-encoder",
+                model_version="sha256:abc123",
+                fallback_used=False,
+            )
+
+        async def predict(self, features, task):
+            if task == PredictionTask.INTENT:
+                return Prediction(
+                    task=PredictionTask.INTENT,
+                    label="problem_solving",
+                    probability=0.0,
+                    confidence=0.0,
+                    calibrated=False,
+                    model_id="test-encoder",
+                    model_version="sha256:abc123",
+                    fallback_used=False,
+                    inference_method="embedding_similarity",
+                    metadata={"similarity_score": 0.91, "score_kind": "raw_cosine_similarity"},
+                )
+            return None
+
+    runtime = IntelligenceRuntime()
+    runtime.initialize = AsyncMock()
+    runtime._ml_runtime = _UncalibratedIntentML()
+    runtime._linguistic = None
+
+    result = await runtime.analyze("Fix this broken pipeline", tenant_id="tenant-a")
+    assert result.intent == "problem_solving"
+    assert result.intent_confidence == 0.0
+    assert result.interpretation is not None
+    assert result.interpretation.confidence is None

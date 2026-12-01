@@ -181,7 +181,12 @@ class IntelligenceRuntime:
                 if fallback_used:
                     result.semantic_features["linguistic_degraded"] = True
             except Exception as exc:
-                logger.debug("IntelligenceRuntime linguistic analysis failed: %s", exc)
+                result.semantic_features["linguistic_degraded"] = True
+                result.semantic_features["linguistic_error_type"] = type(exc).__name__
+                logger.warning(
+                    "IntelligenceRuntime linguistic analysis failed (%s)",
+                    type(exc).__name__,
+                )
 
         semantic_encoding = await self._ml_runtime.encode(text, "default")
         embedding_available = bool(
@@ -352,10 +357,16 @@ class IntelligenceRuntime:
             (signal for signal in signals if signal.signal_type == SignalType.INTENT),
             None,
         )
+        intent_pred = predictions.get(PredictionTask.INTENT)
         interpretation_confidence = (
             float(result.intent_confidence)
-            if intent_signal is not None and not intent_signal.fallback_used
-            and 0.0 <= float(result.intent_confidence) <= 1.0
+            if (
+                intent_signal is not None
+                and not intent_signal.fallback_used
+                and intent_pred is not None
+                and getattr(intent_pred, "calibrated", False) is True
+                and 0.0 <= float(result.intent_confidence) <= 1.0
+            )
             else None
         )
         result.interpretation = SemanticInterpretation(
