@@ -152,3 +152,21 @@ class GovernedConfidenceEvaluation:
     expected_calibration_error: MetricResult | None = None
     scope: str = field(default="principal_scoped_bounded_window", init=False)
     runtime_authorized: bool = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SemanticRankingEvaluation:
+    """Diagnostic report; deliberately not a promotable BenchmarkResult."""
+
+    dataset_version: str
+    encoder_model_id: str
+    encoder_model_version: str
+    sample_count: int
+    metrics: dict[str, MetricResult]
+    outcomes: tuple[PredictionOutcome, ...]
+    evaluation_run_id: str
+    evaluation_started_at: datetime
+    evaluation_finished_at: datetime
+    runtime_authorized: bool = field(default=False, init=False)
+    promotion_eligible: bool = field(default=False, init=False)
+    revision_immutable: bool = field(default=False, init=False)
