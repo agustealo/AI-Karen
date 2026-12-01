@@ -234,7 +234,7 @@ jobs:
                       "manifest_sha256": matches[0].manifest_sha256,
                       "container_id": container_id,
                       "container_image_id": image_id}
-          Path("build/ollama-revision-" + phase + ".json").write_text(json.dumps(evidence, sort_keys=True) + "\\n")
+          Path("build/ollama-revision-" + phase + ".json").write_text(json.dumps(evidence, sort_keys=True) + "\n")
           print(json.dumps({"phase": phase, **evidence}, sort_keys=True))' "$phase" "$image_identity"
           }
 
