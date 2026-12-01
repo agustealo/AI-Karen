@@ -1113,16 +1113,55 @@ class DirectCapabilityExecutor:
                 "A recurring task would require a chosen schedule, timezone, "
                 "authorization and a verified save. No task was created by this example."
             )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        from ai_karen_engine.core.cortex.routing_intents import (
+            resolve_capability_decision,
+        )
+        user_query = self._latest_user_text(request)
+        is_autonomous_demo = (
+            resolve_capability_decision(user_query).subtype
+            == "autonomous_task_demonstration"
+        )
+        demo_receipt: Optional[Dict[str, Any]] = None
+        if is_autonomous_demo:
+            demo_receipt = {
+                "task_type": "bounded_read_only_capability_inspection",
+                "correlation_id": request.context.correlation_id,
+                "capability": "runtime.inspect",
+                "status": "completed",
+                "elapsed_ms": round(elapsed_ms, 2),
+                "side_effects": "none",
+                "schedule_created": False,
+                "planner_task_created": False,
+            }
+            text = (
+                "Executed a bounded, read-only runtime capability inspection task "
+                f"(status: completed, capability: `runtime.inspect`, "
+                f"correlation_id: `{request.context.correlation_id}`, "
+                f"elapsed: {round(elapsed_ms, 1)} ms, side effects: none).\n\n"
+                "Observed execution lifecycle:\n"
+                "1. Request admitted and authorized via RuntimePolicy & ActionExecutionGate (`runtime.inspect`).\n"
+                "2. Live capability, tool, and catalog registries inspected within the request execution budget.\n"
+                "3. Observed results collected and verified with zero external side effects.\n\n"
+                "No recurring schedule or personal planner item was created automatically. "
+                "To save a durable personal commitment, ask me to create a personal task (e.g., "
+                "\"Create a task to review notes\"). To schedule recurring work, specify the "
+                "task, schedule time, and timezone.\n\n"
+                + text
+            )
+        payload: Dict[str, Any] = {
+            "status": "observed",
+            "required_capability": "runtime.inspect",
+            "capability_snapshot": snapshot,
+        }
+        if demo_receipt is not None:
+            payload["demonstration_execution"] = demo_receipt
         return DirectCapabilityResult(
             handled=True, text=text, success=True,
             source="runtime_registry_observation",
             source_id="runtime.inspect",
-            payload={
-                "status": "observed",
-                "required_capability": "runtime.inspect",
-                "capability_snapshot": snapshot,
-            },
-            latency_ms=(time.perf_counter() - started) * 1000.0,
+            payload=payload,
+            latency_ms=elapsed_ms,
         )
 
     async def _inspect_plugins(

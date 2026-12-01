@@ -204,3 +204,96 @@ class TestPersonalContextArticulation:
             req, ContextRequirement(source="memory", capability="memory.recall")
         )
         assert query == "what else do you know about me"
+
+
+class TestOutcomeOrientedCapabilityResolution:
+    """KINT-CAP-02/03/04/09 permanent regression matrix."""
+
+    @pytest.mark.parametrize(
+        ("prompt", "expected_intent", "expected_capability", "expected_subtype"),
+        [
+            # Original 3 P0 consumer regressions
+            ("I want the latest news about Kenya", "search.general", "web.search", None),
+            ("Current events in detroit today", "search.general", "web.search", None),
+            (
+                "I want you to create a simple task to showcase your ability to create and monitor tasks autonomously",
+                "runtime.inspect",
+                "runtime.inspect",
+                "autonomous_task_demonstration",
+            ),
+            # Semantic equivalents — live public information
+            ("Kenya news today", "search.general", "web.search", None),
+            ("What's happening in Kenya right now?", "search.general", "web.search", None),
+            ("Any breaking news out of Detroit?", "search.general", "web.search", None),
+            ("Give me the latest news about Kenya", "search.general", "web.search", None),
+            ("Can you get me the latest news about Kenya?", "search.general", "web.search", None),
+            ("What are the current events in Detroit today?", "search.general", "web.search", None),
+            ("Recent developments in Kenya", "search.general", "web.search", None),
+            ("Show me what's going on in Detroit today", "search.general", "web.search", None),
+            # Negative, private, quoted, no-web, and educational/code cases
+            ("Explain the history of Kenyan journalism", "general.chat", None, None),
+            ("What's the latest with my private project?", "general.chat", None, None),
+            (
+                "Give me today's news without searching online",
+                "general.chat",
+                None,
+                "no_web_freshness_disclosure",
+            ),
+            ('He said "I want the latest news about Kenya"', "general.chat", None, None),
+            ("Write a Python example of a task manager class", "general.chat", None, None),
+            ("Teach me how to create a task in Python", "general.chat", None, None),
+            # Distinct task types: personal commitment vs recurring automation vs bounded demo
+            ("Create a task to review notes", "planner.create", "planner.create", None),
+            ("I want you to create a task to review notes", "planner.create", "planner.create", None),
+            ("Can you add a task to buy groceries?", "planner.create", "planner.create", None),
+            (
+                "I need a task to get the latest news on Jamaica daily",
+                "automation.create",
+                "automation.create",
+                None,
+            ),
+            (
+                "Can you create a simple task to demonstrate autonomous monitoring?",
+                "runtime.inspect",
+                "runtime.inspect",
+                "autonomous_task_demonstration",
+            ),
+            (
+                "Please create and monitor a simple task for me",
+                "runtime.inspect",
+                "runtime.inspect",
+                "autonomous_task_demonstration",
+            ),
+            (
+                "Give me an example of a daily task to showcase your capabilities",
+                "runtime.inspect",
+                "runtime.inspect",
+                None,
+            ),
+        ],
+    )
+    def test_outcome_resolution_matrix(
+        self,
+        prompt: str,
+        expected_intent: str,
+        expected_capability: str | None,
+        expected_subtype: str | None,
+    ) -> None:
+        decision = resolve_capability_decision(prompt)
+        assert decision.intent == expected_intent
+        assert decision.capability == expected_capability
+        assert decision.subtype == expected_subtype
+        if expected_intent != "general.chat":
+            assert decision.allow_llm_only is False
+            assert decision.requires_live_data is True
+
+    def test_no_web_restriction_records_freshness_disclosure_evidence(self) -> None:
+        decision = resolve_capability_decision(
+            "Give me today's news without searching online"
+        )
+        assert decision.intent == "general.chat"
+        assert decision.allow_llm_only is True
+        assert decision.outcome_evidence is not None
+        assert decision.outcome_evidence.no_web_requested is True
+        assert decision.outcome_evidence.freshness_required is True
+        assert decision.outcome_evidence.execution_required is False
