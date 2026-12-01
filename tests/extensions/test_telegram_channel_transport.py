@@ -267,6 +267,103 @@ async def test_stop_during_vault_resolution_denies_outbound():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", ["stop", "shutdown", "initialize"])
+@pytest.mark.parametrize("phase", ["vault", "provider"])
+async def test_revoked_telegram_start_cannot_restore_activation(revoke, phase):
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+
+    async def revoke_activation():
+        if revoke == "stop":
+            await adapter.stop(connection=original)
+        else:
+            await getattr(adapter, revoke)()
+
+    async def resolve_and_revoke(**_kwargs):
+        await revoke_activation()
+        return {"bot_token": TOKEN, "webhook_secret": SECRET}
+
+    async def probe_and_revoke(*_args, **_kwargs):
+        await revoke_activation()
+        return httpx.Response(200, json={
+            "ok": True, "result": {"id": 123456, "is_bot": True},
+        })
+
+    if phase == "vault":
+        resolver.side_effect = resolve_and_revoke
+    else:
+        client.get.side_effect = probe_and_revoke
+    with pytest.raises(PermissionError, match="revoked during startup"):
+        await adapter.start(connection=original)
+    assert (await adapter.health(connection=original))["running"] is False
+    if phase == "vault":
+        client.get.assert_not_awaited()
+    with pytest.raises(PermissionError, match="not active"):
+        await adapter.send(connection=original, delivery=delivery())
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_same_credentials_new_activation_cannot_reauthorize_old_vault_read():
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+
+    async def resolve_stop_and_restart(**_kwargs):
+        resolver.side_effect = None
+        await adapter.stop(connection=original)
+        await adapter.start(connection=original)
+        return {"bot_token": TOKEN, "webhook_secret": SECRET}
+
+    resolver.side_effect = resolve_stop_and_restart
+    with pytest.raises(PermissionError, match="credentials changed or revoked"):
+        await adapter.send(connection=original, delivery=delivery())
+    client.post.assert_not_awaited()
+    assert (await adapter.health(connection=original))["running"] is True
+
+
+@pytest.mark.asyncio
+async def test_stale_start_cannot_overwrite_new_activation_attempt():
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+
+    async def resolve_stop_and_restart(**_kwargs):
+        resolver.side_effect = None
+        await adapter.stop(connection=original)
+        await adapter.start(connection=original)
+        return {"bot_token": TOKEN, "webhook_secret": SECRET}
+
+    resolver.side_effect = resolve_stop_and_restart
+    with pytest.raises(PermissionError, match="revoked during startup"):
+        await adapter.start(connection=original)
+    assert client.get.await_count == 1
+    assert (await adapter.health(connection=original))["running"] is True
+    assert await adapter.verify_event(
+        connection=original,
+        headers={"X-Telegram-Bot-Api-Secret-Token": SECRET},
+        body=native_message(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_parallel_start_and_host_rebind_denied_during_vault_resolution():
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+
+    async def resolve_and_attempt_reentry(**_kwargs):
+        with pytest.raises(PermissionError, match="already in progress"):
+            await adapter.start(connection=original)
+        with pytest.raises(RuntimeError, match="while active"):
+            adapter.bind_host_services(secret_resolver=resolver, http_client=client)
+        return {"bot_token": TOKEN, "webhook_secret": SECRET}
+
+    resolver.side_effect = resolve_and_attempt_reentry
+    await adapter.start(connection=original)
+    assert client.get.await_count == 1
+    assert (await adapter.health(connection=original))["running"] is True
+
+
+@pytest.mark.asyncio
 async def test_tenant_scoped_activation_cannot_enable_another_tenant():
     _, adapter, _, client = load_transport()
     await adapter.start(connection=connection())
