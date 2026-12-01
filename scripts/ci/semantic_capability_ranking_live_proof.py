@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 from typing import Any
 
 
@@ -33,7 +34,7 @@ def encoder_preflight(
     return None
 
 
-async def run(model_id: str, model_version: str) -> int:
+async def run(model_id: str, model_version: str, artifact_sha256: str) -> int:
     # This standalone process must not fetch a missing model from the network.
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -52,6 +53,15 @@ async def run(model_id: str, model_version: str) -> int:
         failure = encoder_preflight(
             await encoder.health(), await encoder.metadata(), model_id, model_version,
         )
+    observed_digest = None
+    if failure is None:
+        try:
+            observed_digest = await encoder.observe_artifact_sha256()
+        except OSError:
+            failure = "artifact_unreadable"
+        else:
+            if observed_digest != artifact_sha256:
+                failure = "artifact_digest_mismatch"
     if failure is not None:
         print(json.dumps({
             "status": "incomplete_evidence",
@@ -59,6 +69,8 @@ async def run(model_id: str, model_version: str) -> int:
             "expected_encoder_model_id": model_id,
             "expected_encoder_model_version": model_version,
             "sample_count": 0,
+            "expected_artifact_sha256": artifact_sha256,
+            "observed_artifact_sha256": observed_digest,
             "runtime_authorized": False,
             "promotion_eligible": False,
             "revision_immutable": False,
@@ -81,6 +93,13 @@ async def run(model_id: str, model_version: str) -> int:
         await encoder.health(), await encoder.metadata(), model_id, model_version,
     )
     same_encoder = intelligence._ml_runtime.get_encoder("default") is encoder
+    final_digest = None
+    if same_encoder and final_failure is None:
+        try:
+            final_digest = await encoder.observe_artifact_sha256()
+        except OSError:
+            final_failure = "artifact_unreadable"
+    artifact_matches = final_digest == observed_digest == artifact_sha256
     complete = (
         result.sample_count > 0
         and coverage.sample_count == result.sample_count
@@ -88,6 +107,7 @@ async def run(model_id: str, model_version: str) -> int:
         and demand_gate_ok
         and final_failure is None
         and same_encoder
+        and artifact_matches
     )
     report = {
         "status": "observed_diagnostic" if complete else "incomplete_evidence",
@@ -101,6 +121,10 @@ async def run(model_id: str, model_version: str) -> int:
         "ordinary_ranking_not_requested": demand_gate_ok,
         "encoder_ready_at_completion": final_failure is None,
         "same_encoder_instance": same_encoder,
+        "expected_artifact_sha256": artifact_sha256,
+        "observed_artifact_sha256_start": observed_digest,
+        "observed_artifact_sha256_end": final_digest,
+        "artifact_observation_matches": artifact_matches,
         "encoder_completion_failure": final_failure,
         "runtime_authorized": result.runtime_authorized,
         "promotion_eligible": result.promotion_eligible,
@@ -131,8 +155,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoder-model-id", required=True)
     parser.add_argument("--encoder-model-version", required=True)
+    parser.add_argument("--artifact-sha256", required=True, help="Expected registry-format digest of approved local artifact")
     args = parser.parse_args()
-    return asyncio.run(run(args.encoder_model_id, args.encoder_model_version))
+    if not re.fullmatch(r"[0-9a-f]{64}", args.artifact_sha256):
+        parser.error("--artifact-sha256 must be a lowercase SHA-256 digest")
+    return asyncio.run(run(args.encoder_model_id, args.encoder_model_version, args.artifact_sha256))
 
 
 if __name__ == "__main__":
