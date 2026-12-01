@@ -316,22 +316,48 @@ def _require_committed_premise_assessment(
     contract = transport.get("provider_contract_status")
     authority = transport.get("judgment_authority")
     labels = ("supported", "contradicted", "insufficient_evidence")
-    valid = contract == "valid" and status in labels and reported == status
-    rejected = (
+    valid = (
+        contract == "valid" and type(status) is str
+        and status in labels and reported == status
+    )
+    # The canonical parser exposes a label only after envelope and input
+    # binding validation. Reject contradictory persisted diagnostics.
+    early_rejection = (
         contract in (
             "invalid_input", "invalid_json_or_binding", "root_not_object",
             "schema_version_mismatch", "input_digest_mismatch",
             "invalid_label", "property_set_mismatch",
+        )
+        and reported is None
+    )
+    late_rejection = (
+        contract in (
             "invalid_reference_collection", "invalid_reference_identity",
             "reference_digest_mismatch", "duplicate_reference",
             "missing_required_evidence", "wire_schema_mismatch",
         )
-        and status == "unparseable"
-        and (reported is None or reported in labels)
+        and type(reported) is str and reported in labels
+        and (contract != "missing_required_evidence" or reported != "insufficient_evidence")
     )
+    rejected = status == "unparseable" and (early_rejection or late_rejection)
+    require(valid or rejected, fail)
+    from ai_karen_engine.core.runtime.chat_runtime import _resolve_premise_judgment
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentProposal
+
+    # Reuse the current canonical judgment authority over committed premises.
+    # This is consistency validation, not reconstruction of original wire bytes.
+    raw = PremiseAssessmentProposal(
+        input_sha256=binding.input_sha256,
+        label=status,
+        evidence_refs=((0, execution["evidence_refs"][0]["content_sha256"]),),
+    ) if valid else None
+    effective, expected_authority = _resolve_premise_judgment(binding, raw)
     require(
-        (authority == "provider" and valid and status == "supported")
-        or (authority == "belief_engine" and (valid or rejected)),
+        effective is not None
+        and effective.label == "supported"
+        and authority == expected_authority
+        and effective.input_sha256 == binding.input_sha256
+        and effective.evidence_refs == ((0, execution["evidence_refs"][0]["content_sha256"]),),
         fail,
     )
 

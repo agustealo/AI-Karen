@@ -1183,13 +1183,34 @@ def test_c3d_committed_assessment_lineage_rejects_mutations(layer, key, value):
         verify_persisted_chain(**evidence, expected_action="verify_then_respond")
 
 
-def test_c3d_committed_assessment_can_observe_belief_reconciliation():
-    evidence = _with_committed_assessment(_verified_durable_evidence())
+@pytest.mark.parametrize("premise,candidate,authority,status,contract,reported,accepted", [
+    ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "missing_required_evidence", "supported", True),
+    ("All A are B. X is A.", "X is B.", "belief_engine", "contradicted", "valid", "contradicted", True),
+    ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "invalid_json_or_binding", None, True),
+    ("All A are B. X is A.", "X is B.", "provider", "supported", "valid", "supported", False),
+    ("X is A.", "X is B.", "belief_engine", "supported", "valid", "supported", False),
+    ("X is not B.", "X is B.", "belief_engine", "supported", "valid", "supported", False),
+    ("Ordinary prose.", "Generated model answer.", "belief_engine", "unparseable", "missing_required_evidence", "supported", False),
+    ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "input_digest_mismatch", "supported", False),
+    ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "missing_required_evidence", None, False),
+    ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "missing_required_evidence", "insufficient_evidence", False),
+])
+def test_c3d_committed_assessment_rederives_judgment_authority(
+    premise, candidate, authority, status, contract, reported, accepted,
+):
+    evidence = _verified_durable_evidence()
+    evidence["snapshot"].messages[0].content = premise
+    evidence["snapshot"].messages[1].content = candidate
+    evidence = _with_committed_assessment(evidence)
     transport = evidence["outcomes"][0]["metadata"]["premise_assessment_delivery"][
         "assessment_execution"
     ]["transport_completion"]
     transport.update(
-        judgment_authority="belief_engine", provider_assessment_status="unparseable",
-        provider_contract_status="missing_required_evidence", provider_reported_label="supported",
+        judgment_authority=authority, provider_assessment_status=status,
+        provider_contract_status=contract, provider_reported_label=reported,
     )
-    assert verify_persisted_chain(**evidence, expected_action="verify_then_respond")["status"] == "passed"
+    if accepted:
+        assert verify_persisted_chain(**evidence, expected_action="verify_then_respond")["status"] == "passed"
+    else:
+        with pytest.raises(DurableLineageProofError, match="committed_premise_assessment_unverified"):
+            verify_persisted_chain(**evidence, expected_action="verify_then_respond")
