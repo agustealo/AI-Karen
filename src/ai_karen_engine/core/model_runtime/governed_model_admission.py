@@ -13,7 +13,7 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from ai_karen_engine.core.model_runtime.provider_contracts import (
@@ -21,7 +21,7 @@ from ai_karen_engine.core.model_runtime.provider_contracts import (
 )
 from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint, ProviderEndpointType
 from ai_karen_engine.core.model_runtime.provider_execution import (
-    provider_endpoint_requires_external_permission,
+    StructuredTransportCompletion, provider_endpoint_requires_external_permission,
 )
 from ai_karen_engine.core.model_runtime.runtime_engine import (
     EndpointKind, EndpointProtocol, Locality, RuntimeEngine,
@@ -52,6 +52,18 @@ class GovernedToolModelAdmission:
     request_id: str
     correlation_id: str
     authenticated_context: Any = None
+    # Only the canonical structured transport publishes completion evidence.
+    # These request-local slots are excluded from init, repr and equality.
+    _structured_transport_active: bool = field(
+        default=False, init=False, repr=False, compare=False,
+    )
+    _structured_transport_completion: StructuredTransportCompletion | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+
+    @property
+    def structured_transport_completion(self) -> StructuredTransportCompletion | None:
+        return self._structured_transport_completion
 
     def _require_scope(self, *, external: bool = False) -> None:
         from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext

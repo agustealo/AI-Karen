@@ -7,6 +7,7 @@ never imports their implementations to execute a model request.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import ipaddress
@@ -28,6 +29,7 @@ from ai_karen_engine.core.model_runtime.runtime_engine import (
 )
 
 if TYPE_CHECKING:
+    from ai_karen_engine.core.expression.contracts import ExpressionTask
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
     from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
 
@@ -40,6 +42,21 @@ class ProviderExecutionResult:
     runtime_engine: str | None
     usage: dict[str, int] | None = None
     finish_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class StructuredTransportCompletion:
+    """In-process transport observation, not a serializable grant or verdict."""
+
+    task: ExpressionTask
+    result: ProviderExecutionResult
+    endpoint: ProviderEndpoint
+    task_id: str
+    request_id: str
+    correlation_id: str
+    policy_decision_id: str
+    input_sha256: str
+    output_sha256: str
 
 
 class ProviderExecutionError(RuntimeError):
@@ -910,8 +927,67 @@ async def execute_provider_endpoint(
     personal_model_grant: PersonalModelTransportGrant | None = None,
     local_only: bool = False,
     response_schema: dict[str, Any] | None = None,
+    governed_task: ExpressionTask | None = None,
 ) -> ProviderExecutionResult:
-    """Execute a canonical endpoint without importing extension implementations."""
+    """Execute a canonical endpoint without importing extension implementations.
+
+    For a governed structured task, reservation and completion issuance share
+    this transport boundary. Ordinary callers retain the existing contract.
+    """
+    admission = None
+    input_sha256 = None
+    task_id = None
+
+    def encode_inputs(task: ExpressionTask) -> str:
+        return json.dumps(
+            {"messages": task.messages, "schema": task.response_schema,
+             "model": model, "max_tokens": task.max_tokens,
+             "temperature": task.temperature, "local_only": task.local_only},
+            sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
+
+    if governed_task is not None:
+        from ai_karen_engine.core.expression.contracts import ExpressionTask
+        from ai_karen_engine.core.model_runtime.governed_model_admission import (
+            GovernedToolModelAdmission,
+        )
+        from ai_karen_engine.core.model_runtime.provider_registry_service import (
+            get_provider_registry_service,
+        )
+
+        if type(governed_task) is not ExpressionTask:
+            raise PermissionError("governed_structured_task_invalid")
+        admission = governed_task.execution_admission
+        if not (
+            type(admission) is GovernedToolModelAdmission
+            and governed_task.request_id == admission.request_id
+            and governed_task.correlation_id == admission.correlation_id
+            and type(governed_task.task_id) is str
+            and bool(governed_task.task_id)
+            and governed_task.token_sink is None
+            and personal_model_grant is None
+            and response_schema is not None
+            and governed_task.response_schema is response_schema
+            and governed_task.messages is messages
+            and governed_task.max_tokens == max_tokens
+            and governed_task.temperature == temperature
+            and governed_task.local_only is local_only
+            and isinstance(model, str) and model.strip() and model.lower() != "auto"
+        ):
+            raise PermissionError("governed_structured_task_invalid")
+        admission._require_scope()
+        registry = get_provider_registry_service()
+        if registry.get_provider_endpoint(endpoint.provider_id) != endpoint:
+            raise PermissionError("governed_structured_endpoint_not_registered")
+        task_id = governed_task.task_id
+        try:
+            encoded = encode_inputs(governed_task)
+            snapshot = json.loads(encoded)
+        except (TypeError, ValueError, RecursionError):
+            raise ProviderExecutionError("governed_structured_input_invalid") from None
+        input_sha256 = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        messages = snapshot["messages"]
+        response_schema = snapshot["schema"]
 
     if endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE:
         raise ProviderExecutionError(
@@ -937,26 +1013,81 @@ async def execute_provider_endpoint(
         except (ValueError, TypeError, RecursionError, SchemaError) as exc:
             raise ProviderExecutionError("provider_structured_schema_invalid") from exc
 
-    personal_key = (
-        await _resolve_personal_transport_key(endpoint, model, personal_model_grant)
-        if personal_model_grant is not None else None
-    )
-    with _HttpExecutionObservation(
-        endpoint, transport="text", shared=personal_model_grant is None,
-    ) as observation:
-        result = await _request_text_chat(
-            endpoint,
-            messages=messages,
-            model=model,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            personal_key=personal_key,
-            observation=observation,
-            **({"local_only": True} if local_only else {}),
-            **({"response_schema": response_schema} if response_schema is not None else {}),
+    async def execute() -> tuple[ProviderExecutionResult, bool]:
+        personal_key = (
+            await _resolve_personal_transport_key(endpoint, model, personal_model_grant)
+            if personal_model_grant is not None else None
         )
-        observation.complete()
+        with _HttpExecutionObservation(
+            endpoint, transport="text", shared=personal_model_grant is None,
+        ) as observation:
+            result = await _request_text_chat(
+                endpoint,
+                messages=messages,
+                model=model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                personal_key=personal_key,
+                observation=observation,
+                **({"local_only": True} if local_only else {}),
+                **({"response_schema": response_schema} if response_schema is not None else {}),
+            )
+            observed = (
+                observation.started is not None
+                and observation.wire_base_url is not None
+                and observation.response_status is not None
+                and 200 <= observation.response_status < 300
+            )
+            observation.complete()
+            return result, observed
+
+    if admission is None:
+        result, _ = await execute()
         return result
+
+    # Failed attempts may retry on the original meter. Never replace a
+    # completed observation or overlap attempts using this admission slot.
+    if admission._structured_transport_active or admission.structured_transport_completion is not None:
+        raise PermissionError("governed_structured_completion_already_active_or_issued")
+    object.__setattr__(admission, "_structured_transport_active", True)
+    try:
+        await admission.reserve_transport(endpoint, model=model)
+        async with admission.admitted_execution_deadline():
+            result, observed = await execute()
+            if not (
+                observed
+                and type(result) is ProviderExecutionResult
+                and result.provider_id == endpoint.provider_id
+                and result.model == model
+                and result.runtime_engine == endpoint.runtime_engine.value
+                and result.finish_reason == "stop"
+                and governed_task.execution_admission is admission
+                and governed_task.task_id == task_id
+                and governed_task.request_id == admission.request_id
+                and governed_task.correlation_id == admission.correlation_id
+                and registry.get_provider_endpoint(endpoint.provider_id) == endpoint
+            ):
+                raise ProviderExecutionError("governed_structured_completion_unverified")
+            try:
+                unchanged = encode_inputs(governed_task) == encoded
+            except (TypeError, ValueError, RecursionError):
+                unchanged = False
+            if not unchanged:
+                raise ProviderExecutionError("governed_structured_completion_unverified")
+        # The original deadline scope has retired successfully and
+        # revalidated authorization. Only now publish request-local evidence.
+        completion = StructuredTransportCompletion(
+            task=governed_task, result=result, endpoint=endpoint,
+            task_id=task_id, request_id=admission.request_id,
+            correlation_id=admission.correlation_id,
+            policy_decision_id=admission.policy_decision_id,
+            input_sha256=input_sha256,
+            output_sha256=hashlib.sha256(result.text.encode("utf-8")).hexdigest(),
+        )
+        object.__setattr__(admission, "_structured_transport_completion", completion)
+        return result
+    finally:
+        object.__setattr__(admission, "_structured_transport_active", False)
 
 
 @dataclass(frozen=True)
