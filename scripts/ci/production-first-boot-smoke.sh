@@ -714,6 +714,16 @@ PY
 fi
 
 if [[ -n "${LIVE_MODEL_BASE_URL}" ]]; then
+  # Diagnostic only: keep the authenticated stack alive for manual request
+  # bisection. Never set in CI; hold is inert unless the env var is provided.
+  if [[ -n "${KAREN_SMOKE_DEBUG_HOLD_SECONDS:-}" ]]; then
+    case "${KAREN_SMOKE_DEBUG_HOLD_SECONDS}" in
+      ''|*[!0-9]*) echo "Invalid KAREN_SMOKE_DEBUG_HOLD_SECONDS" >&2; exit 1 ;;
+    esac
+    cp "${COOKIE_JAR}" /tmp/kilo/karen-smoke-debug-cookies.txt
+    echo "[smoke] debug hold ${KAREN_SMOKE_DEBUG_HOLD_SECONDS}s for manual bisection"
+    sleep "${KAREN_SMOKE_DEBUG_HOLD_SECONDS}"
+  fi
   echo "[smoke] proving two-turn ChatRuntime execution against configured live model"
   live_session="beta_live_${SMOKE_ID}"
   live_token="KAREN_${SMOKE_ID}_continuity"
