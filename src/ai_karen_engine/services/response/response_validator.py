@@ -243,13 +243,9 @@ class ResponseValidator:
                 return PremiseAssessmentInspection(None, "duplicate_reference", reported)
             refs.append(identity)
         if payload["label"] != "insufficient_evidence" and not refs:
-            # The label has already passed the exact allowlist above.
-            # Preserve the raw categorical choice for diagnosis without
-            # emitting model text, premise content, hashes or unknown values.
-            logger.warning(
-                "premise_assessment_rejected:missing_required_evidence label=%s",
-                payload["label"],
-            )
+            # Keep the existing fixed log contract. The bound inspection
+            # carries the allowlisted label separately for CI diagnostics.
+            logger.warning("premise_assessment_rejected:missing_required_evidence")
             return PremiseAssessmentInspection(None, "missing_required_evidence", reported)
         if require_wire_schema:
             from jsonschema import Draft202012Validator

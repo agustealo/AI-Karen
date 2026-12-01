@@ -866,7 +866,11 @@ def test_premise_missing_evidence_diagnostic_is_bounded_and_never_admits_decisiv
         assert "missing_required_evidence" not in caplog.text
     elif label in {"supported", "contradicted"}:
         assert proposal is None
-        assert f"premise_assessment_rejected:missing_required_evidence label={label}" in caplog.text
+        assert "premise_assessment_rejected:missing_required_evidence" in caplog.text
+        inspection = ResponseValidator.inspect_premise_assessment(json.dumps(payload), binding)
+        assert inspection.proposal is None
+        assert inspection.contract_status == "missing_required_evidence"
+        assert inspection.reported_label == label
     else:
         assert proposal is None
         assert "premise_assessment_rejected:invalid_label" in caplog.text
