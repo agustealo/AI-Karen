@@ -498,6 +498,10 @@ Merge / rollout / rollback:
 
 ## 8. Progress change log (append only concise evidence entries, not duplicate plans)
 
+### 2026-12-01 UTC: KGUI-CARD-STUDIO inert template admission (KCON-710, SOURCE_CANDIDATE)
+
+- PR #1460 preserves the existing eight explicitly reviewed read-only card-template types in the canonical presentation contract, without changing ordinary interactive stopwatch rendering. Deny `time.stopwatch` and `document.artifact` in template admission; verify stopwatch cannot bind into a template or enter its system catalog. No new renderer, action authority, schema or persistence owner. Historical exact head `7c07f768d6b4a6bfae20c429e85ed9847d024ac7` passed Card Studio real PostgreSQL workflow [46574004148](https://github.com/agustealo/AI-Karen/actions/runs/46574004148) (8 + 81 + 1 + 1 tests), Chat System Burn and DEV_FAST. Main Quality rejected missing canonical ledger update; this entry corrects that omission, not the tested runtime. Fresh exact-head CI and independent review remain required. Signed browser and production acceptance NOT_RUN. KCON-710 stays open.
+
 ### 2026-11-30: KEXP-A.7R73 rejected prompt experiment (LIVE ACCEPTANCE BLOCKED)
 
 - At `665dc7562f5ca53e21fe1d3592f78b93591929ba`, 18/19 workflows passed; Ollama run 46369633510 job 141683226412 observed qwen2.5:1.5b-instruct-q4_K_M labeling all three calibration cases contradicted (1/3 correct versus prior 2/3). Reject prompt-only experiment `f4bae9aaf76c2c5398e4924faec8cbe545395e90` and its text-specific test; restore prior prompt without changing calibration inventory, parser, policy, research schema, or budget. This rollback is not a semantic competency certification. Require fresh exact-head checks and model qualification evidence.
