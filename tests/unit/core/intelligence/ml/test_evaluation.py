@@ -771,3 +771,25 @@ async def test_encoder_artifact_observation_detects_content_drift(tmp_path):
     encoder._loaded_model_source = None
     assert await encoder.observe_artifact_sha256() is None
     assert registry.compute_artifact_hash(tmp_path / "missing") is None
+
+
+def test_semantic_ranking_partitions_are_disjoint_and_versioned():
+    from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
+
+    partitions = [
+        CanonicalEvaluationCorpus.semantic_ranking_partition(name)
+        for name in ("baseline", "calibration", "evaluation")
+    ]
+    cases = [case for group in partitions for case in group]
+    assert all(len(group) == 16 for group in partitions)
+    assert len({case.case_id for case in cases}) == 48
+    assert len({case.input_text for case in cases}) == 48
+    assert len({group[0].dataset_version for group in partitions}) == 3
+    for group in partitions:
+        assert {item for case in group for item in case.expected_value} == {
+            item.value for item in CapabilityId
+        }
+        assert any(not case.expected_value for case in group)
+        assert any(len(case.expected_value) > 1 for case in group)
+    with pytest.raises(ValueError, match="Unknown semantic ranking partition"):
+        CanonicalEvaluationCorpus.semantic_ranking_partition("unknown")

@@ -114,6 +114,7 @@ class BenchmarkRunner:
         *,
         encoder_model_id: str,
         encoder_model_version: str,
+        partition: str = "baseline",
     ) -> SemanticRankingEvaluation:
         """Run fixed synthetic probes through the existing analysis path.
 
@@ -136,7 +137,7 @@ class BenchmarkRunner:
                 if item.status is CapabilityStatus.ENABLED
             )
 
-        cases = self._corpus.semantic_ranking_cases()
+        cases = self._corpus.semantic_ranking_partition(partition)
         catalog = catalog_snapshot()
         catalog_ids = {item[0] for item in catalog}
         expected_ids = {identifier for case in cases for identifier in case.expected_value}
@@ -198,7 +199,7 @@ class BenchmarkRunner:
         metrics = compute_semantic_ranking_metrics(outcomes)
         metrics.update(compute_latency_metrics(outcomes))
         return SemanticRankingEvaluation(
-            dataset_version=self._corpus.SEMANTIC_RANKING_DATASET_VERSION,
+            dataset_version=cases[0].dataset_version,
             encoder_model_id=encoder_model_id,
             encoder_model_version=encoder_model_version,
             sample_count=len(cases),
