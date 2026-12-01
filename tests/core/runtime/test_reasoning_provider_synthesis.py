@@ -100,10 +100,12 @@ def _inputs(*, preferred: bool = True, risk: str = "low"):
         context=SimpleNamespace(correlation_id="corr-a"),
         messages=[{"role": "user", "content": "Assume A and if A then B."}],
     )
-    decision = SimpleNamespace(
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision, RiskLevel
+
+    decision = ExecutionDecision(
         topology=ExecutionTopology.REASONING,
         reasoning_modes=["verification"],
-        risk_level=SimpleNamespace(value=risk),
+        risk_level=RiskLevel(risk),
         policy_decision_id="policy-test",
         max_model_calls=2,
     )
