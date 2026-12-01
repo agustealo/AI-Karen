@@ -862,9 +862,12 @@ if model:
 print(json.dumps(payload))
 PY
 )"
-  name_write_response="$(curl -fsS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
+  name_write_response="$(curl --fail-with-body -sS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
     -b "${COOKIE_JAR}" -H 'Content-Type: application/json' \
-    -d "${name_write_payload}" "${BASE_URL}/api/chat")"
+    -d "${name_write_payload}" "${BASE_URL}/api/chat")" || {
+    echo "[smoke] name-write response body: ${name_write_response:-<empty>}"
+    exit 1
+  }
 
   "${PYTHON_BIN}" - "${name_write_response}" "${LIVE_MODEL_PROVIDER}" <<'PY'
 import json
@@ -896,9 +899,12 @@ if model:
 print(json.dumps(payload))
 PY
 )"
-  name_recall_response="$(curl -fsS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
+  name_recall_response="$(curl --fail-with-body -sS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
     -b "${COOKIE_JAR}" -H 'Content-Type: application/json' \
-    -d "${name_recall_payload}" "${BASE_URL}/api/chat")"
+    -d "${name_recall_payload}" "${BASE_URL}/api/chat")" || {
+    echo "[smoke] name-recall response body: ${name_recall_response:-<empty>}"
+    exit 1
+  }
 
   "${PYTHON_BIN}" - "${name_recall_response}" "${LIVE_MODEL_PROVIDER}" "${expected_name}" <<'PY'
 import json
@@ -935,9 +941,13 @@ if model:
 print(json.dumps(payload))
 PY
 )"
-  curl -fsS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
+  echo "[smoke] posting context-session setup turn"
+  curl --fail-with-body -sS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
     -b "${COOKIE_JAR}" -H 'Content-Type: application/json' \
-    -d "${context_payload}" "${BASE_URL}/api/chat" > /dev/null
+    -d "${context_payload}" "${BASE_URL}/api/chat" > /dev/null || {
+    echo "[smoke] context-setup failed"
+    exit 1
+  }
 
   fragment_payload="$("${PYTHON_BIN}" - "${context_session}" "${LIVE_MODEL_PROVIDER}" "${LIVE_MODEL_NAME}" <<'PY'
 import json
@@ -957,9 +967,13 @@ if model:
 print(json.dumps(payload))
 PY
 )"
-  fragment_response="$(curl -fsS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
+  echo "[smoke] posting short follow-up fragment"
+  fragment_response="$(curl --fail-with-body -sS --max-time "${LIVE_MODEL_TIMEOUT_SECONDS}" \
     -b "${COOKIE_JAR}" -H 'Content-Type: application/json' \
-    -d "${fragment_payload}" "${BASE_URL}/api/chat")"
+    -d "${fragment_payload}" "${BASE_URL}/api/chat")" || {
+    echo "[smoke] fragment response body: ${fragment_response:-<empty>}"
+    exit 1
+  }
 
   "${PYTHON_BIN}" - "${fragment_response}" "${LIVE_MODEL_PROVIDER}" <<'PY'
 import json
