@@ -85,7 +85,7 @@ from ai_karen_engine.services.approvals import (
 if TYPE_CHECKING:
     from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
     from ai_karen_engine.core.model_runtime.provider_execution import StructuredTransportCompletion
-    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput, PremiseAssessmentProposal
 
 logger = get_logger(__name__)
 
@@ -154,6 +154,48 @@ def _stream_fallback_allowed(emitted_text: str) -> bool:
     return not emitted_text
 
 
+def _resolve_premise_judgment(
+    binding: PremiseAssessmentInput,
+    proposal: Optional[PremiseAssessmentProposal],
+    *,
+    log_reconciliation: bool = False,
+) -> tuple[Optional[PremiseAssessmentProposal], str]:
+    """Use the same conditional judgment authority at admission and projection."""
+    from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+    from ai_karen_engine.core.reasoning.belief.contracts import BeliefVerdict
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentProposal
+
+    belief_assessment = BeliefEngine().assess_categorical_entailment(
+        binding.premises, binding.candidate,
+    )
+    if belief_assessment is None:
+        return proposal, "provider"
+    if belief_assessment.verdict is BeliefVerdict.ACTIVE:
+        label = "supported"
+    elif belief_assessment.verdict in (
+        BeliefVerdict.CONFLICTING, BeliefVerdict.CONFLICTING_EVIDENCE,
+    ):
+        label = "contradicted"
+    else:
+        label = "insufficient_evidence"
+    refs = tuple(
+        (i, hashlib.sha256(p.encode("utf-8")).hexdigest())
+        for i, p in enumerate(binding.premises)
+    ) if label != "insufficient_evidence" else ()
+    if log_reconciliation:
+        logger.info(
+            "premise_assessment_reconciled_by_belief_engine",
+            extra={
+                "assessment_kind": "premise",
+                "belief_verdict": belief_assessment.verdict.value,
+                "label": label,
+            },
+        )
+    return PremiseAssessmentProposal(
+        input_sha256=binding.input_sha256, label=label, evidence_refs=refs,
+    ), "belief_engine"
+
+
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _ConsumedAssessmentTransport:
     """Private reference to the exact successfully consumed execution."""
@@ -220,9 +262,12 @@ class _PremiseAssessmentExecution:
         ):
             return None
         raw = ResponseValidator.parse_premise_assessment(transport.result.text, binding)
-        if self.judgment_authority == "provider" and not (
-            raw is not None and raw.label == self.assessment_status
-            and raw.evidence_refs == self.evidence_refs
+        effective, authority = _resolve_premise_judgment(binding, raw)
+        if not (
+            effective is not None
+            and authority == self.judgment_authority
+            and effective.label == self.assessment_status
+            and effective.evidence_refs == self.evidence_refs
         ):
             return None
         return {
@@ -5668,12 +5713,7 @@ class ChatRuntime:
         *, execution_evidence=None,
     ):
         """Return a bound conditional judgment, never independent verification."""
-        from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
-        from ai_karen_engine.core.reasoning.belief.contracts import BeliefVerdict
-        from ai_karen_engine.services.response.response_contracts import (
-            PremiseAssessmentInput,
-            PremiseAssessmentProposal,
-        )
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
         from ai_karen_engine.services.response.response_validator import ResponseValidator
 
         if type(binding) is not PremiseAssessmentInput:
@@ -5687,46 +5727,9 @@ class ChatRuntime:
         if result is None or len(consumed) != 1:
             return None
         proposal = ResponseValidator.parse_premise_assessment(result.text, binding)
-        judgment_authority = "provider"
-        # Reconcile formal categorical/propositional premises through Karen's
-        # canonical BeliefEngine so open-world logical entailment is enforced
-        # deterministically rather than left to an uncalibrated chat model.
-        belief_assessment = BeliefEngine().assess_categorical_entailment(
-            binding.premises, binding.candidate,
+        proposal, judgment_authority = _resolve_premise_judgment(
+            binding, proposal, log_reconciliation=True,
         )
-        if belief_assessment is not None:
-            judgment_authority = "belief_engine"
-            if belief_assessment.verdict is BeliefVerdict.ACTIVE:
-                belief_label = "supported"
-                belief_refs = tuple(
-                    (i, hashlib.sha256(p.encode("utf-8")).hexdigest())
-                    for i, p in enumerate(binding.premises)
-                )
-            elif belief_assessment.verdict in (
-                BeliefVerdict.CONFLICTING,
-                BeliefVerdict.CONFLICTING_EVIDENCE,
-            ):
-                belief_label = "contradicted"
-                belief_refs = tuple(
-                    (i, hashlib.sha256(p.encode("utf-8")).hexdigest())
-                    for i, p in enumerate(binding.premises)
-                )
-            else:
-                belief_label = "insufficient_evidence"
-                belief_refs = ()
-            proposal = PremiseAssessmentProposal(
-                input_sha256=binding.input_sha256,
-                label=belief_label,
-                evidence_refs=belief_refs,
-            )
-            logger.info(
-                "premise_assessment_reconciled_by_belief_engine",
-                extra={
-                    "assessment_kind": "premise",
-                    "belief_verdict": belief_assessment.verdict.value,
-                    "label": belief_label,
-                },
-            )
         if proposal is None:
             logger.warning("assessment_rejected:judgment_contract", extra={"stage": "judgment_contract", "assessment_kind": "premise"})
         if proposal is not None and execution_evidence is not None:

@@ -630,6 +630,7 @@ async def test_research_assessment_uses_original_issued_scope_and_budget(monkeyp
     "wrong_model", "fallback", "fallback_source", "uncharged", "fabricated",
     "substituted", "mutated", "replayed", "denied_mode",
     "foreign_plan", "foreign_premise",
+    "formal_supported", "formal_contradicted", "formal_insufficient", "formal_unparseable",
 ])
 async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypatch, outcome):
     import json
@@ -643,7 +644,16 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypa
     )
     from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
 
-    answer = "Therefore B."
+    formal_cases = {
+        "formal_supported": ("Ada is a pilot.", "contradicted", "supported"),
+        "formal_contradicted": ("Ada is not a pilot.", "supported", "contradicted"),
+        "formal_insufficient": ("Ada is a teacher.", "supported", "insufficient_evidence"),
+        "formal_unparseable": ("Ada is a pilot.", "unparseable", "supported"),
+    }
+    formal = outcome in formal_cases
+    answer, raw_status, expected_status = formal_cases.get(
+        outcome, ("Therefore B.", outcome, outcome),
+    )
     runtime, gateway, _, request, _, _, retrieved = _synthesis_inputs(model_text=answer)
     issuer = RuntimePolicyEnforcer()
     context = ChatExecutionContext(
@@ -671,7 +681,10 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypa
     meter.start()
     assert await meter.consume_model_call()
     request.context = context
-    request.messages = [{"role": "user", "content": "Assume A and if A then B."}]
+    request.messages = [{
+        "role": "user",
+        "content": "Ada is a pilot." if formal else "Assume A and if A then B.",
+    }]
     request.runtime_run_lease = None
     request.attachment_references = []
     runtime._composition.runtime_policy = issuer
@@ -707,7 +720,7 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypa
         proposal = {
             "schema_version": payload["schema_version"],
             "input_sha256": payload["input_sha256"],
-            "label": outcome if outcome in {"contradicted", "insufficient_evidence"} else "supported",
+            "label": raw_status if raw_status in {"contradicted", "insufficient_evidence"} else "supported",
             "evidence_refs": [{
                 "ordinal": 0,
                 "content_sha256": hashlib.sha256(binding.premises[0].encode("utf-8")).hexdigest(),
@@ -715,7 +728,7 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypa
         }
         return await _assessment_transport_result(
             monkeypatch, task, candidate, outcome,
-            "not json" if outcome == "malformed" else json.dumps(proposal),
+            "not json" if outcome in {"malformed", "formal_unparseable"} else json.dumps(proposal),
         )
 
     gateway.generate.side_effect = generate
@@ -725,17 +738,27 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypa
         request, decision, selected_plan, meter, candidate, binding,
         execution_evidence=execution_evidence,
     )
-    assert (result is not None) is (outcome in {"supported", "contradicted", "insufficient_evidence"})
+    assert (result is not None) is (expected_status in {"supported", "contradicted", "insufficient_evidence"})
     if result is not None:
-        assert result.label == outcome
+        assert result.label == expected_status
         assert result.input_sha256 == binding.input_sha256
         assert len(execution_evidence) == 1
         receipt = execution_evidence[0]
         projection = receipt.to_transport_projection()
         assert projection is not None
         assert projection["finish_reason"] == "stop"
-        assert projection["provider_assessment_status"] == outcome
-        assert projection["judgment_authority"] in {"provider", "belief_engine"}
+        assert projection["provider_assessment_status"] == raw_status
+        authority = "belief_engine" if formal else "provider"
+        assert projection["judgment_authority"] == authority
+        assert replace(
+            receipt, judgment_authority="provider" if formal else "belief_engine",
+        ).to_transport_projection() is None
+        assert replace(
+            receipt, assessment_status="contradicted" if expected_status == "supported" else "supported",
+        ).to_transport_projection() is None
+        assert replace(
+            receipt, evidence_refs=((0, "0" * 64),),
+        ).to_transport_projection() is None
         assert projection["output_sha256"] == hashlib.sha256(
             receipt.transport.result.text.encode("utf-8")
         ).hexdigest()
@@ -743,7 +766,7 @@ async def test_premise_assessment_uses_original_issued_scope_and_budget(monkeypa
             "schema_version", "input_sha256", "output_sha256", "finish_reason",
             "provider_assessment_status", "judgment_authority",
         }
-        if outcome == "supported":
+        if expected_status == "supported":
             from ai_karen_engine.core.runtime.contracts import ResponseProvenance, ResponseSource
 
             meta = {
