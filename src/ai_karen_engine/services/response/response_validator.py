@@ -1,10 +1,18 @@
 """Generic response validator for LLM completions."""
 
 import re
+import json
 from urllib.parse import urlsplit
 import logging
 from dataclasses import dataclass
-from typing import Optional, List, Any
+from typing import Optional, List, Any, cast
+from hashlib import sha256
+
+from .response_contracts import (
+    PremiseAssessmentInput, PremiseAssessmentProposal,
+    ResearchAssessmentInput, ResearchAssessmentLabel, ResearchAssessmentProposal,
+    ResearchPassage, ResearchProseUnit, ResearchUnitJudgment,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +24,8 @@ class ValidationResult:
     # Ordered, deduplicated fetched URL identities from an entirely valid
     # grounded answer; no claim-level entailment or current-access grant.
     verified_citation_urls: tuple[str, ...] = ()
+    # In-process structural binding only; not a verified claim receipt.
+    research_assessment_input: ResearchAssessmentInput | None = None
 
 # Generic menu detection
 MENU_LIKE_PATTERNS = [
@@ -56,6 +66,50 @@ _ADJACENT_NUMBER = re.compile(
 )
 
 
+# A structural coverage gate, not a Markdown AST or entailment classifier.
+_RESEARCH_HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+\S")
+_RESEARCH_LIST_ITEM = re.compile(r"^[ \t]*(?:[-+*]|\d+[.)])[ \t]+\S")
+_RESEARCH_TERMINAL_CITATION = re.compile(
+    r"\((?P<url>https?://[^\s)\]>]+)\)[.!?;]?[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+# Repeated citation-only lines must not retroactively license the preceding
+# physical line. The single-terminal pattern alone misses (URL) (URL).
+_RESEARCH_CITATION_ONLY_LINE = re.compile(
+    r"(?:\(https?://[^\s)\]>]+\)[ \t]*[.!?;,]?[ \t]*)+",
+    re.IGNORECASE,
+)
+
+
+def _research_prose_blocks(text: str) -> list[str]:
+    """Split plain paragraphs and list items; permit wrapped prose lines."""
+    blocks: list[str] = []
+    current: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or _RESEARCH_HEADING.match(raw_line):
+            if current:
+                blocks.append(" ".join(current))
+                current = []
+            continue
+        # A citation-only physical line cannot retroactively cover prose.
+        if _RESEARCH_CITATION_ONLY_LINE.fullmatch(line):
+            if current:
+                blocks.append(" ".join(current))
+                current = []
+            blocks.append(line)
+            continue
+        if _RESEARCH_LIST_ITEM.match(raw_line) and current:
+            blocks.append(" ".join(current))
+            current = []
+        current.append(line)
+    if current:
+        blocks.append(" ".join(current))
+    return blocks
+
+
 def citation_url_identity(value: Any) -> Optional[str]:
     """Return exact fetched URL identity, normalizing only scheme case.
 
@@ -84,8 +138,191 @@ def citation_url_identity(value: Any) -> Optional[str]:
     return parsed.scheme + value[value.index(":"):]
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate_assessment_key")
+        result[key] = value
+    return result
+
+
 class ResponseValidator:
     """Validates LLM responses against generic quality and format contracts."""
+
+    @staticmethod
+    def parse_premise_assessment(
+        raw: str, binding: PremiseAssessmentInput,
+    ) -> PremiseAssessmentProposal | None:
+        """Return a conditional judgment proposal, never an execution receipt."""
+        if (
+            type(raw) is not str or not raw or len(raw) > 65536
+            or type(binding) is not PremiseAssessmentInput
+        ):
+            logger.warning("premise_assessment_rejected:invalid_input")
+            return None
+        try:
+            payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+            digest = binding.input_sha256
+        except (ValueError, TypeError, RecursionError):
+            logger.warning("premise_assessment_rejected:invalid_json_or_binding")
+            return None
+        if type(payload) is not dict:
+            logger.warning("premise_assessment_rejected:root_not_object")
+            return None
+        expected_keys = {"schema_version", "input_sha256", "label", "evidence_refs"}
+        observed_keys = set(payload)
+        if observed_keys != expected_keys:
+            # Counts and known property names only. Unknown keys may contain
+            # private data or injected log text and must never be emitted.
+            logger.warning(
+                "premise_assessment_rejected:property_set_mismatch "
+                "missing=%s unexpected_count=%d",
+                ",".join(sorted(expected_keys - observed_keys)),
+                len(observed_keys - expected_keys),
+            )
+            return None
+        if payload["schema_version"] != "premise_assessment_v1":
+            logger.warning("premise_assessment_rejected:schema_version_mismatch")
+            return None
+        if payload["input_sha256"] != digest:
+            logger.warning("premise_assessment_rejected:input_digest_mismatch")
+            return None
+        if (
+            type(payload["label"]) is not str
+            or payload["label"] not in {"supported", "contradicted", "insufficient_evidence"}
+        ):
+            logger.warning("premise_assessment_rejected:invalid_label")
+            return None
+        if (
+            type(payload["evidence_refs"]) is not list
+            or len(payload["evidence_refs"]) > len(binding.premises)
+        ):
+            logger.warning("premise_assessment_rejected:invalid_reference_collection")
+            return None
+        refs: list[tuple[int, str]] = []
+        for ref in payload["evidence_refs"]:
+            if (
+                type(ref) is not dict
+                or set(ref) != {"ordinal", "content_sha256"}
+                or type(ref["ordinal"]) is not int
+                or not 0 <= ref["ordinal"] < len(binding.premises)
+                or type(ref["content_sha256"]) is not str
+            ):
+                logger.warning("premise_assessment_rejected:invalid_reference_identity")
+                return None
+            ordinal = ref["ordinal"]
+            expected = sha256(binding.premises[ordinal].encode("utf-8")).hexdigest()
+            identity = (ordinal, expected)
+            if ref["content_sha256"] != expected:
+                logger.warning("premise_assessment_rejected:reference_digest_mismatch")
+                return None
+            if identity in refs:
+                logger.warning("premise_assessment_rejected:duplicate_reference")
+                return None
+            refs.append(identity)
+        if payload["label"] != "insufficient_evidence" and not refs:
+            logger.warning("premise_assessment_rejected:missing_required_evidence")
+            return None
+        return PremiseAssessmentProposal(
+            input_sha256=digest, label=cast(ResearchAssessmentLabel, payload["label"]),
+            evidence_refs=tuple(refs),
+        )
+
+    @staticmethod
+    def parse_research_assessment(
+        raw: str, binding: ResearchAssessmentInput,
+    ) -> ResearchAssessmentProposal | None:
+        """Admit only a complete, exact-input-bound judgment proposal.
+
+        Structural validity is not semantic accuracy. The caller must
+        separately establish execution authorization, observed model identity,
+        and evaluator quality before using any proposal as evidence.
+        """
+        if (
+            not isinstance(raw, str) or not raw or len(raw) > 65536
+            or not isinstance(binding, ResearchAssessmentInput)
+            or not binding.units
+        ):
+            return None
+        # The binding is an internal data contract, not an authority grant.
+        # Reject malformed units before hashing or trusting their references.
+        if (
+            type(binding.answer_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", binding.answer_sha256) is None
+            or type(binding.units) is not tuple
+        ):
+            return None
+        for ordinal, unit in enumerate(binding.units):
+            if (
+                type(unit) is not ResearchProseUnit
+                or type(unit.ordinal) is not int
+                or unit.ordinal != ordinal
+                or type(unit.text) is not str
+                or not unit.text.strip()
+                or type(unit.passages) is not tuple
+                or not unit.passages
+            ):
+                return None
+            for passage in unit.passages:
+                if (
+                    type(passage) is not ResearchPassage
+                    or type(passage.url) is not str
+                    or citation_url_identity(passage.url) != passage.url
+                    or type(passage.content) is not str
+                    or not passage.content.strip()
+                ):
+                    return None
+        try:
+            payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+        except (ValueError, TypeError, RecursionError):
+            return None
+        if (
+            type(payload) is not dict
+            or set(payload) != {"schema_version", "input_sha256", "judgments"}
+            or payload["schema_version"] != "research_assessment_v1"
+            or payload["input_sha256"] != binding.input_sha256
+            or type(payload["judgments"]) is not list
+            or len(payload["judgments"]) != len(binding.units)
+        ):
+            return None
+        judgments: list[ResearchUnitJudgment] = []
+        for unit, row in zip(binding.units, payload["judgments"]):
+            if (
+                type(row) is not dict
+                or set(row) != {"ordinal", "label", "evidence_refs"}
+                or type(row["ordinal"]) is not int
+                or row["ordinal"] != unit.ordinal
+                or type(row["label"]) is not str
+                or row["label"] not in {"supported", "contradicted", "insufficient_evidence"}
+                or type(row["evidence_refs"]) is not list
+            ):
+                return None
+            allowed = {(p.url, p.content_sha256) for p in unit.passages}
+            refs: list[tuple[str, str]] = []
+            if len(row["evidence_refs"]) > len(allowed):
+                return None
+            for ref in row["evidence_refs"]:
+                if (
+                    type(ref) is not dict or set(ref) != {"url", "content_sha256"}
+                    or type(ref["url"]) is not str
+                    or type(ref["content_sha256"]) is not str
+                ):
+                    return None
+                identity = (ref["url"], ref["content_sha256"])
+                if identity not in allowed or identity in refs:
+                    return None
+                refs.append(identity)
+            if row["label"] != "insufficient_evidence" and not refs:
+                return None
+            judgments.append(ResearchUnitJudgment(
+                ordinal=unit.ordinal, label=cast(ResearchAssessmentLabel, row["label"]),
+                evidence_refs=tuple(refs),
+            ))
+        return ResearchAssessmentProposal(
+            input_sha256=binding.input_sha256, judgments=tuple(judgments),
+        )
+
 
     def validate(self, text: str, contract: Any) -> ValidationResult:
         """
@@ -98,11 +335,12 @@ class ResponseValidator:
             return ValidationResult(valid=False, reason="empty_response")
 
         verified_citations: dict[str, None] = {}
+        research_assessment_input: ResearchAssessmentInput | None = None
         # Citation URLs must be backed by authorized tool evidence.
         if getattr(contract, "purpose", None) == "tool_synthesis" and getattr(contract, "requires_live_data", False):
             allowed: set[str] = set()
             check_correspondence = getattr(contract, "intent", None) == "search.general"
-            passages: dict[str, list[str]] = {}
+            passages: dict[str, list[ResearchPassage]] = {}
             tool_results = getattr(contract, "tool_results", [])
             if check_correspondence and isinstance(tool_results, list):
                 # The runtime supplies a flat sources list of admitted excerpts.
@@ -117,7 +355,7 @@ class ResponseValidator:
                         identity = citation_url_identity(record.get("url"))
                         content = record.get("content")
                         if identity is not None and isinstance(content, str) and content.strip():
-                            passages.setdefault(identity, []).append(" ".join(content.split()))
+                            passages.setdefault(identity, []).append(ResearchPassage(identity, content))
 
             def collect(value: Any) -> None:
                 if isinstance(value, dict):
@@ -160,6 +398,41 @@ class ResponseValidator:
                 if len(verified_citations) > 50:
                     return ValidationResult(valid=False, reason="citation_limit_exceeded")
 
+            if getattr(contract, "requires_research_paragraph_citations", False) is True:
+                blocks = _research_prose_blocks(text)
+                if not blocks:
+                    return ValidationResult(valid=False, reason="missing_research_prose")
+                units: list[ResearchProseUnit] = []
+                for ordinal, block in enumerate(blocks):
+                    terminal = _RESEARCH_TERMINAL_CITATION.search(block)
+                    if terminal is None:
+                        return ValidationResult(valid=False, reason="uncited_research_paragraph")
+                    identity = citation_identities.get(terminal["url"], "")
+                    if not passages.get(identity):
+                        return ValidationResult(valid=False, reason="uncited_research_paragraph")
+                    # A detached link or citation-only block is not prose.
+                    if not re.search(r"[^\W\d_]", _HTTP_CITATION.sub("", block[:terminal.start()])):
+                        return ValidationResult(valid=False, reason="missing_research_prose")
+                    # Bind every citation in this block, not the whole fetched
+                    # corpus and not just the last URL. A nested URL marker
+                    # without a direct admitted text excerpt is insufficient.
+                    identities = dict.fromkeys(
+                        citation_identities.get(url, "")
+                        for url in _HTTP_CITATION.findall(block)
+                    )
+                    if any(not passages.get(ref) for ref in identities):
+                        return ValidationResult(valid=False, reason="uncited_research_paragraph")
+                    units.append(ResearchProseUnit(
+                        ordinal=ordinal, text=block,
+                        passages=tuple(dict.fromkeys(
+                            passage for ref in identities for passage in passages[ref]
+                        )),
+                    ))
+                research_assessment_input = ResearchAssessmentInput(
+                    answer_sha256=sha256(text.encode("utf-8")).hexdigest(),
+                    units=tuple(units),
+                )
+
             if check_correspondence:
                 for match in _ADJACENT_QUOTATION.finditer(text):
                     quote = " ".join((match["straight"] or match["curly"]).split())
@@ -174,7 +447,10 @@ class ResponseValidator:
                     if re.match(r"\w", quote[-1]):
                         pattern += r"(?!\w)"
                     identity = citation_identities.get(match["url"], "")
-                    if not any(re.search(pattern, passage) for passage in passages.get(identity, ())):
+                    if not any(
+                        re.search(pattern, " ".join(passage.content.split()))
+                        for passage in passages.get(identity, ())
+                    ):
                         return ValidationResult(valid=False, reason="unverified_source_quotation")
 
                 # Only inspect explicit terminal numeric literals directly
@@ -187,7 +463,9 @@ class ResponseValidator:
                         numeric_by_source[identity] = {
                             token.group().replace(" ", "").replace("\t", "")
                             for passage in passages.get(identity, ())
-                            for token in _SOURCE_NUMBER.finditer(_HTTP_CITATION.sub(" ", passage))
+                            for token in _SOURCE_NUMBER.finditer(
+                                _HTTP_CITATION.sub(" ", " ".join(passage.content.split()))
+                            )
                         }
                     literal = match["number"].replace(" ", "").replace("\t", "")
                     if literal not in numeric_by_source[identity]:
@@ -211,7 +489,10 @@ class ResponseValidator:
                 return ValidationResult(valid=False, reason="prompt_echo_detected")
 
         # No partial result escapes if any later response check fails.
-        return ValidationResult(valid=True, verified_citation_urls=tuple(verified_citations))
+        return ValidationResult(
+            valid=True, verified_citation_urls=tuple(verified_citations),
+            research_assessment_input=research_assessment_input,
+        )
 
     def validate_observation(self, text: str, intent: str, evidence: dict[str, Any]) -> ValidationResult:
         """Conservative second gate for model-authored live observations.

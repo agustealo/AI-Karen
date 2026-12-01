@@ -294,3 +294,78 @@ def test_failed_reasoning_strategy_never_certifies_completion(raises, prior_succ
     assert float(result.assessment.confidence) == 0.0
     assert "private evidence" not in result.conclusion
     assert "private evidence" not in str(result.diagnostics)
+
+
+@pytest.mark.parametrize("topology", [
+    ExecutionTopology.REASONING,
+    ExecutionTopology.WORKFLOW,
+    ExecutionTopology.MULTI_AGENT,
+])
+@pytest.mark.parametrize("capability", ["reasoning", "*", "reasoning.verification"])
+def test_empty_authorized_modes_never_grant_requested_verification(topology, capability):
+    class NoRetrieval:
+        async def retrieve(self, request, context):
+            pytest.fail("unauthorized request reached evidence retrieval")
+
+    strategy = RecordingStrategy("verify-test", ["verification"], supports_model_calls=True)
+    plan = make_plan()
+    plan.topology = topology
+    plan.allowed_capabilities = [capability]
+    result = asyncio.run(ReasoningExecutor([strategy], NoRetrieval()).execute(
+        make_request("verification"), plan, make_context(),
+    ))
+    assert result.status == ReasoningStatus.FAILED.value
+    assert result.error_code == "invalid_request"
+    assert strategy.calls == 0
+    assert "not authorized" in result.conclusion
+
+
+@pytest.mark.parametrize("mismatch", [
+    "request_user", "request_policy", "plan_user", "plan_tenant", "plan_session",
+    "partial_plan_subject",
+])
+def test_reasoning_subject_mismatch_denied_before_retrieval(mismatch):
+    class NoRetrieval:
+        async def retrieve(self, request, context):
+            pytest.fail("mis-scoped request reached evidence retrieval")
+
+    request = make_request("verification")
+    plan = make_plan("verification")
+    context = make_context()
+    plan.authorized_user_id = context.user_id
+    plan.authorized_tenant_id = context.tenant_id
+    plan.authorized_session_id = "session-a"
+    context.session_id = "session-a"
+    if mismatch == "request_user":
+        request.user_id = "different-user"
+    elif mismatch == "request_policy":
+        request.policy_decision_id = "different-policy"
+    elif mismatch == "plan_user":
+        plan.authorized_user_id = "different-user"
+    elif mismatch == "plan_tenant":
+        plan.authorized_tenant_id = "different-tenant"
+    elif mismatch == "plan_session":
+        plan.authorized_session_id = "different-session"
+    elif mismatch == "partial_plan_subject":
+        plan.authorized_tenant_id = ""
+    strategy = RecordingStrategy("verify-test", ["verification"])
+    result = asyncio.run(ReasoningExecutor([strategy], NoRetrieval()).execute(
+        request, plan, context,
+    ))
+    assert result.status == ReasoningStatus.FAILED.value
+    assert result.error_code == "invalid_request"
+    assert strategy.calls == 0
+
+
+def test_matching_bound_subject_and_explicit_mode_preserve_execution():
+    request = make_request("verification")
+    plan = make_plan("verification")
+    context = make_context()
+    plan.authorized_user_id = context.user_id
+    plan.authorized_tenant_id = context.tenant_id
+    plan.authorized_session_id = "session-a"
+    context.session_id = "session-a"
+    strategy = RecordingStrategy("verify-test", ["verification"])
+    result = asyncio.run(ReasoningExecutor([strategy]).execute(request, plan, context))
+    assert result.status == ReasoningStatus.COMPLETED.value
+    assert strategy.calls == 1

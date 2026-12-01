@@ -90,7 +90,11 @@ def test_private_storage_tls_policy_rejects_incomplete_and_foreign_origin(monkey
         policy.require_destination(origin)
 
 
-def test_private_storage_tls_real_sdk_uses_origin_bound_http_client(monkeypatch):
+import pytest
+
+
+@pytest.mark.parametrize("private_ca", [False, True])
+def test_storage_tls_real_sdk_uses_origin_bound_http_client(monkeypatch, private_ca):
     import ssl
     import certifi
     import httpx
@@ -100,14 +104,20 @@ def test_private_storage_tls_real_sdk_uses_origin_bound_http_client(monkeypatch)
 
     assert callable(supabase.create_client)
     origin = "https://storage.example.test:8443"
-    monkeypatch.setenv("KAREN_SUPABASE_STORAGE_TLS_ORIGIN", origin)
-    monkeypatch.setenv("KAREN_SUPABASE_STORAGE_TLS_CA_FILE", certifi.where())
+    if private_ca:
+        monkeypatch.setenv("KAREN_SUPABASE_STORAGE_TLS_ORIGIN", origin)
+        monkeypatch.setenv("KAREN_SUPABASE_STORAGE_TLS_CA_FILE", certifi.where())
+    else:
+        monkeypatch.delenv("KAREN_SUPABASE_STORAGE_TLS_ORIGIN", raising=False)
+        monkeypatch.delenv("KAREN_SUPABASE_STORAGE_TLS_CA_FILE", raising=False)
     requests = []
     created = []
     real_client = httpx.Client
 
     def respond(request):
         requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(307, headers={"Location": "https://foreign.example.test/bucket"}, json={"message": "redirect denied", "error": "redirect", "statusCode": "307"})
         return httpx.Response(200, json={"signedURL": "/object/sign/artifacts/content?token=fixture"})
 
     def instrument(*args, **kwargs):
@@ -134,6 +144,108 @@ def test_private_storage_tls_real_sdk_uses_origin_bound_http_client(monkeypatch)
         with pytest.raises(ValueError, match="destination"):
             created[0][0].get("https://foreign.example.test")
         assert len(requests) == 1
+        # A genuine SDK bucket metadata request must never follow a redirect.
+        from storage3.exceptions import StorageApiError
+        with pytest.raises(StorageApiError):
+            platform.storage.get_bucket("artifacts")
+        assert len(requests) == 2
+        assert requests[-1].url.host == "storage.example.test"
+        assert requests[-1].url.path == "/storage/v1/bucket/artifacts"
     finally:
         platform.reset()
     assert created[0][0].is_closed
+
+
+def test_canonical_database_factory_preserves_storage_platform_and_tls_policy(monkeypatch):
+    """The API factory must use the same platform contract as the runtime factory."""
+    import ssl
+    from types import SimpleNamespace
+
+    import pytest
+
+    from ai_karen_engine.config.artifact_storage import StorageTLSPolicy
+    from ai_karen_engine.database.factory import DatabaseServiceFactory
+    from ai_karen_engine.integrations import supabase_client
+    from ai_karen_engine.services.database.repositories.supabase_artifact_store import (
+        SupabaseArtifactStore,
+    )
+
+    origin = "https://storage.example.test:8443"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    policy = StorageTLSPolicy(origin, context)
+    bucket = object()
+    requested_buckets = []
+
+    def from_(name):
+        requested_buckets.append(name)
+        return bucket
+
+    platform = SimpleNamespace(
+        storage=SimpleNamespace(from_=from_), url=origin, storage_tls_policy=policy,
+    )
+    monkeypatch.setattr(supabase_client, "get_supabase_platform", lambda: platform)
+
+    factory = DatabaseServiceFactory()
+    factory._services["database_client"] = SimpleNamespace(get_async_session=lambda: None)
+    assert factory.create_canonical_repositories() is not None
+    store = factory.get_service("artifact_store")
+    assert isinstance(store, SupabaseArtifactStore)
+    assert store._storage is platform
+    assert store._storage.url == origin
+    assert store._storage.storage_tls_policy.verify_for_origin(origin) is context
+    assert store._bucket() is bucket
+    assert requested_buckets == ["artifacts"]
+
+    # An unavailable SDK must not produce a fallback bucket or drop the policy.
+    platform.storage = None
+    assert factory.create_canonical_repositories() is not None
+    unavailable = factory.get_service("artifact_store")
+    assert isinstance(unavailable, SupabaseArtifactStore)
+    assert unavailable._storage is platform
+    with pytest.raises(RuntimeError, match="Storage capability is unavailable"):
+        unavailable._bucket()
+    assert requested_buckets == ["artifacts"]
+
+
+def test_owner_text_upload_resolves_cold_canonical_factory_and_reuses_runtime(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_karen_engine.database import factory as module
+    from ai_karen_engine.integrations import supabase_client
+
+    factory = module.DatabaseServiceFactory()
+    factory._services["database_client"] = SimpleNamespace(get_async_session=lambda: None)
+    platform = SimpleNamespace(storage=None, url=None, storage_tls_policy=None)
+    monkeypatch.setattr(supabase_client, "get_supabase_platform", lambda: platform)
+    monkeypatch.setattr(module, "get_database_service_factory", lambda: factory)
+
+    runtime = module.get_owner_text_upload_service()
+    assert runtime is not None
+    assert runtime._artifacts is factory.get_service("artifact_store")
+    assert runtime._sessions is factory.get_service("upload_session_repository")
+    assert module.get_owner_text_upload_service() is runtime
+
+    # Missing Storage remains a dependency failure, not an initialized bucket.
+    import pytest
+    with pytest.raises(RuntimeError, match="Storage capability is unavailable"):
+        runtime._artifacts._bucket()
+
+
+def test_failed_canonical_rebuild_invalidates_upload_runtime(monkeypatch):
+    from types import SimpleNamespace
+    from ai_karen_engine.database import factory as module
+    from ai_karen_engine.integrations import supabase_client
+
+    factory = module.DatabaseServiceFactory()
+    factory._services["database_client"] = SimpleNamespace(get_async_session=lambda: None)
+    monkeypatch.setattr(module, "get_database_service_factory", lambda: factory)
+    monkeypatch.setattr(supabase_client, "get_supabase_platform", lambda: SimpleNamespace(storage=None))
+    assert module.get_owner_text_upload_service() is not None
+
+    def unavailable():
+        raise RuntimeError("platform unavailable")
+    monkeypatch.setattr(supabase_client, "get_supabase_platform", unavailable)
+    assert factory.create_canonical_repositories() is None
+    assert factory.get_service("owner_text_upload") is None
+    assert module.get_owner_text_upload_service() is None
+    assert factory.initialize_database() is False

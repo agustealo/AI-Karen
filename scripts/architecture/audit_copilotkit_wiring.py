@@ -114,14 +114,24 @@ def audit(root: Path = ROOT, *, require_cutover: bool = False) -> dict[str, Any]
         violations.append("Temporary AG-UI client-v1 alias remains after consumer cutover")
 
     runtime_config = root / OWNERS["runtime_config"]
-    if runtime_config.is_file() and "enable_ag_ui_bridge" not in _read(runtime_config):
-        violations.append("Canonical AG-UI feature gate missing")
+    if runtime_config.is_file():
+        config_content = _read(runtime_config)
+        for token in (
+            "enable_ag_ui_bridge",
+            "enable_ag_ui_attachment_submission: bool = False",
+            "def ag_ui_attachment_submission_enabled(",
+        ):
+            if token not in config_content:
+                violations.append(f"Canonical AG-UI feature gate missing: {token}")
     ingress = root / OWNERS["ag_ui_ingress"]
     if ingress.is_file():
         content = _read(ingress)
         required = (
             '@router.post("/chat/ag-ui")',
-            "get_runtime_settings().features.enable_ag_ui_bridge",
+            "features = get_runtime_settings().features",
+            "if not features.enable_ag_ui_bridge:",
+            '"attachment_draft_submission": ag_ui_attachment_submission_enabled(features)',
+            "if (selected_attachments or attachment_digest is not None) and not ag_ui_attachment_submission_enabled(features):",
             "if request.tools or request.state or request.context:",
             "get_chat_runtime()",
         )

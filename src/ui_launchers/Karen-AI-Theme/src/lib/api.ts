@@ -653,7 +653,15 @@ class ApiClient {
         assertScope();
         return result;
       } catch (err) {
-        console.error('[ApiClient] Network request failed');
+        const aborted =
+          Boolean(init.signal?.aborted) ||
+          (typeof err === 'object' &&
+            err !== null &&
+            'name' in err &&
+            (err as { name?: unknown }).name === 'AbortError');
+        if (!aborted) {
+          console.error('[ApiClient] Network request failed');
+        }
         throw err;
       }
     };
@@ -1010,6 +1018,14 @@ class ApiClient {
       '/api/artifacts/history/' + threadId + '/' + messageId + '/' + ordinal + '/text',
       { method: 'GET', signal }, false, 'json', principalScope, true, 400 * 1024,
     );
+  }
+
+  /** Read-only discovery, fenced to the original authenticated browser session. */
+  async discoverOwnerUploadDestinations(principalScope: ApiPrincipalScope, signal: AbortSignal): Promise<unknown> {
+    if (!this.isBrowser() || !principalScope || !signal) throw new Error('Authenticated browser discovery required');
+    return this.request<unknown>('/api/artifacts/upload/destinations', {
+      method: 'GET', signal,
+    }, false, 'json', principalScope, true, 4096);
   }
 
   async waitForInboxInvalidation(principalScope: ApiPrincipalScope, signal: AbortSignal): Promise<unknown> {

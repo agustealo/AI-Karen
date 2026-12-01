@@ -40,7 +40,10 @@ from ai_karen_engine.core.runtime.chat_run_lifecycle import (
     ChatRunLeaseLost,
     get_chat_run_coordinator,
 )
-from ai_karen_engine.config.runtime import get_runtime_settings
+from ai_karen_engine.config.runtime import (
+    ag_ui_attachment_submission_enabled,
+    get_runtime_settings,
+)
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
     SearchRetrievalOptions,
@@ -971,10 +974,7 @@ async def get_ag_ui_transport_capabilities(
         ),
         # Explicit protocol support, not inferred from governed history.
         # This is not a claim of database, Storage or model readiness.
-        "attachment_draft_submission": bool(
-            features.enable_ag_ui_bridge
-            and getattr(features, "enable_ag_ui_durable_runs", False)
-        ),
+        "attachment_draft_submission": ag_ui_attachment_submission_enabled(features),
         "observed_event_journal": bool(
             features.enable_ag_ui_bridge
             and getattr(features, "enable_ag_ui_durable_runs", False)
@@ -1623,7 +1623,8 @@ async def stream_ag_ui_chat(
     user: Dict[str, Any] = Depends(get_chat_execution_context),
 ):
     """AG-UI-compatible wire adapter; never a second chat execution path."""
-    if not get_runtime_settings().features.enable_ag_ui_bridge:
+    features = get_runtime_settings().features
+    if not features.enable_ag_ui_bridge:
         raise HTTPException(status_code=404, detail="AG-UI bridge is disabled")
     # AG-UI may carry only a bounded resource lookup hint. Never trust the
     # client-supplied context, tools, or state as authorization.
@@ -1670,7 +1671,7 @@ async def stream_ag_ui_chat(
     try:
         user_id, _tenant_id = _require_execution_identity(user)
         current_text = request.latest_user_message()
-        durable_runs = getattr(get_runtime_settings().features, "enable_ag_ui_durable_runs", False)
+        durable_runs = getattr(features, "enable_ag_ui_durable_runs", False)
         submission_id = request.latest_user_submission_id() if durable_runs else None
         draft_revision = draft_revision_from_submission_id(submission_id)
         attachment_digest = draft_attachment_digest_from_submission_id(submission_id)
@@ -1679,6 +1680,10 @@ async def stream_ag_ui_chat(
             raise ValueError("durable_draft_submission_unavailable")
         if draft_revision is not None and attachment_digest is None and selected_attachments:
             raise ValueError("draft_attachment_submission_unavailable")
+        # Do not admit new attached sends or v2 identities during source-only
+        # rollout. Empty/omitted references cannot bypass the v2 boundary.
+        if (selected_attachments or attachment_digest is not None) and not ag_ui_attachment_submission_enabled(features):
+            raise HTTPException(status_code=404, detail="AG-UI attachment submission unavailable")
         correlation_id = http_request.headers.get("X-Correlation-Id") or str(uuid.uuid4())
         response_id = str(uuid.uuid4())
         # Assistant-ui's canonical threadId is Karen's already-persisted
@@ -1955,6 +1960,13 @@ async def _ag_ui_draft_retry(
             raise ValueError("invalid_draft_retry_identity")
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=422, detail="Invalid draft retry identity") from exc
+    # Preserve authenticated read-only observation of historical runs even
+    # when attached execution is disabled; deny new attached retry mutation.
+    if payload is not None and (
+        draft_attachment_digest_from_submission_id(submission_id) is not None
+        or payload.attachment_references
+    ) and not ag_ui_attachment_submission_enabled(features):
+        raise HTTPException(status_code=404, detail="Draft retry unavailable")
     request_id = str(uuid.uuid4())
     context = _execution_context(
         user=user, session_id=thread, conversation_id=thread,
@@ -1983,16 +1995,29 @@ async def _ag_ui_draft_retry(
             "correlation_id": request_id, "error_type": type(exc).__name__,
         })
         raise HTTPException(status_code=503, detail="Draft retry unavailable") from exc
-    expected = revision if payload is None else revision + 1
-    if result is not None and (type(result) is not int or result != expected):
-        raise HTTPException(status_code=503, detail="Invalid draft retry receipt")
-    if payload is not None and result is None:
-        raise HTTPException(status_code=409, detail="Draft retry is no longer eligible")
+    if payload is None:
+        if (
+            not isinstance(result, dict)
+            or set(result) != {"eligible", "prepared_revision", "prepared_current"}
+            or type(result["eligible"]) is not bool
+            or type(result["prepared_current"]) is not bool
+            or (result["prepared_revision"] is not None and (
+                type(result["prepared_revision"]) is not int
+                or result["prepared_revision"] != revision + 1
+            ))
+            or (result["eligible"] and result["prepared_revision"] is not None)
+            or (result["prepared_current"] and result["prepared_revision"] is None)
+        ):
+            raise HTTPException(status_code=503, detail="Invalid draft retry receipt")
+        public = result
+    else:
+        if result is None:
+            raise HTTPException(status_code=409, detail="Draft retry is no longer eligible")
+        if type(result) is not int or result != revision + 1:
+            raise HTTPException(status_code=503, detail="Invalid draft retry receipt")
+        public = {"revision": result}
     return JSONResponse(
-        content={
-            "submission_id": submission_id,
-            **({"eligible": result is not None} if payload is None else {"revision": result}),
-        },
+        content={"submission_id": submission_id, **public},
         headers={"Cache-Control": "private, no-store"},
     )
 

@@ -67,11 +67,14 @@ def redact_revocable_code_metadata(metadata: Mapping[str, Any]) -> dict[str, Any
 # safe subsets of these existing types; they cannot register a new renderer.
 PRESENTATION_COMPONENT_TYPES = frozenset({
     "weather.observation", "weather.comparison", "planner.task_list",
-    "time.observation", "date.observation", "surface.composition",
-    "search.results", "data.table", "chart.bar", "code.artifact", "document.artifact",
+    "time.observation", "date.observation", "time.stopwatch",
+    "surface.composition", "search.results", "data.table",
+    "chart.bar", "code.artifact", "document.artifact",
 })
 CARD_TEMPLATE_COMPONENT_TYPES = frozenset(
-    PRESENTATION_COMPONENT_TYPES - {"surface.composition", "code.artifact", "document.artifact"}
+    PRESENTATION_COMPONENT_TYPES - {
+        "surface.composition", "code.artifact", "document.artifact", "time.stopwatch",
+    }
 )
 
 
@@ -238,6 +241,52 @@ def validate_presentation(raw: Any) -> dict[str, Any] | None:
         safe["data"] = {"formatted": value.strip()}
         if timezone:
             safe["data"]["timezone"] = timezone
+        try:
+            encoded = json.dumps(safe, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return safe if len(encoded.encode("utf-8")) <= 32768 else None
+    if component_type == "time.stopwatch":
+        if not isinstance(data, dict):
+            return None
+        allowed_fields = {
+            "id", "name", "running", "paused",
+            "elapsed_ms", "last_updated_at", "pin_requested",
+        }
+        if set(data) - allowed_fields:
+            return None
+        running = data.get("running")
+        paused = data.get("paused")
+        elapsed_ms = data.get("elapsed_ms")
+        last_updated_at = data.get("last_updated_at")
+        sw_id = data.get("id")
+        sw_name = data.get("name")
+        pin_requested = data.get("pin_requested")
+        if type(running) is not bool or type(paused) is not bool:
+            return None
+        if type(elapsed_ms) not in (int, float) or elapsed_ms < 0:
+            return None
+        if last_updated_at is not None and (
+            not isinstance(last_updated_at, str) or len(last_updated_at) > 80
+        ):
+            return None
+        if sw_id is not None and (not isinstance(sw_id, str) or not 1 <= len(sw_id) <= 80):
+            return None
+        if sw_name is not None and (not isinstance(sw_name, str) or not 1 <= len(sw_name) <= 120):
+            return None
+        if pin_requested is not None and type(pin_requested) is not bool:
+            return None
+        safe = {key: val for key, val in raw.items() if key != "data"}
+        safe["data"] = {
+            "id": sw_id or "default",
+            "name": sw_name or "Stopwatch",
+            "running": running,
+            "paused": paused,
+            "elapsed_ms": int(elapsed_ms),
+            "last_updated_at": last_updated_at,
+        }
+        if pin_requested:
+            safe["data"]["pin_requested"] = True
         try:
             encoded = json.dumps(safe, allow_nan=False, separators=(",", ":"))
         except (TypeError, ValueError, OverflowError):

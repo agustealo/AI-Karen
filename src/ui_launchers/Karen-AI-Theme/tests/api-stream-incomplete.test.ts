@@ -121,4 +121,32 @@ describe('authenticated API draft CAS retry safety', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PUT' });
   });
+
+  it('suppresses spurious network console.error on intentional AbortError', async () => {
+    const controller = new AbortController();
+    const abortErr = new DOMException('The operation was aborted.', 'AbortError');
+    vi.stubGlobal('fetch', vi.fn().mockImplementationOnce(() => {
+      controller.abort();
+      return Promise.reject(abortErr);
+    }));
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(
+      apiClient.synthesizeLocalVoice('pocket-tts', 'alba', 'hello', controller.signal),
+    ).rejects.toBe(abortErr);
+
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it('still logs network console.error on genuine non-aborted fetch failure', async () => {
+    const networkErr = new TypeError('Failed to fetch');
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(networkErr));
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(
+      apiClient.synthesizeLocalVoice('pocket-tts', 'alba', 'hello'),
+    ).rejects.toBe(networkErr);
+
+    expect(consoleErrorSpy).toHaveBeenCalledWith('[ApiClient] Network request failed');
+  });
 });

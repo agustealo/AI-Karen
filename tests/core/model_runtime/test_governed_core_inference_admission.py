@@ -2845,3 +2845,42 @@ async def test_initial_tool_budget_is_bounded_by_real_issuer(requirements, ceili
     results = await asyncio.gather(*(meter.consume_tool_call() for _ in range(limit + 3)))
     assert sum(results) == limit
     assert meter.tool_calls == limit
+
+
+@pytest.mark.parametrize("mutation", ["plan_only", "issuer_before_bind", "issuer_after_bind"])
+@pytest.mark.asyncio
+async def test_unissued_reasoning_mode_cannot_enter_original_model_binding(mutation):
+    issuer = RuntimePolicyEnforcer()
+    request = PolicyEvaluationRequest(
+        user_id="reasoning-scope-user", tenant_id="reasoning-scope-tenant",
+        session_id="reasoning-scope-session",
+        correlation_id=f"reasoning-scope-{uuid4().hex}",
+        max_model_calls=2, action="general_assist", requested_capabilities=[],
+    )
+    decision = await issuer.evaluate(request)
+    assert decision.allowed and decision.allowed_reasoning_modes == []
+    context = ChatExecutionContext(
+        user_id=request.user_id, tenant_id=request.tenant_id,
+        session_id=request.session_id, correlation_id=request.correlation_id,
+        request_id=f"reasoning-scope-request-{uuid4().hex}",
+        authenticated_user=UserData(
+            user_id=request.user_id, tenant_id=request.tenant_id,
+            roles=["user"], permissions=[], is_active=True, is_verified=True,
+        ),
+    )
+    plan = decision.to_authorized_plan()
+    if mutation == "issuer_before_bind":
+        decision.allowed_reasoning_modes.append("verification")
+        with pytest.raises(PermissionError, match="issuance_invalid"):
+            issuer.bind_chat_model_policy(context=context, decision=decision)
+        return
+    issuer.bind_chat_model_policy(context=context, decision=decision)
+    if mutation == "issuer_after_bind":
+        decision.allowed_reasoning_modes.append("verification")
+    plan.reasoning_modes = ["verification"]
+    meter = ExecutionBudgetMeter(plan.budget)
+    assert not issuer.verifies_chat_model_policy(context=context, plan=plan)
+    with pytest.raises(PermissionError, match="authority_invalid"):
+        context.bind_runtime_model_authority(plan, meter)
+    assert meter.model_calls == 0
+    assert context.original_runtime_model_plan(meter) is None
