@@ -258,14 +258,20 @@ class _PremiseAssessmentExecution:
             and transport.admission.verifies_consumed_structured_completion(
                 transport.completion, transport.result,
             )
-            and self.judgment_authority in {"provider", "belief_engine"}
+            and self.judgment_authority in {"provider", "belief_engine", "unavailable"}
         ):
             return None
-        raw = ResponseValidator.parse_premise_assessment(transport.result.text, binding)
+        inspection = ResponseValidator.inspect_premise_assessment(transport.result.text, binding)
+        raw = inspection.proposal
         effective, authority = _resolve_premise_judgment(binding, raw)
-        if not (
-            effective is not None
-            and authority == self.judgment_authority
+        if effective is None:
+            if not (
+                self.judgment_authority == self.assessment_status == "unavailable"
+                and self.evidence_refs == ()
+            ):
+                return None
+        elif not (
+            authority == self.judgment_authority
             and effective.label == self.assessment_status
             and effective.evidence_refs == self.evidence_refs
         ):
@@ -276,6 +282,8 @@ class _PremiseAssessmentExecution:
             "output_sha256": transport.completion.output_sha256,
             "finish_reason": "stop",
             "provider_assessment_status": raw.label if raw is not None else "unparseable",
+            "provider_contract_status": inspection.contract_status,
+            "provider_reported_label": inspection.reported_label,
             "judgment_authority": self.judgment_authority,
         }
 
@@ -5726,13 +5734,16 @@ class ChatRuntime:
         )
         if result is None or len(consumed) != 1:
             return None
-        proposal = ResponseValidator.parse_premise_assessment(result.text, binding)
+        inspection = ResponseValidator.inspect_premise_assessment(result.text, binding)
         proposal, judgment_authority = _resolve_premise_judgment(
-            binding, proposal, log_reconciliation=True,
+            binding, inspection.proposal, log_reconciliation=True,
         )
         if proposal is None:
+            judgment_authority = "unavailable"
             logger.warning("assessment_rejected:judgment_contract", extra={"stage": "judgment_contract", "assessment_kind": "premise"})
-        if proposal is not None and execution_evidence is not None:
+        # Retain a consumed execution even when no proposal was admitted.
+        # The delivery gate still requires a supported effective judgment.
+        if execution_evidence is not None:
             execution_evidence.append(_PremiseAssessmentExecution(
                 policy_decision_id=plan.policy_decision_id,
                 task_id=result.task_id,
@@ -5741,9 +5752,9 @@ class ChatRuntime:
                 response_source=result.response_source,
                 candidate_sha256=binding.answer_sha256,
                 input_sha256=binding.input_sha256,
-                assessment_status=proposal.label,
+                assessment_status=proposal.label if proposal is not None else "unavailable",
                 assessment_model_calls=meter.model_calls - calls_before,
-                evidence_refs=tuple(proposal.evidence_refs),
+                evidence_refs=tuple(proposal.evidence_refs) if proposal is not None else (),
                 meter=meter,
                 transport=consumed[0],
                 binding=binding,

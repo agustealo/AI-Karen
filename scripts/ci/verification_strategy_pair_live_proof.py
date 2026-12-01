@@ -516,6 +516,9 @@ async def run_pair(
             actual = proposal.label if proposal is not None else "unavailable"
             raw = "unavailable"
             authority = "unavailable"
+            provider_contract_status = "unobserved"
+            provider_reported_label = None
+            revision_corroborated = False
             if len(evidence) == 1:
                 receipt = evidence[0]
                 projection = receipt.to_transport_projection()
@@ -538,17 +541,22 @@ async def run_pair(
                     )
                     raw = projection["provider_assessment_status"]
                     authority = projection["judgment_authority"]
+                    provider_contract_status = projection["provider_contract_status"]
+                    provider_reported_label = projection["provider_reported_label"]
+                    revision_corroborated = True
             print(json.dumps({"semantic_calibration": {
                 "suite_version": SEMANTIC_CALIBRATION_VERSION,
                 "inventory_sha256": semantic_calibration_inventory_sha256(),
                 "case_id": case_id, "expected": expected, "actual": actual,
                 "provider_actual": raw, "judgment_authority": authority,
+                "provider_contract_status": provider_contract_status,
+                "provider_reported_label": provider_reported_label,
                 "model_calls": meter.model_calls,
                 "matches": actual == expected and meter.model_calls == 1,
                 "provider_matches": raw == expected and meter.model_calls == 1,
                 "revision_scope": (
                     "matching_installed_and_post_execution_loaded_manifest"
-                    if authority != "unavailable" else "unverified"
+                    if revision_corroborated else "unverified"
                 ),
                 "scope": "synthetic_candidate_live_assessor_observation",
             }}, sort_keys=True), file=sys.stderr)
