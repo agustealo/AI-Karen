@@ -74,7 +74,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   if (response.status === 'needs_query') return (
     <section role="status" className="rounded-2xl border border-border/60 bg-card p-8 space-y-3">
       <h2 className="text-lg font-semibold">What should I search for?</h2>
-      <p className="text-sm text-muted-foreground">Enter a topic or complete the selected mode's search settings, then try again. No search has been executed.</p>
+      <p className="text-sm text-muted-foreground">Enter a topic or complete the selected mode&apos;s search settings, then try again. No search has been executed.</p>
     </section>
   );
   if (response.status === 'needs_location') return (
