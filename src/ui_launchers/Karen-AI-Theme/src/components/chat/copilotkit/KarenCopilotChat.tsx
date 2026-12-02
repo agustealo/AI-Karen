@@ -46,6 +46,9 @@ export interface KarenCopilotChatProps {
   onOpenAgents?: () => void;
   /** Canonical SessionProvider creation, available only in the full consumer workspace. */
   onStartNewConversation?: () => Promise<void>;
+  onOpenTasks?: () => void;
+  onOpenCronJobs?: () => void;
+  onAutomationCommitted?: () => void;
 }
 
 export function KarenCopilotChat({
@@ -58,6 +61,9 @@ export function KarenCopilotChat({
   onOpenAgents,
   fileExplorerPluginId,
   onStartNewConversation,
+  onOpenTasks,
+  onOpenCronJobs,
+  onAutomationCommitted,
 }: KarenCopilotChatProps) {
   const { user, isAuthenticated, isLoading } = useAuth();
   const feedbackEnabled = useFeedbackCapability(
@@ -120,7 +126,10 @@ export function KarenCopilotChat({
         enableInspector={false} properties={forwardedProperties}>
         <KarenCopilotHistoryGate conversationId={conversationId}
           feedbackControlsEnabled={feedbackEnabled}
-          onStartNewConversation={onStartNewConversation}>
+          onStartNewConversation={onStartNewConversation}
+          onOpenTasks={onOpenTasks}
+          onOpenCronJobs={onOpenCronJobs}
+          onAutomationCommitted={onAutomationCommitted}>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
             <div data-testid="karen-copilot-conversation-column"
               className="flex min-h-0 min-w-0 flex-1 flex-col">

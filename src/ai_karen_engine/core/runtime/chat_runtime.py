@@ -51,7 +51,10 @@ from ai_karen_engine.core.runtime.direct_capability_executor import (
 )
 from ai_karen_engine.core.runtime.workflow_runtime import get_workflow_runtime
 from ai_karen_engine.core.model_runtime.provider_contracts import NativeRetirementUnverified
-from ai_karen_engine.core.runtime.runtime_fallback import build_runtime_fallback
+from ai_karen_engine.core.runtime.runtime_fallback import (
+    build_runtime_fallback,
+    is_llm_fallback_forbidden,
+)
 from ai_karen_engine.core.runtime.chat_runtime_control_plane import (
     ApprovalRequiredResponse,
     DegradedResponse,
@@ -1161,6 +1164,7 @@ class ChatRuntime:
                     if ChatRuntime._attachment_restriction_required(request)
                     or decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY
                     or isinstance(exc, AttachmentAdmissionDenied)
+                    or is_llm_fallback_forbidden(decision)
                     or self._requires_candidate_assessment(decision)
                     or str(exc) == "memory_source_revoked_or_unverifiable"
                     else await build_runtime_fallback(
@@ -2123,6 +2127,7 @@ class ChatRuntime:
                 # delivered to the client by a different provider/model.
                 if (
                     _stream_fallback_allowed(streamed_text)
+                    and not is_llm_fallback_forbidden(decision)
                     and not self._requires_candidate_assessment(decision)
                     and decision.intent != GENERATED_TEXT_ARTIFACT_CAPABILITY
                     and not ChatRuntime._attachment_restriction_required(request)
@@ -3921,6 +3926,8 @@ class ChatRuntime:
             "clarification_slot",
             "clarification_source",
             "clarification_inputs",
+            "clarification_from_task_purpose",
+            "clarification_confirmed_proposal_id",
             "weather_followup_location",
             "weather_followup_resolved",
         ):
@@ -3985,6 +3992,51 @@ class ChatRuntime:
         return None
 
     @staticmethod
+    def _normalize_task_purpose_reply(answer: str) -> str | None:
+        """Accept a bounded, safe task objective reply when purpose is missing."""
+        import re
+        from ai_karen_engine.core.cortex.routing_intents import (
+            _has_compound_side_effect,
+            _is_educational_or_code_request,
+            _is_quoted_or_attributed_request,
+        )
+
+        raw = " ".join(str(answer or "").strip().split())
+        if not raw or len(raw) > 240 or any(ord(ch) < 32 for ch in raw):
+            return None
+        if any(ch in raw for ch in (";", "`", "$(")):
+            return None
+        if _is_quoted_or_attributed_request(answer):
+            return None
+        lowered = raw.casefold().replace("\u2019", "'")
+        if (
+            _is_educational_or_code_request(lowered)
+            or _has_compound_side_effect(lowered)
+            or re.search(
+                r"\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
+                r"system\s+prompt|jailbreak|bypass|sudo|rm\s+-rf|drop\s+table)\b",
+                lowered,
+            )
+            or re.match(
+                r"^(?:no|nope|nah|cancel|stop|never\s*mind|nevermind|don'?t|"
+                r"do\s+not|not\s+now|nothing|skip|pass|what|why|how|who|when|"
+                r"where|explain|describe|show|list)\b",
+                lowered,
+            )
+        ):
+            return None
+        cleaned = re.sub(
+            r"^(?:please\s+)?(?:create|schedule|set\s+up|add)\s+(?:me\s+)?(?:a\s+)?"
+            r"(?:(?:daily|recurring|new|scheduled)\s+)?tasks?\s+(?:to|for)\s+",
+            "",
+            raw,
+            flags=re.IGNORECASE,
+        ).strip().rstrip("?.!")
+        if not cleaned or len(cleaned) < 3:
+            return None
+        return cleaned
+
+    @staticmethod
     def _pending_clarification_from_result(
         request: ChatExecutionRequest, result: Any,
     ) -> Dict[str, Any] | None:
@@ -3993,6 +4045,64 @@ class ChatRuntime:
 
         payload = getattr(result, "payload", None)
         if not isinstance(payload, dict):
+            return None
+
+        # Governed recurring-task proposal staged after objective capture.
+        # Bound by SHA-256 digest to actor, tenant, conversation and expiry;
+        # grants zero execution authority until confirmed and policy-admitted.
+        if (
+            payload.get("status") == "awaiting_confirmation"
+            and str(payload.get("missing_requirement") or "").strip() == "automation.confirm"
+            and isinstance(payload.get("proposal_binding"), dict)
+        ):
+            from ai_karen_engine.core.cortex.routing_intents import (
+                resolve_capability_decision,
+            )
+            from ai_karen_engine.core.runtime.direct_capability_executor import (
+                compute_automation_proposal_digest,
+            )
+
+            binding = payload["proposal_binding"]
+            original = next(
+                (str(message.get("content") or "").strip()
+                 for message in reversed(request.messages)
+                 if str(message.get("role") or "").lower() == "user"),
+                "",
+            )
+            canonical_cmd = str(binding.get("canonical_command") or "").strip()
+            owner_conv = str(binding.get("owner_conversation_id") or "").strip()
+            current_conv = str(request.context.conversation_id or "").strip()
+            expected_digest = compute_automation_proposal_digest(binding)
+            if (
+                original and len(original) <= 4000
+                and canonical_cmd and len(canonical_cmd) <= 500
+                and binding.get("authorization_granted") is False
+                and str(binding.get("owner_user_id") or "") == str(request.context.user_id)
+                and str(binding.get("owner_tenant_id") or "") == str(request.context.tenant_id)
+                and owner_conv and owner_conv == current_conv
+                and str(binding.get("proposal_digest") or "") == expected_digest
+                and resolve_capability_decision(canonical_cmd).intent == "automation.create"
+            ):
+                return {
+                    "status": "awaiting_user",
+                    "slot": "automation.confirm",
+                    "original_request": original,
+                    "proposal_id": str(binding.get("proposal_id") or "")[:128],
+                    "proposal_digest": expected_digest,
+                    "canonical_command": canonical_cmd,
+                    "proposed_payload": {
+                        "purpose": str(binding.get("purpose") or ""),
+                        "primary_agent": str(binding.get("primary_agent") or ""),
+                        "hour_local": int(binding.get("hour_local") or 0),
+                        "minute_local": int(binding.get("minute_local") or 0),
+                        "timezone_id": str(binding.get("timezone_id") or ""),
+                    },
+                    "owner_user_id": str(request.context.user_id),
+                    "owner_tenant_id": str(request.context.tenant_id),
+                    "owner_conversation_id": owner_conv,
+                    "expires_at": str(binding.get("expires_at") or ""),
+                    "authorization_granted": False,
+                }
             return None
 
         # Bounded, server-generated action proposals offered during read-only
@@ -4237,10 +4347,10 @@ class ChatRuntime:
             # Recognize explicit acceptance, purpose repetition/paraphrase, or
             # schedule/time refinement of the offered briefing proposal.
             acceptance_re = re.compile(
-                r"^(?:yes(?:,?\s*please)?|yeah|yep|sure|ok(?:ay)?|do\s+it|"
-                r"go\s+ahead|set\s+(?:that|it)\s+up|sounds\s+good|"
+                r"^(?:yes(?:,?\s*please)?|yeah|yep|sure|ok(?:ay)?|proceed|confirm|"
+                r"approve|do\s+it|go\s+ahead|set\s+(?:that|it)\s+up|sounds\s+good|"
                 r"let'?s\s+do\s+(?:it|that)|use\s+the\s+first\s+option|"
-                r"create\s+(?:it|that)|schedule\s+(?:it|that))[?!.]*$",
+                r"create\s+(?:it|that|them)|schedule\s+(?:it|that|them))[?!.]*$",
                 re.IGNORECASE,
             )
             refinement_re = re.compile(
@@ -4274,6 +4384,133 @@ class ChatRuntime:
                     request.metadata["clarification_effective_query"] = canonical_command
             else:
                 return False
+        elif slot == "automation.confirm":
+            from datetime import datetime, timezone
+            from ai_karen_engine.core.cortex.routing_intents import (
+                _has_compound_side_effect,
+                _is_educational_or_code_request,
+                _is_quoted_or_attributed_request,
+                resolve_capability_decision,
+            )
+            from ai_karen_engine.core.runtime.direct_capability_executor import (
+                build_canonical_automation_command,
+                compute_automation_proposal_digest,
+            )
+
+            owner_user = str(pending.get("owner_user_id") or "")
+            owner_tenant = str(pending.get("owner_tenant_id") or "")
+            owner_conv = str(pending.get("owner_conversation_id") or "")
+            current_conv = str(request.context.conversation_id or "")
+            proposal_id = str(pending.get("proposal_id") or "").strip()
+            proposal_digest = str(pending.get("proposal_digest") or "").strip()
+            canonical_command = str(pending.get("canonical_command") or "").strip()
+            proposed_payload = pending.get("proposed_payload")
+            if (
+                pending.get("authorization_granted") is not False
+                or not proposal_id
+                or not proposal_digest
+                or not canonical_command or len(canonical_command) > 500
+                or not isinstance(proposed_payload, dict)
+                or not owner_user or owner_user != str(request.context.user_id)
+                or not owner_tenant or owner_tenant != str(request.context.tenant_id)
+                or not owner_conv or owner_conv != current_conv
+            ):
+                return False
+            raw_expires = str(pending.get("expires_at") or "").strip()
+            try:
+                expires_dt = datetime.fromisoformat(raw_expires)
+                if expires_dt.tzinfo is None:
+                    expires_dt = expires_dt.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) > expires_dt:
+                    return False
+            except ValueError:
+                return False
+
+            try:
+                p_hour = int(proposed_payload.get("hour_local"))
+                p_minute = int(proposed_payload.get("minute_local"))
+            except (TypeError, ValueError):
+                return False
+            p_purpose = str(proposed_payload.get("purpose") or "").strip()
+            p_agent = str(proposed_payload.get("primary_agent") or "").strip()
+            p_tz = str(proposed_payload.get("timezone_id") or "").strip()
+            if (
+                not p_purpose or not p_agent or not p_tz
+                or not (0 <= p_hour <= 23 and 0 <= p_minute <= 59)
+            ):
+                return False
+            expected_digest = compute_automation_proposal_digest({
+                "proposal_id": proposal_id,
+                "owner_user_id": owner_user,
+                "owner_tenant_id": owner_tenant,
+                "owner_conversation_id": owner_conv,
+                "purpose": p_purpose,
+                "primary_agent": p_agent,
+                "hour_local": p_hour,
+                "minute_local": p_minute,
+                "timezone_id": p_tz,
+                "canonical_command": canonical_command,
+            })
+            if (
+                proposal_digest != expected_digest
+                or resolve_capability_decision(canonical_command).intent != "automation.create"
+            ):
+                return False
+
+            if _is_quoted_or_attributed_request(answer):
+                return False
+            normalized_answer = " ".join(
+                answer.casefold().replace("\u2019", "'").strip().split()
+            )
+            if (
+                _is_educational_or_code_request(normalized_answer)
+                or _has_compound_side_effect(normalized_answer)
+                or normalized_answer in {
+                    "no", "no thanks", "nope", "skip", "not now", "pass",
+                    "cancel", "stop",
+                }
+                or re.match(r"^(?:no\b|don'?t\b|do\s+not\b|never\b|cancel\b)", normalized_answer)
+            ):
+                return False
+
+            confirm_re = re.compile(
+                r"^(?:please\s+)?(?:(?:yes|yeah|yep|sure|ok(?:ay)?)[,\s]+)?"
+                r"(?:proceed|confirm|approve|go\s+ahead|do\s+it|"
+                r"create\s+(?:it|that|them)|schedule\s+(?:it|that|them)|"
+                r"set\s+(?:it|that)\s+up|sounds\s+good|let'?s\s+do\s+(?:it|that)|"
+                r"yes(?:,?\s*please)?|yeah|yep|sure|ok(?:ay)?)[?!.]*$",
+                re.IGNORECASE,
+            )
+            if confirm_re.fullmatch(normalized_answer):
+                request.metadata["clarification_effective_query"] = canonical_command
+                request.metadata["clarification_confirmed_proposal_id"] = proposal_id
+            else:
+                refined = ChatRuntime._automation_clarification_fragment(answer)
+                if refined is None:
+                    return False
+                new_hour, new_minute, new_tz, new_agent = p_hour, p_minute, p_tz, p_agent
+                time_override = re.search(
+                    r"\bat\s+(\d{2}):(\d{2})\s+in\s+(UTC|[A-Za-z_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+)",
+                    refined,
+                )
+                if time_override:
+                    new_hour = int(time_override.group(1))
+                    new_minute = int(time_override.group(2))
+                    new_tz = time_override.group(3)
+                agent_override = re.search(r"\busing\s+agent\s+([A-Za-z0-9_.-]{1,96})\b", refined)
+                if agent_override:
+                    new_agent = agent_override.group(1)
+                updated_command = build_canonical_automation_command(
+                    purpose=p_purpose,
+                    hour_local=new_hour,
+                    minute_local=new_minute,
+                    timezone_id=new_tz,
+                    primary_agent=new_agent,
+                )
+                if resolve_capability_decision(updated_command).intent != "automation.create":
+                    return False
+                request.metadata["clarification_effective_query"] = updated_command
+                request.metadata["clarification_confirmed_proposal_id"] = proposal_id
         elif slot == "automation.details":
             from ai_karen_engine.core.cortex.routing_intents import (
                 resolve_capability_decision,
@@ -4327,13 +4564,28 @@ class ChatRuntime:
             safe_answer = ChatRuntime._automation_clarification_fragment(
                 answer, missing_fields=missing,
             )
-            if safe_answer is None:
+            if safe_answer is not None:
+                fragments = [*prior, answer]
+                normalized.append(safe_answer)
+                request.metadata["clarification_effective_query"] = (
+                    effective_base + " " + " ".join(normalized)
+                )
+            elif (
+                ("task_purpose" in missing or "daily_task_purpose" in missing)
+                and not prior
+            ):
+                clean_purpose = ChatRuntime._normalize_task_purpose_reply(answer)
+                if clean_purpose is None:
+                    return False
+                effective_query = f"Create a daily task to {clean_purpose}"
+                if resolve_capability_decision(effective_query).intent != "automation.create":
+                    return False
+                fragments = [*prior, answer]
+                canonical_command = effective_query
+                request.metadata["clarification_effective_query"] = effective_query
+                request.metadata["clarification_from_task_purpose"] = True
+            else:
                 return False
-            fragments = [*prior, answer]
-            normalized.append(safe_answer)
-            request.metadata["clarification_effective_query"] = (
-                effective_base + " " + " ".join(normalized)
-            )
         else:
             if slot == "weather_location":
                 if not re.fullmatch(r"[A-Za-z][A-Za-z .,\'-]{0,79}", answer):

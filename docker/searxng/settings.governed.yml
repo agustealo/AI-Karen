@@ -1,206 +1,103 @@
 # SearXNG Engine Governance Configuration
-#
-# This file establishes reviewed default engine configuration appropriate
-# for Karen's consumer research requirements.
-#
-# Engine governance principles:
-# 1. Remove unnecessary optional engines that cause failures
-# 2. Retain legitimate general search, news, documentation, and research capabilities
-# 3. Require actual operator contact configuration for engines that mandate it
-# 4. Do not bypass upstream service requirements
-# 5. Distinguish configured, registered, available, degraded, and failed engines
+# This file contains the reviewed default configuration for SearXNG engines
+# with proper contact_url requirements and security considerations
 
-# Use selective default settings to remove problematic engines
-use_default_settings:
-  engines:
-    remove:
-      # Engines that cause registration failures or are not suitable for consumer research
-      - ahmia        # Dark web search - not suitable for consumer research
-      - torch        # Academic search - not needed for general consumer use
-      - yandex       # Russian search engine - privacy concerns
-      - bing         # Microsoft Bing - privacy concerns and potential blocking
-      - google       # Google Search - privacy concerns and potential blocking
-      - startpage    # Proxy for Google - still has privacy concerns
-      
-      # Engines that require special configuration or have reliability issues
-      - duckduckgo   # Often blocked by CAPTCHA in automated environments
-      - qwant        # European search - limited English content
-      - yahoo        # Yahoo Search - declining relevance
-      
-      # Specialized engines not needed for general consumer research
-      - academic     # Academic papers - too specialized
-      - scholar      # Google Scholar - requires special handling
-      - patent       # Patent search - too specialized
-      - youtube      # Video search - better handled by dedicated video search
-      - soundcloud   # Audio search - too specialized
+# General settings
+server:
+  port: 8080
+  bind_address: 0.0.0.0
+  secret_key: "${SEARXNG_SECRET}"
+  
+# Search settings
+search:
+  format: json
+  autocomplete: "duckduckgo"
+  autocomplete_limit: 5
+  safe_search: 0
+  theme: simple
+  results_per_page: 10
+
+# Engine configuration with contact_url requirements
+engines:
+  # Wikipedia - requires contact_url
+  wikipedia:
+    engine: wikipedia
+    shortcut: wiki
+    categories: general
+    enable_http: true
+    contact_url: "${SEARXNG_CONTACT_URL}"
+    timeout: 3.0
+    number_of_results: 3
+    
+  # Wikidata - requires contact_url
+  wikidata:
+    engine: wikidata
+    shortcut: wd
+    categories: general
+    enable_http: true
+    contact_url: "${SEARXNG_CONTACT_URL}"
+    timeout: 3.0
+    number_of_results: 3
+    
+  # OpenStreetMap - requires contact_url
+  openstreetmap:
+    engine: openstreetmap
+    shortcut: osm
+    categories: general
+    enable_http: true
+    contact_url: "${SEARXNG_CONTACT_URL}"
+    timeout: 3.0
+    number_of_results: 3
+    
+  # News sources
+  "bing news":
+    engine: bing_news
+    shortcut: bing
+    categories: news
+    enable_http: true
+    timeout: 3.0
+    number_of_results: 5
+    
+  reuters:
+    engine: reuters
+    shortcut: reuters
+    categories: news
+    enable_http: true
+    timeout: 3.0
+    number_of_results: 5
+    
+  # General search engines
+  duckduckgo:
+    engine: duckduckgo
+    shortcut: ddg
+    categories: general
+    enable_http: true
+    timeout: 3.0
+    number_of_results: 5
+    
+  yandex:
+    engine: yandex
+    shortcut: yx
+    categories: general
+    enable_http: true
+    timeout: 3.0
+    number_of_results: 5
+
+# User agent settings
+user_agent:
+  default: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+
+# Server settings
+server:
+  limiter: true
+  limiter_dir: /etc/searxng/limiter
+  rate_limit: 20
+  image_proxy: false
+  method: GET
 
 # General settings
 general:
   debug: false
-  instance_name: "Karen Local SearXNG"
-  contact_url: "${SEARXNG_CONTACT_URL:-}"  # Required for some engines
-  secret_key: "${SEARXNG_SECRET:-}"        # Secure secret from environment
-
-# Search settings
-search:
-  safe_search: 1                    # Moderate safe search
-  autocomplete: ""                  # Disabled for privacy
-  formats:
-    - html
-    - json                          # Required for Karen integration
-  languages:
-    - en                            # Primary language
-    - en-US                         # US English
-    - en-GB                         # UK English
-    - de                            # German for broader coverage
-    - fr                            # French for broader coverage
-    - es                            # Spanish for broader coverage
-
-# Server settings
-server:
-  port: 8080
-  bind_address: "0.0.0.0"
-  limiter: false                    # Disabled for local deployment
-  image_proxy: false                # Disabled for privacy and performance
-  public_url: "${SEARXNG_BASE_URL:-http://localhost:8088/}"
-
-# Outgoing request settings
-outgoing:
-  request_timeout: 4.0              # Balanced timeout
-  max_request_timeout: 6.0          # Maximum timeout
-  pool_connections: 50              # Connection pool size
-  pool_maxsize: 10                  # Maximum connections per host
-  enable_http2: true                # Enable HTTP/2 for better performance
-
-# Enabled plugins
-enabled_plugins:
-  - 'Hash plugin'                   # For result deduplication
-
-# Category-specific settings
-categories:
-  general:
-    enabled: true
-    priority: 100
-  
-  news:
-    enabled: true
-    priority: 90
-    time_range: day                 # Default to recent news
-  
-  science:
-    enabled: true
-    priority: 80
-  
-  it:
-    enabled: true
-    priority: 85
-  
-  images:
-    enabled: false                  # Disabled for privacy and bandwidth
-  
-  videos:
-    enabled: false                  # Disabled for privacy and bandwidth
-  
-  music:
-    enabled: false                  # Disabled for privacy and bandwidth
-
-# Engine-specific settings
-engines:
-  # Wikipedia - requires contact_url
-  wikipedia:
-    enabled: true
-    timeout: 3.0
-    shortcut: wp
-  
-  # Wikidata - requires contact_url  
-  wikidata:
-    enabled: true
-    timeout: 3.0
-    shortcut: wd
-  
-  # OpenStreetMap - requires contact_url
-  openstreetmap:
-    enabled: true
-    timeout: 3.0
-    shortcut: osm
-  
-  # General search engines that work well
-  bing news:
-    enabled: true
-    timeout: 3.0
-    shortcut: bing-news
-  
-  duckduckgo news:
-    enabled: false                 # Disabled due to CAPTCHA issues
-    timeout: 3.0
-    shortcut: ddg-news
-  
-  google news:
-    enabled: false                 # Disabled due to access issues
-    timeout: 3.0
-    shortcut: gnews
-  
-  reuters:
-    enabled: true
-    timeout: 3.0
-    shortcut: reuters
-  
-  independent:
-    enabled: true
-    timeout: 3.0
-    shortcut: indy
-  
-  reddit:
-    enabled: true
-    timeout: 3.0
-    shortcut: reddit
-  
-  stackoverflow:
-    enabled: true
-    timeout: 3.0
-    shortcut: so
-
-# User agent settings
-user_agent:
-  # Custom user agent to identify Karen's search
-  default: "Mozilla/5.0 (compatible; KarenAI-Search/1.0; +https://ai-karen.local)"
-
-# Settings for specific use cases
-use_cases:
-  # Consumer research - prioritize recent, relevant results
-  consumer_research:
-    time_range: day
-    categories: [general, news, it, science]
-    safe_search: 1
-    max_results: 10
-  
-  # Technical documentation - prioritize official sources
-  technical_docs:
-    engines: [stackoverflow, github, wikipedia]
-    time_range: month
-    max_results: 5
-  
-  # News aggregation - prioritize recent news from multiple sources
-  news_aggregation:
-    engines: [bing news, reuters, independent]
-    time_range: day
-    categories: [news]
-    max_results: 20
-
-# Monitoring and logging
-monitoring:
-  # Enable engine health monitoring
-  health_check: true
-  log_level: INFO
-  
-  # Performance metrics
-  metrics:
-    response_time: true
-    success_rate: true
-    error_count: true
-  
-  # Alert thresholds
-  alerts:
-    max_response_time: 5.0      # seconds
-    min_success_rate: 0.8       # 80%
-    consecutive_failures: 3
+  instance_name: "Karen AI Search"
+  contact_url: "${SEARXNG_CONTACT_URL}"
+  enable_metrics: true

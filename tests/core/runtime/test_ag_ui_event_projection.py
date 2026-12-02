@@ -915,3 +915,73 @@ def test_execution_receipt_runtime_identity_comes_only_from_typed_envelope(reque
         assert "runtime_request_id" not in receipt
     assert "untrusted" not in str(receipt)
     assert "transport-only" not in str(receipt)
+
+
+def test_agui_projects_validated_automation_proposal_and_receipt_custom_events():
+    proposal_payload = {
+        "proposal_id": "prop_1234",
+        "title": "Daily Detroit news curation",
+        "objective": "Daily Detroit news curation",
+        "schedule_label": "Daily at 07:00 (America/Detroit)",
+        "schedule": "0 7 * * *",
+        "timezone_id": "America/Detroit",
+        "local_time": "07:00:00",
+        "agent": "researcher",
+        "required_capabilities": ["automation.create", "agent:researcher", "web.search"],
+        "web_search_required": True,
+        "web_search_available": False,
+        "status": "awaiting_confirmation",
+        "confirmed": False,
+        "persisted": False,
+    }
+    p1 = AGUIEventProjection(thread_id="thread", run_id="run-prop")
+    p1.begin()
+    events1 = p1.project(chunk(
+        "complete",
+        response_source="automation_proposal",
+        capability_executor="automation.create",
+        structured_content={"automation_proposal": proposal_payload},
+        transcript_persistence_status="persisted",
+    ))
+    assert events1[0]["name"] == "karen.automation_proposal.v1"
+    assert events1[0]["value"] == proposal_payload
+
+    receipt_payload = {
+        "task_id": "task_1234",
+        "cron_id": "cron_1234",
+        "task_name": "Daily Detroit news curation",
+        "schedule": "0 7 * * *",
+        "next_run": "2026-12-03T12:00:00+00:00",
+        "timestamp_utc": "2026-12-03T12:00:00+00:00",
+        "timezone_id": "America/Detroit",
+        "local_time": "07:00:00",
+        "local_datetime": "2026-12-03T07:00:00-05:00",
+        "agent": "researcher",
+        "status": "scheduled",
+        "replayed": False,
+        "web_search_available": False,
+    }
+    p2 = AGUIEventProjection(thread_id="thread", run_id="run-rcpt")
+    p2.begin()
+    events2 = p2.project(chunk(
+        "complete",
+        response_source="postgresql_automation_schedule",
+        capability_executor="automation.create",
+        structured_content={"automation_receipt": receipt_payload},
+        transcript_persistence_status="persisted",
+    ))
+    assert events2[0]["name"] == "karen.automation_receipt.v1"
+    assert events2[0]["value"] == receipt_payload
+
+    # Tampered proposal/receipt must be silently dropped, never forged.
+    p3 = AGUIEventProjection(thread_id="thread", run_id="run-bad")
+    p3.begin()
+    events3 = p3.project(chunk(
+        "complete",
+        response_source="automation_proposal",
+        capability_executor="automation.create",
+        structured_content={"automation_proposal": {**proposal_payload, "persisted": True}},
+        transcript_persistence_status="persisted",
+    ))
+    assert [ev["type"] for ev in events3] == ["RUN_FINISHED"]
+

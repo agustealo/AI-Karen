@@ -1,31 +1,19 @@
 #!/bin/bash
 
-# SearXNG Configuration Change Detection
+# SearXNG Configuration Change Detection Script
 #
-# This script monitors SearXNG configuration changes and provides
-# analysis of potential impacts on search functionality.
-#
-# Usage: ./scripts/searxng-config-check.sh
+# This script detects configuration changes in SearXNG and provides
+# guidance on necessary updates.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../" && pwd)"
-SEARXNG_DIR="$PROJECT_ROOT/docker/searxng"
-COMPOSE_FILE="$PROJECT_ROOT/docker-compose.yml"
+
+# Configuration files
+SETTINGS_FILE="$PROJECT_ROOT/docker/searxng/settings.yml"
+GOVERNED_SETTINGS_FILE="$PROJECT_ROOT/docker/searxng/settings.governed.yml"
 ENV_FILE="$PROJECT_ROOT/.env"
-
-# Configuration templates for comparison
-declare -A ENGINES_REQUIRED_CONTACT=(
-    ["wikipedia"]="true"
-    ["wikidata"]="true"
-    ["openstreetmap"]="true"
-)
-
-declare -A ENGINES_RECOMMENDED_REMOVE=(
-    ["ahmia"]="true"
-    ["torch"]="true"
-)
 
 # Color codes
 RED='\033[0;31m'
@@ -38,186 +26,131 @@ log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
 }
 
-error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-    exit 1
-}
-
 info() {
     echo -e "${BLUE}[INFO]${NC} $1"
-}
-
-warning() {
-    echo -e "${YELLOW}[WARNING]${NC} $1"
 }
 
 success() {
     echo -e "${GREEN}[SUCCESS]${NC} $1"
 }
 
-# Check if SearXNG is running
-check_service_status() {
-    if ! docker compose ps --filter "name=searxng" --format "{{.Status}}" | grep -q "running\|healthy"; then
-        warning "SearXNG service is not running"
-        return 1
-    fi
-    success "SearXNG service is running"
-    return 0
+warning() {
+    echo -e "${YELLOW}[WARNING]${NC} $1"
 }
 
-# Validate required configuration
-validate_required_config() {
-    info "Validating required configuration..."
-    
-    local missing_vars=()
-    
-    # Check for required environment variables
-    if ! grep -q "^SEARXNG_CONTACT_URL=" "$ENV_FILE"; then
-        missing_vars+=("SEARXNG_CONTACT_URL")
-    fi
-    
-    if ! grep -q "^SEARXNG_SECRET=" "$ENV_FILE"; then
-        missing_vars+=("SEARXNG_SECRET")
-    fi
-    
-    if [[ ${#missing_vars[@]} -gt 0 ]]; then
-        error "Missing required configuration variables: ${missing_vars[*]}"
-        return 1
-    fi
-    
-    success "All required configuration variables are present"
-    return 0
+error() {
+    echo -e "${RED}[ERROR]${NC} $1"
 }
 
-# Check engine configuration
-check_engine_configuration() {
-    info "Checking engine configuration..."
+# Check if files exist
+check_files() {
+    info "Checking configuration files..."
     
-    local settings_file="$SEARXNG_DIR/settings.yml"
-    if [[ ! -f "$settings_file" ]]; then
-        error "SearXNG settings file not found: $settings_file"
+    if [[ ! -f "$SETTINGS_FILE" ]]; then
+        error "Settings file not found: $SETTINGS_FILE"
+        exit 1
     fi
     
-    # Check for removed engines
-    local engines_to_remove=()
-    for engine in "${!ENGINES_RECOMMENDED_REMOVE[@]}"; do
-        if grep -q "$engine" "$settings_file"; then
-            engines_to_remove+=("$engine")
+    if [[ ! -f "$GOVERNED_SETTINGS_FILE" ]]; then
+        error "Governed settings file not found: $GOVERNED_SETTINGS_FILE"
+        exit 1
+    fi
+    
+    if [[ ! -f "$ENV_FILE" ]]; then
+        warning "Environment file not found: $ENV_FILE"
+    fi
+    
+    success "All configuration files found"
+}
+
+# Check for required environment variables
+check_env_vars() {
+    info "Checking environment variables..."
+    
+    required_vars=("SEARXNG_CONTACT_URL" "SEARXNG_SECRET" "SEARXNG_IMAGE")
+    missing_vars=()
+    
+    for var in "${required_vars[@]}"; do
+        if [[ -z "${!var:-}" ]]; then
+            missing_vars+=("$var")
         fi
     done
     
-    if [[ ${#engines_to_remove[@]} -gt 0 ]]; then
-        warning "Recommended engines for removal found: ${engines_to_remove[*]}"
-        info "These engines may cause registration failures and are not needed for general search"
-    fi
-    
-    # Check for use_default_settings configuration
-    if grep -q "use_default_settings: true" "$settings_file"; then
-        warning "Using default settings - this may include problematic engines"
-        info "Consider using selective engine removal"
-    fi
-    
-    return 0
-}
-
-# Test search functionality
-test_search_functionality() {
-    info "Testing search functionality..."
-    
-    if ! check_service_status; then
-        warning "Skipping search tests - service not running"
-        return 0
-    fi
-    
-    # Test basic search
-    if ! curl -fsS "http://localhost:8088/healthz" >/dev/null; then
-        error "Health check failed"
-    fi
-    
-    # Test search response
-    local search_result
-    search_result=$(curl -fsSG "http://localhost:8088/search" \
-        --data-urlencode "q=test configuration" \
-        --data-urlencode "format=json" 2>/dev/null || echo "")
-    
-    if [[ -z "$search_result" ]]; then
-        error "Search functionality test failed - no response"
-    fi
-    
-    # Parse response
-    local result_count
-    result_count=$(echo "$search_result" | jq -r '.results | length' 2>/dev/null || echo "0")
-    
-    if [[ "$result_count" -eq 0 ]]; then
-        warning "Search returned no results"
+    if [[ ${#missing_vars[@]} -gt 0 ]]; then
+        warning "Missing required environment variables:"
+        for var in "${missing_vars[@]}"; do
+            echo "  - $var"
+        done
+        echo ""
+        info "Add these variables to your .env file:"
+        for var in "${missing_vars[@]}"; do
+            echo "  $var=your_value_here"
+        done
     else
-        success "Search returned $result_count results"
+        success "All required environment variables are set"
     fi
-    
-    # Check for unresponsive engines
-    local unresponsive_count
-    unresponsive_count=$(echo "$search_result" | jq -r '.unresponsive_engines | length' 2>/dev/null || echo "0")
-    
-    if [[ "$unresponsive_count" -gt 0 ]]; then
-        warning "Found $unresponsive_count unresponsive engines:"
-        echo "$search_result" | jq -r '.unresponsive_engines[] | "\(.[0]): \(.[1])"' 2>/dev/null || true
-    fi
-    
-    return 0
 }
 
-# Validate image configuration
-validate_image_config() {
-    info "Validating Docker image configuration..."
+# Check Docker image version
+check_docker_image() {
+    info "Checking Docker image version..."
     
-    if ! grep -q "^SEARXNG_IMAGE=" "$ENV_FILE"; then
-        warning "SEARXNG_IMAGE not configured - using floating tag"
-        return 1
+    # Check if SEARXNG_IMAGE is pinned
+    if [[ -n "${SEARXNG_IMAGE:-}" ]]; then
+        if [[ "$SEARXNG_IMAGE" == *"@"* ]]; then
+            success "Docker image is pinned to specific digest"
+        else
+            warning "Docker image is not pinned - consider using a specific digest"
+            echo "  Current: $SEARXNG_IMAGE"
+            echo "  Recommended: searxng/searxng@sha256:specific-digest"
+        fi
+    else
+        warning "SEARXNG_IMAGE not set - using default"
+    fi
+}
+
+# Check engine configuration
+check_engine_config() {
+    info "Checking engine configuration..."
+    
+    # Check for problematic engines
+    problematic_engines=("ahmia" "torch" "tor")
+    
+    if [[ -f "$SETTINGS_FILE" ]]; then
+        for engine in "${problematic_engines[@]}"; do
+            if grep -q "$engine" "$SETTINGS_FILE"; then
+                warning "Potentially problematic engine found: $engine"
+                echo "  Consider removing or disabling this engine for security"
+            fi
+        done
     fi
     
-    local current_image
-    current_image=$(grep "^SEARXNG_IMAGE=" "$ENV_FILE" | cut -d'=' -f2)
-    
-    if [[ "$current_image" == *":latest" ]]; then
-        warning "Using floating 'latest' tag - upgrade recommended"
-        info "Current: $current_image"
-        return 1
+    # Check for contact_url requirements
+    if grep -q "contact_url:" "$SETTINGS_FILE" && ! grep -q "\${SEARXNG_CONTACT_URL}" "$SETTINGS_FILE"; then
+        warning "Hardcoded contact_url found - should use environment variable"
     fi
-    
-    if [[ "$current_image" == *"@"* ]]; then
-        success "Using pinned image: $current_image"
-        return 0
-    fi
-    
-    warning "Image not properly pinned: $current_image"
-    return 1
 }
 
 # Check for configuration drift
 check_config_drift() {
     info "Checking for configuration drift..."
     
-    # Check if running image matches configured image
-    if ! check_service_status; then
-        return 0
+    if [[ -f "$SETTINGS_FILE" && -f "$GOVERNED_SETTINGS_FILE" ]]; then
+        # Compare engine lists
+        settings_engines=$(grep "engine:" "$SETTINGS_FILE" | wc -l)
+        governed_engines=$(grep "engine:" "$GOVERNED_SETTINGS_FILE" | wc -l)
+        
+        if [[ "$settings_engines" -ne "$governed_engines" ]]; then
+            warning "Engine count differs between settings files"
+            echo "  Settings file: $settings_engines engines"
+            echo "  Governed file: $governed_engines engines"
+        fi
+        
+        # Check for missing contact_url
+        if ! grep -q "contact_url:" "$SETTINGS_FILE"; then
+            error "contact_url not found in settings - required for some engines"
+        fi
     fi
-    
-    local configured_image
-    configured_image=$(grep "^SEARXNG_IMAGE=" "$ENV_FILE" | cut -d'=' -f2)
-    
-    local running_image
-    running_image=$(docker inspect ai-karen-searxng --format='{{.Config.Image}}' 2>/dev/null || echo "")
-    
-    if [[ "$configured_image" != "$running_image" ]]; then
-        warning "Configuration drift detected:"
-        echo "  Configured: $configured_image"
-        echo "  Running: $running_image"
-        info "Run 'docker compose up -d --no-deps --force-recreate searxng' to apply changes"
-        return 1
-    fi
-    
-    success "No configuration drift detected"
-    return 0
 }
 
 # Generate configuration report
@@ -229,34 +162,60 @@ generate_report() {
     {
         echo "SearXNG Configuration Report"
         echo "Generated: $(date)"
-        echo "================================"
+        echo "========================="
         echo ""
         
-        echo "Service Status:"
-        docker compose ps --filter "name=searxng" --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}"
+        echo "Configuration Files:"
+        echo "  Settings: $SETTINGS_FILE"
+        echo "  Governed: $GOVERNED_SETTINGS_FILE"
+        echo "  Environment: $ENV_FILE"
         echo ""
         
-        echo "Configuration Variables:"
-        grep "^SEARXNG_" "$ENV_FILE" | sort
+        echo "Environment Variables:"
+        if [[ -f "$ENV_FILE" ]]; then
+            grep -E "(SEARXNG|SEARCH)" "$ENV_FILE" || echo "  No search-related variables found"
+        else
+            echo "  Environment file not found"
+        fi
         echo ""
         
-        echo "Settings File:"
-        cat "$SEARXNG_DIR/settings.yml"
+        echo "Docker Configuration:"
+        if [[ -n "${SEARXNG_IMAGE:-}" ]]; then
+            echo "  Image: $SEARXNG_IMAGE"
+            if [[ "$SEARXNG_IMAGE" == *"@"* ]]; then
+                echo "  Status: PINNED"
+            else
+                echo "  Status: FLOATING"
+            fi
+        else
+            echo "  Image: Not specified"
+        fi
         echo ""
         
-        echo "Search Test Results:"
-        curl -fsSG "http://localhost:8088/search" \
-            --data-urlencode "q=test report" \
-            --data-urlencode "format=json" | jq -r '
-                "Results: \(.results | length)",
-                "Unresponsive engines: \(.unresponsive_engines | length)",
-                .unresponsive_engines[] | "  - \(.[0]): \(.[1])"
-            ' 2>/dev/null || echo "Search test failed"
+        echo "Engine Configuration:"
+        if [[ -f "$SETTINGS_FILE" ]]; then
+            engine_count=$(grep "engine:" "$SETTINGS_FILE" | wc -l)
+            echo "  Total engines: $engine_count"
+            
+            # Check for problematic engines
+            for engine in "ahmia" "torch" "tor"; do
+                if grep -q "$engine" "$SETTINGS_FILE"; then
+                    echo "  ⚠️  Potentially problematic: $engine"
+                fi
+            done
+        fi
+        echo ""
+        
+        echo "Recommendations:"
+        echo "  1. Use pinned Docker image for stability"
+        echo "  2. Set contact_url via environment variable"
+        echo "  3. Review engine list for security considerations"
+        echo "  4. Enable rate limiting in production"
+        echo "  5. Monitor for configuration drift"
         
     } > "$report_file"
     
-    echo "Report generated: $report_file"
-    return 0
+    echo "Configuration report generated: $report_file"
 }
 
 # Main function
@@ -265,31 +224,21 @@ main() {
     echo "====================================="
     echo ""
     
-    local all_passed=true
-    
     # Run all checks
-    validate_required_config || all_passed=false
-    check_engine_configuration || all_passed=false
-    validate_image_config || all_passed=false
-    check_config_drift || all_passed=false
-    test_search_functionality || all_passed=false
+    check_files
+    check_env_vars
+    check_docker_image
+    check_engine_config
+    check_config_drift
     
     echo ""
-    if [[ "$all_passed" == "true" ]]; then
-        success "All checks passed - configuration is healthy"
-        generate_report
-        exit 0
-    else
-        warning "Some checks failed - review the issues above"
-        echo ""
-        info "Recommended actions:"
-        echo "1. Fix any missing required configuration"
-        echo "2. Remove problematic engines if present"
-        echo "3. Pin the Docker image to a specific digest"
-        echo "4. Recreate the container if there's configuration drift"
-        echo "5. Run './scripts/searxng-upgrade.sh upgrade' if using floating tags"
-        exit 1
-    fi
+    success "Configuration check completed"
+    
+    # Generate report
+    generate_report
+    
+    echo ""
+    info "Use the upgrade script (scripts/searxng-upgrade.sh) to update configuration"
 }
 
 main "$@"

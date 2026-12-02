@@ -1,70 +1,21 @@
 """
-SearXNG Readiness Contracts
+SearXNG Readiness Checker
 
-This module extends the canonical search-provider health and readiness contracts
-to distinguish multiple levels of service health:
-
-1. Container liveness - Docker container is running
-2. HTTP accessibility - Service responds to HTTP requests
-3. JSON API availability - Service returns valid JSON responses
-4. Engine registration - Individual search engines are registered
-5. Successful retrieval - Service returns actual search results
-6. Partial engine failures - Some engines work, others don't
-7. Empty or unusable results - Service works but returns no useful results
-8. Provider degradation - Service is degraded but functional
-
-The module provides bounded functional probes rather than repeatedly querying
-external engines during every container health check.
+This module provides comprehensive multi-level health checking for SearXNG
+service integration. It checks container status, HTTP accessibility,
+JSON API functionality, engine registration, and search retrieval.
 """
 
 import asyncio
-import json
-import logging
+import aiohttp
 import time
+import logging
+from typing import Dict, List, Optional, Any
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin
-
-import aiohttp
-from prometheus_client import Counter, Gauge, Histogram
+from datetime import datetime
 
 logger = logging.getLogger(__name__)
-
-# Metrics
-SEARXNG_HEALTH_CHECKS = Counter(
-    "karen_searxng_health_checks_total",
-    "Total SearXNG health checks",
-    ["level", "status"]
-)
-
-SEARXNG_HEALTH_LATENCY = Histogram(
-    "karen_searxng_health_check_latency_seconds",
-    "SearXNG health check latency in seconds",
-    ["level"]
-)
-
-SEARXNG_ENGINE_STATUS = Gauge(
-    "karen_searxng_engine_status",
-    "SearXNG engine status (1=healthy, 0=unhealthy, 0.5=degraded)",
-    ["engine"]
-)
-
-SEARXNG_READINESS_LEVEL = Gauge(
-    "karen_searxng_readiness_level",
-    "SearXNG readiness level (0-1)",
-    ["level"]
-)
-
-
-class HealthLevel(Enum):
-    """Different levels of health checking"""
-    CONTAINER = "container"
-    HTTP = "http"
-    JSON_API = "json_api"
-    ENGINE_REGISTRATION = "engine_registration"
-    RETRIEVAL = "retrieval"
-    OVERALL = "overall"
 
 
 class ServiceStatus(Enum):
@@ -75,594 +26,425 @@ class ServiceStatus(Enum):
     UNKNOWN = "unknown"
 
 
+class HealthLevel(Enum):
+    """Health check levels"""
+    CONTAINER = "container"
+    HTTP = "http"
+    JSON_API = "json_api"
+    ENGINE_REGISTRATION = "engine_registration"
+    RETRIEVAL = "retrieval"
+
+
 @dataclass
-class HealthResult:
-    """Result of a health check at a specific level"""
-    level: HealthLevel
+class ReadinessResult:
+    """Individual readiness check result"""
     status: ServiceStatus
-    message: str = ""
+    message: str
+    latency_ms: float
     details: Dict[str, Any] = field(default_factory=dict)
-    latency_ms: float = 0.0
-    timestamp: float = field(default_factory=time.time)
 
 
 @dataclass
 class ReadinessAssessment:
-    """Complete readiness assessment across all levels"""
-    results: Dict[HealthLevel, HealthResult] = field(default_factory=dict)
-    overall_status: ServiceStatus = ServiceStatus.UNKNOWN
-    overall_message: str = ""
-    degraded_engines: List[str] = field(default_factory=list)
-    healthy_engines: List[str] = field(default_factory=list)
-    unresponsive_engines: List[str] = field(default_factory=list)
-    last_check: float = field(default_factory=time.time)
+    """Complete readiness assessment"""
+    last_check: datetime
+    overall_status: ServiceStatus
+    overall_message: str
+    results: Dict[HealthLevel, ReadinessResult]
+    healthy_engines: List[str]
+    unresponsive_engines: List[str]
 
 
 class SearXNGReadinessChecker:
     """Multi-level SearXNG readiness checker"""
     
-    def __init__(self, base_url: str = "http://localhost:8088", timeout: float = 5.0):
-        self.base_url = base_url.rstrip('/')
+    def __init__(self, searxng_url: str = "http://localhost:8080", timeout: float = 5.0):
+        self.searxng_url = searxng_url.rstrip('/')
         self.timeout = timeout
         self.session: Optional[aiohttp.ClientSession] = None
-        
-        # Test queries for different levels
-        self.test_queries = {
-            HealthLevel.CONTAINER: None,  # Just check container
-            HealthLevel.HTTP: "/healthz",
-            HealthLevel.JSON_API: "/search",
-            HealthLevel.ENGINE_REGISTRATION: "/search",
-            HealthLevel.RETRIEVAL: "/search"
-        }
-        
-        # Test parameters
-        self.test_params = {
-            HealthLevel.JSON_API: {
-                "q": "test",
-                "format": "json"
-            },
-            HealthLevel.ENGINE_REGISTRATION: {
-                "q": "test",
-                "format": "json"
-            },
-            HealthLevel.RETRIEVAL: {
-                "q": "technology news 2026",
-                "format": "json",
-                "categories": "news",
-                "time_range": "day"
-            }
-        }
     
     async def __aenter__(self):
         """Async context manager entry"""
-        if self.session is None:
-            timeout = aiohttp.ClientTimeout(total=self.timeout)
-            self.session = aiohttp.ClientSession(timeout=timeout)
+        self.session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=self.timeout),
+            headers={"User-Agent": "SearXNG-Readiness-Checker/1.0"}
+        )
         return self
     
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         """Async context manager exit"""
         if self.session:
             await self.session.close()
-            self.session = None
     
-    async def check_container_health(self) -> HealthResult:
-        """Check container liveness using Docker"""
-        start_time = time.time()
-        
-        try:
-            # Use docker compose to check container status
-            import subprocess
-            result = subprocess.run(
-                ["docker", "compose", "ps", "--filter", "name=searxng", "--format", "{{.Status}}"],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout
-            )
-            
-            if result.returncode == 0:
-                status = result.stdout.strip()
-                if "running" in status.lower() or "healthy" in status.lower():
-                    return HealthResult(
-                        level=HealthLevel.CONTAINER,
-                        status=ServiceStatus.HEALTHY,
-                        message=f"Container is running: {status}",
-                        latency_ms=(time.time() - start_time) * 1000
-                    )
-                else:
-                    return HealthResult(
-                        level=HealthLevel.CONTAINER,
-                        status=ServiceStatus.UNHEALTHY,
-                        message=f"Container is not running: {status}",
-                        latency_ms=(time.time() - start_time) * 1000
-                    )
-            else:
-                return HealthResult(
-                    level=HealthLevel.CONTAINER,
-                    status=ServiceStatus.UNHEALTHY,
-                    message=f"Docker check failed: {result.stderr}",
-                    latency_ms=(time.time() - start_time) * 1000
-                )
-        
-        except asyncio.TimeoutError:
-            return HealthResult(
-                level=HealthLevel.CONTAINER,
-                status=ServiceStatus.UNHEALTHY,
-                message="Container health check timed out",
-                latency_ms=self.timeout * 1000
-            )
-        except Exception as e:
-            return HealthResult(
-                level=HealthLevel.CONTAINER,
-                status=ServiceStatus.UNHEALTHY,
-                message=f"Container health check failed: {str(e)}",
-                latency_ms=(time.time() - start_time) * 1000
-            )
-    
-    async def check_http_accessibility(self) -> HealthResult:
-        """Check HTTP accessibility"""
-        start_time = time.time()
-        url = urljoin(self.base_url, self.test_queries[HealthLevel.HTTP])
-        
-        try:
-            async with self.session.get(url) as response:
-                if response.status == 200:
-                    return HealthResult(
-                        level=HealthLevel.HTTP,
-                        status=ServiceStatus.HEALTHY,
-                        message=f"HTTP accessible: {response.status}",
-                        latency_ms=(time.time() - start_time) * 1000,
-                        details={"status_code": response.status}
-                    )
-                else:
-                    return HealthResult(
-                        level=HealthLevel.HTTP,
-                        status=ServiceStatus.UNHEALTHY,
-                        message=f"HTTP not accessible: {response.status}",
-                        latency_ms=(time.time() - start_time) * 1000,
-                        details={"status_code": response.status}
-                    )
-        
-        except asyncio.TimeoutError:
-            return HealthResult(
-                level=HealthLevel.HTTP,
-                status=ServiceStatus.UNHEALTHY,
-                message="HTTP accessibility check timed out",
-                latency_ms=self.timeout * 1000
-            )
-        except Exception as e:
-            return HealthResult(
-                level=HealthLevel.HTTP,
-                status=ServiceStatus.UNHEALTHY,
-                message=f"HTTP accessibility check failed: {str(e)}",
-                latency_ms=(time.time() - start_time) * 1000
-            )
-    
-    async def check_json_api_availability(self) -> HealthResult:
-        """Check JSON API availability"""
-        start_time = time.time()
-        url = urljoin(self.base_url, self.test_queries[HealthLevel.JSON_API])
-        params = self.test_params[HealthLevel.JSON_API]
-        
-        try:
-            async with self.session.get(url, params=params) as response:
-                if response.status == 200:
-                    try:
-                        data = await response.json()
-                        
-                        # Basic JSON structure validation
-                        if isinstance(data, dict) and "results" in data:
-                            return HealthResult(
-                                level=HealthLevel.JSON_API,
-                                status=ServiceStatus.HEALTHY,
-                                message="JSON API available and valid",
-                                latency_ms=(time.time() - start_time) * 1000,
-                                details={
-                                    "status_code": response.status,
-                                    "results_count": len(data.get("results", [])),
-                                    "has_unresponsive": "unresponsive_engines" in data
-                                }
-                            )
-                        else:
-                            return HealthResult(
-                                level=HealthLevel.JSON_API,
-                                status=ServiceStatus.DEGRADED,
-                                message="JSON API available but invalid structure",
-                                latency_ms=(time.time() - start_time) * 1000,
-                                details={"status_code": response.status}
-                            )
-                    
-                    except json.JSONDecodeError:
-                        return HealthResult(
-                            level=HealthLevel.JSON_API,
-                            status=ServiceStatus.UNHEALTHY,
-                            message="JSON API returned non-JSON response",
-                            latency_ms=(time.time() - start_time) * 1000,
-                            details={"status_code": response.status}
-                        )
-                else:
-                    return HealthResult(
-                        level=HealthLevel.JSON_API,
-                        status=ServiceStatus.UNHEALTHY,
-                        message=f"JSON API not accessible: {response.status}",
-                        latency_ms=(time.time() - start_time) * 1000,
-                        details={"status_code": response.status}
-                    )
-        
-        except asyncio.TimeoutError:
-            return HealthResult(
-                level=HealthLevel.JSON_API,
-                status=ServiceStatus.UNHEALTHY,
-                message="JSON API check timed out",
-                latency_ms=self.timeout * 1000
-            )
-        except Exception as e:
-            return HealthResult(
-                level=HealthLevel.JSON_API,
-                status=ServiceStatus.UNHEALTHY,
-                message=f"JSON API check failed: {str(e)}",
-                latency_ms=(time.time() - start_time) * 1000
-            )
-    
-    async def check_engine_registration(self) -> HealthResult:
-        """Check engine registration status"""
-        start_time = time.time()
-        url = urljoin(self.base_url, self.test_queries[HealthLevel.ENGINE_REGISTRATION])
-        params = self.test_params[HealthLevel.ENGINE_REGISTRATION]
-        
-        try:
-            async with self.session.get(url, params=params) as response:
-                if response.status == 200:
-                    try:
-                        data = await response.json()
-                        
-                        # Analyze engine registration
-                        unresponsive_engines = data.get("unresponsive_engines", [])
-                        results = data.get("results", [])
-                        
-                        # Update engine status metrics
-                        for engine, reason in unresponsive_engines:
-                            SEARXNG_ENGINE_STATUS.labels(engine=engine).set(0)
-                        
-                        if results:
-                            # Some engines are working
-                            if len(unresponsive_engines) == 0:
-                                status = ServiceStatus.HEALTHY
-                                message = "All engines registered successfully"
-                            else:
-                                status = ServiceStatus.DEGRADED
-                                message = f"Some engines registered: {len(results)} results, {len(unresponsive_engines)} unresponsive"
-                            
-                            return HealthResult(
-                                level=HealthLevel.ENGINE_REGISTRATION,
-                                status=status,
-                                message=message,
-                                latency_ms=(time.time() - start_time) * 1000,
-                                details={
-                                    "results_count": len(results),
-                                    "unresponsive_count": len(unresponsive_engines),
-                                    "unresponsive_engines": unresponsive_engines
-                                }
-                            )
-                        else:
-                            return HealthResult(
-                                level=HealthLevel.ENGINE_REGISTRATION,
-                                status=ServiceStatus.UNHEALTHY,
-                                message="No engines registered",
-                                latency_ms=(time.time() - start_time) * 1000,
-                                details={"unresponsive_engines": unresponsive_engines}
-                            )
-                    
-                    except json.JSONDecodeError:
-                        return HealthResult(
-                            level=HealthLevel.ENGINE_REGISTRATION,
-                            status=ServiceStatus.UNHEALTHY,
-                            message="Engine registration check returned invalid JSON",
-                            latency_ms=(time.time() - start_time) * 1000
-                        )
-                else:
-                    return HealthResult(
-                        level=HealthLevel.ENGINE_REGISTRATION,
-                        status=ServiceStatus.UNHEALTHY,
-                        message=f"Engine registration check failed: {response.status}",
-                        latency_ms=(time.time() - start_time) * 1000,
-                        details={"status_code": response.status}
-                    )
-        
-        except asyncio.TimeoutError:
-            return HealthResult(
-                level=HealthLevel.ENGINE_REGISTRATION,
-                status=ServiceStatus.UNHEALTHY,
-                message="Engine registration check timed out",
-                latency_ms=self.timeout * 1000
-            )
-        except Exception as e:
-            return HealthResult(
-                level=HealthLevel.ENGINE_REGISTRATION,
-                status=ServiceStatus.UNHEALTHY,
-                message=f"Engine registration check failed: {str(e)}",
-                latency_ms=(time.time() - start_time) * 1000
-            )
-    
-    async def check_successful_retrieval(self) -> HealthResult:
-        """Check successful search retrieval"""
-        start_time = time.time()
-        url = urljoin(self.base_url, self.test_queries[HealthLevel.RETRIEVAL])
-        params = self.test_params[HealthLevel.RETRIEVAL]
-        
-        try:
-            async with self.session.get(url, params=params) as response:
-                if response.status == 200:
-                    try:
-                        data = await response.json()
-                        
-                        results = data.get("results", [])
-                        unresponsive_engines = data.get("unresponsive_engines", [])
-                        
-                        # Check if results are meaningful
-                        meaningful_results = 0
-                        for result in results:
-                            if (result.get("title") and 
-                                result.get("url") and 
-                                result.get("content")):
-                                meaningful_results += 1
-                        
-                        if meaningful_results >= 3:  # At least 3 meaningful results
-                            status = ServiceStatus.HEALTHY
-                            message = f"Successful retrieval: {meaningful_results} meaningful results"
-                        elif meaningful_results > 0:
-                            status = ServiceStatus.DEGRADED
-                            message = f"Partial retrieval: {meaningful_results} meaningful results"
-                        else:
-                            status = ServiceStatus.UNHEALTHY
-                            message = "No meaningful results found"
-                        
-                        return HealthResult(
-                            level=HealthLevel.RETRIEVAL,
-                            status=status,
-                            message=message,
-                            latency_ms=(time.time() - start_time) * 1000,
-                            details={
-                                "total_results": len(results),
-                                "meaningful_results": meaningful_results,
-                                "unresponsive_engines": unresponsive_engines
-                            }
-                        )
-                    
-                    except json.JSONDecodeError:
-                        return HealthResult(
-                            level=HealthLevel.RETRIEVAL,
-                            status=ServiceStatus.UNHEALTHY,
-                            message="Retrieval check returned invalid JSON",
-                            latency_ms=(time.time() - start_time) * 1000
-                        )
-                else:
-                    return HealthResult(
-                        level=HealthLevel.RETRIEVAL,
-                        status=ServiceStatus.UNHEALTHY,
-                        message=f"Retrieval check failed: {response.status}",
-                        latency_ms=(time.time() - start_time) * 1000,
-                        details={"status_code": response.status}
-                    )
-        
-        except asyncio.TimeoutError:
-            return HealthResult(
-                level=HealthLevel.RETRIEVAL,
-                status=ServiceStatus.UNHEALTHY,
-                message="Retrieval check timed out",
-                latency_ms=self.timeout * 1000
-            )
-        except Exception as e:
-            return HealthResult(
-                level=HealthLevel.RETRIEVAL,
-                status=ServiceStatus.UNHEALTHY,
-                message=f"Retrieval check failed: {str(e)}",
-                latency_ms=(time.time() - start_time) * 1000
-            )
-    
-    async def check_readiness(self, levels: List[HealthLevel] = None) -> ReadinessAssessment:
-        """Perform complete readiness assessment"""
+    async def check_readiness(self, levels: Optional[List[HealthLevel]] = None) -> ReadinessAssessment:
+        """Perform comprehensive readiness assessment"""
         if levels is None:
             levels = list(HealthLevel)
         
-        assessment = ReadinessAssessment()
+        start_time = time.time()
+        results = {}
+        healthy_engines = []
+        unresponsive_engines = []
         
         # Check each level
         for level in levels:
             try:
-                if level == HealthLevel.CONTAINER:
-                    result = await self.check_container_health()
-                elif level == HealthLevel.HTTP:
-                    result = await self.check_http_accessibility()
-                elif level == HealthLevel.JSON_API:
-                    result = await self.check_json_api_availability()
-                elif level == HealthLevel.ENGINE_REGISTRATION:
-                    result = await self.check_engine_registration()
-                elif level == HealthLevel.RETRIEVAL:
-                    result = await self.check_successful_retrieval()
-                else:
-                    continue
+                result = await self._check_level(level)
+                results[level] = result
                 
-                assessment.results[level] = result
-                
-                # Update metrics
-                SEARXNG_HEALTH_CHECKS.labels(
-                    level=level.value,
-                    status=result.status.value
-                ).inc()
-                
-                SEARXNG_HEALTH_LATENCY.labels(level=level.value).observe(result.latency_ms / 1000)
-                
-                # Collect engine status
+                # Collect engine information
                 if level == HealthLevel.ENGINE_REGISTRATION:
-                    details = result.details
-                    if "unresponsive_engines" in details:
-                        for engine, reason in details["unresponsive_engines"]:
-                            assessment.unresponsive_engines.append(f"{engine}:{reason}")
-                    if details.get("results_count", 0) > 0:
-                        assessment.healthy_engines.append("working")
+                    healthy_engines.extend(result.details.get('healthy_engines', []))
+                    unresponsive_engines.extend(result.details.get('unresponsive_engines', []))
                 
             except Exception as e:
                 logger.error(f"Error checking {level.value}: {e}")
-                assessment.results[level] = HealthResult(
-                    level=level,
+                results[level] = ReadinessResult(
                     status=ServiceStatus.UNHEALTHY,
                     message=f"Check failed: {str(e)}",
-                    latency_ms=self.timeout * 1000
+                    latency_ms=0,
+                    details={"error": str(e)}
                 )
         
-        # Determine overall status
-        assessment.overall_status, assessment.overall_message = self._determine_overall_status(assessment)
+        # Calculate overall status
+        overall_status, overall_message = self._calculate_overall_status(results)
         
-        # Update overall readiness gauge
-        readiness_score = self._calculate_readiness_score(assessment)
-        SEARXNG_READINESS_LEVEL.labels(level="overall").set(readiness_score)
-        
-        assessment.last_check = time.time()
+        assessment = ReadinessAssessment(
+            last_check=datetime.now(),
+            overall_status=overall_status,
+            overall_message=overall_message,
+            results=results,
+            healthy_engines=healthy_engines,
+            unresponsive_engines=unresponsive_engines
+        )
         
         return assessment
     
-    def _determine_overall_status(self, assessment: ReadinessAssessment) -> Tuple[ServiceStatus, str]:
-        """Determine overall service status"""
-        results = assessment.results
+    async def _check_level(self, level: HealthLevel) -> ReadinessResult:
+        """Check specific health level"""
+        start_time = time.time()
         
-        # If no results, return unknown
+        try:
+            if level == HealthLevel.CONTAINER:
+                return await self._check_container_health(start_time)
+            elif level == HealthLevel.HTTP:
+                return await self._check_http_health(start_time)
+            elif level == HealthLevel.JSON_API:
+                return await self._check_json_api_health(start_time)
+            elif level == HealthLevel.ENGINE_REGISTRATION:
+                return await self._check_engine_registration(start_time)
+            elif level == HealthLevel.RETRIEVAL:
+                return await self._check_retrieval_health(start_time)
+            else:
+                raise ValueError(f"Unknown health level: {level}")
+        
+        except Exception as e:
+            latency_ms = (time.time() - start_time) * 1000
+            return ReadinessResult(
+                status=ServiceStatus.UNHEALTHY,
+                message=f"Check failed: {str(e)}",
+                latency_ms=latency_ms,
+                details={"error": str(e)}
+            )
+    
+    async def _check_container_health(self, start_time: float) -> ReadinessResult:
+        """Check container health via HTTP endpoint"""
+        try:
+            async with self.session.get(f"{self.searxng_url}/healthz") as response:
+                latency_ms = (time.time() - start_time) * 1000
+                
+                if response.status == 200:
+                    return ReadinessResult(
+                        status=ServiceStatus.HEALTHY,
+                        message="Container is healthy",
+                        latency_ms=latency_ms,
+                        details={"status_code": response.status}
+                    )
+                else:
+                    return ReadinessResult(
+                        status=ServiceStatus.UNHEALTHY,
+                        message=f"Container returned status {response.status}",
+                        latency_ms=latency_ms,
+                        details={"status_code": response.status}
+                    )
+        
+        except asyncio.TimeoutError:
+            latency_ms = (time.time() - start_time) * 1000
+            return ReadinessResult(
+                status=ServiceStatus.UNHEALTHY,
+                message="Container health check timed out",
+                latency_ms=latency_ms,
+                details={"error": "timeout"}
+            )
+        
+        except Exception as e:
+            latency_ms = (time.time() - start_time) * 1000
+            return ReadinessResult(
+                status=ServiceStatus.UNHEALTHY,
+                message=f"Container health check failed: {str(e)}",
+                latency_ms=latency_ms,
+                details={"error": str(e)}
+            )
+    
+    async def _check_http_health(self, start_time: float) -> ReadinessResult:
+        """Check HTTP accessibility"""
+        try:
+            async with self.session.get(f"{self.searxng_url}/search", params={
+                'q': 'health check',
+                'format': 'html'
+            }) as response:
+                latency_ms = (time.time() - start_time) * 1000
+                
+                if response.status == 200:
+                    return ReadinessResult(
+                        status=ServiceStatus.HEALTHY,
+                        message="HTTP endpoint is accessible",
+                        latency_ms=latency_ms,
+                        details={"status_code": response.status}
+                    )
+                else:
+                    return ReadinessResult(
+                        status=ServiceStatus.DEGRADED,
+                        message=f"HTTP endpoint returned status {response.status}",
+                        latency_ms=latency_ms,
+                        details={"status_code": response.status}
+                    )
+        
+        except Exception as e:
+            latency_ms = (time.time() - start_time) * 1000
+            return ReadinessResult(
+                status=ServiceStatus.UNHEALTHY,
+                message=f"HTTP accessibility check failed: {str(e)}",
+                latency_ms=latency_ms,
+                details={"error": str(e)}
+            )
+    
+    async def _check_json_api_health(self, start_time: float) -> ReadinessResult:
+        """Check JSON API functionality"""
+        try:
+            async with self.session.get(f"{self.searxng_url}/search", params={
+                'q': 'api test',
+                'format': 'json'
+            }) as response:
+                latency_ms = (time.time() - start_time) * 1000
+                
+                if response.status == 200:
+                    data = await response.json()
+                    
+                    if 'results' in data and len(data['results']) > 0:
+                        return ReadinessResult(
+                            status=ServiceStatus.HEALTHY,
+                            message="JSON API is working",
+                            latency_ms=latency_ms,
+                            details={
+                                "status_code": response.status,
+                                "result_count": len(data['results']),
+                                "engines": data.get('engines', [])
+                            }
+                        )
+                    else:
+                        return ReadinessResult(
+                            status=ServiceStatus.DEGRADED,
+                            message="JSON API accessible but no results",
+                            latency_ms=latency_ms,
+                            details={
+                                "status_code": response.status,
+                                "result_count": len(data.get('results', []))
+                            }
+                        )
+                else:
+                    return ReadinessResult(
+                        status=ServiceStatus.UNHEALTHY,
+                        message=f"JSON API returned status {response.status}",
+                        latency_ms=latency_ms,
+                        details={"status_code": response.status}
+                    )
+        
+        except Exception as e:
+            latency_ms = (time.time() - start_time) * 1000
+            return ReadinessResult(
+                status=ServiceStatus.UNHEALTHY,
+                message=f"JSON API check failed: {str(e)}",
+                latency_ms=latency_ms,
+                details={"error": str(e)}
+            )
+    
+    async def _check_engine_registration(self, start_time: float) -> ReadinessResult:
+        """Check engine registration status"""
+        try:
+            async with self.session.get(f"{self.searxng_url}/search", params={
+                'q': 'test',
+                'format': 'json'
+            }) as response:
+                latency_ms = (time.time() - start_time) * 1000
+                
+                if response.status == 200:
+                    data = await response.json()
+                    
+                    engines = data.get('engines', [])
+                    unresponsive = data.get('unresponsive_engines', [])
+                    
+                    if len(engines) > 0:
+                        return ReadinessResult(
+                            status=ServiceStatus.HEALTHY,
+                            message=f"Engine registration working ({len(engines)} engines)",
+                            latency_ms=latency_ms,
+                            details={
+                                "registered_engines": engines,
+                                "unresponsive_engines": unresponsive,
+                                "total_engines": len(engines) + len(unresponsive)
+                            }
+                        )
+                    else:
+                        return ReadinessResult(
+                            status=ServiceStatus.UNHEALTHY,
+                            message="No engines registered",
+                            latency_ms=latency_ms,
+                            details={
+                                "registered_engines": engines,
+                                "unresponsive_engines": unresponsive
+                            }
+                        )
+                else:
+                    return ReadinessResult(
+                        status=ServiceStatus.UNHEALTHY,
+                        message=f"Engine registration check failed with status {response.status}",
+                        latency_ms=latency_ms,
+                        details={"status_code": response.status}
+                    )
+        
+        except Exception as e:
+            latency_ms = (time.time() - start_time) * 1000
+            return ReadinessResult(
+                status=ServiceStatus.UNHEALTHY,
+                message=f"Engine registration check failed: {str(e)}",
+                latency_ms=latency_ms,
+                details={"error": str(e)}
+            )
+    
+    async def _check_retrieval_health(self, start_time: float) -> ReadinessResult:
+        """Check search retrieval functionality"""
+        try:
+            # Test with multiple queries to ensure reliable results
+            test_queries = ["technology", "news", "science"]
+            successful_queries = 0
+            
+            for query in test_queries:
+                async with self.session.get(f"{self.searxng_url}/search", params={
+                    'q': query,
+                    'format': 'json'
+                }) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        if len(data.get('results', [])) > 0:
+                            successful_queries += 1
+            
+            latency_ms = (time.time() - start_time) * 1000
+            
+            if successful_queries >= 2:  # At least 2 out of 3 queries successful
+                return ReadinessResult(
+                    status=ServiceStatus.HEALTHY,
+                    message=f"Search retrieval working ({successful_queries}/{len(test_queries)} queries successful)",
+                    latency_ms=latency_ms,
+                    details={"successful_queries": successful_queries, "total_queries": len(test_queries)}
+                )
+            elif successful_queries > 0:
+                return ReadinessResult(
+                    status=ServiceStatus.DEGRADED,
+                    message=f"Search retrieval partially working ({successful_queries}/{len(test_queries)} queries successful)",
+                    latency_ms=latency_ms,
+                    details={"successful_queries": successful_queries, "total_queries": len(test_queries)}
+                )
+            else:
+                return ReadinessResult(
+                    status=ServiceStatus.UNHEALTHY,
+                    message="Search retrieval not working",
+                    latency_ms=latency_ms,
+                    details={"successful_queries": successful_queries, "total_queries": len(test_queries)}
+                )
+        
+        except Exception as e:
+            latency_ms = (time.time() - start_time) * 1000
+            return ReadinessResult(
+                status=ServiceStatus.UNHEALTHY,
+                message=f"Search retrieval check failed: {str(e)}",
+                latency_ms=latency_ms,
+                details={"error": str(e)}
+            )
+    
+    def _calculate_overall_status(self, results: Dict[HealthLevel, ReadinessResult]) -> tuple:
+        """Calculate overall status from individual results"""
         if not results:
             return ServiceStatus.UNKNOWN, "No health checks performed"
         
-        # Check critical levels first
-        if HealthLevel.CONTAINER in results:
-            container_status = results[HealthLevel.CONTAINER].status
-            if container_status == ServiceStatus.UNHEALTHY:
-                return ServiceStatus.UNHEALTHY, "Container is not running"
+        # Count status types
+        healthy_count = sum(1 for r in results.values() if r.status == ServiceStatus.HEALTHY)
+        degraded_count = sum(1 for r in results.values() if r.status == ServiceStatus.DEGRADED)
+        unhealthy_count = sum(1 for r in results.values() if r.status == ServiceStatus.UNHEALTHY)
         
-        if HealthLevel.HTTP in results:
-            http_status = results[HealthLevel.HTTP].status
-            if http_status == ServiceStatus.UNHEALTHY:
-                return ServiceStatus.UNHEALTHY, "Service is not accessible via HTTP"
+        total_checks = len(results)
         
-        if HealthLevel.JSON_API in results:
-            json_status = results[HealthLevel.JSON_API].status
-            if json_status == ServiceStatus.UNHEALTHY:
-                return ServiceStatus.UNHEALTHY, "JSON API is not available"
-        
-        # Check retrieval capability
-        if HealthLevel.RETRIEVAL in results:
-            retrieval_status = results[HealthLevel.RETRIEVAL].status
-            if retrieval_status == ServiceStatus.HEALTHY:
-                return ServiceStatus.HEALTHY, "Service is fully operational"
-            elif retrieval_status == ServiceStatus.DEGRADED:
-                return ServiceStatus.DEGRADED, "Service is degraded but functional"
+        # Determine overall status
+        if unhealthy_count == 0:
+            if healthy_count == total_checks:
+                return ServiceStatus.HEALTHY, "All health checks passed"
             else:
-                return ServiceStatus.UNHEALTHY, "Service is not returning results"
-        
-        # If we get here, check engine registration
-        if HealthLevel.ENGINE_REGISTRATION in results:
-            engine_status = results[HealthLevel.ENGINE_REGISTRATION].status
-            if engine_status == ServiceStatus.HEALTHY:
-                return ServiceStatus.HEALTHY, "Engines are registered"
-            elif engine_status == ServiceStatus.DEGRADED:
-                return ServiceStatus.DEGRADED, "Some engines are registered"
-            else:
-                return ServiceStatus.UNHEALTHY, "No engines are registered"
-        
-        # Default to unknown
-        return ServiceStatus.UNKNOWN, "Unable to determine service status"
+                return ServiceStatus.DEGRADED, f"Degraded service ({healthy_count}/{total_checks} checks passed)"
+        else:
+            return ServiceStatus.UNHEALTHY, f"Unhealthy service ({unhealthy_count} failed checks)"
     
     def _calculate_readiness_score(self, assessment: ReadinessAssessment) -> float:
-        """Calculate overall readiness score (0-1)"""
+        """Calculate readiness score (0-100)"""
         if not assessment.results:
             return 0.0
         
-        # Weight different levels
-        weights = {
-            HealthLevel.CONTAINER: 0.2,
-            HealthLevel.HTTP: 0.2,
-            HealthLevel.JSON_API: 0.2,
-            HealthLevel.ENGINE_REGISTRATION: 0.2,
-            HealthLevel.RETRIEVAL: 0.2
-        }
+        total_checks = len(assessment.results)
+        healthy_checks = sum(1 for r in assessment.results.values() if r.status == ServiceStatus.HEALTHY)
+        degraded_checks = sum(1 for r in assessment.results.values() if r.status == ServiceStatus.DEGRADED)
         
-        total_score = 0.0
-        total_weight = 0.0
-        
-        for level, weight in weights.items():
-            if level in assessment.results:
-                result = assessment.results[level]
-                if result.status == ServiceStatus.HEALTHY:
-                    score = 1.0
-                elif result.status == ServiceStatus.DEGRADED:
-                    score = 0.5
-                else:
-                    score = 0.0
-                
-                total_score += score * weight
-                total_weight += weight
-        
-        return total_score / total_weight if total_weight > 0 else 0.0
+        # Calculate weighted score
+        score = (healthy_checks * 100 + degraded_checks * 50) / total_checks
+        return round(score, 2)
     
     def generate_status_report(self, assessment: ReadinessAssessment) -> str:
         """Generate human-readable status report"""
         report = []
-        report.append("SearXNG Readiness Assessment Report")
-        report.append("=" * 40)
-        report.append("")
         
-        # Overall status
-        status_color = {
-            ServiceStatus.HEALTHY: "\033[92m",  # Green
-            ServiceStatus.DEGRADED: "\033[93m",  # Yellow
-            ServiceStatus.UNHEALTHY: "\033[91m",  # Red
-            ServiceStatus.UNKNOWN: "\033[94m"   # Blue
-        }
-        
-        status_text = status_color[assessment.overall_status]
-        report.append(f"Overall Status: {status_text}{assessment.overall_status.value.upper()}\033[0m")
+        report.append(f"SearXNG Readiness Report")
+        report.append(f"Generated: {assessment.last_check}")
+        report.append(f"Overall Status: {assessment.overall_status.value}")
         report.append(f"Message: {assessment.overall_message}")
         report.append("")
         
-        # Detailed results by level
+        # Level details
         for level, result in assessment.results.items():
-            level_color = status_color[result.status]
-            report.append(f"{level.value.replace('_', ' ').title()}:")
-            report.append(f"  Status: {level_color}{result.status.value.upper()}\033[0m")
+            report.append(f"{level.value.upper()}:")
+            report.append(f"  Status: {result.status.value}")
             report.append(f"  Message: {result.message}")
+            report.append(f"  Latency: {result.latency_ms:.2f}ms")
+            
             if result.details:
-                report.append(f"  Details: {result.details}")
+                for key, value in result.details.items():
+                    if isinstance(value, list):
+                        report.append(f"  {key}: {len(value)} items")
+                    else:
+                        report.append(f"  {key}: {value}")
+            
             report.append("")
         
-        # Engine status
+        # Engine summary
+        report.append("Engine Summary:")
+        report.append(f"  Healthy Engines: {len(assessment.healthy_engines)}")
+        report.append(f"  Unresponsive Engines: {len(assessment.unresponsive_engines)}")
+        
         if assessment.healthy_engines:
-            report.append(f"Healthy engines: {len(assessment.healthy_engines)}")
+            report.append("  Healthy: " + ", ".join(assessment.healthy_engines[:5]))
+            if len(assessment.healthy_engines) > 5:
+                report.append(f"    ... and {len(assessment.healthy_engines) - 5} more")
+        
         if assessment.unresponsive_engines:
-            report.append(f"Unresponsive engines: {len(assessment.unresponsive_engines)}")
-            for engine in assessment.unresponsive_engines[:5]:  # Show first 5
-                report.append(f"  - {engine}")
+            report.append("  Unresponsive: " + ", ".join(assessment.unresponsive_engines[:5]))
             if len(assessment.unresponsive_engines) > 5:
-                report.append(f"  ... and {len(assessment.unresponsive_engines) - 5} more")
+                report.append(f"    ... and {len(assessment.unresponsive_engines) - 5} more")
         
         return "\n".join(report)
-
-
-async def main():
-    """Example usage"""
-    async with SearXNGReadinessChecker() as checker:
-        assessment = await checker.check_readiness()
-        
-        print(checker.generate_status_report(assessment))
-        
-        # Return appropriate exit code
-        if assessment.overall_status == ServiceStatus.HEALTHY:
-            print("\n✓ Service is ready for production use")
-            return 0
-        elif assessment.overall_status == ServiceStatus.DEGRADED:
-            print("\n⚠ Service is degraded but functional")
-            return 1
-        else:
-            print("\n✗ Service is not ready")
-            return 2
-
-
-if __name__ == "__main__":
-    import sys
-    sys.exit(asyncio.run(main()))
