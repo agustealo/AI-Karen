@@ -95,6 +95,65 @@ CI/static tests cannot substitute for a real bot account and real network
 acceptance. Until that evidence exists, report **source candidate**, not
 consumer-ready or live connected.
 
+## Durable Vault snapshot authority (KTELEGRAM-V2-02C)
+
+The canonical Identity Vault resolves an internal channel credential snapshot
+from its existing provider, credential and encrypted secret rows. The existing
+`resolve_channel_secrets` API remains a compatibility projection of that single
+read owner. No channel-specific secret store or migration is introduced.
+
+The Vault locks the credential and provider rows using the existing personal
+model-key access pattern, refreshes ORM state, rechecks tenant, provider,
+status, expiry and secret parent ownership, and commits the existing access
+audit before returning the snapshot. A deterministic, versioned equality
+identifier covers tenant, installation, credential and provider IDs, current
+durable update timestamps, exact requested secret types, secret row IDs and
+SHA-256 digests of encrypted (not plaintext) values. Ordering is canonical.
+Rotation, re-encryption and metadata updates conservatively change the version.
+Neither version nor decrypted material belongs in ordinary logs or HTTP views.
+
+This is a snapshot of the stored credential bundle, not a durable activation
+or authorization grant. The SQL locks end at audit commit; later credential
+changes remain possible. The existing registration claim does not yet record
+this version, and existing registrations cannot be retroactively attested.
+Before restart recovery, bind the exact snapshot used by the provider mutation
+to its durable claim, fence the completion and recovery against rotation,
+and reject legacy claims without sufficient version evidence. Matching
+getMe/getWebhookInfo responses alone cannot verify the remote signing secret.
+No new resume or provider mutation path is introduced here.
+
+The host-bound `ChannelVaultSecretResolver.resolve_snapshot` now exposes
+the single audited snapshot for trusted callers requiring generation evidence.
+Do not separately resolve a version and a plaintext bundle, or fall back to
+unversioned reads on snapshot failure. Existing transport mapping callers
+remain compatible.
+
+The existing disposable `tests/integration/test_plugin_vault_postgres.py`
+scenario now exercises the channel snapshot under its restricted database
+role. A paused access audit and independent PostgreSQL NOWAIT probes check
+that both credential and provider rows remain locked, followed by canonical
+rotation, cross-tenant denial, disabled-provider denial and failed-audit
+checks. This is submitted test coverage, not a claim of passing live proof.
+
+### Registration-binding prerequisite (KTELEGRAM-V2-02D)
+
+Extend the existing registration claim rather than create a second ledger.
+The claim must bind the exact audited snapshot used for the native POST,
+not a separate preflight version read. Revalidate that generation at
+completion and resume; keep unresolved claims and global bot ownership
+fenced. Legacy claims without version evidence must remain ineligible for
+restart authorization. An uncertain POST followed by a matching URL
+does not independently attest the signing secret, even if the local
+credential version matches: a pre-existing webhook can have that URL.
+Distinguish provider acceptance of the exact secret-bearing mutation from
+read-only reconciliation. A version field alone cannot upgrade uncertain
+or legacy evidence to trusted restart proof.
+
+Acceptance requires the existing channel secret-resolution and resolver test
+suites plus real PostgreSQL concurrent read/rotation, provider disable and
+audit rollback proof. The version contract is deterministic but is not a
+monotonic database sequence; never interpret version order as freshness.
+
 ## Source verification commands
 
 Run the targeted native transport and channel contract tests before relying on

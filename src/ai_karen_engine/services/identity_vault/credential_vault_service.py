@@ -13,8 +13,11 @@ import hashlib
 import json
 import re
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional
 
 if TYPE_CHECKING:
@@ -84,6 +87,14 @@ class PluginCredentialConflict(RuntimeError):
 
 class PluginCredentialDenied(PermissionError):
     """Plugin secret scope is invalid or no longer authorized."""
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelCredentialSnapshot:
+    """Internal audited Vault observation, not an execution grant or provider receipt."""
+
+    version: str = field(repr=False)
+    secrets: Mapping[str, str] = field(repr=False, compare=False)
 
 
 class CredentialVaultService(BaseService):
@@ -487,13 +498,30 @@ class CredentialVaultService(BaseService):
         required_secret_types: frozenset[str],
         correlation_id: str | None = None,
     ) -> Dict[str, str]:
-        """Read an installed channel's exact vault secret types under tenant scope.
+        """Compatibility projection of the canonical audited channel snapshot."""
+        snapshot = await self.resolve_channel_credential_snapshot(
+            tenant_id=tenant_id, actor_user_id=actor_user_id,
+            installation_id=installation_id, credential_handle=credential_handle,
+            required_secret_types=required_secret_types, correlation_id=correlation_id,
+        )
+        return dict(snapshot.secrets)
 
-        Internal host-only API: the caller must already have an authorized
-        RuntimePolicy execution plan. Never expose this method from a public
-        route, plugin hook or untrusted tool. The provider's canonical ID must
-        match the installed channel, and only requested secrets are returned.
-        Failures are deliberately non-diagnostic to the external transport.
+    async def resolve_channel_credential_snapshot(
+        self, *,
+        tenant_id: uuid.UUID,
+        actor_user_id: str,
+        installation_id: str,
+        credential_handle: str,
+        required_secret_types: frozenset[str],
+        correlation_id: str | None = None,
+    ) -> ChannelCredentialSnapshot:
+        """Internal host-only read of a coherent, audited encrypted bundle generation.
+
+        The caller must already have authorized host scope. The version is an
+        opaque equality identifier of persisted Vault evidence, not a secret,
+        provider identity, authorization grant or webhook registration proof.
+        Never expose either field through an HTTP response or a plugin hook.
+        Re-encryption or metadata updates conservatively invalidate continuity.
         """
         try:
             tenant_uuid = uuid.UUID(str(tenant_id))
@@ -531,7 +559,9 @@ class CredentialVaultService(BaseService):
                     ProviderDefinition,
                     Credential.provider_id == ProviderDefinition.id,
                 )
+                .add_columns(ProviderDefinition)
                 .options(selectinload(Credential.secrets))
+                .execution_options(populate_existing=True)
                 .where(
                     Credential.id == resource_id,
                     Credential.tenant_id == tenant_uuid,
@@ -544,24 +574,57 @@ class CredentialVaultService(BaseService):
                         Credential.expires_at > datetime.now(timezone.utc),
                     ),
                 )
+                # All canonical credential mutations lock the parent before
+                # editing secrets/status. Lock the provider as well, following
+                # the existing personal model-key read contract.
+                .with_for_update(of=(Credential, ProviderDefinition))
             )
-            credential = (await session.execute(statement)).scalar_one_or_none()
-            if credential is None:
+            row = (await session.execute(statement)).one_or_none()
+            if row is None:
+                raise PermissionError("Channel credential unavailable")
+            credential, provider = row
+            # The initial SQL filter may have waited on a lock. Recheck expiry
+            # and scope against fresh ORM state before exposing any material.
+            if (
+                credential.id != resource_id
+                or credential.tenant_id != tenant_uuid
+                or credential.provider_id != provider.id
+                or provider.tenant_id != tenant_uuid
+                or provider.provider_id != installation_id
+                or provider.enabled is not True
+                or credential.status != CredentialStatus.ACTIVE.value
+                or (
+                    credential.expires_at is not None
+                    and (
+                        not isinstance(credential.expires_at, datetime)
+                        or credential.expires_at.utcoffset() is None
+                        or credential.expires_at <= datetime.now(timezone.utc)
+                    )
+                )
+            ):
                 raise PermissionError("Channel credential unavailable")
 
             encrypted: Dict[str, str] = {}
+            secret_versions: dict[str, tuple[str, str]] = {}
             for secret in credential.secrets:
                 kind = secret.secret_type
                 if kind not in required_secret_types:
                     continue
                 if (
                     secret.tenant_id != tenant_uuid
+                    or secret.credential_id != credential.id
+                    or not isinstance(secret.id, uuid.UUID)
                     or kind in encrypted
                     or not isinstance(secret.encrypted_value, str)
                     or not secret.encrypted_value
                 ):
                     raise PermissionError("Channel credential unavailable")
                 encrypted[kind] = secret.encrypted_value
+                secret_versions[kind] = (
+                    str(secret.id), hashlib.sha256(
+                        secret.encrypted_value.encode("utf-8")
+                    ).hexdigest(),
+                )
             if set(encrypted) != required_secret_types:
                 raise PermissionError("Channel credential unavailable")
 
@@ -577,6 +640,26 @@ class CredentialVaultService(BaseService):
                 raise PermissionError("Channel credential unavailable") from None
             if any(not isinstance(value, str) or not value for value in plaintext.values()):
                 raise PermissionError("Channel credential unavailable")
+
+            # These timestamps are existing durable mutation markers, not
+            # caller-controlled credential metadata. Require canonical aware
+            # values; normalize to UTC for equality across processes.
+            versions = (credential.updated_at, provider.updated_at)
+            if any(
+                not isinstance(stamp, datetime) or stamp.utcoffset() is None
+                for stamp in versions
+            ):
+                raise PermissionError("Channel credential version unavailable")
+            version_payload = json.dumps(
+                [
+                    "channel-credential-v1", str(tenant_uuid), installation_id,
+                    str(resource_id), str(provider.id),
+                    [stamp.astimezone(timezone.utc).isoformat() for stamp in versions],
+                    sorted(secret_versions.items()),
+                ],
+                ensure_ascii=True, separators=(",", ":"),
+            ).encode("ascii")
+            version = "v1:" + hashlib.sha256(version_payload).hexdigest()
 
             await self._audit(
                 session,
@@ -597,7 +680,9 @@ class CredentialVaultService(BaseService):
             # Audit must be durable BEFORE credentials are made available to
             # the transport. A persistence failure denies the operation.
             await session.commit()
-            return plaintext
+            return ChannelCredentialSnapshot(
+                version=version, secrets=MappingProxyType(plaintext),
+            )
 
     @staticmethod
     def _plugin_secret_scope(
