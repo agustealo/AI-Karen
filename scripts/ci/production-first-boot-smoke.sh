@@ -103,6 +103,17 @@ wait_for_command() {
   return 1
 }
 
+# Boot-time Hugging Face Hub probes are non-fatal reachability checks with
+# long retry backoffs. On degraded egress they can stall liveness past any
+# reasonable budget. The product supports offline hub mode; this env-gated
+# toggle runs the container with it enabled so boot cost measures startup,
+# not network retries. CI defaults keep the unmodified production env.
+API_HF_OFFLINE="${KAREN_SMOKE_API_HF_OFFLINE:-false}"
+case "${API_HF_OFFLINE}" in
+  true|false) ;;
+  *) echo "Invalid KAREN_SMOKE_API_HF_OFFLINE: ${API_HF_OFFLINE}" >&2; exit 1 ;;
+esac
+
 api_env=(
   -e ENVIRONMENT=production
   -e DEBUG=false
@@ -196,6 +207,9 @@ fi
 start_api() {
   : >"${API_LOG}"
   docker rm -f "${API_CONTAINER}" >/dev/null 2>&1 || true
+  if [[ "${API_HF_OFFLINE}" == "true" ]]; then
+    api_env+=(-e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1)
+  fi
   docker run -d \
     --name "${API_CONTAINER}" \
     --network "${NETWORK}" \
