@@ -812,9 +812,11 @@ class TelegramRecoveryVerificationRequest(BaseModel):
 
 
 class TelegramRecoveryVerificationResult(BaseModel):
+    """False claim_verified means only expired-claim quarantine committed."""
+
     model_config = ConfigDict(extra="forbid")
 
-    claim_verified: Literal[True]
+    claim_verified: StrictBool
     claim_released: Literal[False]
     bot_ownership_released: Literal[False]
     live_connected: Literal[False]
@@ -830,7 +832,7 @@ async def verify_uncertain_telegram_registration(
     request: Request,
     user: UserData = Depends(get_current_user),
 ) -> TelegramRecoveryVerificationResult:
-    """Freshly authorized evidence-only provider read, guarded SQL promotion."""
+    """Governed SQL quarantine or separate evidence-only provider verification."""
     host, tenant_id, user_id = _host_and_actor(request, user)
     try:
         connection = await host.repository.get_enabled_connection(

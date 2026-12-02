@@ -1568,6 +1568,49 @@ class SqlChannelRepository:
             })).scalar_one_or_none()
         return state == "verified"
 
+    async def quarantine_expired_telegram_webhook_claim(
+        self, *, tenant_id: str, connection_id: str, expected_revision: int,
+    ) -> bool:
+        """Quarantine an abandoned mutation without attesting provider success.
+
+        The current schema permits only one claim per connection. No claim
+        can be replaced or retried here; the original token and owner remain
+        intact. A late completion is fenced by the existing in_flight CAS.
+        """
+        tenant_id = _tenant_uuid(tenant_id)
+        if (
+            not isinstance(connection_id, str) or not connection_id
+            or type(expected_revision) is not int or expected_revision < 1
+        ):
+            raise ValueError("Invalid Telegram claim quarantine scope")
+        async with async_transaction_scope(tenant_id) as session:
+            changed = (await session.execute(text("""
+                UPDATE public.channel_telegram_webhook_claims w
+                SET state = 'uncertain', updated_at = clock_timestamp()
+                WHERE w.tenant_id = CAST(:tenant AS uuid)
+                  AND w.connection_id = :connection
+                  AND w.connection_revision = :revision
+                  AND w.state = 'in_flight'
+                  AND w.claim_expires_at <= clock_timestamp()
+                  AND EXISTS (
+                    SELECT 1 FROM public.channel_telegram_bot_owners o
+                    JOIN public.channel_connections c
+                      ON c.tenant_id = o.tenant_id
+                     AND c.connection_id = o.connection_id
+                    WHERE o.tenant_id = w.tenant_id
+                      AND o.connection_id = w.connection_id
+                      AND o.connection_revision = w.connection_revision
+                      AND c.revision = w.connection_revision
+                      AND c.enabled = true
+                      AND c.installation_id = 'telegram-bot'
+                  )
+                RETURNING w.connection_id
+            """), {
+                "tenant": tenant_id, "connection": connection_id,
+                "revision": expected_revision,
+            })).scalar_one_or_none()
+        return changed is not None
+
     async def verify_uncertain_telegram_webhook_claim(
         self, *, tenant_id: str, connection_id: str,
         expected_revision: int, provider_bot_id: int,

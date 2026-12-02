@@ -588,7 +588,7 @@ class ChannelHostServices:
         session_id: str, authorized_plan: AuthorizedExecutionPlan,
         expected_revision: int,
     ) -> dict[str, bool]:
-        """Verify an expired uncertain provider registration without retry.
+        """Quarantine an expired in-flight claim or verify existing uncertain evidence.
 
         This cannot delete a claim or ownership row, issue setWebhook, or
         claim live inbound/outbound delivery. A verified SQL state permits
@@ -596,8 +596,7 @@ class ChannelHostServices:
         """
         if not self._initialized or self._closed or self.activation is None:
             raise PermissionError("Telegram recovery host unavailable")
-        origin = self.settings.telegram_webhook_public_origin
-        if not origin or type(expected_revision) is not int or expected_revision < 1:
+        if type(expected_revision) is not int or expected_revision < 1:
             raise PermissionError("Telegram recovery configuration unavailable")
         connection = await self.repository.get_enabled_connection(
             tenant_id=tenant_id, connection_id=connection_id,
@@ -618,6 +617,38 @@ class ChannelHostServices:
             tenant_id=tenant_id, connection_id=connection_id,
             expected_revision=expected_revision,
         )
+        if (
+            isinstance(claim, dict)
+            and claim == {
+                "claim_state": "in_flight",
+                "claim_revision_matches": True,
+                "claim_expired": True,
+            }
+        ):
+            # Process loss/cancellation can leave an expired in-flight row.
+            # Quarantine is SQL-only, even when the native adapter is inactive.
+            # Require a separate authorized call for any provider read-back.
+            changed = await self.repository.quarantine_expired_telegram_webhook_claim(
+                tenant_id=tenant_id, connection_id=connection_id,
+                expected_revision=expected_revision,
+            )
+            if changed is not True:
+                raise RuntimeError("Telegram recovery claim quarantine unverified")
+            logger.info(
+                "channel.telegram.webhook.expired_quarantined",
+                extra={
+                    "tenant_id": tenant_id, "connection_id": connection_id,
+                    "revision": expected_revision, "user_id": user_id,
+                    "policy_decision_id": authorized_plan.policy_decision_id,
+                },
+            )
+            return {
+                "claim_verified": False, "claim_released": False,
+                "bot_ownership_released": False, "live_connected": False,
+            }
+        origin = self.settings.telegram_webhook_public_origin
+        if not origin:
+            raise PermissionError("Telegram recovery configuration unavailable")
         if (
             not isinstance(claim, dict)
             or claim != {

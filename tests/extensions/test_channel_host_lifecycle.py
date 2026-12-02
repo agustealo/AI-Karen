@@ -1951,7 +1951,8 @@ async def test_telegram_recovery_promotes_only_expired_uncertain_claim_with_poli
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("claim", [
-    {"claim_state": "in_flight", "claim_revision_matches": True, "claim_expired": True},
+    {"claim_state": "in_flight", "claim_revision_matches": True, "claim_expired": False},
+    {"claim_state": "in_flight", "claim_revision_matches": False, "claim_expired": True},
     {"claim_state": "uncertain", "claim_revision_matches": True, "claim_expired": False},
     {"claim_state": "verified", "claim_revision_matches": True, "claim_expired": True},
     {"claim_state": "uncertain", "claim_revision_matches": False, "claim_expired": True},
@@ -1988,6 +1989,66 @@ async def test_telegram_recovery_denies_ineligible_claim_before_provider(claim):
     adapter.verify_registration_for_recovery.assert_not_awaited()
     host.repository.verify_uncertain_telegram_webhook_claim.assert_not_awaited()
     await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [True, False])
+async def test_telegram_recovery_quarantines_expired_claim_without_provider(committed):
+    from dataclasses import replace
+    from ai_karen_engine.extensions.channels.contracts import ChannelConnection
+
+    host, _, _, _, adapter = fake_components()
+    host.settings = replace(host.settings, telegram_webhook_public_origin=None)
+    conn = ChannelConnection(
+        connection_id="telegram-connect",
+        tenant_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=2, enabled=True,
+    )
+    host.repository.get_enabled_connection = AsyncMock(return_value=conn)
+    host.repository.inspect_telegram_webhook_claim = AsyncMock(return_value={
+        "claim_state": "in_flight", "claim_revision_matches": True,
+        "claim_expired": True,
+    })
+    host.repository.quarantine_expired_telegram_webhook_claim = AsyncMock(
+        return_value=committed,
+    )
+    host.repository.verify_uncertain_telegram_webhook_claim = AsyncMock()
+    adapter.verify_registration_for_recovery = AsyncMock()
+    await host.initialize()
+    host.activation._authorize = AsyncMock()
+    args = dict(
+        tenant_id=conn.tenant_id, connection_id=conn.connection_id,
+        user_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        session_id="governed-recovery",
+        authorized_plan=SimpleNamespace(policy_decision_id="policy"),
+        expected_revision=2,
+    )
+    try:
+        if committed:
+            assert await host.reconcile_uncertain_telegram_webhook(**args) == {
+                "claim_verified": False, "claim_released": False,
+                "bot_ownership_released": False, "live_connected": False,
+            }
+        else:
+            with pytest.raises(RuntimeError, match="quarantine unverified"):
+                await host.reconcile_uncertain_telegram_webhook(**args)
+        assert host.activation._authorize.await_args.kwargs["action"] == "channel.recover"
+        host.repository.quarantine_expired_telegram_webhook_claim.assert_awaited_once_with(
+            tenant_id=conn.tenant_id, connection_id=conn.connection_id,
+            expected_revision=2,
+        )
+        adapter.verify_registration_for_recovery.assert_not_awaited()
+        host.repository.verify_uncertain_telegram_webhook_claim.assert_not_awaited()
+        # Fresh policy denial must prevent even a SQL-only transition.
+        host.repository.quarantine_expired_telegram_webhook_claim.reset_mock()
+        host.activation._authorize.side_effect = PermissionError("policy denied")
+        with pytest.raises(PermissionError, match="policy denied"):
+            await host.reconcile_uncertain_telegram_webhook(**args)
+        host.repository.quarantine_expired_telegram_webhook_claim.assert_not_awaited()
+    finally:
+        await host.shutdown()
 
 
 @pytest.mark.asyncio
