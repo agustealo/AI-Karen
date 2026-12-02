@@ -10,6 +10,8 @@ const SEARCH_OPTION_KEYS: Partial<Record<keyof IntelligentSearchOptions, string>
   timeRange: 'time_range',
   preferRecent: 'prefer_recent',
   companyName: 'company_name',
+  maxSubqueries: 'max_subqueries',
+  docTypes: 'target_doc_types',
   targetFields: 'target_fields',
   targetSelectors: 'target_selectors',
 };
@@ -42,7 +44,7 @@ export function useSearchPayload() {
         !crawlKeys.includes(key as keyof IntelligentSearchOptions)
       ) {
         const backendKey = SEARCH_OPTION_KEYS[key as keyof IntelligentSearchOptions] ?? key;
-        if (key === 'allowedDomains' || key === 'blockedDomains') {
+        if (key === 'allowedDomains' || key === 'blockedDomains' || key === 'docTypes') {
           // Existing text controls supply comma-separated strings even though
           // the public option type also accepts arrays.
           const domains = (Array.isArray(value) ? value : String(value).split(','))

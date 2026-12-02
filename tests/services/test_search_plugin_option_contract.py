@@ -277,3 +277,77 @@ async def test_search_tool_rejects_unbound_meter_before_service():
     ))
     assert not result.success
     service.execute.assert_not_awaited()
+
+
+def test_docs_hints_apply_to_discovery_not_original_question():
+    service = InternetCapabilityService(search_client=_SearchClient(), max_expanded_queries=2)
+    request = InternetSearchRequest.from_payload(
+        "release notes", {
+            "mode": "docs",
+            "docs_hints": {
+                "product": "PostgreSQL", "version": "17",
+                "target_doc_types": ["documentation", "documentation"],
+            },
+        },
+    )
+    assert service._plan_discovery_queries(request, "docs") == [
+        "release notes PostgreSQL 17 documentation",
+    ]
+    assert request.query == "release notes"
+    assert service._plan_discovery_queries(request, "general") == ["release notes"]
+
+
+@pytest.mark.asyncio
+async def test_deep_research_cap_reaches_actual_search_client():
+    client = _SearchClient()
+    service = InternetCapabilityService(search_client=client, max_expanded_queries=2)
+    request = InternetSearchRequest.from_payload(
+        "What is PostgreSQL", {"mode": "deep_research", "research_plan": {"max_subqueries": 1}},
+    )
+    queries = service._plan_discovery_queries(request, "deep_research")
+    assert queries == ["What is PostgreSQL"]
+    await service._get_relevant_urls(
+        [*queries, "PostgreSQL"], {}, request, 3,
+    )
+    assert client.calls == [("What is PostgreSQL", 3, None)]
+
+
+@pytest.mark.parametrize("limit", [True, 0, -1, 6, "2"])
+def test_invalid_research_limit_is_not_silently_ignored(limit):
+    with pytest.raises(ValueError, match="max_subqueries"):
+        InternetSearchRequest.from_payload("research", {"research_plan": {"max_subqueries": limit}})
+
+
+@pytest.mark.asyncio
+async def test_structured_extraction_cannot_trigger_legacy_model_fallback():
+    from unittest.mock import AsyncMock
+
+    service = object.__new__(InternetCapabilityService)
+    service._extract_llm_fallback = AsyncMock(side_effect=AssertionError("model call not authorized"))
+    request = InternetSearchRequest.from_payload(
+        "extract fields", {"extraction": {"type": "llm", "instruction": "extract price", "allow_llm_fallback": True}},
+    )
+    results = await service._apply_extraction([{"text": "Price USD 100", "extracted_content": {"unverified": "old"}}], request)
+    assert results == [{"text": "Price USD 100"}]
+    service._extract_llm_fallback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_deterministic_schema_extraction_still_works_without_model():
+    service = object.__new__(InternetCapabilityService)
+    request = InternetSearchRequest.from_payload(
+        "extract price", {"extraction": {"type": "schema", "schema": {"fields": {"price": r"USD ([0-9]+)"}}}},
+    )
+    results = await service._apply_extraction([{"text": "Price USD 100"}], request)
+    assert results[0]["extracted_content"] == {"price": "100"}
+
+
+@pytest.mark.parametrize("kind", ["llm", "schema", "instruction"])
+def test_browser_sdk_never_constructs_an_ungoverned_model_strategy(kind):
+    from ai_karen_engine.integrations.web.crawl4ai_integration import Crawl4AIIntegration
+
+    crawler = object.__new__(Crawl4AIIntegration)
+    crawler.available = True
+    assert crawler._build_extraction_strategy({
+        "type": kind, "instruction": "Extract price", "provider": "untrusted",
+    }) is None

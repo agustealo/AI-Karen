@@ -24,7 +24,9 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
       : modeConfig.resultTabs,
     [modeConfig.resultTabs, response?.evidenceGraph],
   );
-  const currentTab = showResearchTools && validTabs.includes(activeTab) ? activeTab : 'results';
+  const defaultTab = response?.mode === 'structured_extract' && response.extractedData &&
+    Object.keys(response.extractedData).length > 0 ? 'extractedData' : 'results';
+  const currentTab = showResearchTools && validTabs.includes(activeTab) ? activeTab : defaultTab;
   const sources = response?.sources ?? [];
   const sourceCount = response?.sources?.length ?? 0;
   const resultCount = response?.results?.length ?? 0;
@@ -41,7 +43,6 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const providerLabel = String(
     response?.provider || response?.metadata?.provider || 'Unknown',
   );
-  const elapsed = response?.execution_time_ms ? `${response.execution_time_ms}ms` : 'live';
   const featuredItem = response?.results?.[0] ?? response?.sources?.[0];
   const featuredPreview =
     featuredItem?.content ||
@@ -63,9 +64,19 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
 
 
   // Handle states where we don't show the tabs
-  if (state.isLoading) return <LoadingState state={state} />;
-  if (state.error) return <ErrorState error={state.error} />;
-  if (!response) return <EmptyState />;
+  if (!response) {
+    if (state.isLoading) return <LoadingState state={state} />;
+    if (state.error) return <ErrorState error={state.error} />;
+    return <EmptyState />;
+  }
+  if (state.error && !hasEvidence) return <ErrorState error={state.error} />;
+  if (state.isLoading && !hasEvidence) return <LoadingState state={state} />;
+  if (response.status === 'needs_query') return (
+    <section role="status" className="rounded-2xl border border-border/60 bg-card p-8 space-y-3">
+      <h2 className="text-lg font-semibold">What should I search for?</h2>
+      <p className="text-sm text-muted-foreground">Enter a topic or complete the selected mode's search settings, then try again. No search has been executed.</p>
+    </section>
+  );
   if (response.status === 'needs_location') return (
     <section role="status" aria-label="Weather location required"
       className="rounded-2xl border border-border/60 bg-card p-8 space-y-3">
@@ -117,6 +128,11 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
           {showResearchTools ? 'Hide research tools' : 'Research tools'}
         </button>
       </div>
+      {state.error && <div role="alert" className="mx-4 mt-3 rounded-xl border border-destructive/30 p-3 text-sm text-destructive">Latest search failed: {state.error.message}. Showing the previous completed evidence.</div>}
+      {state.isLoading && <p role="status" className="mx-4 mt-3 text-sm text-muted-foreground">Finding new sources. Previous evidence remains available below.</p>}
+      {(response.status === 'degraded' || response.metadata?.degraded === true || response.metadata?.degraded_mode === true) && (
+        <p role="status" className="mx-4 mt-3 text-sm text-muted-foreground">Search is degraded. Review the available sources; full retrieval or answer generation was not verified.</p>
+      )}
       {showResearchTools && (
         <details className="mx-4 mt-3 rounded-xl border border-border/50 bg-background p-3">
           <summary className="cursor-pointer text-sm font-medium text-muted-foreground">Technical search details</summary>
@@ -132,6 +148,9 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
         </details>
       )}
 
+      {!response.runtimeAnswer && hasEvidence && !hasWeatherObservation && (
+        <p className="mx-4 mt-3 text-sm text-muted-foreground">Retrieved evidence is available. No grounded model answer was returned for this search.</p>
+      )}
       {response.runtimeAnswer && (
         <section aria-label="Grounded search answer" className="mx-4 mt-4 space-y-3 rounded-2xl border border-border/60 bg-card p-5 lg:mx-6">
           <h3 className="text-lg font-semibold">Answer</h3>
