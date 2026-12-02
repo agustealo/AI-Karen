@@ -404,6 +404,17 @@ async def run_pair(
     from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
 
     registry = get_provider_registry_service()
+    # Mirror the product warm path (server.startup._warm_configured_local_weights):
+    # pay the local weight load here so the governed deadline measures inference,
+    # not cold disk-to-VRAM load of newly selected weights. Infrastructure
+    # warmup only; every acceptance assertion, budget and deadline below is
+    # unchanged.
+    from ai_karen_engine.integrations.providers.ollama_provider import OllamaProvider
+
+    warm_provider = OllamaProvider(model=model, timeout=150)
+    if warm_provider.initialization_error:
+        raise RuntimeError(f"warm provider initialization failed for {model}")
+    warm_provider.generate_text("Reply with the single word: ready", max_tokens=8)
     calibration_registration = None
     calibration_manifest = None
     for action, stream, calibration in (
