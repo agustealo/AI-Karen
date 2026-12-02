@@ -56,7 +56,7 @@ In canonical `_build_sources`, `article_complete`, `article_preview`, `article_c
 | Mode ID | Consumer intent | Advanced controls | Initial result lenses |
 | --- | --- | --- | --- |
 | `auto` | CORTEX/runtime-directed search | None | results, sources, extractedData, diagnostics |
-| `general` | Broad web search | maxUrls, freshnessBias, domain filters, crawl | results, sources, extractedData, diagnostics |
+| `general` | General Search (broad web search) | maxUrls, freshnessBias, domain filters, crawl | results, sources, extractedData, diagnostics |
 | `news` | Recent reports | timeRange, preferRecent, domain filters | results, sources, extractedData, diagnostics |
 | `docs` | Technical docs | product, version, officialOnly, docTypes | results, sources, extractedData, diagnostics |
 | `deep_research` | Multi-source investigation | maxSubqueries, maxHops, sourceDiversity, crawl | results, sources, extractedData, insights, diagnostics |
