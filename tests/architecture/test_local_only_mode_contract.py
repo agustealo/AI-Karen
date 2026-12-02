@@ -37,6 +37,9 @@ from ai_karen_engine.services.search.web_search_client import WebSearchClient
 from ai_karen_engine.services.search.web_search_provider_registry import (
     WebSearchProviderRegistry,
 )
+from ai_karen_engine.services.tooling.internet_capability_service import (
+    InternetCapabilityService,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -225,6 +228,23 @@ def test_web_search_is_denied_without_network_in_local_only_mode(
     assert response.results == []
     assert response.provider == "none"
     assert response.error == "Web search is unavailable in strict local-only mode."
+
+
+def test_internet_capability_service_reports_local_only_unavailability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", "true")
+
+    result = asyncio.run(
+        InternetCapabilityService().execute("Whats the history of jamaica")
+    )
+    assert result["status"] == "unavailable_local_only"
+    assert result["success"] is False
+    assert result["can_execute"] is False
+    assert "strict local-only mode" in result["reason"]
+    assert result["results"] == []
+    assert result["sources"] == []
+    assert result["metadata"]["degradation_reason"] == "local_only_mode_external_disabled"
 
 
 def test_ollama_cloud_and_remote_proxied_models_are_filtered_and_blocked(

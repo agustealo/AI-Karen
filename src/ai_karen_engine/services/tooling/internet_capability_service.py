@@ -429,6 +429,37 @@ class InternetCapabilityService:
             if budget is not None and budget.max_external_requests <= 0:
                 raise PermissionError("External request budget exhausted.")
 
+            from ...config.runtime import local_only_mode_enabled
+
+            if local_only_mode_enabled():
+                reason = (
+                    "Web search is unavailable in strict local-only mode. "
+                    "Disable KAREN_LOCAL_ONLY_MODE and configure a search provider "
+                    "(for example SEARXNG_URL) to enable live web search."
+                )
+                return {
+                    "query": request.query,
+                    "mode": mode,
+                    "status": "unavailable_local_only",
+                    "success": False,
+                    "can_execute": False,
+                    "reason": reason,
+                    "error": reason,
+                    "results": [],
+                    "sources": [],
+                    "citations": [],
+                    "extractedData": None,
+                    "provider": "none",
+                    "metadata": {
+                        "provider": "none",
+                        "degraded": True,
+                        "degradation_reason": "local_only_mode_external_disabled",
+                        "warnings": [reason],
+                        "correlation_id": execution_context.correlation_id,
+                        "request_id": execution_context.request_id,
+                    },
+                }
+
             if mode == "weather":
                 from ..search.weather_observation_provider import fetch_weather_observation
                 try:
@@ -1173,7 +1204,8 @@ class InternetCapabilityService:
             for term in request.docs_query_terms:
                 if term.casefold() not in query.casefold():
                     query = f"{query} {term}"
-        limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
+        host_limit = getattr(self, "max_expanded_queries", 2)
+        limit = min(host_limit, request.max_subqueries or host_limit)
         return self._generate_queries(query)[:limit]
 
     def _generate_queries(self, query: str) -> List[str]:

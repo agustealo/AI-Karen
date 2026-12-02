@@ -33,6 +33,7 @@ async def test_missing_weather_location_is_input_requirement_not_web_fallback(mo
     from unittest.mock import AsyncMock
     from ai_karen_engine.services.search import weather_observation_provider
 
+    monkeypatch.delenv("KAREN_LOCAL_ONLY_MODE", raising=False)
     service = object.__new__(InternetCapabilityService)
     service.planner = SearchQueryPlanner()
     service._authorize = AsyncMock(return_value=None)
