@@ -15,7 +15,7 @@ export const MODE_CONFIG: Record<SearchModeId, ModeConfigItem> = {
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
   },
   general: {
-    label: 'General',
+    label: 'General Search',
     description: 'Broad web search',
     visibleControls: ['maxUrls', 'freshnessBias', 'allowedDomains', 'blockedDomains', 'crawlOptions'],
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
