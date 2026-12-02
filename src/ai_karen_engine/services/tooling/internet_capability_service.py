@@ -432,7 +432,10 @@ class InternetCapabilityService:
             if mode == "weather":
                 from ..search.weather_observation_provider import fetch_weather_observation
                 try:
-                    observation = await fetch_weather_observation(request.query)
+                    observation = await fetch_weather_observation(
+                        request.query,
+                        **({"execution_meter": execution_meter} if execution_meter is not None else {}),
+                    )
                     return {
                         "query": request.query,
                         "mode": "weather",
@@ -450,6 +453,9 @@ class InternetCapabilityService:
                             "request_id": execution_context.request_id,
                         },
                     }
+                except PermissionError:
+                    # Preserve canonical execution denial, not provider failure.
+                    raise
                 except ValueError as exc:
                     # Missing or invalid place is an input requirement, not a
                     # failed weather observation. Never retry through web search.

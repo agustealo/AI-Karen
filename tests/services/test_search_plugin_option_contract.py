@@ -351,3 +351,40 @@ def test_browser_sdk_never_constructs_an_ungoverned_model_strategy(kind):
     assert crawler._build_extraction_strategy({
         "type": kind, "instruction": "Extract price", "provider": "untrusted",
     }) is None
+
+
+@pytest.mark.asyncio
+async def test_weather_service_preserves_original_meter_and_budget_denial(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from ai_karen_engine.core.runtime.contracts import (
+        AuthorizedExecutionPlan, ExecutionBudget, ExecutionBudgetMeter, ExecutionContext,
+    )
+    from ai_karen_engine.services.search import weather_observation_provider
+
+    budget = ExecutionBudget(max_external_requests=1)
+    plan = AuthorizedExecutionPlan(
+        execution_id="weather-execution", policy_decision_id="weather-policy",
+        authorized_user_id="user-a", authorized_tenant_id="tenant-a",
+        authorized_session_id="session-a", allowed_capabilities=["web.search"],
+        budget=budget,
+    )
+    meter = ExecutionBudgetMeter(budget)
+    context = ExecutionContext(
+        request_id="weather-request", correlation_id="weather-correlation",
+        user_id="user-a", tenant_id="tenant-a", session_id="session-a",
+        policy_decision_id=plan.policy_decision_id, allowed_capabilities=["web.search"],
+        budget=budget,
+    )
+    adapter = AsyncMock(side_effect=PermissionError("External weather request budget exhausted or invalid."))
+    monkeypatch.setattr(weather_observation_provider, "fetch_weather_observation", adapter)
+    service = InternetCapabilityService()
+    query = "Weather in Detroit"
+    result = await service.execute(
+        query, config_override={"mode": "weather"}, context=context,
+        authorized_plan=plan, execution_meter=meter,
+    )
+    adapter.assert_awaited_once_with(query, execution_meter=meter)
+    assert result["status"] == "permission_denied"
+    assert not result["sources"]
+    assert not result["results"]
