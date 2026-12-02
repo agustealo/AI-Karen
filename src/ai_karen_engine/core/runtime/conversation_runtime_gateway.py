@@ -8,10 +8,11 @@ legacy Web UI service's memory-coupled message helpers.
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Optional, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Dict, Optional, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,6 +42,8 @@ from ai_karen_engine.services.database.repositories import (
 )
 from ai_karen_engine.services.database.repositories.conversation_repository import (
     COMPLETED_ATTACHMENT_RECEIPT_KEY,
+    ConversationHybridSearchPage,
+    ConversationHybridSearchQuery,
     ConversationTextSearchPage,
     ConversationTextSearchQuery,
     build_completed_attachment_receipt,
@@ -505,6 +508,109 @@ class ConversationRuntimeGateway:
             raise RuntimeError("conversation_search_unavailable") from None
         if not result.success or not isinstance(result.data, ConversationTextSearchPage):
             raise RuntimeError("conversation_search_unavailable")
+        return result.data
+
+    @staticmethod
+    def _normalize_naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
+        if dt is None:
+            return None
+        if not isinstance(dt, datetime):
+            raise ValueError("invalid_conversation_search_dates")
+        return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo is not None else dt
+
+    async def search_owned_hybrid(
+        self,
+        context: ChatExecutionContext,
+        *,
+        text: str,
+        limit: int = 20,
+        updated_after: Optional[datetime] = None,
+        updated_before: Optional[datetime] = None,
+        include_archived: bool = False,
+        include_semantic: bool = True,
+        sort: str = "relevance",
+        before_score: Optional[float] = None,
+        before_updated_at: Optional[datetime] = None,
+        before_conversation_id: Optional[str] = None,
+        embedder: Optional[Callable[[str], Awaitable[Optional[Sequence[float]]]]] = None,
+    ) -> ConversationHybridSearchPage:
+        """Hybrid lexical + PostgreSQL FTS + qualified semantic discovery for owned history."""
+        self._require_scope_identity(context)
+        norm_after = self._normalize_naive_utc(updated_after)
+        norm_before = self._normalize_naive_utc(updated_before)
+        norm_cursor_at = self._normalize_naive_utc(before_updated_at)
+
+        # Validate non-embedding query invariants before doing any embedding work.
+        pre_query = ConversationHybridSearchQuery(
+            tenant_id=context.tenant_id,
+            user_id=context.user_id,
+            text=text,
+            limit=limit,
+            updated_after=norm_after,
+            updated_before=norm_before,
+            include_archived=include_archived,
+            include_semantic=include_semantic,
+            sort=sort,
+            before_score=before_score,
+            before_updated_at=norm_cursor_at,
+            before_conversation_id=before_conversation_id,
+            query_embedding=None,
+        )
+        try:
+            pre_query.validate()
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("invalid_conversation_search_query") from None
+
+        query_embedding: Optional[tuple[float, ...]] = None
+        semantic_status_override: Optional[str] = None
+        if include_semantic:
+            try:
+                has_vec_res = await self._repository.has_owned_conversation_embeddings(
+                    context.tenant_id, context.user_id,
+                )
+                has_vecs = bool(has_vec_res.success and has_vec_res.data)
+            except Exception:
+                has_vecs = False
+            if has_vecs:
+                try:
+                    if embedder is not None:
+                        raw_vec = await asyncio.wait_for(embedder(text), timeout=1.2)
+                    else:
+                        from ai_karen_engine.core.intelligence.intelligence_runtime import (
+                            get_intelligence_runtime,
+                        )
+                        runtime = get_intelligence_runtime()
+                        encoded = await asyncio.wait_for(runtime.embed([text]), timeout=1.2)
+                        raw_vec = encoded[0] if encoded else None
+                    if (
+                        isinstance(raw_vec, (list, tuple))
+                        and len(raw_vec) == 768
+                        and all(
+                            not isinstance(v, bool)
+                            and isinstance(v, (int, float))
+                            and math.isfinite(float(v))
+                            for v in raw_vec
+                        )
+                    ):
+                        query_embedding = tuple(float(v) for v in raw_vec)
+                    else:
+                        semantic_status_override = "unavailable"
+                except Exception:
+                    semantic_status_override = "unavailable"
+            else:
+                semantic_status_override = "no_indexed_vectors"
+        else:
+            semantic_status_override = "disabled"
+
+        final_query = replace(pre_query, query_embedding=query_embedding)
+        try:
+            result = await self._repository.search_owned_hybrid(final_query)
+        except Exception:
+            raise RuntimeError("conversation_search_unavailable") from None
+        if not result.success or not isinstance(result.data, ConversationHybridSearchPage):
+            raise RuntimeError("conversation_search_unavailable")
+        if semantic_status_override == "unavailable" and query_embedding is None:
+            return replace(result.data, semantic_status="unavailable")
         return result.data
 
     async def count_owned_conversations(

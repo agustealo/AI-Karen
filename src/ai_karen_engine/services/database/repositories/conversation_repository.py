@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import uuid
 from abc import abstractmethod
@@ -197,6 +198,101 @@ class ConversationTextSearchPage:
     has_more: bool
 
 
+@dataclass(frozen=True)
+class ConversationHybridSearchQuery:
+    """Bounded hybrid lexical + full-text + optional vector discovery contract."""
+
+    tenant_id: str
+    user_id: str
+    text: str
+    limit: int = 20
+    updated_after: Optional[datetime] = None
+    updated_before: Optional[datetime] = None
+    include_archived: bool = False
+    include_semantic: bool = True
+    sort: str = "relevance"
+    before_score: Optional[float] = None
+    before_updated_at: Optional[datetime] = None
+    before_conversation_id: Optional[str] = None
+    query_embedding: Optional[tuple[float, ...]] = None
+
+    def validate(self) -> None:
+        uuid.UUID(self.tenant_id)
+        uuid.UUID(self.user_id)
+        if not isinstance(self.text, str) or not self.text.strip() or len(self.text) > 160:
+            raise ValueError("invalid_conversation_search_text")
+        if "\x00" in self.text:
+            raise ValueError("invalid_conversation_search_text")
+        if type(self.limit) is not int or not 1 <= self.limit <= 50:
+            raise ValueError("invalid_conversation_search_limit")
+        if type(self.include_archived) is not bool or type(self.include_semantic) is not bool:
+            raise ValueError("invalid_conversation_search_flags")
+        if self.sort not in {"relevance", "recent"}:
+            raise ValueError("invalid_conversation_search_sort")
+        if self.updated_after is not None and (
+            not isinstance(self.updated_after, datetime) or self.updated_after.tzinfo is not None
+        ):
+            raise ValueError("invalid_conversation_search_dates")
+        if self.updated_before is not None and (
+            not isinstance(self.updated_before, datetime) or self.updated_before.tzinfo is not None
+        ):
+            raise ValueError("invalid_conversation_search_dates")
+        if (
+            self.updated_after is not None
+            and self.updated_before is not None
+            and self.updated_after > self.updated_before
+        ):
+            raise ValueError("invalid_conversation_search_dates")
+        if (self.before_updated_at is None) != (self.before_conversation_id is None):
+            raise ValueError("incomplete_conversation_search_cursor")
+        if self.before_updated_at is not None:
+            if not isinstance(self.before_updated_at, datetime) or self.before_updated_at.tzinfo is not None:
+                raise ValueError("invalid_conversation_search_cursor")
+            uuid.UUID(self.before_conversation_id)
+            if self.sort == "relevance":
+                if (
+                    isinstance(self.before_score, bool)
+                    or not isinstance(self.before_score, (int, float))
+                    or not math.isfinite(float(self.before_score))
+                ):
+                    raise ValueError("invalid_conversation_search_cursor")
+        elif self.before_score is not None:
+            raise ValueError("incomplete_conversation_search_cursor")
+        if self.query_embedding is not None:
+            if (
+                not isinstance(self.query_embedding, (tuple, list))
+                or len(self.query_embedding) != 768
+                or any(
+                    isinstance(v, bool)
+                    or not isinstance(v, (int, float))
+                    or not math.isfinite(float(v))
+                    for v in self.query_embedding
+                )
+            ):
+                raise ValueError("invalid_conversation_search_embedding")
+
+
+@dataclass(frozen=True)
+class ConversationHybridSearchHit:
+    conversation_id: str
+    title: str
+    updated_at: datetime
+    is_active: bool
+    match_kind: str
+    match_signals: tuple[str, ...]
+    relevance_score: float
+    excerpt: str
+    message_id: Optional[str]
+
+
+@dataclass(frozen=True)
+class ConversationHybridSearchPage:
+    hits: tuple[ConversationHybridSearchHit, ...]
+    has_more: bool
+    retrieval_mode: str
+    semantic_status: str
+
+
 @dataclass
 class ConversationQuery:
     """Query parameters for conversations."""
@@ -237,6 +333,20 @@ class ConversationRepository(Repository):
 
     async def search_owned_text(self, query: ConversationTextSearchQuery) -> RepositoryResult:
         """Fail closed for adapters without an implemented owned-search path."""
+        return RepositoryResult(success=False, error="conversation_storage_unavailable")
+
+    async def has_owned_conversation_embeddings(
+        self, tenant_id: str, user_id: str,
+    ) -> RepositoryResult[bool]:
+        """Return whether the principal has indexed conversation embeddings."""
+        del tenant_id, user_id
+        return RepositoryResult(success=True, data=False)
+
+    async def search_owned_hybrid(
+        self, query: ConversationHybridSearchQuery,
+    ) -> RepositoryResult[ConversationHybridSearchPage]:
+        """Fail closed for adapters without an implemented owned hybrid-search path."""
+        del query
         return RepositoryResult(success=False, error="conversation_storage_unavailable")
 
     @abstractmethod

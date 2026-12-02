@@ -626,3 +626,61 @@ async def test_update_summary_if_current_cas_sql_and_private_persona_denial() ->
     assert priv_res.success is False
     assert priv_res.error == "private_persona_summary_denied"
     assert priv_session.executions == []
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_sql_enforces_scope_and_branches_without_vectors() -> None:
+    from ai_karen_engine.services.database.repositories.conversation_repository import (
+        ConversationHybridSearchQuery,
+    )
+
+    tenant_id = "11111111-1111-1111-1111-111111111111"
+    user_id = "22222222-2222-2222-2222-222222222222"
+
+    # Without query_embedding: never touches memory_items vector cast
+    session_no_vec = _Session([_Result(), _Result(), _Result(), _Result(), _Result(), _Result(rows=[])])
+    res_no_vec = await _repository(session_no_vec).search_owned_hybrid(
+        ConversationHybridSearchQuery(
+            tenant_id=tenant_id, user_id=user_id, text="time plugin",
+            include_archived=False, include_semantic=True, sort="relevance",
+        )
+    )
+    assert res_no_vec.success is True
+    assert res_no_vec.data.retrieval_mode == "lexical_and_fts"
+    assert res_no_vec.data.semantic_status == "no_indexed_vectors"
+    hybrid_sql, _ = session_no_vec.executions[-1]
+    normalized = " ".join(hybrid_sql.split())
+    assert "websearch_to_tsquery('english', :needle)" in normalized
+    assert "plainto_tsquery('simple', :needle)" in normalized
+    assert "persona_scope_id" in normalized
+    assert "memory_items" not in normalized
+
+    # With 768-dim query_embedding: queries memory_items with pgvector cosine operator
+    session_vec = _Session([_Result(), _Result(), _Result(), _Result(), _Result(), _Result(rows=[])])
+    res_vec = await _repository(session_vec).search_owned_hybrid(
+        ConversationHybridSearchQuery(
+            tenant_id=tenant_id, user_id=user_id, text="time plugin",
+            query_embedding=tuple([0.05] * 768),
+        )
+    )
+    assert res_vec.success is True
+    assert res_vec.data.retrieval_mode == "hybrid_lexical_fts_semantic"
+    assert res_vec.data.semantic_status == "applied"
+    vec_sql, vec_params = session_vec.executions[-1]
+    assert "memory_items mi" in vec_sql
+    assert "mi.embeddings <=>" in vec_sql
+    assert "query_vec" in vec_params
+
+    # Invalid cursor rejected before DB
+    bad_session = _Session([])
+    bad_res = await _repository(bad_session).search_owned_hybrid(
+        ConversationHybridSearchQuery(
+            tenant_id=tenant_id, user_id=user_id, text="time plugin",
+            before_updated_at=datetime(2026, 12, 1, 12, 0, 0),
+            before_conversation_id=tenant_id,
+            before_score=None,
+        )
+    )
+    assert bad_res.success is False
+    assert bad_res.error == "invalid_conversation_search_query"
+    assert bad_session.executions == []

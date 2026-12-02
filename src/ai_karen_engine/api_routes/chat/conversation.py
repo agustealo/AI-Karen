@@ -231,6 +231,40 @@ class ConversationTextSearchResponse(BaseModel):
     has_more: bool
 
 
+class ConversationHybridSearchRequest(BaseModel):
+    """Hybrid search parameters remain in the request body, never URL query logs."""
+    model_config = {"extra": "forbid"}
+    text: str = Field(..., strict=True, min_length=1, max_length=160)
+    limit: int = Field(default=20, strict=True, ge=1, le=50)
+    updated_after: Optional[datetime] = None
+    updated_before: Optional[datetime] = None
+    include_archived: bool = Field(default=False, strict=True)
+    include_semantic: bool = Field(default=True, strict=True)
+    sort: str = Field(default="relevance", pattern="^(relevance|recent)$")
+    before_score: Optional[float] = None
+    before_updated_at: Optional[datetime] = None
+    before_conversation_id: Optional[str] = Field(default=None, max_length=36)
+
+
+class ConversationHybridSearchResult(BaseModel):
+    conversation_id: str
+    title: str
+    updated_at: datetime
+    is_active: bool
+    match_kind: str
+    match_signals: List[str]
+    relevance_score: float
+    excerpt: str
+    message_id: Optional[str]
+
+
+class ConversationHybridSearchResponse(BaseModel):
+    hits: List[ConversationHybridSearchResult]
+    has_more: bool
+    retrieval_mode: str
+    semantic_status: str
+
+
 class ConversationListResponse(BaseModel):
     conversations: List[ConversationResponse]
     total_count: int
@@ -421,6 +455,61 @@ async def search_conversations(
             for hit in page.hits
         ],
         has_more=page.has_more,
+    )
+    return JSONResponse(
+        content=response.model_dump(mode="json"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/search/hybrid", response_model=ConversationHybridSearchResponse)
+async def search_conversations_hybrid(
+    request: ConversationHybridSearchRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Read-only hybrid lexical, full-text, and qualified semantic discovery."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        page = await conversation_gateway.search_owned_hybrid(
+            _conversation_api_context(tenant_id=tenant_id, user_id=user_id),
+            text=request.text,
+            limit=request.limit,
+            updated_after=request.updated_after,
+            updated_before=request.updated_before,
+            include_archived=request.include_archived,
+            include_semantic=request.include_semantic,
+            sort=request.sort,
+            before_score=request.before_score,
+            before_updated_at=request.before_updated_at,
+            before_conversation_id=request.before_conversation_id,
+        )
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid conversation search") from None
+    except Exception:
+        logger.warning("conversation_hybrid_search_unavailable")
+        raise HTTPException(status_code=503, detail="Conversation search unavailable") from None
+    response = ConversationHybridSearchResponse(
+        hits=[
+            ConversationHybridSearchResult(
+                conversation_id=hit.conversation_id,
+                title=hit.title,
+                updated_at=hit.updated_at,
+                is_active=hit.is_active,
+                match_kind=hit.match_kind,
+                match_signals=list(hit.match_signals),
+                relevance_score=hit.relevance_score,
+                excerpt=hit.excerpt,
+                message_id=hit.message_id,
+            )
+            for hit in page.hits
+        ],
+        has_more=page.has_more,
+        retrieval_mode=page.retrieval_mode,
+        semantic_status=page.semantic_status,
     )
     return JSONResponse(
         content=response.model_dump(mode="json"),

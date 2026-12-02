@@ -27,6 +27,25 @@ type SearchHit = {
   message_id: string | null;
 };
 type SearchPage = { hits: SearchHit[]; has_more: boolean };
+type SearchMode = "exact" | "hybrid";
+type DateFilterRange = "all" | "7d" | "30d";
+type HybridSearchHit = {
+  conversation_id: string;
+  title: string;
+  updated_at: string;
+  is_active: boolean;
+  match_kind: "title" | "message" | "summary" | "fts" | "semantic";
+  match_signals: string[];
+  relevance_score: number;
+  excerpt: string;
+  message_id: string | null;
+};
+type HybridSearchPage = {
+  hits: HybridSearchHit[];
+  has_more: boolean;
+  retrieval_mode: string;
+  semantic_status: string;
+};
 type ConversationRecallBrief = {
   schema_version: string;
   conversation_id: string;
@@ -124,6 +143,78 @@ function readSearchPage(value: unknown, before?: SearchHit): SearchPage {
   return { hits, has_more: page.has_more };
 }
 
+function readHybridSearchPage(value: unknown): HybridSearchPage {
+  if (!value || typeof value !== "object") throw new Error("Invalid hybrid search response");
+  const page = value as Partial<HybridSearchPage>;
+  if (
+    !Array.isArray(page.hits) ||
+    page.hits.length > SEARCH_LIMIT ||
+    typeof page.has_more !== "boolean" ||
+    (page.has_more && page.hits.length !== SEARCH_LIMIT) ||
+    typeof page.retrieval_mode !== "string" ||
+    typeof page.semantic_status !== "string"
+  ) {
+    throw new Error("Invalid hybrid search response");
+  }
+  const seen = new Set<string>();
+  const validKinds = new Set(["title", "message", "summary", "fts", "semantic"]);
+  const hits: HybridSearchHit[] = page.hits.map(hit => {
+    if (
+      !hit ||
+      typeof hit !== "object" ||
+      typeof hit.conversation_id !== "string" ||
+      !UUID.test(hit.conversation_id) ||
+      seen.has(hit.conversation_id.toLowerCase()) ||
+      typeof hit.title !== "string" ||
+      Array.from(hit.title).length > 240 ||
+      typeof hit.excerpt !== "string" ||
+      Array.from(hit.excerpt).length > 240 ||
+      typeof hit.updated_at !== "string" ||
+      !CURSOR_DATE.test(hit.updated_at) ||
+      !Number.isFinite(Date.parse(hit.updated_at + "Z")) ||
+      typeof hit.is_active !== "boolean" ||
+      !validKinds.has(String(hit.match_kind)) ||
+      !Array.isArray(hit.match_signals) ||
+      typeof hit.relevance_score !== "number" ||
+      !Number.isFinite(hit.relevance_score) ||
+      (hit.message_id !== null && (typeof hit.message_id !== "string" || !UUID.test(hit.message_id)))
+    ) {
+      throw new Error("Invalid hybrid search result");
+    }
+    seen.add(hit.conversation_id.toLowerCase());
+    return {
+      conversation_id: hit.conversation_id,
+      title: hit.title,
+      updated_at: hit.updated_at,
+      is_active: hit.is_active,
+      match_kind: hit.match_kind,
+      match_signals: hit.match_signals.filter((s): s is string => typeof s === "string"),
+      relevance_score: hit.relevance_score,
+      excerpt: hit.excerpt,
+      message_id: hit.message_id,
+    };
+  });
+  return {
+    hits,
+    has_more: page.has_more,
+    retrieval_mode: page.retrieval_mode,
+    semantic_status: page.semantic_status,
+  };
+}
+
+function formatHybridSignals(hit: HybridSearchHit): string {
+  const labels = hit.match_signals.map(sig => {
+    if (sig === "title_exact") return "Title exact";
+    if (sig === "summary_exact") return "Summary exact";
+    if (sig === "message_exact") return "Message exact";
+    if (sig === "full_text") return "Full-text";
+    if (sig === "semantic") return "Semantic";
+    return sig;
+  });
+  const base = labels.length > 0 ? labels.join(" + ") : "Match";
+  return hit.is_active ? base : `${base} · Archived`;
+}
+
 type DateGroupLabel = "Today" | "Yesterday" | "Previous 7 days" | "Older";
 
 function getDateGroupLabel(date: Date, now: Date): DateGroupLabel {
@@ -181,7 +272,11 @@ function ConversationDiscovery({
 }) {
   const { user, isAuthenticated } = useAuth();
   const [query, setQuery] = useState("");
+  const [searchMode, setSearchMode] = useState<SearchMode>("exact");
+  const [dateRange, setDateRange] = useState<DateFilterRange>("all");
+  const [includeArchived, setIncludeArchived] = useState(false);
   const [result, setResult] = useState<{ scope: ApiPrincipalScope; page: SearchPage } | null>(null);
+  const [hybridResult, setHybridResult] = useState<{ scope: ApiPrincipalScope; page: HybridSearchPage } | null>(null);
   const [error, setError] = useState(false);
   const [loading, setLoading] = useState(false);
   const pending = useRef<AbortController | null>(null);
@@ -194,7 +289,11 @@ function ConversationDiscovery({
   useLayoutEffect(() => {
     live.current = true;
     setQuery("");
+    setSearchMode("exact");
+    setDateRange("all");
+    setIncludeArchived(false);
     setResult(null);
+    setHybridResult(null);
     setLoading(false);
     setError(false);
     return () => { live.current = false; invalidate(); };
@@ -206,11 +305,15 @@ function ConversationDiscovery({
   const page = result && isAuthenticated && user?.tenant_id === result.scope.tenant_id &&
     user?.user_id === result.scope.user_id && isCurrentApiPrincipalScope(result.scope)
     ? result.page : null;
+  const hybridPage = hybridResult && isAuthenticated && user?.tenant_id === hybridResult.scope.tenant_id &&
+    user?.user_id === hybridResult.scope.user_id && isCurrentApiPrincipalScope(hybridResult.scope)
+    ? hybridResult.page : null;
 
-  const search = async (cursor?: SearchHit) => {
+  const search = async (cursor?: SearchHit, hybridCursor?: HybridSearchHit) => {
     if (disabled || pending.current || !needle || !isAuthenticated || !user) return;
     const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
     setResult(null);
+    setHybridResult(null);
     setError(false);
     if (!scope) { setError(true); return; }
     const controller = new AbortController();
@@ -219,17 +322,45 @@ function ConversationDiscovery({
     const current = () => live.current && pending.current === controller &&
       !controller.signal.aborted && isCurrentApiPrincipalScope(scope);
     try {
-      const response = await apiClient.post<unknown>("/api/conversations/search", {
-        text: needle, limit: SEARCH_LIMIT,
-        ...(cursor ? { before_updated_at: cursor.updated_at,
-          before_conversation_id: cursor.conversation_id } : {}),
-      }, { signal: controller.signal }, scope);
-      if (!current()) return;
-      const next = readSearchPage(response, cursor);
-      if (cursor && next.hits.some(hit => hit.conversation_id.toLowerCase() === cursor.conversation_id.toLowerCase())) {
-        throw new Error("Repeated search cursor identity");
+      if (searchMode === "hybrid") {
+        let updatedAfter: string | undefined;
+        if (dateRange === "7d") {
+          updatedAfter = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+        } else if (dateRange === "30d") {
+          updatedAfter = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+        }
+        const response = await apiClient.post<unknown>("/api/conversations/search/hybrid", {
+          text: needle,
+          limit: SEARCH_LIMIT,
+          include_archived: includeArchived,
+          include_semantic: true,
+          sort: "relevance",
+          ...(updatedAfter ? { updated_after: updatedAfter } : {}),
+          ...(hybridCursor ? {
+            before_score: hybridCursor.relevance_score,
+            before_updated_at: hybridCursor.updated_at,
+            before_conversation_id: hybridCursor.conversation_id,
+          } : {}),
+        }, { signal: controller.signal }, scope);
+        if (!current()) return;
+        const next = readHybridSearchPage(response);
+        if (hybridCursor && next.hits.some(hit => hit.conversation_id.toLowerCase() === hybridCursor.conversation_id.toLowerCase())) {
+          throw new Error("Repeated hybrid search cursor identity");
+        }
+        setHybridResult({ scope, page: next });
+      } else {
+        const response = await apiClient.post<unknown>("/api/conversations/search", {
+          text: needle, limit: SEARCH_LIMIT,
+          ...(cursor ? { before_updated_at: cursor.updated_at,
+            before_conversation_id: cursor.conversation_id } : {}),
+        }, { signal: controller.signal }, scope);
+        if (!current()) return;
+        const next = readSearchPage(response, cursor);
+        if (cursor && next.hits.some(hit => hit.conversation_id.toLowerCase() === cursor.conversation_id.toLowerCase())) {
+          throw new Error("Repeated search cursor identity");
+        }
+        setResult({ scope, page: next });
       }
-      setResult({ scope, page: next });
     } catch {
       if (current()) setError(true);
     } finally {
@@ -241,7 +372,11 @@ function ConversationDiscovery({
   };
   const openResult = (id: string) => {
     if (disabled || !isAuthenticated || !user) return;
-    if (needle && (!page || !result || !isCurrentApiPrincipalScope(result.scope))) return;
+    if (needle) {
+      const hasValidExact = page && result && isCurrentApiPrincipalScope(result.scope);
+      const hasValidHybrid = hybridPage && hybridResult && isCurrentApiPrincipalScope(hybridResult.scope);
+      if (searchMode === "hybrid" ? !hasValidHybrid : !hasValidExact) return;
+    }
     if (!needle && !captureApiPrincipalScope(user.tenant_id, user.user_id)) return;
     onOpen(id);
   };
@@ -301,7 +436,7 @@ function ConversationDiscovery({
             onChange={event => {
               invalidate();
               setQuery(event.target.value);
-              setResult(null); setError(false); setLoading(false);
+              setResult(null); setHybridResult(null); setError(false); setLoading(false);
             }}
             aria-describedby={inputId + "-scope"}
             placeholder="Search conversations and messages"
@@ -310,6 +445,52 @@ function ConversationDiscovery({
             className="min-h-11 rounded-lg border border-input px-3 text-sm font-medium disabled:opacity-50">
             Search
           </button>
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+          <div role="group" aria-label="Search mode" className="inline-flex rounded-lg border border-input p-0.5">
+            <button type="button" aria-pressed={searchMode === "exact"}
+              onClick={() => {
+                invalidate();
+                setSearchMode("exact");
+                setResult(null); setHybridResult(null); setError(false); setLoading(false);
+              }}
+              className="rounded-md px-2 py-1 text-xs font-medium aria-pressed:bg-muted">
+              Exact text
+            </button>
+            <button type="button" aria-pressed={searchMode === "hybrid"}
+              onClick={() => {
+                invalidate();
+                setSearchMode("hybrid");
+                setResult(null); setHybridResult(null); setError(false); setLoading(false);
+              }}
+              className="rounded-md px-2 py-1 text-xs font-medium aria-pressed:bg-muted">
+              Smart hybrid
+            </button>
+          </div>
+          {searchMode === "hybrid" && (
+            <>
+              <select aria-label="Date filter" value={dateRange}
+                onChange={event => {
+                  invalidate();
+                  setDateRange(event.target.value as DateFilterRange);
+                  setHybridResult(null); setError(false);
+                }}
+                className="h-8 rounded-md border border-input bg-background px-2 text-xs">
+                <option value="all">Any time</option>
+                <option value="7d">Past 7 days</option>
+                <option value="30d">Past 30 days</option>
+              </select>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+                <input type="checkbox" checked={includeArchived}
+                  onChange={event => {
+                    invalidate();
+                    setIncludeArchived(event.target.checked);
+                    setHybridResult(null); setError(false);
+                  }} />
+                Include archived
+              </label>
+            </>
+          )}
         </div>
       </form>
       <p id={inputId + "-scope"} className="text-xs text-muted-foreground">
@@ -341,6 +522,35 @@ function ConversationDiscovery({
           <p role="status" className="py-3 text-sm text-muted-foreground">Searching conversations…</p>
         ) : error ? (
           <p role="alert" className="py-3 text-sm text-muted-foreground">Conversation search is unavailable. Retry using Search.</p>
+        ) : searchMode === "hybrid" && hybridPage ? (
+          hybridPage.hits.length === 0 ? (
+            <p role="status" className="py-3 text-sm text-muted-foreground">No matching eligible conversations.</p>
+          ) : (
+            <>
+              <p role="status" className="py-1 text-xs text-muted-foreground">
+                {hybridPage.semantic_status === "applied"
+                  ? "Hybrid search: exact + full-text + semantic"
+                  : hybridPage.semantic_status === "unavailable"
+                    ? "Hybrid search: exact + full-text (semantic unavailable)"
+                    : "Hybrid search: exact + full-text (no indexed semantic vectors yet)"}
+              </p>
+              {hybridPage.hits.map(hit => (
+                <button key={hit.conversation_id} type="button" disabled={disabled}
+                  data-conversation-id={hit.conversation_id}
+                  aria-labelledby={inputId + "-" + hit.conversation_id + "-title " + inputId + "-" + hit.conversation_id + "-kind"}
+                  aria-describedby={hit.excerpt && hit.excerpt !== hit.title ? inputId + "-" + hit.conversation_id + "-excerpt" : undefined}
+                  aria-current={hit.conversation_id === currentId ? "page" : undefined}
+                  onClick={() => openResult(hit.conversation_id)}
+                  className="block min-h-11 w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted">
+                  <span id={inputId + "-" + hit.conversation_id + "-title"} className="block truncate font-medium">{hit.title || "Untitled conversation"}</span>
+                  <span id={inputId + "-" + hit.conversation_id + "-kind"} className="block text-xs text-muted-foreground">{formatHybridSignals(hit)}</span>
+                  {hit.excerpt && hit.excerpt !== hit.title && (
+                    <span id={inputId + "-" + hit.conversation_id + "-excerpt"} className="block break-words whitespace-pre-wrap text-xs">{hit.excerpt}</span>
+                  )}
+                </button>
+              ))}
+            </>
+          )
         ) : page ? (
           page.hits.length === 0 ? (
             <p role="status" className="py-3 text-sm text-muted-foreground">No matching eligible conversations.</p>
@@ -385,6 +595,13 @@ function ConversationDiscovery({
       {page?.has_more && (
         <button type="button" disabled={disabled || loading}
           onClick={() => void search(page.hits[page.hits.length - 1])}
+          className="min-h-10 rounded-lg border border-input px-3 text-sm disabled:opacity-50">
+          Next page
+        </button>
+      )}
+      {hybridPage?.has_more && (
+        <button type="button" disabled={disabled || loading}
+          onClick={() => void search(undefined, hybridPage.hits[hybridPage.hits.length - 1])}
           className="min-h-10 rounded-lg border border-input px-3 text-sm disabled:opacity-50">
           Next page
         </button>

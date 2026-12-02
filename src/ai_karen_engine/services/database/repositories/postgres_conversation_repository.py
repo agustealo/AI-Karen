@@ -28,6 +28,9 @@ from ai_karen_engine.services.database.repositories.conversation_repository impo
 from ai_karen_engine.services.database.repositories.conversation_repository import (
     COMPLETED_ATTACHMENT_RECEIPT_KEY,
     Conversation,
+    ConversationHybridSearchHit,
+    ConversationHybridSearchPage,
+    ConversationHybridSearchQuery,
     ConversationQuery,
     ConversationTextSearchHit,
     ConversationTextSearchPage,
@@ -508,6 +511,343 @@ class PostgresConversationRepository(ConversationRepository):
                 )
         except Exception as exc:
             return _repository_failure("search_owned_text", exc)
+
+    @instrument_repository(
+        operation="has_owned_conversation_embeddings",
+        repository="PostgresConversationRepository",
+    )
+    async def has_owned_conversation_embeddings(
+        self, tenant_id: str, user_id: str,
+    ) -> RepositoryResult[bool]:
+        """Read-only check whether any owned non-private conversation has vector memory."""
+        try:
+            tenant_uuid = str(uuid.UUID(str(tenant_id)))
+            user_uuid = str(uuid.UUID(str(user_id)))
+        except (ValueError, TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_search_scope")
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        try:
+            async with await self._session() as session:
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+                await apply_authenticated_transaction_context(
+                    session, tenant_id=tenant_uuid, user_id=user_uuid,
+                )
+                await session.execute(text("SET LOCAL statement_timeout = '500ms'"))
+                result = await session.execute(
+                    text("""
+                        SELECT EXISTS (
+                            SELECT 1
+                            FROM memory_items mi
+                            JOIN conversations c
+                              ON c.conversation_id = mi.conversation_id
+                            WHERE c.tenant_id = CAST(:tenant_id AS uuid)
+                              AND c.user_id = CAST(:user_id AS uuid)
+                              AND mi.tenant_id = CAST(:tenant_id AS uuid)
+                              AND mi.user_id = CAST(:user_id AS uuid)
+                              AND mi.embeddings IS NOT NULL
+                              AND COALESCE(c.conversation_metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb
+                              AND COALESCE(mi.metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb
+                        ) AS has_vectors
+                    """),
+                    {"tenant_id": tenant_uuid, "user_id": user_uuid},
+                )
+                row = result.fetchone()
+                return RepositoryResult(success=True, data=bool(getattr(row, "has_vectors", False)))
+        except Exception as exc:
+            return _repository_failure("has_owned_conversation_embeddings", exc)
+
+    @instrument_repository(
+        operation="search_owned_hybrid",
+        repository="PostgresConversationRepository",
+    )
+    async def search_owned_hybrid(
+        self, query: ConversationHybridSearchQuery,
+    ) -> RepositoryResult[ConversationHybridSearchPage]:
+        """Hybrid PostgreSQL lexical + full-text + qualified pgvector search on owned non-private conversations."""
+        try:
+            query.validate()
+            tenant_id = str(uuid.UUID(query.tenant_id))
+            user_id = str(uuid.UUID(query.user_id))
+            before_id = (
+                str(uuid.UUID(query.before_conversation_id))
+                if query.before_conversation_id
+                else None
+            )
+        except (ValueError, TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_search_query")
+
+        use_semantic_vec = bool(query.include_semantic and query.query_embedding is not None)
+        vector_literal = (
+            "[" + ",".join(f"{float(v):.6f}" for v in query.query_embedding) + "]"
+            if use_semantic_vec and query.query_embedding is not None
+            else None
+        )
+        semantic_status = (
+            "applied"
+            if use_semantic_vec
+            else ("disabled" if not query.include_semantic else "no_indexed_vectors")
+        )
+        retrieval_mode = (
+            "hybrid_lexical_fts_semantic" if use_semantic_vec else "lexical_and_fts"
+        )
+
+        semantic_join_sql = (
+            """
+            LEFT JOIN LATERAL (
+                SELECT mi.memory_id,
+                       left(COALESCE(mi.content, ''), 240) AS sem_excerpt,
+                       GREATEST(0.0, 1.0 - (mi.embeddings <=> CAST(:query_vec AS vector))) AS cos_sim
+                FROM memory_items mi
+                WHERE mi.conversation_id = o.conversation_id
+                  AND mi.tenant_id = CAST(:tenant_id AS uuid)
+                  AND mi.user_id = CAST(:user_id AS uuid)
+                  AND COALESCE(mi.metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb
+                  AND mi.embeddings IS NOT NULL
+                  AND (1.0 - (mi.embeddings <=> CAST(:query_vec AS vector))) >= 0.45
+                ORDER BY mi.embeddings <=> CAST(:query_vec AS vector) ASC
+                LIMIT 1
+            ) sem_hit ON TRUE
+            """
+            if use_semantic_vec
+            else """
+            LEFT JOIN LATERAL (
+                SELECT NULL::text AS memory_id,
+                       NULL::text AS sem_excerpt,
+                       0.0::double precision AS cos_sim
+            ) sem_hit ON TRUE
+            """
+        )
+
+        cursor_sql = (
+            """
+            WHERE (CAST(:before_at AS timestamp) IS NULL OR
+                   (sort_at, conversation_id) < (CAST(:before_at AS timestamp), CAST(:before_id AS uuid)))
+            ORDER BY sort_at DESC, conversation_id DESC
+            """
+            if query.sort == "recent"
+            else """
+            WHERE (CAST(:before_at AS timestamp) IS NULL OR
+                   (relevance_score, sort_at, conversation_id) <
+                   (CAST(:before_score AS double precision), CAST(:before_at AS timestamp), CAST(:before_id AS uuid)))
+            ORDER BY relevance_score DESC, sort_at DESC, conversation_id DESC
+            """
+        )
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        try:
+            async with await self._session() as session:
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+                await apply_authenticated_transaction_context(
+                    session, tenant_id=tenant_id, user_id=user_id,
+                )
+                await session.execute(text("SET LOCAL statement_timeout = '2000ms'"))
+                params: Dict[str, Any] = {
+                    "tenant_id": tenant_id,
+                    "user_id": user_id,
+                    "needle": query.text.strip(),
+                    "include_archived": query.include_archived,
+                    "updated_after": query.updated_after,
+                    "updated_before": query.updated_before,
+                    "before_score": float(query.before_score) if query.before_score is not None else None,
+                    "before_at": query.before_updated_at,
+                    "before_id": before_id,
+                    "fetch_limit": query.limit + 1,
+                }
+                if use_semantic_vec:
+                    params["query_vec"] = vector_literal
+
+                result = await session.execute(
+                    text(
+                        f"""
+                        WITH owned AS (
+                            SELECT c.conversation_id,
+                                   left(COALESCE(c.title, ''), 240) AS title,
+                                   COALESCE(c.summary, '') AS summary,
+                                   c.is_active,
+                                   COALESCE(c.updated_at, c.created_at, TIMESTAMP '1970-01-01') AS sort_at,
+                                   strpos(lower(COALESCE(c.title, '')), lower(:needle)) AS title_pos,
+                                   strpos(lower(COALESCE(c.summary, '')), lower(:needle)) AS summary_pos
+                            FROM conversations c
+                            WHERE c.tenant_id = CAST(:tenant_id AS uuid)
+                              AND c.user_id = CAST(:user_id AS uuid)
+                              AND (:include_archived IS TRUE OR c.is_active IS TRUE)
+                              AND jsonb_typeof(COALESCE(c.conversation_metadata, '{{}}'::jsonb)) = 'object'
+                              AND COALESCE(c.conversation_metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb
+                              AND (CAST(:updated_after AS timestamp) IS NULL
+                                   OR COALESCE(c.updated_at, c.created_at, TIMESTAMP '1970-01-01') >= CAST(:updated_after AS timestamp))
+                              AND (CAST(:updated_before AS timestamp) IS NULL
+                                   OR COALESCE(c.updated_at, c.created_at, TIMESTAMP '1970-01-01') <= CAST(:updated_before AS timestamp))
+                        ),
+                        q AS (
+                            SELECT websearch_to_tsquery('english', :needle) AS en_q,
+                                   plainto_tsquery('simple', :needle) AS simple_q
+                        ),
+                        candidates AS (
+                            SELECT o.conversation_id,
+                                   o.title,
+                                   o.summary,
+                                   o.is_active,
+                                   o.sort_at,
+                                   o.title_pos,
+                                   o.summary_pos,
+                                   (
+                                       (numnode(q.en_q) > 0 AND to_tsvector('english', concat_ws(' ', o.title, o.summary)) @@ q.en_q)
+                                       OR (numnode(q.simple_q) > 0 AND to_tsvector('simple', concat_ws(' ', o.title, o.summary)) @@ q.simple_q)
+                                   ) AS header_fts_matched,
+                                   GREATEST(
+                                       CASE WHEN numnode(q.en_q) > 0
+                                            THEN ts_rank_cd(to_tsvector('english', concat_ws(' ', o.title, o.summary)), q.en_q)
+                                            ELSE 0.0 END,
+                                       CASE WHEN numnode(q.simple_q) > 0
+                                            THEN ts_rank_cd(to_tsvector('simple', concat_ws(' ', o.title, o.summary)), q.simple_q)
+                                            ELSE 0.0 END
+                                   ) AS header_fts_rank,
+                                   msg_hit.message_id,
+                                   COALESCE(msg_hit.msg_exact, FALSE) AS msg_exact,
+                                   COALESCE(msg_hit.msg_rank, 0.0) AS msg_rank,
+                                   msg_hit.msg_excerpt,
+                                   COALESCE(sem_hit.cos_sim, 0.0) AS sem_cos_sim,
+                                   sem_hit.sem_excerpt
+                            FROM owned o
+                            CROSS JOIN q
+                            LEFT JOIN LATERAL (
+                                SELECT msg.message_id,
+                                       (strpos(lower(msg.content), lower(:needle)) > 0) AS msg_exact,
+                                       GREATEST(
+                                           CASE WHEN numnode(q.en_q) > 0
+                                                THEN ts_rank_cd(to_tsvector('english', msg.content), q.en_q)
+                                                ELSE 0.0 END,
+                                           CASE WHEN numnode(q.simple_q) > 0
+                                                THEN ts_rank_cd(to_tsvector('simple', msg.content), q.simple_q)
+                                                ELSE 0.0 END
+                                       ) AS msg_rank,
+                                       CASE WHEN strpos(lower(msg.content), lower(:needle)) > 0
+                                            THEN substring(msg.content FROM greatest(1, strpos(lower(msg.content), lower(:needle)) - 40) FOR 240)
+                                            ELSE left(
+                                                COALESCE(
+                                                    NULLIF(
+                                                        ts_headline(
+                                                            'english',
+                                                            msg.content,
+                                                            CASE WHEN numnode(q.en_q) > 0 THEN q.en_q ELSE q.simple_q END,
+                                                            'StartSel="", StopSel="", MaxFragments=1, MaxWords=28, MinWords=8, ShortWord=2'
+                                                        ),
+                                                        ''
+                                                    ),
+                                                    left(msg.content, 240)
+                                                ),
+                                                240
+                                            )
+                                       END AS msg_excerpt
+                                FROM messages msg
+                                WHERE msg.conversation_id = o.conversation_id
+                                  AND msg.role IN ('user', 'assistant')
+                                  AND jsonb_typeof(COALESCE(msg.message_metadata, '{{}}'::jsonb)) = 'object'
+                                  AND COALESCE(msg.message_metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb
+                                  AND (
+                                      strpos(lower(msg.content), lower(:needle)) > 0
+                                      OR (numnode(q.en_q) > 0 AND to_tsvector('english', msg.content) @@ q.en_q)
+                                      OR (numnode(q.simple_q) > 0 AND to_tsvector('simple', msg.content) @@ q.simple_q)
+                                  )
+                                ORDER BY (CASE WHEN strpos(lower(msg.content), lower(:needle)) > 0 THEN 0 ELSE 1 END) ASC,
+                                         GREATEST(
+                                             CASE WHEN numnode(q.en_q) > 0 THEN ts_rank_cd(to_tsvector('english', msg.content), q.en_q) ELSE 0.0 END,
+                                             CASE WHEN numnode(q.simple_q) > 0 THEN ts_rank_cd(to_tsvector('simple', msg.content), q.simple_q) ELSE 0.0 END
+                                         ) DESC,
+                                         msg.created_at DESC NULLS LAST,
+                                         msg.message_id DESC
+                                LIMIT 1
+                            ) msg_hit ON TRUE
+                            {semantic_join_sql}
+                            WHERE o.title_pos > 0
+                               OR o.summary_pos > 0
+                               OR (
+                                   (numnode(q.en_q) > 0 AND to_tsvector('english', concat_ws(' ', o.title, o.summary)) @@ q.en_q)
+                                   OR (numnode(q.simple_q) > 0 AND to_tsvector('simple', concat_ws(' ', o.title, o.summary)) @@ q.simple_q)
+                               )
+                               OR msg_hit.message_id IS NOT NULL
+                               OR COALESCE(sem_hit.cos_sim, 0.0) >= 0.45
+                        ),
+                        scored AS (
+                            SELECT conversation_id,
+                                   title,
+                                   sort_at,
+                                   is_active,
+                                   CASE
+                                       WHEN title_pos > 0 THEN 'title'
+                                       WHEN summary_pos > 0 THEN 'summary'
+                                       WHEN msg_exact IS TRUE THEN 'message'
+                                       WHEN header_fts_matched OR message_id IS NOT NULL THEN 'fts'
+                                       ELSE 'semantic'
+                                   END AS match_kind,
+                                   array_remove(ARRAY[
+                                       CASE WHEN title_pos > 0 THEN 'title_exact' END,
+                                       CASE WHEN summary_pos > 0 THEN 'summary_exact' END,
+                                       CASE WHEN msg_exact IS TRUE THEN 'message_exact' END,
+                                       CASE WHEN header_fts_matched OR (message_id IS NOT NULL AND NOT msg_exact) THEN 'full_text' END,
+                                       CASE WHEN sem_cos_sim >= 0.45 THEN 'semantic' END
+                                   ], NULL) AS match_signals,
+                                   round((
+                                       (CASE WHEN title_pos > 0 THEN 3.0 ELSE 0.0 END)
+                                       + (CASE WHEN summary_pos > 0 THEN 2.2 ELSE 0.0 END)
+                                       + (CASE WHEN msg_exact IS TRUE THEN 2.0 ELSE 0.0 END)
+                                       + (CASE WHEN header_fts_matched THEN 0.8 + LEAST(1.5, header_fts_rank * 1.5) ELSE 0.0 END)
+                                       + (CASE WHEN message_id IS NOT NULL AND NOT msg_exact THEN 1.0 + LEAST(1.0, msg_rank) ELSE 0.0 END)
+                                       + (CASE WHEN sem_cos_sim >= 0.45 THEN sem_cos_sim * 1.25 ELSE 0.0 END)
+                                   )::numeric, 6)::double precision AS relevance_score,
+                                   CASE
+                                       WHEN title_pos > 0 THEN substring(title FROM greatest(1, title_pos - 40) FOR 240)
+                                       WHEN summary_pos > 0 THEN substring(summary FROM greatest(1, summary_pos - 40) FOR 240)
+                                       WHEN message_id IS NOT NULL THEN left(COALESCE(NULLIF(msg_excerpt, ''), summary, title, ''), 240)
+                                       WHEN header_fts_matched THEN left(COALESCE(NULLIF(summary, ''), title, ''), 240)
+                                       ELSE left(COALESCE(NULLIF(sem_excerpt, ''), summary, title, ''), 240)
+                                   END AS excerpt,
+                                   message_id
+                            FROM candidates
+                        )
+                        SELECT conversation_id, title, sort_at, is_active,
+                               match_kind, match_signals, relevance_score,
+                               excerpt, message_id
+                        FROM scored
+                        {cursor_sql}
+                        LIMIT :fetch_limit
+                        """
+                    ),
+                    params,
+                )
+                rows = result.fetchall()
+                hits = tuple(
+                    ConversationHybridSearchHit(
+                        conversation_id=str(row.conversation_id),
+                        title=row.title or "",
+                        updated_at=row.sort_at,
+                        is_active=bool(row.is_active),
+                        match_kind=row.match_kind,
+                        match_signals=tuple(row.match_signals or ()),
+                        relevance_score=float(row.relevance_score),
+                        excerpt=row.excerpt or "",
+                        message_id=str(row.message_id) if row.message_id else None,
+                    )
+                    for row in rows[:query.limit]
+                )
+                return RepositoryResult(
+                    success=True,
+                    data=ConversationHybridSearchPage(
+                        hits=hits,
+                        has_more=len(rows) > query.limit,
+                        retrieval_mode=retrieval_mode,
+                        semantic_status=semantic_status,
+                    ),
+                )
+        except Exception as exc:
+            return _repository_failure("search_owned_hybrid", exc)
 
     @instrument_repository(
         operation="count_conversations",

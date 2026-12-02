@@ -723,4 +723,90 @@ describe("CopilotKit consumer session adapter", () => {
     view.rerender(<KarenCopilotConsumerChat />);
     expect(screen.queryByRole("region", { name: "Conversation resumption brief" })).toBeNull();
   });
+
+  it("supports Smart hybrid search with date/archived filters, honest semantic disclosure, and relevance pagination", async () => {
+    const ARCHIVED_ID = "00000000-0000-4000-8000-000000000099";
+    state.currentSession = { id: FIRST, title: "Active Thread" };
+    state.sessions = [state.currentSession];
+    const page1Hits = Array.from({ length: 20 }, (_, idx) => ({
+      conversation_id: `00000000-0000-4000-8000-${(50 - idx).toString().padStart(12, "0")}`,
+      title: `Match ${idx}`,
+      updated_at: "2026-11-30T12:00:00.000000",
+      is_active: true,
+      match_kind: "fts",
+      match_signals: ["full_text"],
+      relevance_score: 2.5 - idx * 0.05,
+      excerpt: `Stopwatch time plugin excerpt ${idx}`,
+      message_id: SECOND,
+    }));
+    state.search
+      .mockResolvedValueOnce({
+        hits: page1Hits,
+        has_more: true,
+        retrieval_mode: "hybrid_lexical_fts_semantic",
+        semantic_status: "applied",
+      })
+      .mockResolvedValueOnce({
+        hits: [
+          {
+            conversation_id: ARCHIVED_ID,
+            title: "Archived Timer Idea",
+            updated_at: "2026-11-15T10:00:00.000000",
+            is_active: false,
+            match_kind: "semantic",
+            match_signals: ["semantic"],
+            relevance_score: 0.72,
+            excerpt: "Older stopwatch planning notes",
+            message_id: null,
+          },
+        ],
+        has_more: false,
+        retrieval_mode: "hybrid_lexical_fts_semantic",
+        semantic_status: "applied",
+      });
+
+    render(<KarenCopilotConsumerChat />);
+    fireEvent.click(screen.getByRole("button", { name: "Find conversations" }));
+    fireEvent.click(screen.getByRole("button", { name: "Smart hybrid" }));
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Date filter" }), { target: { value: "30d" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include archived" }));
+    fireEvent.change(screen.getByRole("searchbox", { name: "Find a conversation" }), {
+      target: { value: "time management integration" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/ }));
+
+    expect(await screen.findByText("Hybrid search: exact + full-text + semantic")).not.toBeNull();
+    expect(state.search).toHaveBeenCalledWith(
+      "/api/conversations/search/hybrid",
+      expect.objectContaining({
+        text: "time management integration",
+        limit: 20,
+        include_archived: true,
+        include_semantic: true,
+        sort: "relevance",
+        updated_after: expect.any(String),
+      }),
+      { signal: expect.any(AbortSignal) },
+      { tenant_id: "tenant-a", user_id: "user-a", revision: 1 },
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Next page" }));
+    const archivedBtn = await screen.findByRole("button", { name: /Archived Timer Idea Semantic/ });
+    expect(archivedBtn.textContent).toContain("Archived");
+    expect(state.search).toHaveBeenNthCalledWith(
+      2,
+      "/api/conversations/search/hybrid",
+      expect.objectContaining({
+        before_score: page1Hits[19].relevance_score,
+        before_updated_at: page1Hits[19].updated_at,
+        before_conversation_id: page1Hits[19].conversation_id,
+      }),
+      { signal: expect.any(AbortSignal) },
+      { tenant_id: "tenant-a", user_id: "user-a", revision: 1 },
+    );
+
+    fireEvent.click(archivedBtn);
+    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(ARCHIVED_ID, { canonicalOnly: true }));
+  });
 });
