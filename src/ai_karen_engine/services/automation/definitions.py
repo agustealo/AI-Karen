@@ -176,6 +176,67 @@ class AutomationDefinitionService:
             record=record,
         )
 
+    async def create_chat_task_definition(
+        self,
+        *,
+        user: UserData,
+        purpose: str,
+        primary_agent: str,
+        conversation_id: str,
+        commitment_id: str,
+        acceptance_criteria: str = "",
+    ) -> Dict[str, Any]:
+        """Save an authorized standalone task using the existing definition authority.
+
+        The runtime caller must establish user authorization, conversation
+        ownership and a stable server-owned commitment identity before calling.
+        This is not an HTTP entrypoint or a permission grant. The same
+        commitment ID must be reused after an uncertain response, not generated
+        anew per transport attempt. A changed payload under the same identity
+        is rejected by the shared repository fence.
+        """
+        _require_identity(user)
+        if not isinstance(purpose, str):
+            raise AutomationDefinitionError("Task purpose must be a string")
+        purpose = " ".join(purpose.split())
+        if not purpose or len(purpose) > 500:
+            raise AutomationDefinitionError("Task purpose must be 1-500 characters")
+        if not isinstance(primary_agent, str) or not primary_agent.strip():
+            raise AutomationDefinitionError("A registered primary agent is required")
+        if not isinstance(acceptance_criteria, str) or len(acceptance_criteria) > 4000:
+            raise AutomationDefinitionError("Acceptance criteria must be at most 4000 characters")
+        for label, value in (
+            ("conversation", conversation_id), ("commitment", commitment_id),
+        ):
+            if (
+                not isinstance(value, str)
+                or not 1 <= len(value) <= 128
+                or any(ch.isspace() or ord(ch) < 32 for ch in value)
+            ):
+                raise AutomationDefinitionError(f"A valid {label} identity is required")
+
+        identity = json.dumps(
+            ["karen-chat-standalone-v1", str(user.tenant_id), str(user.user_id),
+             conversation_id, commitment_id],
+            separators=(",", ":"),
+        )
+        record = await self._normalize_task_record(
+            {
+                "name": purpose[:120],
+                "description": purpose,
+                "primaryAgent": primary_agent,
+                "primaryAgentInstructions": purpose,
+                "taskType": slugify_task_type(purpose[:80]),
+                "acceptanceCriteria": acceptance_criteria,
+            },
+            record_id=f"task_{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}",
+        )
+        return await self._repository.create_chat_task_definition(
+            tenant_id=str(user.tenant_id),
+            created_by=str(user.user_id),
+            task_record=record,
+        )
+
     async def create_chat_recurring_task(
         self,
         *,
