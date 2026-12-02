@@ -1375,6 +1375,12 @@ class SqlChannelRepository:
         Provider-verified numeric bot identity is reserved globally within the
         same SQL transaction as this claim. Cross-tenant duplicate ownership
         rolls back the claim, before any remote provider mutation.
+
+        One claim row exists per tenant/connection. A resolved `verified`
+        claim for an older revision may be rolled over to a strictly higher
+        enabled connection revision, rolling the same global owner forward in
+        the same transaction; an `in_flight` or `uncertain` claim can never
+        be replaced, and a different provider bot cannot adopt the rollover.
         """
         tenant_id = _tenant_uuid(tenant_id)
         if (
@@ -1386,7 +1392,7 @@ class SqlChannelRepository:
             raise ValueError("Invalid Telegram webhook registration claim")
         token = str(uuid.uuid4())
         async with async_transaction_scope(tenant_id) as session:
-            created = (await session.execute(text("""
+            claimed = (await session.execute(text("""
                 INSERT INTO public.channel_telegram_webhook_claims (
                     tenant_id, connection_id, connection_revision, claim_token,
                     claim_expires_at, state
@@ -1402,43 +1408,74 @@ class SqlChannelRepository:
                   AND c.enabled = true
                   AND c.revision = :revision
                 FOR UPDATE OF c
-                ON CONFLICT (tenant_id, connection_id) DO NOTHING
-                RETURNING claim_token
+                ON CONFLICT (tenant_id, connection_id) DO UPDATE SET
+                    connection_revision = EXCLUDED.connection_revision,
+                    claim_token = EXCLUDED.claim_token,
+                    claim_expires_at = EXCLUDED.claim_expires_at,
+                    state = 'in_flight',
+                    updated_at = clock_timestamp()
+                WHERE public.channel_telegram_webhook_claims.state = 'verified'
+                  AND public.channel_telegram_webhook_claims.connection_revision
+                      < EXCLUDED.connection_revision
+                RETURNING claim_token, (xmax = 0) AS inserted
             """), {
                 "tenant": tenant_id, "connection": connection_id,
                 "revision": expected_revision, "seconds": lease_seconds,
                 "token": token,
-            })).scalar_one_or_none()
-            if created is None:
+            })).mappings().one_or_none()
+            if claimed is None:
                 return None
-            owner = (await session.execute(text("""
-                INSERT INTO public.channel_telegram_bot_owners (
-                    provider_bot_id, tenant_id, connection_id, connection_revision
-                ) VALUES (
-                    :bot_id, CAST(:tenant AS uuid), :connection, :revision
-                )
-                ON CONFLICT DO NOTHING
-                RETURNING provider_bot_id
-            """), {
-                "bot_id": provider_bot_id, "tenant": tenant_id,
-                "connection": connection_id, "revision": expected_revision,
-            })).scalar_one_or_none()
-            if owner is None:
-                # An existing matching reservation is safe, but an ownership
-                # conflict must abort the surrounding transaction. Never
-                # disclose which other tenant holds the numeric provider ID.
-                same_owner = (await session.execute(text("""
-                    SELECT provider_bot_id
-                    FROM public.channel_telegram_bot_owners
-                    WHERE provider_bot_id = :bot_id
-                      AND tenant_id = CAST(:tenant AS uuid)
-                      AND connection_id = :connection
-                      AND connection_revision = :revision
+            if claimed["inserted"]:
+                owner = (await session.execute(text("""
+                    INSERT INTO public.channel_telegram_bot_owners (
+                        provider_bot_id, tenant_id, connection_id,
+                        connection_revision
+                    ) VALUES (
+                        :bot_id, CAST(:tenant AS uuid), :connection, :revision
+                    )
+                    ON CONFLICT DO NOTHING
+                    RETURNING provider_bot_id
                 """), {
                     "bot_id": provider_bot_id, "tenant": tenant_id,
                     "connection": connection_id, "revision": expected_revision,
                 })).scalar_one_or_none()
-                if same_owner is None:
+                if owner is None:
+                    # An existing matching reservation is safe, but an ownership
+                    # conflict must abort the surrounding transaction. Never
+                    # disclose which other tenant holds the numeric provider ID.
+                    same_owner = (await session.execute(text("""
+                        SELECT provider_bot_id
+                        FROM public.channel_telegram_bot_owners
+                        WHERE provider_bot_id = :bot_id
+                          AND tenant_id = CAST(:tenant AS uuid)
+                          AND connection_id = :connection
+                          AND connection_revision = :revision
+                    """), {
+                        "bot_id": provider_bot_id, "tenant": tenant_id,
+                        "connection": connection_id, "revision": expected_revision,
+                    })).scalar_one_or_none()
+                    if same_owner is None:
+                        raise PermissionError(
+                            "Telegram bot ownership verification denied"
+                        )
+            else:
+                # Same-owner rollover: only the exact globally owned bot of
+                # this tenant/connection at a strictly older revision may
+                # continue. A zero-row roll means foreign ownership or bot
+                # substitution and must abort the surrounding claim.
+                rolled = (await session.execute(text("""
+                    UPDATE public.channel_telegram_bot_owners o
+                    SET connection_revision = :revision
+                    WHERE o.provider_bot_id = :bot_id
+                      AND o.tenant_id = CAST(:tenant AS uuid)
+                      AND o.connection_id = :connection
+                      AND o.connection_revision < :revision
+                    RETURNING o.provider_bot_id
+                """), {
+                    "bot_id": provider_bot_id, "tenant": tenant_id,
+                    "connection": connection_id, "revision": expected_revision,
+                })).scalar_one_or_none()
+                if rolled is None:
                     raise PermissionError(
                         "Telegram bot ownership verification denied"
                     )

@@ -772,7 +772,10 @@ async def test_archived_provider_status_digest_conflict_is_denied(monkeypatch):
 @pytest.mark.asyncio
 async def test_telegram_registration_claim_is_single_insert_under_connection_row_lock(monkeypatch):
     claim_token = "22222222-2222-2222-2222-222222222222"
-    session = FakeSession(RowResult(scalar=claim_token), RowResult(scalar=123456))
+    session = FakeSession(
+        RowResult(row={"claim_token": claim_token, "inserted": True}),
+        RowResult(scalar=123456),
+    )
     install(monkeypatch, session)
     token = await SqlChannelRepository().claim_telegram_webhook_registration(
         tenant_id=TENANT, connection_id="telegram-connect", expected_revision=2, provider_bot_id=123456,
@@ -783,7 +786,10 @@ async def test_telegram_registration_claim_is_single_insert_under_connection_row
     sql, params = session.calls[0]
     assert "channel_telegram_webhook_claims" in sql
     assert "FOR UPDATE OF c" in sql
-    assert "ON CONFLICT (tenant_id, connection_id) DO NOTHING" in sql
+    assert "ON CONFLICT (tenant_id, connection_id) DO UPDATE" in sql
+    assert "public.channel_telegram_webhook_claims.state = 'verified'" in sql
+    assert "connection_revision\n                      < EXCLUDED.connection_revision" in sql
+    assert "RETURNING claim_token, (xmax = 0) AS inserted" in sql
     assert "c.enabled = true" in sql
     assert "c.installation_id = 'telegram-bot'" in sql
     assert params["tenant"] == TENANT
@@ -794,14 +800,18 @@ async def test_telegram_registration_claim_is_single_insert_under_connection_row
 
 @pytest.mark.asyncio
 async def test_telegram_registration_duplicate_or_uncertain_claim_refuses_reentry(monkeypatch):
-    session = FakeSession(RowResult(scalar=None))
+    session = FakeSession(RowResult(row=None))
     install(monkeypatch, session)
     result = await SqlChannelRepository().claim_telegram_webhook_registration(
         tenant_id=TENANT, connection_id="telegram-connect", expected_revision=2,
         provider_bot_id=123456,
     )
     assert result is None
-    assert "DO NOTHING" in session.calls[0][0]
+    assert len(session.calls) == 1
+    sql = session.calls[0][0]
+    assert "ON CONFLICT (tenant_id, connection_id) DO UPDATE" in sql
+    assert "public.channel_telegram_webhook_claims.state = 'verified'" in sql
+    assert "< EXCLUDED.connection_revision" in sql
 
 
 @pytest.mark.asyncio
@@ -949,7 +959,7 @@ async def test_invalid_whatsapp_status_batch_rejected_before_sql(monkeypatch):
 @pytest.mark.asyncio
 async def test_telegram_global_bot_ownership_conflict_rolls_back_claim(monkeypatch):
     session = FakeSession(
-        RowResult(scalar="22222222-2222-2222-2222-222222222222"),
+        RowResult(row={"claim_token": "22222222-2222-2222-2222-222222222222", "inserted": True}),
         RowResult(scalar=None),
         RowResult(scalar=None),
     )
@@ -968,7 +978,7 @@ async def test_telegram_global_bot_ownership_conflict_rolls_back_claim(monkeypat
 @pytest.mark.asyncio
 async def test_telegram_global_bot_ownership_same_connection_is_idempotent(monkeypatch):
     session = FakeSession(
-        RowResult(scalar="22222222-2222-2222-2222-222222222222"),
+        RowResult(row={"claim_token": "22222222-2222-2222-2222-222222222222", "inserted": True}),
         RowResult(scalar=None),
         RowResult(scalar=123456),
     )
@@ -977,6 +987,46 @@ async def test_telegram_global_bot_ownership_same_connection_is_idempotent(monke
         tenant_id=TENANT, connection_id="telegram-connect",
         expected_revision=2, provider_bot_id=123456,
     )
+
+
+@pytest.mark.asyncio
+async def test_telegram_verified_claim_rolls_over_with_same_owner(monkeypatch):
+    session = FakeSession(
+        RowResult(row={"claim_token": "33333333-3333-3333-3333-333333333333", "inserted": False}),
+        RowResult(scalar=123456),
+    )
+    install(monkeypatch, session)
+    token = await SqlChannelRepository().claim_telegram_webhook_registration(
+        tenant_id=TENANT, connection_id="telegram-connect",
+        expected_revision=3, provider_bot_id=123456,
+    )
+    assert token
+    assert len(session.calls) == 2
+    claim_sql, claim_params = session.calls[0]
+    assert "ON CONFLICT (tenant_id, connection_id) DO UPDATE" in claim_sql
+    assert "state = 'in_flight'" in claim_sql
+    owner_sql, owner_params = session.calls[1]
+    assert "UPDATE public.channel_telegram_bot_owners" in owner_sql
+    assert "o.connection_revision < :revision" in owner_sql
+    assert owner_params["bot_id"] == 123456
+    assert owner_params["revision"] == 3
+
+
+@pytest.mark.asyncio
+async def test_telegram_rollover_denies_foreign_bot_and_aborts(monkeypatch):
+    session = FakeSession(
+        RowResult(row={"claim_token": "44444444-4444-4444-4444-444444444444", "inserted": False}),
+        RowResult(scalar=None),
+    )
+    install(monkeypatch, session)
+    with pytest.raises(PermissionError, match="ownership verification denied"):
+        await SqlChannelRepository().claim_telegram_webhook_registration(
+            tenant_id=TENANT, connection_id="telegram-connect",
+            expected_revision=3, provider_bot_id=999999,
+        )
+    assert len(session.calls) == 2
+    assert "UPDATE public.channel_telegram_bot_owners" in session.calls[1][0]
+    assert session.calls[1][1]["bot_id"] == 999999
 
 
 @pytest.mark.asyncio

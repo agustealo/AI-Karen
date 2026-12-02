@@ -43,8 +43,11 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
     try:
         # Disposable dedicated DB, with only prerequisites of the migration.
         await raw.execute("""
+            DROP FUNCTION IF EXISTS public.guard_channel_telegram_webhook_transition() CASCADE;
             DROP TABLE IF EXISTS public.channel_telegram_bot_owners CASCADE;
             DROP TABLE IF EXISTS public.channel_telegram_webhook_claims CASCADE;
+            DROP TABLE IF EXISTS public.channel_provider_status_tombstones CASCADE;
+            DROP TABLE IF EXISTS public.channel_provider_status_events CASCADE;
             DROP TABLE IF EXISTS public.channel_personal_retirement_holds CASCADE;
             DROP TABLE IF EXISTS public.channel_personal_credential_deletions CASCADE;
             DROP TABLE IF EXISTS public.channel_personal_pairing_state CASCADE;
@@ -602,6 +605,126 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         ) is None
         with pytest.raises(IntegrityError):
             await webhook_store.set_connection_enabled(**scope, enabled=False)
+
+        # KTELEGRAM-LOCAL-01 B2: a resolved verified claim for an older
+        # revision may roll over to a strictly higher enabled revision for
+        # the same global bot owner. The claim row and the global owner roll
+        # forward in one atomic transaction; uncertain claims, same-revision
+        # re-claims and bot substitution can never roll over.
+        rollover_connection = f"telegram-rollover-{uuid.uuid4().hex}"
+        await raw.execute(
+            """INSERT INTO public.channel_connections
+               (connection_id, tenant_id, installation_id,
+                provider_account_id, credential_handle, enabled, revision)
+               VALUES ($1,$2,'telegram-bot','rollover',
+                       'vault://rollover',true,1)""",
+            rollover_connection, tenant_a,
+        )
+        rollover_one = await webhook_store.claim_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=1, provider_bot_id=123458,
+        )
+        assert rollover_one is not None
+        assert await webhook_store.complete_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=1, claim_token=rollover_one, verified=True,
+        ) is True
+        await raw.execute(
+            """UPDATE public.channel_connections
+               SET revision = 2
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        )
+        rollover_two = await webhook_store.claim_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=2, provider_bot_id=123458,
+        )
+        assert rollover_two is not None and rollover_two != rollover_one
+        assert await raw.fetchval(
+            """SELECT connection_revision FROM public.channel_telegram_webhook_claims
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        ) == 2
+        assert await raw.fetchval(
+            """SELECT connection_revision FROM public.channel_telegram_bot_owners
+               WHERE tenant_id = $1 AND connection_id = $2
+                 AND provider_bot_id = 123458""",
+            tenant_a, rollover_connection,
+        ) == 2
+        # A same-revision re-claim cannot replace the fresh in-flight lease.
+        assert await webhook_store.claim_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=2, provider_bot_id=123458,
+        ) is None
+        assert await webhook_store.complete_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=2, claim_token=rollover_two, verified=True,
+        ) is True
+        # Bot substitution on the rollover path must abort without touching
+        # the existing verified claim or the global owner row.
+        await raw.execute(
+            """UPDATE public.channel_connections
+               SET revision = 3
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        )
+        with pytest.raises(PermissionError, match="ownership verification denied"):
+            await webhook_store.claim_telegram_webhook_registration(
+                tenant_id=str(tenant_a), connection_id=rollover_connection,
+                expected_revision=3, provider_bot_id=999999,
+            )
+        assert await raw.fetchval(
+            """SELECT connection_revision FROM public.channel_telegram_webhook_claims
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        ) == 2
+        assert await raw.fetchval(
+            """SELECT provider_bot_id FROM public.channel_telegram_bot_owners
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        ) == 123458
+        # The same owner continues at the higher revision after the
+        # substitution denial.
+        rollover_three = await webhook_store.claim_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=3, provider_bot_id=123458,
+        )
+        assert rollover_three is not None
+        # An uncertain claim is quarantined: no rollover or replacement can
+        # bypass a failed mutation; only verified recovery unlocks it.
+        assert await webhook_store.complete_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=3, claim_token=rollover_three, verified=False,
+        ) is False
+        assert await webhook_store.claim_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=3, provider_bot_id=123458,
+        ) is None
+        await raw.execute(
+            """UPDATE public.channel_telegram_webhook_claims
+               SET claim_expires_at = clock_timestamp() - interval '1 second'
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        )
+        assert await webhook_store.verify_uncertain_telegram_webhook_claim(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=3, provider_bot_id=123458,
+        ) is True
+        await raw.execute(
+            """UPDATE public.channel_connections
+               SET revision = 4
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        )
+        rollover_four = await webhook_store.claim_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=4, provider_bot_id=123458,
+        )
+        assert rollover_four is not None
+        assert await webhook_store.complete_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=4, claim_token=rollover_four, verified=True,
+        ) is True
 
         # KWA-01C2: real SQL proves a signed Meta customer timestamp,
         # a closed 24h window, a later customer reset, immutable evidence,
