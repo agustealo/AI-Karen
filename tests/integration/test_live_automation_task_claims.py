@@ -773,6 +773,9 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
     other_tenant, other_user = uuid.uuid4(), uuid.uuid4()
     task_table_created = False
     cron_table_created = False
+    receipt_table_created = False
+    tenant_table_created = False
+    user_table_created = False
 
     class RegisteredAgentMetadata:
         """Isolate registry discovery; no model or task execution is simulated."""
@@ -820,6 +823,27 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
             """
         )
         task_table_created = True
+        # The existing disposable memory DB has no canonical account schema
+        # at this step. Refuse to mutate any pre-existing parent/receipt table.
+        for table in ("tenants", "auth_users", "automation_standalone_commitment_receipts"):
+            assert await connection.fetchval(
+                "SELECT to_regclass($1) IS NULL", f"public.{table}",
+            ), f"Refusing to modify pre-existing {table} fixture"
+        await connection.execute("CREATE TABLE public.tenants (id uuid PRIMARY KEY)")
+        tenant_table_created = True
+        await connection.execute("CREATE TABLE public.auth_users (user_id uuid PRIMARY KEY)")
+        user_table_created = True
+        await connection.execute(
+            "INSERT INTO public.tenants (id) VALUES ($1), ($2)", tenant_id, other_tenant,
+        )
+        await connection.execute(
+            "INSERT INTO public.auth_users (user_id) VALUES ($1), ($2)", owner_id, other_user,
+        )
+        await connection.execute(
+            (root / "20261202010000_80_automation_standalone_commitment_receipts.sql")
+            .read_text(encoding="utf-8")
+        )
+        receipt_table_created = True
         for migration_name in (
             "20261016010000_28_automation_task_fenced_claims.sql",
             "20261016020000_29_saved_task_completion_review.sql",
@@ -1054,7 +1078,67 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
         assert await connection.fetchval(
             "SELECT count(*) FROM public.automation_cron_jobs"
         ) == 2
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
+        ) == 2
+
+        # A failed task INSERT must roll back the receipt, not consume an
+        # identity forever. Keep the actual SQL failure and retry unchanged.
+        rollback_request = {**standalone, "commitment_id": str(uuid.uuid4()),
+                            "purpose": "Rollback standalone fixture"}
+        await connection.execute(
+            "ALTER TABLE public.automation_tasks ADD CONSTRAINT "
+            "reject_standalone_fixture CHECK (name <> 'Rollback standalone fixture')"
+        )
+        with pytest.raises(IntegrityError):
+            await service.create_chat_task_definition(**rollback_request)
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
+        ) == 2
+        await connection.execute(
+            "ALTER TABLE public.automation_tasks DROP CONSTRAINT reject_standalone_fixture"
+        )
+        recovered = await service.create_chat_task_definition(**rollback_request)
+        assert recovered["replayed"] is False
+
+        # Deletion and concurrent delayed retries must never resurrect a task.
+        await service.delete_task(saved["id"], user=owner)
+        delayed = await asyncio.gather(
+            service.create_chat_task_definition(**standalone),
+            service.create_chat_task_definition(**standalone),
+            return_exceptions=True,
+        )
+        assert all(
+            isinstance(result, ValueError)
+            and "no longer available" in str(result) for result in delayed
+        )
+        with pytest.raises(ValueError, match="conflicts with an existing definition"):
+            await service.create_chat_task_definition(
+                **{**standalone, "purpose": "Different objective under the same commitment"},
+            )
+        with pytest.raises(AutomationNotFoundError):
+            await service.get_task(saved["id"], user=owner)
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_tasks WHERE task_id = $1", saved["id"],
+        ) == 0
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
+        ) == 3
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_cron_jobs"
+        ) == 2
+        # The new receipt contains no task content and is erased with its owner.
+        await connection.execute("DELETE FROM public.auth_users WHERE user_id = $1", owner_id)
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
+        ) == 0
     finally:
+        if receipt_table_created:
+            await connection.execute("DROP TABLE public.automation_standalone_commitment_receipts")
+        if user_table_created:
+            await connection.execute("DROP TABLE public.auth_users")
+        if tenant_table_created:
+            await connection.execute("DROP TABLE public.tenants")
         if cron_table_created:
             await connection.execute("DROP TABLE IF EXISTS public.automation_cron_jobs")
         if task_table_created:

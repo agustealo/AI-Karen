@@ -935,13 +935,16 @@ class SqlAutomationRepository:
         tenant_id: str,
         created_by: str,
         task_record: Dict[str, Any],
+        allow_insert: bool = True,
     ) -> tuple[Dict[str, Any], bool]:
-        """Share the transaction-local insert/readback fence across task commitments."""
-        task_result = await session.execute(
-            text(_TASK_INSERT_SQL + " ON CONFLICT DO NOTHING RETURNING *"),
-            _task_insert_values(tenant_id, created_by, task_record),
-        )
-        raw_task = task_result.mappings().one_or_none()
+        """Share definition validation; consumed commitments are read-only."""
+        raw_task = None
+        if allow_insert:
+            task_result = await session.execute(
+                text(_TASK_INSERT_SQL + " ON CONFLICT DO NOTHING RETURNING *"),
+                _task_insert_values(tenant_id, created_by, task_record),
+            )
+            raw_task = task_result.mappings().one_or_none()
         task_inserted = raw_task is not None
         if raw_task is None:
             raw_task = (
@@ -960,6 +963,8 @@ class SqlAutomationRepository:
                 )
             ).mappings().one_or_none()
         if raw_task is None:
+            if not allow_insert:
+                raise ValueError("Consumed task commitment is no longer available")
             raise ValueError("Task commitment ID has conflicting ownership")
         task = _task_row(raw_task)
         for key in (
@@ -985,13 +990,43 @@ class SqlAutomationRepository:
         created_by: str,
         task_record: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Persist an already-authorized definition without scheduling or execution."""
+        """Persist a standalone definition and its consumed identity atomically."""
+        digest = hashlib.sha256(json.dumps(
+            task_record, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")).hexdigest()
+        params = {
+            "task_id": task_record["id"], "tenant_id": tenant_id,
+            "created_by": created_by, "definition_digest": digest,
+        }
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            # The unique receipt serializes concurrent attempts. On conflict,
+            # only read the existing owned task; never recreate a deleted row.
+            marker = await session.execute(text("""
+                INSERT INTO public.automation_standalone_commitment_receipts
+                    (task_id, tenant_id, created_by, definition_digest)
+                VALUES (:task_id, CAST(:tenant_id AS uuid),
+                        CAST(:created_by AS uuid), :definition_digest)
+                ON CONFLICT DO NOTHING RETURNING task_id
+            """), params)
+            fresh = marker.scalar_one_or_none() is not None
+            if not fresh:
+                existing = await session.execute(text("""
+                    SELECT definition_digest
+                    FROM public.automation_standalone_commitment_receipts
+                    WHERE task_id = :task_id
+                      AND tenant_id = CAST(:tenant_id AS uuid)
+                      AND created_by = CAST(:created_by AS uuid)
+                """), {key: params[key] for key in ("task_id", "tenant_id", "created_by")})
+                if existing.scalar_one_or_none() != digest:
+                    raise ValueError("Task commitment ID conflicts with an existing definition")
             task, inserted = await self._insert_or_replay_task(
                 session, tenant_id=tenant_id, created_by=created_by,
-                task_record=task_record,
+                task_record=task_record, allow_insert=fresh,
             )
-            receipt = {"task": task, "replayed": not inserted}
+            if fresh and not inserted:
+                # Never adopt a row without its original atomic commitment.
+                raise ValueError("Task commitment ID already exists without a receipt")
+            receipt = {"task": task, "replayed": not fresh}
         # The caller observes a receipt only after the transaction exits.
         return receipt
 
