@@ -833,6 +833,114 @@ class ChannelHostServices:
             "bot_ownership_released": False, "live_connected": False,
         }
 
+    async def unlink_telegram_bot(
+        self, *, tenant_id: str, connection_id: str, user_id: str,
+        session_id: str, authorized_plan: AuthorizedExecutionPlan,
+        expected_revision: int,
+    ) -> dict[str, bool]:
+        """Governed, separated bot unlink for one disabled connection.
+
+        Unlink is deliberately distinct from deactivation and from identity
+        binding revocation: it durably releases the global bot ownership row
+        and the registration claim of a DISABLED connection at exactly the
+        expected revision, freeing the numeric bot for re-enrollment (also
+        under a different bot). Rotation, resume and deactivation never
+        release durable ownership. The remote deleteWebhook is best-effort
+        advisory cleanup; the SQL release is the authoritative fact and is
+        never implied by a provider acknowledgement.
+        """
+        if not self._initialized or self._closed or self.activation is None:
+            raise PermissionError("Telegram unlink host unavailable")
+        if type(expected_revision) is not int or expected_revision < 1:
+            raise ValueError("Expected connection revision required")
+        connection = await self.repository.get_connection(
+            tenant_id=tenant_id, connection_id=connection_id,
+        )
+        if (
+            connection is None or connection.tenant_id != tenant_id
+            or connection.connection_id != connection_id
+            or connection.installation_id != "telegram-bot"
+            or connection.enabled or connection.revision != expected_revision
+        ):
+            raise PermissionError(
+                "Telegram bot unlink requires the exact disabled connection"
+            )
+        await self.activation._authorize(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id="telegram-bot",
+            action="channel.unlink", plan=authorized_plan,
+        )
+        adapter = self._installed.get("telegram-bot")
+        if (
+            adapter is None
+            or self.kernel.get_channel_activation_manifest("telegram-bot") is None
+            or not self.kernel.is_canonical_channel_adapter("telegram-bot", adapter)
+        ):
+            raise PermissionError("Canonical Telegram transport unavailable")
+        delete_webhook = getattr(adapter, "delete_webhook", None)
+        if not callable(delete_webhook):
+            raise PermissionError("Telegram unlink proof unavailable")
+        if await self.repository.inspect_durable_telegram_bot_owner(
+            tenant_id=tenant_id, connection_id=connection_id,
+        ) is None:
+            raise PermissionError("Telegram bot ownership is not bound")
+        resolver = self._resolvers.get("telegram-bot")
+        if resolver is None:
+            raise PermissionError("Canonical Telegram transport unavailable")
+        snapshot = await resolver.resolve_snapshot(
+            tenant_id=tenant_id,
+            credential_handle=connection.credential_handle,
+        )
+        credential_bundle = dict(snapshot.secrets)
+        if (
+            not isinstance(snapshot.version, str) or not snapshot.version
+            or not isinstance(credential_bundle, dict) or not credential_bundle
+        ):
+            raise PermissionError("Telegram credential generation unavailable")
+        # Advisory remote cleanup. Failure or uncertainty never blocks the
+        # durable release and never claims a provider-side confirmation.
+        provider_delete_webhook_acknowledged = False
+        try:
+            provider_delete_webhook_acknowledged = (
+                await delete_webhook(
+                    connection=connection, credential_bundle=credential_bundle,
+                )
+                is True
+            )
+        except Exception as exc:
+            logger.info(
+                "channel.telegram.unlink.delete_webhook_uncertain",
+                extra={
+                    "tenant_id": tenant_id, "connection_id": connection_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+        released = await self.repository.release_telegram_bot_ownership(
+            tenant_id=tenant_id, connection_id=connection_id,
+            expected_revision=expected_revision,
+        )
+        if released.get("bot_ownership_released") is not True:
+            raise RuntimeError("Telegram bot ownership release unverified")
+        logger.info(
+            "channel.telegram.bot_unlinked",
+            extra={
+                "tenant_id": tenant_id, "connection_id": connection_id,
+                "revision": expected_revision, "user_id": user_id,
+                "policy_decision_id": authorized_plan.policy_decision_id,
+                "provider_delete_webhook_acknowledged": (
+                    provider_delete_webhook_acknowledged
+                ),
+            },
+        )
+        return {
+            "bot_ownership_released": True,
+            "claim_released": released.get("claim_released") is True,
+            "provider_delete_webhook_acknowledged": (
+                provider_delete_webhook_acknowledged
+            ),
+            "live_connected": False,
+        }
+
     async def inspect_telegram_registration_evidence(
         self, *, tenant_id: str, connection_id: str, user_id: str,
         session_id: str, authorized_plan: AuthorizedExecutionPlan,

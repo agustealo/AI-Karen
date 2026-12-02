@@ -126,8 +126,8 @@ class ChannelActivationService:
         """
         if action not in {
             "channel.send", "channel.recover", "channel.provision",
-            "channel.activate", "channel.deactivate", "channel.consent",
-            "channel.link",
+            "channel.activate", "channel.deactivate", "channel.unlink",
+            "channel.consent", "channel.link",
             "channel.inspect", "channel.webhook.register",
             "channel.status_prune",
         }:

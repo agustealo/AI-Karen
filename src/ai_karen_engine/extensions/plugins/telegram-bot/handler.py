@@ -340,6 +340,39 @@ class MainExtension(ExtensionBase):
         except Exception:
             raise PermissionError("Telegram registration observation unavailable") from None
 
+    async def delete_webhook(
+        self, *, connection: ChannelConnection,
+        credential_bundle: Mapping[str, object] | None = None,
+    ) -> bool:
+        """Best-effort provider webhook deletion for the governed unlink path.
+
+        The connection is deliberately disabled during unlink, so no active
+        activation generation exists: the host injects a freshly resolved
+        bundle and this observation is never activation-fenced. A provider
+        acknowledgement is advisory cleanup evidence; the durable SQL
+        release remains the authoritative unlink fact. This can never
+        delete claims, ownership rows, identity bindings or credentials.
+        """
+        webhook_secret, token = self._validate_bundle(credential_bundle)
+        try:
+            response = await self._http_client.post(
+                f"{_TELEGRAM_API_BASE}/bot{token}/deleteWebhook",
+                json={"drop_pending_updates": False},
+            )
+            if response.status_code != 200:
+                raise ValueError("Telegram refused webhook deletion")
+            accepted = response.json()
+            if (
+                not isinstance(accepted, dict)
+                or accepted.get("ok") is not True
+                or accepted.get("result") is not True
+            ):
+                raise ValueError("Telegram did not confirm webhook deletion")
+            return True
+        except Exception:
+            # Httpx errors may contain the bot token in their native URL.
+            raise PermissionError("Telegram webhook deletion unavailable") from None
+
     async def identify_bot(
         self, *, connection: ChannelConnection,
         credential_bundle: Mapping[str, object] | None = None,

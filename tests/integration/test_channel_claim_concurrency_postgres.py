@@ -809,6 +809,57 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
             tenant_id=str(tenant_b), connection_id=rollover_connection,
         ) is None
 
+        # B4: governed unlink is separated from deactivation and resume. It
+        # requires the exact DISABLED revision, releases the durable owner
+        # row and the claim atomically, frees the global bot id, and a
+        # fresh enrollment with a different bot is possible afterwards.
+        with pytest.raises(PermissionError, match="exact disabled"):
+            await webhook_store.release_telegram_bot_ownership(
+                tenant_id=str(tenant_a), connection_id=rollover_connection,
+                expected_revision=4,
+            )
+        assert await webhook_store.set_connection_enabled(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=4, enabled=False,
+        ) is not None
+        assert await webhook_store.release_telegram_bot_ownership(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=5,
+        ) == {
+            "bot_ownership_released": True, "claim_released": True,
+        }
+        assert await webhook_store.inspect_durable_telegram_bot_owner(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+        ) is None
+        assert await raw.fetchval(
+            """SELECT COUNT(*) FROM public.channel_telegram_webhook_claims
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        ) == 0
+        # A second unlink of an unbound connection stays gated by the
+        # owner-presence contract of the host; the SQL release itself is
+        # honestly idempotent.
+        assert await webhook_store.release_telegram_bot_ownership(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=5,
+        ) == {
+            "bot_ownership_released": False, "claim_released": False,
+        }
+        # Re-enrollment with a different bot after unlink.
+        assert await webhook_store.set_connection_enabled(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=5, enabled=True,
+        ) is not None
+        reenroll_token = await webhook_store.claim_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=6, provider_bot_id=555555,
+            credential_snapshot_version="reenroll-generation-1",
+        )
+        assert reenroll_token is not None
+        assert await webhook_store.inspect_durable_telegram_bot_owner(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+        ) == 555555
+
         # KWA-01C2: real SQL proves a signed Meta customer timestamp,
         # a closed 24h window, a later customer reset, immutable evidence,
         # and denial of tenant/recipient substitution after a one-shot claim.

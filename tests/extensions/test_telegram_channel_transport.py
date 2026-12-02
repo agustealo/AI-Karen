@@ -1414,3 +1414,45 @@ async def test_recovery_revoked_generation_cannot_publish_provider_evidence(revo
     assert calls == (["identity"] if phase == "identity" else ["identity", "readback"])
     client.post.assert_not_awaited()
     assert (await adapter.health(connection=original))["running"] is (revoke == "restart")
+
+
+@pytest.mark.asyncio
+async def test_unlink_webhook_deletion_runs_without_active_activation():
+    """The governed unlink path deletes the remote webhook for a disabled
+    connection from a host-injected bundle, never dropping pending updates."""
+    _, adapter, _, client = load_transport()
+    client.post.return_value = httpx.Response(200, json={"ok": True, "result": True})
+    assert await adapter.delete_webhook(
+        connection=connection(enabled=False),
+        credential_bundle={"webhook_secret": SECRET, "bot_token": TOKEN},
+    ) is True
+    assert client.post.await_args.args[0].endswith("/deleteWebhook")
+    assert client.post.await_args.kwargs["json"] == {"drop_pending_updates": False}
+
+
+@pytest.mark.asyncio
+async def test_unlink_webhook_deletion_rejects_invalid_or_missing_bundle():
+    _, adapter, _, client = load_transport()
+    with pytest.raises(PermissionError, match="bundle is unavailable"):
+        await adapter.delete_webhook(connection=connection(enabled=False))
+    with pytest.raises(PermissionError, match="credentials are incomplete"):
+        await adapter.delete_webhook(
+            connection=connection(enabled=False),
+            credential_bundle={"webhook_secret": "nope", "bot_token": "nope"},
+        )
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    httpx.Response(200, json={"ok": True, "result": False}),
+    httpx.Response(400, json={"ok": False, "description": "bad request"}),
+])
+async def test_unlink_webhook_deletion_is_uncertain_without_provider_proof(response):
+    _, adapter, _, client = load_transport()
+    client.post.return_value = response
+    with pytest.raises(PermissionError, match="deletion unavailable"):
+        await adapter.delete_webhook(
+            connection=connection(enabled=False),
+            credential_bundle={"webhook_secret": SECRET, "bot_token": TOKEN},
+        )

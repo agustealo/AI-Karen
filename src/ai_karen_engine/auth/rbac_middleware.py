@@ -159,6 +159,7 @@ class Permission(str, Enum):
     CHANNEL_PROVISION = "channel.provision"
     CHANNEL_ACTIVATE = "channel.activate"
     CHANNEL_DEACTIVATE = "channel.deactivate"
+    CHANNEL_UNLINK = "channel.unlink"
     CHANNEL_RECOVER = "channel.recover"
     CHANNEL_SEND = "channel.send"
     CHANNEL_INSPECT = "channel.inspect"

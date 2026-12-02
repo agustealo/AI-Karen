@@ -830,6 +830,80 @@ async def register_telegram_webhook(
         raise HTTPException(503, "Telegram webhook registration unverified") from None
 
 
+class TelegramBotUnlinkRequest(BaseModel):
+    """No URL, secret, provider selection or binding target enters from HTTP."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: StrictInt = Field(ge=1)
+
+
+class TelegramBotUnlinkResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bot_ownership_released: Literal[True]
+    claim_released: StrictBool
+    provider_delete_webhook_acknowledged: StrictBool
+    live_connected: Literal[False]
+
+
+@router.post(
+    "/operator/telegram/connections/{connection_id}/unlink",
+    response_model=TelegramBotUnlinkResult,
+)
+async def unlink_telegram_bot(
+    connection_id: UUID,
+    payload: TelegramBotUnlinkRequest,
+    request: Request,
+    user: UserData = Depends(get_current_user),
+) -> TelegramBotUnlinkResult:
+    """Release durable bot ownership and the claim of one disabled connection.
+
+    This is the separated governed unlink journey: it never runs on an
+    active connection, never revokes user identity bindings and never
+    erases credentials. A missing provider acknowledgement is reported
+    honestly and never blocks the durable release.
+    """
+    host, tenant_id, user_id = _host_and_actor(request, user)
+    try:
+        connection = await host.repository.get_connection(
+            tenant_id=tenant_id, connection_id=str(connection_id),
+        )
+        if (
+            connection is None
+            or connection.tenant_id != tenant_id
+            or connection.connection_id != str(connection_id)
+            or connection.installation_id != "telegram-bot"
+            or connection.enabled
+            or connection.revision != payload.expected_revision
+        ):
+            raise PermissionError("Telegram bot unlink connection unavailable")
+        session_id = str(uuid4())
+        plan = await host.activation.issue_action_plan(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id=connection.installation_id,
+            action="channel.unlink",
+        )
+        result = await host.unlink_telegram_bot(
+            tenant_id=tenant_id, connection_id=str(connection_id),
+            user_id=user_id, session_id=session_id,
+            authorized_plan=plan, expected_revision=payload.expected_revision,
+        )
+    except PermissionError:
+        raise HTTPException(403, "Telegram bot unlink denied") from None
+    except Exception as exc:
+        logger.error(
+            "channel.telegram.unlink_unavailable",
+            extra={"error_type": type(exc).__name__},
+        )
+        raise HTTPException(503, "Telegram bot unlink unavailable") from None
+    try:
+        return TelegramBotUnlinkResult.model_validate(result)
+    except ValidationError:
+        logger.error("channel.telegram.unlink_result_invalid")
+        raise HTTPException(503, "Telegram bot unlink unverified") from None
+
+
 class TelegramInboxRecoveryRequest(BaseModel):
     """Only a strict revision and bounded batch are accepted from HTTP."""
 

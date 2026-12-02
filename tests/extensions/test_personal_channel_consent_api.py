@@ -2047,3 +2047,57 @@ async def test_telegram_inbox_recovery_refuses_fabricated_schedule_count(count):
 def test_telegram_inbox_recovery_request_rejects_invalid_scope(invalid):
     with pytest.raises(ValidationError):
         api.TelegramInboxRecoveryRequest.model_validate(invalid)
+
+
+@pytest.mark.asyncio
+async def test_telegram_unlink_api_mints_unlink_plan_and_reports_honest_flags():
+    host, request = host_context()
+    host.repository.get_connection = AsyncMock(return_value=ChannelConnection(
+        connection_id=CONNECTION, tenant_id=TENANT,
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=3, enabled=False,
+    ))
+    host.unlink_telegram_bot = AsyncMock(return_value={
+        "bot_ownership_released": True, "claim_released": True,
+        "provider_delete_webhook_acknowledged": False, "live_connected": False,
+    })
+    result = await api.unlink_telegram_bot(
+        connection_id=api.UUID(CONNECTION),
+        payload=api.TelegramBotUnlinkRequest(expected_revision=3),
+        request=request, user=actor(roles=["admin"]),
+    )
+    assert result.bot_ownership_released is True
+    assert result.claim_released is True
+    assert result.provider_delete_webhook_acknowledged is False
+    assert result.live_connected is False
+    issued = host.activation.issue_action_plan.await_args.kwargs
+    assert issued["action"] == "channel.unlink"
+    assert issued["tenant_id"] == TENANT
+    assert issued["user_id"] == USER
+    call = host.unlink_telegram_bot.await_args.kwargs
+    assert call["expected_revision"] == 3
+    assert call["authorized_plan"] == "trusted-plan"
+    assert call["session_id"] == issued["session_id"]
+    assert "vault://" not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_telegram_unlink_api_denies_active_or_stale_connection_before_policy():
+    host, request = host_context()
+    host.repository.get_connection = AsyncMock(return_value=ChannelConnection(
+        connection_id=CONNECTION, tenant_id=TENANT,
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=2, enabled=True,
+    ))
+    host.unlink_telegram_bot = AsyncMock()
+    with pytest.raises(HTTPException) as exc:
+        await api.unlink_telegram_bot(
+            connection_id=api.UUID(CONNECTION),
+            payload=api.TelegramBotUnlinkRequest(expected_revision=2),
+            request=request, user=actor(roles=["admin"]),
+        )
+    assert exc.value.status_code == 403
+    host.activation.issue_action_plan.assert_not_awaited()
+    host.unlink_telegram_bot.assert_not_awaited()

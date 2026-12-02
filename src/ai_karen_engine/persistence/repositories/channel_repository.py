@@ -1753,6 +1753,60 @@ class SqlChannelRepository:
             })).scalar_one_or_none()
         return recovered is not None
 
+    async def release_telegram_bot_ownership(
+        self, *, tenant_id: str, connection_id: str, expected_revision: int,
+    ) -> dict[str, bool]:
+        """Governed durable release of one bot binding and its claim row.
+
+        Only a disabled connection at exactly the expected revision may be
+        unlinked. Both durable rows are removed in one transaction; identity
+        bindings, credentials and connections are never touched here. This
+        SQL release is authoritative; remote webhook cleanup is a separate
+        best-effort provider observation and is never proof of release.
+        """
+        tenant_id = _tenant_uuid(tenant_id)
+        if (
+            not isinstance(connection_id, str) or not connection_id
+            or type(expected_revision) is not int or expected_revision < 1
+        ):
+            raise ValueError("Invalid Telegram bot unlink scope")
+        async with async_transaction_scope(tenant_id) as session:
+            gated = (await session.execute(text("""
+                SELECT true
+                FROM public.channel_connections c
+                WHERE c.tenant_id = CAST(:tenant AS uuid)
+                  AND c.connection_id = :connection
+                  AND c.installation_id = 'telegram-bot'
+                  AND c.enabled = false
+                  AND c.revision = :revision
+                FOR UPDATE OF c
+            """), {"tenant": tenant_id, "connection": connection_id,
+                   "revision": expected_revision}
+            )).scalar_one_or_none()
+            if gated is not True:
+                raise PermissionError(
+                    "Telegram bot unlink requires the exact disabled "
+                    "connection revision"
+                )
+            owner_deleted = (await session.execute(text("""
+                DELETE FROM public.channel_telegram_bot_owners o
+                WHERE o.tenant_id = CAST(:tenant AS uuid)
+                  AND o.connection_id = :connection
+                RETURNING o.provider_bot_id
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).scalar_one_or_none()
+            claim_deleted = (await session.execute(text("""
+                DELETE FROM public.channel_telegram_webhook_claims w
+                WHERE w.tenant_id = CAST(:tenant AS uuid)
+                  AND w.connection_id = :connection
+                RETURNING w.connection_id
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).scalar_one_or_none()
+        return {
+            "bot_ownership_released": owner_deleted is not None,
+            "claim_released": claim_deleted is not None,
+        }
+
     async def inspect_telegram_readiness_evidence(
         self, *, tenant_id: str, connection_id: str,
     ) -> dict[str, object]:

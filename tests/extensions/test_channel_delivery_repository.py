@@ -1182,3 +1182,50 @@ async def test_telegram_uncertain_claim_recovery_rejects_invalid_provider_id(
             credential_snapshot_version="vault-generation-1",
         )
     assert not session.calls
+
+
+@pytest.mark.asyncio
+async def test_telegram_bot_release_is_gated_and_reports_honest_flags(monkeypatch):
+    session = FakeSession(
+        RowResult(scalar=True),          # disabled-connection gate
+        RowResult(scalar=123456),        # owner row deleted
+        RowResult(scalar="telegram-connect"),  # claim row deleted
+    )
+    install(monkeypatch, session)
+    released = await SqlChannelRepository().release_telegram_bot_ownership(
+        tenant_id=TENANT, connection_id="telegram-connect", expected_revision=2,
+    )
+    assert released == {
+        "bot_ownership_released": True, "claim_released": True,
+    }
+    assert len(session.calls) == 3
+    gate_sql, gate_params = session.calls[0]
+    assert "FOR UPDATE OF c" in gate_sql
+    assert "c.enabled = false" in gate_sql
+    assert "c.installation_id = 'telegram-bot'" in gate_sql
+    assert gate_params["revision"] == 2
+    assert "DELETE FROM public.channel_telegram_bot_owners" in session.calls[1][0]
+    assert "DELETE FROM public.channel_telegram_webhook_claims" in session.calls[2][0]
+
+
+@pytest.mark.asyncio
+async def test_telegram_bot_release_requires_exact_disabled_revision(monkeypatch):
+    session = FakeSession(RowResult(scalar=None))
+    install(monkeypatch, session)
+    with pytest.raises(PermissionError, match="exact disabled"):
+        await SqlChannelRepository().release_telegram_bot_ownership(
+            tenant_id=TENANT, connection_id="telegram-connect", expected_revision=2,
+        )
+    assert len(session.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connection_id,revision", [("", 2), (None, 2), ("conn", 0), ("conn", True)])
+async def test_telegram_bot_release_rejects_invalid_scope(monkeypatch, connection_id, revision):
+    session = FakeSession()
+    install(monkeypatch, session)
+    with pytest.raises(ValueError):
+        await SqlChannelRepository().release_telegram_bot_ownership(
+            tenant_id=TENANT, connection_id=connection_id, expected_revision=revision,
+        )
+    assert session.calls == []

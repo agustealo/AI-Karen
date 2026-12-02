@@ -2366,3 +2366,121 @@ async def test_telegram_inbox_recovery_rechecks_revision_after_backlog_discovery
     host.repository.list_recoverable_inbound.assert_awaited_once()
     host.worker.submit.assert_not_awaited()
     await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_telegram_bot_unlink_requires_disabled_exact_revision_and_policy():
+    from dataclasses import replace
+    from ai_karen_engine.extensions.channels.contracts import ChannelConnection
+
+    host, _, _, _, adapter = fake_components()
+    host.settings = replace(
+        host.settings, telegram_webhook_public_origin="https://hooks.example.org",
+    )
+    conn = ChannelConnection(
+        connection_id="telegram-connect",
+        tenant_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=3, enabled=False,
+    )
+    host.repository.get_connection = AsyncMock(return_value=conn)
+    host.repository.inspect_durable_telegram_bot_owner = AsyncMock(
+        return_value=123456,
+    )
+    host.repository.release_telegram_bot_ownership = AsyncMock(return_value={
+        "bot_ownership_released": True, "claim_released": True,
+    })
+    adapter.delete_webhook = AsyncMock(return_value=True)
+    await host.initialize()
+    host.activation._authorize = AsyncMock()
+    args = {
+        "tenant_id": conn.tenant_id, "connection_id": conn.connection_id,
+        "user_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        "session_id": "unlink-session",
+        "authorized_plan": SimpleNamespace(policy_decision_id="policy"),
+        "expected_revision": 3,
+    }
+    result = await host.unlink_telegram_bot(**args)
+    assert result == {
+        "bot_ownership_released": True, "claim_released": True,
+        "provider_delete_webhook_acknowledged": True, "live_connected": False,
+    }
+    assert host.activation._authorize.await_args.kwargs["action"] == "channel.unlink"
+    adapter.delete_webhook.assert_awaited_once_with(
+        connection=conn, credential_bundle=dict(VAULT_SNAPSHOT_SECRETS),
+    )
+    host.repository.release_telegram_bot_ownership.assert_awaited_once_with(
+        tenant_id=conn.tenant_id, connection_id=conn.connection_id,
+        expected_revision=3,
+    )
+    # An active connection, a foreign installation, and a stale revision
+    # are denied before any policy or provider call.
+    host.activation._authorize.reset_mock()
+    adapter.delete_webhook.reset_mock()
+    host.repository.get_connection = AsyncMock(return_value=conn.model_copy(update={"enabled": True}))
+    with pytest.raises(PermissionError, match="exact disabled connection"):
+        await host.unlink_telegram_bot(**args)
+    host.repository.get_connection = AsyncMock(return_value=conn.model_copy(update={"revision": 4}))
+    with pytest.raises(PermissionError, match="exact disabled connection"):
+        await host.unlink_telegram_bot(**args)
+    host.repository.get_connection = AsyncMock(return_value=conn.model_copy(update={"installation_id": "whatsapp-cloud"}))
+    with pytest.raises(PermissionError, match="exact disabled connection"):
+        await host.unlink_telegram_bot(**args)
+    host.activation._authorize.assert_not_awaited()
+    adapter.delete_webhook.assert_not_awaited()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_telegram_bot_unlink_denies_unbound_bot_and_uncertain_release():
+    from dataclasses import replace
+    from ai_karen_engine.extensions.channels.contracts import ChannelConnection
+
+    host, _, _, _, adapter = fake_components()
+    host.settings = replace(
+        host.settings, telegram_webhook_public_origin="https://hooks.example.org",
+    )
+    conn = ChannelConnection(
+        connection_id="telegram-connect",
+        tenant_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=3, enabled=False,
+    )
+    host.repository.get_connection = AsyncMock(return_value=conn)
+    adapter.delete_webhook = AsyncMock()
+    host.repository.release_telegram_bot_ownership = AsyncMock()
+    await host.initialize()
+    host.activation._authorize = AsyncMock()
+    args = {
+        "tenant_id": conn.tenant_id, "connection_id": conn.connection_id,
+        "user_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        "session_id": "unlink-session",
+        "authorized_plan": SimpleNamespace(policy_decision_id="policy"),
+        "expected_revision": 3,
+    }
+    host.repository.inspect_durable_telegram_bot_owner = AsyncMock(return_value=None)
+    with pytest.raises(PermissionError, match="ownership is not bound"):
+        await host.unlink_telegram_bot(**args)
+    adapter.delete_webhook.assert_not_awaited()
+    host.repository.release_telegram_bot_ownership.assert_not_awaited()
+
+    # Provider deletion uncertainty is advisory: the durable release still
+    # proceeds and the result reports honest flags.
+    host.repository.inspect_durable_telegram_bot_owner = AsyncMock(return_value=123456)
+    adapter.delete_webhook = AsyncMock(side_effect=PermissionError("provider down"))
+    host.repository.release_telegram_bot_ownership = AsyncMock(return_value={
+        "bot_ownership_released": True, "claim_released": True,
+    })
+    result = await host.unlink_telegram_bot(**args)
+    assert result["provider_delete_webhook_acknowledged"] is False
+    assert result["bot_ownership_released"] is True
+
+    # A failed durable release can never report an unlink.
+    host.repository.release_telegram_bot_ownership = AsyncMock(return_value={
+        "bot_ownership_released": False, "claim_released": False,
+    })
+    with pytest.raises(RuntimeError, match="release unverified"):
+        await host.unlink_telegram_bot(**args)
+    await host.shutdown()
