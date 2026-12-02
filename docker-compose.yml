@@ -55,14 +55,16 @@ services:
   # ──────────────────────────────────────────────────────────────────────
   searxng:
     container_name: ai-karen-searxng
-    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
+    image: ${SEARXNG_IMAGE:-searxng/searxng@sha256:4b11b50bcc66a0967be484e1b6a00959384388f50840c8ccdb215945b2cea7dd}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${SEARXNG_PORT:-8088}:8080"
     volumes:
       - ./docker/searxng:/etc/searxng:ro
     environment:
-      - SEARXNG_BASE_URL=http://localhost:8088/
+      - SEARXNG_BASE_URL=http://localhost:${SEARXNG_PORT:-8088}/
+      - SEARXNG_CONTACT_URL=${SEARXNG_CONTACT_URL:-}
+      - SEARXNG_SECRET=${SEARXNG_SECRET:?Configure SEARXNG_SECRET}
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/healthz || exit 1"]
       interval: 10s

@@ -1,4 +1,52 @@
-use_default_settings: true
+# Using governed configuration for better engine management
+# Refer to settings.governed.yml for detailed engine governance configuration
+use_default_settings:
+  engines:
+    remove:
+      - ahmia        # Dark web search - not suitable for consumer research
+      - torch        # Academic search - not needed for general consumer use
+      - yandex       # Russian search engine - privacy concerns
+      - bing         # Microsoft Bing - privacy concerns and potential blocking
+      - google       # Google Search - privacy concerns and potential blocking
+      - startpage    # Proxy for Google - still has privacy concerns
+      - duckduckgo   # Often blocked by CAPTCHA in automated environments
+      - qwant        # European search - limited English content
+      - yahoo        # Yahoo Search - declining relevance
+      - academic     # Academic papers - too specialized
+      - scholar      # Google Scholar - requires special handling
+      - patent       # Patent search - too specialized
+      - youtube      # Video search - better handled by dedicated video search
+      - soundcloud   # Audio search - too specialized
+
+general:
+  debug: false
+  instance_name: "Karen Local SearXNG"
+  contact_url: "${SEARXNG_CONTACT_URL:-}"
+  secret_key: "${SEARXNG_SECRET:-}"
+
+search:
+  safe_search: 1
+  autocomplete: ""
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: "0.0.0.0"
+  limiter: false
+  image_proxy: false
+  public_url: "${SEARXNG_BASE_URL:-http://localhost:8088/}"
+
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 6.0
+  pool_connections: 50
+  pool_maxsize: 10
+  enable_http2: true
+
+enabled_plugins:
+  - 'Hash plugin'
 general:
   debug: false
   instance_name: "Karen Local SearXNG"
