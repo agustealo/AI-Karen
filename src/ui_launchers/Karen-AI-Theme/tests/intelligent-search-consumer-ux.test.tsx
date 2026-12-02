@@ -2,6 +2,8 @@ import React from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 
+import { ResultsWorkspace } from '../src/plugin_repo/intelligent-search/components/ResultsWorkspace';
+import { MODE_CONFIG } from '../src/plugin_repo/intelligent-search/configs/modeConfig';
 import { ResultsPanel } from '../src/plugin_repo/intelligent-search/components/Panels';
 import type { IntelligentSearchResponse } from '../src/plugin_repo/intelligent-search/types';
 
@@ -117,5 +119,43 @@ describe('Intelligent Search human-first evidence presentation', () => {
     } finally {
       window.removeEventListener('karen:inject-message', handler);
     }
+  });
+});
+
+describe('Intelligent Search refresh and extraction presentation', () => {
+  it('keeps previous completed evidence visible during a failed refresh', () => {
+    render(<ResultsWorkspace modeConfig={MODE_CONFIG.general} state={{
+      query: 'new query', mode: 'general', options: {}, isLoading: false,
+      error: new Error('provider unavailable'), response: response(), isResultsStale: true,
+    }} />);
+    expect(screen.getByRole('alert').textContent).toContain('provider unavailable');
+    expect(screen.getAllByRole('article')).toHaveLength(2);
+  });
+
+  it('keeps previous completed evidence visible during a new request', () => {
+    render(<ResultsWorkspace modeConfig={MODE_CONFIG.general} state={{
+      query: 'new query', mode: 'general', options: {}, isLoading: true,
+      error: null, response: response(), isResultsStale: true,
+    }} />);
+    expect(screen.getByText(/Finding new sources/)).toBeTruthy();
+    expect(screen.getAllByRole('article')).toHaveLength(2);
+  });
+
+  it('shows the missing-query clarification instead of an empty-result error', () => {
+    render(<ResultsWorkspace modeConfig={MODE_CONFIG.stock_market} state={{
+      query: '', mode: 'stock_market', options: {}, isLoading: false, error: null,
+      response: { summary: '', status: 'needs_query', mode: 'stock_market', can_execute: false },
+    }} />);
+    expect(screen.getByRole('heading', { name: 'What should I search for?' })).toBeTruthy();
+    expect(screen.queryByText('No sources found')).toBeNull();
+  });
+
+  it('does not claim no answer when a grounded answer exists', () => {
+    const value = response();
+    value.summary = '';
+    value.runtimeAnswer = { text: 'Grounded answer', provider: 'local', model: 'test' };
+    render(<ResultsPanel response={value} />);
+    expect(screen.getByText('Sources supporting the answer above.')).toBeTruthy();
+    expect(screen.queryByText(/has not yet composed/)).toBeNull();
   });
 });
