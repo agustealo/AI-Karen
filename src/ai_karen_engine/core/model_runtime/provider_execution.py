@@ -9,6 +9,7 @@ never imports their implementations to execute a model request.
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import ipaddress
 import socket
@@ -27,6 +28,8 @@ from ai_karen_engine.core.model_runtime.runtime_engine import (
     Locality,
     RuntimeEngine,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ai_karen_engine.core.expression.contracts import ExpressionTask
@@ -647,14 +650,38 @@ async def _post_chat_completions(
     headers = _provider_headers(endpoint, personal_key, accept="application/json")
     total_seconds = endpoint.timeout_seconds
     raw = bytearray()
+    started = time.perf_counter()
+    wire_started: float | None = None
+    phase = "pre_handoff"
+
+    def note_interruption(outcome: str) -> None:
+        # A cancelled wire operation is not proof of provider failure or
+        # internal compute preemption. Never emit request/response content,
+        # credentials, endpoint URLs or provider error strings here.
+        ended = time.perf_counter()
+        try:
+            logger.info(
+                "provider_json_transport_interrupted outcome=%s phase=%s "
+                "elapsed_ms=%.2f wire_elapsed_ms=%s",
+                outcome, phase, (ended - started) * 1000,
+                f"{(ended - wire_started) * 1000:.2f}"
+                if wire_started is not None else "unobserved",
+            )
+        except Exception:
+            # Diagnostics cannot replace the original cancellation or timeout.
+            pass
+
     try:
         async with asyncio.timeout(total_seconds):
             async with _provider_http_client(total_seconds) as client:
                 if observation is not None:
                     observation.handoff(base_url)
+                wire_started = time.perf_counter()
+                phase = "awaiting_response_headers"
                 async with client.stream(
                     "POST", f"{base_url}/chat/completions", json=payload, headers=headers,
                 ) as response:
+                    phase = "reading_response_body"
                     if observation is not None:
                         observation.response_status = response.status_code
                     if not 200 <= response.status_code < 300:
@@ -665,7 +692,13 @@ async def _post_chat_completions(
                         if len(raw) + len(chunk) > _MAX_COMPLETION_RESPONSE_BYTES:
                             raise ProviderExecutionError("provider_response_too_large")
                         raw.extend(chunk)
+                    phase = "closing_response"
+                phase = "closing_client"
+    except asyncio.CancelledError:
+        note_interruption("cancelled")
+        raise
     except TimeoutError:
+        note_interruption("provider_timeout")
         raise ProviderExecutionError("provider_deadline_exceeded") from None
     except httpx.HTTPError as exc:
         if observation is not None:
