@@ -991,6 +991,69 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
         assert await connection.fetchval(
             "SELECT count(*) FROM public.automation_cron_jobs"
         ) == 2
+
+        # The same PostgreSQL authority must support standalone chat tasks
+        # without manufacturing a schedule or a run. Race two retries.
+        standalone = dict(
+            user=owner,
+            purpose="Inspect available research tools",
+            primary_agent="research",
+            conversation_id=commitment["conversation_id"],
+            commitment_id=str(uuid.uuid4()),
+            acceptance_criteria="Report actual registered tools",
+        )
+        first, second = await asyncio.gather(
+            service.create_chat_task_definition(**standalone),
+            service.create_chat_task_definition(**standalone),
+        )
+        assert sorted([first["replayed"], second["replayed"]]) == [False, True]
+        saved = first["task"]
+        assert saved["id"] == second["task"]["id"]
+        assert saved["id"] != task["id"]
+        assert saved["status"] == "Pending"
+        assert saved["runCount"] == 0
+        assert saved["executionId"] is None
+        assert saved["created_by"] == str(owner_id)
+        assert saved["tenant_id"] == str(tenant_id)
+        assert saved["acceptanceCriteria"] == standalone["acceptance_criteria"]
+        assert (await service.get_task(saved["id"], user=owner))["id"] == saved["id"]
+        assert saved["id"] in {row["id"] for row in await service.list_tasks(user=owner)}
+
+        for foreign in (
+            UserData(user_id=str(other_user), tenant_id=str(tenant_id)),
+            UserData(user_id=str(owner_id), tenant_id=str(other_tenant)),
+        ):
+            with pytest.raises(AutomationNotFoundError):
+                await service.get_task(saved["id"], user=foreign)
+            assert saved["id"] not in {
+                row["id"] for row in await service.list_tasks(user=foreign)
+            }
+
+        with pytest.raises(ValueError, match="conflicts with an existing definition"):
+            await service.create_chat_task_definition(
+                **{**standalone, "purpose": "Different objective under the same commitment"},
+            )
+        with pytest.raises(AutomationNotFoundError):
+            await service.create_chat_task_definition(
+                **{**standalone, "primary_agent": "unregistered"},
+            )
+        from ai_karen_engine.services.automation.definitions import AutomationDefinitionError
+        with pytest.raises(AutomationDefinitionError):
+            await service.create_chat_task_definition(
+                **{**standalone, "commitment_id": ""},
+            )
+        # A new explicit commitment may intentionally save identical content.
+        distinct = await service.create_chat_task_definition(
+            **{**standalone, "commitment_id": str(uuid.uuid4())},
+        )
+        assert distinct["replayed"] is False
+        assert distinct["task"]["id"] != saved["id"]
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_tasks"
+        ) == 4
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_cron_jobs"
+        ) == 2
     finally:
         if cron_table_created:
             await connection.execute("DROP TABLE IF EXISTS public.automation_cron_jobs")
