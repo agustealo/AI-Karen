@@ -9,7 +9,7 @@ import logging
 from typing import Literal, TypeVar
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, field_validator, model_validator
 
 from ai_karen_engine.auth.models import UserData
@@ -408,9 +408,106 @@ async def inspect_telegram_webhook(
     )
 
 
+class TelegramReadinessEvidenceResponse(BaseModel):
+    """Durable orthogonal readiness facts; never a live provider attestation.
+
+    Every field carries its own evidence basis. `connected` requires durable
+    provider-verified bot ownership AND verified ingress registration on the
+    exact enabled connection revision; no projection shortcut may assert it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    host_enabled: StrictBool
+    installation_available: StrictBool
+    connection_enabled: StrictBool
+    connection_revision: StrictInt = Field(ge=1)
+    credential_reference_recorded: StrictBool
+    bot_ownership_recorded: StrictBool
+    registration_claim_state: Literal["absent", "in_flight", "uncertain", "verified"]
+    registration_claim_revision_matches: StrictBool
+    registration_claim_expired: StrictBool
+    ingress_mode: Literal["none", "webhook", "polling"]
+    linked_identity_count: StrictInt = Field(ge=0)
+    round_trip_observed: StrictBool
+    round_trip_evidence: dict[str, object]
+    connected: StrictBool
+    evidence_basis: Literal["host_persisted_lineage_only"]
+    provider_live_verified: Literal[False]
+
+    @model_validator(mode="after")
+    def require_evidence_for_connected_claim(self) -> "TelegramReadinessEvidenceResponse":
+        # Fail closed on any connected claim without the full host runtime,
+        # provider and ingress evidence chain on the exact enabled revision.
+        if self.connected and not (
+            self.host_enabled
+            and self.installation_available
+            and self.connection_enabled
+            and self.bot_ownership_recorded
+            and self.registration_claim_state == "verified"
+            and self.registration_claim_revision_matches
+            and not self.registration_claim_expired
+            and self.ingress_mode != "none"
+        ):
+            raise ValueError("Connected readiness requires verified provider and ingress evidence")
+        if self.ingress_mode == "polling":
+            # The canonical polling owner is not implemented; a polling mode
+            # claim without implementation would be fiction.
+            raise ValueError("Polling ingress evidence is not available")
+        if self.round_trip_observed and not (
+            isinstance(self.round_trip_evidence, dict)
+            and self.round_trip_evidence.get("correlation_id")
+            and self.round_trip_evidence.get("inbound_status") == "completed"
+        ):
+            raise ValueError("Round-trip evidence requires a completed durable lineage")
+        return self
+
+
+@router.get(
+    "/connections/{connection_id}/telegram-readiness",
+    response_model=TelegramReadinessEvidenceResponse,
+)
+async def inspect_telegram_readiness(
+    connection_id: UUID,
+    request: Request,
+    response: Response,
+    user: UserData = Depends(get_current_user),
+) -> TelegramReadinessEvidenceResponse:
+    """Durable orthogonal readiness for the operator enrollment journey.
+
+    Host-persisted facts only; explicit operator actions (activation,
+    registration, verification) own every provider mutation or live read.
+    Missing, foreign, disabled-host or non-Telegram connections share one
+    denied response to avoid resource enumeration.
+    """
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    host, tenant_id, user_id = _host_and_actor(request, user)
+    try:
+        session_id = str(uuid4())
+        plan = await host.activation.issue_action_plan(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id="telegram-bot", action="channel.inspect",
+        )
+        projection = await host.inspect_telegram_readiness(
+            tenant_id=tenant_id, connection_id=str(connection_id),
+            user_id=user_id, session_id=session_id, authorized_plan=plan,
+        )
+    except PermissionError:
+        raise HTTPException(403, "Telegram readiness inspection denied") from None
+    except Exception as exc:
+        logger.error(
+            "channel.telegram_readiness.inspection_unavailable",
+            extra={"error_type": type(exc).__name__},
+        )
+        raise HTTPException(503, "Telegram readiness inspection unavailable") from None
+    return _validate_personal_status_projection(
+        TelegramReadinessEvidenceResponse, projection,
+    )
+
+
 class TelegramProvisionRequest(BaseModel):
     """Operator supplies Vault reference only; never a raw Telegram bot token."""
-
     model_config = ConfigDict(extra="forbid")
 
     provider_account_id: str = Field(min_length=1, max_length=256)

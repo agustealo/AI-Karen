@@ -1657,6 +1657,115 @@ class SqlChannelRepository:
             })).scalar_one_or_none()
         return recovered is not None
 
+    async def inspect_telegram_readiness_evidence(
+        self, *, tenant_id: str, connection_id: str,
+    ) -> dict[str, object]:
+        """Read redacted durable readiness evidence under one tenant-RLS scope.
+
+        Projects only host-persisted facts: connection lifecycle row, current
+        registration claim state, durable bot ownership existence, active
+        identity link count and the latest completed inbox-to-outbox lineage.
+        No provider call, claim token, secret reference value, bot numeric ID
+        or provider URL enters the result. Missing rows are absent evidence,
+        not failure; a foreign connection is indistinguishable from a missing
+        one under RLS.
+        """
+        tenant_id = _tenant_uuid(tenant_id)
+        if not isinstance(connection_id, str) or not connection_id:
+            raise ValueError("Invalid Telegram readiness inspection scope")
+        async with async_transaction_scope(tenant_id) as session:
+            connection = (await session.execute(text("""
+                SELECT c.revision, c.enabled, c.credential_handle
+                FROM public.channel_connections c
+                WHERE c.tenant_id = CAST(:tenant AS uuid)
+                  AND c.connection_id = :connection
+                  AND c.installation_id = 'telegram-bot'
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).mappings().one_or_none()
+            if connection is None:
+                return {"connection_present": False}
+            claim = (await session.execute(text("""
+                SELECT w.state,
+                       w.connection_revision = c.revision AS revision_matches,
+                       w.claim_expires_at <= clock_timestamp() AS expired
+                FROM public.channel_telegram_webhook_claims w
+                JOIN public.channel_connections c
+                  ON c.tenant_id = w.tenant_id
+                 AND c.connection_id = w.connection_id
+                WHERE w.tenant_id = CAST(:tenant AS uuid)
+                  AND w.connection_id = :connection
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).mappings().one_or_none()
+            if claim is not None and claim["state"] not in (
+                "in_flight", "uncertain", "verified",
+            ):
+                raise ValueError("Invalid stored Telegram registration claim state")
+            ownership = (await session.execute(text("""
+                SELECT true
+                FROM public.channel_telegram_bot_owners o
+                WHERE o.tenant_id = CAST(:tenant AS uuid)
+                  AND o.connection_id = :connection
+                  AND o.connection_revision = (
+                      SELECT c.revision FROM public.channel_connections c
+                      WHERE c.tenant_id = CAST(:tenant AS uuid)
+                        AND c.connection_id = :connection
+                  )
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).scalar_one_or_none()
+            linked = (await session.execute(text("""
+                SELECT count(*) FROM public.channel_identity_bindings b
+                WHERE b.tenant_id = CAST(:tenant AS uuid)
+                  AND b.connection_id = :connection
+                  AND b.revoked_at IS NULL
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).scalar_one()
+            round_trip = (await session.execute(text("""
+                SELECT i.correlation_id, i.status AS inbox_status,
+                       o.status AS outbound_status,
+                       (o.provider_message_id IS NOT NULL
+                        OR o.provider_receipt_id IS NOT NULL) AS provider_receipt,
+                       i.updated_at AS inbound_at,
+                       o.updated_at AS outbound_at
+                FROM public.channel_inbox i
+                LEFT JOIN public.channel_outbox o
+                  ON o.tenant_id = i.tenant_id
+                 AND o.connection_id = i.connection_id
+                 AND o.inbox_id = i.inbox_id
+                 AND o.status IN ('sent', 'delivered', 'read', 'failed', 'unknown')
+                WHERE i.tenant_id = CAST(:tenant AS uuid)
+                  AND i.connection_id = :connection
+                  AND i.status = 'completed'
+                ORDER BY i.updated_at DESC
+                LIMIT 1
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).mappings().one_or_none()
+        evidence: dict[str, object] = {
+            "connection_present": True,
+            "connection_revision": int(connection["revision"]),
+            "connection_enabled": connection["enabled"] is True,
+            "credential_reference_recorded": bool(connection["credential_handle"]),
+            "registration_claim_state": (
+                claim["state"] if claim is not None else "absent"
+            ),
+            "registration_claim_revision_matches": (
+                claim["revision_matches"] is True if claim is not None else False
+            ),
+            "registration_claim_expired": (
+                claim["expired"] is True if claim is not None else False
+            ),
+            "bot_ownership_recorded": ownership is True,
+            "linked_identity_count": int(linked),
+            "round_trip_observed": round_trip is not None,
+        }
+        if round_trip is not None:
+            evidence["round_trip_correlation_id"] = str(round_trip["correlation_id"])
+            evidence["round_trip_inbound_status"] = round_trip["inbox_status"]
+            evidence["round_trip_outbound_status"] = round_trip["outbound_status"]
+            evidence["round_trip_provider_receipt"] = (
+                round_trip["provider_receipt"] is True
+            )
+        return evidence
+
     async def set_connection_enabled(
         self, *, tenant_id: str, connection_id: str,
         expected_revision: int, enabled: bool,

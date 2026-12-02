@@ -28,6 +28,7 @@ from ai_karen_engine.services.channels.activation import ChannelActivationConfli
 from ai_karen_engine.services.channels.credentials import ChannelVaultSecretResolver
 from ai_karen_engine.services.channels.ingress import ChannelIngressService
 from ai_karen_engine.services.channels.linking import ChannelLinkService, IssuedChannelLink
+from ai_karen_engine.services.channels.readiness import TelegramReadinessService
 from ai_karen_engine.services.channels.execution import ChannelExecutionService
 from ai_karen_engine.services.channels.delivery import ChannelDeliveryService
 from ai_karen_engine.services.channels.worker import ChannelInboxWorker
@@ -65,6 +66,7 @@ class ChannelHostServices:
         self.ingress: ChannelIngressService | None = None
         self.activation: ChannelActivationService | None = None
         self.linking: ChannelLinkService | None = None
+        self.readiness: TelegramReadinessService | None = None
         self.execution: ChannelExecutionService | None = None
         self.delivery: ChannelDeliveryService | None = None
         self.worker: ChannelInboxWorker | None = None
@@ -110,6 +112,10 @@ class ChannelHostServices:
             )
             self.linking = ChannelLinkService(
                 kernel=self.kernel, repository=self.repository,
+            )
+            self.readiness = TelegramReadinessService(
+                settings=self.settings, kernel=self.kernel,
+                repository=self.repository,
             )
             # A worker is permitted only after the canonical ChatRuntime has
             # been attached. It starts empty; webhook admission supplies only
@@ -865,6 +871,40 @@ class ChannelHostServices:
         ):
             raise PermissionError("Channel inspection returned invalid evidence")
         return dict(result)
+
+    async def inspect_telegram_readiness(
+        self, *, tenant_id: str, connection_id: str, user_id: str,
+        session_id: str, authorized_plan: AuthorizedExecutionPlan,
+    ) -> dict[str, object]:
+        """Authorized, durable readiness projection for one Telegram connection.
+
+        Composes host-persisted lineage only; performs no provider request and
+        can never assert a live connected status by itself. A missing, foreign,
+        disabled-host or non-Telegram connection is denied without enumeration
+        differences.
+        """
+        if (
+            not self._initialized or self._closed
+            or self.readiness is None or self.activation is None
+        ):
+            raise PermissionError("Channel readiness host is unavailable")
+        connection = await self.repository.get_connection(
+            tenant_id=tenant_id, connection_id=connection_id,
+        )
+        if (
+            connection is None or connection.tenant_id != tenant_id
+            or connection.connection_id != connection_id
+            or connection.installation_id != "telegram-bot"
+        ):
+            raise PermissionError("Telegram readiness connection unavailable")
+        await self.activation._authorize(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id=connection.installation_id,
+            action="channel.inspect", plan=authorized_plan,
+        )
+        return await self.readiness.project(
+            tenant_id=tenant_id, connection_id=connection_id,
+        )
 
     async def authorize_reference(
         self, *, tenant_id: str, user_id: str, installation_id: str,
