@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, renderHook } from '@testing-library/react';
 
 const { post } = vi.hoisted(() => ({ post: vi.fn() }));
 
@@ -6,6 +7,7 @@ vi.mock('@/lib/api', () => ({
   apiClient: { post, get: vi.fn() },
 }));
 
+import { useIntelligentSearch } from '../src/plugin_repo/intelligent-search/hooks/useIntelligentSearch';
 import { IntelligentSearchApi } from '../src/plugin_repo/intelligent-search/services/IntelligentSearchApi';
 
 const clarification = {
@@ -170,5 +172,56 @@ describe('Search workspace provenance and clarification', () => {
   it('rejects explicit capability denial without a reason', async () => {
     post.mockResolvedValue({ success: true, result: { status: 'permission_denied', can_execute: false, sources: [] } });
     await expect(IntelligentSearchApi.executeSearch({ query: 'topic' })).rejects.toThrow();
+  });
+});
+
+describe('Search request lifecycle', () => {
+  beforeEach(() => post.mockReset());
+  afterEach(cleanup);
+
+  it('uses observed result mode and cancels without losing prior evidence or the draft', async () => {
+    const { result } = renderHook(() => useIntelligentSearch());
+    act(() => result.current.setQuery('release notes'));
+    post.mockResolvedValueOnce({ success: true, result: {
+      summary: 'Prior evidence', mode: 'deep_research', status: 'ok',
+      sources: [{ id: 'old', title: 'Source', url: 'https://example.org/old', snippet: 'Old evidence' }],
+    } });
+    await act(async () => { await result.current.executeSearch(); });
+    expect(result.current.resultModeConfig.label).toBe('Deep Research');
+    act(() => result.current.setQuery('new research'));
+    let finish!: (value: unknown) => void;
+    post.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    let running!: Promise<void>;
+    act(() => { running = result.current.executeSearch(); });
+    const signal = post.mock.calls.at(-1)?.[2]?.signal as AbortSignal;
+    expect(result.current.state.isLoading).toBe(true);
+    act(() => result.current.cancelSearch());
+    expect(signal.aborted).toBe(true);
+    expect(result.current.state.query).toBe('new research');
+    expect(result.current.state.response?.summary).toBe('Prior evidence');
+    expect(result.current.state.isResultsStale).toBe(true);
+    await act(async () => {
+      finish({ success: true, result: { summary: 'Late response', sources: [] } });
+      await running;
+    });
+    expect(result.current.state.response?.summary).toBe('Prior evidence');
+  });
+
+  it('does not issue two requests when submit is triggered twice before render', async () => {
+    const { result } = renderHook(() => useIntelligentSearch());
+    act(() => result.current.setQuery('topic'));
+    let finish!: (value: unknown) => void;
+    post.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    act(() => {
+      first = result.current.executeSearch();
+      second = result.current.executeSearch();
+    });
+    expect(post).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finish({ success: true, result: { summary: 'Evidence', sources: [] } });
+      await Promise.all([first, second]);
+    });
   });
 });
