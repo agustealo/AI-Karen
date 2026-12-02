@@ -49,6 +49,19 @@ def production_environment_declared() -> bool:
     )
 
 
+def local_only_mode_enabled() -> bool:
+    """Read the strict local-only deployment flag at the point of use.
+
+    Unset preserves configured provider policy. Explicit false values disable
+    only this additional restriction; malformed values retain the restriction
+    rather than silently permitting external execution.
+    """
+    value = os.getenv("KAREN_LOCAL_ONLY_MODE")
+    return value is not None and value.strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+
+
 class RuntimeEngine(str, Enum):
     """Primary runtime engine selection."""
 
@@ -817,6 +830,7 @@ def validate_runtime_settings_startup(settings: Optional[RuntimeSettings] = None
 __all__ = [
     "Environment",
     "production_environment_declared",
+    "local_only_mode_enabled",
     "RuntimeEngine",
     "LLMSettings",
     "ProviderFlags",
