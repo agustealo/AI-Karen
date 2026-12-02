@@ -16,7 +16,7 @@ export const MODE_CONFIG: Record<SearchModeId, ModeConfigItem> = {
   },
   general: {
     label: 'General Search',
-    description: 'Broad web search',
+    description: 'Broad web search with supporting sources',
     visibleControls: ['maxUrls', 'freshnessBias', 'allowedDomains', 'blockedDomains', 'crawlOptions'],
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
   },
@@ -29,19 +29,19 @@ export const MODE_CONFIG: Record<SearchModeId, ModeConfigItem> = {
   docs: {
     label: 'Docs',
     description: 'Technical docs and API guides',
-    visibleControls: ['product', 'version', 'officialOnly', 'docTypes'],
+    visibleControls: ['product', 'version', 'docTypes', 'maxUrls', 'allowedDomains', 'blockedDomains'],
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
   },
   deep_research: {
     label: 'Deep Research',
-    description: 'Multi-source synthesis and comparison',
-    visibleControls: ['maxSubqueries', 'maxHops', 'sourceDiversity', 'crawlOptions'],
+    description: 'Multi-source research with bounded search and crawling',
+    visibleControls: ['maxSubqueries', 'maxUrls', 'allowedDomains', 'blockedDomains', 'crawlOptions'],
     resultTabs: ['results', 'sources', 'extractedData', 'insights', 'diagnostics'],
   },
   structured_extract: {
     label: 'Structured Extract',
     description: 'Extract fields and structured results',
-    visibleControls: ['schema', 'instruction', 'targetFields', 'targetSelectors'],
+    visibleControls: ['schema', 'instruction', 'maxUrls', 'allowedDomains', 'blockedDomains'],
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
   },
   weather: {
