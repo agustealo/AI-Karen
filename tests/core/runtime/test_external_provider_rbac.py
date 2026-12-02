@@ -11,7 +11,11 @@ from __future__ import annotations
 import pytest
 
 from ai_karen_engine.auth.models import UserData
-from ai_karen_engine.core.expression.settings import ExpressionPolicyConfig
+from ai_karen_engine.core.expression.settings import (
+    ExpressionPolicyConfig,
+    ExpressionSettings,
+    requires_local_expression,
+)
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
 from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
 from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
@@ -120,3 +124,23 @@ def test_malformed_requirement_never_becomes_non_admin_grant(invalid_requirement
         require_admin_for_external=invalid_requirement,
     )
     assert _permitted(_context(), policies=policies) is False
+
+
+@pytest.mark.parametrize("external_opt_in", [False, None, 0, 1, "false", "true"])
+def test_expression_local_restriction_requires_literal_host_opt_in(external_opt_in) -> None:
+    settings = ExpressionSettings(
+        policies=ExpressionPolicyConfig(allow_external_engines=external_opt_in),
+    )
+    assert requires_local_expression(settings) is True
+    assert _permitted(_context(principal_roles=["admin"]), policies=settings.policies) is False
+
+
+def test_expression_local_restriction_uses_active_settings_without_granting_access() -> None:
+    settings = ExpressionSettings()
+    assert requires_local_expression(settings) is True
+    assert requires_local_expression(None) is True
+    assert requires_local_expression(object()) is True
+    settings.policies.allow_external_engines = True
+    assert requires_local_expression(settings) is False
+    assert _permitted(_context(), policies=settings.policies) is False
+    assert _permitted(_context(principal_roles=["admin"]), policies=settings.policies) is True

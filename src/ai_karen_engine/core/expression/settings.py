@@ -170,6 +170,18 @@ class ExpressionSettings:
             return cls()
 
 
+def requires_local_expression(settings: object) -> bool:
+    """Restrict expression to local execution unless host policy explicitly opts in.
+
+    This reads the active gateway settings, not a second configuration flag.
+    It is only a restriction: external inference still requires RuntimePolicy
+    authorization for the authenticated principal and original execution plan.
+    Missing or malformed policy values must never enable external inference.
+    """
+    policies = getattr(settings, "policies", None)
+    return getattr(policies, "allow_external_engines", None) is not True
+
+
 _expression_settings_instance: Optional[ExpressionSettings] = None
 
 

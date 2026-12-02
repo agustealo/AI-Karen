@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from ai_karen_engine.config.runtime import local_only_mode_enabled
+from ai_karen_engine.core.expression.settings import requires_local_expression
 from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.core.cortex.routing_intents import ATTACHED_DOCUMENT_INTENT
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
@@ -6827,7 +6827,7 @@ class ChatRuntime:
             local_only=(
                 ChatRuntime._attachment_restriction_required(request)
                 or decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY
-                or local_only_mode_enabled()
+                or requires_local_expression(getattr(gateway, "settings", None))
             ),
             authorize_private_evidence_attempt=authorize_private_evidence,
             reserve_additional_model_call=meter.consume_model_call,
