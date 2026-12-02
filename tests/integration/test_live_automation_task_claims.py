@@ -776,6 +776,8 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
     receipt_table_created = False
     tenant_table_created = False
     user_table_created = False
+    receipt_role_created = False
+    receipt_role = f"karen_ci_task_receipt_{uuid.uuid4().hex}"
 
     class RegisteredAgentMetadata:
         """Isolate registry discovery; no model or task execution is simulated."""
@@ -844,6 +846,15 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
             .read_text(encoding="utf-8")
         )
         receipt_table_created = True
+        # Use a real non-superuser role. Grant DML intentionally so missing
+        # UPDATE/DELETE policies, not merely table ACLs, must deny mutation.
+        await connection.execute(f"CREATE ROLE {receipt_role} NOLOGIN NOBYPASSRLS")
+        receipt_role_created = True
+        await connection.execute(f"GRANT USAGE ON SCHEMA public TO {receipt_role}")
+        await connection.execute(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON "
+            f"public.automation_standalone_commitment_receipts TO {receipt_role}"
+        )
         for migration_name in (
             "20261016010000_28_automation_task_fenced_claims.sql",
             "20261016020000_29_saved_task_completion_review.sql",
@@ -1082,6 +1093,59 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
             "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
         ) == 2
 
+        # The CI connection is a superuser; SET LOCAL ROLE makes these
+        # assertions exercise real owner-scoped PostgreSQL policies.
+        assert await connection.fetchval(
+            "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class "
+            "WHERE oid = 'public.automation_standalone_commitment_receipts'::regclass"
+        ) is True
+        async with connection.transaction():
+            await connection.execute(f"SET LOCAL ROLE {receipt_role}")
+            assert await connection.fetchval(
+                "SELECT NOT rolsuper AND NOT rolbypassrls "
+                "FROM pg_roles WHERE rolname = current_user"
+            ) is True
+            for scoped_tenant, scoped_user, expected_count in (
+                ("", "", 0),
+                (str(tenant_id), str(other_user), 0),
+                (str(other_tenant), str(owner_id), 0),
+                (str(tenant_id), str(owner_id), 2),
+            ):
+                await connection.execute(
+                    "SELECT set_config('app.current_tenant_id', $1, true), "
+                    "set_config('app.current_user_id', $2, true)",
+                    scoped_tenant, scoped_user,
+                )
+                assert await connection.fetchval(
+                    "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
+                ) == expected_count
+            assert await connection.fetchval(
+                "SELECT task_id FROM public.automation_standalone_commitment_receipts "
+                "WHERE task_id = $1", saved["id"],
+            ) == saved["id"]
+            assert await connection.execute(
+                "UPDATE public.automation_standalone_commitment_receipts "
+                "SET definition_digest = $1 WHERE task_id = $2",
+                "f" * 64, saved["id"],
+            ) == "UPDATE 0"
+            assert await connection.execute(
+                "DELETE FROM public.automation_standalone_commitment_receipts "
+                "WHERE task_id = $1", saved["id"],
+            ) == "DELETE 0"
+            for forged_tenant, forged_owner in (
+                (tenant_id, other_user), (other_tenant, owner_id),
+            ):
+                # A nested transaction rolls back each rejected write before
+                # the next hostile case; no failed statement poisons the proof.
+                with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                    async with connection.transaction():
+                        await connection.execute(
+                            "INSERT INTO public.automation_standalone_commitment_receipts "
+                            "(task_id, tenant_id, created_by, definition_digest) "
+                            "VALUES ($1, $2, $3, $4)",
+                            f"task_{uuid.uuid4().hex}", forged_tenant, forged_owner, "a" * 64,
+                        )
+
         # A failed task INSERT must roll back the receipt, not consume an
         # identity forever. Keep the actual SQL failure and retry unchanged.
         rollback_request = {**standalone, "commitment_id": str(uuid.uuid4()),
@@ -1127,12 +1191,25 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
         assert await connection.fetchval(
             "SELECT count(*) FROM public.automation_cron_jobs"
         ) == 2
-        # The new receipt contains no task content and is erased with its owner.
+        # The new receipt contains no task content. Exercise both parent
+        # cascades on the isolated fixture, not a production account erasure.
+        foreign = UserData(user_id=str(other_user), tenant_id=str(other_tenant))
+        foreign_saved = await service.create_chat_task_definition(
+            **{**standalone, "user": foreign},
+        )
+        await service.delete_task(foreign_saved["task"]["id"], user=foreign)
+        await connection.execute("DELETE FROM public.tenants WHERE id = $1", other_tenant)
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
+        ) == 3
         await connection.execute("DELETE FROM public.auth_users WHERE user_id = $1", owner_id)
         assert await connection.fetchval(
             "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
         ) == 0
     finally:
+        if receipt_role_created:
+            await connection.execute(f"DROP OWNED BY {receipt_role}")
+            await connection.execute(f"DROP ROLE {receipt_role}")
         if receipt_table_created:
             await connection.execute("DROP TABLE public.automation_standalone_commitment_receipts")
         if user_table_created:
