@@ -44,6 +44,8 @@ LIVENESS_ATTEMPTS="${KAREN_SMOKE_LIVENESS_ATTEMPTS:-90}"
 case "${LIVENESS_ATTEMPTS}" in
   ''|*[!0-9]*) echo "Invalid KAREN_SMOKE_LIVENESS_ATTEMPTS: ${LIVENESS_ATTEMPTS}" >&2; exit 1 ;;
 esac
+HF_HUB_OFFLINE_MODE="${KAREN_SMOKE_HF_HUB_OFFLINE:-false}"
+HF_CACHE_DIR="${KAREN_SMOKE_HF_CACHE_DIR:-}"
 if [[ "${COMMS_BROWSER_PROOF}" != "true" && "${COMMS_BROWSER_PROOF}" != "false" ]]; then
   echo "Invalid disposable Communications browser proof flag" >&2
   exit 1
@@ -142,6 +144,24 @@ api_env=(
   -e KAREN_MEDUSA_RUN_REDIS_ADMISSION_RESERVE_BYTES=16777216
 )
 
+api_docker_args=()
+if [[ "${HF_HUB_OFFLINE_MODE}" == "true" || "${HF_HUB_OFFLINE_MODE}" == "1" ]]; then
+  api_env+=(
+    -e HF_HUB_OFFLINE=1
+    -e DISABLE_HUGGINGFACE_HUB=1
+    -e TRANSFORMERS_OFFLINE=true
+    -e HF_DATASETS_OFFLINE=1
+    -e SENTENCE_TRANSFORMERS_OFFLINE=true
+  )
+fi
+if [[ -n "${HF_CACHE_DIR}" ]]; then
+  if [[ ! -d "${HF_CACHE_DIR}" ]]; then
+    echo "KAREN_SMOKE_HF_CACHE_DIR does not exist: ${HF_CACHE_DIR}" >&2
+    exit 1
+  fi
+  api_docker_args+=( -v "${HF_CACHE_DIR}:/root/.cache/huggingface/hub:ro" )
+fi
+
 if [[ "${COMMS_BROWSER_PROOF}" == "true" ]]; then
   api_env+=(
     -e KAREN_SMOKE_COMMS_BROWSER_PROOF=true
@@ -194,6 +214,7 @@ start_api() {
     --network "${NETWORK}" \
     --add-host "host.docker.internal:host-gateway" \
     -p "127.0.0.1:${HOST_PORT}:8000" \
+    ${api_docker_args[@]+"${api_docker_args[@]}"} \
     "${api_env[@]}" \
     "${API_IMAGE}" >/dev/null
 

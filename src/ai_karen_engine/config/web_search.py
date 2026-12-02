@@ -8,6 +8,8 @@ them.
 import os
 from typing import Any, Dict, List, Optional, Sequence
 
+from ai_karen_engine.config.runtime import local_only_mode_enabled
+
 _env_searxng = os.getenv("SEARXNG_URL")
 
 DEFAULT_SEARXNG_INSTANCES: List[str] = list(
@@ -101,14 +103,18 @@ def build_provider_configs(
     }
 
     search_settings = safe_settings.get("search", safe_settings)
-    if not isinstance(search_settings, dict):
-        return merged
+    if isinstance(search_settings, dict):
+        for name, override in search_settings.items():
+            if not isinstance(override, dict):
+                continue
+            if name not in merged:
+                merged[name] = {}
+            merged[name].update(override)
 
-    for name, override in search_settings.items():
-        if not isinstance(override, dict):
-            continue
-        if name not in merged:
-            merged[name] = {}
-        merged[name].update(override)
+    if local_only_mode_enabled():
+        for name, config in merged.items():
+            config["enabled"] = False
+            if name == "searxng" or "instances" in config:
+                config["instances"] = []
 
     return merged

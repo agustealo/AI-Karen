@@ -53,6 +53,7 @@ from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
 from ai_karen_engine.integrations.providers.ollama_provider import (
     discover_installed_ollama_models,
 )
+from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.integrations.llm_registry import get_registry
 from ai_karen_engine.services.formatting.settings_manager import get_settings_manager
 from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
@@ -1563,6 +1564,20 @@ async def build_model_settings_payload() -> Dict[str, Any]:
         if provider.name == "custom":
             runtime_engine = "openai_compatible"
 
+        policy_allowed = True
+        policy_rejection_reason: Optional[str] = None
+        user_selectable = bool(provider.priority > 0)
+        if local_only_mode_enabled() and provider.provider_type in {
+            ProviderType.EXTERNAL,
+            ProviderType.REMOTE,
+        }:
+            policy_allowed = False
+            policy_rejection_reason = "Disabled in strict local-only mode"
+            user_selectable = False
+            healthy = False
+            health_status = "unavailable"
+            degraded_reason = "local_only_mode_external_disabled"
+
         providers_payload.append(ProviderPayload(
             id=provider.name,
             display_name=provider.display_name,
@@ -1590,12 +1605,12 @@ async def build_model_settings_payload() -> Dict[str, Any]:
             healthy=healthy,
             health_status=health_status,
             health_last_checked_at=health_last_checked_at,
-            user_selectable=bool(provider.priority > 0),
+            user_selectable=user_selectable,
             enabled=bool(provider.enabled),
             chat_enabled=bool(getattr(provider, 'chat_enabled', True)),
             chat_model_visibility=dict(getattr(provider, 'chat_model_visibility', {}) or {}),
-            policy_allowed=True,
-            policy_rejection_reason=None,
+            policy_allowed=policy_allowed,
+            policy_rejection_reason=policy_rejection_reason,
             runtime_engine=runtime_engine,
             supports_streaming=bool(provider.capabilities and "streaming" in provider.capabilities),
             supports_tools=bool(provider.capabilities and "tool_use" in provider.capabilities),

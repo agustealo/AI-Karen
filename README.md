@@ -257,23 +257,20 @@ Normal local stack:
 docker compose up -d
 ```
 
-CPU-oriented overlay:
+Strict local-only hardened stack (loopback ports, offline model/HF posture,
+external web search and remote channel hosts disabled, durable Redis config):
 
 ```bash
 docker compose \
   -f docker-compose.yml \
-  -f deploy/compose/docker-compose.cpu.yml \
-  up -d
+  -f deploy/compose/docker-compose.local-only.yml \
+  up -d redis api web
 ```
 
-CUDA-oriented overlay:
-
-```bash
-docker compose \
-  -f docker-compose.yml \
-  -f deploy/compose/docker-compose.cuda.yml \
-  up -d
-```
+Note: Separate `docker-compose.cpu.yml` and `docker-compose.cuda.yml` overlay
+files are not shipped in `deploy/compose/`; configure host-side Ollama or hardware
+runtime settings directly through the base Compose environment variables or
+the local-only overlay above.
 
 Optional services remain configuration/profile driven. KAREN should never enable a service merely to make a screen look healthy.
 

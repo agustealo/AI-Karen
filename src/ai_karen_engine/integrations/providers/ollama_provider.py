@@ -16,8 +16,11 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Union
 from urllib.parse import urlparse
 
+from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
     OllamaModelRevisionObservation,
+    is_ollama_cloud_model_id,
+    is_ollama_remote_proxied_model,
     normalize_ollama_native_base_url,
     parse_ollama_revision_inventory,
 )
@@ -163,6 +166,10 @@ class OllamaProvider(LLMProviderBase):
         self._require_configured()
         if not self.model:
             raise GenerationFailed("No Ollama model selected")
+        if local_only_mode_enabled() and is_ollama_cloud_model_id(self.model):
+            raise GenerationFailed(
+                "Remote-proxied Ollama cloud models are unavailable in strict local-only mode"
+            )
 
         t0 = time.time()
         try:
@@ -245,14 +252,21 @@ class OllamaProvider(LLMProviderBase):
     def get_models(self) -> List[str]:
         result = self._read_native_inventory()
         models = result.get("models") or []
+        strict_local = local_only_mode_enabled()
         resolved: List[str] = []
         for item in models:
             if isinstance(item, dict):
+                if strict_local and is_ollama_remote_proxied_model(item):
+                    continue
                 name = str(item.get("name") or item.get("model") or "").strip()
                 if name:
                     resolved.append(name)
             elif item:
-                resolved.append(str(item))
+                name = str(item).strip()
+                if strict_local and is_ollama_cloud_model_id(name):
+                    continue
+                if name:
+                    resolved.append(name)
         return resolved
 
     def get_provider_info(self) -> Dict[str, Any]:

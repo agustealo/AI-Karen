@@ -1,0 +1,81 @@
+# Canonical strict local-only overlay for AI Karen.
+#
+# Usage:
+#   docker compose \
+#     -f docker-compose.yml \
+#     -f deploy/compose/docker-compose.local-only.yml \
+#     up -d redis api web
+#
+# Guarantees:
+# - Loopback-only host port bindings (127.0.0.1) for all local services.
+# - Fails closed without a persistent KARI_JOB_ENC_KEY and REDIS_PASSWORD.
+# - Durable Redis coordination (noeviction + AOF appendfsync always).
+# - Strict offline / local-only mode (HuggingFace offline, no built-in vLLM,
+#   no external web search/SearXNG, no cloud fallback, ChannelHost disabled,
+#   authenticated chat and active session validation enforced).
+
+services:
+  redis:
+    ports: !override
+      - "127.0.0.1:${REDIS_PORT:-6380}:6379"
+    command:
+      - redis-server
+      - /usr/local/etc/redis/redis.conf
+      - --requirepass
+      - "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+      - --maxmemory-policy
+      - noeviction
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - always
+
+  searxng:
+    profiles:
+      - external-search
+
+  api:
+    ports: !override
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:9092:9091"
+    environment:
+      KAREN_LOCAL_ONLY_MODE: "true"
+      ALLOW_PUBLIC_COPILOT: "false"
+      AUTH_DEV_MODE: "false"
+      AUTH_ALLOW_DEV_LOGIN: "false"
+      KARI_AUTH_BYPASS: "false"
+      AUTH_ENABLE_SESSION_VALIDATION: "true"
+      ENABLE_RATE_LIMITING: "true"
+      AUTH_ENABLE_RATE_LIMITING: "true"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0"
+      RATE_LIMIT_REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0"
+      AUTH_RATE_LIMIT_REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0"
+      KARI_JOB_ENC_KEY: "${KARI_JOB_ENC_KEY:?Persistent Fernet KARI_JOB_ENC_KEY is required in .env}"
+      HF_HUB_OFFLINE: "1"
+      DISABLE_HUGGINGFACE_HUB: "1"
+      TRANSFORMERS_OFFLINE: "true"
+      HF_DATASETS_OFFLINE: "1"
+      SENTENCE_TRANSFORMERS_OFFLINE: "true"
+      KAREN_BUILTIN_VLLM_ENABLED: "false"
+      KAREN_CHANNEL_HOST_ENABLED: "false"
+      KAREN_MEDUSA_DISTRIBUTED_RUN_CONTROL_ENABLED: "true"
+      KAREN_MEDUSA_RUN_REDIS_ADMISSION_RESERVE_BYTES: "${KAREN_MEDUSA_RUN_REDIS_ADMISSION_RESERVE_BYTES:-16777216}"
+      SEARXNG_URL: ""
+      EMAIL_ENABLED: "false"
+      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}"
+
+  web:
+    ports: !override
+      - "127.0.0.1:8010:8010"
+    environment:
+      ALLOW_PUBLIC_COPILOT: "false"
+      KAREN_LOCAL_ONLY_MODE: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
+
+  prometheus:
+    ports: !override
+      - "127.0.0.1:9090:9090"
+
+  grafana:
+    ports: !override
+      - "127.0.0.1:3001:3000"

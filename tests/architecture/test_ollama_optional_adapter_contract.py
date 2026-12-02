@@ -63,4 +63,4 @@ def test_remaining_legacy_special_cases_are_visible_until_provider_convergence()
     assert "DEFAULT_OLLAMA_BASE_URL" in config
     assert 'provider_type=ProviderType.LOCAL' in config
     assert 'default_model="deepseek-r1:1.5b"' in config
-    assert 'OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-http://host.docker.internal:11434}"' in compose
+    assert 'OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}"' in compose

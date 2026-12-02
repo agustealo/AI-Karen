@@ -30,14 +30,35 @@ class OllamaModelRevisionObservation:
     manifest_sha256: str | None
 
 
+def is_ollama_cloud_model_id(model_id: object) -> bool:
+    """Return True when an Ollama model tag designates a remote-proxied :cloud model."""
+    return isinstance(model_id, str) and model_id.strip().lower().endswith(":cloud")
+
+
+def is_ollama_remote_proxied_model(item: Mapping[str, Any]) -> bool:
+    """Return True when an Ollama /api/tags record delegates inference to a remote host."""
+    remote_host = item.get("remote_host")
+    if isinstance(remote_host, str) and bool(remote_host.strip()):
+        return True
+    return is_ollama_cloud_model_id(item.get("name")) or is_ollama_cloud_model_id(
+        item.get("model")
+    )
+
+
 def parse_ollama_revision_inventory(
     payload: object,
+    *,
+    exclude_remote_proxied: bool | None = None,
 ) -> tuple[OllamaModelRevisionObservation, ...]:
     """Fail closed on ambiguous native inventory; never infer a missing digest.
 
     This projection is deliberately stricter than legacy name discovery.
     Endpoint identity and executed model identity must be established separately.
     """
+    from ai_karen_engine.config.runtime import local_only_mode_enabled
+
+    if exclude_remote_proxied is None:
+        exclude_remote_proxied = local_only_mode_enabled()
     if not isinstance(payload, Mapping) or payload.get("error") is not None:
         raise ValueError("invalid Ollama revision inventory")
     models = payload.get("models")
@@ -59,6 +80,8 @@ def parse_ollama_revision_inventory(
             or (model is not None and model != name)
         ):
             raise ValueError("invalid Ollama revision model identity")
+        if exclude_remote_proxied and is_ollama_remote_proxied_model(item):
+            continue
         raw = item.get("digest")
         digest = None
         if isinstance(raw, str) and re.fullmatch(

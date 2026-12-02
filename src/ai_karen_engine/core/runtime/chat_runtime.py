@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
+from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.core.cortex.routing_intents import ATTACHED_DOCUMENT_INTENT
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
@@ -6570,8 +6571,11 @@ class ChatRuntime:
                 "topology": plan.topology.value,
             },
             token_sink=token_sink,
-            local_only=(ChatRuntime._attachment_restriction_required(request)
-                        or decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY),
+            local_only=(
+                ChatRuntime._attachment_restriction_required(request)
+                or decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY
+                or local_only_mode_enabled()
+            ),
             authorize_private_evidence_attempt=authorize_private_evidence,
             reserve_additional_model_call=meter.consume_model_call,
             remaining_execution_ms=lambda: meter.remaining_duration_ms(),

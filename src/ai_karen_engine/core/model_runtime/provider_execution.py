@@ -531,6 +531,32 @@ def provider_endpoint_requires_external_permission(endpoint: ProviderEndpoint) -
     return _resolved_destination_requires_external_permission(endpoint, _resolve_base_url(endpoint))
 
 
+def _enforce_local_only_model_target(
+    endpoint: ProviderEndpoint,
+    base_url: str | None,
+    model: str | None,
+    *,
+    local_only: bool,
+) -> None:
+    """Deny external provider destinations and remote-proxied Ollama models in local-only mode."""
+    from ai_karen_engine.config.runtime import local_only_mode_enabled
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        is_ollama_cloud_model_id,
+    )
+
+    strict_local = local_only_mode_enabled()
+    if local_only and _resolved_destination_requires_external_permission(endpoint, base_url):
+        raise ProviderExecutionError("private_evidence_local_only")
+    if strict_local and _resolved_destination_requires_external_permission(endpoint, base_url):
+        raise ProviderExecutionError("local_only_external_provider_denied")
+    if (
+        (local_only or strict_local)
+        and endpoint.runtime_engine is RuntimeEngine.OLLAMA
+        and is_ollama_cloud_model_id(model)
+    ):
+        raise ProviderExecutionError("local_only_remote_model_denied")
+
+
 def _resolved_destination_requires_external_permission(
     endpoint: ProviderEndpoint, url: str | None,
 ) -> bool:
@@ -713,6 +739,7 @@ async def _request_structured_chat(
     if not model or model == "auto":
         raise ProviderExecutionError("tool_call_model_identity_required")
     base_url = _resolve_base_url(endpoint)
+    _enforce_local_only_model_target(endpoint, base_url, model, local_only=False)
     if not base_url:
         raise ProviderExecutionError("tool_call_endpoint_unavailable")
     payload: dict[str, Any] = {
@@ -837,16 +864,14 @@ async def _request_text_chat(
     response_schema: dict[str, Any] | None = None,
 ) -> ProviderExecutionResult:
     base_url = _resolve_base_url(endpoint)
-    if local_only and _resolved_destination_requires_external_permission(endpoint, base_url):
-        raise ProviderExecutionError("private_evidence_local_only")
+    request_model = model or endpoint.default_model
+    if request_model == "auto":
+        request_model = None
+    _enforce_local_only_model_target(endpoint, base_url, request_model, local_only=local_only)
     if not base_url:
         raise ProviderExecutionError(
             f"provider_endpoint_missing_base_url:{endpoint.provider_id}"
         )
-
-    request_model = model or endpoint.default_model
-    if request_model == "auto":
-        request_model = None
 
     payload: dict[str, Any] = {
         "messages": [dict(message) for message in messages],
@@ -1210,8 +1235,10 @@ async def stream_provider_endpoint(
     if max_tokens <= 0 or timeout_ms <= 0:
         raise ProviderExecutionError("provider_stream_invalid_budget")
     base_url = _resolve_base_url(endpoint)
-    if local_only and _resolved_destination_requires_external_permission(endpoint, base_url):
-        raise ProviderExecutionError("private_evidence_local_only")
+    selected_model = model or endpoint.default_model
+    if selected_model == "auto":
+        selected_model = None
+    _enforce_local_only_model_target(endpoint, base_url, selected_model, local_only=local_only)
     if not base_url:
         raise ProviderExecutionError("provider_stream_endpoint_missing")
     # Validate the effective URL before resolving a credential or opening a
@@ -1220,9 +1247,6 @@ async def stream_provider_endpoint(
 
     import httpx
 
-    selected_model = model or endpoint.default_model
-    if selected_model == "auto":
-        selected_model = None
     payload: dict[str, Any] = {
         "messages": [dict(message) for message in messages],
         "max_tokens": max_tokens,

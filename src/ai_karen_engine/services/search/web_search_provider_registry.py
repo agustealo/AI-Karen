@@ -12,6 +12,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.config.web_search import build_provider_configs
 
 logger = logging.getLogger(__name__)
@@ -213,6 +214,8 @@ class WebSearchProviderRegistry:
         return dict(self._configs.get(provider_id, {}))
 
     def is_enabled(self, provider_id: str) -> bool:
+        if local_only_mode_enabled():
+            return False
         config = self.get_config(provider_id)
         return bool(config.get("enabled", False))
 
@@ -254,6 +257,8 @@ class WebSearchProviderRegistry:
         2. First configured, healthy, capable provider from policy_permitted.
         3. First configured, healthy, capable provider overall.
         """
+        if local_only_mode_enabled():
+            return None
         permitted = set(policy_permitted or self.descriptors.keys())
         capability_required = tuple(capability_required or ())
 
@@ -286,6 +291,8 @@ class WebSearchProviderRegistry:
         """
         Return enabled providers sorted by configured priority.
         """
+        if local_only_mode_enabled():
+            return []
         permitted = set(policy_permitted or self.descriptors.keys())
 
         def sort_key(provider_id: str) -> int:

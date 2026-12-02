@@ -377,6 +377,10 @@ class RuntimePolicyEnforcer:
         request role, detached task, or revoked permission cannot act as a grant.
         No model, endpoint, or credential selection occurs here.
         """
+        from ai_karen_engine.config.runtime import local_only_mode_enabled
+
+        if local_only_mode_enabled():
+            return False
         if (
             not plan.policy_decision_id
             or not plan.matches_execution_scope(
@@ -1929,11 +1933,26 @@ class RuntimePolicyEnforcer:
         return capability_restrictions.get(runtime_level, [])
 
     def _resolve_provider_constraints(self, state: Dict[str, Any]) -> ProviderConstraints:
+        from ai_karen_engine.config.runtime import local_only_mode_enabled
+
+        strict_local = local_only_mode_enabled()
         raw = state.get("provider_constraints", {})
         if isinstance(raw, ProviderConstraints):
+            if strict_local and (not raw.local_only or raw.external_allowed):
+                return ProviderConstraints(
+                    eligible_providers=list(raw.eligible_providers),
+                    forbidden_providers=list(raw.forbidden_providers),
+                    local_only=True,
+                    external_allowed=False,
+                    capability_restrictions=list(raw.capability_restrictions),
+                    resource_constraints=dict(raw.resource_constraints),
+                )
             return raw
         if not isinstance(raw, dict):
-            return ProviderConstraints()
+            return ProviderConstraints(
+                local_only=strict_local,
+                external_allowed=not strict_local,
+            )
 
         eligible = (
             raw.get("emergency_allowed_providers")
@@ -1942,8 +1961,8 @@ class RuntimePolicyEnforcer:
             or []
         )
         forbidden = raw.get("forbidden_providers", [])
-        local_only = raw.get("local_only", False)
-        external_allowed = raw.get("external_allowed", True)
+        local_only = bool(raw.get("local_only", False)) or strict_local
+        external_allowed = False if strict_local else bool(raw.get("external_allowed", True))
         cap_restrictions = raw.get("capability_restrictions") or raw.get(
             "allowed_capabilities"
         ) or []
@@ -1952,8 +1971,8 @@ class RuntimePolicyEnforcer:
         return ProviderConstraints(
             eligible_providers=list(eligible),
             forbidden_providers=list(forbidden),
-            local_only=bool(local_only),
-            external_allowed=bool(external_allowed),
+            local_only=local_only,
+            external_allowed=external_allowed,
             capability_restrictions=list(cap_restrictions),
             resource_constraints=(
                 dict(res_constraints) if isinstance(res_constraints, dict) else {}

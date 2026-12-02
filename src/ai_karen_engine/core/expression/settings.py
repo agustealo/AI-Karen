@@ -57,15 +57,33 @@ class ExpressionSettings:
     deployment_profile: str = "desktop_local"
 
     @classmethod
+    def _enforce_local_only(cls, settings: ExpressionSettings) -> ExpressionSettings:
+        """Disable external engines and fallback when strict local-only mode is active."""
+        settings.policies.allow_external_engines = False
+        cloud = settings.engines.get("cloud")
+        if cloud is not None:
+            cloud.enabled = False
+            cloud.fallback_eligible = False
+        settings.engine_fallback_order = [
+            engine_id for engine_id in settings.engine_fallback_order if engine_id != "cloud"
+        ] or ["local"]
+        if settings.active_engine == "cloud":
+            settings.active_engine = "local"
+        return settings
+
+    @classmethod
     def load_from_config(cls) -> ExpressionSettings:
         """Load expression settings from the canonical global config manager."""
+        from ai_karen_engine.config.runtime import local_only_mode_enabled
+
+        strict_local = local_only_mode_enabled()
         try:
             from ai_karen_engine.config.config_manager import config_manager
 
             expr_cfg = config_manager.get_config_value("expression", default={})
             settings = cls()
             if not expr_cfg:
-                return settings
+                return cls._enforce_local_only(settings) if strict_local else settings
 
             configured_active = str(
                 expr_cfg.get("active_engine", settings.active_engine)
@@ -164,10 +182,11 @@ class ExpressionSettings:
                     settings.policies.default_timeout_ms,
                 )
             )
-            return settings
+            return cls._enforce_local_only(settings) if strict_local else settings
         except Exception:
             logger.exception("Failed to load expression settings; using safe defaults")
-            return cls()
+            fallback = cls()
+            return cls._enforce_local_only(fallback) if strict_local else fallback
 
 
 _expression_settings_instance: Optional[ExpressionSettings] = None

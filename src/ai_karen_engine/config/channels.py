@@ -133,9 +133,13 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def load_channel_host_settings() -> ChannelHostSettings:
     """Resolve operator config at process startup; invalid opt-in fails closed."""
+    from ai_karen_engine.config.runtime import local_only_mode_enabled
+
     enabled = _env_boolean("KAREN_CHANNEL_HOST_ENABLED")
     if not enabled:
         return ChannelHostSettings().validate()
+    if local_only_mode_enabled():
+        raise ValueError("Channel host cannot be enabled in strict local-only mode")
     try:
         raw = json.loads(
             os.getenv("KAREN_CHANNEL_HOST_INSTALLATIONS_JSON", "{}"),

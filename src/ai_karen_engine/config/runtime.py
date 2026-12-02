@@ -49,6 +49,19 @@ def production_environment_declared() -> bool:
     )
 
 
+def local_only_mode_enabled() -> bool:
+    """Return whether strict local-only / offline mode is enabled."""
+    raw = os.getenv("KAREN_LOCAL_ONLY_MODE")
+    if raw is None or not raw.strip():
+        return False
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError("KAREN_LOCAL_ONLY_MODE must be a boolean")
+
+
 class RuntimeEngine(str, Enum):
     """Primary runtime engine selection."""
 
@@ -392,6 +405,9 @@ class RuntimeSettings:
         env_disabled_providers = env("KARI_DISABLED_PROVIDERS")
         if env_disabled_providers:
             self.providers.disabled_providers = as_list(env_disabled_providers)
+
+        if local_only_mode_enabled() or as_bool(env("KARI_REQUIRE_LOCAL")):
+            self.providers.require_local = True
 
         # Endpoint overrides
         env_database_url = env("DATABASE_URL") or env("POSTGRES_URL") or env("DB_URL")
@@ -817,6 +833,7 @@ def validate_runtime_settings_startup(settings: Optional[RuntimeSettings] = None
 __all__ = [
     "Environment",
     "production_environment_declared",
+    "local_only_mode_enabled",
     "RuntimeEngine",
     "LLMSettings",
     "ProviderFlags",

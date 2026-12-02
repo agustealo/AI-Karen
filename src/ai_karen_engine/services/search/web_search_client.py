@@ -16,6 +16,7 @@ from urllib.parse import quote_plus, urlsplit
 import aiohttp
 from bs4 import BeautifulSoup
 
+from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.services.search.web_search_provider_registry import (
     WebSearchProviderDescriptor,
     WebSearchProviderRegistry,
@@ -122,6 +123,14 @@ class WebSearchClient:
         timeout_sec: float = 30.0,
         **kwargs: Any,
     ) -> SearchResponse:
+        if local_only_mode_enabled():
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider="none",
+                error="Web search is unavailable in strict local-only mode.",
+            )
+
         if not query or not query.strip():
             return SearchResponse(
                 query=query,
