@@ -425,3 +425,31 @@ start the contender in a separate canonical transaction, observe the actual
 pg_blocking_pids wait edge before committing, assert exact persisted events
 and conservative recovery. Also cover owner-only recovery, altered plan
 digest, withdrawn state and unknown outcome. New tests pending execution.
+
+
+## KSR-01..04: Conversation History, Hybrid Search, Grounded Recall & Organization (2026-12-02)
+
+**Status: `LOCAL_VERIFIED` PASS on branch `dev/local-kint-cap07-h3-persona`; `REMOTE_CI_VERIFIED` HOLD/PENDING; `PRODUCTION_DEPLOYED` HOLD.**
+
+Landed across five incremental slices on top of `main` (`a990118b8d`):
+- Slice 1 (`1aae051af7`): `KSR-TITLE` / `KSR-PAGE` / `KSR-LIFECYCLE` — deterministic & multilingual title synthesis (`conversation_title.py`), atomic turn title promotion + user rename protection (`update_title_if_eligible`), keyset history pagination (`before_updated_at`, `before_conversation_id`), shell reuse & creation coalescing in `SessionProvider`.
+- Slice 2 (`bdcd74a73a`): `KSR-SUMMARY` / `KSR-RESUME` — strictly read-only, revision-bound grounded summaries and work-resumption brief (`conversation_recall.py`, `update_summary_if_current`, `GET /{conversation_id}/recall`, `POST /{conversation_id}/recall/refresh`), separating verified capability outcomes from unexecuted suggestions, user decisions, outstanding slots, blockers, and unsent drafts while blocking private-persona leakage.
+- Slice 3 (`e836359c9d`): `KSR-HYBRID` — PostgreSQL-native lexical (`strpos`), multilingual FTS (`websearch_to_tsquery('english')`, `plainto_tsquery('simple')`, `ts_rank_cd`, `ts_headline`), qualified `pgvector` HNSW cosine lookup on `memory_items` (`search_owned_hybrid`, `POST /api/conversations/search/hybrid`), date/archived filters, relevance keyset pagination, and honest semantic degradation while keeping `POST /api/conversations/search` unchanged.
+- Slice 4 (`f5c813cec2`): `KSR-ORGANIZATION` — migration `supabase/migrations/20261202010000_80_conversation_collections.sql` (`public.conversation_collections`, `public.conversation_collection_members`, forced owner RLS, `ON DELETE CASCADE`), non-authoritative clustering & relatedness (`conversation_organization.py`), collections CRUD/membership + `/organization/suggestions` + `/{conversation_id}/related` + recall `related_conversations` enrichment, and consumer UI Archive/Restore + Collections + Suggested groups controls.
+- Slice 5 (this commit): Live PostgreSQL 17.6 benchmark & deletion proof, authenticated Chromium consumer Recall acceptance (`ksr-recall-local-acceptance.spec.ts`), and ledger update.
+
+### Changed Owners
+- Domain modules: `src/ai_karen_engine/core/runtime/conversation_title.py`, `src/ai_karen_engine/core/runtime/conversation_recall.py`, `src/ai_karen_engine/core/runtime/conversation_organization.py`.
+- Persistence & gateway: `src/ai_karen_engine/services/database/repositories/conversation_repository.py`, `src/ai_karen_engine/services/database/repositories/postgres_conversation_repository.py`, `src/ai_karen_engine/core/runtime/conversation_runtime_gateway.py`, `supabase/migrations/20261202010000_80_conversation_collections.sql`.
+- API & consumer UI: `src/ai_karen_engine/api_routes/chat/conversation.py`, `src/ui_launchers/Karen-AI-Theme/src/lib/api.ts`, `src/ui_launchers/Karen-AI-Theme/src/components/chat/SessionProvider.tsx`, `src/ui_launchers/Karen-AI-Theme/src/components/chat/copilotkit/KarenCopilotConsumerChat.tsx`.
+
+### Directly Observed Verification (Local Docker Stack & Host Chromium)
+- **Live PostgreSQL 17.6 benchmark (real local account, 5 iterations each):** `list_owned_snapshots` page 1 min 22.53 / median 24.50 / max 34.94 ms; page 2 keyset min 22.12 / median 22.89 / max 23.79 ms; `search_owned_text` min 9.23 / median 9.82 / max 11.71 ms; `search_owned_hybrid` min 56.50 / median 57.82 / max 70.04 ms; `list_owned_collections` min 1.26 / median 1.58 / max 2.90 ms; `list_suggested_groups` min 14.83 / median 16.31 / max 16.99 ms; `get_owned_recall_brief` min 15.03 / median 16.48 / max 18.13 ms. `EXPLAIN (ANALYZE, BUFFERS)`: keyset list Execution Time 0.185 ms, hybrid search Execution Time 42.327 ms.
+- **Deletion & isolation proof (PostgreSQL 17.6):** deleting a member conversation immediately removed it from `search_owned_text`, `search_owned_hybrid`, `list_owned_collections` (via `ON DELETE CASCADE`), and `list_organization_candidates`; deleting a collection preserved all canonical conversations; private-persona conversations (`persona_scope_id`) and cross-tenant actors are denied across list, search, hybrid search, recall, collections, and suggestions.
+- **Semantic vector disclosure:** the local PostgreSQL `memory_items` table currently holds 0 indexed conversation vectors (`no_indexed_vectors` honest degradation verified on real account); `pgvector` HNSW cosine retrieval (`semantic_status='applied'`) was verified against synthetic 768-dim test vectors in live PostgreSQL 17.6 with full cleanup verified (`CLEANUP_VERIFIED_ZERO_SYNTHETIC_ROWS`).
+- **Authenticated Chromium E2E (`ksr-recall-local-acceptance.spec.ts`, live local stack `http://127.0.0.1:8010`, zero API stubs):** 1 passed in 9.9s (opt-out skip verified when flags absent: 1 skipped), covering keyset `Load more conversations`, exact search, `Smart hybrid` + `Include archived` search with clean excerpts, `Suggested groups (not saved)`, Saved `Collections` create/rename/reload/membership/delete without losing conversations, `Archive` / `Restore`, and read-only `Resume brief` / `Refresh summary` / `Related conversations` navigation with 0 `/api/copilotkit`, `/api/chat`, or `/api/automation` POST calls and 0 page errors.
+
+### Remaining Release Gates
+- Review and verify remote GitHub Actions CI checks on `dev/local-kint-cap07-h3-persona` (`REMOTE_CI_VERIFIED`: HOLD until observed green).
+- Index non-private conversation embeddings into `memory_items` in target environments to activate live `semantic_status='applied'` beyond lexical + FTS retrieval.
+- Execute production-origin smoke and release acceptance against a deployed target (`PRODUCTION_DEPLOYED`: HOLD).
