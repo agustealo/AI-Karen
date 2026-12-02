@@ -41,6 +41,7 @@ export function ModeSpecificControls({ modeConfig, options, onOptionsChange, dis
         <input
           id={`search-option-${field}`}
           type={type}
+          {...(field === 'maxSubqueries' ? { min: 1, max: 5 } : field === 'maxUrls' ? { min: 1, max: 25 } : {})}
           value={Array.isArray(value) ? value.join(', ') : value == null ? '' : String(value)}
           placeholder={placeholder}
           disabled={disabled}
@@ -74,17 +75,17 @@ export function ModeSpecificControls({ modeConfig, options, onOptionsChange, dis
         {renderInput('preferRecent', 'Prefer Recent', 'checkbox')}
 
         {/* Docs */}
-        {renderInput('product', 'Product')}
-        {renderInput('version', 'Version')}
-        {renderInput('officialOnly', 'Official Only', 'checkbox')}
+        {renderInput('product', 'Product hint')}
+        {renderInput('version', 'Version hint')}
+        {renderInput('docTypes', 'Document type hints (comma separated)')}
         
         {/* Deep Research */}
-        {renderInput('maxSubqueries', 'Max Subqueries', 'number')}
-        {renderInput('maxHops', 'Max Hops', 'number')}
+        {renderInput('maxSubqueries', 'Max subqueries (1–5, bounded by host policy)', 'number')}
         
         {/* Structured Extract */}
-        {renderInput('schema', 'Target Schema')}
-        {renderInput('instruction', 'Extraction Instruction')}
+        {renderInput('schema', 'Target schema (JSON)')}
+        {renderInput('instruction', 'Extractive instruction (list or summary)')}
+        {visible.includes('schema') && <p className="text-xs text-muted-foreground">Deterministic extraction is available. Model-based extraction requires a separate authorized runtime capability.</p>}
 
         {/* Weather */}
         {renderInput('location', 'Location')}
