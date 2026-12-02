@@ -10,6 +10,7 @@ from __future__ import annotations
 import hmac
 import json
 import re
+import secrets
 from urllib.parse import urlsplit
 from typing import Any, Mapping, Protocol
 
@@ -51,13 +52,18 @@ class MainExtension(ExtensionBase):
         self._native_body_limit = channel.max_native_body_bytes
         self._secret_resolver: HostSecretResolver | None = None
         self._http_client: httpx.AsyncClient | None = None
-        self._started: set[tuple[str, str, int]] = set()
+        # Process-local proof of the exact Vault bundle authorized at start.
+        # Retain no plaintext credentials or unkeyed credential hashes.
+        self._activation_digest_key = secrets.token_bytes(32)
+        # Each proof has a unique generation even for identical credentials.
+        self._started: dict[tuple[str, str, int], tuple[object, bytes]] = {}
+        self._starting: dict[tuple[str, str, int], object] = {}
 
     def bind_host_services(
         self, *, secret_resolver: HostSecretResolver, http_client: httpx.AsyncClient,
     ) -> None:
         """Called by the future host Gateway, not by API routes or user prompts."""
-        if self._started:
+        if self._started or self._starting:
             raise RuntimeError("Cannot replace transport services while active")
         if not callable(secret_resolver) or not callable(getattr(http_client, "post", None)):
             raise TypeError("Validated host secret resolver and HTTP client are required")
@@ -66,9 +72,11 @@ class MainExtension(ExtensionBase):
 
     async def initialize(self) -> None:
         """Extension installed; no automatic credential lookup or provider call."""
+        self._starting.clear()
         self._started.clear()
 
     async def shutdown(self) -> None:
+        self._starting.clear()
         self._started.clear()
 
     async def execute_hook(
@@ -84,7 +92,7 @@ class MainExtension(ExtensionBase):
         if settings.get("private_chats_only", True) is not True:
             raise ValueError("Only authenticated private text chats are supported")
 
-    async def _secrets(self, connection: ChannelConnection) -> tuple[str, str]:
+    async def _resolve_secrets(self, connection: ChannelConnection) -> tuple[str, str]:
         if self._secret_resolver is None:
             raise PermissionError("Host-governed credential resolution is unavailable")
         bundle = await self._secret_resolver(
@@ -104,6 +112,30 @@ class MainExtension(ExtensionBase):
             raise PermissionError("Telegram channel credentials are incomplete")
         return webhook_secret, bot_token
 
+    def _credential_digest(
+        self, connection: ChannelConnection, bundle: tuple[str, str],
+    ) -> bytes:
+        payload = json.dumps(
+            [connection.credential_handle, *bundle], ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("ascii")
+        return hmac.digest(self._activation_digest_key, payload, "sha256")
+
+    async def _secrets(self, connection: ChannelConnection) -> tuple[str, str]:
+        self._require_active(connection)
+        key = self._activation_key(connection)
+        expected = self._started[key]
+        bundle = await self._resolve_secrets(connection)
+        # The host may have stopped or replaced the activation while Vault
+        # was awaited. A changed bundle never inherits an older activation.
+        current = self._started.get(key)
+        if (
+            current is not expected
+            or not hmac.compare_digest(expected[1], self._credential_digest(connection, bundle))
+        ):
+            raise PermissionError("Telegram activation credentials changed or revoked")
+        return bundle
+
     @staticmethod
     def _activation_key(connection: ChannelConnection) -> tuple[str, str, int]:
         return connection.tenant_id, connection.connection_id, connection.revision
@@ -116,39 +148,72 @@ class MainExtension(ExtensionBase):
         ):
             raise PermissionError("Telegram channel is not active in the governed host")
 
+    def _require_activation_generation(
+        self, connection: ChannelConnection, generation: tuple[object, bytes],
+    ) -> None:
+        self._require_active(connection)
+        if self._started.get(self._activation_key(connection)) is not generation:
+            raise PermissionError("Telegram activation credentials changed or revoked")
+
     async def start(self, *, connection: ChannelConnection) -> None:
         if not connection.enabled or self._http_client is None:
             raise PermissionError("Host must provision an enabled connection and network client")
-        _, token = await self._secrets(connection)
-        # Host authorization is not a claim that Telegram recognizes this bot.
-        # Probe read-only identity before the channel activation CAS may commit.
-        # The host-owned client enforces the configured network timeout and TLS.
-        probe = getattr(self._http_client, "get", None)
-        if not callable(probe):
-            raise PermissionError("Telegram provider identity check unavailable")
+        key = self._activation_key(connection)
+        if key in self._starting:
+            raise PermissionError("Telegram activation already in progress")
+        attempt = object()
+        existing = self._started.get(key)
+        self._starting[key] = attempt
         try:
-            response = await probe(f"{_TELEGRAM_API_BASE}/bot{token}/getMe")
-            if response.status_code != 200:
-                raise PermissionError("Telegram provider identity check failed")
-            data = response.json()
-            identity = data.get("result") if isinstance(data, dict) else None
+            bundle = await self._resolve_secrets(connection)
+            if self._starting.get(key) is not attempt:
+                raise PermissionError("Telegram activation revoked during startup")
+            _, token = bundle
+            digest = self._credential_digest(connection, bundle)
+            if existing is not None and not hmac.compare_digest(existing[1], digest):
+                raise PermissionError("Telegram activation credentials changed or revoked")
+            # Probe read-only identity before the host activation CAS may commit.
+            probe = getattr(self._http_client, "get", None)
+            if not callable(probe):
+                raise PermissionError("Telegram provider identity check unavailable")
+            try:
+                response = await probe(f"{_TELEGRAM_API_BASE}/bot{token}/getMe")
+                if response.status_code != 200:
+                    raise PermissionError("Telegram provider identity check failed")
+                data = response.json()
+                identity = data.get("result") if isinstance(data, dict) else None
+                if (
+                    not isinstance(data, dict)
+                    or data.get("ok") is not True
+                    or not isinstance(identity, dict)
+                    or type(identity.get("id")) is not int
+                    or not 0 < identity["id"] < 2**63
+                    or identity.get("is_bot") is not True
+                ):
+                    raise PermissionError("Telegram provider identity check failed")
+            except Exception:
+                # Never leak token-bearing URLs or native response bodies.
+                raise PermissionError("Telegram provider identity check failed") from None
             if (
-                data.get("ok") is not True
-                or not isinstance(identity, dict)
-                or type(identity.get("id")) is not int
-                or identity["id"] <= 0
-                or identity.get("is_bot") is not True
+                self._starting.get(key) is not attempt
+                or self._started.get(key) is not existing
             ):
-                raise PermissionError("Telegram provider identity check failed")
-        except Exception:
-            # Never leak bot tokens, native request URLs or provider body text.
-            raise PermissionError("Telegram provider identity check failed") from None
-        self._started.add(self._activation_key(connection))
+                raise PermissionError("Telegram activation revoked during startup")
+            self._started[key] = (attempt, digest)
+        finally:
+            # Do not remove a newer attempt after stop/start on the same key.
+            if self._starting.get(key) is attempt:
+                self._starting.pop(key)
 
     async def stop(self, *, connection: ChannelConnection) -> None:
+        scope = connection.tenant_id, connection.connection_id
+        self._starting = {
+            key: attempt for key, attempt in self._starting.items()
+            if key[:2] != scope
+        }
         self._started = {
-            key for key in self._started
-            if key[:2] != (connection.tenant_id, connection.connection_id)
+            key: proof for key, proof in self._started.items()
+            if key[:2] != scope
         }
 
     async def health(self, *, connection: ChannelConnection) -> Mapping[str, Any]:
@@ -308,6 +373,7 @@ class MainExtension(ExtensionBase):
             f"{connection.tenant_id}/{connection.connection_id}"
         )
         _, token = await self._secrets(connection)
+        generation = self._started[self._activation_key(connection)]
         try:
             identity_response = await self._http_client.get(
                 f"{_TELEGRAM_API_BASE}/bot{token}/getMe"
@@ -328,6 +394,7 @@ class MainExtension(ExtensionBase):
                 or not 0 < identity["id"] < 2**63
             ):
                 raise ValueError("Bot identity unavailable")
+            self._require_activation_generation(connection, generation)
             webhook_response = await self._http_client.get(
                 f"{_TELEGRAM_API_BASE}/bot{token}/getWebhookInfo"
             )
@@ -345,6 +412,7 @@ class MainExtension(ExtensionBase):
                 or webhook.get("url") != expected
             ):
                 raise ValueError("Webhook registration unverified")
+            self._require_activation_generation(connection, generation)
             return identity["id"]
         except Exception:
             # Httpx errors may contain the bot token in their native URL.
@@ -387,6 +455,7 @@ class MainExtension(ExtensionBase):
         except (ValueError, TypeError, AttributeError):
             raise PermissionError("Telegram webhook registration unavailable") from None
         signing_secret, token = await self._secrets(connection)
+        generation = self._started[self._activation_key(connection)]
         destination = (
             f"{public_origin}/api/channels/webhooks/"
             f"{connection.tenant_id}/{connection.connection_id}"
@@ -414,6 +483,8 @@ class MainExtension(ExtensionBase):
                 or identity["id"] != expected_bot_id
             ):
                 raise ValueError("Telegram bot ownership changed")
+            # A stopped/replaced generation cannot initiate a new mutation.
+            self._require_activation_generation(connection, generation)
             response = await self._http_client.post(
                 f"{_TELEGRAM_API_BASE}/bot{token}/setWebhook",
                 json={
@@ -432,6 +503,9 @@ class MainExtension(ExtensionBase):
                 or accepted.get("result") is not True
             ):
                 raise ValueError("Telegram did not confirm webhook registration")
+            # An already issued POST cannot be recalled. Revocation denies
+            # further provider calls and leaves completion uncertain.
+            self._require_activation_generation(connection, generation)
             proof = await self._http_client.get(
                 f"{_TELEGRAM_API_BASE}/bot{token}/getWebhookInfo"
             )
@@ -446,6 +520,7 @@ class MainExtension(ExtensionBase):
             ):
                 raise ValueError("Telegram webhook URL did not match")
             # This is remote registration evidence only, not a delivery test.
+            self._require_activation_generation(connection, generation)
             return {"provider_registration_verified": True, "live_connected": False}
         except Exception:
             # The POST may have succeeded even if the read-back timed out.
