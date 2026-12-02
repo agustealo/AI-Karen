@@ -427,15 +427,81 @@ class ChannelHostServices:
             )
         ):
             raise PermissionError("Canonical Telegram transport unavailable")
+        identify_bot = getattr(adapter, "identify_bot", None)
+        if not callable(identify_bot):
+            raise PermissionError("Telegram identity verification unavailable")
         # ChannelActivationService rechecks principal/RBAC/RuntimePolicy,
         # config, immutable revision and persisted CAS before returning.
-        return await self.activation.activate(
+        activated = await self.activation.activate(
             tenant_id=tenant_id, connection_id=connection_id,
             user_id=user_id, session_id=session_id,
             authorized_plan=authorized_plan, adapter=adapter,
             settings={"private_chats_only": True},
             expected_revision=expected_revision,
         )
+        # Durable global ownership is the runtime source of truth for bot
+        # identity. A live token resolving to any other numeric bot can
+        # never stand activated: changing bots requires the governed
+        # unlink/re-enrollment path, never a silent credential swap.
+        try:
+            live_bot_id = await identify_bot(connection=activated)
+            durable_bot_id = await self.repository.inspect_durable_telegram_bot_owner(
+                tenant_id=tenant_id, connection_id=connection_id,
+            )
+        except BaseException:
+            await self._reverse_telegram_activation(adapter, activated)
+            raise
+        if type(live_bot_id) is not int or not 0 < live_bot_id < 2**63:
+            await self._reverse_telegram_activation(adapter, activated)
+            raise PermissionError("Telegram identity verification unavailable")
+        if durable_bot_id is not None and durable_bot_id != live_bot_id:
+            await self._reverse_telegram_activation(adapter, activated)
+            raise PermissionError(
+                "Durable Telegram bot ownership does not match the live "
+                "provider identity; unlink and re-enroll to change bots"
+            )
+        return activated
+
+    async def _reverse_telegram_activation(
+        self, adapter: object, activated: object,
+    ) -> None:
+        """Fenced durable reversal after a failed identity-continuity check.
+
+        This is enforcement, not an operator action: no RuntimePolicy
+        deactivation plan is required to undo an activation that just
+        failed its own safety verification.
+        """
+        try:
+            await adapter.stop(connection=activated)
+        except Exception as exc:
+            logger.warning(
+                "channel.telegram.activation.rollback_stop_failed",
+                extra={
+                    "connection_id": getattr(activated, "connection_id", None),
+                    "error_type": type(exc).__name__,
+                },
+            )
+        try:
+            disabled = await self.repository.set_connection_enabled(
+                tenant_id=getattr(activated, "tenant_id"),
+                connection_id=getattr(activated, "connection_id"),
+                expected_revision=getattr(activated, "revision"),
+                enabled=False,
+            )
+        except Exception as exc:
+            logger.warning(
+                "channel.telegram.activation.rollback_disable_failed",
+                extra={
+                    "connection_id": getattr(activated, "connection_id", None),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return
+        if disabled is None:
+            logger.warning(
+                "channel.telegram.activation.rollback_disable_unresolved",
+                extra={"connection_id": getattr(activated, "connection_id", None)},
+            )
 
     async def deactivate_telegram_connection(
         self, *, tenant_id: str, connection_id: str, user_id: str,

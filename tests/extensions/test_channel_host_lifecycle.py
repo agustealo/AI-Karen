@@ -1390,9 +1390,14 @@ async def test_telegram_host_activation_uses_only_canonical_adapter_and_service(
         revision=1, enabled=False,
     )
     host.repository.get_connection = AsyncMock(return_value=original)
+    # Fresh enrollment: no durable owner row exists yet.
+    host.repository.inspect_durable_telegram_bot_owner = AsyncMock(
+        return_value=None,
+    )
     await host.initialize()
     activated = original.model_copy(update={"enabled": True, "revision": 2})
     host.activation.activate = AsyncMock(return_value=activated)
+    adapter.identify_bot = AsyncMock(return_value=123456)
     params = {
         "tenant_id": original.tenant_id, "connection_id": original.connection_id,
         "user_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
@@ -1408,6 +1413,10 @@ async def test_telegram_host_activation_uses_only_canonical_adapter_and_service(
     assert call["authorized_plan"] is params["authorized_plan"]
     assert call["session_id"] == "governed-session"
     adapter.start.assert_not_awaited()  # Only the activation service may start.
+    adapter.identify_bot.assert_awaited_once_with(connection=activated)
+    host.repository.inspect_durable_telegram_bot_owner.assert_awaited_once_with(
+        tenant_id=original.tenant_id, connection_id=original.connection_id,
+    )
     host.activation.activate.reset_mock()
 
     with pytest.raises(PermissionError, match="unavailable"):
@@ -1417,6 +1426,139 @@ async def test_telegram_host_activation_uses_only_canonical_adapter_and_service(
     kernel.is_canonical_channel_adapter = lambda *_: False
     with pytest.raises(PermissionError, match="Canonical"):
         await host.activate_telegram_connection(**params)
+    host.activation.activate.assert_not_awaited()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_telegram_host_activation_reverses_on_durable_owner_mismatch():
+    from ai_karen_engine.extensions.channels.contracts import ChannelConnection
+
+    host, _, _, _, adapter = fake_components()
+    original = ChannelConnection(
+        connection_id="telegram-connect", tenant_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=1, enabled=False,
+    )
+    host.repository.get_connection = AsyncMock(return_value=original)
+    durable_bot = 123456
+    host.repository.inspect_durable_telegram_bot_owner = AsyncMock(
+        return_value=durable_bot,
+    )
+    disabled = original.model_copy(update={"enabled": False, "revision": 2})
+    host.repository.set_connection_enabled = AsyncMock(return_value=disabled)
+    await host.initialize()
+    activated = original.model_copy(update={"enabled": True, "revision": 2})
+    host.activation.activate = AsyncMock(return_value=activated)
+    # A vault token swap resolved a different numeric bot than the one
+    # globally recorded for this connection: activation must reverse.
+    adapter.identify_bot = AsyncMock(return_value=987654)
+    with pytest.raises(PermissionError, match="ownership does not match"):
+        await host.activate_telegram_connection(
+            tenant_id=original.tenant_id, connection_id=original.connection_id,
+            user_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            session_id="governed-session", authorized_plan=object(),
+            expected_revision=1,
+        )
+    adapter.stop.assert_awaited_once_with(connection=activated)
+    host.repository.set_connection_enabled.assert_awaited_once_with(
+        tenant_id=original.tenant_id, connection_id=original.connection_id,
+        expected_revision=2, enabled=False,
+    )
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_telegram_host_activation_reverses_when_identity_read_fails():
+    from ai_karen_engine.extensions.channels.contracts import ChannelConnection
+
+    host, _, _, _, adapter = fake_components()
+    original = ChannelConnection(
+        connection_id="telegram-connect", tenant_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=1, enabled=False,
+    )
+    host.repository.get_connection = AsyncMock(return_value=original)
+    host.repository.inspect_durable_telegram_bot_owner = AsyncMock(
+        return_value=123456,
+    )
+    disabled = original.model_copy(update={"enabled": False, "revision": 2})
+    host.repository.set_connection_enabled = AsyncMock(return_value=disabled)
+    await host.initialize()
+    activated = original.model_copy(update={"enabled": True, "revision": 2})
+    host.activation.activate = AsyncMock(return_value=activated)
+    adapter.identify_bot = AsyncMock(side_effect=PermissionError("provider down"))
+    with pytest.raises(PermissionError):
+        await host.activate_telegram_connection(
+            tenant_id=original.tenant_id, connection_id=original.connection_id,
+            user_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            session_id="governed-session", authorized_plan=object(),
+            expected_revision=1,
+        )
+    adapter.stop.assert_awaited_once()
+    host.repository.set_connection_enabled.assert_awaited_once_with(
+        tenant_id=original.tenant_id, connection_id=original.connection_id,
+        expected_revision=2, enabled=False,
+    )
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_telegram_host_activation_accepts_matching_durable_owner():
+    from ai_karen_engine.extensions.channels.contracts import ChannelConnection
+
+    host, _, _, _, adapter = fake_components()
+    original = ChannelConnection(
+        connection_id="telegram-connect", tenant_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=1, enabled=False,
+    )
+    host.repository.get_connection = AsyncMock(return_value=original)
+    host.repository.inspect_durable_telegram_bot_owner = AsyncMock(
+        return_value=123456,
+    )
+    await host.initialize()
+    activated = original.model_copy(update={"enabled": True, "revision": 2})
+    host.activation.activate = AsyncMock(return_value=activated)
+    adapter.identify_bot = AsyncMock(return_value=123456)
+    result = await host.activate_telegram_connection(
+        tenant_id=original.tenant_id, connection_id=original.connection_id,
+        user_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        session_id="governed-session", authorized_plan=object(),
+        expected_revision=1,
+    )
+    assert result is activated
+    adapter.stop.assert_not_awaited()
+    host.repository.set_connection_enabled = AsyncMock()
+    host.repository.set_connection_enabled.assert_not_awaited()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_telegram_host_activation_requires_identity_capability():
+    from ai_karen_engine.extensions.channels.contracts import ChannelConnection
+
+    host, _, _, _, adapter = fake_components()
+    original = ChannelConnection(
+        connection_id="telegram-connect", tenant_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=1, enabled=False,
+    )
+    host.repository.get_connection = AsyncMock(return_value=original)
+    await host.initialize()
+    host.activation.activate = AsyncMock()
+    # The canonical fake adapter carries no identify_bot capability here.
+    with pytest.raises(PermissionError, match="identity verification unavailable"):
+        await host.activate_telegram_connection(
+            tenant_id=original.tenant_id, connection_id=original.connection_id,
+            user_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            session_id="governed-session", authorized_plan=object(),
+            expected_revision=1,
+        )
     host.activation.activate.assert_not_awaited()
     await host.shutdown()
 

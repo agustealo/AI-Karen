@@ -1490,6 +1490,30 @@ class SqlChannelRepository:
                     )
         return token
 
+    async def inspect_durable_telegram_bot_owner(
+        self, *, tenant_id: str, connection_id: str,
+    ) -> int | None:
+        """Read the globally recorded numeric bot for one tenant connection.
+
+        This is the runtime source of truth for bot identity continuity: a
+        live token that resolves to any other numeric bot must never
+        activate. Host-internal only; the numeric identifier never enters an
+        HTTP response. A missing row is fresh enrollment, not failure.
+        """
+        tenant_id = _tenant_uuid(tenant_id)
+        if not isinstance(connection_id, str) or not connection_id:
+            raise ValueError("Invalid Telegram durable ownership scope")
+        async with async_transaction_scope(tenant_id) as session:
+            bot_id = (await session.execute(text("""
+                SELECT o.provider_bot_id
+                FROM public.channel_telegram_bot_owners o
+                WHERE o.tenant_id = CAST(:tenant AS uuid)
+                  AND o.connection_id = :connection
+                LIMIT 1
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).scalar_one_or_none()
+        return bot_id
+
     async def inspect_telegram_bot_ownership(
         self, *, tenant_id: str, connection_id: str,
         expected_revision: int, provider_bot_id: int,

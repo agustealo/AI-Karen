@@ -799,6 +799,15 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
             expected_revision=4, claim_token=rollover_four, verified=True,
             credential_snapshot_version="rollover-generation-4",
         ) is True
+        # B3: the durable global owner is the runtime source of truth for
+        # bot identity continuity; a foreign or unknown connection reads
+        # as absent evidence, never as another tenant's bot.
+        assert await webhook_store.inspect_durable_telegram_bot_owner(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+        ) == 123458
+        assert await webhook_store.inspect_durable_telegram_bot_owner(
+            tenant_id=str(tenant_b), connection_id=rollover_connection,
+        ) is None
 
         # KWA-01C2: real SQL proves a signed Meta customer timestamp,
         # a closed 24h window, a later customer reset, immutable evidence,
