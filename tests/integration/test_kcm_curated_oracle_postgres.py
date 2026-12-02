@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 import asyncpg
 import pytest
+from sqlalchemy import text
 
 from ai_karen_engine.auth.rbac_middleware import Permission
 from ai_karen_engine.core.intelligence.ml.contracts import (
@@ -37,10 +38,18 @@ from ai_karen_engine.core.intelligence.ml.evaluation.reviewed_oracle_evidence im
 from ai_karen_engine.core.intelligence.ml.evaluation.runner import BenchmarkRunner
 from ai_karen_engine.core.intelligence.ml.online_learning import MLOutcomeRecord
 from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
+from ai_karen_engine.core.runtime.outcome.contracts import (
+    SEMANTIC_CUSTODY_PROPOSAL_SCHEMA, semantic_custody_proposal_id,
+    SEMANTIC_CUSTODY_REVIEW_SCHEMA, semantic_custody_review_id,
+    SEMANTIC_EVALUATION_RESERVATION_SCHEMA, semantic_evaluation_reservation_id,
+    semantic_custody_payload_sha256,
+)
 from ai_karen_engine.core.runtime.outcome.store import (
     OutcomeStoreError, PostgresOutcomeStore,
 )
 from ai_karen_engine.platform.security.principal import AuthenticatedPrincipal
+from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+from ai_karen_engine.core.intelligence.ml.evaluation.semantic_custody import recover_semantic_reservation
 
 _ROOT = Path(__file__).resolve().parents[2]
 _MIGRATIONS = (
@@ -355,6 +364,309 @@ async def test_real_postgres_exact_oracle_reviewer_receipt_rls_and_replay(tmp_pa
             tenant_b, user_id=subject_b, source="intelligence.ml",
             outcome_ids=[withdrawal_id],
         ) == []
+        # Synthetic proposal through real PostgreSQL, not real Storage or
+        # independent corpus review evidence.
+        now = datetime.now(timezone.utc).isoformat()
+        proposal_id = semantic_custody_proposal_id(tenant_a, subject_a, "b" * 64)
+        proposal = {
+            "outcome_id": proposal_id,
+            "tenant_id": tenant_a,
+            "user_id": subject_a,
+            "source": "intelligence.ml",
+            "recorded_at": now,
+            "metadata": {
+                "schema_version": SEMANTIC_CUSTODY_PROPOSAL_SCHEMA,
+                "evaluator_user_id": reviewer_a,
+                "plan_sha256": "c" * 64,
+                "calibration_freeze_sha256": "d" * 64,
+                "development_sha256": "a" * 64,
+                "holdout_sha256": "b" * 64,
+                "source_snapshot_sha256": "e" * 64,
+                "observed_at": now,
+            },
+        }
+        await store.save_unique_outcome_async(proposal)
+        assert await asyncio.to_thread(
+            store.list_scoped_outcomes_by_ids,
+            tenant_a, user_id=subject_a, source="intelligence.ml",
+            outcome_ids=[proposal_id],
+        ) == [proposal]
+        with pytest.raises(OutcomeStoreError):
+            await store.save_unique_outcome_async(proposal)
+        with pytest.raises(OutcomeStoreError):
+            await store.save_unique_outcome_async({
+                **proposal, "metadata": {
+                    **proposal["metadata"], "reviewer_confirmed": True,
+                },
+            })
+        for tenant, user in ((tenant_a, reviewer_a), (tenant_b, subject_b)):
+            assert await asyncio.to_thread(
+                store.list_scoped_outcomes_by_ids,
+                tenant, user_id=user, source="intelligence.ml",
+                outcome_ids=[proposal_id],
+            ) == []
+        async with raw.transaction():
+            await raw.execute("SET LOCAL ROLE karen_kcm_oracle_ci_reader")
+            await raw.execute(
+                "SELECT set_config('app.current_tenant_id',$1,true)", tenant_b,
+            )
+            assert await raw.fetchval(
+                "SELECT COUNT(*) FROM public.outcome_records WHERE outcome_id=$1",
+                proposal_id,
+            ) == 0
+            await raw.execute(
+                "SELECT set_config('app.current_tenant_id',$1,true)", tenant_a,
+            )
+            assert await raw.fetchval(
+                "SELECT COUNT(*) FROM public.outcome_records WHERE outcome_id=$1",
+                proposal_id,
+            ) == 1
+        numeric = await asyncio.to_thread(
+            store.list_scoped_ml_predictor_outcomes,
+            tenant_a, user_id=subject_a, limit=1,
+        )
+        assert len(numeric) == 1
+        assert numeric[0]["metadata"]["schema_version"] == "ml_predictor_evidence_v1"
+        # Three distinct real database identities, synthetic acknowledgment
+        # metadata only. Authenticated human review and live Storage remain
+        # separate acceptance requirements.
+        semantic_reviewer = str(uuid.uuid4())
+        await raw.execute(
+            "INSERT INTO public.auth_users(user_id, tenant_id) VALUES ($1,$2)",
+            uuid.UUID(semantic_reviewer), uuid.UUID(tenant_a),
+        )
+        from ai_karen_engine.core.intelligence.ml.evaluation.contracts import diagnostic_sha256
+
+        confirmation_id = semantic_custody_review_id(proposal_id, "confirmed")
+        semantic_withdrawal_id = semantic_custody_review_id(proposal_id, "withdrawn")
+        confirmation = {
+            "outcome_id": confirmation_id,
+            "tenant_id": tenant_a,
+            "user_id": subject_a,
+            "source": "intelligence.ml",
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "metadata": {
+                "schema_version": SEMANTIC_CUSTODY_REVIEW_SCHEMA,
+                "phase": "confirmed",
+                "proposal_outcome_id": proposal_id,
+                "proposal_sha256": diagnostic_sha256(proposal),
+                "reviewer_user_id": semantic_reviewer,
+                "evaluator_user_id": reviewer_a,
+                "holdout_sha256": "b" * 64,
+                "confirmation_outcome_id": confirmation_id,
+            },
+        }
+        await store.save_unique_outcome_async(confirmation)
+        with pytest.raises(OutcomeStoreError):
+            await store.save_unique_outcome_async(confirmation)
+        for metadata in (
+            {**confirmation["metadata"], "reviewer_user_id": reviewer_a},
+            {**confirmation["metadata"], "runtime_authorized": True},
+            {**confirmation["metadata"], "confirmation_outcome_id": "foreign"},
+        ):
+            with pytest.raises(OutcomeStoreError):
+                await store.save_unique_outcome_async({
+                    **confirmation, "metadata": metadata,
+                })
+        reservation_id = semantic_evaluation_reservation_id(proposal_id)
+        reservation = {
+            "outcome_id": reservation_id, "tenant_id": tenant_a, "user_id": subject_a,
+            "source": "intelligence.ml", "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "metadata": {
+                "schema_version": SEMANTIC_EVALUATION_RESERVATION_SCHEMA,
+                "proposal_outcome_id": proposal_id,
+                "proposal_sha256": semantic_custody_payload_sha256(proposal),
+                "confirmation_outcome_id": confirmation_id,
+                "confirmation_sha256": semantic_custody_payload_sha256(confirmation),
+                "holdout_sha256": "b" * 64,
+                "plan_sha256": "c" * 64,
+                "source_snapshot_sha256": "e" * 64,
+                "reviewer_user_id": semantic_reviewer,
+                "evaluator_user_id": reviewer_a,
+            },
+        }
+        with pytest.raises(OutcomeStoreError):
+            await store.save_outcome_async(reservation)
+        with pytest.raises(OutcomeStoreError):
+            await store.save_unique_outcome_async({
+                **reservation, "metadata": {
+                    **reservation["metadata"], "confirmation_sha256": "f" * 64,
+                },
+            })
+        results = await asyncio.gather(
+            store.save_unique_outcome_async(reservation),
+            store.save_unique_outcome_async(reservation),
+            return_exceptions=True,
+        )
+        assert sum(result is None for result in results) == 1
+        assert sum(isinstance(result, OutcomeStoreError) for result in results) == 1
+        assert await asyncio.to_thread(
+            store.list_scoped_outcomes_by_ids,
+            tenant_a, user_id=subject_a, source="intelligence.ml", outcome_ids=[reservation_id],
+        ) == [reservation]
+        recovery_actor = AuthenticatedPrincipal(
+            user_id=subject_a, tenant_id=tenant_a, session_id="custodian-recovery",
+        )
+        recovered = await recover_semantic_reservation(
+            custodian=recovery_actor, holdout_sha256="b" * 64,
+            expected_plan_sha256="c" * 64, outcome_store=store,
+        )
+        assert recovered is not None and recovered.reservation_spent
+        assert recovered.reservation_outcome_id == reservation_id
+        assert recovered.execution_outcome == "unknown"
+        assert not recovered.review_withdrawn
+        assert not recovered.retry_authorized
+        assert not recovered.runtime_authorized
+        assert not recovered.promotion_eligible
+        with pytest.raises(OutcomeStoreError, match="commitment"):
+            await recover_semantic_reservation(
+                custodian=recovery_actor, holdout_sha256="b" * 64,
+                expected_plan_sha256="f" * 64, outcome_store=store,
+            )
+        assert await recover_semantic_reservation(
+            custodian=AuthenticatedPrincipal(
+                user_id=reviewer_a, tenant_id=tenant_a, session_id="other-owner",
+            ), holdout_sha256="b" * 64, expected_plan_sha256="c" * 64,
+            outcome_store=store,
+        ) is None
+        withdrawal = {
+            **confirmation,
+            "outcome_id": semantic_withdrawal_id,
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "metadata": {**confirmation["metadata"], "phase": "withdrawn"},
+        }
+        await store.save_unique_outcome_async(withdrawal)
+        with pytest.raises(OutcomeStoreError):
+            await store.save_unique_outcome_async(withdrawal)
+        with pytest.raises(OutcomeStoreError, match="withdrawn"):
+            await store.save_unique_outcome_async(reservation)
+        ids = [proposal_id, confirmation_id, semantic_withdrawal_id, reservation_id]
+        persisted = await asyncio.to_thread(
+            store.list_scoped_outcomes_by_ids,
+            tenant_a, user_id=subject_a, source="intelligence.ml", outcome_ids=ids,
+        )
+        assert {row["outcome_id"]: row for row in persisted} == {
+            row["outcome_id"]: row for row in (proposal, confirmation, withdrawal, reservation)
+        }
+        for tenant, user in ((tenant_a, reviewer_a), (tenant_b, subject_b)):
+            assert await asyncio.to_thread(
+                store.list_scoped_outcomes_by_ids,
+                tenant, user_id=user, source="intelligence.ml", outcome_ids=ids,
+            ) == []
+        async with raw.transaction():
+            await raw.execute("SET LOCAL ROLE karen_kcm_oracle_ci_reader")
+            await raw.execute(
+                "SELECT set_config('app.current_tenant_id',$1,true)", tenant_b,
+            )
+            assert await raw.fetchval(
+                "SELECT COUNT(*) FROM public.outcome_records WHERE outcome_id=ANY($1::text[])",
+                ids,
+            ) == 0
+        numeric = await asyncio.to_thread(
+            store.list_scoped_ml_predictor_outcomes,
+            tenant_a, user_id=subject_a, limit=1,
+        )
+        assert len(numeric) == 1
+        assert numeric[0]["metadata"]["schema_version"] == "ml_predictor_evidence_v1"
+        recovered = await recover_semantic_reservation(
+            custodian=recovery_actor, holdout_sha256="b" * 64,
+            expected_plan_sha256="c" * 64, outcome_store=store,
+        )
+        assert recovered is not None and recovered.review_withdrawn
+        assert recovered.execution_outcome == "unknown"
+        assert not recovered.retry_authorized
+
+        # Prove both orderings with real concurrent transactions. Do not
+        # infer blocking from a sleep: observe the wait edge in PostgreSQL.
+        for withdrawal_first, holdout_digest in ((True, "1" * 64), (False, "2" * 64)):
+            pid = semantic_custody_proposal_id(tenant_a, subject_a, holdout_digest)
+            cid = semantic_custody_review_id(pid, "confirmed")
+            wid = semantic_custody_review_id(pid, "withdrawn")
+            rid = semantic_evaluation_reservation_id(pid)
+            ordered_proposal = {
+                **proposal, "outcome_id": pid,
+                "metadata": {**proposal["metadata"], "holdout_sha256": holdout_digest},
+            }
+            await store.save_unique_outcome_async(ordered_proposal)
+            ordered_confirmation = {
+                **confirmation, "outcome_id": cid,
+                "metadata": {
+                    **confirmation["metadata"], "proposal_outcome_id": pid,
+                    "confirmation_outcome_id": cid, "holdout_sha256": holdout_digest,
+                    "proposal_sha256": semantic_custody_payload_sha256(ordered_proposal),
+                },
+            }
+            await store.save_unique_outcome_async(ordered_confirmation)
+            # Both event clocks are generated before lock acquisition.
+            # Commit order, not caller timestamps, decides the winner.
+            ordered_withdrawal = {
+                **ordered_confirmation, "outcome_id": wid,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+                "metadata": {**ordered_confirmation["metadata"], "phase": "withdrawn"},
+            }
+            ordered_reservation = {
+                **reservation, "outcome_id": rid,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+                "metadata": {
+                    **reservation["metadata"], "proposal_outcome_id": pid,
+                    "confirmation_outcome_id": cid, "holdout_sha256": holdout_digest,
+                    "proposal_sha256": semantic_custody_payload_sha256(ordered_proposal),
+                    "confirmation_sha256": semantic_custody_payload_sha256(ordered_confirmation),
+                },
+            }
+            winner, contender = (
+                (ordered_withdrawal, ordered_reservation) if withdrawal_first
+                else (ordered_reservation, ordered_withdrawal)
+            )
+            contender_pids = asyncio.Queue(maxsize=1)
+
+            async def append_contender():
+                async with async_transaction_scope(tenant_a) as session:
+                    backend = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                    await contender_pids.put(backend)
+                    await store.append_in_transaction(session, contender)
+
+            task = None
+            try:
+                async with async_transaction_scope(tenant_a) as session:
+                    holder = (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                    await store.append_in_transaction(session, winner)
+                    task = asyncio.create_task(append_contender())
+                    contender_pid = await asyncio.wait_for(contender_pids.get(), timeout=10)
+                    async with asyncio.timeout(10):
+                        while holder not in await raw.fetchval(
+                            "SELECT pg_blocking_pids($1)", contender_pid,
+                        ):
+                            assert not task.done(), "Contender bypassed proposal row lock"
+                            await asyncio.sleep(0.02)
+                    assert not task.done()
+                if withdrawal_first:
+                    with pytest.raises(OutcomeStoreError, match="withdrawn"):
+                        await asyncio.wait_for(task, timeout=10)
+                else:
+                    await asyncio.wait_for(task, timeout=10)
+            finally:
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            observed = await asyncio.to_thread(
+                store.list_scoped_outcomes_by_ids,
+                tenant_a, user_id=subject_a, source="intelligence.ml",
+                outcome_ids=[pid, cid, wid, rid],
+            )
+            assert {row["outcome_id"] for row in observed} == (
+                {pid, cid, wid} if withdrawal_first else {pid, cid, wid, rid}
+            )
+            recovered = await recover_semantic_reservation(
+                custodian=recovery_actor, holdout_sha256=holdout_digest,
+                expected_plan_sha256="c" * 64, outcome_store=store,
+            )
+            if withdrawal_first:
+                assert recovered is None
+            else:
+                assert recovered is not None and recovered.review_withdrawn
+                assert recovered.execution_outcome == "unknown"
+                assert not recovered.retry_authorized
     finally:
         await raw.close()
 

@@ -95,6 +95,65 @@ CI/static tests cannot substitute for a real bot account and real network
 acceptance. Until that evidence exists, report **source candidate**, not
 consumer-ready or live connected.
 
+## Durable Vault snapshot authority (KTELEGRAM-V2-02C)
+
+The canonical Identity Vault resolves an internal channel credential snapshot
+from its existing provider, credential and encrypted secret rows. The existing
+`resolve_channel_secrets` API remains a compatibility projection of that single
+read owner. No channel-specific secret store or migration is introduced.
+
+The Vault locks the credential and provider rows using the existing personal
+model-key access pattern, refreshes ORM state, rechecks tenant, provider,
+status, expiry and secret parent ownership, and commits the existing access
+audit before returning the snapshot. A deterministic, versioned equality
+identifier covers tenant, installation, credential and provider IDs, current
+durable update timestamps, exact requested secret types, secret row IDs and
+SHA-256 digests of encrypted (not plaintext) values. Ordering is canonical.
+Rotation, re-encryption and metadata updates conservatively change the version.
+Neither version nor decrypted material belongs in ordinary logs or HTTP views.
+
+This is a snapshot of the stored credential bundle, not a durable activation
+or authorization grant. The SQL locks end at audit commit; later credential
+changes remain possible. The existing registration claim does not yet record
+this version, and existing registrations cannot be retroactively attested.
+Before restart recovery, bind the exact snapshot used by the provider mutation
+to its durable claim, fence the completion and recovery against rotation,
+and reject legacy claims without sufficient version evidence. Matching
+getMe/getWebhookInfo responses alone cannot verify the remote signing secret.
+No new resume or provider mutation path is introduced here.
+
+The host-bound `ChannelVaultSecretResolver.resolve_snapshot` now exposes
+the single audited snapshot for trusted callers requiring generation evidence.
+Do not separately resolve a version and a plaintext bundle, or fall back to
+unversioned reads on snapshot failure. Existing transport mapping callers
+remain compatible.
+
+The existing disposable `tests/integration/test_plugin_vault_postgres.py`
+scenario now exercises the channel snapshot under its restricted database
+role. A paused access audit and independent PostgreSQL NOWAIT probes check
+that both credential and provider rows remain locked, followed by canonical
+rotation, cross-tenant denial, disabled-provider denial and failed-audit
+checks. This is submitted test coverage, not a claim of passing live proof.
+
+### Registration-binding prerequisite (KTELEGRAM-V2-02D)
+
+Extend the existing registration claim rather than create a second ledger.
+The claim must bind the exact audited snapshot used for the native POST,
+not a separate preflight version read. Revalidate that generation at
+completion and resume; keep unresolved claims and global bot ownership
+fenced. Legacy claims without version evidence must remain ineligible for
+restart authorization. An uncertain POST followed by a matching URL
+does not independently attest the signing secret, even if the local
+credential version matches: a pre-existing webhook can have that URL.
+Distinguish provider acceptance of the exact secret-bearing mutation from
+read-only reconciliation. A version field alone cannot upgrade uncertain
+or legacy evidence to trusted restart proof.
+
+Acceptance requires the existing channel secret-resolution and resolver test
+suites plus real PostgreSQL concurrent read/rotation, provider disable and
+audit rollback proof. The version contract is deterministic but is not a
+monotonic database sequence; never interpret version order as freshness.
+
 ## Source verification commands
 
 Run the targeted native transport and channel contract tests before relying on
@@ -218,6 +277,39 @@ obtained from canonical deployment configuration before implementing any
 provider mutation. There is no automatic Telegram retry or webhook
 registration in this slice. Failure and revision conflicts never return a
 token, provider response body, native URL or Vault reference.
+
+## Governed local Telegram deactivation (KTELEGRAM-V2-02A)
+
+The Telegram host forwards the operator's exact expected revision to the
+existing locked activation service. A revision changed between ingress and
+the service's durable read is rejected before starting the transport.
+
+A verified channel operator may request ordinary local deactivation using
+`POST /api/channels/personal/operator/telegram/connections/{connection_id}/deactivate`
+with only a strict positive `expected_revision`. The existing host and
+RuntimePolicy issue and revalidate `channel.deactivate`; the canonical
+activation service performs the durable disable CAS before stopping the
+process-local adapter. This operation requires an installed eligible host
+and does not bypass unresolved registration claim or other SQL guards.
+
+A success response identifies only the exact disabled connection and new
+revision, with `provider_unlink_verified=false`,
+`credential_erasure_verified=false`, and `live_connected=false`.
+These are bounded evidence states, not assertions about remote cleanup.
+No deleteWebhook request, bot ownership transfer, credential removal,
+retirement request, or automatic resume is performed. Already dispatched
+provider operations cannot be recalled.
+
+A blocked or uncertain webhook registration claim must be reconciled
+through existing authorized recovery; do not clear or bypass it. A
+durably enabled connection whose host restarted is not automatically
+resumed. Re-registration, safe revision reconciliation and credential
+replacement remain separate acceptance slices, not implied by deactivation.
+
+Verify the existing host lifecycle and personal channel API suites,
+including exact revision forwarding, wrong tenant/connection/adapter,
+policy denial, invalid persistence projection and masked failures.
+Require exact-head CI and independent review before merging.
 
 ## Canonical public webhook origin (provider mutation prerequisite)
 
@@ -430,8 +522,9 @@ accepts only `{"expected_revision": 2}`. It requires an authenticated,
 active verified operator and a fresh `channel.recover` RBAC, RuntimePolicy
 and action-gate decision. The trusted host checks the enabled tenant-scoped
 Telegram connection, exact revision, and durable claim. Only an **expired
-`uncertain`** claim is eligible. A pending, unexpired, absent, or previously
-verified claim is not promoted.
+`uncertain`** claim is eligible for provider verification. An expired
+`in_flight` claim is eligible only for SQL quarantine, as described below.
+An unexpired, absent, or previously verified claim is not promoted.
 
 The canonical adapter resolves one bot token from the host-governed Vault,
 performs read-only `getMe` and `getWebhookInfo` using that **same token**,
@@ -449,8 +542,25 @@ inbound messages, successful model execution or delivery of an outbound
 reply. It never issues `setWebhook`, `deleteWebhook`, retries an unknown
 POST, deletes a claim, changes the owner, or erases credentials.
 
-An interrupted `in_flight` claim remains blocked and requires a separate
-governed recovery design; a claim expiry alone never authorizes a retry.
+### KTELEGRAM-V2-02D1: abandoned claim quarantine
+
+The same authorized recovery endpoint can atomically transition an expired
+`in_flight` claim to `uncertain`. This path requires the matching enabled
+Telegram connection revision and its retained global bot owner. It does
+not require an active adapter or configured public webhook origin and makes
+no provider call. The response is strictly
+`{"claim_verified":false,"claim_released":false,"bot_ownership_released":false,"live_connected":false}`.
+A false verification result here means quarantine committed, not provider
+acceptance. A concurrent winner or stale transition is reported as unverified.
+A separate authorized call is required for any read-only provider recovery.
+
+The claim token and owner remain unchanged; late completions cannot promote
+an already quarantined claim. An expired lease alone does not authorize a
+retry, ownership release, or credential-bound runtime attestation. A matching
+provider URL also does not prove the exact registered signing secret.
+The real PostgreSQL claim-concurrency suite covers quarantine races, stale
+scope, late completion and continued mutation/lifecycle denial. Execution
+and independent review are required before acceptance.
 No cross-tenant bot ownership transfer is provided. An external operator
 could change Telegram's webhook after any observation, so real inbound
 and outbound acceptance remains mandatory before declaring the channel live.
@@ -537,3 +647,102 @@ No fixture, offline test or operator scheduling response may set
 `live_connected=true`. Keep the live-readiness claim
 unverified until the deployed provider round trip and durable SQL evidence
 are both independently observed.
+
+## Activation credential continuity (KTELEGRAM-V2-01)
+
+A process-local Telegram activation binds the exact tenant, connection revision,
+credential reference, bot token and webhook secret observed at successful
+provider identity verification. Only a process-local keyed digest of the
+credential bundle is retained; plaintext is obtained from the existing audited
+Vault resolver for each operation. This digest is not a new credential store
+or durable bot-ownership authority.
+
+Native authentication, delivery and provider inspections/mutations that resolve
+credentials must reject drift before native work. The adapter rechecks its
+activation generation after the asynchronous Vault read, so a stopped
+activation cannot authorize a new provider call from that read, even if the
+same credentials are subsequently reactivated. A pending start is scoped to
+the tenant, connection and revision and is invalidated by stop, initialize
+or shutdown. A late Vault or provider identity response cannot publish a
+revoked activation or overwrite a newer attempt. Parallel starts of the
+same key and host-service rebinding during startup are rejected. A changed bundle is not accepted
+by another start at the same active revision. Rotate credentials through a
+separately authorized lifecycle transition and fresh activation; do not edit a
+running credential and assume the webhook or bot is still verified. An already
+dispatched provider request cannot be recalled by this local check.
+
+Local running state alone is not fresh provider or Vault evidence. Restart,
+credential reconciliation, deactivation, and controlled credential replacement
+need their own verified lifecycle journeys. This change does not enable generic
+plugin execution, alter durable bot ownership, or certify live delivery.
+
+Regression evidence required: existing Telegram transport suite, including
+same-revision bot token, webhook secret and handle drift, new-revision
+activation, and stop during Vault resolution. Exact-head CI and independent
+review are required before merging.
+
+### Restart recovery prerequisite (KTELEGRAM-V2-02B)
+
+An enabled connection after process restart is not an active transport.
+The existing process-local credential digest is intentionally not durable.
+The existing registration claim and numeric bot ownership records must
+match the persisted connection revision. Telegram getMe and getWebhookInfo
+can attest the bot identity and configured destination with one resolved
+token, but getWebhookInfo does not attest the registered webhook signing
+secret. Existing recovery methods require an already active transport.
+
+Do not call ordinary start as a substitute for resume, or mark a restarted
+connection active merely because the bot and URL match. Audit the existing
+Vault credential version/rotation contract and durable registration
+evidence before implementing a staged, separately authorized resume that
+publishes local activation only after evidence is verified. The design
+must address stale or uncertain claims without automatically issuing
+setWebhook, releasing ownership, bypassing database guards or exposing
+credentials. A verified registration at an older revision is not a
+fresh claim. No restart endpoint or live-connectivity claim is added by
+the activation-generation correction.
+
+Regression tests additionally cover startup interrupted by stop,
+initialize or shutdown at either the Vault or provider boundary,
+same-credential stop/restart during an outstanding Vault read, stale
+start completion, duplicate startup and host-service rebinding.
+
+### First-class channel development sequence (proposed, not acceptance)
+
+Reuse the installed manifest, ChannelHost, identity links, RuntimePolicy,
+ChatRuntime and durable inbox/outbox. Do not grant a transport independent AI
+or tool execution. Audit each owner and current journey before implementing
+each slice.
+
+| Slice | Outcome and acceptance gate |
+| --- | --- |
+| KTELEGRAM-V2-01 | Credential continuity and exact-head regression proof. |
+| KTELEGRAM-V2-02 | Audit operator onboarding, authorized deactivate/rotate/reconcile/restart and identity link/revoke journeys; close proven gaps through ChannelHost. |
+| KCHANNEL-CANON-03 | Audit shared channel inventory, typed readiness and Comms Center journeys; show only backend-evidenced lifecycle and delivery states. |
+| KCHANNEL-CANON-04 | Audit text limits and implement capability-aware rendering, durable ordered multipart delivery and partial/unknown outcomes through the shared outbox; never retry ambiguous sends blindly. |
+| KTELEGRAM-V2-05 | Audit conversation continuity, memory, tools, agents and jobs through canonical ChatRuntime; verify cross-surface identity, tenant isolation and source provenance. |
+| KTELEGRAM-V2-06 | Add capability-gated native progress, formatting, commands and interactive controls; bind callbacks and approvals to scoped actor, action and expiry. |
+| KCHANNEL-CANON-07 | Audit shared attachment ingestion and artifact delivery before adding Telegram voice, image and document support. Bound file sizes, validate types, quarantine untrusted content and preserve authorization. |
+| KCHANNEL-CANON-08 | Audit opted-in agent and automation notifications, recipient binding, cancellation and delivery evidence. |
+| KTELEGRAM-V2-09 | Real PostgreSQL, deployed HTTPS, linked bot round trip, revocation, restart, recovery, browser and independent review acceptance. Publish only proven capabilities. |
+
+Telegram private chat remains the initial scope. Group access, business-account
+operation, richer native streaming and provider-specific capabilities require
+separate threat models and evidence. Provider API support is not proof that
+Karen currently supports a feature; manifest flags must follow implementation
+and tests. Never represent a Bot API send acknowledgement as read/delivery
+evidence. The current platform's private text scope remains unchanged.
+
+### Multi-await provider operation activation fencing
+
+Registration and recovery now retain the exact process-local activation
+proof across provider awaits. A stopped or replaced activation cannot
+initiate `setWebhook` after a delayed identity response, issue the next
+read-back after revocation, or publish a successful result from a revoked
+generation. The same credential bundle after restart is not the same
+activation. An already dispatched provider request cannot be recalled;
+registration remains uncertain if revocation occurs after dispatch. This
+is local lifecycle fencing, not durable claim or Vault-generation attestation.
+Regression coverage exercises stop, shutdown, initialize, same-credential
+restart, identity, mutation and read-back interleavings. Exact-head CI and
+independent review are required before acceptance.

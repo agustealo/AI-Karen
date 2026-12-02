@@ -1059,6 +1059,13 @@ class RuntimePolicyEnforcer:
                 and 0 <= external_requests <= external_limit
             )
 
+    @staticmethod
+    async def authorize_response_feedback_write(
+        *, context: "ChatExecutionContext", db_session: Any,
+    ) -> None:
+        """Authorize owner feedback only; persistence verifies the exact source."""
+        await context.revalidate_runtime_feedback_session(db_session=db_session)
+
     async def authorize_generated_text_write(
         self, *, context: "ChatExecutionContext",
         plan: AuthorizedExecutionPlan, meter: Any,

@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Mapping
 
 from ai_karen_engine.services.identity_vault.credential_vault_service import (
+    ChannelCredentialSnapshot,
     CredentialVaultService,
 )
 
@@ -45,6 +46,23 @@ class ChannelVaultSecretResolver:
     ) -> Mapping[str, str]:
         """Resolve native transport secrets with an audited host principal."""
         return await self._vault.resolve_channel_secrets(
+            tenant_id=uuid.UUID(tenant_id),
+            actor_user_id=self._service_principal_id,
+            installation_id=self._installation_id,
+            credential_handle=credential_handle,
+            required_secret_types=self._required_secret_types,
+        )
+
+    async def resolve_snapshot(
+        self, *, tenant_id: str, credential_handle: str,
+    ) -> ChannelCredentialSnapshot:
+        """Host-only coherent generation and secrets for provider operations.
+
+        Keep the legacy mapping interface intact. Callers requiring a version
+        must use this single snapshot rather than resolve the mapping and
+        version in separate reads. This is not lifecycle authorization.
+        """
+        return await self._vault.resolve_channel_credential_snapshot(
             tenant_id=uuid.UUID(tenant_id),
             actor_user_id=self._service_principal_id,
             installation_id=self._installation_id,

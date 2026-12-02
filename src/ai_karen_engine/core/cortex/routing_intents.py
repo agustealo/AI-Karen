@@ -172,6 +172,8 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
         # Descriptions from a generative model are not evidence of live tools.
         "triggers": ["what tools can you use", "your unique capabilities"],
         "patterns": [
+            # A request for an example is read-only, not a recurring-task grant.
+            r"^(?:please\s+)?(?:create|give|show)\s+(?:me\s+)?an?\s+example\s+of\s+(?:a\s+)?daily\s+task\s+to\s+(?:showcase|demonstrate)\s+your\s+(?:abilities|capabilities)[?!.]*$",
             r"^(?:first[,]?\s+)?what\s+are\s+(?:your|karen'?s)\s+(?:(?:unique|current|actual|available)\s+)?(?:capabilities|abilities|tools|features)[?!.]*$",
             r"^what\s+(?:tools|capabilities|features)\s+do\s+(?:you|karen)\s+(?:(?:currently|actually|right\s+now)\s+)?(?:have|offer|support|have\s+available)(?:\s+(?:available|right\s+now|to\s+me))?[?!.]*$",
             r"^(?:which|what)\s+(?:tools|capabilities)\s+are\s+(?:currently\s+)?(?:available|enabled|accessible)\s+(?:to\s+you|in\s+karen|for\s+karen)[?!.]*$",
@@ -213,6 +215,9 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
         # definitions and generated prose are not execution evidence.
         "triggers": ["start timer", "set a timer", "timer running", "show timer", "timer reminder", "countdown"],
         "patterns": [
+            # A duration-qualified stop clock is a countdown request; an
+            # unqualified stopwatch is not a durable countdown contract.
+            r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:a\s+)?\d{1,5}\s*(?:second|minute|hour|sec|min|hr)s?\s+stop[ -]?clock[?!.]*$",
             r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:(?:me\s+)?a\s+)?(?:\d+\s*(?:second|minute|hour|sec|min|hr)s?\s+)?(?:timer|countdown)(?:\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?)?[?!.]*$",
             r"^(?:please\s+)?(?:start|set|create|begin)\s+(?:me\s+)?(?:a\s+)?(?:timer|countdown)\s+(?:for|of)\s+\d+\s*(?:second|minute|hour|sec|min|hr)s?[?!.]*$",
             r"^(?:please\s+)?(?:show|display|open|hide|stop|pause|resume|cancel|restart|reset)\s+(?:(?:me\s+)?(?:the|my|a|live)\s+)?(?:live\s+)?(?:timer|countdown)[?!.]*$",
@@ -294,7 +299,7 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
             r"^(?:please\s+)?(?:the\s+)?stop\s*watch(?:\s+status)?[?!.]*$",
             r"\b(?:use|open|show|launch|start|run|begin|pause|resume|continue|stop|reset|clear|pin|check|create|make|give|put|add|enable|pull\s+up|bring\s+up)\b[^?!.]*\bstop\s*watch\b",
             r"\bstop\s*watch\b[^?!.]*\b(?:start|run|pause|resume|stop|reset|clear|pin|status|inside\s+chat|pinned|available)\b",
-            r"\b(?:start|run|begin|set|pause|resume|stop|reset)\b[^?!.]*\bstop\s*clock\b",
+            r"^(?:please\s+)?(?:start|run|begin|set|pause|resume|stop|reset)\s+(?:(?:the|my|a)\s+)?stop[ -]?clock[?!.]*$",
         ],
         "required_capability": "time_query",
         "preferred_plugin": "time-query",
@@ -312,6 +317,8 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
             r"^what\s+the\s+time[?!.]*$",
             # Short contextual calendar requests must not become model guesses.
             r"^(?:the\s+)?date[?!.]*$",
+            # Use the same clock observation for a bare hour request.
+            r"^(?:the\s+)?hour[?!.]*$",
             r"^what\s+time\s+is\s+it(?:\s+right\s+now)?(?:\s+(?:in|for)\s+.+)?[?!.]*$",
             r"^what(?:'s|s|\s+is)\s+the\s+(?:current\s+)?time(?:\s+(?:in|for)\s+.+)?[?!.]*$",
             r"^current\s+time(?:\s+(?:in|for)\s+.+)?[?!.]*$",
@@ -533,6 +540,21 @@ def _looks_like_location_first_weather(query: str) -> bool:
     return _looks_like_location_phrase(location)
 
 
+@dataclass(frozen=True, slots=True)
+class RequestOutcomeEvidence:
+    """Outcome-oriented cognitive evidence; never an authorization grant."""
+
+    user_goal: str
+    requested_outcome: str
+    freshness_required: bool = False
+    execution_required: bool = False
+    mutation_requested: bool = False
+    llm_only_sufficient: bool = True
+    temporal_window: Optional[str] = None
+    subject: Optional[str] = None
+    no_web_requested: bool = False
+
+
 @dataclass(slots=True)
 class CapabilityDecision:
     intent: str
@@ -546,6 +568,7 @@ class CapabilityDecision:
     allow_llm_only: bool = True
     requires_chat_capable_model: bool = True
     missing_requirements: List[str] = field(default_factory=list)
+    outcome_evidence: Optional[RequestOutcomeEvidence] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -726,6 +749,310 @@ def _plugin_inspection_decision(
     )
 
 
+_NO_WEB_RESTRICTION = re.compile(
+    r"\b(?:without\s+(?:searching|using|going|browsing|looking(?:\s+it\s+up)?)\s+"
+    r"(?:online|the\s+web|the\s+internet|web\s+search)|"
+    r"don'?t\s+search\s+(?:online|the\s+web|the\s+internet)|"
+    r"do\s+not\s+search\s+(?:online|the\s+web|the\s+internet)|"
+    r"no\s+web\s+search|offline\s+only|from\s+memory\s+only)\b",
+    re.IGNORECASE,
+)
+
+_ATTRIBUTED_SPEECH_PREFIX = re.compile(
+    r"^(?:he|she|they|someone|a\s+user|the\s+user|my\s+friend)\s+"
+    r"(?:said|asked|wrote|replied|quoted)\b",
+    re.IGNORECASE,
+)
+
+_EDUCATIONAL_OR_CODE_REQUEST = re.compile(
+    r"^(?:please\s+)?(?:"
+    r"(?:explain|describe|summarize)\s+(?:the\s+)?(?:history|background|origin|concept|theory)\b"
+    r"|teach\s+me\s+how\s+to\b"
+    r"|(?:write|show|give)\s+(?:me\s+)?(?:a\s+)?(?:python|javascript|typescript|java|rust|go|c\+\+|sql|bash|code|script)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_LEADING_COURTESY = re.compile(
+    r"^(?:please|hey\s+karen|karen)(?:[,\s]+|$)",
+    re.IGNORECASE,
+)
+
+_REQUEST_ENVELOPE_PREFIX = re.compile(
+    r"^(?:"
+    r"(?:can|could|would)\s+you\s+(?:please\s+)?(?:get|give|tell|show|find|fetch|bring|pull\s+up)\s+(?:me\s+)?"
+    r"|i\s+(?:want|need)\s+(?:to\s+(?:see|know|hear|get|read)\s+)?"
+    r"|i(?:'d|\s+would)\s+like\s+(?:to\s+(?:see|know|hear|get|read)\s+)?"
+    r"|(?:give|get|bring|show|tell)\s+me\s+"
+    r"|(?:what(?:'s|\s+is|\s+are)|is\s+there|are\s+there)\s+"
+    r"|any\s+"
+    r")",
+    re.IGNORECASE,
+)
+
+_PUBLIC_CURRENT_INFO_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "latest",
+        re.compile(
+            r"^(?:the\s+)?(?P<window>latest|current|recent|breaking|today'?s?|live)\s+"
+            r"(?:news|headlines|current\s+events|events|developments|updates?|stories|happenings)"
+            r"(?:\s+(?:about|on|in|from|out\s+of|for|around|across)\s+(?P<subject>[^?!.]{2,120}))?"
+            r"[?!.]*$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "today",
+        re.compile(
+            r"^(?:the\s+)?current\s+events"
+            r"(?:\s+(?:in|around|across|for|about|from)\s+(?P<subject>[^?!.]{2,120}))?"
+            r"[?!.]*$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "today",
+        re.compile(
+            r"^(?P<subject>[a-z][a-z0-9 .'-]{1,60})\s+"
+            r"(?:latest\s+)?(?:news|headlines|current\s+events|events|updates?)\s+"
+            r"(?P<window>today|right\s+now|this\s+week|live)[?!.]*$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "now",
+        re.compile(
+            r"^(?:what(?:'s|\s+is)\s+)?(?:happening|going\s+on)\s+"
+            r"(?:right\s+now\s+)?(?:in|around|across)\s+(?P<subject>[^?!.]{2,120})"
+            r"[?!.]*$",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_TRAILING_TIME_WINDOW = re.compile(
+    r"\s+(?P<window>today|right\s+now|this\s+week|this\s+morning|this\s+weekend|tonight)$",
+    re.IGNORECASE,
+)
+
+_TASK_ACTION_PREFIX = re.compile(
+    r"^(?:(?:i\s+(?:want|need)\s+(?:you\s+to\s+)?|i(?:'d|\s+would)\s+like\s+(?:you\s+to\s+)?|(?:can|could|would)\s+you\s+(?:please\s+)?)?)"
+    r"(?:create|make|run|start|set\s+up)\b",
+    re.IGNORECASE,
+)
+
+_POLITE_PLANNER_CREATE_PATTERN = re.compile(
+    r"^(?:i\s+(?:want|need)\s+(?:you\s+to\s+)?|i(?:'d|\s+would)\s+like\s+(?:you\s+to\s+)?|(?:can|could|would)\s+you\s+(?:please\s+)?)"
+    r"(?:create|add|make)\s+(?:me\s+)?(?:a\s+)?(?:simple\s+|personal\s+)?(?:task|commitment)\s+(?:to|for)\s+\S",
+    re.IGNORECASE,
+)
+
+
+def _strip_leading_courtesy(text: str) -> str:
+    value = text.strip()
+    for _ in range(3):
+        updated = _LEADING_COURTESY.sub("", value, count=1).strip()
+        if updated == value:
+            break
+        value = updated
+    return value
+
+
+_COMPOUND_SIDE_EFFECT = re.compile(
+    r"\b(?:"
+    r"send\s+(?:an?\s+)?(?:email|message|slack|sms|notification)"
+    r"|email\s+(?:it|them|this|me|to)"
+    r"|delete|remove|drop|wipe|post\s+to|publish"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _has_compound_side_effect(q: str) -> bool:
+    return bool(q and _COMPOUND_SIDE_EFFECT.search(q))
+
+
+def _is_quoted_or_attributed_request(query: str) -> bool:
+    raw = str(query or "").strip()
+    if not raw:
+        return False
+    if len(raw) >= 2 and raw[0] in ('"', "'", "\u201c") and raw.rstrip("?!.")[-1:] in ('"', "'", "\u201d"):
+        return True
+    return bool(
+        _ATTRIBUTED_SPEECH_PREFIX.match(raw)
+        and any(ch in raw for ch in ('"', "\u201c"))
+    )
+
+
+def _is_educational_or_code_request(q: str) -> bool:
+    return bool(q and _EDUCATIONAL_OR_CODE_REQUEST.search(q))
+
+
+def _has_no_web_restriction(q: str) -> bool:
+    return bool(q and _NO_WEB_RESTRICTION.search(q))
+
+
+def _is_private_resource_query(q: str) -> bool:
+    has_private_owner = bool(re.search(
+        r"\b(?:my|our|your|his|her|their|its|mine|ours|yours|hers|theirs|"
+        r"private|internal|confidential)\b",
+        q,
+    ))
+    if not has_private_owner:
+        return False
+    return bool(re.search(
+        r"\b(?:project|repo|codebase|file|document|workspace|account|notes|"
+        r"tasks?|team|company|update|updates|status|latest|developments?|"
+        r"happening|going\s+on)\b",
+        q,
+    ))
+
+
+def _resolve_public_current_info_outcome(
+    query: str,
+    q: str,
+    *,
+    confidence: float,
+) -> Optional[CapabilityDecision]:
+    """Resolve general natural-language requests for current public information."""
+    if (
+        not q
+        or len(q) > 300
+        or _is_quoted_or_attributed_request(query)
+        or _is_educational_or_code_request(q)
+        or _is_private_resource_query(q)
+        or _has_compound_side_effect(q)
+    ):
+        return None
+
+    no_web = _has_no_web_restriction(q)
+    core = _NO_WEB_RESTRICTION.sub("", q).strip(" ,.;:!?")
+    core = _strip_leading_courtesy(" ".join(core.split()))
+    stripped = _REQUEST_ENVELOPE_PREFIX.sub("", core, count=1).strip()
+
+    for default_window, pattern in _PUBLIC_CURRENT_INFO_PATTERNS:
+        match = pattern.fullmatch(stripped) or pattern.fullmatch(core)
+        if match is None:
+            continue
+        raw_subject = (match.groupdict().get("subject") or "").strip(" ,.;:!?")
+        window = (match.groupdict().get("window") or default_window).strip()
+        if raw_subject:
+            trailing = _TRAILING_TIME_WINDOW.search(raw_subject)
+            if trailing is not None:
+                window = trailing.group("window").strip()
+                raw_subject = raw_subject[:trailing.start()].strip(" ,.;:!?")
+        subject = raw_subject or None
+        if no_web:
+            return CapabilityDecision(
+                intent="general.chat",
+                subtype="no_web_freshness_disclosure",
+                confidence=confidence,
+                requires_tool=False,
+                requires_live_data=False,
+                allow_llm_only=True,
+                requires_chat_capable_model=True,
+                outcome_evidence=RequestOutcomeEvidence(
+                    user_goal="respect_no_web_constraint",
+                    requested_outcome="disclose_freshness_without_web",
+                    freshness_required=True,
+                    execution_required=False,
+                    mutation_requested=False,
+                    llm_only_sufficient=True,
+                    temporal_window=window,
+                    subject=subject,
+                    no_web_requested=True,
+                ),
+            )
+        route = CAPABILITY_ROUTES["search.general"]
+        return CapabilityDecision(
+            intent="search.general",
+            confidence=max(confidence, 0.85),
+            requires_tool=True,
+            requires_live_data=True,
+            capability=route.get("required_capability"),
+            preferred_plugin=route.get("preferred_plugin"),
+            handler=route.get("handler"),
+            requires_chat_capable_model=False,
+            allow_llm_only=False,
+            outcome_evidence=RequestOutcomeEvidence(
+                user_goal="retrieve_current_information",
+                requested_outcome="current_news_or_events",
+                freshness_required=True,
+                execution_required=True,
+                mutation_requested=False,
+                llm_only_sufficient=False,
+                temporal_window=window,
+                subject=subject,
+                no_web_requested=False,
+            ),
+        )
+    return None
+
+
+def _resolve_task_outcome(
+    query: str,
+    q: str,
+    *,
+    confidence: float,
+) -> Optional[CapabilityDecision]:
+    """Distinguish bounded autonomous task demonstrations from personal planner tasks."""
+    if (
+        not q
+        or len(q) > 300
+        or _is_quoted_or_attributed_request(query)
+        or _is_educational_or_code_request(q)
+    ):
+        return None
+    normalized = _strip_leading_courtesy(q)
+    if (
+        _has_compound_side_effect(normalized)
+        or re.search(r"\b(?:daily|recurring|every\s*day|example\s+of)\b", normalized)
+    ):
+        return None
+    if (
+        _TASK_ACTION_PREFIX.match(normalized) is not None
+        and re.search(r"\b(?:task|job|workflow)\b", normalized) is not None
+        and re.search(r"\b(?:monitor|autonomously|autonomous|showcase|demonstrate)\b", normalized) is not None
+    ):
+        return CapabilityDecision(
+            intent="runtime.inspect",
+            subtype="autonomous_task_demonstration",
+            confidence=max(confidence, 0.85),
+            requires_tool=True,
+            requires_live_data=True,
+            capability="runtime.inspect",
+            allow_llm_only=False,
+            requires_chat_capable_model=False,
+            outcome_evidence=RequestOutcomeEvidence(
+                user_goal="demonstrate_autonomous_task",
+                requested_outcome="bounded_capability_demonstration",
+                freshness_required=True,
+                execution_required=True,
+                mutation_requested=False,
+                llm_only_sufficient=False,
+            ),
+        )
+    if _POLITE_PLANNER_CREATE_PATTERN.match(normalized) is not None:
+        return CapabilityDecision(
+            intent="planner.create",
+            confidence=max(confidence, 0.85),
+            requires_tool=True,
+            requires_live_data=True,
+            capability="planner.create",
+            allow_llm_only=False,
+            requires_chat_capable_model=False,
+            outcome_evidence=RequestOutcomeEvidence(
+                user_goal="create_personal_task",
+                requested_outcome="durable_planner_task",
+                freshness_required=True,
+                execution_required=True,
+                mutation_requested=True,
+                llm_only_sufficient=False,
+            ),
+        )
+    return None
+
+
 def resolve_capability_decision(
     query: str,
     *,
@@ -795,6 +1122,9 @@ def resolve_capability_decision(
         r"\b(?:my|our|your|his|her|their|its|mine|ours|yours|hers|theirs|"
         r"private|internal|confidential|this)\b", q
     )) and bool(re.search(r"\b(?:happening|going on)\b", q))
+    private_resource = private_update or private_happening or _is_private_resource_query(q)
+    no_web_requested = _has_no_web_restriction(q)
+    quoted_speech = _is_quoted_or_attributed_request(query)
 
     # Specialized routes use bounded intent patterns, not substring hits. This
     # keeps deterministic fallback available when Intelligence is offline while
@@ -802,12 +1132,21 @@ def resolve_capability_decision(
     for intent, config in CAPABILITY_ROUTES.items():
         if handoff_question is not None and intent != "search.general":
             continue
+        if quoted_speech and handoff_question is None:
+            continue
         patterns = config.get("patterns", [])
         matched = handoff_question is not None or any(
             re.search(pattern, q, flags=re.IGNORECASE)
             for pattern in patterns
         )
-        if intent == "search.general" and (private_update or private_happening):
+        if intent == "search.general" and (
+            private_update
+            or private_happening
+            or (
+                handoff_question is None
+                and (private_resource or no_web_requested or _is_educational_or_code_request(q))
+            )
+        ):
             matched = False
         if intent == "time.current":
             matched = matched or _looks_like_shorthand_time(query)
@@ -817,6 +1156,8 @@ def resolve_capability_decision(
                 or _looks_like_location_first_weather(query)
                 or _looks_like_forecast_target(query)
             )
+            if handoff_question is None and no_web_requested:
+                matched = False
         if matched:
             return CapabilityDecision(
                 intent=intent,
@@ -836,9 +1177,22 @@ def resolve_capability_decision(
                 ),
             )
 
+    # Outcome-oriented resolution for natural-language task demonstrations,
+    # polite personal task requests, and public live-information queries.
+    if handoff_question is None:
+        task_outcome = _resolve_task_outcome(query, q, confidence=confidence)
+        if task_outcome is not None:
+            return task_outcome
+        if not private_resource:
+            current_info_outcome = _resolve_public_current_info_outcome(
+                query, q, confidence=confidence,
+            )
+            if current_info_outcome is not None:
+                return current_info_outcome
+
     # Explicit general search retrieval options route any non-private query
     # to search.general when no other specialized capability matched.
-    if (has_search_options or research_continuation) and not (private_update or private_happening):
+    if (has_search_options or research_continuation) and not private_resource and not no_web_requested:
         route = CAPABILITY_ROUTES["search.general"]
         return CapabilityDecision(
             intent="search.general",

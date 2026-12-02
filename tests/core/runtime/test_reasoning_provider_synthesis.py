@@ -709,3 +709,25 @@ def test_durable_premise_execution_projection_rejects_invalid_evidence(mutation)
     assert ChatRuntime._inspect_premise_assessment_delivery(
         decision, meta, text=text, success=True, transcript_status="failed",
     ) is None
+
+@pytest.mark.parametrize("has_generation_receipt", [False, True])
+def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
+    from ai_karen_engine.core.runtime.contracts import ResponseProvenance, ResponseSource
+
+    stale = ResponseProvenance(
+        response_source=ResponseSource.MODEL, provider="stale", model="stale",
+    )
+    receipt = ResponseProvenance(
+        response_source=ResponseSource.MODEL, provider="actual", model="actual",
+    )
+    reasoning = {"reasoning_id": "analysis", "provenance": stale}
+    generation = {"actual_provider": "actual", "actual_model": "actual"}
+    if has_generation_receipt:
+        generation["provenance"] = receipt
+    combined = ChatRuntime._combine_reasoning_and_generation_receipts(reasoning, generation)
+    assert combined["reasoning_id"] == "analysis"
+    assert reasoning["provenance"] is stale
+    if has_generation_receipt:
+        assert combined["provenance"] is receipt
+    else:
+        assert "provenance" not in combined

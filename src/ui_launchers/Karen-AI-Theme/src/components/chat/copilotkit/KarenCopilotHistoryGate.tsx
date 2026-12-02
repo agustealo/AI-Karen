@@ -240,9 +240,11 @@ export function KarenCopilotHistoryGate({
   conversationId,
   children,
   onStartNewConversation,
+  feedbackControlsEnabled = false,
 }: {
   conversationId: string;
   children: ReactNode;
+  feedbackControlsEnabled?: boolean;
   /** Only canonical SessionProvider navigation; never copies an SDK thread. */
   onStartNewConversation?: () => Promise<void>;
 }) {
@@ -628,7 +630,8 @@ export function KarenCopilotHistoryGate({
   }
   return (
     <ScopedAgentContext.Provider value={{ ...registration, refreshVerifiedHistory, recoveryRun, revisionBoundSubmission, attachmentDraftSubmission }}>
-      <KarenVerifiedHistoryProvider parts={verifiedParts} conversationId={conversationId}>
+      <KarenVerifiedHistoryProvider parts={verifiedParts} conversationId={conversationId}
+        feedbackControlsEnabled={feedbackControlsEnabled && !textContinuationActive && !recoveryRun}>
         {recoveryRun && (
           <section aria-label="Saved run recovery" className="space-y-2 border-b border-border px-3 py-2">
             <p role="status" className="text-sm">

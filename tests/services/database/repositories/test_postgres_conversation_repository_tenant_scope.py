@@ -6,7 +6,9 @@ from typing import Any
 
 import pytest
 
-from ai_karen_engine.services.database.repositories.conversation_repository import Message
+from ai_karen_engine.services.database.repositories.conversation_repository import (
+    ConversationTextSearchQuery, Message,
+)
 from ai_karen_engine.services.database.repositories.postgres_conversation_repository import (
     PostgresConversationRepository,
 )
@@ -448,3 +450,35 @@ async def test_untrusted_valueerror_text_is_not_exposed_as_completed_turn_failur
     assert result.success is False
     assert result.error == "completed_turn_write_failed"
     assert broken.marker not in repr(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides", [
+    {"tenant_id": ""}, {"user_id": ""}, {"text": " "},
+    {"text": "x" * 161}, {"text": "x\x00y"},
+    {"limit": 0}, {"limit": 51}, {"limit": True},
+    {"before_conversation_id": "11111111-1111-1111-1111-111111111111"},
+])
+async def test_owned_text_search_rejects_invalid_inputs_before_database(overrides) -> None:
+    session = _Session([])
+    query = ConversationTextSearchQuery(**{
+        "tenant_id": "11111111-1111-1111-1111-111111111111",
+        "user_id": "22222222-2222-2222-2222-222222222222",
+        "text": "Wa a gwaan?", **overrides,
+    })
+    result = await _repository(session).search_owned_text(query)
+    assert not result.success
+    assert result.error == "invalid_conversation_search_query"
+    assert result.data is None
+    assert session.executions == []
+
+
+@pytest.mark.asyncio
+async def test_owned_text_search_storage_failure_is_not_empty_success() -> None:
+    result = await _repository(_Session([])).search_owned_text(ConversationTextSearchQuery(
+        tenant_id="11111111-1111-1111-1111-111111111111",
+        user_id="22222222-2222-2222-2222-222222222222", text="private phrase",
+    ))
+    assert not result.success
+    assert result.error == "conversation_storage_unavailable"
+    assert result.data is None

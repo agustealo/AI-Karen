@@ -11,6 +11,7 @@ import pytest
 from ai_karen_engine.core.reasoning.belief.contracts import (
     BeliefClaim,
     BeliefVerdict,
+    UncertaintySource,
     ClaimStatus,
     ClaimScope,
     ClaimTemporalValidity,
@@ -568,6 +569,81 @@ class TestCategoricalEntailmentReconciliation:
             res = engine.assess_categorical_entailment(premises, cand)
             assert res is not None
             assert res.verdict is BeliefVerdict.INSUFFICIENT_EVIDENCE
+
+    @pytest.mark.parametrize(
+        ("premises", "candidate", "expected"),
+        [
+            (("All A are B.",), "No A is B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            (("No A is B.",), "All A are B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            (("All A are B. All B are C.",), "No A is C.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            (("All A are B.", "X is A."), "No A is B.", BeliefVerdict.CONFLICTING),
+            (("No A is B.", "X is A."), "All A are B.", BeliefVerdict.CONFLICTING),
+            (("All A are B. All B are C. X is A.",), "No A is C.", BeliefVerdict.CONFLICTING),
+            (("X is A. X is not B.",), "All A are B.", BeliefVerdict.CONFLICTING),
+            (("X is A. X is B.",), "No A is B.", BeliefVerdict.CONFLICTING),
+            (("All A are B. No A is B.",), "All A are B.", BeliefVerdict.ACTIVE),
+            (("All A are B. No A is B.",), "No A is B.", BeliefVerdict.ACTIVE),
+            (("No A is A.",), "All A are A.", BeliefVerdict.ACTIVE),
+            (("All A are B.",), "All A are B.", BeliefVerdict.ACTIVE),
+            (("No A is B.",), "No A is B.", BeliefVerdict.ACTIVE),
+            (("All A are B. X is B.",), "No A is B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            # Bounded transitive & symmetric exclusion (valid under empty-class semantics):
+            (("All A are B. No B is C.",), "No A is C.", BeliefVerdict.ACTIVE),
+            (("All A are B. No C is B.",), "No A is C.", BeliefVerdict.ACTIVE),
+            (("All A are B. No B is C.",), "No C is A.", BeliefVerdict.ACTIVE),
+            (("All A are B. All B are C. No C is D.",), "No A is D.", BeliefVerdict.ACTIVE),
+            (("All A are B. All C are D. No B is D.",), "No A is C.", BeliefVerdict.ACTIVE),
+            # Invalid converse (disjointness does not propagate upward to supersets):
+            (("All A are B. No A is C.",), "No B is C.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            # Empty-class non-refutation preserved even with derived exclusion:
+            (("All A are B. No B is C.",), "All A are C.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+            (("All A are B. No B is C. X is A.",), "All A are C.", BeliefVerdict.CONFLICTING),
+        ],
+    )
+    def test_universal_refutation_requires_a_witness(
+        self, premises: tuple[str, ...], candidate: str, expected: BeliefVerdict
+    ) -> None:
+        result = BeliefEngine().assess_categorical_entailment(premises, candidate)
+        assert result is not None
+        assert result.verdict is expected
+        if expected is BeliefVerdict.INSUFFICIENT_EVIDENCE:
+            assert not result.evidence_refs
+            assert not result.contradictions
+
+    @pytest.mark.parametrize(
+        ("premises", "candidate"),
+        [
+            (("X is A. X is not A.",), "X is A."),
+            (("X is A. X is not A.",), "X is not A."),
+            (("X is A.", "X is not A.", "Y is C."), "Y is C."),
+            (("X is A. X is not A.",), "Y is Z."),
+            (("All A are B. X is A. X is not B.",), "X is B."),
+            (("All A are B. All B are C. X is A. X is not C.",), "X is C."),
+            (("No A is B. X is A. X is B.",), "No A is B."),
+            (("All A are B. No B is C. X is A. X is C.",), "X is C."),
+            (("No A is A. X is A.",), "All A are A."),
+            (("All A are B. All B are A. X is B. X is not A.",), "X is A."),
+            (("X is A.", "x IS NOT a."), "X is A."),
+        ],
+    )
+    def test_inconsistent_formal_premises_abstain_without_provider_fallback(
+        self, premises: tuple[str, ...], candidate: str
+    ) -> None:
+        result = BeliefEngine().assess_categorical_entailment(premises, candidate)
+        assert result is not None
+        assert result.verdict is BeliefVerdict.INSUFFICIENT_EVIDENCE
+        assert "inconsistent_premises" in result.reason_codes
+        assert UncertaintySource.CONTRADICTORY_EVIDENCE in result.uncertainty_sources
+        assert not result.evidence_refs
+        assert not result.contradictions
+
+    def test_empty_class_rules_are_not_inconsistent_without_a_witness(self):
+        result = BeliefEngine().assess_categorical_entailment(
+            ("All A are B. No A is B.",), "No A is B."
+        )
+        assert result is not None
+        assert result.verdict is BeliefVerdict.ACTIVE
+        assert "inconsistent_premises" not in result.reason_codes
 
     def test_non_supporting_qualifying_evidence_returns_insufficient_evidence(self):
         engine = BeliefEngine()

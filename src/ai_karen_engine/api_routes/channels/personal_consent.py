@@ -589,6 +589,85 @@ async def activate_telegram_connection(
         raise HTTPException(503, "Telegram activation unavailable") from None
 
 
+class TelegramDeactivationResult(BaseModel):
+    """Committed local disable; no claim of remote cleanup or secret erasure."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    connection_id: UUID
+    installation_id: Literal["telegram-bot"]
+    enabled: Literal[False]
+    revision: StrictInt = Field(ge=2)
+    provider_unlink_verified: Literal[False]
+    credential_erasure_verified: Literal[False]
+    live_connected: Literal[False]
+
+
+@router.post(
+    "/operator/telegram/connections/{connection_id}/deactivate",
+    response_model=TelegramDeactivationResult,
+)
+async def deactivate_telegram_connection(
+    connection_id: UUID,
+    payload: TelegramActivationRequest,
+    request: Request,
+    user: UserData = Depends(get_current_user),
+) -> TelegramDeactivationResult:
+    """Disable the exact enabled revision through the canonical action gate."""
+    host, tenant_id, user_id = _host_and_actor(request, user)
+    try:
+        connection = await host.repository.get_connection(
+            tenant_id=tenant_id, connection_id=str(connection_id),
+        )
+        if (
+            connection is None
+            or connection.tenant_id != tenant_id
+            or connection.connection_id != str(connection_id)
+            or connection.installation_id != "telegram-bot"
+            or not connection.enabled
+            or connection.revision != payload.expected_revision
+        ):
+            raise PermissionError("Telegram deactivation denied")
+        session_id = str(uuid4())
+        plan = await host.activation.issue_action_plan(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id=connection.installation_id,
+            action="channel.deactivate",
+        )
+        result = await host.deactivate_telegram_connection(
+            tenant_id=tenant_id, connection_id=str(connection_id),
+            user_id=user_id, session_id=session_id,
+            authorized_plan=plan, expected_revision=payload.expected_revision,
+        )
+    except PermissionError:
+        raise HTTPException(403, "Telegram deactivation denied") from None
+    except Exception as exc:
+        logger.error(
+            "channel.telegram.deactivation_unavailable",
+            extra={"error_type": type(exc).__name__},
+        )
+        raise HTTPException(503, "Telegram deactivation unavailable") from None
+    try:
+        if (
+            result.tenant_id != tenant_id
+            or result.connection_id != str(connection_id)
+            or result.installation_id != "telegram-bot"
+            or result.enabled is not False
+            or type(result.revision) is not int
+            or result.revision != payload.expected_revision + 1
+        ):
+            raise ValueError("Invalid deactivation result")
+        return TelegramDeactivationResult(
+            connection_id=connection_id, installation_id="telegram-bot",
+            enabled=False, revision=result.revision,
+            provider_unlink_verified=False, credential_erasure_verified=False,
+            live_connected=False,
+        )
+    except (ValueError, ValidationError, AttributeError, TypeError):
+        logger.error("channel.telegram.deactivation_result_invalid")
+        raise HTTPException(503, "Telegram deactivation unavailable") from None
+
+
 class TelegramWebhookRegistrationRequest(BaseModel):
     """No URL, secret or provider-selected installation may enter from HTTP."""
 
@@ -733,9 +812,11 @@ class TelegramRecoveryVerificationRequest(BaseModel):
 
 
 class TelegramRecoveryVerificationResult(BaseModel):
+    """False claim_verified means only expired-claim quarantine committed."""
+
     model_config = ConfigDict(extra="forbid")
 
-    claim_verified: Literal[True]
+    claim_verified: StrictBool
     claim_released: Literal[False]
     bot_ownership_released: Literal[False]
     live_connected: Literal[False]
@@ -751,7 +832,7 @@ async def verify_uncertain_telegram_registration(
     request: Request,
     user: UserData = Depends(get_current_user),
 ) -> TelegramRecoveryVerificationResult:
-    """Freshly authorized evidence-only provider read, guarded SQL promotion."""
+    """Governed SQL quarantine or separate evidence-only provider verification."""
     host, tenant_id, user_id = _host_and_actor(request, user)
     try:
         connection = await host.repository.get_enabled_connection(

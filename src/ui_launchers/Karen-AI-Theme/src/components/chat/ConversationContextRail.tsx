@@ -463,6 +463,17 @@ function RailContent({
     capabilities.requiresResumability ||
     Boolean(capabilities.workflowId);
 
+  // Saved response context deliberately receives a narrow attested envelope.
+  // Missing telemetry is not a failure, nor proof that a capability was unused.
+  const hasTurnIntelligence = Boolean(turnIntelligence.intent || turnIntelligence.recallStatus ||
+    turnIntelligence.memoryFormationStatus) || turnIntelligence.recalled.length > 0 ||
+    turnIntelligence.memoryCandidateCount > 0 || turnIntelligence.memoryPersistedCount > 0 ||
+    continuity.candidates.length > 0;
+  const missingContext = [
+    !hasTurnIntelligence ? 'memory and intent context' : null,
+    !hasCapabilityTruth ? 'request-scoped permissions' : null,
+  ].filter((item): item is string => item !== null);
+
   const hasUsage =
     usage.tools.length > 0 ||
     usage.plugins.length > 0 ||
@@ -476,8 +487,14 @@ function RailContent({
     approvalsLoadState === 'unavailable';
 
   return (
+    <>
+    {embedded && missingContext.length > 0 && (
+      <p data-testid="karen-unreported-response-context" className="mb-3 text-xs leading-relaxed text-muted-foreground">
+        Not reported for this response: {missingContext.join(' and ')}. This does not establish that a capability was unused.
+      </p>
+    )}
     <CustomizableCardDeck portalEnabled={!embedded}>
-      <Card className="karen-surface border-border/70 bg-card/70">
+      {(!embedded || hasTurnIntelligence) && <Card className="karen-surface border-border/70 bg-card/70">
         <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-sm font-medium tracking-normal normal-case text-foreground">
             <Brain className="h-3.5 w-3.5 text-primary" />
@@ -601,15 +618,14 @@ function RailContent({
               </div>
             ))
           ) : (
-            turnIntelligence.recalled.length === 0 &&
-            !turnIntelligence.intent && (
+            !hasTurnIntelligence && (
               <EmptyTruth>
                 No memory, intent, or continuity insight was reported for this turn.
               </EmptyTruth>
             )
           )}
         </CardContent>
-      </Card>
+      </Card>}
 
       {(runtime.requestedProvider ||
         runtime.requestedModel ||
@@ -636,10 +652,10 @@ function RailContent({
             <div className="grid grid-cols-2 gap-2">
               <div className="rounded-lg border border-border/60 bg-background/40 p-2">
                 <p className="karen-panel-label text-[8px]">Reported executor</p>
-                <p className="mt-1 truncate text-xs font-semibold">
+                <p className="mt-1 break-words text-xs font-semibold [overflow-wrap:anywhere]">
                   {runtime.actualProvider || 'Unavailable'}
                 </p>
-                <p className="truncate text-[9px] text-muted-foreground">
+                <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
                   {runtime.actualModel || 'No model reported'}
                 </p>
               </div>
@@ -1219,7 +1235,7 @@ function RailContent({
         </Card>
       )}
 
-      <Card className="karen-surface border-border/70 bg-card/70">
+      {(!embedded || hasCapabilityTruth) && <Card className="karen-surface border-border/70 bg-card/70">
         <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-sm font-medium tracking-normal normal-case text-foreground">
             <Sparkles className="h-3.5 w-3.5 text-primary" />
@@ -1314,7 +1330,7 @@ function RailContent({
             </>
           )}
         </CardContent>
-      </Card>
+      </Card>}
 
       <Card className="karen-surface border-border/70 bg-card/70">
         <CardHeader className="pb-2">
@@ -1472,6 +1488,7 @@ function RailContent({
         </Card>
       )}
     </CustomizableCardDeck>
+    </>
   );
 }
 
@@ -1574,9 +1591,11 @@ export default function ConversationContextRail(
                 {Math.round(runtime.latencyMs)} ms
               </Badge>
             )}
-            <Badge variant="outline" className="text-[8px]">
-              resources {resourcesLoadState === 'ready' ? 'live' : resourcesLoadState}
-            </Badge>
+            {resourcesLoadState !== 'idle' && (
+              <Badge variant="outline" className="text-[8px]">
+                resources {resourcesLoadState === 'ready' ? 'live' : resourcesLoadState}
+              </Badge>
+            )}
             {runtime.degradedMode && (
               <Badge variant="outline" className="text-[8px]">
                 degraded

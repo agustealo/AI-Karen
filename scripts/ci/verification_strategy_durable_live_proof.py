@@ -312,6 +312,7 @@ def _require_committed_premise_assessment(
         fail,
     )
     status = transport.get("provider_assessment_status")
+    require("provider_reported_label" in transport, fail)
     reported = transport.get("provider_reported_label")
     contract = transport.get("provider_contract_status")
     authority = transport.get("judgment_authority")
@@ -333,11 +334,15 @@ def _require_committed_premise_assessment(
     late_rejection = (
         contract in (
             "invalid_reference_collection", "invalid_reference_identity",
-            "reference_digest_mismatch", "duplicate_reference",
+            "reference_digest_mismatch",
             "missing_required_evidence", "wire_schema_mismatch",
         )
         and type(reported) is str and reported in labels
         and (contract != "missing_required_evidence" or reported != "insufficient_evidence")
+        # With one premise, duplicate references fail collection length first.
+        # Only an empty insufficient-evidence reference list can reach a
+        # wire-schema rejection after all earlier parser checks pass.
+        and (contract != "wire_schema_mismatch" or reported == "insufficient_evidence")
     )
     rejected = status == "unparseable" and (early_rejection or late_rejection)
     require(valid or rejected, fail)

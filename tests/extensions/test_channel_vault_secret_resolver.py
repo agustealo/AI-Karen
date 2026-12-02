@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from ai_karen_engine.services.channels.credentials import ChannelVaultSecretResolver
+from ai_karen_engine.services.identity_vault.credential_vault_service import ChannelCredentialSnapshot
 
 
 TENANT = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -104,3 +105,30 @@ def test_underspecified_host_authority_cannot_be_built(args):
     kwargs.update(args)
     with pytest.raises(ValueError, match="scope"):
         ChannelVaultSecretResolver(**kwargs)
+
+@pytest.mark.asyncio
+async def test_host_snapshot_uses_single_scoped_vault_read_without_split_resolution():
+    resolver, vault = components()
+    expected = ChannelCredentialSnapshot(version="v1:" + "a" * 64, secrets=SECRETS)
+    vault.resolve_channel_credential_snapshot = AsyncMock(return_value=expected)
+    observed = await resolver.resolve_snapshot(tenant_id=TENANT, credential_handle=HANDLE)
+    assert observed is expected
+    args = vault.resolve_channel_credential_snapshot.await_args.kwargs
+    assert str(args["tenant_id"]) == TENANT
+    assert args["credential_handle"] == HANDLE
+    assert args["installation_id"] == "telegram-bot"
+    assert args["required_secret_types"] == REQUIRED
+    assert args["actor_user_id"] == "channel-gateway-service"
+    vault.resolve_channel_credential_snapshot.assert_awaited_once()
+    vault.resolve_channel_secrets.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_host_snapshot_denial_never_falls_back_to_unversioned_secrets():
+    resolver, vault = components()
+    vault.resolve_channel_credential_snapshot = AsyncMock(
+        side_effect=PermissionError("snapshot unavailable"),
+    )
+    with pytest.raises(PermissionError, match="snapshot unavailable"):
+        await resolver.resolve_snapshot(tenant_id=TENANT, credential_handle=HANDLE)
+    vault.resolve_channel_secrets.assert_not_awaited()

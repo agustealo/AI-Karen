@@ -7,6 +7,7 @@ budget contracts without falsely claiming to run a model.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -577,3 +578,70 @@ def test_calibration_requires_loaded_revision_and_observed_wire_identity(monkeyp
     else:
         with pytest.raises(LiveStrategyProofError, match="calibration_revision_unverified"):
             check()
+
+
+def test_live_ollama_workflow_triggers_on_assessment_contract_owners() -> None:
+    """Isolated changes to the assessment owners must trigger live proof."""
+    from pathlib import Path
+
+    workflow = (
+        Path(__file__).resolve().parents[3]
+        / ".github/workflows/ollama-settings-live-e2e.yml"
+    ).read_text(encoding="utf-8")
+    pull, push = workflow.split("  pull_request:\n", 1)[1].split("  push:\n", 1)
+    push = push.split("\npermissions:", 1)[0]
+    required = {
+        "src/ai_karen_engine/core/model_runtime/**",
+        "src/ai_karen_engine/core/runtime/**",
+        "src/ai_karen_engine/core/expression/**",
+        "src/ai_karen_engine/services/response/**",
+        "scripts/ci/verification_strategy_pair_live_proof.py",
+        "scripts/ci/verification_strategy_durable_live_proof.py",
+        "tests/core/runtime/test_verification_strategy_pair_live_proof.py",
+        "tests/core/runtime/test_verification_strategy_durable_live_proof.py",
+    }
+    for event in (pull, push):
+        paths = event.split("    paths:\n", 1)[1]
+        assert all(f'      - "{path}"' in paths.splitlines() for path in required)
+
+
+@pytest.mark.parametrize(
+    ("stage", "case_id", "expected_case"),
+    [
+        ("semantic_calibration", "direct_support", "direct_support"),
+        ("semantic_calibration", "private-unknown-case", None),
+        ("direct_response", None, None),
+        ("reasoned_response", None, None),
+        ("stream_verification", None, None),
+    ],
+)
+def test_inference_deadline_diagnostics_are_bounded(stage, case_id, expected_case, capsys):
+    from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
+    from scripts.ci.verification_strategy_pair_live_proof import _observe_inference_deadline
+
+    meter = SimpleNamespace(model_calls=1, exhausted=True)
+    with pytest.raises(LiveStrategyProofError) as caught:
+        with _observe_inference_deadline(stage, meter, case_id=case_id):
+            raise ExecutionDeadlineExceeded("private-provider-detail")
+    assert str(caught.value) == f"{stage}:execution_deadline_exceeded"
+    captured = capsys.readouterr()
+    report = json.loads(captured.err)["inference_deadline_diagnostics"]
+    assert report["stage"] == stage
+    assert report["case_id"] == expected_case
+    assert report["elapsed_ms"] >= 0
+    assert report["model_calls"] == 1
+    assert report["meter_exhausted"] is True
+    assert report["error_type"] == "ExecutionDeadlineExceeded"
+    assert "private-" not in captured.err
+
+
+def test_inference_deadline_diagnostics_preserve_unrelated_failures(capsys):
+    from scripts.ci.verification_strategy_pair_live_proof import _observe_inference_deadline
+
+    meter = SimpleNamespace(model_calls=0, exhausted=False)
+    with _observe_inference_deadline("direct_response", meter):
+        pass
+    with pytest.raises(ValueError, match="unrelated"):
+        with _observe_inference_deadline("direct_response", meter):
+            raise ValueError("unrelated")
+    assert capsys.readouterr().err == ""

@@ -1599,6 +1599,108 @@ def test_telegram_activation_requires_strict_positive_revision(bad):
 
 
 @pytest.mark.asyncio
+async def test_telegram_deactivation_reports_only_committed_local_disable():
+    host, request = host_context()
+    original = ChannelConnection(
+        connection_id=CONNECTION, tenant_id=TENANT,
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=2, enabled=True,
+    )
+    host.repository.get_connection = AsyncMock(return_value=original)
+    host.deactivate_telegram_connection = AsyncMock(
+        return_value=original.model_copy(update={"enabled": False, "revision": 3}),
+    )
+    result = await api.deactivate_telegram_connection(
+        connection_id=api.UUID(CONNECTION),
+        payload=api.TelegramActivationRequest(expected_revision=2),
+        request=request, user=actor(roles=["admin"]),
+    )
+    assert result.enabled is False and result.revision == 3
+    assert result.provider_unlink_verified is False
+    assert result.credential_erasure_verified is False
+    assert result.live_connected is False
+    assert "vault://" not in result.model_dump_json()
+    plan = host.activation.issue_action_plan.await_args.kwargs
+    assert plan["action"] == "channel.deactivate"
+    assert plan["tenant_id"] == TENANT and plan["user_id"] == USER
+    host.deactivate_telegram_connection.assert_awaited_once_with(
+        tenant_id=TENANT, connection_id=CONNECTION, user_id=USER,
+        session_id=plan["session_id"], authorized_plan="trusted-plan",
+        expected_revision=2,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [
+    {"enabled": False}, {"revision": 3}, {"installation_id": "whatsapp-cloud"},
+    {"tenant_id": "dddddddd-dddd-dddd-dddd-dddddddddddd"},
+    {"connection_id": "different"},
+])
+async def test_telegram_deactivation_rejects_unavailable_connection_before_policy(changes):
+    host, request = host_context()
+    original = ChannelConnection(
+        connection_id=CONNECTION, tenant_id=TENANT,
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=2, enabled=True,
+    )
+    host.repository.get_connection = AsyncMock(
+        return_value=original.model_copy(update=changes),
+    )
+    host.deactivate_telegram_connection = AsyncMock()
+    with pytest.raises(HTTPException) as error:
+        await api.deactivate_telegram_connection(
+            connection_id=api.UUID(CONNECTION),
+            payload=api.TelegramActivationRequest(expected_revision=2),
+            request=request, user=actor(roles=["admin"]),
+        )
+    assert error.value.status_code == 403
+    host.activation.issue_action_plan.assert_not_awaited()
+    host.deactivate_telegram_connection.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_telegram_deactivation_denied_policy_and_unverified_persistence():
+    host, request = host_context()
+    original = ChannelConnection(
+        connection_id=CONNECTION, tenant_id=TENANT,
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=2, enabled=True,
+    )
+    host.repository.get_connection = AsyncMock(return_value=original)
+    host.deactivate_telegram_connection = AsyncMock()
+    params = {
+        "connection_id": api.UUID(CONNECTION),
+        "payload": api.TelegramActivationRequest(expected_revision=2),
+        "request": request, "user": actor(roles=["admin"]),
+    }
+    host.activation.issue_action_plan.side_effect = PermissionError("private policy")
+    with pytest.raises(HTTPException) as error:
+        await api.deactivate_telegram_connection(**params)
+    assert error.value.status_code == 403
+    assert "private policy" not in error.value.detail
+    host.deactivate_telegram_connection.assert_not_awaited()
+
+    host.activation.issue_action_plan.side_effect = None
+    for changes in (
+        {"enabled": True, "revision": 3},
+        {"enabled": False, "revision": 2},
+        {"enabled": False, "revision": 3, "tenant_id": "foreign"},
+    ):
+        host.deactivate_telegram_connection.return_value = original.model_copy(update=changes)
+        with pytest.raises(HTTPException) as error:
+            await api.deactivate_telegram_connection(**params)
+        assert error.value.status_code == 503
+    host.deactivate_telegram_connection.side_effect = RuntimeError("vault://private")
+    with pytest.raises(HTTPException) as error:
+        await api.deactivate_telegram_connection(**params)
+    assert error.value.status_code == 503
+    assert "vault://" not in error.value.detail
+
+
+@pytest.mark.asyncio
 async def test_telegram_webhook_api_mints_separate_policy_plan_and_never_claims_chat():
     host, request = host_context()
     host.repository.get_enabled_connection = AsyncMock(return_value=ChannelConnection(
@@ -1765,7 +1867,8 @@ async def test_telegram_reconciliation_refuses_fabricated_release():
 
 
 @pytest.mark.asyncio
-async def test_telegram_recovery_uses_explicit_runtime_policy_and_never_claims_live():
+@pytest.mark.parametrize("verified", [True, False])
+async def test_telegram_recovery_uses_explicit_runtime_policy_and_never_claims_live(verified):
     host, request = host_context()
     host.repository.get_enabled_connection = AsyncMock(return_value=ChannelConnection(
         connection_id=CONNECTION, tenant_id=TENANT,
@@ -1774,7 +1877,7 @@ async def test_telegram_recovery_uses_explicit_runtime_policy_and_never_claims_l
         revision=2, enabled=True,
     ))
     host.reconcile_uncertain_telegram_webhook = AsyncMock(return_value={
-        "claim_verified": True, "claim_released": False,
+        "claim_verified": verified, "claim_released": False,
         "bot_ownership_released": False, "live_connected": False,
     })
     result = await api.verify_uncertain_telegram_registration(
@@ -1782,7 +1885,7 @@ async def test_telegram_recovery_uses_explicit_runtime_policy_and_never_claims_l
         payload=api.TelegramRecoveryVerificationRequest(expected_revision=2),
         request=request, user=actor(roles=["admin"]),
     )
-    assert result.claim_verified is True
+    assert result.claim_verified is verified
     assert result.claim_released is False
     assert result.bot_ownership_released is False
     assert result.live_connected is False

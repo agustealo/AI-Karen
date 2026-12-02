@@ -177,3 +177,48 @@ def test_ollama_live_proof_mismatch_diagnostics_never_log_private_model_or_metad
         credentials, saved_model, actual_model, "Test response",
     ):
         assert forbidden not in message
+
+
+@pytest.mark.parametrize(
+    ("returncode", "status", "expected"),
+    [(22, "500", "500"), (22, "401", "401"), (28, "000", "000"),
+     (22, "private-injected-value", "unknown"), (22, "999", "unknown")],
+)
+def test_live_http_failure_status_is_bounded(monkeypatch, returncode, status, expected):
+    from types import SimpleNamespace
+    from scripts.ci import ollama_settings_live_proof as proof
+
+    def execute(args, **kwargs):
+        assert args[args.index("--write-out") + 1] == "\n%{http_code}"
+        return SimpleNamespace(
+            returncode=returncode,
+            stdout='{"detail":"private-response-body"}\n' + status,
+            stderr="private-transport-error",
+        )
+
+    monkeypatch.setattr(proof.subprocess, "run", execute)
+    with pytest.raises(LiveProofError) as caught:
+        proof._request("http://localhost:18000/api/chat", method="POST",
+                       body={}, timeout=120)
+    assert str(caught.value) == (
+        f"Live endpoint request failed: POST /api/chat (curl exit {returncode}; HTTP {expected})"
+    )
+    assert "private-" not in str(caught.value)
+
+
+@pytest.mark.parametrize("status", ["200", "201", "302", "000", "unknown"])
+def test_live_http_success_requires_observed_2xx(monkeypatch, status):
+    from types import SimpleNamespace
+    from scripts.ci import ollama_settings_live_proof as proof
+
+    monkeypatch.setattr(
+        proof.subprocess, "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout='{"status":"ok"}\n' + status, stderr="",
+        ),
+    )
+    if status in {"200", "201"}:
+        assert proof._request("http://localhost:18000/api/chat", timeout=120) == {"status": "ok"}
+    else:
+        with pytest.raises(LiveProofError, match="unverified HTTP success status"):
+            proof._request("http://localhost:18000/api/chat", timeout=120)

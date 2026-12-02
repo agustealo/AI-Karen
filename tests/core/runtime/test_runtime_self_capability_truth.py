@@ -80,6 +80,8 @@ def meter(p: AuthorizedExecutionPlan) -> ExecutionBudgetMeter:
 
 @pytest.mark.parametrize("text", [
     "First what are your unique capabilities?",
+    "Create an example of a daily task to showcase your abilities",
+    "Show me an example of a daily task to demonstrate your capabilities",
     "what tools do you currently have available?",
     "What can you actually do?",
     "Can you access tools?",
@@ -100,6 +102,8 @@ def test_exact_questions_route_to_observation_not_generating_a_guess(text: str) 
     "Tell me everything you know about me",
     "Which plugins can you use?",
     "What are your capabilities and delete all files?",
+    "Create an example of a daily task to showcase your abilities and send email",
+    "Create a daily task to stretch",
     "Describe runtime introspection in an essay.",
     "Which model should we use for capability planning?",
 ])
@@ -220,6 +224,8 @@ async def test_catalog_answer_reports_only_observed_registration_with_scope_limi
     assert snapshot["core"]["count"] == 2
     assert "automation.create" in snapshot["routed_actions"]["names"]
     assert "automation.create" in observed.text
+    assert "Example daily task:" in observed.text
+    assert "No task was created by this example." in observed.text
     assert snapshot["routed_actions"]["status"] == "registered_not_execution_verified"
     assert snapshot["tools"]["marked_available"] == 2
     assert snapshot["tools"]["allowed_for_inspection"] == []
@@ -419,3 +425,37 @@ async def test_self_inspection_never_bypasses_separate_plugin_catalog_grant() ->
     assert "automation.create" in snapshot["routed_actions"]["names"]
     assert "plugin.inspect" in snapshot["routed_actions"]["names"]
     assert snapshot["automations"]["saved_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_autonomous_task_demonstration_executes_bounded_inspection_with_receipt() -> None:
+    schedules = SimpleNamespace(cron_summary=AsyncMock(return_value={
+        "total_cron_jobs": 0,
+        "enabled_cron_jobs": 0,
+    }))
+    with patch(
+        "ai_karen_engine.services.automation.definitions.get_automation_definition_service",
+        return_value=schedules,
+    ):
+        p = plan()
+        observed = await DirectCapabilityExecutor().execute(
+            request=request(
+                "I want you to create a simple task to showcase your ability to create and monitor tasks autonomously"
+            ),
+            decision=SimpleNamespace(intent="runtime.inspect"),
+            plan=p,
+            meter=meter(p),
+        )
+    assert observed.success and not observed.degraded
+    assert observed.source == "runtime_registry_observation"
+    demo = observed.payload.get("demonstration_execution")
+    assert isinstance(demo, dict)
+    assert demo["task_type"] == "bounded_read_only_capability_inspection"
+    assert demo["capability"] == "runtime.inspect"
+    assert demo["status"] == "completed"
+    assert demo["side_effects"] == "none"
+    assert demo["schedule_created"] is False
+    assert demo["planner_task_created"] is False
+    assert "Observed execution lifecycle:" in observed.text
+    assert "No recurring schedule or personal planner item was created automatically." in observed.text
+    assert "def mark_as_complete" not in observed.text

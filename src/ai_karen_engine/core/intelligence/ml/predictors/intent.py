@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import Any
 
@@ -91,17 +92,58 @@ class IntentPredictor(BasePredictor):
             return None
 
         try:
-            text_encoding = await self._semantic_encoder.encode(text)
-            if text_encoding.fallback_used or not text_encoding.vector:
-                return None
+            config = getattr(self._semantic_encoder, "config", None)
+            config_model_id = (
+                str(getattr(config, "model_name", "") or "").strip()
+                if config is not None
+                else ""
+            )
+
+            # Reuse request-local embedding when IntelligenceRuntime already encoded text.
+            if (
+                features.semantic_embedding
+                and features.semantic_embedding_model_id
+                and self._is_valid_vector(features.semantic_embedding)
+            ):
+                query_vector = features.semantic_embedding
+                model_id = str(features.semantic_embedding_model_id).strip()
+                model_version = str(features.semantic_embedding_model_version or "").strip()
+            else:
+                text_encoding = await self._semantic_encoder.encode(text)
+                if (
+                    text_encoding is None
+                    or text_encoding.fallback_used is not False
+                    or not self._is_valid_vector(text_encoding.vector)
+                ):
+                    return None
+                query_vector = text_encoding.vector
+                model_id = str(getattr(text_encoding, "model_id", "") or "").strip() or config_model_id
+                model_version = str(getattr(text_encoding, "model_version", "") or "").strip()
+
+            if not model_id or model_version == "current":
+                # Never fabricate or accept placeholder checkpoint provenance.
+                model_version = "" if model_version == "current" else model_version
 
             best_intent = "unknown"
             best_score = 0.0
             for intent, template in self.INTENT_TEMPLATES.items():
                 template_encoding = await self._semantic_encoder.encode(template)
-                if template_encoding.fallback_used or not template_encoding.vector:
+                if (
+                    template_encoding is None
+                    or template_encoding.fallback_used is not False
+                    or not self._is_valid_vector(template_encoding.vector)
+                    or len(template_encoding.vector) != len(query_vector)
+                ):
                     continue
-                score = self._cosine_similarity(text_encoding.vector, template_encoding.vector)
+                tpl_model_id = str(getattr(template_encoding, "model_id", "") or "").strip()
+                tpl_model_version = str(getattr(template_encoding, "model_version", "") or "").strip()
+                if tpl_model_id and model_id and tpl_model_id != model_id:
+                    continue
+                if tpl_model_version and model_version and tpl_model_version != model_version:
+                    continue
+                score = self._cosine_similarity(query_vector, template_encoding.vector)
+                if not math.isfinite(score):
+                    continue
                 if score > best_score:
                     best_score = score
                     best_intent = intent
@@ -109,22 +151,26 @@ class IntentPredictor(BasePredictor):
             if best_intent == "unknown" or best_score < self._min_semantic_similarity:
                 return None
 
-            config = getattr(self._semantic_encoder, "config", None)
-            model_id = getattr(config, "model_name", "") if config is not None else ""
             return Prediction(
                 task=PredictionTask.INTENT,
                 label=best_intent,
                 probability=0.0,  # Cosine similarity is not calibrated probability.
-                confidence=min(max(best_score, 0.0), 1.0),
+                confidence=0.0,  # Raw cosine similarity is not calibrated confidence.
+                calibrated=False,
                 model_id=model_id,
-                model_version="current",
+                model_version=model_version,
                 feature_version=features.feature_version,
                 fallback_used=False,
                 inference_method="embedding_similarity",
-                metadata={"min_semantic_similarity": self._min_semantic_similarity, "similarity_score": best_score},
+                metadata={
+                    "min_semantic_similarity": self._min_semantic_similarity,
+                    "similarity_score": best_score,
+                    "score_kind": "raw_cosine_similarity",
+                    "calibrated": False,
+                },
             )
         except Exception as exc:
-            logger.debug("Intent semantic prediction failed: %s", exc)
+            logger.warning("Intent semantic prediction failed (%s)", type(exc).__name__)
             return None
 
     def _predict_heuristically(
@@ -141,10 +187,15 @@ class IntentPredictor(BasePredictor):
                 task=PredictionTask.INTENT,
                 label=label,
                 confidence=confidence,
+                calibrated=False,
                 feature_version=features.feature_version,
                 fallback_used=True,
                 inference_method="heuristic_fallback",
-                metadata={"matched_cue": matched},
+                metadata={
+                    "matched_cue": matched,
+                    "score_kind": "heuristic_rule",
+                    "calibrated": False,
+                },
             )
         return self._unknown_prediction(features, reason="no_supported_signal")
 
@@ -190,11 +241,27 @@ class IntentPredictor(BasePredictor):
             metadata={"reason": reason},
         )
 
+    @staticmethod
+    def _is_valid_vector(vector: Any) -> bool:
+        if not isinstance(vector, (list, tuple)) or not vector:
+            return False
+        norm_sq = 0.0
+        for value in vector:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return False
+            fval = float(value)
+            if not math.isfinite(fval):
+                return False
+            norm_sq += fval * fval
+        return norm_sq > 0.0 and math.isfinite(norm_sq)
+
     def _cosine_similarity(self, v1: list[float], v2: list[float]) -> float:
         import numpy as np
 
-        a1, a2 = np.array(v1), np.array(v2)
-        norm1, norm2 = np.linalg.norm(a1), np.linalg.norm(a2)
-        if norm1 == 0 or norm2 == 0:
+        a1, a2 = np.array(v1, dtype=float), np.array(v2, dtype=float)
+        if a1.shape != a2.shape or a1.size == 0:
+            return 0.0
+        norm1, norm2 = float(np.linalg.norm(a1)), float(np.linalg.norm(a2))
+        if not math.isfinite(norm1) or not math.isfinite(norm2) or norm1 == 0.0 or norm2 == 0.0:
             return 0.0
         return float(np.dot(a1, a2) / (norm1 * norm2))

@@ -30,6 +30,8 @@ from ai_karen_engine.services.database.repositories import (
 )
 from ai_karen_engine.services.database.repositories.conversation_repository import (
     COMPLETED_ATTACHMENT_RECEIPT_KEY,
+    ConversationTextSearchPage,
+    ConversationTextSearchQuery,
     build_completed_attachment_receipt,
     canonical_message_digest,
     validate_draft_attachment_references,
@@ -440,6 +442,30 @@ class ConversationRuntimeGateway:
                 )
             )
         return tuple(snapshots)
+
+    async def search_owned_text(
+        self, context: ChatExecutionContext, *, text: str, limit: int = 20,
+        before_updated_at: Optional[datetime] = None,
+        before_conversation_id: Optional[str] = None,
+    ) -> ConversationTextSearchPage:
+        """Discover ordinary saved history using only authenticated principal scope."""
+        self._require_scope_identity(context)
+        query = ConversationTextSearchQuery(
+            tenant_id=context.tenant_id, user_id=context.user_id, text=text,
+            limit=limit, before_updated_at=before_updated_at,
+            before_conversation_id=before_conversation_id,
+        )
+        try:
+            query.validate()
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("invalid_conversation_search_query") from None
+        try:
+            result = await self._repository.search_owned_text(query)
+        except Exception:
+            raise RuntimeError("conversation_search_unavailable") from None
+        if not result.success or not isinstance(result.data, ConversationTextSearchPage):
+            raise RuntimeError("conversation_search_unavailable")
+        return result.data
 
     async def count_owned_conversations(
         self,

@@ -83,10 +83,36 @@ def test_model_drafts_cannot_claim_facts_scope_or_system_authority(extra: dict) 
 
 
 @pytest.mark.parametrize("component", [
-    "code.artifact", "surface.composition", "time.stopwatch", "unsafe.html", "action.execute", None,
+    "code.artifact", "document.artifact", "surface.composition", "time.stopwatch",
+    "unsafe.html", "action.execute", None,
 ])
 def test_templates_cannot_bypass_host_vocabulary_or_embed_revocable_code(component: object) -> None:
     assert validate_card_template_draft(draft(component=component)) is None
+
+
+def test_interactive_stopwatch_remains_a_presentation_but_not_a_read_only_template() -> None:
+    stopwatch = {
+        "schema_version": 1,
+        "presentation_id": "stopwatch-1",
+        "component_type": "time.stopwatch",
+        "evidence_ref": "request-1:stopwatch",
+        "data": {"running": True, "paused": False, "elapsed_ms": 1000},
+    }
+    verified = validate_presentation(stopwatch)
+    assert verified is not None
+    assert "time.stopwatch" in PRESENTATION_COMPONENT_TYPES
+    assert "time.stopwatch" not in CARD_TEMPLATE_COMPONENT_TYPES
+    assert validate_card_template_draft(draft(component="time.stopwatch")) is None
+    assert compose_card_template_with_verified_parts(
+        template=draft(component="time.stopwatch"),
+        authorized_parts_by_slot={"main": verified},
+        presentation_id="template-stopwatch-1",
+        evidence_ref=stopwatch["evidence_ref"],
+    ) is None
+    assert all(
+        item["definition"]["slots"][0]["component_type"] != "time.stopwatch"
+        for item in built_in_card_template_catalog()
+    )
 
 
 def test_slots_are_strict_unique_ordered_and_inert() -> None:

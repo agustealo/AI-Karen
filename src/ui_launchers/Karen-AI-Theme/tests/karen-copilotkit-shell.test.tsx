@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const sdk = vi.hoisted(() => ({
@@ -7,6 +7,9 @@ const sdk = vi.hoisted(() => ({
   controlled: [] as Array<Record<string, unknown>>,
   persona: [] as Array<Record<string, unknown>>,
   providerMounts: 0,
+  captureScope: vi.fn(),
+  currentScope: vi.fn(),
+  readCapability: vi.fn(),
   providerUnmounts: 0,
   auth: {
     user: {
@@ -17,6 +20,13 @@ const sdk = vi.hoisted(() => ({
     isLoading: false,
   },
 }));
+
+vi.mock("@/lib/api", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/api")>(),
+  captureApiPrincipalScope: sdk.captureScope,
+  isCurrentApiPrincipalScope: sdk.currentScope,
+}));
+vi.mock("@/lib/response-feedback-api", () => ({ readFeedbackCapability: sdk.readCapability }));
 
 vi.mock("@/lib/useAuth", () => ({
   useAuth: () => sdk.auth,
@@ -54,7 +64,7 @@ vi.mock("@/components/chat/copilotkit/KarenCopilotControlledChat", () => ({
 // The shell tests only verify provider/thread/model binding. The separate
 // history-gate suite covers canonical message loading and access failures.
 vi.mock("@/components/chat/copilotkit/KarenCopilotHistoryGate", () => ({
-  KarenCopilotHistoryGate: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  KarenCopilotHistoryGate: ({ children, feedbackControlsEnabled }: { children: React.ReactNode; feedbackControlsEnabled?: boolean }) => <div data-feedback-enabled={String(feedbackControlsEnabled)} data-testid="history-boundary">{children}</div>,
   karenScopedAgentId: (conversationId: string) => "karen-" + conversationId,
 }));
 
@@ -63,6 +73,9 @@ import { KarenCopilotChat } from "@/components/chat/copilotkit/KarenCopilotChat"
 const CONVERSATION = "8d3f7a11-bc7a-4caa-bf1d-6932891d42d0";
 
 beforeEach(() => {
+  sdk.captureScope.mockReset().mockImplementation((tenant_id: string, user_id: string) => ({ tenant_id, user_id, revision: 1 }));
+  sdk.currentScope.mockReset().mockReturnValue(true);
+  sdk.readCapability.mockReset().mockResolvedValue(false);
   sdk.provider.length = 0;
   sdk.controlled.length = 0;
   sdk.persona.length = 0;
@@ -250,5 +263,41 @@ describe("Karen CopilotKit chat compatibility shell", () => {
     />);
     expect(screen.getByRole("alert")).toBeTruthy();
     expect(sdk.controlled).toHaveLength(0);
+  });
+});
+
+
+describe("authenticated host feedback admission", () => {
+  it("passes only verified backend feature eligibility to the history boundary", async () => {
+    let resolve!: (enabled: boolean) => void;
+    sdk.readCapability.mockReturnValueOnce(new Promise<boolean>(done => { resolve = done; }));
+    render(<KarenCopilotChat conversationId={CONVERSATION} />);
+    expect(screen.getByTestId("history-boundary").getAttribute("data-feedback-enabled")).toBe("false");
+    await act(async () => resolve(true));
+    expect(screen.getByTestId("history-boundary").getAttribute("data-feedback-enabled")).toBe("true");
+    expect(sdk.providerMounts).toBe(1);
+    expect(sdk.providerUnmounts).toBe(0);
+    act(() => window.dispatchEvent(new Event("karen:auth-invalidated")));
+    expect(screen.getByTestId("history-boundary").getAttribute("data-feedback-enabled")).toBe("false");
+    expect(sdk.readCapability.mock.calls[0][1].aborted).toBe(true);
+  });
+
+  it("never discovers capability before authentication resolves", () => {
+    sdk.auth.isLoading = true;
+    render(<KarenCopilotChat conversationId={CONVERSATION} />);
+    expect(sdk.readCapability).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("history-boundary")).toBeNull();
+  });
+
+  it("drops a prior account's capability before a new account is admitted", async () => {
+    sdk.readCapability.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const view = render(<KarenCopilotChat conversationId={CONVERSATION} />);
+    await waitFor(() => expect(screen.getByTestId("history-boundary").getAttribute("data-feedback-enabled")).toBe("true"));
+    sdk.auth.user = { ...sdk.auth.user, user_id: "33333333-3333-4333-8333-333333333333" };
+    view.rerender(<KarenCopilotChat conversationId={CONVERSATION} />);
+    expect(screen.getByTestId("history-boundary").getAttribute("data-feedback-enabled")).toBe("false");
+    await act(async () => {});
+    expect(screen.getByTestId("history-boundary").getAttribute("data-feedback-enabled")).toBe("false");
+    expect(sdk.readCapability).toHaveBeenCalledTimes(2);
   });
 });

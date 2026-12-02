@@ -5,6 +5,7 @@ import type { ComponentProps } from "react";
 
 const currentAccount = vi.hoisted(() => ({ fullName: "Zeus" as string | null }));
 const attachmentRead = vi.hoisted(() => vi.fn());
+const nativeProps = vi.hoisted(() => ({ assistant: vi.fn(), user: vi.fn() }));
 vi.mock("@/lib/api", () => ({
   apiClient: { readHistoricalAttachmentText: attachmentRead },
   captureApiPrincipalScope: (tenant_id: string, user_id: string) => ({ tenant_id, user_id, revision: 1 }),
@@ -24,16 +25,25 @@ vi.mock("@/lib/useAuth", () => ({
 }));
 
 vi.mock("@copilotkit/react-core/v2", () => ({
-  CopilotChatAssistantMessage: ({ message, additionalToolbarItems, isRunning, isLatest, toolbarVisible }: {
+  CopilotChatToolCallsView: () => <div data-testid="sdk-native-tool-calls" />,
+  CopilotChatAssistantMessage: ({ message, additionalToolbarItems, isRunning, isLatest, toolbarVisible, toolCallsView: ToolCallsView, ...rest }: {
     message: { id: string; content: string }; additionalToolbarItems?: React.ReactNode;
     isRunning?: boolean; isLatest?: boolean; toolbarVisible?: boolean;
-  }) => <>
+    toolCallsView?: React.ComponentType<{ message: { id: string; content: string } }>;
+    [key: string]: unknown;
+  }) => {
+    nativeProps.assistant(rest);
+    return <>
     <div data-testid="sdk-default-assistant">{message.content}</div>
+    {ToolCallsView && <ToolCallsView message={message} />}
     {toolbarVisible !== false && message.content.trim() && !(isRunning && isLatest) &&
       <div data-testid="copilot-assistant-toolbar"><button type="button">Copy</button>{additionalToolbarItems}</div>}
-  </>,
-  CopilotChatUserMessage: ({ message }: { message: { id: string; content: string } }) =>
-    <div data-testid="sdk-default-user">{message.content}</div>,
+  </>;
+  },
+  CopilotChatUserMessage: ({ message, ...rest }: { message: { id: string; content: string }; [key: string]: unknown }) => {
+    nativeProps.user(rest);
+    return <div data-testid="sdk-default-user">{message.content}</div>;
+  },
 }));
 
 import {
@@ -50,6 +60,8 @@ import {
 
 afterEach(() => {
   cleanup();
+  nativeProps.assistant.mockClear();
+  nativeProps.user.mockClear();
   currentAccount.fullName = "Zeus";
   vi.restoreAllMocks();
 });
@@ -131,7 +143,106 @@ describe("KCON-140: native CopilotKit speaker attribution", () => {
   });
 });
 
+describe("KUX-04: explicit native action boundary", () => {
+  it("does not forward ungoverned native regeneration, feedback or duplicate speech controls", () => {
+    const callback = vi.fn();
+    const slot = () => <button type="button" onClick={callback}>Ungoverned action</button>;
+    const supplied = {
+      onRegenerate: callback, regenerateButton: slot,
+      onThumbsUp: callback, thumbsUpButton: slot,
+      onThumbsDown: callback, thumbsDownButton: slot,
+      onReadAloud: callback, readAloudButton: slot,
+    };
+    render(
+      <KarenVerifiedHistoryProvider parts={parseKarenVerifiedHistory([receiptEvent], messages)}>
+        <KarenCopilotAssistantMessage {...({
+          message: { id: "assistant-1", role: "assistant", content: "Immutable saved answer" },
+          ...supplied,
+        } as unknown as ComponentProps<typeof CopilotChatAssistantMessage>)} />
+      </KarenVerifiedHistoryProvider>,
+    );
+    const forwarded = nativeProps.assistant.mock.calls.at(-1)?.[0];
+    expect(forwarded).toBeDefined();
+    for (const key of Object.keys(supplied)) expect(forwarded[key]).toBeUndefined();
+    expect(screen.getByTestId("sdk-default-assistant").textContent).toBe("Immutable saved answer");
+    expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Read Karen's reply aloud" })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Response details" })).toBeTruthy();
+    expect(callback).not.toHaveBeenCalled();
+  });
+
+  it("does not forward native edit or invented branch navigation for an existing user message", () => {
+    const callback = vi.fn();
+    const slot = () => <button type="button" onClick={callback}>Ungoverned edit</button>;
+    const supplied = {
+      onEditMessage: callback, editButton: slot, onSwitchToBranch: callback,
+      branchNavigation: slot, branchIndex: 0, numberOfBranches: 3,
+    };
+    render(<KarenCopilotUserMessage {...({
+      message: { id: "user-1", role: "user", content: "Immutable saved question" },
+      ...supplied,
+    } as unknown as ComponentProps<typeof CopilotChatUserMessage>)} />);
+    const forwarded = nativeProps.user.mock.calls.at(-1)?.[0];
+    expect(forwarded).toBeDefined();
+    for (const key of Object.keys(supplied)) expect(forwarded[key]).toBeUndefined();
+    expect(screen.getByTestId("sdk-default-user").textContent).toBe("Immutable saved question");
+    expect(callback).not.toHaveBeenCalled();
+  });
+});
+
 describe("KUX assistant action consolidation", () => {
+  it("places verified rich content and notices between native tool calls and the single toolbar", () => {
+    const citations = {
+      type: "CUSTOM", name: "karen.verified_citations.v1", messageId: "assistant-1",
+      value: { urls: ["https://example.com/source"] },
+    };
+    const fallback = { ...receiptEvent, value: { ...receiptEvent.value, fallback_level: 1 } };
+    renderAssistant([integrityEvent, citations, fallback, timeEvent]);
+    const order = [
+      screen.getByTestId("sdk-default-assistant"),
+      screen.getByTestId("sdk-native-tool-calls"),
+      screen.getByTestId("karen-time-presentation"),
+      screen.getByLabelText("Previously verified citations"),
+      screen.getByTestId("karen-response-integrity"),
+      screen.getByTestId("karen-execution-notice"),
+      screen.getByTestId("copilot-assistant-toolbar"),
+    ];
+    for (let i = 1; i < order.length; i++) {
+      expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    expect(screen.getAllByTestId("copilot-assistant-toolbar")).toHaveLength(1);
+    expect(screen.getAllByTestId("karen-restored-execution-receipt")).toHaveLength(1);
+    expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 source" }));
+    expect(screen.getByRole("link", { name: "https://example.com/source" }).getAttribute("href"))
+      .toBe("https://example.com/source");
+  });
+
+  it("discloses only the exact saved URLs, retains distinct queries and collapses without fetching", () => {
+    const urls = ["https://example.org/path?item=1", "https://example.org/path?item=2"];
+    renderAssistant([{ type: "CUSTOM", name: "karen.verified_citations.v1",
+      messageId: "assistant-1", value: { urls } }]);
+    const trigger = screen.getByRole("button", { name: "Show 2 sources" });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    const links = screen.getAllByRole("link");
+    expect(links.map(link => link.getAttribute("href"))).toEqual(urls);
+    expect(links.map(link => link.getAttribute("aria-label"))).toEqual(urls);
+    expect(links.every(link => link.getAttribute("rel") === "noopener noreferrer")).toBe(true);
+    expect(screen.getByText(/Current availability is not verified/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Hide 2 sources" }));
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("rejects fragment-bearing citations before rendering a source disclosure", () => {
+    expect(() => parseKarenVerifiedHistory([{
+      type: "CUSTOM", name: "karen.verified_citations.v1", messageId: "assistant-1",
+      value: { urls: ["https://example.org/path?item=1#ref"] },
+    }], messages)).toThrow("Unsupported verified citations");
+  });
+
   it("mounts one SDK toolbar with compact speech and receipt, without duplicate evidence", () => {
     renderAssistant([receiptEvent]);
     const toolbar = screen.getByTestId("copilot-assistant-toolbar");

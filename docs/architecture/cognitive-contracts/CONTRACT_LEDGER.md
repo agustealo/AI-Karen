@@ -47,3 +47,381 @@ Scope: `core/memory/`, `core/neuro_recall/`, `core/personalization/`, `core/reas
 | verification requirement  | Independent logic in meta and behavior | Meta recommends; behavior decides; single VerificationRequirement contract |
 | salience                  | Clean boundary; adaptive owns it | Keep |
 | goal snapshot             | GoalSnapshot exists in goals | Export through personalization contracts to cortex |
+
+## KOSA-01B.2A.2C: Core capability ranking evidence (2026-11-30)
+
+**Status: OBSERVED_DIAGNOSTIC; semantic fitness HOLD; no CORTEX activation.**
+Owner: IntelligenceRuntime / MLRuntime / CapabilityPredictor; advisory ranking
+of enabled core ML definitions only. Operational routes, plugins, health and
+authorization remain owned by their existing runtime contracts.
+
+[PR #1455](https://github.com/agustealo/AI-Karen/pull/1455),
+exact candidate head `39e68ab07afa4b706ae815dc14e8230514154a1b`.
+[Training Engine Proof run 46569266225](https://github.com/agustealo/AI-Karen/actions/runs/46569266225),
+job 142376009801 succeeded; artifact 15450195175.
+Observed run ID `17d9fa0f1860433ca3c1fb93622f7836`.
+Dataset `core-capability-ranking-v1`, 16 synthetic curated cases, 13 with
+nonempty relevant sets, 3 ambiguous/out-of-catalog cases. These are not an
+independently reviewed holdout or proof of training disjointness.
+
+- CPU DistilBERT, reported model `distilbert-base-uncased`, version `current`;
+  fixture revision `12040accade4e8a0f71eabdb258fecc2e7e948be`.
+- Registry-format observed artifact SHA-256
+  `85a629bb563460819a19652b7a3d489218b2dc6f6ce64a612fec1b044ca75dab`
+  matched the fixture baseline at start/end; same encoder instance and
+  completion readiness observed. This is not loaded-weight attestation.
+- Coverage 16/16; top-1 8/13 (0.6153846154); recall@3 0.8076923077;
+  MRR 0.7481684982; unavailable rate 0/16; all 3 ambiguity/out-of-catalog
+  cases ranked; mean top-two margin 0.0252236643.
+- Analysis latency p50 609.163346 ms, p95 663.530417 ms on this runner.
+  This is end-to-end analysis time, not isolated incremental ranking cost.
+- Ordinary analysis reported ranking not requested. No authorization,
+  promotion, calibrated confidence or immutable revision was claimed.
+- Observed errors include summary and drafting ranked as safety
+  classification, intent and read-aloud ranked as speech transcription,
+  and timer request ranked as transcription despite being outside the core
+  catalog. Raw similarity is insufficient for routing or abstention.
+
+Next gate: preserve this baseline; evaluate semantic-specific alternatives
+through the existing encoder/model registry, on separately reviewed calibration
+and held-out cases, including negative/ambiguous requests, paraphrases and
+multi-capability cases. Report coverage, selective error, ranking and latency
+without tuning thresholds against this diagnostic and then calling it held-out
+proof. Keep explicit internal demand, default OFF, and RuntimePolicy authority.
+No promotion or production release until independent evidence and applicable
+exact-head acceptance are complete.
+
+## KOSA-01B.2A.2D: Comparative ranking and selective accuracy (2026-11-30)
+
+**Status: OBSERVED_DIAGNOSTIC; operational routing HOLD.** Both CPU encoder
+jobs and the existing spaCy/sklearn regression job completed successfully in
+[Training Engine Proof 46570437977](https://github.com/agustealo/AI-Karen/actions/runs/46570437977)
+at exact source head `b1a88f3081f2a2016387656e28e7c9bd4007273e`. No model promotion, runtime default change,
+or independent oracle approval. The three provisional partitions contain 16
+cases each; 13/12/12 have relevant sets, respectively. Each encoder executed
+all 48 cases; coverage 100% and unavailable rate 0% across all six reports.
+All 3/4/4 empty-oracle cases received rankings for each encoder.
+
+| Encoder | Partition | Top-1 | Recall@3 | MRR | Mean margin | P50/P95 analysis ms |
+|---|---|---:|---:|---:|---:|---:|
+| DistilBERT | baseline | 8/13 | 0.807692 | 0.748168 | 0.025224 | 444.900 / 465.639 |
+| DistilBERT | calibration | 7/12 | 0.750000 | 0.706944 | 0.021728 | 446.342 / 465.251 |
+| DistilBERT | evaluation | 4/12 | 0.791667 | 0.590278 | 0.019162 | 447.421 / 459.042 |
+| MiniLM | baseline | 7/13 | 1.000000 | 0.756410 | 0.095036 | 221.040 / 229.781 |
+| MiniLM | calibration | 9/12 | 1.000000 | 0.861111 | 0.083534 | 181.646 / 185.893 |
+| MiniLM | evaluation | 8/12 | 1.000000 | 0.805556 | 0.067661 | 182.383 / 194.755 |
+
+Evidence: DistilBERT job 142379957502, artifact 15449637996, observed
+SHA-256 `85a629bb563460819a19652b7a3d489218b2dc6f6ce64a612fec1b044ca75dab`;
+MiniLM job 142379957341, artifact 15450282666, observed SHA-256
+`fdd4fe8a3b820a87c647846109e66fe865f8b74b9e7017f660cccd19ff4dc6bc`.
+Both digests matched the respective provisioned fixture baseline at start/end.
+The comparison uses different hosted runners, not paired latency measurements;
+the default mean pooling baseline and candidate masked mean are intentional
+model-specific configurations. These are content observations, not loaded
+weight attestation or signed benchmark evidence.
+
+### Exploratory single-candidate abstention analysis
+
+Offline analysis of the recorded case-level rankings (no new inference).
+For each encoder separately, enumerate score floors from -1 and observed
+calibration top scores, margin floors from 0 and observed calibration top-two
+margins. Admit only score >= floor AND margin >= floor. Require at least one
+admission and zero incorrect calibration admissions; maximize admitted count,
+breaking ties by larger score floor then larger margin floor. A selection is
+correct only if the oracle contains exactly one relevant ID and the top-ranked
+ID matches it; multi-capability requests and empty oracles require abstention
+for this single-selection experiment. Freeze these thresholds before computing
+the separate evaluation counts; do not fit against evaluation rows. This
+post-hoc exploratory procedure is not a preregistered independent test.
+
+| Encoder | Score floor | Margin floor | Calibration accepted/correct | Evaluation accepted/correct | Evaluation coverage | Accepted error |
+|---|---:|---:|---:|---:|---:|---:|
+| DistilBERT | 0.7946776821613155 | 0.020073317438583094 | 4/4 | 4/2 | 25% | 50% |
+| MiniLM | 0.44519098721490313 | 0.10762518715429248 | 5/5 | 1/1 | 6.25% | 0/1 |
+
+Both rules abstained on all four empty-oracle and the one multi-capability
+evaluation case. MiniLM's single correct evaluation admission was memory
+scoring; DistilBERT's incorrect admissions were drafting and speech synthesis.
+Zero errors on one accepted example cannot establish reliability. Unfiltered
+single-candidate correct counts on evaluation were 4/16 and 7/16 respectively.
+The top-1 relevance metrics above allow partial relevance on multi-capability
+requests and therefore have different denominators and semantics.
+
+Decision: retain MiniLM as a diagnostic shortlist candidate, not a promoted
+model. Keep ranking demand disabled by default and CORTEX consumption blocked.
+Do not encode the exploratory thresholds in runtime policy or retune them on
+this now-observed evaluation partition. Next: executable selective evaluation
+using the existing ranking evidence validation, explicit no-admission semantics,
+case-group-aware independent review, and a new sealed evaluation partition.
+Assess advisory shortlist utility separately from operational single-selection
+accuracy and composed actions. Full exact-head acceptance and independent
+review remain necessary; no production readiness claim.
+
+
+## KOSA-01B.2A.2D.3: Executable provisional selective evaluation
+
+**Status: IMPLEMENTATION CANDIDATE; real-encoder and independent acceptance
+outstanding.** Existing BenchmarkRunner and ranking validation remain the
+owners. The offline diagnostic selects score/margin floors exclusively from
+calibration, reports the empirical minimum-error point for each observed
+coverage, and replays only the chosen rule on the already-exposed evaluation
+partition. No nonzero error-free calibration rule means abstain all; accepted
+risk is undefined (JSON null), not zero. Selection is scored against an exact
+singleton oracle; multi-capability and empty-oracle admissions are incorrect
+for this diagnostic. Top-three shortlist completeness is separate, never a
+composition or execution grant. Per-case reasons distinguish missing ranking,
+missing margin, no rule, and threshold rejection. Report pairing verifies
+canonical partition, exact case fingerprints, distinct IDs/text, run IDs and
+encoder identity; this is not cryptographic provenance or independent review.
+
+The existing real-encoder proof repeats calibration immediately before
+evaluation in the same offline process and reports both run IDs and selective
+results. This adds 16 probes per encoder, without changing historical
+comparative evidence. Full observed ranking coverage is still required in
+both runs; selective accuracy does not become a new release or promotion gate.
+The current exposed partitions cannot be admitted as independent evidence.
+A fresh sealed group-reviewed oracle and trustworthy provenance are still
+required. No runtime selector, model default, authorization or promotion
+changes. Existing gates remain mandatory. New tests are pending exact-head
+execution; no test success or new real-encoder measurements claimed.
+
+
+## KOSA-01B.2A.2D.4B: Local calibration freeze and cohort integrity
+
+**Implementation candidate; no independent admission.** At previous head
+394038501e3c2172022d57d015bd6b4c09fcebe4 Training Engine Proof
+46573588891 completed 3/3 jobs (139 regression passes, 3 skips; 128 encoder
+probes). DistilBERT reproduced 2/4 correct admissions on evaluation, MiniLM
+1/1. Existing evidence and qualification prerequisites are recorded in
+PR #1455 comment 7300488935. The previous head's Cognitive Proof failed in
+shared reasoning fixtures; repair remains with #1459.
+
+The canonical runner now freezes the calibration-only threshold, exact case
+fingerprints, ranking scores digest, catalog digest, observed artifact and
+config fingerprints, checkout revision, run ID and local time BEFORE evaluation
+inference. Replay consumes the immutable projection and original seal; it does
+not invoke threshold fitting. It checks evaluation identity and ordering,
+calibration corpus drift and catalog consistency. The existing offline script
+rechecks encoder readiness/artifact/config at the freeze boundary and completion,
+emits the local seal before evaluation, and retains the full freeze in the JSON
+artifact. Local timestamps, checkout claims and SHA-256 are not external
+attestation, loaded-weight proof or independent custody.
+
+A bounded structural grouped-corpus validator checks exact ordered commitments,
+nonempty declared groups, normalized ID/text overlap, group overlap, distinct
+holdout version and core capability oracle IDs. It is a pure preflight, not a
+holdout executor or reviewer authority. The caller must supply the complete
+exposed development inventory and externally controlled commitments; this
+function cannot prove completeness of that inventory or semantic independence.
+Existing exposed probes are not independently reviewed and cannot be promoted.
+No new store, registry, runtime selection or approval path. Independent
+custodian, genuinely unseen cases, reviewer and preregistered statistical
+targets remain outstanding. New exact-head tests/CI pending.
+
+
+## KOSA-01B.2A.2D.4C: Conditional grouped statistical qualification
+
+**Implementation candidate; independent qualification HOLD.** Previous head
+c5c3254bc3f3a9d08a50c91ea0ea64236a320e8b passed all three Training Engine
+Proof 46574427648 jobs (140 regression passes, 3 skips). Both real encoders
+emitted a calibration freeze before evaluation inference, with matching
+configuration and artifact observations. MiniLM seal
+da85935582f1f29c6e3743c945f2efd8c6d0c8fe4b193d735855c528b6873c08;
+DistilBERT seal
+c3d0d5341682298accebc7f91ce75e146a987d4b00bc793ea0b23c7e22e38d43.
+Artifacts 15451708603 and 15452427514, respectively. Selective correct
+admissions remained 1/1 and 2/4. No independent review.
+
+Explicit proposed criteria and local plan digest bind the existing calibration
+freeze, ordered development/holdout commitments, endpoint ceilings, minimum
+eligible group counts, family alpha and method version before evaluation.
+No default production thresholds or automatic approval. The canonical runner
+can assess supplied exact case-bound observations, without opening a new
+holdout execution path. Separate group-level endpoints count any failure in a
+declared group: accepted selection error, singleton coverage failure, negative
+admissions, multi-capability single-selection admissions, complete shortlist
+failure, multi-capability shortlist failure and each canonical capability's
+shortlist omission. All declared endpoints share a Bonferroni error budget;
+one-sided exact binomial upper bounds are conditional on independent,
+representative group trials. Missing denominators yield null, missing rankings
+block both numerical target summaries, and duplicated paraphrases within a
+group do not increase its statistical count. Shortlist and selection numerical
+targets are separate, not execution permission or promotion.
+
+The local plan cannot prove independent custody, complete development inventory,
+reviewer truth, representative sampling or training disjointness. The supplied
+report is not a trusted external receipt. All independent/admission/promotion
+flags remain false regardless of numerical targets. Independently agreed
+criteria, reviewed groups, trusted pre-exposure commitments, a governed holdout
+execution path and actual independent evidence remain outstanding. No change to
+runtime routing or release gates. New exact-head regression execution pending.
+
+Read-back hardening: grouped assessment additionally requires all 48 known
+exposed semantic probes in the committed development inventory, permitting
+only group annotations to differ from the canonical case fingerprints. It
+rechecks the exact calibration corpus against the freeze. Unknown external
+exposures remain unproven. Synthetic positive and negative statistical tests
+exercise numerical target satisfaction without granting independent admission.
+
+
+## KOSA-01B.2A.2D.4E: Owner-scoped semantic corpus source preflight
+
+Previous head ebad55be2325b6861145dc38c338358ec89b0509 Training Engine Proof
+46575927995 completed 3/3 jobs (144 regression passes, 3 skips).
+The independent review and merge gates remain outstanding.
+
+Reuse the canonical ArtifactStore.read_owner_active_text_bounded contract
+(Supabase implementation verifies owner, active file row, expected digest,
+bounded streamed bytes and actual digest). KCM dataset manifests and
+TrainingEvidenceResolver are training-specific; do not repurpose training
+consent/verification or classifier/OPE receipts as semantic custody. No new
+storage backend, dataset registry, file API or promotion authority.
+
+The internal semantic custody preflight resolves ordered existing text artifact
+references as the authenticated custodian, requires a distinct same-tenant
+session-bound evaluator, rechecks both principal snapshots across each await,
+validates actual byte digests, strict versioned inert JSON shard envelopes,
+canonical case fields, exact committed ordered cohort fingerprints, known
+exposed development inventory and group/identity/text separation. Up to 32
+bounded 64 KiB shards and 1000 cases per cohort; never bypass the existing
+bounded text reader. Returns only a redacted immutable observation and
+fingerprints, not prompts, labels, source bytes or execution permission.
+The canonical development inventory check is shared with qualification.
+
+This is a non-atomic current source observation, NOT a trusted sealed corpus
+registration, proof of authorship, source exclusivity, prior non-exposure,
+reviewer independence or training disjointness. No caller-supplied principal
+may bypass the trusted authentication boundary. A real custodian, independent
+reviewer, durable preregistration/withdrawal and atomic execution claim remain
+prerequisites. Existing owner artifact APIs are not a sealed-vault access
+policy. No new public ingress or executor wired; actual PostgreSQL/Storage
+integration and new exact-head CI still required. Tests use synthetic scoped
+artifact readbacks only.
+
+
+## KOSA-01B.2A.2D.4F: Durable non-authorizing custody proposal
+
+The canonical OutcomeStore now admits a narrow redacted
+semantic_custody_proposal_v1 envelope, with strict UUID actor scope,
+deterministic tenant/custodian/exact holdout identity, SHA-256 commitments,
+and chronological timestamps. No authority booleans or arbitrary payload
+fields are accepted. The adapter checks the existing calibration freeze and
+plan, resolves live custodian artifacts again rather than trusting supplied
+observations, rechecks principals, appends uniquely and verifies exact scoped
+read-back. Stable source commitment excludes the observation time and binds
+ordered artifact references plus structural inventory evidence. No raw cases
+or reviewer labels are persisted. Repeated or retargeted exact holdout within
+the same custodian scope conflicts; this is not global non-exposure proof.
+
+The only record is a historical proposal, not reviewer approval, execution
+claim or proof of external preregistration time. A committed proposal can
+remain after an uncertain response/expired session; it cannot be consumed as
+approval. Multi-artifact snapshots remain non-atomic. No new table, registry,
+API, provider execution or activation. Actual independent author/reviewer
+verification, confirmation/withdrawal and atomic claim are not implemented.
+Synthetic unit tests verify redaction, scoped readback, strict store schema,
+replay/retargeting, missing source and lost write. Real PostgreSQL and Storage
+integration for this schema and fresh exact-head CI remain required.
+
+The existing Cognitive Review PostgreSQL Proof runs
+test_kcm_curated_oracle_postgres.py against its dedicated disposable database.
+That test now exercises the semantic proposal schema with synthetic redacted
+payloads: strict append, exact read-back, replay and forged approval denial,
+tenant RLS, same-tenant wrong-user scoped lookup, and numeric evidence isolation.
+This is pending execution and does not prove the real corpus Storage path.
+
+
+## KOSA-01B.2A.2D.4G: Scoped semantic proposal acknowledgment and withdrawal
+
+Previous head c58299fdb23e0741133b05432fff231c3e7c399a passed Training
+Engine Proof 46577479523 (147 regression passes, 3 skips) and Cognitive
+Review PostgreSQL Proof 46577479542 including the actual oracle integration
+test and synthetic proposal schema. Cognitive Proof still fails the shared
+reasoning paths, repaired separately on #1459. No merge or independent review.
+
+The internal GovernedSemanticCustodyReview adapter uses existing benchmark
+oracle-review permission, same-tenant three-distinct session-bound actors,
+exact scoped proposal reads, fresh live artifact observation and frozen
+calibration/plan checks. Redacted semantic_custody_review_v1 events bind
+the exact proposal digest, original reviewer, evaluator, holdout commitment
+and deterministic confirmation/withdrawal identities. Confirmation is strict
+append and exact read-back. Consumption rechecks live sources and the final
+ledger snapshot; withdrawal is restrictive and does not require a readable
+artifact. No favorable authority fields are accepted. The original authorized
+reviewer can append one withdrawal; malformed/foreign evidence fails closed.
+
+This is a reviewer acknowledgment only, not actual independent authorship,
+group truth, prior non-exposure, statistical qualification, or execution
+admission. Trusted authentication composition, real human review, source
+exclusivity, atomic claim/revocation fence, expiry policy and real Storage
+integration remain outstanding. The adapter is not wired to public ingress.
+New regression tests are synthetic; exact-head execution pending.
+
+The existing disposable PostgreSQL oracle proof also exercises semantic
+confirmation/withdrawal event schema persistence, exact read-back, three
+distinct actor identifiers, duplicate rejection, forged metadata denial,
+cross-tenant RLS, wrong-user lookup isolation and numeric evidence isolation.
+This uses synthetic acknowledgment metadata, not independent human review
+or actual Storage custody. Fresh execution is pending.
+
+
+## KOSA-01B.2A.2D.4H: Atomic ledger reservation (non-authorizing)
+
+Previous exact head 2d4614caf021d556f4fc7c083b94d1380a824eef passed
+Training Engine Proof 46578795626 and Cognitive Review PostgreSQL Proof
+46578795613. Shared reasoning Cognitive Proof remains blocked on this branch.
+No independent human review or live Storage evidence follows.
+
+Reuse canonical async_transaction_scope and strict append_in_transaction.
+Semantic confirmation, withdrawal and reservation now serialize on the existing
+scoped proposal row (FOR UPDATE, read committed only); re-read exact rows
+after lock acquisition, validate proposal/confirmation digests and actor/
+plan/source commitments, deny withdrawal-before-reservation and duplicate
+reservation. Reject generic non-strict saves and reserved-ID spoofing.
+Reuse the existing benchmark evidence age setting for confirmation freshness
+at reservation. A withdrawal after reservation remains restrictive; no
+provider cancellation or runtime lease is implied.
+
+Internal reserve_evaluation re-inspects live owner sources and the exact
+review pair, then appends one deterministic semantic_evaluation_reservation_v1
+record via PostgreSQL and verifies scoped read-back. It cannot use the
+in-memory store. The record is historical, not a capability token; all
+independent admission, runtime authorization and promotion flags remain false.
+No new migration/store, public endpoint or holdout inference. Source access
+and actor session revocation are not in the same transaction; actual reviewer
+independence, auth composition, controlled access, execution lease/terminal
+recovery and integration proof remain required. DB-direct writes by privileged
+actors are outside this application fence. A committed reservation is spent
+even after a lost response; no retry may silently create a second one.
+
+Existing disposable PostgreSQL test adds concurrent duplicate reservation,
+strict-path/commitment denial, withdrawal after reservation and replay
+denial, exact read-back and RLS isolation. Pending exact-head execution.
+
+
+## KOSA-01B.2A.2D.4I.1: Ordered ledger races and conservative response recovery
+
+Reconciled head 37cf8889728f3a8f01346ae1bef738cba39d97b1 passed 13/14
+workflows including Main Quality, Cognitive Proof, Training Engine and
+Cognitive Review PostgreSQL. Ollama Settings Live E2E 46595078457 failed
+gateway_provenance_unverified at reasoned_response. No merge or bypass.
+
+Reuse canonical strict scoped OutcomeStore reads for owner-only historical
+reservation recovery. Exact proposal, confirmation, reservation and optional
+withdrawal identities/digests must reconcile; the resulting observation says
+only spent slot and unknown execution outcome, with retry/runtime/promotion
+authority false. No corpus/source read, new storage, new schema, terminal
+receipt fabrication or provider execution. Absence is not retry permission.
+Caller must obtain the owner principal from trusted authentication.
+Withdrawal clocks are not commit order; a later committed withdrawal may
+carry an earlier event clock than a reservation. Source/reviewer freshness
+is not inferred from historical recovery. Real source release, executor
+admission and actual terminal evidence remain outstanding.
+
+Extend the existing disposable PostgreSQL test with both ordered
+withdrawal/reservation interleavings: hold the winner's proposal row lock,
+start the contender in a separate canonical transaction, observe the actual
+pg_blocking_pids wait edge before committing, assert exact persisted events
+and conservative recovery. Also cover owner-only recovery, altered plan
+digest, withdrawn state and unknown outcome. New tests pending execution.

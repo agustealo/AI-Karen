@@ -48,7 +48,9 @@ def test_default_branch_only_exposes_reviewed_history_scenario() -> None:
 
 def test_browser_credentials_never_reach_dependency_setup() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-    job = workflow.split("  authenticated-history-restoration:", 1)[1]
+    job = workflow.split("  authenticated-history-restoration:", 1)[1].split(
+        "\n  authenticated-search-replay:", 1
+    )[0]
     job_scope = job.split("\n    steps:", 1)[0]
     for name in ("KAREN_UX_EMAIL", "KAREN_UX_PASSWORD"):
         binding = name + ": " + chr(36) + "{{ secrets." + name + " }}"
@@ -62,6 +64,60 @@ def test_browser_credentials_never_reach_dependency_setup() -> None:
         for step in ("Install pinned dependencies", "Install Chromium and system dependencies"):
             block = job.split("      - name: " + step, 1)[1].split("\n      - ", 1)[0]
             assert binding not in block
+
+
+def test_history_dispatch_attests_exact_revision_before_and_after_search() -> None:
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    job = workflow.split("  authenticated-history-restoration:", 1)[1].split(
+        "\n  authenticated-search-replay:", 1
+    )[0]
+    assert "environment: karen-sanitized-browser-acceptance" in job
+    assert "TARGET_SHA: ${{ inputs.target_sha }}" in job
+    assert "KAREN_VERCEL_ACCEPTANCE_TARGET: ${{ inputs.deployment_target }}" in job
+    assert 'test "$TARGET_SHA" = "$GITHUB_SHA"' in job
+    assert "ref: ${{ inputs.target_sha }}" in job
+    assert "persist-credentials: false" in job
+    assert job.count('test "$current" = "$TARGET_SHA"') == 2
+    assert job.count("python scripts/ci/verify_vercel_deployment.py") == 2
+    assert job.count("python scripts/ci/verify_deployment_revision.py") == 2
+    browser = job.index("npx playwright test e2e/karen-durable-history-restoration.spec.ts")
+    for verifier in ("verify_vercel_deployment.py", "verify_deployment_revision.py"):
+        assert job.index(verifier) < browser < job.rindex(verifier)
+    for title in (
+        "Verify independent deployment provenance before history browser proof",
+        "Reattest deployment and reviewed main after history acceptance",
+        "Install pinned dependencies",
+        "Install Chromium and system dependencies",
+    ):
+        block = job.split("      - name: " + title, 1)[1].split("\n      - ", 1)[0]
+        assert "secrets.KAREN_UX_EMAIL" not in block
+        assert "secrets.KAREN_UX_PASSWORD" not in block
+    for title in ("Install pinned dependencies", "Install Chromium and system dependencies"):
+        block = job.split("      - name: " + title, 1)[1].split("\n      - ", 1)[0]
+        assert "VERCEL_AUTOMATION_BYPASS_SECRET" not in block
+        assert "VERCEL_TOKEN" not in block
+    assert "upload-artifact" not in job
+    assert "umask 077" in job
+    assert 'trap \'rm -f -- "$private_log"\' EXIT' in job
+    assert '>"$private_log" 2>&1' in job
+    assert "private diagnostics suppressed" in job
+    assert 'cat "$private_log"' not in job
+    source = E2E_PATH.read_text(encoding="utf-8")
+    assert 'from "./fixtures/verified-search-deployment"' in source
+    fixture = (E2E_PATH.parent / "fixtures/verified-search-deployment.ts").read_text(encoding="utf-8")
+    assert "process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED !== 'true'" in fixture
+    config = (E2E_PATH.parent / "playwright.config.ts").read_text(encoding="utf-8")
+    assert "const historyAcceptance = process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED === 'true';" in config
+    assert "generatedDocumentAcceptance || historyAcceptance" in config
+    assert "preserveOutput: privateLifecycleAcceptance ? 'never' : 'always'" in config
+    assert "page.route(" not in source
+    assert "route.fulfill(" not in source
+    assert 'response.request().method() === "POST"' in source
+    assert 'new URL(response.url()).pathname === "/api/conversations/search"' in source
+    assert 'new URL(response.url()).origin === origin' in source
+    assert 'expect(hit.match_kind).toBe("message")' in source
+    assert "matchingMessageIds.includes(hit.message_id)" in source
+    assert "replayedHit?.message_id === hit.message_id" in source
 
 
 def test_login_enforces_approved_origin_before_password_submission() -> None:
@@ -86,7 +142,7 @@ def test_copilotkit_main_only_browser_dispatch_is_exact_revision_attested() -> N
     job = workflow.split("  authenticated-copilotkit-protocol:", 1)[1].split(
         "\n  docker-provenance-before:", 1
     )[0]
-    assert "if: (inputs.scenario == 'copilotkit-protocol' || inputs.scenario == 'copilotkit-native' || inputs.scenario == 'copilotkit-native-stop' || inputs.scenario == 'copilotkit-consumer' || inputs.scenario == 'copilotkit-context' || inputs.scenario == 'copilotkit-failure' || inputs.scenario == 'copilotkit-persona') && github.ref == 'refs/heads/main'" in job
+    assert "if: (inputs.scenario == 'copilotkit-protocol' || inputs.scenario == 'copilotkit-native' || inputs.scenario == 'copilotkit-native-stop' || inputs.scenario == 'copilotkit-consumer' || inputs.scenario == 'copilotkit-context' || inputs.scenario == 'copilotkit-failure' || inputs.scenario == 'copilotkit-persona' || inputs.scenario == 'copilotkit-feedback') && github.ref == 'refs/heads/main'" in job
     assert "environment: karen-sanitized-browser-acceptance" in job
     assert "ref: ${{ inputs.target_sha }}" in job
     assert "persist-credentials: false" in job
@@ -743,3 +799,57 @@ def test_ordinary_specialist_has_distinct_report_identity() -> None:
     assert "await expectFreshSpecialistIsolation(page, target, id!" in source
     assert "Authorization probes must not start inference" in source
     assert "Foreign principal must not read the actual fresh run or conversation" in source
+
+
+def test_feedback_browser_dispatch_is_preview_only_and_explicit() -> None:
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    job = workflow.split("  authenticated-copilotkit-protocol:", 1)[1].split(
+        "\n  docker-provenance-before:", 1
+    )[0]
+    assert "          - copilotkit-feedback" in workflow
+    assert "|| inputs.scenario == 'copilotkit-feedback') && github.ref == 'refs/heads/main'" in job
+    assert "environment: karen-sanitized-browser-acceptance" in job
+    assert 'test "$TARGET_SHA" = "$GITHUB_SHA"' in job
+    assert job.count("python ../../../scripts/ci/verify_vercel_deployment.py") == 2
+    assert job.count("python ../../../scripts/ci/verify_deployment_revision.py") == 2
+    assert 'test "$KAREN_FEEDBACK_CONVERSATION_ID" != "$KAREN_HISTORY_CONVERSATION_ID"' in job
+    assert 'test "$KAREN_FEEDBACK_CONVERSATION_ID" != "$KAREN_COPILOTKIT_LIVE_STOP_CONVERSATION_ID"' in job
+    condition = "        if: inputs.scenario == 'copilotkit-feedback'"
+    assert job.count(condition) == 1
+    at = job.index(condition)
+    start = job.rfind("      - name: ", 0, at)
+    end = job.find("\n      - name:", at)
+    assert start >= 0 and end > at
+    step = job[start:end]
+    assert 'KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED: "true"' in step
+    assert 'KAREN_COPILOTKIT_NATIVE_ACCEPTANCE_REQUIRED: "true"' in step
+    assert 'test "$KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED" = "true"' in step
+    assert 'test "$KAREN_VERCEL_ACCEPTANCE_TARGET" = "preview"' in step
+    assert "--grep 'CK-FEEDBACK-01 authenticated rating persists across reload and clears'" in step
+    assert "--retries=0" in step
+    assert "umask 077" in step
+    assert 'mktemp "$RUNNER_TEMP/karen-feedback-acceptance.XXXXXX"' in step
+    assert 'trap \'rm -f -- "$private_log"\' EXIT' in step
+    assert "if ! npx playwright test" in step
+    assert '>"$private_log" 2>&1; then' in step
+    assert "private diagnostics suppressed" in step
+    assert "exit 1" in step
+    assert 'cat "$private_log"' not in step
+    assert "upload-artifact" not in job
+    assert job.index("python -m scripts.ci.verify_backend_target") < start
+    assert job.rindex("python ../../../scripts/ci/verify_vercel_deployment.py") > end
+    for secret in ("KAREN_UX_EMAIL", "KAREN_UX_PASSWORD", "VERCEL_AUTOMATION_BYPASS_SECRET"):
+        assert "secrets." + secret in step
+        assert "secrets." + secret not in job.split("\n    steps:", 1)[0]
+        for installer in ("Install pinned dependencies", "Install Chromium and system dependencies"):
+            setup = job.split("      - name: " + installer, 1)[1].split("\n      - ", 1)[0]
+            assert "secrets." + secret not in setup
+    source = (ROOT / "src/ui_launchers/Karen-AI-Theme/e2e/karen-copilotkit-native-acceptance.spec.ts").read_text(encoding="utf-8")
+    body = source.split('test("CK-FEEDBACK-01', 1)[1]
+    assert 'process.env.KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED === "true"' in body
+    assert "fixture === conversationId" in body
+    assert "await signInApprovedKaren(page, email, password)" in body
+    assert "page.route(" not in body
+    assert "route.fulfill(" not in body
+    assert "expect(writes).toBe(2)" in body
+    assert "expect(inference).toBe(0)" in body

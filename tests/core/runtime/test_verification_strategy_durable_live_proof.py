@@ -1194,6 +1194,9 @@ def test_c3d_committed_assessment_lineage_rejects_mutations(layer, key, value):
     ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "input_digest_mismatch", "supported", False),
     ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "missing_required_evidence", None, False),
     ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "missing_required_evidence", "insufficient_evidence", False),
+    ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "duplicate_reference", "supported", False),
+    ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "wire_schema_mismatch", "supported", False),
+    ("All A are B. X is A.", "X is B.", "belief_engine", "unparseable", "wire_schema_mismatch", "insufficient_evidence", True),
 ])
 def test_c3d_committed_assessment_rederives_judgment_authority(
     premise, candidate, authority, status, contract, reported, accepted,
@@ -1214,3 +1217,20 @@ def test_c3d_committed_assessment_rederives_judgment_authority(
     else:
         with pytest.raises(DurableLineageProofError, match="committed_premise_assessment_unverified"):
             verify_persisted_chain(**evidence, expected_action="verify_then_respond")
+
+
+def test_c3d_committed_assessment_requires_explicit_reported_label():
+    evidence = _verified_durable_evidence()
+    evidence["snapshot"].messages[0].content = "All A are B. X is A."
+    evidence["snapshot"].messages[1].content = "X is B."
+    evidence = _with_committed_assessment(evidence)
+    transport = evidence["outcomes"][0]["metadata"]["premise_assessment_delivery"][
+        "assessment_execution"
+    ]["transport_completion"]
+    transport.update(
+        judgment_authority="belief_engine", provider_assessment_status="unparseable",
+        provider_contract_status="invalid_json_or_binding",
+    )
+    del transport["provider_reported_label"]
+    with pytest.raises(DurableLineageProofError, match="committed_premise_assessment_unverified"):
+        verify_persisted_chain(**evidence, expected_action="verify_then_respond")
