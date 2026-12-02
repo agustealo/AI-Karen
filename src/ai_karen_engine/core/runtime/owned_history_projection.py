@@ -32,6 +32,10 @@ from ai_karen_engine.core.runtime.presentation_contract import (
 from ai_karen_engine.core.runtime.plugin_management_contract import (
     validate_plugin_management_preflight,
 )
+from ai_karen_engine.core.runtime.automation_receipt_contract import (
+    validate_automation_proposal,
+    validate_automation_receipt,
+)
 from ai_karen_engine.services.database.repositories.conversation_repository import (
     COMPLETED_ATTACHMENT_RECEIPT_KEY,
     Message,
@@ -146,7 +150,7 @@ def _is_bounded_direct_capability_status_context(metadata: Mapping[str, Any]) ->
     status = structured.get("status")
     valid_pair = (
         (resp == "capability_unavailable" and metadata.get("degraded_mode") is True and status == "unavailable")
-        or (resp == "missing_context" and status == "needs_input")
+        or (resp in {"missing_context", "capability_unavailable"} and status == "needs_input")
     )
     if not valid_pair:
         return False
@@ -515,6 +519,7 @@ def project_owned_history(
                     or structured.get("required_capability") != "runtime.inspect"
                     or not set(structured).issubset({
                         "status", "required_capability", "capability_snapshot",
+                        "demonstration_execution",
                     })
                 ):
                     raise UnreplayableHistory("unsupported_rich_history")
@@ -525,6 +530,56 @@ def project_owned_history(
                         or snapshot_val.get("source") != "authenticated_runtime_observation"
                     ):
                         raise UnreplayableHistory("unsupported_rich_history")
+                demo_val = structured.get("demonstration_execution")
+                if demo_val is not None:
+                    if (
+                        not isinstance(demo_val, Mapping)
+                        or demo_val.get("capability") != "runtime.inspect"
+                        or demo_val.get("side_effects") != "none"
+                    ):
+                        raise UnreplayableHistory("unsupported_rich_history")
+            elif (
+                metadata.get("response_source") == "postgresql_automation_schedule"
+                and metadata.get("capability_executor") == "automation.create"
+                and metadata.get("runtime_engine") == "direct_capability"
+                and metadata.get("actual_provider") is None
+                and metadata.get("actual_model") is None
+                and metadata.get("verified_presentations_v1") is None
+                and isinstance(structured, Mapping)
+            ):
+                automation_receipt = validate_automation_receipt(
+                    structured.get("automation_receipt")
+                )
+                if (
+                    automation_receipt is None
+                    or not set(structured).issubset({
+                        "status", "required_capability", "automation_receipt",
+                    })
+                    or structured.get("status") != "scheduled"
+                    or structured.get("required_capability") != "automation.create"
+                ):
+                    raise UnreplayableHistory("unsupported_rich_history")
+            elif (
+                metadata.get("response_source") == "automation_proposal"
+                and metadata.get("capability_executor") == "automation.create"
+                and metadata.get("runtime_engine") == "direct_capability"
+                and metadata.get("actual_provider") is None
+                and metadata.get("actual_model") is None
+                and metadata.get("verified_presentations_v1") is None
+                and isinstance(structured, Mapping)
+            ):
+                automation_proposal = validate_automation_proposal(
+                    structured.get("automation_proposal")
+                )
+                if (
+                    automation_proposal is None
+                    or not set(structured).issubset({
+                        "status", "required_capability", "automation_proposal",
+                    })
+                    or structured.get("status") != "awaiting_confirmation"
+                    or structured.get("required_capability") != "automation.create"
+                ):
+                    raise UnreplayableHistory("unsupported_rich_history")
             elif (
                 citation_urls is not None
                 and metadata.get("verified_presentations_v1") is None
@@ -711,6 +766,8 @@ def project_owned_history(
                     if event.get("name") not in {
                         "karen.execution_receipt.v1", "karen.response_integrity.v1",
                         "karen.plugin_management_preflight.v1",
+                        "karen.automation_receipt.v1",
+                        "karen.automation_proposal.v1",
                     }:
                         raise UnreplayableHistory("unexpected_replay_event")
                     events.append({**event, "messageId": identifier})

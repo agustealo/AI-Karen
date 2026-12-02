@@ -14,6 +14,10 @@ from ai_karen_engine.core.runtime.presentation_contract import validate_presenta
 from ai_karen_engine.core.runtime.plugin_management_contract import (
     validate_plugin_management_preflight,
 )
+from ai_karen_engine.core.runtime.automation_receipt_contract import (
+    validate_automation_proposal,
+    validate_automation_receipt,
+)
 from typing import Any
 
 
@@ -410,6 +414,30 @@ class AGUIEventProjection:
                 if preflight is not None:
                     events.append(self._custom(
                         "karen.plugin_management_preflight.v1", preflight,
+                    ))
+            if (
+                meta.get("response_source") == "postgresql_automation_schedule"
+                and meta.get("capability_executor") == "automation.create"
+                and isinstance(structured, Mapping)
+            ):
+                automation_receipt = validate_automation_receipt(
+                    structured.get("automation_receipt")
+                )
+                if automation_receipt is not None:
+                    events.append(self._custom(
+                        "karen.automation_receipt.v1", automation_receipt,
+                    ))
+            if (
+                meta.get("response_source") == "automation_proposal"
+                and meta.get("capability_executor") == "automation.create"
+                and isinstance(structured, Mapping)
+            ):
+                automation_proposal = validate_automation_proposal(
+                    structured.get("automation_proposal")
+                )
+                if automation_proposal is not None:
+                    events.append(self._custom(
+                        "karen.automation_proposal.v1", automation_proposal,
                     ))
             if execution_receipt.get("actual_provider") and execution_receipt.get("actual_model") and execution_receipt.get("response_source"):
                 events.append(self._custom("karen.execution_receipt.v1", execution_receipt))

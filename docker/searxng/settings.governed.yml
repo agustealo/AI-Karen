@@ -1,0 +1,85 @@
+# SearXNG Engine Governance Configuration (reference)
+#
+# This file documents the reviewed engine policy for the Karen deployment.
+# SearXNG's `engines` section is a LIST of engine overrides, not a mapping.
+# Active runtime configuration lives in docker/searxng/settings.yml.
+#
+# Policy:
+# - All engines that require `contact_url` receive the operator contact.
+# - Tor/marketplace engines (ahmia, torch) are removed: not suitable for
+#   consumer research and frequently unresponsive.
+# - Timeouts are bounded to keep first-token latency low for chat retrieval.
+#
+# To adopt stricter engine curation, merge the overrides below into
+# settings.yml (keep the list format):
+
+use_default_settings:
+  engines:
+    keep_only:
+      - wikipedia
+      - wikidata
+      - openstreetmap
+      - duckduckgo
+      - duckduckgo images
+      - duckduckgo videos
+      - duckduckgo news
+      - bing
+      - bing news
+      - bing images
+      - bing videos
+      - brave
+      - etymology
+      - wikimediacommunity
+      - wikibooks
+      - wikinews
+      - wikiquote
+      - wikisource
+      - wikispecies
+      - wiktionary
+      - wolframalpha
+      - dictionary
+
+general:
+  debug: false
+  instance_name: "Karen AI Search"
+  contact_url: "mailto:admin@ai-karen.local"
+
+server:
+  limiter: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json
+
+outgoing:
+  request_timeout: 10.0
+  max_request_timeout: 15.0
+
+# Explicit per-engine overrides (list format is required by SearXNG).
+engines:
+  - name: wikipedia
+    timeout: 8.0
+    disabled: false
+
+  - name: wikidata
+    timeout: 8.0
+    disabled: false
+
+  - name: openstreetmap
+    timeout: 8.0
+    disabled: false
+
+  - name: duckduckgo
+    timeout: 8.0
+    disabled: false
+
+  - name: bing
+    timeout: 8.0
+    disabled: false
+
+  - name: brave
+    timeout: 8.0
+    disabled: false

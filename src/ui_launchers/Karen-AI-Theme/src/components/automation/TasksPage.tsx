@@ -116,7 +116,11 @@ type ReviewHistoryEntry = {
  * @file TasksPage.tsx
  * @description Page for defining and managing Tasks for AI agents via /api/tasks.
  */
-export default function TasksPage() {
+export default function TasksPage({
+  refreshVersion = 0,
+}: {
+  refreshVersion?: number;
+} = {}) {
   const { isAuthenticated, isLoading: isAuthLoading, user } = useAuth();
   const principal = isAuthenticated && user?.tenant_id && user.user_id
     ? JSON.stringify([user.tenant_id, user.user_id]) : "";
@@ -216,7 +220,7 @@ export default function TasksPage() {
       historyRequestId.current += 1;
       toolReceiptRequestId.current += 1;
     };
-  }, [isAuthLoading, fetchLiveData]);
+  }, [isAuthLoading, fetchLiveData, refreshVersion]);
 
   const verifiedTasks = !!principal && tasksOwner === principal;
   const verifiedAgents = !!principal && agentsOwner === principal;

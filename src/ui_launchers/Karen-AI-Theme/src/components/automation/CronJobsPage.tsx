@@ -76,7 +76,11 @@ async function loadCronJobsWithRetry(isCurrent: () => boolean): Promise<CronJob[
   throw lastError instanceof Error ? lastError : new Error("Failed to load cron jobs");
 }
 
-export default function CronJobsPage() {
+export default function CronJobsPage({
+  refreshVersion = 0,
+}: {
+  refreshVersion?: number;
+} = {}) {
 
   const [jobs, setJobs] = useState<CronJob[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -188,7 +192,7 @@ export default function CronJobsPage() {
       jobsRevision.current += 1;
       dependenciesRevision.current += 1;
     };
-  }, [fetchJobs, fetchDependencies, isAuthLoading]);
+  }, [fetchJobs, fetchDependencies, isAuthLoading, refreshVersion]);
 
   useEffect(() => {
     // Form selections belong to the active principal and cannot be reused

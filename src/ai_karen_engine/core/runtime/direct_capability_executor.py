@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ai_karen_engine.core.cortex.routing_intents import (
     CAPABILITY_ROUTES,
@@ -14,6 +19,10 @@ from ai_karen_engine.core.cortex.routing_intents import (
     parse_attached_document_command,
     parse_plugin_inspection_request,
     parse_research_handoff_question,
+)
+from ai_karen_engine.core.runtime.automation_receipt_contract import (
+    validate_automation_proposal,
+    validate_automation_receipt,
 )
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionRequest, SearchRetrievalOptions
 from ai_karen_engine.core.runtime.plugin_management_contract import (
@@ -79,6 +88,7 @@ class DirectCapabilityResult:
                 "crawl_provider",
                 "timer_receipt",
                 "automation_receipt",
+                "automation_proposal",
                 "planner_receipt",
                 "missing_fields",
                 "plugin_inspection",
@@ -156,6 +166,121 @@ class DirectCapabilityResult:
         }
 
 
+_AUTOMATION_CITY_TIMEZONES: Dict[str, str] = {
+    "detroit": "America/Detroit",
+    "new york": "America/New_York",
+    "nyc": "America/New_York",
+    "chicago": "America/Chicago",
+    "los angeles": "America/Los_Angeles",
+    "san francisco": "America/Los_Angeles",
+    "seattle": "America/Los_Angeles",
+    "boston": "America/New_York",
+    "miami": "America/New_York",
+    "atlanta": "America/New_York",
+    "dallas": "America/Chicago",
+    "houston": "America/Chicago",
+    "denver": "America/Denver",
+    "phoenix": "America/Phoenix",
+    "toronto": "America/Toronto",
+    "london": "Europe/London",
+    "nairobi": "Africa/Nairobi",
+    "tokyo": "Asia/Tokyo",
+}
+
+
+def compute_automation_proposal_digest(fields: Mapping[str, Any]) -> str:
+    """Compute a tamper-evident SHA-256 digest over bound proposal parameters."""
+    canonical = json.dumps(
+        {
+            "proposal_id": str(fields.get("proposal_id") or ""),
+            "owner_user_id": str(fields.get("owner_user_id") or ""),
+            "owner_tenant_id": str(fields.get("owner_tenant_id") or ""),
+            "owner_conversation_id": str(fields.get("owner_conversation_id") or ""),
+            "purpose": str(fields.get("purpose") or ""),
+            "primary_agent": str(fields.get("primary_agent") or ""),
+            "hour_local": int(fields.get("hour_local") or 0),
+            "minute_local": int(fields.get("minute_local") or 0),
+            "timezone_id": str(fields.get("timezone_id") or ""),
+            "canonical_command": str(fields.get("canonical_command") or ""),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def build_canonical_automation_command(
+    *,
+    purpose: str,
+    hour_local: int,
+    minute_local: int,
+    timezone_id: str,
+    primary_agent: str,
+) -> str:
+    """Format one unambiguous canonical daily scheduling command."""
+    return (
+        f"Create a daily task to {purpose} "
+        f"at {hour_local:02d}:{minute_local:02d} in {timezone_id} "
+        f"using agent {primary_agent}"
+    )
+
+
+def _valid_iana_timezone(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or len(candidate) > 120:
+        return None
+    if candidate != "UTC" and "/" not in candidate:
+        return None
+    try:
+        return ZoneInfo(candidate).key
+    except ZoneInfoNotFoundError:
+        return None
+
+
+def _select_proposed_agent(purpose: str, eligible_agents: List[str]) -> Optional[str]:
+    if not eligible_agents:
+        return None
+    if re.search(
+        r"\b(?:news|research|curat|briefing|update|search|report|headline)\b",
+        purpose,
+        re.IGNORECASE,
+    ):
+        for candidate in ("researcher", "research"):
+            if candidate in eligible_agents:
+                return candidate
+    return eligible_agents[0]
+
+
+def _propose_iana_timezone(
+    detail: str,
+    purpose: str,
+    request: ChatExecutionRequest,
+) -> Optional[str]:
+    for match in re.finditer(
+        r"\b(UTC|[A-Za-z_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+)\b",
+        f"{detail} {purpose}",
+    ):
+        valid = _valid_iana_timezone(match.group(1))
+        if valid:
+            return valid
+    lowered = f" {purpose.casefold()} "
+    for city, zone_id in _AUTOMATION_CITY_TIMEZONES.items():
+        if re.search(rf"\b{re.escape(city)}\b", lowered):
+            valid = _valid_iana_timezone(zone_id)
+            if valid:
+                return valid
+    user = getattr(getattr(request, "context", None), "authenticated_user", None)
+    prefs = getattr(user, "preferences", None)
+    if isinstance(prefs, Mapping):
+        for key in ("timezone", "timezone_id"):
+            valid = _valid_iana_timezone(prefs.get(key))
+            if valid:
+                return valid
+    return None
+
+
 class DirectCapabilityExecutor:
     """Execute simple live capabilities without forcing a LangGraph workflow.
 
@@ -198,12 +323,41 @@ class DirectCapabilityExecutor:
         )
 
     @staticmethod
+    async def _discover_eligible_agents(limit: int = 5) -> List[str]:
+        """Return verified eligible registered agent IDs from the canonical registry."""
+        try:
+            from ai_karen_engine.agents import get_agent_integration_service
+
+            service = get_agent_integration_service()
+            agents = await asyncio.wait_for(
+                service.get_available_agents(),
+                timeout=1.0,
+            )
+        except Exception:
+            return []
+        eligible: List[str] = []
+        seen: set[str] = set()
+        for agent in agents or []:
+            agent_id = str(getattr(agent, "agent_id", "") or "").strip()
+            if (
+                agent_id
+                and agent_id not in seen
+                and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", agent_id)
+            ):
+                seen.add(agent_id)
+                eligible.append(agent_id)
+                if len(eligible) >= limit:
+                    break
+        return eligible
+
+    @staticmethod
     def _automation_unavailable(
         reason: str,
         message: str,
         *,
         status: str = "unavailable",
         missing_fields: Optional[List[str]] = None,
+        eligible_agents: Optional[List[str]] = None,
     ) -> DirectCapabilityResult:
         return DirectCapabilityResult(
             handled=True,
@@ -218,6 +372,11 @@ class DirectCapabilityExecutor:
                 "required_capability": "automation.create",
                 "automation_created": False,
                 "missing_fields": list(missing_fields or []),
+                **(
+                    {"eligible_agents": list(eligible_agents)}
+                    if eligible_agents
+                    else {}
+                ),
                 # The existing ChatRuntime clarification mechanism requires
                 # one typed slot. Every missing task detail remains explicit
                 # within that slot; no model or UI may infer absent values.
@@ -234,6 +393,53 @@ class DirectCapabilityExecutor:
                 "error": reason,
             }],
         )
+
+    @staticmethod
+    def _inspect_web_search_availability() -> Dict[str, Any]:
+        """Inspect whether live web search can run under current local-only and provider config."""
+        try:
+            from ai_karen_engine.config.config_manager import get_config_value
+            from ai_karen_engine.config.runtime import local_only_mode_enabled
+            from ai_karen_engine.services.search.web_search_provider_registry import (
+                WebSearchProviderRegistry,
+            )
+
+            if local_only_mode_enabled():
+                return {
+                    "status": "unavailable_local_only",
+                    "available": False,
+                    "enabled_providers": [],
+                    "execution_verified": False,
+                }
+            runtime_search = get_config_value("search", {})
+            settings = (
+                {"search": dict(runtime_search)}
+                if isinstance(runtime_search, Mapping)
+                else {}
+            )
+            enabled_providers = WebSearchProviderRegistry(
+                settings=settings,
+            ).sorted_enabled()
+            if enabled_providers:
+                return {
+                    "status": "configured",
+                    "available": True,
+                    "enabled_providers": list(enabled_providers),
+                    "execution_verified": False,
+                }
+            return {
+                "status": "unconfigured",
+                "available": False,
+                "enabled_providers": [],
+                "execution_verified": False,
+            }
+        except Exception:
+            return {
+                "status": "unverified",
+                "available": False,
+                "enabled_providers": [],
+                "execution_verified": False,
+            }
 
     async def _execute_automation_create(
         self,
@@ -254,6 +460,20 @@ class DirectCapabilityExecutor:
                 "Creating recurring tasks is not authorized for this account. "
                 "No task was scheduled.",
             )
+        if isinstance(plan, AuthorizedExecutionPlan):
+            if (
+                not plan.matches_execution_scope(
+                    user_id=request.context.user_id,
+                    tenant_id=request.context.tenant_id,
+                    session_id=request.context.session_id,
+                )
+                or not await ActionExecutionGate.authorize(plan, "automation.create")
+            ):
+                return unavailable(
+                    "automation_not_authorized",
+                    "Creating recurring tasks is not authorized for this account. "
+                    "No task was scheduled.",
+                )
         try:
             principal = request.context.require_authenticated_user()
             conversation_id = request.context.require_conversation_id()
@@ -270,23 +490,87 @@ class DirectCapabilityExecutor:
             )
 
         original = " ".join(self._latest_user_text(request).strip().split())
+        bare_creation = re.fullmatch(
+            r"(?:please\s+)?(?:(?:i\s+(?:want|need)\s+to|i(?:'d|\s+would)\s+like\s+to|"
+            r"let'?s|let\s+us|(?:can|could|would)\s+(?:you|we)(?:\s+please)?)\s+)?"
+            r"(?:create|add|schedule|set\s+up)\s+"
+            r"(?:(?:a|an|me\s+a)\s+)?(?:(?:new|daily|recurring|scheduled)\s+)?"
+            r"(?:tasks?|automations?|cron\s+jobs?)[?!.]*",
+            original,
+            flags=re.IGNORECASE,
+        )
+        if bare_creation is not None:
+            eligible_agents = await self._discover_eligible_agents()
+            agent_hint = (
+                f" Available registered agents: {', '.join(eligible_agents)}."
+                if eligible_agents
+                else ""
+            )
+            return unavailable(
+                "automation_task_purpose_missing",
+                "I can help create a task. What should the task do? "
+                "Reply with the task objective (for example, 'Daily Detroit news curation'), "
+                "and optionally a daily time, IANA timezone (such as '07:00 in America/Detroit'), "
+                f"and registered agent.{agent_hint} No task was scheduled.",
+                status="needs_input",
+                missing_fields=[
+                    "task_purpose",
+                    "local_time",
+                    "timezone_id",
+                    "registered_agent",
+                ],
+                eligible_agents=eligible_agents,
+            )
+
         prefix = re.match(
             r"^(?:(?:please\s+)?(?:create|schedule|set\s+up|add)\s+"
             r"(?:me\s+)?|i\s+(?:need|want)\s+|"
             r"i(?:'d|\s+would)\s+like\s+)"
             r"(?:a\s+)?(?P<frequency>daily|recurring|new|scheduled)?\s*"
-            r"(?:task|automation|job)\s+(?:to|for)\s+",
+            r"task\s+(?:to|for)\s+",
             original,
             re.IGNORECASE,
         )
-        if prefix is None:
-            return unavailable(
-                "automation_command_ambiguous",
-                "Please specify a daily task to create. No task was scheduled.",
-                status="needs_input",
-                missing_fields=["task_purpose"],
+        is_natural_or_plural_style = False
+        prefix_frequency = ""
+        if prefix is not None:
+            prefix_frequency = (prefix.group("frequency") or "").casefold()
+            detail = original[prefix.end():].strip().rstrip("?.!")
+        else:
+            plural_prefix = re.match(
+                r"^(?:(?:i\s+(?:want|need)(?:\s+to)?|i(?:'d|\s+would)\s+like(?:\s+to)?|"
+                r"let'?s|let\s+us|(?:can|could|would)\s+(?:you|we)(?:\s+please)?)\s+)?"
+                r"(?:please\s+)?(?:create|schedule|set\s+up|add)\s+"
+                r"(?:(?:a|an|me\s+a)\s+)?(?P<frequency>daily|recurring|new|scheduled)?\s*"
+                r"(?:tasks|automations?|cron\s+jobs?|jobs?)\s+(?:to|for)\s+",
+                original,
+                re.IGNORECASE,
             )
-        detail = original[prefix.end():].strip().rstrip("?.!")
+            direct_daily_prefix = re.match(
+                r"^(?:(?:i\s+(?:want|need)\s+to|i(?:'d|\s+would)\s+like\s+to|"
+                r"let'?s|let\s+us|(?:can|could|would)\s+(?:you|we)(?:\s+please)?)\s+)?"
+                r"(?:please\s+)?(?:schedule|set\s+up|create|automate|add)\s+"
+                r"(?:(?:a|an|me\s+a)\s+)?(?P<frequency>daily|recurring)\s+",
+                original,
+                re.IGNORECASE,
+            )
+            if plural_prefix is not None:
+                is_natural_or_plural_style = True
+                prefix_frequency = (plural_prefix.group("frequency") or "").casefold()
+                detail = original[plural_prefix.end():].strip().rstrip("?.!")
+            elif direct_daily_prefix is not None:
+                is_natural_or_plural_style = True
+                prefix_frequency = (direct_daily_prefix.group("frequency") or "").casefold()
+                remainder = original[direct_daily_prefix.end():].strip().rstrip("?.!")
+                detail = f"Daily {remainder}" if remainder and not remainder.casefold().startswith("daily ") else remainder
+            else:
+                return unavailable(
+                    "automation_command_ambiguous",
+                    "Please specify a daily task to create. No task was scheduled.",
+                    status="needs_input",
+                    missing_fields=["task_purpose"],
+                )
+
         # Explicit agent and local time are independent fields, not an
         # ordering contract. A user may supply "using agent research" before
         # "at 07:00 in America/Detroit" or after it, including typed follow-ups.
@@ -310,8 +594,9 @@ class DirectCapabilityExecutor:
                 detail[:agent_match.start()] + detail[agent_match.end():]
             ).strip()
         time_matches = list(re.finditer(
-            r"\s+at\s+(\d{1,2}):(\d{2})\s+(?:in\s+)?"
-            r"(UTC|[A-Za-z_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+)"
+            r"\s+at\s+(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?"
+            r"(?:\s*(?P<meridiem>am|pm))?\s+(?:in\s+)?"
+            r"(?P<zone>UTC|[A-Za-z_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+)"
             r"(?=$|\s)",
             detail,
             flags=re.IGNORECASE,
@@ -324,16 +609,39 @@ class DirectCapabilityExecutor:
                 status="unavailable",
             )
         time_match = time_matches[0] if time_matches else None
-        hour = int(time_match.group(1)) if time_match else None
-        minute = int(time_match.group(2)) if time_match else None
-        timezone_id = time_match.group(3) if time_match else ""
+        hour: Optional[int] = None
+        minute: Optional[int] = None
+        timezone_id = ""
         if time_match:
-            detail = (
-                detail[:time_match.start()] + detail[time_match.end():]
-            ).strip()
+            meridiem = (time_match.group("meridiem") or "").casefold()
+            if time_match.group("minute") is not None or meridiem:
+                parsed_hour = int(time_match.group("hour"))
+                parsed_minute = int(time_match.group("minute") or 0)
+                if meridiem:
+                    if 1 <= parsed_hour <= 12:
+                        if meridiem == "am":
+                            parsed_hour = 0 if parsed_hour == 12 else parsed_hour
+                        else:
+                            parsed_hour = 12 if parsed_hour == 12 else parsed_hour + 12
+                        hour = parsed_hour
+                        minute = parsed_minute
+                else:
+                    hour = parsed_hour
+                    minute = parsed_minute
+                timezone_id = time_match.group("zone")
+                detail = (
+                    detail[:time_match.start()] + detail[time_match.end():]
+                ).strip()
         # Frequency may occur before or after the supplied independent fields.
+        if is_natural_or_plural_style:
+            detail = re.sub(
+                r"\s+(?:tasks?|automations?|jobs?)$",
+                "",
+                detail,
+                flags=re.IGNORECASE,
+            ).strip()
         daily_match = re.search(
-            r"\s+(?:every\s*day|daily)$", detail,
+            r"\s+(?:every\s*(?:day|morning)|daily)$", detail,
             flags=re.IGNORECASE,
         )
         if daily_match:
@@ -341,9 +649,12 @@ class DirectCapabilityExecutor:
                 detail[:daily_match.start()] + detail[daily_match.end():]
             ).strip()
         daily_explicit = bool(
-            daily_match or (prefix.group("frequency") or "").casefold() == "daily"
+            daily_match
+            or prefix_frequency == "daily"
+            or (is_natural_or_plural_style and re.search(r"\b(?:daily|recurring|every\s*day)\b", detail, re.IGNORECASE))
         )
         purpose = " ".join(detail.split())
+        web_search_info = self._inspect_web_search_availability()
         missing = []
         if not purpose or not daily_explicit:
             missing.append("daily_task_purpose")
@@ -354,15 +665,154 @@ class DirectCapabilityExecutor:
         if not agent:
             missing.append("registered_agent")
         if missing:
+            eligible_agents: List[str] = []
+            if "registered_agent" in missing:
+                eligible_agents = await self._discover_eligible_agents(limit=10)
+            from_task_purpose = bool(
+                isinstance(getattr(request, "metadata", None), Mapping)
+                and request.metadata.get("clarification_from_task_purpose") is True
+            )
+            can_stage_proposal = (
+                bool(purpose)
+                and daily_explicit
+                and (from_task_purpose or is_natural_or_plural_style)
+                and bool(conversation_id)
+            )
+            if can_stage_proposal:
+                discovered_agents = eligible_agents or await self._discover_eligible_agents(limit=10)
+                proposed_agent = agent or _select_proposed_agent(purpose, discovered_agents) or ""
+                proposed_timezone = timezone_id or _propose_iana_timezone(detail, purpose, request) or ""
+                proposed_hour = hour if (hour is not None and 0 <= hour <= 23) else 7
+                proposed_minute = minute if (minute is not None and 0 <= minute <= 59) else 0
+                if proposed_agent and proposed_timezone:
+                    proposal_id = f"prop_{uuid.uuid5(uuid.NAMESPACE_URL, f'{principal.tenant_id}:{principal.user_id}:{conversation_id}:{purpose}:{proposed_hour}:{proposed_minute}:{proposed_timezone}:{proposed_agent}').hex[:16]}"
+                    canonical_command = build_canonical_automation_command(
+                        purpose=purpose,
+                        hour_local=proposed_hour,
+                        minute_local=proposed_minute,
+                        timezone_id=proposed_timezone,
+                        primary_agent=proposed_agent,
+                    )
+                    expires_at = (
+                        datetime.now(timezone.utc) + timedelta(minutes=30)
+                    ).isoformat()
+                    proposal_fields = {
+                        "proposal_id": proposal_id,
+                        "owner_user_id": str(principal.user_id),
+                        "owner_tenant_id": str(principal.tenant_id),
+                        "owner_conversation_id": str(conversation_id),
+                        "purpose": purpose,
+                        "primary_agent": proposed_agent,
+                        "hour_local": proposed_hour,
+                        "minute_local": proposed_minute,
+                        "timezone_id": proposed_timezone,
+                        "canonical_command": canonical_command,
+                    }
+                    proposal_digest = compute_automation_proposal_digest(proposal_fields)
+                    web_search_required = bool(
+                        re.search(
+                            r"\b(?:news|headlines|curat|current\s+events|briefing|latest)\b",
+                            purpose,
+                            re.IGNORECASE,
+                        )
+                    )
+                    required_capabilities = [
+                        "automation.create",
+                        f"agent:{proposed_agent}",
+                        *(["web.search"] if web_search_required else []),
+                    ]
+                    proposal_card = validate_automation_proposal({
+                        "proposal_id": proposal_id,
+                        "title": purpose[:160],
+                        "objective": purpose[:500],
+                        "schedule_label": f"Daily at {proposed_hour:02d}:{proposed_minute:02d} ({proposed_timezone})",
+                        "schedule": f"{proposed_minute} {proposed_hour} * * *",
+                        "timezone_id": proposed_timezone,
+                        "local_time": f"{proposed_hour:02d}:{proposed_minute:02d}:00",
+                        "agent": proposed_agent,
+                        "required_capabilities": required_capabilities,
+                        "web_search_required": web_search_required,
+                        "web_search_available": bool(web_search_info["available"]),
+                        "status": "awaiting_confirmation",
+                        "confirmed": False,
+                        "persisted": False,
+                    })
+                    if proposal_card is not None:
+                        web_note = (
+                            "- Live Web Search: **Unavailable** in strict local-only mode "
+                            "(scheduled runs will record truthful unavailability rather than inventing results)."
+                            if web_search_required and not web_search_info["available"]
+                            else (
+                                "- Live Web Search: **Configured** (live execution checked at runtime)."
+                                if web_search_required
+                                else "- Live Web Search: Not required."
+                            )
+                        )
+                        proposal_text = (
+                            f"Prepared governed recurring task proposal (**Awaiting confirmation** — not yet saved or scheduled):\n\n"
+                            f"- **Objective:** {purpose}\n"
+                            f"- **Proposed schedule:** Daily at `{proposed_hour:02d}:{proposed_minute:02d}` `{proposed_timezone}` (cron `{proposed_minute} {proposed_hour} * * *`; timezone is a scheduling preference, not a physical location)\n"
+                            f"- **Verified registered agent:** `{proposed_agent}`\n"
+                            f"- **Required capabilities:** `{', '.join(required_capabilities)}`\n"
+                            f"{web_note}\n\n"
+                            "Persistence and scheduling are not yet confirmed. "
+                            "Reply **'Proceed'** to save and schedule this task, or reply with a different time, timezone, or agent."
+                        )
+                        return DirectCapabilityResult(
+                            handled=True,
+                            success=True,
+                            degraded=False,
+                            text=proposal_text,
+                            source="automation_proposal",
+                            source_id="automation.create",
+                            payload={
+                                "status": "awaiting_confirmation",
+                                "required_capability": "automation.create",
+                                "automation_created": False,
+                                "missing_requirement": "automation.confirm",
+                                "automation_proposal": proposal_card,
+                                "proposal_binding": {
+                                    **proposal_fields,
+                                    "proposal_digest": proposal_digest,
+                                    "expires_at": expires_at,
+                                    "authorization_granted": False,
+                                },
+                            },
+                            attempts=[{
+                                "type": "capability",
+                                "id": "automation.create",
+                                "status": "awaiting_confirmation",
+                                "source": "automation_proposal",
+                            }],
+                        )
+
+            if missing == ["registered_agent"] and eligible_agents:
+                prompt_text = (
+                    "To finish scheduling this task, specify a registered agent "
+                    f"ID (for example '{eligible_agents[0]}' or 'using agent "
+                    f"{eligible_agents[0]}'). Available registered agents: "
+                    f"{', '.join(eligible_agents)}. No task was scheduled."
+                )
+            else:
+                agent_hint = (
+                    f" Available registered agents: {', '.join(eligible_agents)}."
+                    if eligible_agents
+                    else ""
+                )
+                prompt_text = (
+                    "To schedule this task, specify its purpose, a daily wall-clock "
+                    "time with an IANA timezone (for example '07:00 in "
+                    "America/Detroit'), and a registered agent ID using "
+                    "'using agent <id>'. The timezone is a scheduling preference, "
+                    f"not evidence of physical location.{agent_hint} "
+                    "No task was scheduled."
+                )
             return unavailable(
                 "automation_requirements_missing",
-                "To schedule this task, specify its purpose, a daily wall-clock "
-                "time with an IANA timezone (for example '07:00 in "
-                "America/Detroit'), and a registered agent ID using "
-                "'using agent <id>'. The timezone is a scheduling preference, "
-                "not evidence of physical location. No task was scheduled.",
+                prompt_text,
                 status="needs_input",
                 missing_fields=missing,
+                eligible_agents=eligible_agents,
             )
 
         started = time.perf_counter()
@@ -431,9 +881,10 @@ class DirectCapabilityExecutor:
                 "replayed": bool(receipt["replayed"]),
             },
         )
+        task_name = str(task.get("name") or purpose)[:160]
         message = (
             f"Daily task schedule saved for {hour:02d}:{minute:02d} "
-            f"in {timezone_id}. Task ID: {task['id']}. "
+            f"in {timezone_id}. Task: {task_name}. Task ID: {task['id']}. "
             f"Schedule ID: {cron['id']}. Next UTC instant: "
             f"{cron['timestamp_utc']}. Local representation: "
             f"{cron['local_datetime']}. Agent: {task['primaryAgent']}. "
@@ -452,9 +903,10 @@ class DirectCapabilityExecutor:
                 "status": "scheduled",
                 "required_capability": "automation.create",
                 "automation_created": True,
-                "automation_receipt": {
+                "automation_receipt": validate_automation_receipt({
                     "task_id": task["id"],
                     "cron_id": cron["id"],
+                    "task_name": task_name,
                     "schedule": cron["schedule"],
                     "next_run": cron["nextRun"],
                     "timestamp_utc": cron["timestamp_utc"],
@@ -462,7 +914,23 @@ class DirectCapabilityExecutor:
                     "local_time": cron["local_time"],
                     "local_datetime": cron["local_datetime"],
                     "agent": task["primaryAgent"],
+                    "status": "scheduled",
                     "replayed": bool(receipt["replayed"]),
+                    "web_search_available": bool(web_search_info["available"]),
+                }) or {
+                    "task_id": task["id"],
+                    "cron_id": cron["id"],
+                    "task_name": task_name,
+                    "schedule": cron["schedule"],
+                    "next_run": cron["nextRun"],
+                    "timestamp_utc": cron["timestamp_utc"],
+                    "timezone_id": cron["timezone_id"],
+                    "local_time": cron["local_time"],
+                    "local_datetime": cron["local_datetime"],
+                    "agent": task["primaryAgent"],
+                    "status": "scheduled",
+                    "replayed": bool(receipt["replayed"]),
+                    "web_search_available": bool(web_search_info["available"]),
                 },
             },
             attempts=[{
@@ -922,6 +1390,18 @@ class DirectCapabilityExecutor:
             for route in CAPABILITY_ROUTES.values()
             if isinstance(route.get("required_capability"), str)
         })
+        eligible_agents = await self._discover_eligible_agents(limit=10)
+        web_search_info = self._inspect_web_search_availability()
+        automation_create_authorized = "automation.create" in set(plan.allowed_capabilities)
+        scheduler_write_eligible = False
+        try:
+            from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
+
+            scheduler_write_eligible = bool(
+                get_rbac_manager().has_permission(principal, Permission.SCHEDULER_WRITE)
+            )
+        except Exception:
+            scheduler_write_eligible = False
         snapshot: Dict[str, Any] = {
             "version": 1,
             "source": "authenticated_runtime_observation",
@@ -952,7 +1432,24 @@ class DirectCapabilityExecutor:
                 "execution_verified": False,
                 "notification_delivery_verified": False,
             },
-            "agents": {"status": "requires_task_specific_policy"},
+            "agents": {
+                "status": "requires_task_specific_policy",
+                "count": len(eligible_agents),
+                "registered_ids": eligible_agents,
+            },
+            "web_search": {
+                "status": web_search_info["status"],
+                "execution_verified": False,
+                **(
+                    {"enabled_providers": list(web_search_info["enabled_providers"])}
+                    if web_search_info["enabled_providers"]
+                    else {}
+                ),
+            },
+            "permissions": {
+                "automation_create_authorized": automation_create_authorized,
+                "scheduler_write_rbac_eligible": scheduler_write_eligible,
+            },
             "providers": {"status": "requires_verified_model_selection"},
             "memory": {"status": "requires_scoped_persistence_proof"},
             "voice": {"status": "requires_engine_health_check"},
@@ -1101,6 +1598,29 @@ class DirectCapabilityExecutor:
                 else "Your stored schedules: currently unverified. "
             )
             + "This inspection did not create, run, or deliver a scheduled task.\n\n"
+            + (
+                f"Registered agents observed ({len(eligible_agents)}): {', '.join(eligible_agents)}. "
+                if eligible_agents
+                else "Registered agents observed: none currently verified. "
+            )
+            + (
+                "Web search status: unavailable in strict local-only mode (no external network egress). "
+                if web_search_info["status"] == "unavailable_local_only"
+                else (
+                    f"Web search status: configured ({', '.join(web_search_info['enabled_providers'])}; live execution unverified). "
+                    if web_search_info["status"] == "configured"
+                    else (
+                        "Web search status: no web search provider configured. "
+                        if web_search_info["status"] == "unconfigured"
+                        else "Web search status: currently unverified. "
+                    )
+                )
+            )
+            + (
+                "Task creation permission: authorized for scheduler writes via governed confirmation (`automation.create`).\n\n"
+                if automation_create_authorized or scheduler_write_eligible
+                else "Task creation permission: requires `scheduler:write` / `automation.create` authorization.\n\n"
+            )
             + "Agents require task-specific tenant/RBAC eligibility; provider "
             "models require verified selection and health; memory requires "
             "scoped persistence proof; local voice requires engine health. "
@@ -1154,6 +1674,21 @@ class DirectCapabilityExecutor:
             "required_capability": "runtime.inspect",
             "capability_snapshot": snapshot,
         }
+        if "automation.create" in route_names:
+            payload["action_proposal"] = {
+                "status": "offered",
+                "proposal_id": f"runtime-inspect-automation-{request.context.request_id}",
+                "capability": "automation.create",
+                "suggested_purpose": "prepare a morning briefing of relevant news",
+                "canonical_command": (
+                    "Create a daily task to prepare a morning briefing of relevant news"
+                ),
+                "user_id": str(principal.user_id),
+                "tenant_id": str(principal.tenant_id),
+                "conversation_id": str(request.context.conversation_id or ""),
+                "requires_user_acceptance": True,
+                "authorization_granted": False,
+            }
         if demo_receipt is not None:
             payload["demonstration_execution"] = demo_receipt
         return DirectCapabilityResult(

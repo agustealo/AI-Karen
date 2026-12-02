@@ -403,8 +403,8 @@ class WebSearchClient:
             if deadline and time.monotonic() >= deadline:
                 break
             try:
-                remaining = max(0.5, (deadline - time.monotonic())) if deadline else 4.0
-                timeout_val = min(3.0, remaining)
+                remaining = max(0.5, (deadline - time.monotonic())) if deadline else 10.0
+                timeout_val = min(8.0, remaining)
                 timeout = aiohttp.ClientTimeout(total=timeout_val)
                 url = f"{instance_url.rstrip('/')}/search"
                 params = {"q": query, "format": "json", "safesearch": 1, "categories": "general"}

@@ -177,8 +177,11 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
             r"^(?:first[,]?\s+)?what\s+are\s+(?:your|karen'?s)\s+(?:(?:unique|current|actual|available)\s+)?(?:capabilities|abilities|tools|features)[?!.]*$",
             r"^what\s+(?:tools|capabilities|features)\s+do\s+(?:you|karen)\s+(?:(?:currently|actually|right\s+now)\s+)?(?:have|offer|support|have\s+available)(?:\s+(?:available|right\s+now|to\s+me))?[?!.]*$",
             r"^(?:which|what)\s+(?:tools|capabilities)\s+are\s+(?:currently\s+)?(?:available|enabled|accessible)\s+(?:to\s+you|in\s+karen|for\s+karen)[?!.]*$",
-            r"^(?:what\s+can\s+(?:you|karen)\s+(?:actually\s+|currently\s+)?do|can\s+you\s+access\s+(?:any\s+)?tools)[?!.]*$",
-            r"^(?:please\s+)?(?:list|show|tell\s+me)\s+(?:me\s+)?(?:all\s+)?(?:your\s+)?(?:available|current|registered)\s+(?:tools|capabilities)[?!.]*$",
+            r"^(?:what\s+can\s+(?:you|karen)\s+(?:actually\s+|currently\s+)?(?:do|help(?:\s+me)?\s+with)(?:\s+for\s+me)?|can\s+you\s+access\s+(?:any\s+)?tools)[?!.]*$",
+            r"^how\s+can\s+(?:you|karen)\s+help(?:\s+me)?[?!.]*$",
+            r"^what\s+are\s+(?:you|karen)\s+capable\s+of[?!.]*$",
+            r"^(?:please\s+)?(?:show|list|tell\s+me(?:\s+about)?)\s+(?:me\s+)?(?:all\s+)?(?:your\s+|karen'?s?\s+)?(?:(?:available|current|registered)\s+)?(?:tools|capabilities)[?!.]*$",
+            r"^(?:please\s+)?(?:your\s+|karen'?s?\s+)?capabilities[?!.]*$",
         ],
         "required_capability": "runtime.inspect",
         "requires_live_data": True,
@@ -1053,6 +1056,94 @@ def _resolve_task_outcome(
     return None
 
 
+_CONVERSATIONAL_AUTOMATION_NON_REQUEST = re.compile(
+    r"^(?:how\s+(?:do|can|would|should)\s+i|what\b|which\b|why\b|when\s+(?:should|do)\b|"
+    r"explain\b|describe\b|i\s+need\s+help\b|do\s+not\b|don't\b|never\b)",
+    re.IGNORECASE,
+)
+
+_CONVERSATIONAL_AUTOMATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Bare task / automation initiation ("Create a task", "Let's create a task").
+    re.compile(
+        r"^(?:(?:i\s+(?:want|need)\s+to|i(?:'d|\s+would)\s+like\s+to|let'?s|let\s+us|"
+        r"(?:can|could|would)\s+(?:you|we)(?:\s+please)?)\s+)?"
+        r"(?:create|add|schedule|set\s+up)\s+"
+        r"(?:(?:a|an|me\s+a)\s+)?(?:(?:new|daily|recurring|scheduled)\s+)?"
+        r"(?:tasks?|automations?|cron\s+jobs?)[?!.]*$",
+        re.IGNORECASE,
+    ),
+    # Plural or natural task creation ("Create tasks for daily curation", etc.).
+    re.compile(
+        r"^(?:(?:i\s+(?:want|need)(?:\s+to)?|i(?:'d|\s+would)\s+like(?:\s+to)?|let'?s|let\s+us|"
+        r"(?:can|could|would)\s+(?:you|we)(?:\s+please)?)\s+)?"
+        r"(?:create|add|schedule|set\s+up)\s+"
+        r"(?:(?:a|an|me\s+a)\s+)?(?:(?:daily|recurring|scheduled)\s+)?tasks?\s+(?:to|for)\s+"
+        r"(?=.*\b(?:daily|recurring|every\s*day|curation|briefing|schedule)\b).+$",
+        re.IGNORECASE,
+    ),
+    # Pre-modified task phrases ("create a daily detroit news curation task").
+    re.compile(
+        r"^(?:(?:i\s+(?:want|need)(?:\s+to)?|i(?:'d|\s+would)\s+like(?:\s+to)?|let'?s|let\s+us|"
+        r"(?:can|could|would)\s+(?:you|we)(?:\s+please)?)\s+)?"
+        r"(?:create|add|schedule|set\s+up)\s+"
+        r"(?:(?:a|an|me\s+a)\s+)?(?:daily|recurring|scheduled)\s+.+\s+"
+        r"(?:tasks?|automations?|jobs?)[?!.]*$",
+        re.IGNORECASE,
+    ),
+    # Direct recurring setup ("Set up daily Detroit news curation", "Schedule daily briefing").
+    re.compile(
+        r"^(?:(?:i\s+(?:want|need)\s+to|i(?:'d|\s+would)\s+like\s+to|let'?s|let\s+us|"
+        r"(?:can|could|would)\s+(?:you|we)(?:\s+please)?)\s+)?"
+        r"(?:schedule|set\s+up|create|automate)\s+(?:a\s+|an\s+)?"
+        r"(?:daily|recurring)\s+(?!example\b).+$",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _resolve_automation_creation_intent(
+    query: str,
+    q: str,
+    *,
+    confidence: float,
+) -> Optional[CapabilityDecision]:
+    """Recognize conversational or plural automation creation requests without granting writes."""
+    if (
+        not q
+        or len(q) > 300
+        or _is_quoted_or_attributed_request(query)
+        or _is_educational_or_code_request(q)
+    ):
+        return None
+    normalized = _strip_leading_courtesy(q)
+    if (
+        not normalized
+        or _has_compound_side_effect(normalized)
+        or _CONVERSATIONAL_AUTOMATION_NON_REQUEST.match(normalized) is not None
+    ):
+        return None
+    if any(pattern.fullmatch(normalized) is not None for pattern in _CONVERSATIONAL_AUTOMATION_PATTERNS):
+        route = CAPABILITY_ROUTES["automation.create"]
+        return CapabilityDecision(
+            intent="automation.create",
+            confidence=confidence,
+            requires_tool=True,
+            requires_live_data=bool(route.get("requires_live_data", True)),
+            capability=str(route.get("required_capability") or "automation.create"),
+            allow_llm_only=False,
+            requires_chat_capable_model=False,
+            outcome_evidence=RequestOutcomeEvidence(
+                user_goal="create_recurring_automation",
+                requested_outcome="governed_automation_schedule",
+                freshness_required=True,
+                execution_required=True,
+                mutation_requested=True,
+                llm_only_sufficient=False,
+            ),
+        )
+    return None
+
+
 def resolve_capability_decision(
     query: str,
     *,
@@ -1178,11 +1269,17 @@ def resolve_capability_decision(
             )
 
     # Outcome-oriented resolution for natural-language task demonstrations,
-    # polite personal task requests, and public live-information queries.
+    # polite personal task requests, conversational automation creation, and
+    # public live-information queries.
     if handoff_question is None:
         task_outcome = _resolve_task_outcome(query, q, confidence=confidence)
         if task_outcome is not None:
             return task_outcome
+        automation_outcome = _resolve_automation_creation_intent(
+            query, q, confidence=confidence,
+        )
+        if automation_outcome is not None:
+            return automation_outcome
         if not private_resource:
             current_info_outcome = _resolve_public_current_info_outcome(
                 query, q, confidence=confidence,

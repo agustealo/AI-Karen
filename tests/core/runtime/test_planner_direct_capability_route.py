@@ -910,3 +910,199 @@ def test_personal_task_create_resolves_to_policy_gated_direct_capability(query):
 ])
 def test_personal_task_mutation_route_does_not_capture_other_capabilities(query):
     assert resolve_capability_decision(query).intent != "planner.create"
+
+
+@pytest.mark.parametrize("query", [
+    "Create a task",
+    "Let's create a task",
+    "Create tasks for daily curation",
+    "Create tasks for daily Detroit news curation",
+    "Set up daily Detroit news curation",
+    "Create a daily Detroit news curation task",
+])
+def test_conversational_and_plural_task_creation_route_to_automation_create(query):
+    routed = resolve_capability_decision(query)
+    assert routed.intent == "automation.create"
+    assert routed.capability == "automation.create"
+    assert routed.requires_tool is True
+    assert routed.allow_llm_only is False
+
+
+@pytest.mark.parametrize("query", [
+    "Explain capabilities of daily tasks",
+    "Can you write a Python script to create tasks?",
+    'He said "Create a task"',
+])
+def test_non_actionable_task_phrases_do_not_route_to_automation_create(query):
+    assert resolve_capability_decision(query).intent != "automation.create"
+
+
+@pytest.mark.asyncio
+async def test_conversational_task_creation_proposal_proceed_and_refinement(monkeypatch):
+    from ai_karen_engine.agents import get_agent_integration_service as _unused  # noqa: F401
+    from ai_karen_engine.services.automation import definitions
+    from ai_karen_engine.core.runtime.runtime_fallback import is_llm_fallback_forbidden
+
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", "true")
+    monkeypatch.setattr(
+        "ai_karen_engine.agents.get_agent_integration_service",
+        lambda: SimpleNamespace(
+            get_available_agents=AsyncMock(return_value=[
+                SimpleNamespace(agent_id="analyst"),
+                SimpleNamespace(agent_id="researcher"),
+            ]),
+        ),
+    )
+
+    calls = []
+
+    class ScheduleService:
+        async def create_chat_recurring_task(self, **kwargs):
+            calls.append(kwargs)
+            return {
+                "task": {
+                    "id": "task-detroit-1",
+                    "name": kwargs["purpose"],
+                    "primaryAgent": kwargs["primary_agent"],
+                    "created_by": str(kwargs["user"].user_id),
+                    "tenant_id": str(kwargs["user"].tenant_id),
+                },
+                "cron": {
+                    "id": "cron-detroit-1",
+                    "targetId": "task-detroit-1",
+                    "schedule": f"{kwargs['minute_local']} {kwargs['hour_local']} * * *",
+                    "nextRun": "2026-12-03T12:00:00+00:00",
+                    "timestamp_utc": "2026-12-03T12:00:00+00:00",
+                    "local_datetime": "2026-12-03T07:00:00-05:00",
+                    "timezone_id": kwargs["timezone_id"],
+                    "local_time": f"{kwargs['hour_local']:02d}:{kwargs['minute_local']:02d}:00",
+                    "enabled": True,
+                    "created_by": str(kwargs["user"].user_id),
+                    "tenant_id": str(kwargs["user"].tenant_id),
+                },
+                "replayed": False,
+            }
+
+    monkeypatch.setattr(
+        definitions, "get_automation_definition_service", lambda: ScheduleService(),
+    )
+    executor = DirectCapabilityExecutor()
+
+    # Turn 1: "Create a task" -> asks for objective, zero DB writes.
+    turn1 = _schedule_request("Create a task")
+    res1 = await executor.execute(
+        request=turn1,
+        decision=SimpleNamespace(intent="automation.create"),
+        plan=_schedule_plan(),
+        meter=_ScheduleMeter(),
+    )
+    assert res1.handled is True
+    assert res1.payload["status"] == "needs_input"
+    assert "task_purpose" in res1.payload["missing_fields"]
+    pending1 = ChatRuntime._pending_clarification_from_result(turn1, res1)
+    assert pending1 and pending1["slot"] == "automation.details"
+    assert calls == []
+
+    # Turn 2: "Daily Detroit news curation" -> stages governed proposal, zero DB writes.
+    turn2 = _schedule_request(
+        "Daily Detroit news curation",
+        context=turn1.context,
+        messages=[
+            {"role": "user", "content": "Create a task"},
+            {"role": "assistant", "content": res1.text, "metadata": {"pending_clarification": pending1}},
+            {"role": "user", "content": "Daily Detroit news curation"},
+        ],
+    )
+    assert ChatRuntime._resolve_typed_pending_clarification(turn2) is True
+    assert turn2.metadata["clarification_from_task_purpose"] is True
+    res2 = await executor.execute(
+        request=turn2,
+        decision=SimpleNamespace(intent="automation.create"),
+        plan=_schedule_plan(),
+        meter=_ScheduleMeter(),
+    )
+    assert res2.success is True
+    assert res2.source == "automation_proposal"
+    assert res2.payload["status"] == "awaiting_confirmation"
+    assert res2.payload["automation_created"] is False
+    proposal = res2.payload["automation_proposal"]
+    assert proposal["agent"] == "researcher"
+    assert proposal["timezone_id"] == "America/Detroit"
+    assert proposal["web_search_required"] is True
+    assert proposal["web_search_available"] is False
+    assert proposal["persisted"] is False
+    pending2 = ChatRuntime._pending_clarification_from_result(turn2, res2)
+    assert pending2 and pending2["slot"] == "automation.confirm"
+    assert calls == []
+
+    # Security checks on automation.confirm: tampered digest, wrong owner, expired, negated
+    tampered_messages = [
+        *turn2.messages,
+        {
+            "role": "assistant",
+            "content": res2.text,
+            "metadata": {"pending_clarification": {**pending2, "proposal_digest": "0" * 64}},
+        },
+        {"role": "user", "content": "Proceed"},
+    ]
+    assert ChatRuntime._resolve_typed_pending_clarification(
+        _schedule_request("Proceed", context=turn1.context, messages=tampered_messages)
+    ) is False
+
+    negated_messages = [
+        *turn2.messages,
+        {"role": "assistant", "content": res2.text, "metadata": {"pending_clarification": pending2}},
+        {"role": "user", "content": "No, do not proceed"},
+    ]
+    assert ChatRuntime._resolve_typed_pending_clarification(
+        _schedule_request("No, do not proceed", context=turn1.context, messages=negated_messages)
+    ) is False
+
+    foreign_ctx = ChatExecutionContext(
+        user_id=str(uuid4()),
+        tenant_id=turn1.context.tenant_id,
+        session_id=turn1.context.session_id,
+        request_id="req-other",
+        correlation_id="corr-other",
+        authenticated_user=UserData(user_id="other", tenant_id=turn1.context.tenant_id),
+    )
+    valid_proceed_messages = [
+        *turn2.messages,
+        {"role": "assistant", "content": res2.text, "metadata": {"pending_clarification": pending2}},
+        {"role": "user", "content": "Proceed"},
+    ]
+    assert ChatRuntime._resolve_typed_pending_clarification(
+        _schedule_request("Proceed", context=foreign_ctx, messages=valid_proceed_messages)
+    ) is False
+    assert calls == []
+
+    # Turn 3: Authorized owner sends "Proceed" -> executes & persists once.
+    turn3 = _schedule_request(
+        "Proceed",
+        context=turn1.context,
+        messages=valid_proceed_messages,
+    )
+    assert ChatRuntime._resolve_typed_pending_clarification(turn3) is True
+    res3 = await executor.execute(
+        request=turn3,
+        decision=SimpleNamespace(intent="automation.create"),
+        plan=_schedule_plan(),
+        meter=_ScheduleMeter(),
+    )
+    assert res3.success is True
+    assert res3.source == "postgresql_automation_schedule"
+    assert res3.payload["automation_created"] is True
+    assert res3.payload["automation_receipt"]["task_id"] == "task-detroit-1"
+    assert res3.payload["automation_receipt"]["web_search_available"] is False
+    assert len(calls) == 1
+
+    # Output integrity: direct capability intents block silent LLM fallback.
+    assert is_llm_fallback_forbidden(ExecutionDecision(
+        intent="automation.create",
+        policy_constraints={"direct_capability": True},
+    )) is True
+    assert is_llm_fallback_forbidden(ExecutionDecision(
+        intent="runtime.inspect",
+        policy_constraints={"direct_capability": True},
+    )) is True
+

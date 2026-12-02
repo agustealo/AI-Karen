@@ -1,24 +1,38 @@
-use_default_settings: true
+# SearXNG Configuration for Karen AI (local development instance)
+# Minimal overrides on upstream defaults. Engines keep upstream settings.
+# Reference for engine governance: docker/searxng/settings.governed.yml
+
+use_default_settings:
+  engines:
+    remove:
+      - ahmia        # Tor marketplace search - not suitable for consumer research
+      - torch        # Tor search - requires backend not present in this stack
+
 general:
   debug: false
   instance_name: "Karen Local SearXNG"
+  contact_url: "mailto:admin@ai-karen.local"
+
 search:
   safe_search: 0
   autocomplete: ""
   formats:
     - html
     - json
+
 server:
   port: 8080
   bind_address: "0.0.0.0"
   secret_key: "karen_local_searxng_secret_key_change_me_if_public"
   limiter: false
   image_proxy: false
+
 outgoing:
-  request_timeout: 4.0
-  max_request_timeout: 6.0
+  request_timeout: 10.0
+  max_request_timeout: 15.0
   pool_connections: 50
   pool_maxsize: 10
   enable_http2: true
+
 enabled_plugins:
   - 'Hash plugin'

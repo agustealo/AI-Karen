@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from typing import Optional
 
 from ai_karen_engine.core.expression.errors import EngineUnavailableError
@@ -20,6 +21,26 @@ from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision, R
 from ai_karen_engine.core.runtime.outcome.store import OutcomeStoreError
 
 logger = get_logger(__name__)
+
+_ACTIONABLE_NON_LLM_INTENTS = frozenset({
+    "runtime.inspect",
+    "plugin.inspect",
+    "automation.create",
+    "planner.create",
+    "planner.update",
+    "planner.read",
+    "timer.manage",
+})
+
+
+def is_llm_fallback_forbidden(decision: Optional[ExecutionDecision]) -> bool:
+    """Return True when silently substituting LLM text for a capability failure is forbidden."""
+    if decision is None:
+        return False
+    constraints = getattr(decision, "policy_constraints", None)
+    if isinstance(constraints, Mapping) and constraints.get("direct_capability"):
+        return True
+    return str(getattr(decision, "intent", "") or "") in _ACTIONABLE_NON_LLM_INTENTS
 
 
 async def build_runtime_fallback(
@@ -51,6 +72,7 @@ async def build_runtime_fallback(
     plan = authorized_plan
     if (
         isinstance(failure, (EngineUnavailableError, PermissionError, OutcomeStoreError))
+        or is_llm_fallback_forbidden(decision)
         or decision.requires_human_gate
         or decision.risk_level in (RiskLevel.HIGH, RiskLevel.CRITICAL)
         or decision.tool_requirements

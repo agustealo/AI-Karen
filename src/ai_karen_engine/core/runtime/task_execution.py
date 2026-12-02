@@ -119,6 +119,8 @@ async def execute_task_definition(
         request_id=resolved_request_id,
         correlation_id=resolved_correlation_id,
         roles=list(user.roles or []),
+        permissions=list(user.permissions or []),
+        authenticated_user=user,
     )
     request = ChatExecutionRequest(
         messages=[{"role": "user", "content": _task_message(task)}],
