@@ -127,6 +127,11 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
             / "supabase/migrations/20261116160000_58_telegram_global_bot_ownership.sql"
         ).read_text(encoding="utf-8")
         await raw.execute(bot_ownership_migration)
+        claim_credential_binding_migration = (
+            Path(__file__).resolve().parents[2]
+            / "supabase/migrations/20261130100000_80_telegram_claim_credential_binding.sql"
+        ).read_text(encoding="utf-8")
+        await raw.execute(claim_credential_binding_migration)
         status_retention_migration = (
             Path(__file__).resolve().parents[2]
             / "supabase/migrations/20261116040000_57_channel_provider_status_retention_tombstones.sql"
@@ -445,6 +450,7 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
             webhook_store.claim_telegram_webhook_registration(
                 tenant_id=str(tenant_a), connection_id=webhook_connection,
                 expected_revision=1, provider_bot_id=123456,
+                credential_snapshot_version="lease-generation-1",
             )
             for _ in range(4)
         ))
@@ -473,6 +479,7 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
             await webhook_store.claim_telegram_webhook_registration(
                 tenant_id=str(tenant_b), connection_id=competitor,
                 expected_revision=1, provider_bot_id=123456,
+                credential_snapshot_version="lease-generation-1",
             )
         # A collision cannot leave a partial claim for the competing tenant.
         assert await raw.fetchval(
@@ -482,6 +489,7 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         assert await webhook_store.claim_telegram_webhook_registration(
             tenant_id=str(tenant_b), connection_id=webhook_connection,
             expected_revision=1, provider_bot_id=123456,
+            credential_snapshot_version="lease-generation-1",
         ) is None
         # Transition attempts through the repository must be denied while the
         # remote effect is in flight. A lease expiry cannot grant retry.
@@ -495,10 +503,22 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         assert await webhook_store.complete_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=webhook_connection,
             expected_revision=1, claim_token=accepted[0], verified=False,
+            credential_snapshot_version="lease-generation-rotated",
+        ) is False
+        assert await raw.fetchval(
+            """SELECT state FROM public.channel_telegram_webhook_claims
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, webhook_connection,
+        ) == "in_flight"
+        assert await webhook_store.complete_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=webhook_connection,
+            expected_revision=1, claim_token=accepted[0], verified=False,
+            credential_snapshot_version="lease-generation-1",
         ) is False
         assert await webhook_store.claim_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=webhook_connection,
             expected_revision=1, provider_bot_id=123456,
+            credential_snapshot_version="lease-generation-1",
         ) is None
         with pytest.raises(IntegrityError):
             await webhook_store.set_connection_enabled(
@@ -514,6 +534,7 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         assert await webhook_store.verify_uncertain_telegram_webhook_claim(
             tenant_id=str(tenant_a), connection_id=webhook_connection,
             expected_revision=1, provider_bot_id=123456,
+            credential_snapshot_version="lease-generation-1",
         ) is False
         await raw.execute(
             """UPDATE public.channel_telegram_webhook_claims
@@ -524,22 +545,35 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         assert await webhook_store.verify_uncertain_telegram_webhook_claim(
             tenant_id=str(tenant_b), connection_id=webhook_connection,
             expected_revision=1, provider_bot_id=123456,
+            credential_snapshot_version="lease-generation-1",
         ) is False
         assert await webhook_store.verify_uncertain_telegram_webhook_claim(
             tenant_id=str(tenant_a), connection_id=webhook_connection,
             expected_revision=1, provider_bot_id=987654,
+            credential_snapshot_version="lease-generation-1",
         ) is False
         assert await webhook_store.verify_uncertain_telegram_webhook_claim(
             tenant_id=str(tenant_a), connection_id=webhook_connection,
             expected_revision=2, provider_bot_id=123456,
+            credential_snapshot_version="lease-generation-1",
+        ) is False
+        # A claim bound to one Vault generation can never be verified under
+        # a rotated generation: the remote webhook secret belongs to the
+        # recorded one.
+        assert await webhook_store.verify_uncertain_telegram_webhook_claim(
+            tenant_id=str(tenant_a), connection_id=webhook_connection,
+            expected_revision=1, provider_bot_id=123456,
+            credential_snapshot_version="lease-generation-rotated",
         ) is False
         assert await webhook_store.verify_uncertain_telegram_webhook_claim(
             tenant_id=str(tenant_a), connection_id=webhook_connection,
             expected_revision=1, provider_bot_id=123456,
+            credential_snapshot_version="lease-generation-1",
         ) is True
         assert await webhook_store.verify_uncertain_telegram_webhook_claim(
             tenant_id=str(tenant_a), connection_id=webhook_connection,
             expected_revision=1, provider_bot_id=123456,
+            credential_snapshot_version="lease-generation-1",
         ) is False
         assert await raw.fetchval(
             """SELECT COUNT(*) FROM public.channel_telegram_bot_owners
@@ -562,6 +596,7 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         abandoned_token = await webhook_store.claim_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=abandoned,
             expected_revision=1, provider_bot_id=123457,
+            credential_snapshot_version="abandoned-generation-1",
         )
         assert abandoned_token is not None
         scope = dict(
@@ -588,11 +623,18 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         assert outcomes.count(False) == 2
         assert await webhook_store.complete_telegram_webhook_registration(
             **scope, claim_token=abandoned_token, verified=True,
+            credential_snapshot_version="abandoned-generation-1",
         ) is False
-        assert await webhook_store.inspect_telegram_webhook_claim(**scope) == {
+        assert await webhook_store.inspect_telegram_webhook_claim(
+            **scope, credential_snapshot_version="abandoned-generation-1",
+        ) == {
             "claim_state": "uncertain", "claim_revision_matches": True,
-            "claim_expired": True,
+            "claim_expired": True, "claim_credential_version_matches": True,
         }
+        stale_generation = await webhook_store.inspect_telegram_webhook_claim(
+            **scope, credential_snapshot_version="abandoned-generation-2",
+        )
+        assert stale_generation["claim_credential_version_matches"] is False
         assert await raw.fetchval(
             """SELECT claim_token FROM public.channel_telegram_webhook_claims
                WHERE tenant_id=$1 AND connection_id=$2""", tenant_a, abandoned,
@@ -602,6 +644,7 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         ) is True
         assert await webhook_store.claim_telegram_webhook_registration(
             **scope, provider_bot_id=123457,
+            credential_snapshot_version="abandoned-generation-1",
         ) is None
         with pytest.raises(IntegrityError):
             await webhook_store.set_connection_enabled(**scope, enabled=False)
@@ -623,11 +666,19 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         rollover_one = await webhook_store.claim_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=1, provider_bot_id=123458,
+            credential_snapshot_version="rollover-generation-1",
         )
         assert rollover_one is not None
+        assert await raw.fetchval(
+            """SELECT credential_snapshot_version
+               FROM public.channel_telegram_webhook_claims
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        ) == "rollover-generation-1"
         assert await webhook_store.complete_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=1, claim_token=rollover_one, verified=True,
+            credential_snapshot_version="rollover-generation-1",
         ) is True
         await raw.execute(
             """UPDATE public.channel_connections
@@ -638,8 +689,15 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         rollover_two = await webhook_store.claim_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=2, provider_bot_id=123458,
+            credential_snapshot_version="rollover-generation-2",
         )
         assert rollover_two is not None and rollover_two != rollover_one
+        assert await raw.fetchval(
+            """SELECT credential_snapshot_version
+               FROM public.channel_telegram_webhook_claims
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        ) == "rollover-generation-2"
         assert await raw.fetchval(
             """SELECT connection_revision FROM public.channel_telegram_webhook_claims
                WHERE tenant_id = $1 AND connection_id = $2""",
@@ -655,10 +713,12 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         assert await webhook_store.claim_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=2, provider_bot_id=123458,
+            credential_snapshot_version="rollover-generation-2",
         ) is None
         assert await webhook_store.complete_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=2, claim_token=rollover_two, verified=True,
+            credential_snapshot_version="rollover-generation-2",
         ) is True
         # Bot substitution on the rollover path must abort without touching
         # the existing verified claim or the global owner row.
@@ -672,6 +732,7 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
             await webhook_store.claim_telegram_webhook_registration(
                 tenant_id=str(tenant_a), connection_id=rollover_connection,
                 expected_revision=3, provider_bot_id=999999,
+                credential_snapshot_version="rollover-generation-3",
             )
         assert await raw.fetchval(
             """SELECT connection_revision FROM public.channel_telegram_webhook_claims
@@ -688,6 +749,7 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         rollover_three = await webhook_store.claim_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=3, provider_bot_id=123458,
+            credential_snapshot_version="rollover-generation-3",
         )
         assert rollover_three is not None
         # An uncertain claim is quarantined: no rollover or replacement can
@@ -695,10 +757,12 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         assert await webhook_store.complete_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=3, claim_token=rollover_three, verified=False,
+            credential_snapshot_version="rollover-generation-3",
         ) is False
         assert await webhook_store.claim_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=3, provider_bot_id=123458,
+            credential_snapshot_version="rollover-generation-3",
         ) is None
         await raw.execute(
             """UPDATE public.channel_telegram_webhook_claims
@@ -706,9 +770,17 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
                WHERE tenant_id = $1 AND connection_id = $2""",
             tenant_a, rollover_connection,
         )
+        # Recovery of the quarantined claim is fenced to the generation
+        # recorded at claim reservation; a rotated generation stays blocked.
         assert await webhook_store.verify_uncertain_telegram_webhook_claim(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=3, provider_bot_id=123458,
+            credential_snapshot_version="rollover-generation-4",
+        ) is False
+        assert await webhook_store.verify_uncertain_telegram_webhook_claim(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=3, provider_bot_id=123458,
+            credential_snapshot_version="rollover-generation-3",
         ) is True
         await raw.execute(
             """UPDATE public.channel_connections
@@ -719,11 +791,13 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         rollover_four = await webhook_store.claim_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=4, provider_bot_id=123458,
+            credential_snapshot_version="rollover-generation-4",
         )
         assert rollover_four is not None
         assert await webhook_store.complete_telegram_webhook_registration(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
             expected_revision=4, claim_token=rollover_four, verified=True,
+            credential_snapshot_version="rollover-generation-4",
         ) is True
 
         # KWA-01C2: real SQL proves a signed Meta customer timestamp,

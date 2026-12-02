@@ -92,13 +92,9 @@ class MainExtension(ExtensionBase):
         if settings.get("private_chats_only", True) is not True:
             raise ValueError("Only authenticated private text chats are supported")
 
-    async def _resolve_secrets(self, connection: ChannelConnection) -> tuple[str, str]:
-        if self._secret_resolver is None:
-            raise PermissionError("Host-governed credential resolution is unavailable")
-        bundle = await self._secret_resolver(
-            tenant_id=connection.tenant_id,
-            credential_handle=connection.credential_handle,
-        )
+    def _validate_bundle(
+        self, bundle: Mapping[str, object] | None,
+    ) -> tuple[str, str]:
         if not isinstance(bundle, Mapping):
             raise PermissionError("Channel credential bundle is unavailable")
         webhook_secret = bundle.get("webhook_secret")
@@ -112,6 +108,15 @@ class MainExtension(ExtensionBase):
             raise PermissionError("Telegram channel credentials are incomplete")
         return webhook_secret, bot_token
 
+    async def _resolve_secrets(self, connection: ChannelConnection) -> tuple[str, str]:
+        if self._secret_resolver is None:
+            raise PermissionError("Host-governed credential resolution is unavailable")
+        bundle = await self._secret_resolver(
+            tenant_id=connection.tenant_id,
+            credential_handle=connection.credential_handle,
+        )
+        return self._validate_bundle(bundle)
+
     def _credential_digest(
         self, connection: ChannelConnection, bundle: tuple[str, str],
     ) -> bytes:
@@ -121,11 +126,20 @@ class MainExtension(ExtensionBase):
         ).encode("ascii")
         return hmac.digest(self._activation_digest_key, payload, "sha256")
 
-    async def _secrets(self, connection: ChannelConnection) -> tuple[str, str]:
+    async def _secrets(
+        self, connection: ChannelConnection,
+        credential_bundle: Mapping[str, object] | None = None,
+    ) -> tuple[str, str]:
         self._require_active(connection)
         key = self._activation_key(connection)
         expected = self._started[key]
-        bundle = await self._resolve_secrets(connection)
+        if credential_bundle is None:
+            bundle = await self._resolve_secrets(connection)
+        else:
+            # A host-injected bundle must be the exact generation the host
+            # bound into the durable claim; the activation digest fence
+            # applies identically to resolved and injected bundles.
+            bundle = self._validate_bundle(credential_bundle)
         # The host may have stopped or replaced the activation while Vault
         # was awaited. A changed bundle never inherits an older activation.
         current = self._started.get(key)
@@ -290,6 +304,7 @@ class MainExtension(ExtensionBase):
 
     async def observe_registration(
         self, *, connection: ChannelConnection, public_origin: str,
+        credential_bundle: Mapping[str, object] | None = None,
     ) -> Mapping[str, bool]:
         """Read-only exact URL comparison with the host-owned HTTPS origin.
 
@@ -303,7 +318,7 @@ class MainExtension(ExtensionBase):
             f"{public_origin}/api/channels/webhooks/"
             f"{connection.tenant_id}/{connection.connection_id}"
         )
-        _, token = await self._secrets(connection)
+        _, token = await self._secrets(connection, credential_bundle)
         try:
             response = await self._http_client.get(
                 f"{_TELEGRAM_API_BASE}/bot{token}/getWebhookInfo"
@@ -327,14 +342,17 @@ class MainExtension(ExtensionBase):
 
     async def identify_bot(
         self, *, connection: ChannelConnection,
+        credential_bundle: Mapping[str, object] | None = None,
     ) -> int:
         """Resolve the numeric provider identity under the trusted host Vault.
 
         The numeric ID is safe for database ownership; the secret token and
-        provider response must never enter a log or HTTP response.
+        provider response must never enter a log or HTTP response. A
+        host-injected bundle is the exact credential generation the host
+        bound into the registration claim.
         """
         self._require_active(connection)
-        _, token = await self._secrets(connection)
+        _, token = await self._secrets(connection, credential_bundle)
         try:
             response = await self._http_client.get(
                 f"{_TELEGRAM_API_BASE}/bot{token}/getMe"
@@ -357,6 +375,7 @@ class MainExtension(ExtensionBase):
 
     async def verify_registration_for_recovery(
         self, *, connection: ChannelConnection, public_origin: str,
+        credential_bundle: Mapping[str, object] | None = None,
     ) -> int:
         """Read provider bot and exact webhook using one Vault-resolved token.
 
@@ -372,7 +391,7 @@ class MainExtension(ExtensionBase):
             f"{public_origin}/api/channels/webhooks/"
             f"{connection.tenant_id}/{connection.connection_id}"
         )
-        _, token = await self._secrets(connection)
+        _, token = await self._secrets(connection, credential_bundle)
         generation = self._started[self._activation_key(connection)]
         try:
             identity_response = await self._http_client.get(
@@ -421,6 +440,7 @@ class MainExtension(ExtensionBase):
     async def register_webhook(
         self, *, connection: ChannelConnection, public_origin: str,
         expected_bot_id: int,
+        credential_bundle: Mapping[str, object] | None = None,
     ) -> Mapping[str, bool]:
         """Explicit host-authorized setWebhook, followed by live read-back.
 
@@ -454,7 +474,7 @@ class MainExtension(ExtensionBase):
                 raise ValueError("Invalid registered origin")
         except (ValueError, TypeError, AttributeError):
             raise PermissionError("Telegram webhook registration unavailable") from None
-        signing_secret, token = await self._secrets(connection)
+        signing_secret, token = await self._secrets(connection, credential_bundle)
         generation = self._started[self._activation_key(connection)]
         destination = (
             f"{public_origin}/api/channels/webhooks/"

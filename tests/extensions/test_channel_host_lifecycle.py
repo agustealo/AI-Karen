@@ -33,6 +33,13 @@ def settings(*, enabled=True, secret_types=None):
     ).validate()
 
 
+VAULT_SNAPSHOT_VERSION = "vault-generation-1"
+VAULT_SNAPSHOT_SECRETS = {
+    "bot_token": "111111:AA-test-token",
+    "webhook_secret": "whsec-test-secret",
+}
+
+
 def fake_components(*, valid=True, canonical=True, bind_failure=False):
     adapter = SimpleNamespace(
         bind_host_services=MagicMock(
@@ -51,7 +58,13 @@ def fake_components(*, valid=True, canonical=True, bind_failure=False):
         loader=SimpleNamespace(load_extension=MagicMock(return_value=adapter)),
         is_canonical_channel_adapter=lambda _, obj: canonical and obj is adapter,
     )
-    vault = SimpleNamespace(initialize=AsyncMock(), stop=AsyncMock())
+    vault = SimpleNamespace(
+        initialize=AsyncMock(), stop=AsyncMock(),
+        resolve_channel_credential_snapshot=AsyncMock(return_value=SimpleNamespace(
+            version=VAULT_SNAPSHOT_VERSION,
+            secrets=dict(VAULT_SNAPSHOT_SECRETS),
+        )),
+    )
     client = SimpleNamespace(aclose=AsyncMock())
     host = ChannelHostServices(
         settings=settings(), kernel=kernel,
@@ -1582,15 +1595,17 @@ async def test_telegram_webhook_registration_host_fences_revision_and_canonical_
     adapter.register_webhook.assert_awaited_once_with(
         connection=connection, public_origin="https://hooks.example.org",
         expected_bot_id=123456,
+        credential_bundle=dict(VAULT_SNAPSHOT_SECRETS),
     )
     host.repository.claim_telegram_webhook_registration.assert_awaited_once_with(
         tenant_id=connection.tenant_id, connection_id=connection.connection_id,
         expected_revision=2, provider_bot_id=123456,
+        credential_snapshot_version=VAULT_SNAPSHOT_VERSION,
     )
     host.repository.complete_telegram_webhook_registration.assert_awaited_once_with(
         tenant_id=connection.tenant_id, connection_id=connection.connection_id,
         expected_revision=2, claim_token="22222222-2222-2222-2222-222222222222",
-        verified=True,
+        verified=True, credential_snapshot_version=VAULT_SNAPSHOT_VERSION,
     )
 
     adapter.register_webhook.reset_mock()
@@ -1717,7 +1732,7 @@ async def test_telegram_provider_registration_unknown_persists_nonreclaimable_cl
     host.repository.complete_telegram_webhook_registration.assert_awaited_once_with(
         tenant_id=connection.tenant_id, connection_id=connection.connection_id,
         expected_revision=2, claim_token="22222222-2222-2222-2222-222222222222",
-        verified=False,
+        verified=False, credential_snapshot_version=VAULT_SNAPSHOT_VERSION,
     )
     await host.shutdown()
 
@@ -1741,7 +1756,7 @@ async def test_telegram_reconciliation_host_reads_evidence_without_releasing_cla
     host.repository.get_enabled_connection = AsyncMock(return_value=conn)
     host.repository.inspect_telegram_webhook_claim = AsyncMock(return_value={
         "claim_state": "uncertain", "claim_revision_matches": True,
-        "claim_expired": True,
+        "claim_expired": True, "claim_credential_version_matches": True,
     })
     host.repository.inspect_telegram_bot_ownership = AsyncMock(return_value=True)
     adapter.identify_bot = AsyncMock(return_value=123456)
@@ -1769,15 +1784,19 @@ async def test_telegram_reconciliation_host_reads_evidence_without_releasing_cla
     assert adapter.identify_bot.await_count == 2
     adapter.observe_registration.assert_awaited_once_with(
         connection=conn, public_origin="https://hooks.example.org",
+        credential_bundle=dict(VAULT_SNAPSHOT_SECRETS),
     )
     await host.shutdown()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("later_claim", [
-    {"claim_state": "verified", "claim_revision_matches": True, "claim_expired": False},
-    {"claim_state": "uncertain", "claim_revision_matches": True, "claim_expired": True},
-    {"claim_state": "absent", "claim_revision_matches": False, "claim_expired": False},
+    {"claim_state": "verified", "claim_revision_matches": True, "claim_expired": False,
+     "claim_credential_version_matches": True},
+    {"claim_state": "uncertain", "claim_revision_matches": True, "claim_expired": True,
+     "claim_credential_version_matches": True},
+    {"claim_state": "absent", "claim_revision_matches": False, "claim_expired": False,
+     "claim_credential_version_matches": False},
 ])
 async def test_telegram_reconciliation_rejects_claim_race_during_provider_read(later_claim):
     from dataclasses import replace
@@ -1796,7 +1815,8 @@ async def test_telegram_reconciliation_rejects_claim_race_during_provider_read(l
     )
     host.repository.get_enabled_connection = AsyncMock(return_value=conn)
     host.repository.inspect_telegram_webhook_claim = AsyncMock(side_effect=[
-        {"claim_state": "in_flight", "claim_revision_matches": True, "claim_expired": False},
+        {"claim_state": "in_flight", "claim_revision_matches": True,
+         "claim_expired": False, "claim_credential_version_matches": True},
         later_claim,
     ])
     host.repository.inspect_telegram_bot_ownership = AsyncMock(return_value=True)
@@ -1875,7 +1895,7 @@ async def test_telegram_reconciliation_refuses_identity_rotation_during_provider
     host.repository.inspect_telegram_bot_ownership = AsyncMock(return_value=True)
     host.repository.inspect_telegram_webhook_claim = AsyncMock(return_value={
         "claim_state": "uncertain", "claim_revision_matches": True,
-        "claim_expired": True,
+        "claim_expired": True, "claim_credential_version_matches": True,
     })
     adapter.identify_bot = AsyncMock(side_effect=[123456, 987654])
     adapter.observe_registration = AsyncMock(return_value={
@@ -1915,7 +1935,7 @@ async def test_telegram_recovery_promotes_only_expired_uncertain_claim_with_poli
     host.repository.get_enabled_connection = AsyncMock(return_value=conn)
     host.repository.inspect_telegram_webhook_claim = AsyncMock(return_value={
         "claim_state": "uncertain", "claim_revision_matches": True,
-        "claim_expired": True,
+        "claim_expired": True, "claim_credential_version_matches": True,
     })
     host.repository.inspect_telegram_bot_ownership = AsyncMock(return_value=True)
     host.repository.verify_uncertain_telegram_webhook_claim = AsyncMock(
@@ -1941,21 +1961,28 @@ async def test_telegram_recovery_promotes_only_expired_uncertain_claim_with_poli
     assert host.repository.inspect_telegram_webhook_claim.await_count == 2
     adapter.verify_registration_for_recovery.assert_awaited_once_with(
         connection=conn, public_origin="https://hooks.example.org",
+        credential_bundle=dict(VAULT_SNAPSHOT_SECRETS),
     )
     host.repository.verify_uncertain_telegram_webhook_claim.assert_awaited_once_with(
         tenant_id=conn.tenant_id, connection_id=conn.connection_id,
         expected_revision=2, provider_bot_id=123456,
+        credential_snapshot_version=VAULT_SNAPSHOT_VERSION,
     )
     await host.shutdown()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("claim", [
-    {"claim_state": "in_flight", "claim_revision_matches": True, "claim_expired": False},
-    {"claim_state": "in_flight", "claim_revision_matches": False, "claim_expired": True},
-    {"claim_state": "uncertain", "claim_revision_matches": True, "claim_expired": False},
-    {"claim_state": "verified", "claim_revision_matches": True, "claim_expired": True},
-    {"claim_state": "uncertain", "claim_revision_matches": False, "claim_expired": True},
+    {"claim_state": "in_flight", "claim_revision_matches": True, "claim_expired": False,
+     "claim_credential_version_matches": True},
+    {"claim_state": "in_flight", "claim_revision_matches": False, "claim_expired": True,
+     "claim_credential_version_matches": True},
+    {"claim_state": "uncertain", "claim_revision_matches": True, "claim_expired": False,
+     "claim_credential_version_matches": True},
+    {"claim_state": "verified", "claim_revision_matches": True, "claim_expired": True,
+     "claim_credential_version_matches": True},
+    {"claim_state": "uncertain", "claim_revision_matches": False, "claim_expired": True,
+     "claim_credential_version_matches": True},
 ])
 async def test_telegram_recovery_denies_ineligible_claim_before_provider(claim):
     from dataclasses import replace
@@ -1992,6 +2019,46 @@ async def test_telegram_recovery_denies_ineligible_claim_before_provider(claim):
 
 
 @pytest.mark.asyncio
+async def test_telegram_recovery_denies_claim_from_rotated_credential_before_provider():
+    from dataclasses import replace
+    from ai_karen_engine.extensions.channels.contracts import ChannelConnection
+
+    host, _, _, _, adapter = fake_components()
+    host.settings = replace(
+        host.settings, telegram_webhook_public_origin="https://hooks.example.org",
+    )
+    conn = ChannelConnection(
+        connection_id="telegram-connect",
+        tenant_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=2, enabled=True,
+    )
+    host.repository.get_enabled_connection = AsyncMock(return_value=conn)
+    host.repository.inspect_telegram_webhook_claim = AsyncMock(return_value={
+        "claim_state": "uncertain", "claim_revision_matches": True,
+        "claim_expired": True, "claim_credential_version_matches": False,
+    })
+    host.repository.verify_uncertain_telegram_webhook_claim = AsyncMock()
+    adapter.verify_registration_for_recovery = AsyncMock()
+    await host.initialize()
+    host.activation._authorize = AsyncMock()
+    with pytest.raises(
+        PermissionError, match="credential changed; re-registration required",
+    ):
+        await host.reconcile_uncertain_telegram_webhook(
+            tenant_id=conn.tenant_id, connection_id=conn.connection_id,
+            user_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            session_id="governed-recovery",
+            authorized_plan=SimpleNamespace(policy_decision_id="policy"),
+            expected_revision=2,
+        )
+    adapter.verify_registration_for_recovery.assert_not_awaited()
+    host.repository.verify_uncertain_telegram_webhook_claim.assert_not_awaited()
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("committed", [True, False])
 async def test_telegram_recovery_quarantines_expired_claim_without_provider(committed):
     from dataclasses import replace
@@ -2009,7 +2076,7 @@ async def test_telegram_recovery_quarantines_expired_claim_without_provider(comm
     host.repository.get_enabled_connection = AsyncMock(return_value=conn)
     host.repository.inspect_telegram_webhook_claim = AsyncMock(return_value={
         "claim_state": "in_flight", "claim_revision_matches": True,
-        "claim_expired": True,
+        "claim_expired": True, "claim_credential_version_matches": False,
     })
     host.repository.quarantine_expired_telegram_webhook_claim = AsyncMock(
         return_value=committed,
@@ -2070,7 +2137,7 @@ async def test_telegram_recovery_denies_foreign_bot_owner_without_sql_mutation()
     host.repository.get_enabled_connection = AsyncMock(return_value=conn)
     host.repository.inspect_telegram_webhook_claim = AsyncMock(return_value={
         "claim_state": "uncertain", "claim_revision_matches": True,
-        "claim_expired": True,
+        "claim_expired": True, "claim_credential_version_matches": True,
     })
     host.repository.inspect_telegram_bot_ownership = AsyncMock(return_value=False)
     host.repository.verify_uncertain_telegram_webhook_claim = AsyncMock()

@@ -779,7 +779,7 @@ async def test_telegram_registration_claim_is_single_insert_under_connection_row
     install(monkeypatch, session)
     token = await SqlChannelRepository().claim_telegram_webhook_registration(
         tenant_id=TENANT, connection_id="telegram-connect", expected_revision=2, provider_bot_id=123456,
-        lease_seconds=120,
+        lease_seconds=120, credential_snapshot_version="vault-generation-1",
     )
     assert token
     assert len(session.calls) == 2
@@ -789,11 +789,13 @@ async def test_telegram_registration_claim_is_single_insert_under_connection_row
     assert "ON CONFLICT (tenant_id, connection_id) DO UPDATE" in sql
     assert "public.channel_telegram_webhook_claims.state = 'verified'" in sql
     assert "connection_revision\n                      < EXCLUDED.connection_revision" in sql
+    assert "credential_snapshot_version" in sql
     assert "RETURNING claim_token, (xmax = 0) AS inserted" in sql
     assert "c.enabled = true" in sql
     assert "c.installation_id = 'telegram-bot'" in sql
     assert params["tenant"] == TENANT
     assert params["revision"] == 2
+    assert params["snapshot_version"] == "vault-generation-1"
     assert "channel_telegram_bot_owners" in session.calls[1][0]
     assert session.calls[1][1]["bot_id"] == 123456
 
@@ -804,7 +806,7 @@ async def test_telegram_registration_duplicate_or_uncertain_claim_refuses_reentr
     install(monkeypatch, session)
     result = await SqlChannelRepository().claim_telegram_webhook_registration(
         tenant_id=TENANT, connection_id="telegram-connect", expected_revision=2,
-        provider_bot_id=123456,
+        provider_bot_id=123456, credential_snapshot_version="vault-generation-1",
     )
     assert result is None
     assert len(session.calls) == 1
@@ -829,15 +831,17 @@ async def test_telegram_registration_claim_completion_is_token_and_expiry_fenced
     result = await SqlChannelRepository().complete_telegram_webhook_registration(
         tenant_id=TENANT, connection_id="telegram-connect", expected_revision=2,
         claim_token="22222222-2222-2222-2222-222222222222",
-        verified=verified,
+        verified=verified, credential_snapshot_version="vault-generation-1",
     )
     assert result is expected
     sql, params = session.calls[0]
     assert "w.claim_token = CAST(:token AS uuid)" in sql
     assert "w.state = 'in_flight'" in sql
+    assert "w.credential_snapshot_version = :snapshot_version" in sql
     assert "claim_expires_at > clock_timestamp()" in sql
     assert "c.enabled = true" in sql
     assert params["verified"] is verified
+    assert params["snapshot_version"] == "vault-generation-1"
 
 
 @pytest.mark.asyncio
@@ -849,23 +853,59 @@ async def test_telegram_registration_rejects_invalid_claim_scope(monkeypatch, re
         await SqlChannelRepository().claim_telegram_webhook_registration(
             tenant_id=TENANT, connection_id="telegram-connect",
             expected_revision=revision, provider_bot_id=123456, lease_seconds=lease,
+            credential_snapshot_version="vault-generation-1",
         )
     assert not session.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["", None, 7])
+async def test_telegram_registration_rejects_unbound_credential_generation(monkeypatch, version):
+    session = FakeSession()
+    install(monkeypatch, session)
+    with pytest.raises(ValueError):
+        await SqlChannelRepository().claim_telegram_webhook_registration(
+            tenant_id=TENANT, connection_id="telegram-connect",
+            expected_revision=2, provider_bot_id=123456,
+            credential_snapshot_version=version,
+        )
+    with pytest.raises(ValueError):
+        await SqlChannelRepository().complete_telegram_webhook_registration(
+            tenant_id=TENANT, connection_id="telegram-connect",
+            expected_revision=2,
+            claim_token="22222222-2222-2222-2222-222222222222",
+            verified=True, credential_snapshot_version=version,
+        )
+    with pytest.raises(ValueError):
+        await SqlChannelRepository().verify_uncertain_telegram_webhook_claim(
+            tenant_id=TENANT, connection_id="telegram-connect",
+            expected_revision=2, provider_bot_id=123456,
+            credential_snapshot_version=version,
+        )
+    with pytest.raises(ValueError):
+        await SqlChannelRepository().inspect_telegram_webhook_claim(
+            tenant_id=TENANT, connection_id="telegram-connect",
+            expected_revision=2, credential_snapshot_version=version,
+        )
+    assert session.calls == []
 
 
 @pytest.mark.asyncio
 async def test_telegram_reconciliation_claim_reader_is_tenant_scoped_and_redacted(monkeypatch):
     session = FakeSession(RowResult(row={
         "state": "uncertain", "connection_revision": 2, "expired": True,
+        "credential_snapshot_version": "vault-generation-1",
     }))
     install(monkeypatch, session)
     evidence = await SqlChannelRepository().inspect_telegram_webhook_claim(
         tenant_id=TENANT, connection_id="telegram-connect", expected_revision=2,
+        credential_snapshot_version="vault-generation-1",
     )
     assert evidence == {
         "claim_state": "uncertain",
         "claim_revision_matches": True,
         "claim_expired": True,
+        "claim_credential_version_matches": True,
     }
     sql, params = session.calls[0]
     assert "channel_telegram_webhook_claims" in sql
@@ -876,16 +916,37 @@ async def test_telegram_reconciliation_claim_reader_is_tenant_scoped_and_redacte
 
 
 @pytest.mark.asyncio
+async def test_telegram_reconciliation_claim_reader_reports_stale_credential_generation(monkeypatch):
+    session = FakeSession(RowResult(row={
+        "state": "verified", "connection_revision": 2, "expired": False,
+        "credential_snapshot_version": "vault-generation-1",
+    }))
+    install(monkeypatch, session)
+    evidence = await SqlChannelRepository().inspect_telegram_webhook_claim(
+        tenant_id=TENANT, connection_id="telegram-connect", expected_revision=2,
+        credential_snapshot_version="vault-generation-2",
+    )
+    assert evidence == {
+        "claim_state": "verified",
+        "claim_revision_matches": True,
+        "claim_expired": False,
+        "claim_credential_version_matches": False,
+    }
+
+
+@pytest.mark.asyncio
 async def test_telegram_reconciliation_claim_reader_reports_missing_without_releasing(monkeypatch):
     session = FakeSession(RowResult(row=None))
     install(monkeypatch, session)
     evidence = await SqlChannelRepository().inspect_telegram_webhook_claim(
         tenant_id=TENANT, connection_id="telegram-connect", expected_revision=2,
+        credential_snapshot_version="vault-generation-1",
     )
     assert evidence == {
         "claim_state": "absent",
         "claim_revision_matches": False,
         "claim_expired": False,
+        "claim_credential_version_matches": False,
     }
     assert len(session.calls) == 1
 
@@ -968,6 +1029,7 @@ async def test_telegram_global_bot_ownership_conflict_rolls_back_claim(monkeypat
         await SqlChannelRepository().claim_telegram_webhook_registration(
             tenant_id=TENANT, connection_id="telegram-connect",
             expected_revision=2, provider_bot_id=123456,
+            credential_snapshot_version="vault-generation-1",
         )
     assert len(session.calls) == 3
     assert "channel_telegram_bot_owners" in session.calls[1][0]
@@ -986,6 +1048,7 @@ async def test_telegram_global_bot_ownership_same_connection_is_idempotent(monke
     assert await SqlChannelRepository().claim_telegram_webhook_registration(
         tenant_id=TENANT, connection_id="telegram-connect",
         expected_revision=2, provider_bot_id=123456,
+        credential_snapshot_version="vault-generation-1",
     )
 
 
@@ -999,6 +1062,7 @@ async def test_telegram_verified_claim_rolls_over_with_same_owner(monkeypatch):
     token = await SqlChannelRepository().claim_telegram_webhook_registration(
         tenant_id=TENANT, connection_id="telegram-connect",
         expected_revision=3, provider_bot_id=123456,
+        credential_snapshot_version="vault-generation-2",
     )
     assert token
     assert len(session.calls) == 2
@@ -1023,6 +1087,7 @@ async def test_telegram_rollover_denies_foreign_bot_and_aborts(monkeypatch):
         await SqlChannelRepository().claim_telegram_webhook_registration(
             tenant_id=TENANT, connection_id="telegram-connect",
             expected_revision=3, provider_bot_id=999999,
+            credential_snapshot_version="vault-generation-2",
         )
     assert len(session.calls) == 2
     assert "UPDATE public.channel_telegram_bot_owners" in session.calls[1][0]
@@ -1082,6 +1147,7 @@ async def test_telegram_uncertain_claim_verified_only_with_atomic_tenant_owner_g
     result = await SqlChannelRepository().verify_uncertain_telegram_webhook_claim(
         tenant_id=TENANT, connection_id="telegram-connect",
         expected_revision=2, provider_bot_id=123456,
+        credential_snapshot_version="vault-generation-1",
     )
     assert result is accepted
     assert len(session.calls) == 1
@@ -1090,6 +1156,7 @@ async def test_telegram_uncertain_claim_verified_only_with_atomic_tenant_owner_g
     assert "SET state = 'verified'" in sql
     assert "w.state = 'uncertain'" in sql
     assert "w.claim_expires_at <= clock_timestamp()" in sql
+    assert "w.credential_snapshot_version = :snapshot_version" in sql
     assert "channel_telegram_bot_owners" in sql
     assert "o.provider_bot_id = :bot_id" in sql
     assert "o.tenant_id = w.tenant_id" in sql
@@ -1112,5 +1179,6 @@ async def test_telegram_uncertain_claim_recovery_rejects_invalid_provider_id(
         await SqlChannelRepository().verify_uncertain_telegram_webhook_claim(
             tenant_id=TENANT, connection_id="telegram-connect",
             expected_revision=2, provider_bot_id=bot_id,
+            credential_snapshot_version="vault-generation-1",
         )
     assert not session.calls

@@ -1369,12 +1369,17 @@ class SqlChannelRepository:
     async def claim_telegram_webhook_registration(
         self, *, tenant_id: str, connection_id: str,
         expected_revision: int, provider_bot_id: int, lease_seconds: int = 120,
+        credential_snapshot_version: str,
     ) -> str | None:
         """Claim once under the connection row lock, across all API replicas.
 
         Provider-verified numeric bot identity is reserved globally within the
         same SQL transaction as this claim. Cross-tenant duplicate ownership
         rolls back the claim, before any remote provider mutation.
+
+        The claim durably records the Vault credential generation the host
+        resolved for the whole identify/register/complete sequence; completion
+        and recovery are fenced to that exact generation.
 
         One claim row exists per tenant/connection. A resolved `verified`
         claim for an older revision may be rolled over to a strictly higher
@@ -1388,6 +1393,8 @@ class SqlChannelRepository:
             or type(expected_revision) is not int or expected_revision < 1
             or type(provider_bot_id) is not int or not 0 < provider_bot_id < 2**63
             or type(lease_seconds) is not int or not 30 <= lease_seconds <= 300
+            or not isinstance(credential_snapshot_version, str)
+            or not credential_snapshot_version
         ):
             raise ValueError("Invalid Telegram webhook registration claim")
         token = str(uuid.uuid4())
@@ -1395,12 +1402,12 @@ class SqlChannelRepository:
             claimed = (await session.execute(text("""
                 INSERT INTO public.channel_telegram_webhook_claims (
                     tenant_id, connection_id, connection_revision, claim_token,
-                    claim_expires_at, state
+                    claim_expires_at, state, credential_snapshot_version
                 )
                 SELECT c.tenant_id, c.connection_id, c.revision,
                        CAST(:token AS uuid),
                        clock_timestamp() + make_interval(secs => :seconds),
-                       'in_flight'
+                       'in_flight', :snapshot_version
                 FROM public.channel_connections c
                 WHERE c.tenant_id = CAST(:tenant AS uuid)
                   AND c.connection_id = :connection
@@ -1413,6 +1420,7 @@ class SqlChannelRepository:
                     claim_token = EXCLUDED.claim_token,
                     claim_expires_at = EXCLUDED.claim_expires_at,
                     state = 'in_flight',
+                    credential_snapshot_version = EXCLUDED.credential_snapshot_version,
                     updated_at = clock_timestamp()
                 WHERE public.channel_telegram_webhook_claims.state = 'verified'
                   AND public.channel_telegram_webhook_claims.connection_revision
@@ -1422,6 +1430,7 @@ class SqlChannelRepository:
                 "tenant": tenant_id, "connection": connection_id,
                 "revision": expected_revision, "seconds": lease_seconds,
                 "token": token,
+                "snapshot_version": credential_snapshot_version,
             })).mappings().one_or_none()
             if claimed is None:
                 return None
@@ -1520,24 +1529,29 @@ class SqlChannelRepository:
 
     async def inspect_telegram_webhook_claim(
         self, *, tenant_id: str, connection_id: str,
-        expected_revision: int,
+        expected_revision: int, credential_snapshot_version: str,
     ) -> dict[str, str | bool]:
         """Read redacted durable mutation state under tenant RLS.
 
         This never returns a claim token, provider URL, or authorization to
         clear a claim. A previous claim from another revision is a blocker,
-        not an invitation to retry.
+        not an invitation to retry. The credential-generation match reports
+        whether the stored claim is bound to the exact Vault generation the
+        caller resolved; a mismatched generation must never be verified.
         """
         tenant_id = _tenant_uuid(tenant_id)
         if (
             not connection_id or type(expected_revision) is not int
             or expected_revision < 1
+            or not isinstance(credential_snapshot_version, str)
+            or not credential_snapshot_version
         ):
             raise ValueError("Invalid Telegram registration inspection scope")
         async with async_transaction_scope(tenant_id) as session:
             row = (await session.execute(text("""
                 SELECT w.state, w.connection_revision,
-                       w.claim_expires_at <= clock_timestamp() AS expired
+                       w.claim_expires_at <= clock_timestamp() AS expired,
+                       w.credential_snapshot_version
                 FROM public.channel_telegram_webhook_claims w
                 WHERE w.tenant_id = CAST(:tenant AS uuid)
                   AND w.connection_id = :connection
@@ -1548,6 +1562,7 @@ class SqlChannelRepository:
                 "claim_state": "absent",
                 "claim_revision_matches": False,
                 "claim_expired": False,
+                "claim_credential_version_matches": False,
             }
         state = row["state"]
         if state not in ("in_flight", "uncertain", "verified"):
@@ -1558,22 +1573,31 @@ class SqlChannelRepository:
                 int(row["connection_revision"]) == expected_revision
             ),
             "claim_expired": row["expired"] is True,
+            "claim_credential_version_matches": (
+                row["credential_snapshot_version"] == credential_snapshot_version
+            ),
         }
 
     async def complete_telegram_webhook_registration(
         self, *, tenant_id: str, connection_id: str,
         expected_revision: int, claim_token: str, verified: bool,
+        credential_snapshot_version: str,
     ) -> bool:
-        """Complete only the exact still-leased claim; otherwise UNKNOWN.
+        """Complete only the exact still-leased, credential-bound claim.
 
         A late successful provider read-back cannot silently establish a
-        verified claim after lease expiry or connection revision drift.
+        verified claim after lease expiry, connection revision drift, or a
+        Vault credential rotation: the claim completes only for the exact
+        generation recorded at reservation, otherwise the row stays in
+        flight and expires into the quarantine path.
         """
         tenant_id = _tenant_uuid(tenant_id)
         token = str(uuid.UUID(claim_token))
         if (
             not connection_id or type(expected_revision) is not int
             or expected_revision < 1 or type(verified) is not bool
+            or not isinstance(credential_snapshot_version, str)
+            or not credential_snapshot_version
         ):
             raise ValueError("Invalid Telegram webhook claim completion")
         async with async_transaction_scope(tenant_id) as session:
@@ -1597,11 +1621,13 @@ class SqlChannelRepository:
                   AND w.connection_revision = :revision
                   AND w.claim_token = CAST(:token AS uuid)
                   AND w.state = 'in_flight'
+                  AND w.credential_snapshot_version = :snapshot_version
                 RETURNING state
             """), {
                 "tenant": tenant_id, "connection": connection_id,
                 "revision": expected_revision, "token": token,
                 "verified": verified,
+                "snapshot_version": credential_snapshot_version,
             })).scalar_one_or_none()
         return state == "verified"
 
@@ -1651,18 +1677,25 @@ class SqlChannelRepository:
     async def verify_uncertain_telegram_webhook_claim(
         self, *, tenant_id: str, connection_id: str,
         expected_revision: int, provider_bot_id: int,
+        credential_snapshot_version: str,
     ) -> bool:
         """Recover only expired uncertain evidence into verified SQL state.
 
-        Requires a host-authorized, same-token provider read-back. The SQL
-        transaction independently fences the exact claim, enabled revision,
-        and globally owned provider bot. Neither claim nor owner is deleted.
+        Requires a host-authorized, same-token provider read-back bound to
+        the exact Vault generation recorded at claim reservation: a claim
+        written under a rotated credential can never be verified against a
+        newer generation, because the remote webhook secret belongs to the
+        older one. The SQL transaction independently fences the exact claim,
+        enabled revision, and globally owned provider bot. Neither claim nor
+        owner is deleted.
         """
         tenant_id = _tenant_uuid(tenant_id)
         if (
             not isinstance(connection_id, str) or not connection_id
             or type(expected_revision) is not int or expected_revision < 1
             or type(provider_bot_id) is not int or not 0 < provider_bot_id < 2**63
+            or not isinstance(credential_snapshot_version, str)
+            or not credential_snapshot_version
         ):
             raise ValueError("Invalid Telegram webhook recovery scope")
         async with async_transaction_scope(tenant_id) as session:
@@ -1674,6 +1707,7 @@ class SqlChannelRepository:
                   AND w.connection_revision = :revision
                   AND w.state = 'uncertain'
                   AND w.claim_expires_at <= clock_timestamp()
+                  AND w.credential_snapshot_version = :snapshot_version
                   AND EXISTS (
                     SELECT 1 FROM public.channel_telegram_bot_owners o
                     JOIN public.channel_connections c
@@ -1691,6 +1725,7 @@ class SqlChannelRepository:
             """), {
                 "tenant": tenant_id, "connection": connection_id,
                 "revision": expected_revision, "bot_id": provider_bot_id,
+                "snapshot_version": credential_snapshot_version,
             })).scalar_one_or_none()
         return recovered is not None
 

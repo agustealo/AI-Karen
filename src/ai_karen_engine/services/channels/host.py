@@ -527,15 +527,36 @@ class ChannelHostServices:
         )
         if current != connection:
             raise PermissionError("Telegram webhook connection changed")
+        # Resolve one coherent Vault generation for the whole mutation. The
+        # same bundle drives identity verification and setWebhook, and the
+        # claim records its version so completion and recovery stay bound
+        # to this exact generation. A mid-flight rotation leaves the claim
+        # uncompletable and expiring into the quarantine path.
+        resolver = self._resolvers.get(connection.installation_id)
+        if resolver is None:
+            raise PermissionError("Canonical Telegram transport unavailable")
+        snapshot = await resolver.resolve_snapshot(
+            tenant_id=tenant_id,
+            credential_handle=connection.credential_handle,
+        )
+        credential_bundle = dict(snapshot.secrets)
+        if (
+            not isinstance(snapshot.version, str) or not snapshot.version
+            or not isinstance(credential_bundle, dict) or not credential_bundle
+        ):
+            raise PermissionError("Telegram credential generation unavailable")
         identify_bot = getattr(adapter, "identify_bot", None)
         if not callable(identify_bot):
             raise PermissionError("Telegram bot identity verification unavailable")
-        provider_bot_id = await identify_bot(connection=connection)
+        provider_bot_id = await identify_bot(
+            connection=connection, credential_bundle=credential_bundle,
+        )
         if type(provider_bot_id) is not int or not 0 < provider_bot_id < 2**63:
             raise PermissionError("Telegram bot identity verification unavailable")
         claim_token = await self.repository.claim_telegram_webhook_registration(
             tenant_id=tenant_id, connection_id=connection_id,
             expected_revision=connection.revision, provider_bot_id=provider_bot_id,
+            credential_snapshot_version=snapshot.version,
         )
         if claim_token is None:
             raise PermissionError(
@@ -545,6 +566,7 @@ class ChannelHostServices:
             result = await register(
                 connection=connection, public_origin=origin,
                 expected_bot_id=provider_bot_id,
+                credential_bundle=credential_bundle,
             )
             fresh = await self.repository.get_enabled_connection(
                 tenant_id=tenant_id, connection_id=connection_id,
@@ -562,6 +584,7 @@ class ChannelHostServices:
                     tenant_id=tenant_id, connection_id=connection_id,
                     expected_revision=connection.revision,
                     claim_token=claim_token, verified=False,
+                    credential_snapshot_version=snapshot.version,
                 )
             except Exception as exc:
                 logger.error(
@@ -576,6 +599,7 @@ class ChannelHostServices:
             tenant_id=tenant_id, connection_id=connection_id,
             expected_revision=connection.revision,
             claim_token=claim_token, verified=True,
+            credential_snapshot_version=snapshot.version,
         )
         if committed is not True:
             raise RuntimeError("Telegram webhook registration unverified")
@@ -619,20 +643,37 @@ class ChannelHostServices:
             installation_id="telegram-bot",
             action="channel.recover", plan=authorized_plan,
         )
+        # Resolve the CURRENT Vault generation once. Verification is only
+        # meaningful against the exact generation recorded on the claim: a
+        # claim written under a rotated credential belongs to a webhook
+        # secret that no longer exists and must be re-registered instead.
+        resolver = self._resolvers.get("telegram-bot")
+        if resolver is None:
+            raise PermissionError("Canonical Telegram transport unavailable")
+        snapshot = await resolver.resolve_snapshot(
+            tenant_id=tenant_id,
+            credential_handle=connection.credential_handle,
+        )
+        credential_bundle = dict(snapshot.secrets)
+        if (
+            not isinstance(snapshot.version, str) or not snapshot.version
+            or not isinstance(credential_bundle, dict) or not credential_bundle
+        ):
+            raise PermissionError("Telegram credential generation unavailable")
         claim = await self.repository.inspect_telegram_webhook_claim(
             tenant_id=tenant_id, connection_id=connection_id,
             expected_revision=expected_revision,
+            credential_snapshot_version=snapshot.version,
         )
         if (
             isinstance(claim, dict)
-            and claim == {
-                "claim_state": "in_flight",
-                "claim_revision_matches": True,
-                "claim_expired": True,
-            }
+            and claim.get("claim_state") == "in_flight"
+            and claim.get("claim_revision_matches") is True
+            and claim.get("claim_expired") is True
         ):
             # Process loss/cancellation can leave an expired in-flight row.
-            # Quarantine is SQL-only, even when the native adapter is inactive.
+            # Quarantine is SQL-only and attests nothing: it is deliberately
+            # generation-agnostic and requires no provider read-back.
             # Require a separate authorized call for any provider read-back.
             changed = await self.repository.quarantine_expired_telegram_webhook_claim(
                 tenant_id=tenant_id, connection_id=connection_id,
@@ -656,11 +697,20 @@ class ChannelHostServices:
         if not origin:
             raise PermissionError("Telegram recovery configuration unavailable")
         if (
+            isinstance(claim, dict)
+            and claim.get("claim_credential_version_matches") is not True
+            and claim.get("claim_state") in ("in_flight", "uncertain", "verified")
+        ):
+            raise PermissionError(
+                "Telegram registration credential changed; re-registration required"
+            )
+        if (
             not isinstance(claim, dict)
             or claim != {
                 "claim_state": "uncertain",
                 "claim_revision_matches": True,
                 "claim_expired": True,
+                "claim_credential_version_matches": True,
             }
         ):
             raise PermissionError("Telegram registration not eligible for recovery")
@@ -676,6 +726,7 @@ class ChannelHostServices:
             raise PermissionError("Telegram recovery proof unavailable")
         provider_bot_id = await verify(
             connection=connection, public_origin=origin,
+            credential_bundle=credential_bundle,
         )
         if type(provider_bot_id) is not int or not 0 < provider_bot_id < 2**63:
             raise PermissionError("Telegram recovery identity invalid")
@@ -685,6 +736,7 @@ class ChannelHostServices:
         current_claim = await self.repository.inspect_telegram_webhook_claim(
             tenant_id=tenant_id, connection_id=connection_id,
             expected_revision=expected_revision,
+            credential_snapshot_version=snapshot.version,
         )
         if fresh != connection or current_claim != claim:
             raise RuntimeError("Telegram recovery evidence changed")
@@ -696,6 +748,7 @@ class ChannelHostServices:
         committed = await self.repository.verify_uncertain_telegram_webhook_claim(
             tenant_id=tenant_id, connection_id=connection_id,
             expected_revision=expected_revision, provider_bot_id=provider_bot_id,
+            credential_snapshot_version=snapshot.version,
         )
         if committed is not True:
             raise RuntimeError("Telegram recovery claim transition unverified")
@@ -751,7 +804,24 @@ class ChannelHostServices:
         identify_bot = getattr(adapter, "identify_bot", None)
         if not callable(observe) or not callable(identify_bot):
             raise PermissionError("Telegram reconciliation observation unavailable")
-        provider_bot_id = await identify_bot(connection=connection)
+        # One coherent Vault generation for identity reads and claim
+        # comparison: durable evidence is never combined across generations.
+        resolver = self._resolvers.get("telegram-bot")
+        if resolver is None:
+            raise PermissionError("Telegram reconciliation adapter unavailable")
+        snapshot = await resolver.resolve_snapshot(
+            tenant_id=tenant_id,
+            credential_handle=connection.credential_handle,
+        )
+        credential_bundle = dict(snapshot.secrets)
+        if (
+            not isinstance(snapshot.version, str) or not snapshot.version
+            or not isinstance(credential_bundle, dict) or not credential_bundle
+        ):
+            raise PermissionError("Telegram credential generation unavailable")
+        provider_bot_id = await identify_bot(
+            connection=connection, credential_bundle=credential_bundle,
+        )
         if type(provider_bot_id) is not int or not 0 < provider_bot_id < 2**63:
             raise PermissionError("Telegram bot ownership verification unavailable")
         owned = await self.repository.inspect_telegram_bot_ownership(
@@ -763,16 +833,23 @@ class ChannelHostServices:
         claim = await self.repository.inspect_telegram_webhook_claim(
             tenant_id=tenant_id, connection_id=connection_id,
             expected_revision=expected_revision,
+            credential_snapshot_version=snapshot.version,
         )
-        observation = await observe(connection=connection, public_origin=origin)
+        observation = await observe(
+            connection=connection, public_origin=origin,
+            credential_bundle=credential_bundle,
+        )
         fresh = await self.repository.get_enabled_connection(
             tenant_id=tenant_id, connection_id=connection_id,
         )
         current_claim = await self.repository.inspect_telegram_webhook_claim(
             tenant_id=tenant_id, connection_id=connection_id,
             expected_revision=expected_revision,
+            credential_snapshot_version=snapshot.version,
         )
-        current_bot_id = await identify_bot(connection=connection)
+        current_bot_id = await identify_bot(
+            connection=connection, credential_bundle=credential_bundle,
+        )
         current_owner = (
             type(current_bot_id) is int
             and current_bot_id == provider_bot_id
@@ -790,12 +867,14 @@ class ChannelHostServices:
             not isinstance(claim, dict)
             or set(claim) != {
                 "claim_state", "claim_revision_matches", "claim_expired",
+                "claim_credential_version_matches",
             }
             or claim["claim_state"] not in (
                 "absent", "in_flight", "uncertain", "verified",
             )
             or type(claim["claim_revision_matches"]) is not bool
             or type(claim["claim_expired"]) is not bool
+            or type(claim["claim_credential_version_matches"]) is not bool
             or not isinstance(observation, dict)
             or set(observation) != {
                 "provider_url_matches", "provider_webhook_registered",
