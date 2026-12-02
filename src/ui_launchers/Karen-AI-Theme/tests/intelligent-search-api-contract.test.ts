@@ -125,3 +125,50 @@ describe('Canonical general search adapter', () => {
     expect(post).toHaveBeenCalledWith('/api/plugins/execute', { plugin_name: 'intelligent-search', parameters: advanced }, { signal: undefined });
   });
 });
+
+describe('Search workspace provenance and clarification', () => {
+  beforeEach(() => post.mockReset());
+
+  it('retains fetched-page attributes and does not invent an acquisition level', async () => {
+    post.mockResolvedValue({
+      content: 'Grounded evidence',
+      metadata: { answer_composition_status: 'grounded_model', response_source: 'grounded_search_model', degraded_mode: false, actual_provider: 'local', actual_model: 'test-model' },
+      sources: [
+        { id: 'fetched', url: 'https://example.org/article', title: 'Article', snippet: 'Excerpt', evidence_level: 'fetched_page', article_complete: true, readable_content: 'Readable body', article_char_count: 13, publishedDate: '2026-12-02' },
+        { id: 'unknown', url: 'https://example.org/other', snippet: 'Discovery lead' },
+      ],
+      citations: [{ url: 'https://example.org/article' }],
+    });
+    const result = await IntelligentSearchApi.executeSearch({ mode: 'general', query: 'topic', context: {} });
+    expect(result.sources?.[0]).toMatchObject({ evidence_level: 'fetched_page', article_complete: true, readable_content: 'Readable body', article_char_count: 13, publishedDate: '2026-12-02' });
+    expect(result.sources?.[1].evidence_level).toBeUndefined();
+    expect(result.runtimeAnswer?.text).toBe('Grounded evidence');
+  });
+
+  it('withholds a grounded answer when no citation matches a usable source', async () => {
+    post.mockResolvedValue({
+      content: 'Unbound answer',
+      metadata: { answer_composition_status: 'grounded_model', response_source: 'grounded_search_model', degraded_mode: false, actual_provider: 'local', actual_model: 'test-model' },
+      sources: [{ url: 'https://example.org/article', snippet: 'Evidence' }],
+      citations: [{ url: 'https://unrelated.example/article' }],
+    });
+    const result = await IntelligentSearchApi.executeSearch({ mode: 'general', query: 'topic', context: {} });
+    expect(result.sources).toHaveLength(1);
+    expect(result.runtimeAnswer).toBeUndefined();
+  });
+
+  it.each(['result', 'data', 'payload', 'response'] as const)('preserves needs_query in %s', async key => {
+    post.mockResolvedValue({ success: false, [key]: { status: 'needs_query', can_execute: false, mode: 'stock_market' } });
+    expect((await IntelligentSearchApi.executeSearch({ mode: 'stock_market', query: '' })).status).toBe('needs_query');
+  });
+
+  it('does not conflate different clarification requirements', async () => {
+    post.mockResolvedValue({ success: false, result: clarification, data: { status: 'needs_query', can_execute: false } });
+    await expect(IntelligentSearchApi.executeSearch({ query: '' })).rejects.toThrow();
+  });
+
+  it('rejects explicit capability denial without a reason', async () => {
+    post.mockResolvedValue({ success: true, result: { status: 'permission_denied', can_execute: false, sources: [] } });
+    await expect(IntelligentSearchApi.executeSearch({ query: 'topic' })).rejects.toThrow();
+  });
+});
