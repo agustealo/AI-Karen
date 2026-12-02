@@ -373,6 +373,76 @@ class MainExtension(ExtensionBase):
             # Httpx errors may contain the bot token in their native URL.
             raise PermissionError("Telegram webhook deletion unavailable") from None
 
+    async def poll_updates(
+        self, *, connection: ChannelConnection, offset: int,
+        long_poll_seconds: float = 0.0,
+        credential_bundle: Mapping[str, object] | None = None,
+    ) -> list[tuple[int, bytes]]:
+        """Fetch pending updates through the authenticated provider channel.
+
+        Provenance for local-first ingress is token possession: this call is
+        activation-fenced and resolves the bot token exactly like every other
+        provider mutation, so only the host's leased polling loop can produce
+        these bytes. `offset=-1` synchronizes to the provider's newest update
+        instead of replaying an unbounded backlog; afterwards the offset is
+        caller-owned durable state. A provider 409 means another poller or a
+        registered webhook conflicts with this loop: it is a stop signal,
+        never a steal instruction. `drop_pending_updates` does not exist on
+        this protocol path.
+        """
+        self._require_active(connection)
+        if (
+            type(offset) is not int
+            or not (offset == -1 or offset >= 0)
+            or type(long_poll_seconds) not in (int, float)
+            or not 0 <= float(long_poll_seconds) <= 50
+        ):
+            raise ValueError("Invalid Telegram polling request")
+        _, token = await self._secrets(connection, credential_bundle)
+        try:
+            response = await self._http_client.post(
+                f"{_TELEGRAM_API_BASE}/bot{token}/getUpdates",
+                json={
+                    "offset": offset,
+                    "timeout": int(long_poll_seconds),
+                    "allowed_updates": ["message"],
+                    "limit": 100,
+                },
+            )
+        except Exception:
+            raise RuntimeError("Telegram polling request unavailable") from None
+        if response.status_code == 409:
+            raise PermissionError(
+                "Telegram polling conflicts with another poller or a "
+                "registered webhook"
+            )
+        if response.status_code != 200:
+            raise RuntimeError("Telegram polling request rejected")
+        try:
+            body = response.json()
+            results = body.get("result") if isinstance(body, dict) else None
+            if body.get("ok") is not True or not isinstance(results, list):
+                raise ValueError("Telegram polling response invalid")
+            updates: list[tuple[int, bytes]] = []
+            previous: int | None = None
+            for entry in results:
+                if not isinstance(entry, dict) or type(entry.get("update_id")) is not int:
+                    raise ValueError("Telegram polling entry invalid")
+                update_id = entry["update_id"]
+                if update_id < 0 or (previous is not None and update_id <= previous):
+                    raise ValueError("Telegram polling order inconsistent")
+                previous = update_id
+                updates.append((
+                    update_id,
+                    json.dumps(entry, separators=(",", ":")).encode("utf-8"),
+                ))
+            return updates
+        except PermissionError:
+            raise
+        except Exception:
+            # Httpx error text may embed the bot token; never propagate it.
+            raise RuntimeError("Telegram polling response unavailable") from None
+
     async def identify_bot(
         self, *, connection: ChannelConnection,
         credential_bundle: Mapping[str, object] | None = None,

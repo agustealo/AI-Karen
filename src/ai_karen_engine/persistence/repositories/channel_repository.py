@@ -1807,6 +1807,286 @@ class SqlChannelRepository:
             "claim_released": claim_deleted is not None,
         }
 
+    async def acquire_telegram_polling_lease(
+        self, *, tenant_id: str, connection_id: str,
+        expected_revision: int, provider_bot_id: int, poller_id: str,
+        lease_seconds: int = 90,
+    ) -> dict[str, object] | None:
+        """Acquire or renew the one durable long-polling lease for this bot.
+
+        The lease is keyed by the global numeric bot owner row, so exactly one
+        poller exists worldwide per bot. The host must first verify the live
+        provider identity; this method then enrolls the durable owner row for
+        fresh polling-only enrollments (same global uniqueness: a foreign bot
+        or tenant rolls the whole transaction back), rolls a same-owner
+        reservation forward to the expected revision, and only then takes the
+        lease. A live foreign lease is a graceful denial (never disclosed,
+        never stolen); an expired lease or the same tenant connection at a
+        strictly higher revision may take over. The lease can only ever exist
+        for an enabled telegram connection at the expected revision with no
+        verified webhook registration claim, which structurally enforces
+        polling/webhook mutual exclusion. On a fresh acquisition the caller
+        starts from the provider's newest update (offset -1) instead of
+        replaying an unbounded backlog.
+        """
+        tenant_id = _tenant_uuid(tenant_id)
+        if (
+            not isinstance(connection_id, str) or not connection_id
+            or type(expected_revision) is not int or expected_revision < 1
+            or type(provider_bot_id) is not int or not 0 < provider_bot_id < 2**63
+            or not isinstance(poller_id, str) or not 8 <= len(poller_id) <= 128
+            or type(lease_seconds) is not int or not 30 <= lease_seconds <= 600
+        ):
+            raise ValueError("Invalid Telegram polling lease scope")
+        async with async_transaction_scope(tenant_id) as session:
+            gated = (await session.execute(text("""
+                SELECT true
+                FROM public.channel_connections c
+                WHERE c.tenant_id = CAST(:tenant AS uuid)
+                  AND c.connection_id = :connection
+                  AND c.installation_id = 'telegram-bot'
+                  AND c.enabled = true
+                  AND c.revision = :revision
+                FOR UPDATE OF c
+            """), {"tenant": tenant_id, "connection": connection_id,
+                   "revision": expected_revision}
+            )).scalar_one_or_none()
+            if gated is not True:
+                raise PermissionError(
+                    "Telegram polling requires the exact enabled connection "
+                    "revision"
+                )
+            claimed = (await session.execute(text("""
+                SELECT true
+                FROM public.channel_telegram_webhook_claims w
+                WHERE w.tenant_id = CAST(:tenant AS uuid)
+                  AND w.connection_id = :connection
+                  AND w.state = 'verified'
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).scalar_one_or_none()
+            if claimed is True:
+                raise PermissionError(
+                    "Telegram webhook transport is still registered; revoke "
+                    "it before switching to polling"
+                )
+            enrolled = (await session.execute(text("""
+                INSERT INTO public.channel_telegram_bot_owners (
+                    provider_bot_id, tenant_id, connection_id,
+                    connection_revision
+                ) VALUES (
+                    :bot_id, CAST(:tenant AS uuid), :connection, :revision
+                )
+                ON CONFLICT (provider_bot_id) DO NOTHING
+                RETURNING provider_bot_id
+            """), {
+                "bot_id": provider_bot_id, "tenant": tenant_id,
+                "connection": connection_id, "revision": expected_revision,
+            })).scalar_one_or_none()
+            if enrolled is None:
+                # An existing reservation must be the same bot for this exact
+                # tenant connection at an older or equal revision; anything
+                # else aborts the whole acquisition.
+                rolled = (await session.execute(text("""
+                    UPDATE public.channel_telegram_bot_owners o
+                    SET connection_revision = :revision
+                    WHERE o.provider_bot_id = :bot_id
+                      AND o.tenant_id = CAST(:tenant AS uuid)
+                      AND o.connection_id = :connection
+                      AND o.connection_revision <= :revision
+                    RETURNING o.provider_bot_id
+                """), {
+                    "bot_id": provider_bot_id, "tenant": tenant_id,
+                    "connection": connection_id, "revision": expected_revision,
+                })).scalar_one_or_none()
+                if rolled is None:
+                    raise PermissionError("Telegram bot ownership verification denied")
+            leased = (await session.execute(text("""
+                INSERT INTO public.channel_telegram_polling_leases (
+                    provider_bot_id, tenant_id, connection_id,
+                    connection_revision, poller_id, lease_expires_at,
+                    last_offset
+                )
+                VALUES (
+                    :bot_id, CAST(:tenant AS uuid), :connection, :revision,
+                    :poller,
+                    clock_timestamp() + make_interval(secs => :seconds),
+                    -1
+                )
+                ON CONFLICT (provider_bot_id) DO UPDATE SET
+                    tenant_id = EXCLUDED.tenant_id,
+                    connection_id = EXCLUDED.connection_id,
+                    connection_revision = EXCLUDED.connection_revision,
+                    poller_id = EXCLUDED.poller_id,
+                    lease_expires_at = EXCLUDED.lease_expires_at,
+                    updated_at = clock_timestamp()
+                WHERE public.channel_telegram_polling_leases.lease_expires_at
+                          < clock_timestamp()
+                   OR (
+                       public.channel_telegram_polling_leases.tenant_id
+                           = EXCLUDED.tenant_id
+                       AND public.channel_telegram_polling_leases.connection_id
+                           = EXCLUDED.connection_id
+                       AND (
+                           public.channel_telegram_polling_leases.poller_id
+                               = EXCLUDED.poller_id
+                           OR public.channel_telegram_polling_leases
+                               .connection_revision
+                               < EXCLUDED.connection_revision
+                       )
+                   )
+                RETURNING
+                    public.channel_telegram_polling_leases.last_offset
+                        AS resume_offset,
+                    (xmax = 0) AS fresh
+            """), {
+                "bot_id": provider_bot_id, "tenant": tenant_id,
+                "connection": connection_id, "revision": expected_revision,
+                "poller": poller_id, "seconds": lease_seconds,
+            })).mappings().one_or_none()
+        if leased is None:
+            return None
+        return {
+            "resume_offset": leased["resume_offset"],
+            "fresh": bool(leased["fresh"]),
+        }
+
+    async def advance_telegram_polling_offset(
+        self, *, tenant_id: str, connection_id: str, poller_id: str,
+        expected_revision: int, offset: int, lease_seconds: int = 90,
+    ) -> bool:
+        """Persist one safely processed prefix and renew the lease heartbeat.
+
+        The offset only ever moves to the end of the safely admitted prefix.
+        Zero rows mean the lease expired, was taken over, or the connection
+        fence moved: the caller must stop polling and never retry blindly.
+        """
+        tenant_id = _tenant_uuid(tenant_id)
+        if (
+            not isinstance(connection_id, str) or not connection_id
+            or not isinstance(poller_id, str) or not poller_id
+            or type(expected_revision) is not int or expected_revision < 1
+            or type(offset) is not int or offset < -1
+            or type(lease_seconds) is not int or not 30 <= lease_seconds <= 600
+        ):
+            raise ValueError("Invalid Telegram polling offset advance")
+        async with async_transaction_scope(tenant_id) as session:
+            advanced = (await session.execute(text("""
+                UPDATE public.channel_telegram_polling_leases l
+                SET last_offset = :offset,
+                    lease_expires_at =
+                        clock_timestamp() + make_interval(secs => :seconds),
+                    updated_at = clock_timestamp()
+                FROM public.channel_connections c
+                WHERE l.tenant_id = CAST(:tenant AS uuid)
+                  AND l.connection_id = :connection
+                  AND l.poller_id = :poller
+                  AND l.connection_revision = :revision
+                  AND l.lease_expires_at > clock_timestamp()
+                  AND c.tenant_id = l.tenant_id
+                  AND c.connection_id = l.connection_id
+                  AND c.enabled = true
+                  AND c.revision = l.connection_revision
+                RETURNING l.provider_bot_id
+            """), {
+                "tenant": tenant_id, "connection": connection_id,
+                "poller": poller_id, "revision": expected_revision,
+                "offset": offset, "seconds": lease_seconds,
+            })).scalar_one_or_none()
+        return advanced is not None
+
+    async def release_telegram_polling_lease(
+        self, *, tenant_id: str, connection_id: str, poller_id: str,
+    ) -> bool:
+        """Release this poller's own lease; never another holder's lease."""
+        tenant_id = _tenant_uuid(tenant_id)
+        if (
+            not isinstance(connection_id, str) or not connection_id
+            or not isinstance(poller_id, str) or not poller_id
+        ):
+            raise ValueError("Invalid Telegram polling lease release")
+        async with async_transaction_scope(tenant_id) as session:
+            released = (await session.execute(text("""
+                DELETE FROM public.channel_telegram_polling_leases l
+                WHERE l.tenant_id = CAST(:tenant AS uuid)
+                  AND l.connection_id = :connection
+                  AND l.poller_id = :poller
+                RETURNING l.provider_bot_id
+            """), {
+                "tenant": tenant_id, "connection": connection_id,
+                "poller": poller_id,
+            })).scalar_one_or_none()
+        return released is not None
+
+    async def inspect_telegram_polling_lease(
+        self, *, tenant_id: str, connection_id: str,
+    ) -> dict[str, object] | None:
+        """Read this connection's lease existence state, redacted.
+
+        Host-internal evidence only: reports whether a lease is held by this
+        tenant connection and whether it is still alive. Never exposes the
+        global bot id, another tenant's lease, or any poller identity.
+        """
+        tenant_id = _tenant_uuid(tenant_id)
+        if not isinstance(connection_id, str) or not connection_id:
+            raise ValueError("Invalid Telegram polling lease inspection")
+        async with async_transaction_scope(tenant_id) as session:
+            lease = (await session.execute(text("""
+                SELECT
+                    (l.lease_expires_at > clock_timestamp()) AS active
+                FROM public.channel_telegram_polling_leases l
+                WHERE l.tenant_id = CAST(:tenant AS uuid)
+                  AND l.connection_id = :connection
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).mappings().one_or_none()
+        if lease is None:
+            return None
+        return {"active": bool(lease["active"])}
+
+    async def release_telegram_webhook_transport(
+        self, *, tenant_id: str, connection_id: str, expected_revision: int,
+    ) -> bool:
+        """End the webhook transport mode of one enabled connection.
+
+        The governed switch from webhook to local polling removes only the
+        durable webhook registration claim (the remote webhook deletion is a
+        separate provider observation owned by the host). Durable bot
+        ownership, identity bindings and credentials are never touched: the
+        same bot continues under the polling transport.
+        """
+        tenant_id = _tenant_uuid(tenant_id)
+        if (
+            not isinstance(connection_id, str) or not connection_id
+            or type(expected_revision) is not int or expected_revision < 1
+        ):
+            raise ValueError("Invalid Telegram webhook transport release")
+        async with async_transaction_scope(tenant_id) as session:
+            gated = (await session.execute(text("""
+                SELECT true
+                FROM public.channel_connections c
+                WHERE c.tenant_id = CAST(:tenant AS uuid)
+                  AND c.connection_id = :connection
+                  AND c.installation_id = 'telegram-bot'
+                  AND c.enabled = true
+                  AND c.revision = :revision
+                FOR UPDATE OF c
+            """), {"tenant": tenant_id, "connection": connection_id,
+                   "revision": expected_revision}
+            )).scalar_one_or_none()
+            if gated is not True:
+                raise PermissionError(
+                    "Telegram webhook transport release requires the exact "
+                    "enabled connection revision"
+                )
+            released = (await session.execute(text("""
+                DELETE FROM public.channel_telegram_webhook_claims w
+                WHERE w.tenant_id = CAST(:tenant AS uuid)
+                  AND w.connection_id = :connection
+                RETURNING w.connection_id
+            """), {"tenant": tenant_id, "connection": connection_id}
+            )).scalar_one_or_none()
+        return released is not None
+
+
     async def inspect_telegram_readiness_evidence(
         self, *, tenant_id: str, connection_id: str,
     ) -> dict[str, object]:

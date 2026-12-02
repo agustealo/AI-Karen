@@ -2101,3 +2101,85 @@ async def test_telegram_unlink_api_denies_active_or_stale_connection_before_poli
     assert exc.value.status_code == 403
     host.activation.issue_action_plan.assert_not_awaited()
     host.unlink_telegram_bot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_telegram_polling_start_api_mints_plan_and_reports_honest_flags():
+    host, request = host_context()
+    host.repository.get_connection = AsyncMock(return_value=ChannelConnection(
+        connection_id=CONNECTION, tenant_id=TENANT,
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=3, enabled=True,
+    ))
+    host.start_telegram_polling = AsyncMock(return_value={
+        "polling_started": True, "backlog_skipped": True,
+        "live_connected": False,
+    })
+    result = await api.start_telegram_polling(
+        connection_id=api.UUID(CONNECTION),
+        payload=api.TelegramPollingStartRequest(expected_revision=3),
+        request=request, user=actor(roles=["admin"]),
+    )
+    assert result.polling_started is True
+    assert result.backlog_skipped is True
+    assert result.live_connected is False
+    issued = host.activation.issue_action_plan.await_args.kwargs
+    assert issued["action"] == "channel.polling.start"
+    assert issued["tenant_id"] == TENANT
+    assert issued["user_id"] == USER
+    call = host.start_telegram_polling.await_args.kwargs
+    assert call["expected_revision"] == 3
+    assert call["authorized_plan"] == "trusted-plan"
+    assert call["session_id"] == issued["session_id"]
+    assert "vault://" not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_telegram_polling_start_api_denies_inactive_or_stale_connection():
+    host, request = host_context()
+    host.repository.get_connection = AsyncMock(return_value=ChannelConnection(
+        connection_id=CONNECTION, tenant_id=TENANT,
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=2, enabled=False,
+    ))
+    host.start_telegram_polling = AsyncMock()
+    with pytest.raises(HTTPException) as exc:
+        await api.start_telegram_polling(
+            connection_id=api.UUID(CONNECTION),
+            payload=api.TelegramPollingStartRequest(expected_revision=2),
+            request=request, user=actor(roles=["admin"]),
+        )
+    assert exc.value.status_code == 403
+    host.activation.issue_action_plan.assert_not_awaited()
+    host.start_telegram_polling.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_telegram_polling_stop_api_mints_stop_plan_and_reports_lease_truth():
+    host, request = host_context()
+    host.repository.get_connection = AsyncMock(return_value=ChannelConnection(
+        connection_id=CONNECTION, tenant_id=TENANT,
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=3, enabled=False,
+    ))
+    host.stop_telegram_polling = AsyncMock(return_value={
+        "polling_stopped": True, "loop_was_running": False,
+        "lease_released": False, "live_connected": False,
+    })
+    result = await api.stop_telegram_polling(
+        connection_id=api.UUID(CONNECTION),
+        request=request, user=actor(roles=["admin"]),
+    )
+    assert result.polling_stopped is True
+    assert result.loop_was_running is False
+    assert result.lease_released is False
+    assert result.live_connected is False
+    issued = host.activation.issue_action_plan.await_args.kwargs
+    assert issued["action"] == "channel.polling.stop"
+    call = host.stop_telegram_polling.await_args.kwargs
+    assert call["authorized_plan"] == "trusted-plan"
+    assert call["session_id"] == issued["session_id"]
+    assert "vault://" not in result.model_dump_json()

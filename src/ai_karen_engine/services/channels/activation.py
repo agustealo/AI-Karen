@@ -129,6 +129,7 @@ class ChannelActivationService:
             "channel.activate", "channel.deactivate", "channel.unlink",
             "channel.consent", "channel.link",
             "channel.inspect", "channel.webhook.register",
+            "channel.polling.start", "channel.polling.stop",
             "channel.status_prune",
         }:
             raise ChannelActivationDenied("Unknown channel action")

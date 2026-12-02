@@ -30,6 +30,10 @@ class ChannelHostSettings:
     max_native_body_bytes: int = 65_536
     http_timeout_seconds: float = 10.0
     telegram_webhook_public_origin: str | None = None
+    # Local-first long-polling ingress is a separate operator opt-in; it is
+    # never inferred and never enabled as a production default.
+    telegram_polling_enabled: bool = False
+    telegram_polling_long_poll_seconds: float = 0.0
     # Destructive cleanup requires a separate operator opt-in.
     status_retention_enabled: bool = False
     status_retention_days: int = 90
@@ -40,6 +44,21 @@ class ChannelHostSettings:
             raise ValueError("Channel native request budget must be 1..10485760")
         if not 0.5 <= self.http_timeout_seconds <= 60:
             raise ValueError("Channel network timeout must be 0.5..60 seconds")
+        if type(self.telegram_polling_enabled) is not bool:
+            raise ValueError("Channel polling enablement must be boolean")
+        if (
+            type(self.telegram_polling_long_poll_seconds) is not float
+            or not 0 <= self.telegram_polling_long_poll_seconds <= 50
+            or (
+                self.telegram_polling_long_poll_seconds > 0
+                and self.telegram_polling_long_poll_seconds + 1.0
+                > self.http_timeout_seconds
+            )
+        ):
+            raise ValueError(
+                "Telegram long poll must be 0..50 seconds and fit inside the "
+                "channel network timeout"
+            )
         if not isinstance(self.status_retention_enabled, bool):
             raise ValueError("Channel status retention enablement must be boolean")
         if type(self.status_retention_days) is not int or not 30 <= self.status_retention_days <= 3650:
@@ -174,6 +193,10 @@ def load_channel_host_settings() -> ChannelHostSettings:
         http_timeout_seconds=timeout,
         telegram_webhook_public_origin=(
             os.getenv("KAREN_TELEGRAM_WEBHOOK_PUBLIC_ORIGIN") or None
+        ),
+        telegram_polling_enabled=_env_boolean("KAREN_TELEGRAM_POLLING_ENABLED"),
+        telegram_polling_long_poll_seconds=float(
+            os.getenv("KAREN_TELEGRAM_POLLING_LONG_POLL_SECONDS", "0")
         ),
         status_retention_enabled=status_retention_enabled,
         status_retention_days=status_retention_days,

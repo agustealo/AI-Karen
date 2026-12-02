@@ -555,3 +555,113 @@ async def test_status_batch_requires_complete_integer_repository_ack(reported):
         )
     repo.record_provider_status_batch.assert_awaited_once()
     repo.admit_verified_inbound.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_polled_updates_admit_through_the_same_durable_inbox():
+    service, adapter, repository, _ = components()
+    adapter.poll_updates = AsyncMock(return_value=[])
+    outcomes = await service.route_polled_updates(
+        tenant_id=TENANT, connection_id="connection-a", adapter=adapter,
+        updates=[(741, b"{}"), (742, b"{}")],
+    )
+    assert outcomes == [(741, "admitted"), (742, "admitted")]
+    assert repository.admit_verified_inbound.await_count == 2
+    admitted = repository.admit_verified_inbound.await_args_list
+    assert all(
+        call.kwargs["event"].connection_id == "connection-a"
+        for call in admitted
+    )
+    # The canonical polling adapter capability is structurally required.
+    del adapter.poll_updates
+    with pytest.raises(ChannelAdmissionDenied, match="polling capability"):
+        await service.route_polled_updates(
+            tenant_id=TENANT, connection_id="connection-a", adapter=adapter,
+            updates=[(741, b"{}")],
+        )
+
+
+@pytest.mark.asyncio
+async def test_polled_updates_skip_deterministic_rejections_and_stop_on_failures():
+    service, adapter, repository, _ = components()
+    adapter.poll_updates = AsyncMock(return_value=[])
+    # A deterministic format rejection is skipped so the offset can pass it.
+    adapter.normalize_event = AsyncMock(side_effect=ValueError("malformed"))
+    outcomes = await service.route_polled_updates(
+        tenant_id=TENANT, connection_id="connection-a", adapter=adapter,
+        updates=[(741, b"not-json"), (742, b"also-bad")],
+    )
+    assert outcomes == [(741, "skipped"), (742, "skipped")]
+    repository.admit_verified_inbound.assert_not_awaited()
+
+    # Oversized polled bodies are deterministically non-storable.
+    adapter.normalize_event = AsyncMock(return_value=None)
+    outcomes = await service.route_polled_updates(
+        tenant_id=TENANT, connection_id="connection-a", adapter=adapter,
+        updates=[(743, b"x" * 5000)],
+    )
+    assert outcomes == [(743, "skipped")]
+
+    # A nondeterministic admission failure stops the prefix at that update.
+    repository.admit_verified_inbound = AsyncMock(
+        side_effect=RuntimeError("database unavailable"),
+    )
+    adapter.normalize_event = AsyncMock(side_effect=ValueError("malformed"))
+    adapter.normalize_event.side_effect = None
+    from ai_karen_engine.extensions.channels.contracts import InboundChannelEvent as _Event
+    adapter.normalize_event = AsyncMock(return_value=_Event(
+        connection_id="connection-a", external_event_id="744",
+        external_sender_id="1", external_conversation_id="1",
+        message_kind="text", text="hi",
+    ))
+    repository.admit_verified_inbound = AsyncMock(
+        side_effect=RuntimeError("database unavailable"),
+    )
+    outcomes = await service.route_polled_updates(
+        tenant_id=TENANT, connection_id="connection-a", adapter=adapter,
+        updates=[(744, b"{}"), (745, b"{}")],
+    )
+    assert outcomes == [(744, "denied")]
+    repository.admit_verified_inbound.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_polled_updates_route_link_proofs_without_chat_admission():
+    service, adapter, repository, _ = components()
+    adapter.poll_updates = AsyncMock(return_value=[])
+    repository.consume_verified_link = AsyncMock(return_value=SimpleNamespace(
+        tenant_id=TENANT, user_id="user-9", connection_id="connection-a",
+        binding_id="binding-9",
+    ))
+    proof = "/link " + "A" * 43
+    from ai_karen_engine.extensions.channels.contracts import InboundChannelEvent as _Event
+    adapter.normalize_event = AsyncMock(return_value=_Event(
+        connection_id="connection-a", external_event_id="746",
+        external_sender_id="9", external_conversation_id="9",
+        message_kind="text", text=proof,
+    ))
+    outcomes = await service.route_polled_updates(
+        tenant_id=TENANT, connection_id="connection-a", adapter=adapter,
+        updates=[(746, b"{}")],
+    )
+    assert outcomes == [(746, "linked")]
+    repository.consume_verified_link.assert_awaited_once()
+    repository.admit_verified_inbound.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_polled_updates_refuse_foreign_or_inactive_connections():
+    service, adapter, repository, _ = components(enabled=False)
+    with pytest.raises(ChannelAdmissionDenied, match="inactive or outside"):
+        await service.route_polled_updates(
+            tenant_id=TENANT, connection_id="connection-a", adapter=adapter,
+            updates=[(741, b"{}")],
+        )
+    adapter.normalize_event.assert_not_awaited()
+    service2, adapter2, _, _ = components()
+    service2._kernel.is_canonical_channel_adapter = lambda _, given: False
+    with pytest.raises(ChannelAdmissionDenied, match="installed host code"):
+        await service2.route_polled_updates(
+            tenant_id=TENANT, connection_id="connection-a", adapter=adapter2,
+            updates=[(741, b"{}")],
+        )

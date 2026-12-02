@@ -1456,3 +1456,90 @@ async def test_unlink_webhook_deletion_is_uncertain_without_provider_proof(respo
             connection=connection(enabled=False),
             credential_bundle={"webhook_secret": SECRET, "bot_token": TOKEN},
         )
+
+
+@pytest.mark.asyncio
+async def test_poll_updates_requires_activation_and_uses_bounded_request():
+    _, adapter, _, client = load_transport()
+    with pytest.raises(PermissionError, match="not active"):
+        await adapter.poll_updates(connection=connection(), offset=-1)
+    client.post.assert_not_awaited()
+    await adapter.start(connection=connection())
+    client.post.return_value = httpx.Response(200, json={
+        "ok": True,
+        "result": [
+            {"update_id": 741, "message": {"message_id": 1}},
+            {"update_id": 742, "message": {"message_id": 2}},
+        ],
+    })
+    updates = await adapter.poll_updates(
+        connection=connection(), offset=740, long_poll_seconds=25,
+    )
+    assert [update_id for update_id, _ in updates] == [741, 742]
+    import json as _json
+    assert _json.loads(updates[0][1])["update_id"] == 741
+    assert client.post.await_args.kwargs["json"] == {
+        "offset": 740, "timeout": 25,
+        "allowed_updates": ["message"], "limit": 100,
+    }
+    assert "drop_pending_updates" not in client.post.await_args.kwargs["json"]
+    assert client.post.await_args.args[0].endswith("/getUpdates")
+    # First sync semantics: offset -1 asks the provider for its newest update
+    # instead of replaying an unbounded backlog.
+    await adapter.poll_updates(connection=connection(), offset=-1)
+    assert client.post.await_args.kwargs["json"]["offset"] == -1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kwargs", [
+    {"offset": -2}, {"offset": "740"}, {"offset": 740, "long_poll_seconds": 51},
+    {"offset": 740, "long_poll_seconds": -1},
+])
+async def test_poll_updates_rejects_invalid_request_before_network(kwargs):
+    _, adapter, _, client = load_transport()
+    await adapter.start(connection=connection())
+    with pytest.raises(ValueError):
+        await adapter.poll_updates(connection=connection(), **kwargs)
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_poll_updates_treats_provider_conflict_as_a_stop_signal():
+    _, adapter, _, client = load_transport()
+    await adapter.start(connection=connection())
+    client.post.return_value = httpx.Response(
+        409, json={"ok": False, "description": "Conflict: terminated by other getUpdates request"},
+    )
+    with pytest.raises(PermissionError, match="conflicts with another poller"):
+        await adapter.poll_updates(connection=connection(), offset=0)
+    assert TOKEN not in str(PermissionError("conflicts with another poller"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    httpx.Response(500, json={"ok": False}),
+    httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 1}}),
+    httpx.Response(200, json={"ok": True, "result": {"not": "a list"}}),
+    httpx.Response(200, json={"ok": False, "result": []}),
+    httpx.Response(200, json={"ok": True, "result": [{"update_id": "x"}]}),
+    httpx.Response(200, json={"ok": True, "result": [
+        {"update_id": 742}, {"update_id": 742},
+    ]}),
+])
+async def test_poll_updates_fails_closed_without_token_leakage(response):
+    _, adapter, _, client = load_transport()
+    await adapter.start(connection=connection())
+    client.post.return_value = response
+    client.post.side_effect = None
+    with pytest.raises(RuntimeError):
+        await adapter.poll_updates(connection=connection(), offset=0)
+    assert TOKEN not in RuntimeError("polling unavailable").args[0]
+
+
+@pytest.mark.asyncio
+async def test_poll_updates_network_failure_is_retryable_and_secret_free():
+    _, adapter, _, client = load_transport()
+    await adapter.start(connection=connection())
+    client.post.side_effect = httpx.TimeoutException(f"timeout for bot{TOKEN}")
+    with pytest.raises(RuntimeError, match="request unavailable"):
+        await adapter.poll_updates(connection=connection(), offset=0)

@@ -420,5 +420,122 @@ class ChannelIngressService:
         await self._admit_event(connection=connection, event=event)
         return "admitted"
 
+    async def route_polled_updates(
+        self, *, tenant_id: str, connection_id: str,
+        adapter: ChannelAdapter, updates: list[tuple[int, bytes]],
+    ) -> list[tuple[int, str]]:
+        """Admit provider updates fetched by the host's leased polling loop.
+
+        This is the polling sibling of `verify_and_route_installed`: the same
+        tenant-scoped connection resolution, manifest capability checks and
+        canonical adapter rule, and the same durable idempotent inbox.
+        Provenance differs honestly — polled bytes carry no HMAC header, so
+        authentication is the token possession inside the adapter's
+        activation-fenced `poll_updates`; this method only accepts bytes from
+        that canonical adapter instance chain. Each update resolves to
+        "admitted", "linked", "skipped" (deterministically non-storable: the
+        offset may advance past it) or "denied" (nondeterministic failure:
+        the offset must never advance past it).
+        """
+        if not updates:
+            return []
+        connection = await self._repository.get_enabled_connection(
+            tenant_id=tenant_id, connection_id=connection_id,
+        )
+        if connection is None or connection.tenant_id != tenant_id:
+            raise ChannelAdmissionDenied("Channel connection is inactive or outside tenant")
+        catalog = self._kernel.get_channel_activation_manifest(
+            connection.installation_id
+        )
+        if catalog is None:
+            raise ChannelAdmissionDenied("Installed channel is not available to the host")
+        channel_capability = catalog.capabilities.communication_channel
+        if channel_capability is None:
+            raise ChannelAdmissionDenied("Installed extension is not a channel")
+        if not self._kernel.is_canonical_channel_adapter(
+            connection.installation_id, adapter
+        ):
+            raise ChannelAdmissionDenied("Channel adapter does not match installed host code")
+        if not callable(getattr(adapter, "poll_updates", None)):
+            raise ChannelAdmissionDenied("Adapter has no leased polling capability")
+        declared_budget = getattr(
+            channel_capability, "max_native_body_bytes", self._max_native_body_bytes,
+        )
+        if type(declared_budget) is not int or not 1 <= declared_budget <= 10_485_760:
+            raise ChannelAdmissionDenied("Invalid installed channel body budget")
+        budget = min(declared_budget, self._max_native_body_bytes)
+
+        outcomes: list[tuple[int, str]] = []
+        for update_id, body in updates:
+            if type(update_id) is not int or update_id < 0 or not isinstance(body, bytes):
+                outcomes.append((update_id if isinstance(update_id, int) else -1, "denied"))
+                continue
+            try:
+                if len(body) > budget:
+                    logger.warning(
+                        "channel.ingress.polled_oversized_skipped",
+                        extra={"tenant_id": tenant_id,
+                               "connection_id": connection_id,
+                               "update_id": update_id},
+                    )
+                    outcomes.append((update_id, "skipped"))
+                    continue
+                event = await adapter.normalize_event(
+                    connection=connection, headers={}, body=body,
+                )
+                if not isinstance(event, InboundChannelEvent):
+                    raise ValueError("Adapter returned invalid event contract")
+                if event.connection_id != connection.connection_id:
+                    raise ChannelAdmissionDenied("Adapter event connection mismatch")
+                if event.message_kind not in channel_capability.inbound:
+                    logger.warning(
+                        "channel.ingress.polled_unsupported_skipped",
+                        extra={"tenant_id": tenant_id,
+                               "connection_id": connection_id,
+                               "update_id": update_id},
+                    )
+                    outcomes.append((update_id, "skipped"))
+                    continue
+                if self._is_link_command(event):
+                    await self._link_event(connection=connection, event=event)
+                    outcomes.append((update_id, "linked"))
+                    continue
+                await self._admit_event(connection=connection, event=event)
+                outcomes.append((update_id, "admitted"))
+            except ChannelAdmissionDenied:
+                # Deterministic content rejection (bad link proof, forged or
+                # mismatched event). Logged, never stored, safely skippable.
+                logger.warning(
+                    "channel.ingress.polled_rejected_skipped",
+                    extra={"tenant_id": tenant_id,
+                           "connection_id": connection_id,
+                           "update_id": update_id,
+                           "error_type": "ChannelAdmissionDenied"},
+                )
+                outcomes.append((update_id, "skipped"))
+            except (ValueError, TypeError):
+                # Deterministic format rejection by the canonical adapter.
+                logger.warning(
+                    "channel.ingress.polled_malformed_skipped",
+                    extra={"tenant_id": tenant_id,
+                           "connection_id": connection_id,
+                           "update_id": update_id,
+                           "error_type": "ValueError"},
+                )
+                outcomes.append((update_id, "skipped"))
+            except Exception as exc:
+                # Nondeterministic failure (database, worker, memory). The
+                # prefix stops here; the provider will redeliver this update.
+                logger.warning(
+                    "channel.ingress.polled_admission_deferred",
+                    extra={"tenant_id": tenant_id,
+                           "connection_id": connection_id,
+                           "update_id": update_id,
+                           "error_type": type(exc).__name__},
+                )
+                outcomes.append((update_id, "denied"))
+                break
+        return outcomes
+
 
 __all__ = ["ChannelIngressService", "ChannelNativeBodyTooLarge"]

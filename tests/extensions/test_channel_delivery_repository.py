@@ -1229,3 +1229,136 @@ async def test_telegram_bot_release_rejects_invalid_scope(monkeypatch, connectio
             tenant_id=TENANT, connection_id=connection_id, expected_revision=revision,
         )
     assert session.calls == []
+
+
+@pytest.mark.asyncio
+async def test_telegram_polling_lease_acquisition_is_fenced_and_reports_resume(monkeypatch):
+    session = FakeSession(
+        RowResult(scalar=True),      # enabled-connection gate
+        RowResult(scalar=None),      # no verified webhook claim
+        RowResult(scalar=123456),    # owner enrolled fresh
+        RowResult(row={"resume_offset": -1, "fresh": True}),
+    )
+    install(monkeypatch, session)
+    leased = await SqlChannelRepository().acquire_telegram_polling_lease(
+        tenant_id=TENANT, connection_id="telegram-connect",
+        expected_revision=3, provider_bot_id=123456,
+        poller_id="poller-abcdef123456", lease_seconds=90,
+    )
+    assert leased == {"resume_offset": -1, "fresh": True}
+    gate_sql, gate_params = session.calls[0]
+    assert "FOR UPDATE OF c" in gate_sql
+    assert "c.enabled = true" in gate_sql
+    assert gate_params["revision"] == 3
+    claim_sql = session.calls[1][0]
+    assert "state = 'verified'" in claim_sql
+    enroll_sql, enroll_params = session.calls[2]
+    assert "INSERT INTO public.channel_telegram_bot_owners" in enroll_sql
+    assert enroll_params["bot_id"] == 123456
+    lease_sql, lease_params = session.calls[3]
+    assert "INSERT INTO public.channel_telegram_polling_leases" in lease_sql
+    assert "lease_expires_at" in " ".join(lease_sql.split())
+    assert "< clock_timestamp()" in " ".join(lease_sql.split())
+    assert "poller_id" in lease_sql and "EXCLUDED.poller_id" in lease_sql
+    assert lease_params["poller"] == "poller-abcdef123456"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("results,match", [
+    ((RowResult(scalar=None),), "exact enabled connection"),
+    ((RowResult(scalar=True), RowResult(scalar=True),), "webhook transport is still registered"),
+    ((
+        RowResult(scalar=True), RowResult(scalar=None), RowResult(scalar=None),
+        RowResult(scalar=None),
+    ), "ownership verification denied"),
+    ((
+        RowResult(scalar=True), RowResult(scalar=None),
+        RowResult(scalar=123456), RowResult(row=None),
+    ), None),
+])
+async def test_telegram_polling_lease_denials(monkeypatch, results, match):
+    session = FakeSession(*results)
+    install(monkeypatch, session)
+    if match is None:
+        assert await SqlChannelRepository().acquire_telegram_polling_lease(
+            tenant_id=TENANT, connection_id="telegram-connect",
+            expected_revision=3, provider_bot_id=123456,
+            poller_id="poller-abcdef123456",
+        ) is None
+    else:
+        with pytest.raises(PermissionError, match=match):
+            await SqlChannelRepository().acquire_telegram_polling_lease(
+                tenant_id=TENANT, connection_id="telegram-connect",
+                expected_revision=3, provider_bot_id=123456,
+                poller_id="poller-abcdef123456",
+            )
+
+
+@pytest.mark.asyncio
+async def test_telegram_polling_offset_advance_and_release_are_poller_fenced(monkeypatch):
+    session = FakeSession(RowResult(scalar=123456), RowResult(scalar=None))
+    install(monkeypatch, session)
+    repo = SqlChannelRepository()
+    assert await repo.advance_telegram_polling_offset(
+        tenant_id=TENANT, connection_id="telegram-connect",
+        poller_id="poller-abcdef123456", expected_revision=3,
+        offset=742, lease_seconds=90,
+    ) is True
+    advance_sql, advance_params = session.calls[0]
+    assert "last_offset = :offset" in advance_sql
+    assert "l.poller_id = :poller" in advance_sql
+    assert "l.lease_expires_at > clock_timestamp()" in advance_sql
+    assert "c.enabled = true" in advance_sql
+    assert "c.revision = l.connection_revision" in advance_sql
+    assert advance_params["offset"] == 742
+    assert await repo.advance_telegram_polling_offset(
+        tenant_id=TENANT, connection_id="telegram-connect",
+        poller_id="poller-abcdef123456", expected_revision=3,
+        offset=742,
+    ) is False
+    with pytest.raises(ValueError):
+        await repo.advance_telegram_polling_offset(
+            tenant_id=TENANT, connection_id="telegram-connect",
+            poller_id="poller-abcdef123456", expected_revision=3,
+            offset=-5,
+        )
+    session.results.append(RowResult(scalar=123456))
+    assert await repo.release_telegram_polling_lease(
+        tenant_id=TENANT, connection_id="telegram-connect",
+        poller_id="poller-abcdef123456",
+    ) is True
+    release_sql, release_params = session.calls[2]
+    assert "DELETE FROM public.channel_telegram_polling_leases" in release_sql
+    assert release_params["poller"] == "poller-abcdef123456"
+
+
+@pytest.mark.asyncio
+async def test_telegram_polling_lease_inspection_and_webhook_transport_release(monkeypatch):
+    session = FakeSession(
+        RowResult(row={"active": True}),
+        RowResult(scalar=True),
+        RowResult(scalar="claim-row"),
+    )
+    install(monkeypatch, session)
+    repo = SqlChannelRepository()
+    assert await repo.inspect_telegram_polling_lease(
+        tenant_id=TENANT, connection_id="telegram-connect",
+    ) == {"active": True}
+    inspect_sql = session.calls[0][0]
+    assert "lease_expires_at > clock_timestamp()" in inspect_sql
+    assert "poller_id" not in inspect_sql
+    assert await repo.release_telegram_webhook_transport(
+        tenant_id=TENANT, connection_id="telegram-connect",
+        expected_revision=3,
+    ) is True
+    gate_sql = session.calls[1][0]
+    assert "c.enabled = true" in gate_sql
+    release_sql = session.calls[2][0]
+    assert "DELETE FROM public.channel_telegram_webhook_claims" in release_sql
+    assert "DELETE FROM public.channel_telegram_bot_owners" not in release_sql
+    with pytest.raises(PermissionError, match="exact enabled connection"):
+        session.results = [RowResult(scalar=None)]
+        await repo.release_telegram_webhook_transport(
+            tenant_id=TENANT, connection_id="telegram-connect",
+            expected_revision=4,
+        )

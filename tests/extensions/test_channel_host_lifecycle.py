@@ -2484,3 +2484,273 @@ async def test_telegram_bot_unlink_denies_unbound_bot_and_uncertain_release():
     with pytest.raises(RuntimeError, match="release unverified"):
         await host.unlink_telegram_bot(**args)
     await host.shutdown()
+
+
+def _polling_components():
+    from dataclasses import replace
+    from ai_karen_engine.extensions.channels.contracts import ChannelConnection
+
+    host, kernel, vault, client, adapter = fake_components()
+    conn = ChannelConnection(
+        connection_id="telegram-connect",
+        tenant_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        installation_id="telegram-bot", provider_account_id="account",
+        credential_handle="vault://11111111-1111-1111-1111-111111111111",
+        revision=3, enabled=True,
+    )
+    manifest = SimpleNamespace(capabilities=SimpleNamespace(
+        communication_channel=SimpleNamespace(
+            inbound=("text",), max_native_body_bytes=65_536,
+        ),
+    ))
+    kernel.get_channel_activation_manifest = lambda _: manifest
+    host.settings = replace(
+        host.settings, telegram_polling_enabled=True,
+        telegram_polling_long_poll_seconds=5.0,
+    )
+    host._POLL_IDLE_SECONDS = 0.01
+    host.repository.get_enabled_connection = AsyncMock(return_value=conn)
+    host.repository.get_connection = AsyncMock(return_value=conn)
+    host.repository.inspect_durable_telegram_bot_owner = AsyncMock(
+        return_value=123456,
+    )
+    host.repository.inspect_telegram_webhook_claim = AsyncMock(
+        return_value=None,
+    )
+    host.repository.acquire_telegram_polling_lease = AsyncMock(
+        return_value={"resume_offset": -1, "fresh": True},
+    )
+    host.repository.advance_telegram_polling_offset = AsyncMock(
+        return_value=True,
+    )
+    host.repository.release_telegram_polling_lease = AsyncMock(
+        return_value=True,
+    )
+    host.repository.release_telegram_webhook_transport = AsyncMock(
+        return_value=True,
+    )
+    adapter.identify_bot = AsyncMock(return_value=123456)
+    adapter.delete_webhook = AsyncMock(return_value=True)
+    adapter.poll_updates = AsyncMock(return_value=[])
+    return host, kernel, conn, adapter
+
+
+def _polling_args(conn):
+    return {
+        "tenant_id": conn.tenant_id, "connection_id": conn.connection_id,
+        "user_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        "session_id": "polling-session",
+        "authorized_plan": SimpleNamespace(policy_decision_id="policy"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_telegram_polling_start_stop_is_leased_and_fenced():
+    from dataclasses import replace
+
+    host, _, conn, adapter = _polling_components()
+    host.settings = replace(host.settings, telegram_polling_enabled=False)
+    await host.initialize()
+    host.activation._authorize = AsyncMock()
+    args = _polling_args(conn)
+    with pytest.raises(PermissionError, match="not enabled"):
+        await host.start_telegram_polling(**args, expected_revision=3)
+    host.settings = replace(host.settings, telegram_polling_enabled=True)
+
+    host.repository.get_enabled_connection = AsyncMock(return_value=None)
+    with pytest.raises(PermissionError, match="connection unavailable"):
+        await host.start_telegram_polling(**args, expected_revision=3)
+    host.repository.get_enabled_connection = AsyncMock(
+        return_value=conn.model_copy(update={"revision": 4}),
+    )
+    with pytest.raises(PermissionError, match="connection unavailable"):
+        await host.start_telegram_polling(**args, expected_revision=3)
+    host.repository.get_enabled_connection = AsyncMock(
+        return_value=conn.model_copy(update={"installation_id": "whatsapp-cloud"}),
+    )
+    with pytest.raises(PermissionError, match="connection unavailable"):
+        await host.start_telegram_polling(**args, expected_revision=3)
+    host.repository.get_enabled_connection = AsyncMock(return_value=conn)
+    host.repository.inspect_durable_telegram_bot_owner = AsyncMock(
+        return_value=999999,
+    )
+    with pytest.raises(PermissionError, match="unlink and re-enroll"):
+        await host.start_telegram_polling(**args, expected_revision=3)
+    host.repository.inspect_durable_telegram_bot_owner = AsyncMock(
+        return_value=123456,
+    )
+    # Only the owner-mismatch denial passed the connection guard and
+    # consumed its authorized policy action; no lease was ever requested.
+    assert host.activation._authorize.await_count == 1
+    assert host.activation._authorize.await_args.kwargs["action"] == (
+        "channel.polling.start"
+    )
+    assert host.repository.acquire_telegram_polling_lease.await_count == 0
+
+    # A conflicting live lease anywhere is a graceful stop signal.
+    host.repository.acquire_telegram_polling_lease = AsyncMock(
+        return_value=None,
+    )
+    host.activation._authorize.reset_mock()
+    with pytest.raises(PermissionError, match="held by another poller"):
+        await host.start_telegram_polling(**args, expected_revision=3)
+    assert host.activation._authorize.await_args.kwargs["action"] == (
+        "channel.polling.start"
+    )
+    host.repository.acquire_telegram_polling_lease = AsyncMock(
+        return_value={"resume_offset": -1, "fresh": True},
+    )
+
+    result = await host.start_telegram_polling(**args, expected_revision=3)
+    assert result == {
+        "polling_started": True, "backlog_skipped": True,
+        "live_connected": False,
+    }
+    lease_call = host.repository.acquire_telegram_polling_lease.await_args.kwargs
+    assert lease_call["provider_bot_id"] == 123456
+    assert lease_call["expected_revision"] == 3
+    assert 8 <= len(lease_call["poller_id"]) <= 128
+    # A second start while the loop runs is refused, never double-spawned.
+    with pytest.raises(PermissionError, match="already running"):
+        await host.start_telegram_polling(**args, expected_revision=3)
+
+    # The loop heartbeats the durable lease even with no updates.
+    await asyncio.sleep(0.1)
+    assert host.repository.advance_telegram_polling_offset.await_count >= 1
+    heartbeat = host.repository.advance_telegram_polling_offset.await_args.kwargs
+    assert heartbeat["offset"] == -1
+    assert heartbeat["poller_id"] == lease_call["poller_id"]
+
+    stopped = await host.stop_telegram_polling(**args)
+    assert stopped["polling_stopped"] is True
+    assert stopped["loop_was_running"] is True
+    await asyncio.sleep(0.05)
+    assert host.repository.release_telegram_polling_lease.await_count >= 1
+    assert (conn.tenant_id, conn.connection_id) not in host._polling_tasks
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_telegram_polling_requires_webhook_revocation_before_switch():
+    host, _, conn, adapter = _polling_components()
+    await host.initialize()
+    host.activation._authorize = AsyncMock()
+    args = _polling_args(conn)
+    host.repository.inspect_telegram_webhook_claim = AsyncMock(
+        return_value={"state": "verified"},
+    )
+    adapter.delete_webhook = AsyncMock(return_value=False)
+    with pytest.raises(PermissionError, match="could not be revoked"):
+        await host.start_telegram_polling(**args, expected_revision=3)
+    host.repository.release_telegram_webhook_transport.assert_not_awaited()
+    host.repository.acquire_telegram_polling_lease.assert_not_awaited()
+
+    adapter.delete_webhook = AsyncMock(return_value=True)
+    await host.start_telegram_polling(**args, expected_revision=3)
+    adapter.delete_webhook.assert_awaited_once()
+    host.repository.release_telegram_webhook_transport.assert_awaited_once_with(
+        tenant_id=conn.tenant_id, connection_id=conn.connection_id,
+        expected_revision=3,
+    )
+    await host.stop_telegram_polling(**args)
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_telegram_polling_loop_advances_only_safe_prefix_and_stops_on_fence():
+    host, _, conn, adapter = _polling_components()
+    await host.initialize()
+    host.activation._authorize = AsyncMock()
+    args = _polling_args(conn)
+    host.repository.acquire_telegram_polling_lease = AsyncMock(
+        return_value={"resume_offset": 740, "fresh": False},
+    )
+    host.ingress.route_polled_updates = AsyncMock(return_value=[
+        (741, "admitted"), (742, "skipped"), (743, "denied"),
+    ])
+    adapter.poll_updates = AsyncMock(return_value=[
+        (741, b"{}"), (742, b"{}"), (743, b"{}"),
+    ])
+    await host.start_telegram_polling(**args, expected_revision=3)
+    await asyncio.sleep(0.1)
+    advances = [
+        call.kwargs for call in
+        host.repository.advance_telegram_polling_offset.await_args_list
+    ]
+    # The safe prefix runs through the skipped update (742) and stops with
+    # the offset pointing AT the denied update (743): it is redelivered.
+    assert advances and advances[0]["offset"] == 743
+
+    # A fence loss (activation revoked or provider 409) stops the loop and
+    # releases the lease in the same lifecycle.
+    host.ingress.route_polled_updates = AsyncMock(return_value=[
+        (743, "admitted"),
+    ])
+    adapter.poll_updates = AsyncMock(return_value=[(743, b"{}")])
+    await asyncio.sleep(0.1)
+    advanced = [
+        call.kwargs for call in
+        host.repository.advance_telegram_polling_offset.await_args_list
+    ]
+    assert advanced[-1]["offset"] == 744
+    adapter.poll_updates = AsyncMock(
+        side_effect=PermissionError("conflict"),
+    )
+    await asyncio.sleep(0.15)
+    assert (conn.tenant_id, conn.connection_id) not in host._polling_tasks
+    assert host.repository.release_telegram_polling_lease.await_count >= 1
+    # A denied admission never advanced the offset past itself.
+    assert all(call["offset"] <= 744 for call in advanced)
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_telegram_polling_stop_reports_a_lease_it_does_not_own_honestly():
+    host, _, conn, adapter = _polling_components()
+    await host.initialize()
+    host.activation._authorize = AsyncMock()
+    args = _polling_args(conn)
+    host.repository.release_telegram_polling_lease = AsyncMock(
+        return_value=False,
+    )
+    stopped = await host.stop_telegram_polling(**args)
+    assert stopped == {
+        "polling_stopped": True, "loop_was_running": False,
+        "lease_released": False, "live_connected": False,
+    }
+    assert host.activation._authorize.await_args.kwargs["action"] == (
+        "channel.polling.stop"
+    )
+    await host.shutdown()
+
+
+def test_telegram_polling_settings_default_off_and_fail_closed():
+    from ai_karen_engine.config.channels import ChannelHostSettings
+
+    disabled = ChannelHostSettings().validate()
+    assert disabled.telegram_polling_enabled is False
+    assert disabled.telegram_polling_long_poll_seconds == 0.0
+
+    with pytest.raises(ValueError, match="long poll"):
+        ChannelHostSettings(
+            enabled=True, installations={"telegram-bot": frozenset({"bot_token"})},
+            service_principal_id="channel-host-runtime",
+            telegram_polling_enabled=True,
+            telegram_polling_long_poll_seconds=51.0,
+        ).validate()
+    with pytest.raises(ValueError, match="long poll"):
+        ChannelHostSettings(
+            enabled=True, installations={"telegram-bot": frozenset({"bot_token"})},
+            service_principal_id="channel-host-runtime",
+            http_timeout_seconds=6.0,
+            telegram_polling_enabled=True,
+            telegram_polling_long_poll_seconds=5.5,
+        ).validate()
+    ok = ChannelHostSettings(
+        enabled=True, installations={"telegram-bot": frozenset({"bot_token"})},
+        service_principal_id="channel-host-runtime",
+        http_timeout_seconds=6.0,
+        telegram_polling_enabled=True,
+        telegram_polling_long_poll_seconds=5.0,
+    ).validate()
+    assert ok.telegram_polling_enabled is True

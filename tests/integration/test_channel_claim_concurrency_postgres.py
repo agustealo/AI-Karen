@@ -44,6 +44,7 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
         # Disposable dedicated DB, with only prerequisites of the migration.
         await raw.execute("""
             DROP FUNCTION IF EXISTS public.guard_channel_telegram_webhook_transition() CASCADE;
+            DROP TABLE IF EXISTS public.channel_telegram_polling_leases CASCADE;
             DROP TABLE IF EXISTS public.channel_telegram_bot_owners CASCADE;
             DROP TABLE IF EXISTS public.channel_telegram_webhook_claims CASCADE;
             DROP TABLE IF EXISTS public.channel_provider_status_tombstones CASCADE;
@@ -132,6 +133,11 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
             / "supabase/migrations/20261130100000_80_telegram_claim_credential_binding.sql"
         ).read_text(encoding="utf-8")
         await raw.execute(claim_credential_binding_migration)
+        polling_lease_migration = (
+            Path(__file__).resolve().parents[2]
+            / "supabase/migrations/20261202120000_81_telegram_polling_lease.sql"
+        ).read_text(encoding="utf-8")
+        await raw.execute(polling_lease_migration)
         status_retention_migration = (
             Path(__file__).resolve().parents[2]
             / "supabase/migrations/20261116040000_57_channel_provider_status_retention_tombstones.sql"
@@ -856,9 +862,131 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
             credential_snapshot_version="reenroll-generation-1",
         )
         assert reenroll_token is not None
+        # Complete the claim so the webhook transport is durably verified
+        # and mutual exclusion can be proven at the SQL layer.
+        assert await webhook_store.complete_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=6, claim_token=reenroll_token, verified=True,
+            credential_snapshot_version="reenroll-generation-1",
+        ) is True
         assert await webhook_store.inspect_durable_telegram_bot_owner(
             tenant_id=str(tenant_a), connection_id=rollover_connection,
         ) == 555555
+
+        # P0-C: the durable polling lease is globally exclusive per bot,
+        # mutually exclusive with a verified webhook claim, and fences the
+        # safely processed offset.
+        with pytest.raises(PermissionError, match="webhook transport is still registered"):
+            await webhook_store.acquire_telegram_polling_lease(
+                tenant_id=str(tenant_a), connection_id=rollover_connection,
+                expected_revision=6, provider_bot_id=555555,
+                poller_id="poller-live-a", lease_seconds=90,
+            )
+        assert await webhook_store.release_telegram_webhook_transport(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=6,
+        ) is True
+        assert await raw.fetchval(
+            """SELECT COUNT(*) FROM public.channel_telegram_webhook_claims
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        ) == 0
+        # Ownership is retained across the transport switch: the same bot
+        # continues under polling.
+        assert await webhook_store.inspect_durable_telegram_bot_owner(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+        ) == 555555
+        assert await webhook_store.acquire_telegram_polling_lease(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=6, provider_bot_id=555555,
+            poller_id="poller-live-a", lease_seconds=90,
+        ) == {"resume_offset": -1, "fresh": True}
+        assert await webhook_store.inspect_telegram_polling_lease(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+        ) == {"active": True}
+        # Self-renewal keeps the lease and preserves the durable offset.
+        assert await webhook_store.advance_telegram_polling_offset(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            poller_id="poller-live-a", expected_revision=6,
+            offset=750, lease_seconds=90,
+        ) is True
+        renewed = await webhook_store.acquire_telegram_polling_lease(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=6, provider_bot_id=555555,
+            poller_id="poller-live-a", lease_seconds=90,
+        )
+        assert renewed == {"resume_offset": 750, "fresh": False}
+        # A different poller of the same tenant connection may not take a
+        # live lease, and a foreign tenant may never claim the global bot.
+        assert await webhook_store.acquire_telegram_polling_lease(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=6, provider_bot_id=555555,
+            poller_id="poller-live-b", lease_seconds=90,
+        ) is None
+        tenant_b_connection = f"telegram-other-{uuid.uuid4().hex}"
+        await raw.execute(
+            """INSERT INTO public.channel_connections
+               (connection_id, tenant_id, installation_id,
+                provider_account_id, credential_handle, enabled, revision)
+               VALUES ($1,$2,'telegram-bot','other',
+                       'vault://other',true,1)""",
+            tenant_b_connection, tenant_b,
+        )
+        with pytest.raises(PermissionError, match="ownership verification denied"):
+            await webhook_store.acquire_telegram_polling_lease(
+                tenant_id=str(tenant_b), connection_id=tenant_b_connection,
+                expected_revision=1, provider_bot_id=555555,
+                poller_id="poller-live-b", lease_seconds=90,
+            )
+        assert await webhook_store.inspect_telegram_polling_lease(
+            tenant_id=str(tenant_b), connection_id=tenant_b_connection,
+        ) is None
+        # An expired lease may be taken over by the same tenant connection
+        # at the same revision under a new poller identity.
+        await raw.execute(
+            """UPDATE public.channel_telegram_polling_leases
+               SET lease_expires_at = clock_timestamp() - interval '5 seconds'
+               WHERE tenant_id = $1 AND connection_id = $2""",
+            tenant_a, rollover_connection,
+        )
+        takeover = await webhook_store.acquire_telegram_polling_lease(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=6, provider_bot_id=555555,
+            poller_id="poller-live-b", lease_seconds=90,
+        )
+        assert takeover == {"resume_offset": 750, "fresh": False}
+        # Offset advance and release are poller-fenced.
+        assert await webhook_store.release_telegram_polling_lease(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            poller_id="poller-live-a",
+        ) is False
+        assert await webhook_store.advance_telegram_polling_offset(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            poller_id="poller-live-a", expected_revision=6,
+            offset=760, lease_seconds=90,
+        ) is False
+        # A disabled connection loses its lease fence immediately.
+        assert await webhook_store.set_connection_enabled(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            expected_revision=6, enabled=False,
+        ) is not None
+        assert await webhook_store.advance_telegram_polling_offset(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            poller_id="poller-live-b", expected_revision=6,
+            offset=760, lease_seconds=90,
+        ) is False
+        assert await webhook_store.release_telegram_polling_lease(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+            poller_id="poller-live-b",
+        ) is True
+        assert await webhook_store.inspect_telegram_polling_lease(
+            tenant_id=str(tenant_a), connection_id=rollover_connection,
+        ) is None
+        with pytest.raises(PermissionError, match="exact enabled connection"):
+            await webhook_store.release_telegram_webhook_transport(
+                tenant_id=str(tenant_a), connection_id=rollover_connection,
+                expected_revision=7,
+            )
 
         # KWA-01C2: real SQL proves a signed Meta customer timestamp,
         # a closed 24h window, a later customer reset, immutable evidence,

@@ -904,6 +904,135 @@ async def unlink_telegram_bot(
         raise HTTPException(503, "Telegram bot unlink unverified") from None
 
 
+class TelegramPollingStartRequest(BaseModel):
+    """No URL, secret, provider selection or binding target enters from HTTP."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: StrictInt = Field(ge=1)
+
+
+class TelegramPollingStartResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    polling_started: Literal[True]
+    backlog_skipped: StrictBool
+    live_connected: Literal[False]
+
+
+class TelegramPollingStopResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    polling_stopped: Literal[True]
+    loop_was_running: StrictBool
+    lease_released: StrictBool
+    live_connected: Literal[False]
+
+
+@router.post(
+    "/operator/telegram/connections/{connection_id}/polling/start",
+    response_model=TelegramPollingStartResult,
+)
+async def start_telegram_polling(
+    connection_id: UUID,
+    payload: TelegramPollingStartRequest,
+    request: Request,
+    user: UserData = Depends(get_current_user),
+) -> TelegramPollingStartResult:
+    """Start the local-first long-polling ingress for one connection.
+
+    Mutually exclusive with the webhook transport; the durable global bot
+    lease makes the poller unique worldwide and a conflicting live lease is
+    a denial, never a takeover.
+    """
+    host, tenant_id, user_id = _host_and_actor(request, user)
+    try:
+        connection = await host.repository.get_connection(
+            tenant_id=tenant_id, connection_id=str(connection_id),
+        )
+        if (
+            connection is None
+            or connection.tenant_id != tenant_id
+            or connection.connection_id != str(connection_id)
+            or connection.installation_id != "telegram-bot"
+            or not connection.enabled
+            or connection.revision != payload.expected_revision
+        ):
+            raise PermissionError("Telegram polling connection unavailable")
+        session_id = str(uuid4())
+        plan = await host.activation.issue_action_plan(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id=connection.installation_id,
+            action="channel.polling.start",
+        )
+        result = await host.start_telegram_polling(
+            tenant_id=tenant_id, connection_id=str(connection_id),
+            user_id=user_id, session_id=session_id,
+            authorized_plan=plan, expected_revision=payload.expected_revision,
+        )
+    except PermissionError:
+        raise HTTPException(403, "Telegram polling start denied") from None
+    except Exception as exc:
+        logger.error(
+            "channel.telegram.polling_start_unavailable",
+            extra={"error_type": type(exc).__name__},
+        )
+        raise HTTPException(503, "Telegram polling start unavailable") from None
+    try:
+        return TelegramPollingStartResult.model_validate(result)
+    except ValidationError:
+        logger.error("channel.telegram.polling_start_result_invalid")
+        raise HTTPException(503, "Telegram polling start unverified") from None
+
+
+@router.post(
+    "/operator/telegram/connections/{connection_id}/polling/stop",
+    response_model=TelegramPollingStopResult,
+)
+async def stop_telegram_polling(
+    connection_id: UUID,
+    request: Request,
+    user: UserData = Depends(get_current_user),
+) -> TelegramPollingStopResult:
+    """Stop this host's polling loop and release its own durable lease."""
+    host, tenant_id, user_id = _host_and_actor(request, user)
+    try:
+        connection = await host.repository.get_connection(
+            tenant_id=tenant_id, connection_id=str(connection_id),
+        )
+        if (
+            connection is None
+            or connection.tenant_id != tenant_id
+            or connection.connection_id != str(connection_id)
+            or connection.installation_id != "telegram-bot"
+        ):
+            raise PermissionError("Telegram polling connection unavailable")
+        session_id = str(uuid4())
+        plan = await host.activation.issue_action_plan(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id=connection.installation_id,
+            action="channel.polling.stop",
+        )
+        result = await host.stop_telegram_polling(
+            tenant_id=tenant_id, connection_id=str(connection_id),
+            user_id=user_id, session_id=session_id,
+            authorized_plan=plan,
+        )
+    except PermissionError:
+        raise HTTPException(403, "Telegram polling stop denied") from None
+    except Exception as exc:
+        logger.error(
+            "channel.telegram.polling_stop_unavailable",
+            extra={"error_type": type(exc).__name__},
+        )
+        raise HTTPException(503, "Telegram polling stop unavailable") from None
+    try:
+        return TelegramPollingStopResult.model_validate(result)
+    except ValidationError:
+        logger.error("channel.telegram.polling_stop_result_invalid")
+        raise HTTPException(503, "Telegram polling stop unverified") from None
+
+
 class TelegramInboxRecoveryRequest(BaseModel):
     """Only a strict revision and bounded batch are accepted from HTTP."""
 

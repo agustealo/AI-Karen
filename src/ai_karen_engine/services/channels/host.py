@@ -74,6 +74,12 @@ class ChannelHostServices:
         self._resolvers: dict[str, ChannelVaultSecretResolver] = {}
         self._initialized = False
         self._closed = False
+        # Local-first polling: one process-local loop per leased connection,
+        # fenced by the durable lease, the activation revision and the
+        # enabled bit. The poller id is an opaque instance label, never a
+        # credential.
+        self._poller_id = f"poller-{uuid4().hex}"
+        self._polling_tasks: dict[tuple[str, str], "asyncio.Task[None]"] = {}
 
     async def initialize(self) -> None:
         """Bind only configured, catalog-verified adapters; no tenant activation."""
@@ -940,6 +946,292 @@ class ChannelHostServices:
             ),
             "live_connected": False,
         }
+
+    _POLLING_LEASE_SECONDS = 90
+    _POLL_IDLE_SECONDS = 0.5
+    _POLL_BACKOFF_SECONDS = 2.0
+    _POLL_MAX_BACKOFF_SECONDS = 30.0
+
+    async def start_telegram_polling(
+        self, *, tenant_id: str, connection_id: str, user_id: str,
+        session_id: str, authorized_plan: AuthorizedExecutionPlan,
+        expected_revision: int,
+    ) -> dict[str, bool]:
+        """Start the local-first long-polling ingress for one connection.
+
+        This is the polling sibling of webhook registration and the only way
+        polled updates enter the durable inbox. It is mutually exclusive with
+        the webhook transport by construction: a verified registration claim
+        must first be revoked (with the provider webhook deletion confirmed,
+        not merely attempted) and the lease SQL refuses to coexist with one.
+        The live bot identity is verified against the durable global owner
+        before any lease is taken. A conflicting live lease anywhere in the
+        world is a stop signal, never a steal instruction.
+        """
+        if (
+            not self._initialized or self._closed or self.activation is None
+            or self.ingress is None
+        ):
+            raise PermissionError("Telegram polling host is unavailable")
+        if (
+            not self.settings.telegram_polling_enabled
+            or type(expected_revision) is not int or expected_revision < 1
+        ):
+            raise PermissionError("Telegram polling is not enabled on this host")
+        connection = await self.repository.get_enabled_connection(
+            tenant_id=tenant_id, connection_id=connection_id,
+        )
+        if (
+            connection is None or connection.tenant_id != tenant_id
+            or connection.connection_id != connection_id
+            or connection.installation_id != "telegram-bot"
+            or connection.revision != expected_revision
+        ):
+            raise PermissionError("Telegram polling connection unavailable")
+        await self.activation._authorize(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id=connection.installation_id,
+            action="channel.polling.start", plan=authorized_plan,
+        )
+        adapter = self._installed.get("telegram-bot")
+        if (
+            adapter is None
+            or self.kernel.get_channel_activation_manifest("telegram-bot") is None
+            or not self.kernel.is_canonical_channel_adapter("telegram-bot", adapter)
+            or not callable(getattr(adapter, "poll_updates", None))
+            or not callable(getattr(adapter, "identify_bot", None))
+            or not callable(getattr(adapter, "delete_webhook", None))
+        ):
+            raise PermissionError("Telegram polling adapter unavailable")
+        resolver = self._resolvers.get("telegram-bot")
+        if resolver is None:
+            raise PermissionError("Telegram polling adapter unavailable")
+        # One coherent Vault generation proves the live token still owns the
+        # globally recorded bot before any lease or provider mutation.
+        snapshot = await resolver.resolve_snapshot(
+            tenant_id=tenant_id,
+            credential_handle=connection.credential_handle,
+        )
+        credential_bundle = dict(snapshot.secrets)
+        if (
+            not isinstance(snapshot.version, str) or not snapshot.version
+            or not credential_bundle
+        ):
+            raise PermissionError("Telegram credential generation unavailable")
+        live_bot_id = await adapter.identify_bot(
+            connection=connection, credential_bundle=credential_bundle,
+        )
+        durable_owner = await self.repository.inspect_durable_telegram_bot_owner(
+            tenant_id=tenant_id, connection_id=connection_id,
+        )
+        if durable_owner is not None and durable_owner != live_bot_id:
+            raise PermissionError(
+                "Live Telegram bot identity does not match the durable "
+                "owner; unlink and re-enroll"
+            )
+        # Webhook -> polling transition: the remote webhook deletion must be
+        # confirmed before the durable claim is released. A failed deletion
+        # keeps the webhook transport authoritative and stops the switch.
+        claim = await self.repository.inspect_telegram_webhook_claim(
+            tenant_id=tenant_id, connection_id=connection_id,
+            expected_revision=expected_revision,
+            credential_snapshot_version=snapshot.version,
+        )
+        if isinstance(claim, dict) and claim.get("state") == "verified":
+            deleted = await adapter.delete_webhook(
+                connection=connection, credential_bundle=credential_bundle,
+            )
+            if deleted is not True:
+                raise PermissionError(
+                    "Telegram webhook transport could not be revoked for "
+                    "the polling switch"
+                )
+            await self.repository.release_telegram_webhook_transport(
+                tenant_id=tenant_id, connection_id=connection_id,
+                expected_revision=expected_revision,
+            )
+        if (tenant_id, connection_id) in self._polling_tasks:
+            raise PermissionError("Telegram polling is already running")
+        leased = await self.repository.acquire_telegram_polling_lease(
+            tenant_id=tenant_id, connection_id=connection_id,
+            expected_revision=expected_revision,
+            provider_bot_id=live_bot_id, poller_id=self._poller_id,
+            lease_seconds=self._POLLING_LEASE_SECONDS,
+        )
+        if leased is None:
+            raise PermissionError(
+                "Telegram polling lease is held by another poller"
+            )
+        loop = asyncio.create_task(self._telegram_polling_loop(
+            tenant_id=tenant_id, connection_id=connection_id,
+            connection=connection, adapter=adapter,
+            resume_offset=leased["resume_offset"],
+            backlog_skipped=leased["fresh"],
+        ))
+        self._polling_tasks[(tenant_id, connection_id)] = loop
+        logger.info(
+            "channel.telegram.polling_started",
+            extra={
+                "tenant_id": tenant_id, "connection_id": connection_id,
+                "revision": expected_revision, "user_id": user_id,
+                "policy_decision_id": authorized_plan.policy_decision_id,
+                "backlog_skipped": leased["fresh"],
+            },
+        )
+        return {
+            "polling_started": True, "backlog_skipped": leased["fresh"],
+            "live_connected": False,
+        }
+
+    async def stop_telegram_polling(
+        self, *, tenant_id: str, connection_id: str, user_id: str,
+        session_id: str, authorized_plan: AuthorizedExecutionPlan,
+    ) -> dict[str, bool]:
+        """Stop this host's polling loop and release its own durable lease.
+
+        A lease that no longer belongs to this poller instance (for example
+        after a process restart) can never be released here; it expires by
+        TTL and is reported honestly.
+        """
+        if not self._initialized or self._closed or self.activation is None:
+            raise PermissionError("Telegram polling host is unavailable")
+        connection = await self.repository.get_connection(
+            tenant_id=tenant_id, connection_id=connection_id,
+        )
+        if (
+            connection is None or connection.tenant_id != tenant_id
+            or connection.connection_id != connection_id
+            or connection.installation_id != "telegram-bot"
+        ):
+            raise PermissionError("Telegram polling connection unavailable")
+        await self.activation._authorize(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id=connection.installation_id,
+            action="channel.polling.stop", plan=authorized_plan,
+        )
+        loop = self._polling_tasks.pop((tenant_id, connection_id), None)
+        loop_was_running = loop is not None and not loop.done()
+        if loop is not None:
+            loop.cancel()
+            try:
+                await loop
+            except asyncio.CancelledError:
+                pass
+        # The loop's finally-block releases its own lease; a release here is
+        # the explicit governed path for a loop that already exited.
+        lease_released = await self.repository.release_telegram_polling_lease(
+            tenant_id=tenant_id, connection_id=connection_id,
+            poller_id=self._poller_id,
+        )
+        logger.info(
+            "channel.telegram.polling_stopped",
+            extra={
+                "tenant_id": tenant_id, "connection_id": connection_id,
+                "user_id": user_id,
+                "policy_decision_id": authorized_plan.policy_decision_id,
+                "loop_was_running": loop_was_running,
+                "lease_released": lease_released,
+            },
+        )
+        return {
+            "polling_stopped": True,
+            "loop_was_running": loop_was_running,
+            "lease_released": lease_released,
+            "live_connected": False,
+        }
+
+    async def _telegram_polling_loop(
+        self, *, tenant_id: str, connection_id: str,
+        connection: object, adapter: object,
+        resume_offset: int, backlog_skipped: bool,
+    ) -> None:
+        """Leased fetch-admit-advance cycle; any fence loss stops it.
+
+        The offset advances only through the safely processed prefix of the
+        durable inbox. Deterministic non-storable updates are skipped with a
+        redacted log; a nondeterministic admission failure stops the prefix
+        before that update so the provider redelivers it. A provider 409, an
+        activation fence loss or a lost lease stops the loop without ever
+        retrying into a conflict.
+        """
+        key = (tenant_id, connection_id)
+        offset = int(resume_offset)
+        backoff = self._POLL_BACKOFF_SECONDS
+        try:
+            while True:
+                await asyncio.sleep(self._POLL_IDLE_SECONDS)
+                try:
+                    updates = await adapter.poll_updates(
+                        connection=connection, offset=offset,
+                        long_poll_seconds=(
+                            self.settings.telegram_polling_long_poll_seconds
+                        ),
+                    )
+                except PermissionError:
+                    # Provider conflict (409) or a lost activation fence:
+                    # stop immediately, never steal, never retry into it.
+                    logger.warning(
+                        "channel.telegram.polling_fence_stopped",
+                        extra={"tenant_id": tenant_id,
+                               "connection_id": connection_id},
+                    )
+                    return
+                except Exception:
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, self._POLL_MAX_BACKOFF_SECONDS)
+                    continue
+                backoff = self._POLL_BACKOFF_SECONDS
+                if updates:
+                    try:
+                        assert self.ingress is not None
+                        outcomes = await self.ingress.route_polled_updates(
+                            tenant_id=tenant_id, connection_id=connection_id,
+                            adapter=adapter, updates=updates,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "channel.telegram.polling_ingress_stopped",
+                            extra={"tenant_id": tenant_id,
+                                   "connection_id": connection_id,
+                                   "error_type": type(exc).__name__},
+                        )
+                        return
+                    for update_id, outcome in outcomes:
+                        if outcome == "denied":
+                            break
+                        offset = update_id + 1
+                # Every completed cycle doubles as the lease heartbeat, so a
+                # quiet bot never loses its lease by idling.
+                advanced = await self.repository.advance_telegram_polling_offset(
+                    tenant_id=tenant_id, connection_id=connection_id,
+                    poller_id=self._poller_id,
+                    expected_revision=connection.revision,
+                    offset=offset,
+                    lease_seconds=self._POLLING_LEASE_SECONDS,
+                )
+                if not advanced:
+                    logger.warning(
+                        "channel.telegram.polling_lease_lost",
+                        extra={"tenant_id": tenant_id,
+                               "connection_id": connection_id},
+                    )
+                    return
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._polling_tasks.pop(key, None)
+            try:
+                await self.repository.release_telegram_polling_lease(
+                    tenant_id=tenant_id, connection_id=connection_id,
+                    poller_id=self._poller_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "channel.telegram.polling_release_uncertain",
+                    extra={"tenant_id": tenant_id,
+                           "connection_id": connection_id,
+                           "error_type": type(exc).__name__},
+                )
 
     async def inspect_telegram_registration_evidence(
         self, *, tenant_id: str, connection_id: str, user_id: str,
@@ -1984,6 +2276,22 @@ class ChannelHostServices:
         self.linking = None
         worker = self.worker
         self.worker = None
+        # Polling loops stop first: each loop releases its own durable lease
+        # in its finally-block before the adapters go away.
+        loops = list(self._polling_tasks.values())
+        self._polling_tasks.clear()
+        for loop in loops:
+            loop.cancel()
+        for loop in loops:
+            try:
+                await loop
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning(
+                    "channel.host.polling_loop_shutdown_failed",
+                    extra={"error_type": type(exc).__name__},
+                )
         # A failed or cancelled worker join must not skip shutting down the
         # remaining adapters, HTTP client, Vault and PluginKernel. Preserve
         # the original shutdown failure and report it only after teardown.
