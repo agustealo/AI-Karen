@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
+import { MODE_CONFIG } from '../src/plugin_repo/intelligent-search/configs/modeConfig';
 import { useSearchPayload } from '../src/plugin_repo/intelligent-search/hooks/useSearchPayload';
 
 describe('Intelligent Search canonical search option payload', () => {
   const { buildPayload } = useSearchPayload();
+
+  it('labels general mode General Search without changing its execution ID', () => {
+    expect(MODE_CONFIG.general.label).toBe('General Search');
+    expect(MODE_CONFIG.general.visibleControls).toContain('crawlOptions');
+    expect(buildPayload('general', 'research', {}).mode).toBe('general');
+  });
 
   it('normalizes browser controls to backend strategy keys and arrays', () => {
     const payload = buildPayload('news', 'release updates', {
