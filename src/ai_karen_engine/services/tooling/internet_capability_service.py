@@ -103,6 +103,8 @@ class InternetSearchRequest:
     depth: Optional[int] = None
     freshness_bias: Optional[float] = None
     query_strategy: Optional[str] = None
+    max_subqueries: Optional[int] = None
+    docs_query_terms: Tuple[str, ...] = ()
     prefer_recent: Optional[bool] = None
     prefer_official_sources: Optional[bool] = None
     allow_forum_results: Optional[bool] = None
@@ -157,6 +159,29 @@ class InternetSearchRequest:
         domain_policy = nested_policy("domain_policy")
         time_policy = nested_policy("time_policy")
         crawl_policy = nested_policy("crawl")
+        research_plan = nested_policy("research_plan")
+        docs_hints = nested_policy("docs_hints")
+        raw_subqueries = safe_payload.get("max_subqueries", research_plan.get("max_subqueries"))
+        if raw_subqueries is not None and (
+            isinstance(raw_subqueries, bool) or not isinstance(raw_subqueries, int)
+            or not 1 <= raw_subqueries <= 5
+        ):
+            raise ValueError("max_subqueries must be an integer between 1 and 5.")
+
+        # Product/version/document types are explicit retrieval hints, not
+        # domain restrictions, identity claims, or authorization.
+        raw_doc_types = docs_hints.get("target_doc_types") or []
+        if not isinstance(raw_doc_types, (list, tuple)):
+            raise ValueError("Documentation type hints must be a list.")
+        doc_terms: List[str] = []
+        for hint in (docs_hints.get("product"), docs_hints.get("version"), *raw_doc_types[:5]):
+            if hint is None:
+                continue
+            if not isinstance(hint, str) or len(hint) > 160:
+                raise ValueError("Documentation query hints must be bounded strings.")
+            normalized_hint = " ".join(hint.split())
+            if normalized_hint and normalized_hint not in doc_terms:
+                doc_terms.append(normalized_hint)
         crawl_enabled = bool(crawl_policy.get("enabled", safe_payload.get("crawl_enabled", False)))
         raw_pages = crawl_policy.get("max_pages", safe_payload.get("crawl_max_pages"))
         raw_depth = crawl_policy.get("max_depth", safe_payload.get("crawl_max_depth"))
@@ -198,6 +223,8 @@ class InternetSearchRequest:
             depth=safe_payload.get("depth"),
             freshness_bias=safe_payload.get("freshness_bias"),
             query_strategy=safe_payload.get("query_strategy"),
+            max_subqueries=raw_subqueries,
+            docs_query_terms=tuple(doc_terms),
             prefer_recent=policy_option("prefer_recent", search_profile),
             prefer_official_sources=policy_option("prefer_official_sources", search_profile),
             allow_forum_results=policy_option("allow_forum_results", search_profile),
@@ -359,7 +386,7 @@ class InternetCapabilityService:
 
         mode = self._resolve_mode(request)
         strategy = self._resolve_strategy(mode, request)
-        expanded_queries = self._generate_queries(request.query)
+        expanded_queries = self._plan_discovery_queries(request, mode)
 
         degraded = False
         warnings: List[str] = []
@@ -532,6 +559,9 @@ class InternetCapabilityService:
             else:
                 if mode == "structured_extract" and crawl_results:
                     crawl_results = await self._apply_extraction(crawl_results, request)
+                    if not any(page.get("extracted_content") for page in crawl_results):
+                        degraded = True
+                        warnings.append("No structured fields were extracted. Use a matching schema or selectors; model-based extraction requires a separately authorized runtime path.")
 
             processed_chunks = self.processor.process(crawl_results, request.query)
             await self._persist_article_documents(crawl_results, execution_context)
@@ -673,7 +703,8 @@ class InternetCapabilityService:
         all_urls: List[str] = []
         providers = provider_sink if provider_sink is not None else []
 
-        for search_query in list(queries)[: self.max_expanded_queries]:
+        query_limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
+        for search_query in list(queries)[:query_limit]:
             try:
                 async with client as active_client:
                     response = await active_client.search(
@@ -798,7 +829,8 @@ class InternetCapabilityService:
         attempts = 0
         extraction_strategy = (
             self.crawler._build_extraction_strategy(request.extraction)
-            if request.extraction and hasattr(self.crawler, "_build_extraction_strategy")
+            if request.extraction and request.extraction.get("type") in {"css", "xpath"}
+            and hasattr(self.crawler, "_build_extraction_strategy")
             else None
         )
 
@@ -1129,6 +1161,21 @@ class InternetCapabilityService:
         strategy["max_urls"] = max(1, min(int(strategy["max_urls"]), 25))
         return strategy
 
+    def _plan_discovery_queries(self, request: InternetSearchRequest, mode: str) -> List[str]:
+        """Apply user-selected hints and caps before the existing discovery path.
+
+        Preserve the original question in the response. The configured host
+        cap remains authoritative even if a mode requests more subqueries.
+        This is deterministic query planning, not a claim of model reasoning.
+        """
+        query = request.query
+        if mode == "docs":
+            for term in request.docs_query_terms:
+                if term.casefold() not in query.casefold():
+                    query = f"{query} {term}"
+        limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
+        return self._generate_queries(query)[:limit]
+
     def _generate_queries(self, query: str) -> List[str]:
         generated = self.planner.generate_queries(query) or [query]
         normalized = []
@@ -1259,9 +1306,6 @@ class InternetCapabilityService:
             return crawl_results
 
         extraction = dict(request.extraction or {})
-        preference = extraction.get("preference", "schema_first")
-        allow_llm_fallback = extraction.get("allow_llm_fallback", False)
-
         extraction_type = extraction.get("type")
         schema = extraction.get("schema")
         instruction = extraction.get("instruction")
@@ -1273,36 +1317,30 @@ class InternetCapabilityService:
             markdown = result.get("markdown") or ""
             text = result.get("text") or ""
 
-            extracted = None
-
-            if preference == "schema_first":
-                if schema:
-                    extracted = self._extract_schema(markdown, text, html, schema)
-                if not extracted and target_selectors:
-                    extracted = self._extract_css(html, target_selectors)
-                if not extracted and extraction_type == "xpath":
+            # Crawling is data acquisition, not an inference authorization.
+            # Preserve deterministic native extraction if it actually ran.
+            extracted = result.get("extracted_content")
+            if extraction_type == "llm":
+                extracted = None
+            elif not extracted:
+                if extraction_type == "xpath":
                     extracted = self._extract_xpath(html, target_selectors)
-                if not extracted and instruction:
-                    extracted = self._extract_instruction(text, instruction)
-            else:
-                if target_selectors:
+                elif extraction_type == "css":
                     extracted = self._extract_css(html, target_selectors)
-                if not extracted and schema:
+                elif schema:
                     extracted = self._extract_schema(markdown, text, html, schema)
-                if not extracted and instruction:
+                elif target_selectors:
+                    extracted = self._extract_css(html, target_selectors)
+                elif instruction:
                     extracted = self._extract_instruction(text, instruction)
-
-            if not extracted and allow_llm_fallback and instruction:
-                extracted = await self._extract_llm_fallback(
-                    text=text[:4000],
-                    schema=schema,
-                    instruction=instruction,
-                )
 
             if extracted:
                 result = dict(result)
                 result["extracted_content"] = extracted
                 result["extraction_type"] = "structured"
+            elif extraction_type == "llm":
+                result = dict(result)
+                result.pop("extracted_content", None)
 
             extracted_results.append(result)
 
@@ -1444,42 +1482,9 @@ class InternetCapabilityService:
         schema: Any,
         instruction: str,
     ) -> Optional[Dict[str, Any]]:
-        if not text or not instruction:
-            return None
-
-        try:
-            from ai_karen_engine.core.runtime.prompt.prompt_assembler import PromptRegistry
-            from ai_karen_engine.core.runtime.contracts import GenerationRequest
-
-            prompt_registry = PromptRegistry()
-            contract = prompt_registry.get_contract("karen.web.structured_extract@v1")
-            if contract is None:
-                return None
-
-            request = GenerationRequest(
-                prompt=contract.render(
-                    source_content=text[:4000],
-                    schema=schema,
-                    instruction=instruction,
-                ),
-                model="openai/gpt-4o-mini",
-                max_tokens=1024,
-                temperature=0.0,
-            )
-
-            from ai_karen_engine.services.model_runtime import get_model_runtime
-            runtime = get_model_runtime()
-            response = await runtime.generate(request)
-
-            content = getattr(response, "content", "") or ""
-            import json
-            try:
-                return json.loads(content)
-            except json.JSONDecodeError:
-                return {"raw": content}
-        except Exception as exc:
-            logger.warning("LLM extraction fallback failed: %s", exc)
-            return None
+        """Compatibility fence: acquisition cannot authorize model execution."""
+        logger.info("Structured model extraction requires the governed ChatRuntime.")
+        return None
 
     def _normalize_crawl_results(
         self,
