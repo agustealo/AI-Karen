@@ -20,6 +20,15 @@ if TYPE_CHECKING:
 
 from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+from ai_karen_engine.core.runtime.conversation_organization import (
+    OrganizationCandidate,
+    RelatedConversationItem,
+    SuggestedConversationGroup,
+    build_suggested_conversation_groups,
+    find_related_conversations,
+    normalize_collection_description,
+    normalize_collection_name,
+)
 from ai_karen_engine.core.runtime.conversation_recall import (
     RECALL_SUMMARY_SCHEMA_VERSION,
     build_conversation_recall_summary,
@@ -42,8 +51,10 @@ from ai_karen_engine.services.database.repositories import (
 )
 from ai_karen_engine.services.database.repositories.conversation_repository import (
     COMPLETED_ATTACHMENT_RECEIPT_KEY,
+    ConversationCollection,
     ConversationHybridSearchPage,
     ConversationHybridSearchQuery,
+    ConversationOrganizationCandidate,
     ConversationTextSearchPage,
     ConversationTextSearchQuery,
     build_completed_attachment_receipt,
@@ -437,6 +448,7 @@ class ConversationRuntimeGateway:
         message_limit: int = 100,
         before_updated_at: Optional[datetime] = None,
         before_conversation_id: Optional[str] = None,
+        collection_id: Optional[str] = None,
     ) -> tuple[ConversationSnapshot, ...]:
         self._require_scope_identity(context)
         if (before_updated_at is None) != (before_conversation_id is None):
@@ -452,16 +464,25 @@ class ConversationRuntimeGateway:
                 else before_updated_at
             )
             normalized_before_id = str(uuid.UUID(str(before_conversation_id)))
+        normalized_collection_id: Optional[str] = None
+        if collection_id is not None:
+            try:
+                normalized_collection_id = str(uuid.UUID(str(collection_id)))
+            except (ValueError, TypeError, AttributeError):
+                raise ValueError("invalid_collection_id") from None
+        query_kwargs: Dict[str, Any] = {
+            "tenant_id": context.tenant_id,
+            "user_id": context.user_id,
+            "is_active": True if active_only else None,
+            "limit": max(1, int(limit)),
+            "offset": 0 if normalized_before_at is not None else max(0, int(offset)),
+            "before_updated_at": normalized_before_at,
+            "before_conversation_id": normalized_before_id,
+        }
+        if normalized_collection_id is not None:
+            query_kwargs["collection_id"] = normalized_collection_id
         result = await self._repository.list_conversations(
-            ConversationQuery(
-                tenant_id=context.tenant_id,
-                user_id=context.user_id,
-                is_active=True if active_only else None,
-                limit=max(1, int(limit)),
-                offset=0 if normalized_before_at is not None else max(0, int(offset)),
-                before_updated_at=normalized_before_at,
-                before_conversation_id=normalized_before_id,
-            )
+            ConversationQuery(**query_kwargs)
         )
         if not result.success:
             raise RuntimeError(_safe_repository_reason(result.error, "conversation_list_failed"))
@@ -618,14 +639,21 @@ class ConversationRuntimeGateway:
         context: ChatExecutionContext,
         *,
         active_only: bool,
+        collection_id: Optional[str] = None,
     ) -> int:
         self._require_scope_identity(context)
+        query_kwargs: Dict[str, Any] = {
+            "tenant_id": context.tenant_id,
+            "user_id": context.user_id,
+            "is_active": True if active_only else None,
+        }
+        if collection_id is not None:
+            try:
+                query_kwargs["collection_id"] = str(uuid.UUID(str(collection_id)))
+            except (ValueError, TypeError, AttributeError):
+                raise ValueError("invalid_collection_id") from None
         result = await self._repository.count_conversations(
-            ConversationQuery(
-                tenant_id=context.tenant_id,
-                user_id=context.user_id,
-                is_active=True if active_only else None,
-            )
+            ConversationQuery(**query_kwargs)
         )
         if not result.success:
             raise RuntimeError(_safe_repository_reason(result.error, "conversation_count_failed"))
@@ -828,11 +856,311 @@ class ConversationRuntimeGateway:
         except Exception:
             draft_info = None
 
-        return build_conversation_recall_summary(
+        brief = build_conversation_recall_summary(
             snapshot.conversation,
             snapshot.messages,
             draft_info=draft_info,
             expected_persona_scope_id=None,
+        )
+        related_payload: list[Dict[str, Any]] = []
+        try:
+            related_items = await self.get_related_conversations(
+                context,
+                limit=5,
+                target_conversation=snapshot.conversation,
+                target_messages=snapshot.messages,
+            )
+            related_payload = [
+                {
+                    "conversation_id": item.conversation_id,
+                    "title": item.title,
+                    "updated_at": item.updated_at.isoformat(),
+                    "is_active": item.is_active,
+                    "authority": item.authority,
+                    "persisted": item.persisted,
+                    "relationship_kind": item.relationship_kind,
+                    "score": item.score,
+                    "reasons": list(item.reasons),
+                    "shared_terms": list(item.shared_terms),
+                    "collection_names": list(item.collection_names),
+                }
+                for item in related_items
+            ]
+        except Exception:
+            related_payload = []
+        brief["related_conversations"] = related_payload
+        return brief
+
+    @staticmethod
+    def _raise_collection_error(error: Optional[str]) -> None:
+        if error == "private_persona_collection_denied":
+            raise PermissionError("conversation_persona_scope_mismatch")
+        if error in {"collection_not_found", "conversation_not_found", "collection_name_conflict"}:
+            raise RuntimeError(error)
+        if error in {
+            "invalid_collection_name",
+            "invalid_collection_description",
+            "invalid_collection_members",
+            "invalid_collection_id",
+            "invalid_conversation_collection_id",
+            "invalid_conversation_collection_scope",
+            "invalid_conversation_collection_limit",
+        }:
+            raise ValueError(error)
+        raise RuntimeError("conversation_collections_storage_unavailable")
+
+    @staticmethod
+    def _to_org_candidate(raw: ConversationOrganizationCandidate) -> OrganizationCandidate:
+        return OrganizationCandidate(
+            conversation_id=str(raw.conversation_id),
+            title=str(raw.title or ""),
+            summary=raw.summary,
+            tags=tuple(raw.tags or ()),
+            is_active=bool(raw.is_active),
+            updated_at=raw.updated_at,
+            sample_user_texts=tuple(raw.sample_user_texts or ()),
+        )
+
+    async def list_owned_collections(
+        self,
+        context: ChatExecutionContext,
+        *,
+        include_archived_members: bool = True,
+    ) -> tuple[ConversationCollection, ...]:
+        self._require_scope_identity(context)
+        result = await self._repository.list_collections(
+            context.tenant_id,
+            context.user_id,
+            include_archived_members=include_archived_members,
+        )
+        if not result.success:
+            self._raise_collection_error(result.error)
+        return tuple(result.data or ())
+
+    async def create_owned_collection(
+        self,
+        context: ChatExecutionContext,
+        *,
+        name: str,
+        description: Optional[str] = None,
+        conversation_ids: Sequence[str] = (),
+    ) -> ConversationCollection:
+        self._require_scope_identity(context)
+        clean_name = normalize_collection_name(name)
+        clean_desc = normalize_collection_description(description)
+        normalized_cids: list[str] = []
+        for raw_cid in conversation_ids:
+            try:
+                normalized_cids.append(str(uuid.UUID(str(raw_cid))))
+            except (ValueError, TypeError, AttributeError):
+                raise ValueError("invalid_collection_members") from None
+        result = await self._repository.create_collection(
+            tenant_id=context.tenant_id,
+            user_id=context.user_id,
+            name=clean_name,
+            description=clean_desc,
+            conversation_ids=normalized_cids,
+        )
+        if not result.success or result.data is None:
+            self._raise_collection_error(result.error)
+        return result.data
+
+    async def rename_owned_collection(
+        self,
+        context: ChatExecutionContext,
+        *,
+        collection_id: str,
+        name: str,
+        description: Optional[str] = None,
+        update_description: bool = False,
+    ) -> ConversationCollection:
+        self._require_scope_identity(context)
+        try:
+            col_uuid = str(uuid.UUID(str(collection_id)))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("invalid_collection_id") from None
+        clean_name = normalize_collection_name(name)
+        clean_desc = (
+            normalize_collection_description(description) if update_description else None
+        )
+        result = await self._repository.rename_collection(
+            col_uuid,
+            tenant_id=context.tenant_id,
+            user_id=context.user_id,
+            name=clean_name,
+            description=clean_desc,
+            update_description=update_description,
+        )
+        if not result.success:
+            self._raise_collection_error(result.error)
+        if result.data is None:
+            raise RuntimeError("collection_not_found")
+        return result.data
+
+    async def delete_owned_collection(
+        self,
+        context: ChatExecutionContext,
+        *,
+        collection_id: str,
+    ) -> bool:
+        self._require_scope_identity(context)
+        try:
+            col_uuid = str(uuid.UUID(str(collection_id)))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("invalid_collection_id") from None
+        result = await self._repository.delete_collection(
+            col_uuid,
+            tenant_id=context.tenant_id,
+            user_id=context.user_id,
+        )
+        if not result.success:
+            self._raise_collection_error(result.error)
+        if result.data is not True:
+            raise RuntimeError("collection_not_found")
+        return True
+
+    async def add_conversation_to_collection(
+        self,
+        context: ChatExecutionContext,
+        *,
+        collection_id: str,
+        conversation_id: str,
+    ) -> bool:
+        self._require_scope_identity(context)
+        try:
+            col_uuid = str(uuid.UUID(str(collection_id)))
+            conv_uuid = str(uuid.UUID(str(conversation_id)))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("invalid_collection_id") from None
+        result = await self._repository.add_collection_member(
+            col_uuid,
+            conv_uuid,
+            tenant_id=context.tenant_id,
+            user_id=context.user_id,
+        )
+        if not result.success:
+            self._raise_collection_error(result.error)
+        return bool(result.data)
+
+    async def remove_conversation_from_collection(
+        self,
+        context: ChatExecutionContext,
+        *,
+        collection_id: str,
+        conversation_id: str,
+    ) -> bool:
+        self._require_scope_identity(context)
+        try:
+            col_uuid = str(uuid.UUID(str(collection_id)))
+            conv_uuid = str(uuid.UUID(str(conversation_id)))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("invalid_collection_id") from None
+        result = await self._repository.remove_collection_member(
+            col_uuid,
+            conv_uuid,
+            tenant_id=context.tenant_id,
+            user_id=context.user_id,
+        )
+        if not result.success:
+            self._raise_collection_error(result.error)
+        return bool(result.data)
+
+    async def list_suggested_groups(
+        self,
+        context: ChatExecutionContext,
+        *,
+        include_archived: bool = False,
+        max_groups: int = 8,
+    ) -> tuple[SuggestedConversationGroup, ...]:
+        self._require_scope_identity(context)
+        res = await self._repository.list_organization_candidates(
+            context.tenant_id,
+            context.user_id,
+            include_archived=include_archived,
+            limit=120,
+        )
+        if not res.success:
+            self._raise_collection_error(res.error)
+        candidates = tuple(self._to_org_candidate(row) for row in (res.data or ()))
+        return build_suggested_conversation_groups(candidates, max_groups=max_groups)
+
+    async def get_related_conversations(
+        self,
+        context: ChatExecutionContext,
+        *,
+        include_archived: bool = False,
+        limit: int = 5,
+        target_conversation: Optional[Conversation] = None,
+        target_messages: Optional[Sequence[Message]] = None,
+    ) -> tuple[RelatedConversationItem, ...]:
+        target_conv = target_conversation or await self.require_owned_conversation(context)
+        if (target_conv.metadata or {}).get("persona_scope_id") is not None:
+            raise PermissionError("conversation_persona_scope_mismatch")
+
+        res = await self._repository.list_organization_candidates(
+            context.tenant_id,
+            context.user_id,
+            include_archived=include_archived,
+            limit=120,
+        )
+        if not res.success:
+            self._raise_collection_error(res.error)
+
+        org_candidates = [self._to_org_candidate(row) for row in (res.data or ())]
+        target_id = str(target_conv.id)
+        target_candidate = next(
+            (cand for cand in org_candidates if cand.conversation_id == target_id),
+            None,
+        )
+        if target_candidate is None:
+            sample_texts: tuple[str, ...] = ()
+            if target_messages:
+                sample_texts = tuple(
+                    str(m.content)[:240]
+                    for m in target_messages
+                    if str(getattr(m, "role", "")).lower() == "user"
+                    and str(getattr(m, "content", "")).strip()
+                )[:2]
+            else:
+                msg_res = await self._repository.get_messages(
+                    target_id, context.tenant_id, limit=10, offset=0,
+                )
+                if msg_res.success and msg_res.data:
+                    sample_texts = tuple(
+                        str(m.content)[:240]
+                        for m in msg_res.data
+                        if str(getattr(m, "role", "")).lower() == "user"
+                        and str(getattr(m, "content", "")).strip()
+                    )[:2]
+            target_candidate = OrganizationCandidate(
+                conversation_id=target_id,
+                title=str(target_conv.title or ""),
+                summary=target_conv.summary,
+                tags=tuple(target_conv.tags or ()),
+                is_active=bool(target_conv.is_active),
+                updated_at=target_conv.updated_at,
+                sample_user_texts=sample_texts,
+            )
+
+        saved_by_conv: Dict[str, list[str]] = {}
+        try:
+            col_res = await self._repository.list_collections(
+                context.tenant_id,
+                context.user_id,
+                include_archived_members=include_archived,
+            )
+            if col_res.success and col_res.data:
+                for col in col_res.data:
+                    for member_id in col.conversation_ids:
+                        saved_by_conv.setdefault(str(member_id), []).append(col.name)
+        except Exception:
+            saved_by_conv = {}
+
+        return find_related_conversations(
+            target_candidate,
+            org_candidates,
+            saved_collections_by_conversation=saved_by_conv,
+            limit=limit,
         )
 
     async def refresh_conversation_summary(

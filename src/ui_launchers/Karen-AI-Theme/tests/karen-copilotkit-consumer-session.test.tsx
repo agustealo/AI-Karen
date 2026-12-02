@@ -3,10 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
-  currentSession: null as null | { id: string; title: string },
+  currentSession: null as null | { id: string; title: string; isArchived?: boolean },
   workspaceRunId: null as string | null,
   strictInitialSession: false,
-  sessions: [] as Array<{ id: string; title: string; updatedAt?: Date; messageCount?: number }>,
+  sessions: [] as Array<{ id: string; title: string; updatedAt?: Date; messageCount?: number; isArchived?: boolean }>,
   totalSessionCount: 0,
   hasMoreSessions: false,
   isLoadingMoreSessions: false,
@@ -19,8 +19,12 @@ const state = vi.hoisted(() => ({
   loadMoreSessions: vi.fn(),
   get: vi.fn(),
   search: vi.fn(),
+  patch: vi.fn(),
+  put: vi.fn(),
+  del: vi.fn(),
   scopeCurrent: true,
   updateSessionTitle: vi.fn(),
+  archiveSession: vi.fn(),
   deleteSession: vi.fn(),
   deleteSessionWithOutcome: vi.fn(),
   mounts: [] as string[],
@@ -34,7 +38,7 @@ vi.mock("@/lib/useAuth", () => ({
   useAuth: () => ({ user: { tenant_id: "tenant-a", user_id: "user-a" }, isAuthenticated: true }),
 }));
 vi.mock("@/lib/api", () => ({
-  apiClient: { get: state.get, post: state.search },
+  apiClient: { get: state.get, post: state.search, patch: state.patch, put: state.put, delete: state.del },
   captureApiPrincipalScope: () => state.scopeCurrent ? { tenant_id: "tenant-a", user_id: "user-a", revision: 1 } : null,
   isCurrentApiPrincipalScope: () => state.scopeCurrent,
 }));
@@ -56,6 +60,7 @@ vi.mock("@/components/chat/SessionProvider", () => ({
     refreshSessions: state.refreshSessions,
     loadMoreSessions: state.loadMoreSessions,
     updateSessionTitle: state.updateSessionTitle,
+    archiveSession: state.archiveSession,
     deleteSession: state.deleteSession,
     deleteSessionWithOutcome: state.deleteSessionWithOutcome,
   }),
@@ -137,6 +142,10 @@ beforeEach(() => {
     summary_revision: { message_count: 0, last_message_id: null, transcript_digest: "0", is_current: false, stored_at: null },
   });
   state.search.mockReset().mockResolvedValue({ hits: [], has_more: false });
+  state.patch.mockReset().mockResolvedValue({});
+  state.put.mockReset().mockResolvedValue({ success: true });
+  state.del.mockReset().mockResolvedValue({ success: true });
+  state.archiveSession.mockReset().mockResolvedValue(true);
   state.scopeCurrent = true;
   state.updateSessionTitle.mockReset().mockResolvedValue(true);
   state.deleteSession.mockReset().mockResolvedValue(true);
@@ -808,5 +817,213 @@ describe("CopilotKit consumer session adapter", () => {
 
     fireEvent.click(archivedBtn);
     await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(ARCHIVED_ID, { canonicalOnly: true }));
+  });
+
+  it("lazy-loads collections and non-authoritative suggested groups, saves suggestions, and deletes safely", async () => {
+    const COL_ID = "33333333-3333-4333-8333-333333333333";
+    state.currentSession = { id: FIRST, title: "Stopwatch Chat Integration" };
+    state.sessions = [state.currentSession, { id: SECOND, title: "Stopwatch Plugin Mobile" }];
+
+    state.get.mockImplementation(async (endpoint: string) => {
+      if (endpoint === "/api/conversations/collections") {
+        return {
+          collections: [
+            {
+              collection_id: COL_ID,
+              name: "Stopwatch Work",
+              description: null,
+              conversation_ids: [FIRST],
+              conversation_count: 1,
+              created_at: "2026-12-01T12:00:00Z",
+              updated_at: "2026-12-01T12:00:00Z",
+            },
+          ],
+        };
+      }
+      if (endpoint.startsWith(`/api/conversations?collection_id=${COL_ID}`)) {
+        return {
+          conversations: [{ id: FIRST, title: "Stopwatch Chat Integration", is_active: true }],
+          total_count: 1,
+          has_more: false,
+        };
+      }
+      if (endpoint === "/api/conversations/organization/suggestions") {
+        return {
+          groups: [
+            {
+              suggestion_key: "topic:stopwatch-time-plugin",
+              suggested_name: "Stopwatch & Time Plugin",
+              group_kind: "topic",
+              authority: "suggested",
+              persisted: false,
+              reasons: ["Shared stopwatch / time plugin terms (2 conversations)"],
+              shared_terms: ["stopwatch", "plugin"],
+              members: [
+                { conversation_id: FIRST, title: "Stopwatch Chat Integration", updated_at: "2026-12-01T12:00:00Z", is_active: true },
+                { conversation_id: SECOND, title: "Stopwatch Plugin Mobile", updated_at: "2026-12-01T11:00:00Z", is_active: true },
+              ],
+            },
+          ],
+        };
+      }
+      return {};
+    });
+
+    state.search.mockResolvedValueOnce({
+      collection_id: COL_ID,
+      name: "Stopwatch & Time Plugin",
+      description: null,
+      conversation_ids: [FIRST, SECOND],
+      conversation_count: 2,
+      created_at: "2026-12-01T12:05:00Z",
+      updated_at: "2026-12-01T12:05:00Z",
+    });
+    state.patch.mockResolvedValueOnce({
+      collection_id: COL_ID,
+      name: "Renamed Stopwatch",
+      description: null,
+      conversation_ids: [FIRST],
+      conversation_count: 1,
+      created_at: "2026-12-01T12:00:00Z",
+      updated_at: "2026-12-01T12:06:00Z",
+    });
+
+    render(<KarenCopilotConsumerChat />);
+    // Zero collection or suggestion calls on boot!
+    expect(state.get).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Find conversations" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Suggested groups" }));
+
+    expect(await screen.findByText(/Suggested groups \(not saved\)/)).not.toBeNull();
+    expect(await screen.findByText("Stopwatch & Time Plugin")).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save as collection" }));
+    await waitFor(() =>
+      expect(state.search).toHaveBeenCalledWith(
+        "/api/conversations/collections",
+        { name: "Stopwatch & Time Plugin", conversation_ids: [FIRST, SECOND] },
+        {},
+        { tenant_id: "tenant-a", user_id: "user-a", revision: 1 },
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Collections" }));
+    const colExpand = await screen.findByRole("button", { name: /Stopwatch Work/ });
+    fireEvent.click(colExpand);
+    expect(await screen.findByRole("button", { name: "Stopwatch Chat Integration" })).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Collection name" }), { target: { value: "Renamed Stopwatch" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save name" }));
+    await waitFor(() =>
+      expect(state.patch).toHaveBeenCalledWith(
+        `/api/conversations/collections/${COL_ID}`,
+        { name: "Renamed Stopwatch" },
+        {},
+        { tenant_id: "tenant-a", user_id: "user-a", revision: 1 },
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    expect(screen.getByText(/Conversations remain in your history/)).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete collection" }));
+    await waitFor(() =>
+      expect(state.del).toHaveBeenCalledWith(
+        `/api/conversations/collections/${COL_ID}`,
+        undefined,
+        {},
+        { tenant_id: "tenant-a", user_id: "user-a", revision: 1 },
+      ),
+    );
+  });
+
+  it("supports archiving/restoring, collection membership toggle, and recall related navigation", async () => {
+    const COL_ID = "44444444-4444-4444-8444-444444444444";
+    state.currentSession = { id: FIRST, title: "Active Thread", isArchived: false };
+    state.sessions = [state.currentSession];
+    state.get.mockImplementation(async (endpoint: string) => {
+      if (endpoint === "/api/conversations/collections") {
+        return {
+          collections: [
+            {
+              collection_id: COL_ID,
+              name: "Planning",
+              description: null,
+              conversation_ids: [],
+              conversation_count: 0,
+              created_at: "2026-12-01T12:00:00Z",
+              updated_at: "2026-12-01T12:00:00Z",
+            },
+          ],
+        };
+      }
+      if (endpoint === `/api/conversations/${FIRST}/recall`) {
+        return {
+          schema_version: "recall_summary_v1",
+          conversation_id: FIRST,
+          title: "Active Thread",
+          status: "ready",
+          read_only: true,
+          execution_notice: "Read-only resumption summary.",
+          preview: "Plan afternoon briefing",
+          last_verified_objective: { text: "Plan afternoon", actor: "user", source_message_id: "m1" },
+          subjects: ["Planning"],
+          user_decisions: [],
+          verified_outcomes: [],
+          assistant_recommendations: [],
+          outstanding_work: [],
+          blockers: [],
+          unsent_draft: { present: false, char_count: 0, attachment_count: 0 },
+          source_message_ids: ["m1"],
+          summary_revision: { message_count: 1, last_message_id: "m1", transcript_digest: "d1", is_current: true, stored_at: null },
+          related_conversations: [
+            {
+              conversation_id: SECOND,
+              title: "Morning Briefing Thread",
+              updated_at: "2026-12-01T11:00:00Z",
+              is_active: true,
+              authority: "suggested",
+              persisted: false,
+              relationship_kind: "shared_topic",
+              score: 0.65,
+              reasons: ["Shared focus: Personal Planning & Schedules"],
+              shared_terms: ["plan"],
+              collection_names: [],
+            },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const view = render(<KarenCopilotConsumerChat />);
+    fireEvent.click(screen.getByRole("button", { name: "Conversation options" }));
+    fireEvent.click(screen.getByRole("button", { name: "Collections" }));
+    fireEvent.click(await screen.findByRole("button", { name: 'Add to "Planning"' }));
+    await waitFor(() =>
+      expect(state.put).toHaveBeenCalledWith(
+        `/api/conversations/collections/${COL_ID}/members/${FIRST}`,
+        undefined,
+        {},
+        { tenant_id: "tenant-a", user_id: "user-a", revision: 1 },
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Archive conversation" }));
+    await waitFor(() => expect(state.archiveSession).toHaveBeenCalledWith(FIRST, true));
+
+    // When archived, option becomes Restore conversation
+    state.currentSession = { id: FIRST, title: "Active Thread", isArchived: true };
+    view.rerender(<KarenCopilotConsumerChat />);
+    fireEvent.click(screen.getByRole("button", { name: "Conversation options" }));
+    expect(screen.getByRole("button", { name: "Restore conversation" })).not.toBeNull();
+
+    // Recall panel renders Related conversations and navigates canonically
+    fireEvent.click(screen.getByRole("button", { name: "Resume brief" }));
+    const relatedBtn = await screen.findByRole("button", { name: "Morning Briefing Thread" });
+    expect(screen.getByText(/Suggested \(not saved\) · Shared focus: Personal Planning & Schedules/)).not.toBeNull();
+    fireEvent.click(relatedBtn);
+    await waitFor(() => expect(state.loadSession).toHaveBeenCalledWith(SECOND, { canonicalOnly: true }));
   });
 });

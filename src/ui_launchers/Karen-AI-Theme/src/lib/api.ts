@@ -1047,12 +1047,12 @@ class ApiClient {
     }, false, 'json', principalScope);
   }
 
-  async put<T>(endpoint: string, data?: unknown, init: RequestInit = {}): Promise<T> {
+  async put<T>(endpoint: string, data?: unknown, init: RequestInit = {}, principalScope?: ApiPrincipalScope): Promise<T> {
     return this.request<T>(endpoint, {
       ...init,
       method: 'PUT',
-      body: data ? JSON.stringify(data) : undefined
-    });
+      body: data === undefined ? undefined : JSON.stringify(data)
+    }, false, 'json', principalScope);
   }
 
   async patch<T>(endpoint: string, data?: unknown, init: RequestInit = {}, principalScope?: ApiPrincipalScope): Promise<T> {

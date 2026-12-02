@@ -28,9 +28,11 @@ from ai_karen_engine.services.database.repositories.conversation_repository impo
 from ai_karen_engine.services.database.repositories.conversation_repository import (
     COMPLETED_ATTACHMENT_RECEIPT_KEY,
     Conversation,
+    ConversationCollection,
     ConversationHybridSearchHit,
     ConversationHybridSearchPage,
     ConversationHybridSearchQuery,
+    ConversationOrganizationCandidate,
     ConversationQuery,
     ConversationTextSearchHit,
     ConversationTextSearchPage,
@@ -41,6 +43,10 @@ from ai_karen_engine.services.database.repositories.conversation_repository impo
     validate_draft_attachment_references,
     draft_attachment_selection_digest,
     verify_completed_attachment_receipt,
+)
+from ai_karen_engine.core.runtime.conversation_organization import (
+    normalize_collection_description,
+    normalize_collection_name,
 )
 from ai_karen_engine.core.runtime.conversation_title import (
     TITLE_USER_MAX_LENGTH,
@@ -382,6 +388,21 @@ class PostgresConversationRepository(ConversationRepository):
             if query.created_after:
                 clauses.append("created_at >= :created_after")
                 params["created_after"] = query.created_after
+            collection_uuid: Optional[str] = None
+            tenant_uuid: Optional[str] = None
+            user_uuid: Optional[str] = None
+            if query.collection_id is not None:
+                try:
+                    collection_uuid = str(uuid.UUID(str(query.collection_id)))
+                except (ValueError, TypeError, AttributeError):
+                    return RepositoryResult(success=False, error="invalid_conversation_collection_id")
+                try:
+                    tenant_uuid = str(uuid.UUID(str(query.tenant_id)))
+                    if not query.user_id:
+                        raise ValueError("missing_user_id")
+                    user_uuid = str(uuid.UUID(str(query.user_id)))
+                except (ValueError, TypeError, AttributeError):
+                    return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
             if before_updated_at is not None and before_conversation_id is not None:
                 clauses.append(
                     "(COALESCE(updated_at, created_at, TIMESTAMP '1970-01-01'), conversation_id) < "
@@ -389,6 +410,20 @@ class PostgresConversationRepository(ConversationRepository):
                 )
                 params["before_updated_at"] = before_updated_at
                 params["before_conversation_id"] = before_conversation_id
+            if collection_uuid is not None:
+                clauses.append(
+                    "COALESCE(conversation_metadata::jsonb -> 'persona_scope_id', 'null'::jsonb) = 'null'::jsonb"
+                )
+                clauses.append(
+                    f"""EXISTS (
+                        SELECT 1 FROM public.conversation_collection_members ccm
+                        WHERE ccm.collection_id = CAST(:collection_id AS uuid)
+                          AND ccm.conversation_id = {self._conversation_table}.conversation_id
+                          AND ccm.tenant_id = {self._conversation_table}.tenant_id
+                          AND ccm.user_id = {self._conversation_table}.user_id
+                    )"""
+                )
+                params["collection_id"] = collection_uuid
 
             where = " AND ".join(clauses)
             sql = f"""
@@ -403,6 +438,19 @@ class PostgresConversationRepository(ConversationRepository):
             params["offset"] = 0 if before_updated_at is not None else query.offset
 
             async with await self._session() as session:
+                if collection_uuid is not None:
+                    from ai_karen_engine.persistence.postgres.transactions import (
+                        apply_authenticated_transaction_context,
+                    )
+
+                    await session.execute(text("SET TRANSACTION READ ONLY"))
+                    await apply_authenticated_transaction_context(
+                        session, tenant_id=tenant_uuid, user_id=user_uuid,
+                    )
+                    if not await self._collections_schema_ready(session):
+                        return RepositoryResult(
+                            success=False, error="conversation_collections_storage_unavailable",
+                        )
                 result = await session.execute(text(sql), params)
                 rows = result.fetchall()
                 conversations = [self._row_to_conversation(row) for row in rows]
@@ -872,8 +920,49 @@ class PostgresConversationRepository(ConversationRepository):
             if query.created_after:
                 clauses.append("created_at >= :created_after")
                 params["created_after"] = query.created_after
+            collection_uuid: Optional[str] = None
+            tenant_uuid: Optional[str] = None
+            user_uuid: Optional[str] = None
+            if query.collection_id is not None:
+                try:
+                    collection_uuid = str(uuid.UUID(str(query.collection_id)))
+                except (ValueError, TypeError, AttributeError):
+                    return RepositoryResult(success=False, error="invalid_conversation_collection_id")
+                try:
+                    tenant_uuid = str(uuid.UUID(str(query.tenant_id)))
+                    if not query.user_id:
+                        raise ValueError("missing_user_id")
+                    user_uuid = str(uuid.UUID(str(query.user_id)))
+                except (ValueError, TypeError, AttributeError):
+                    return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
+                clauses.append(
+                    "COALESCE(conversation_metadata::jsonb -> 'persona_scope_id', 'null'::jsonb) = 'null'::jsonb"
+                )
+                clauses.append(
+                    f"""EXISTS (
+                        SELECT 1 FROM public.conversation_collection_members ccm
+                        WHERE ccm.collection_id = CAST(:collection_id AS uuid)
+                          AND ccm.conversation_id = {self._conversation_table}.conversation_id
+                          AND ccm.tenant_id = {self._conversation_table}.tenant_id
+                          AND ccm.user_id = {self._conversation_table}.user_id
+                    )"""
+                )
+                params["collection_id"] = collection_uuid
 
             async with await self._session() as session:
+                if collection_uuid is not None:
+                    from ai_karen_engine.persistence.postgres.transactions import (
+                        apply_authenticated_transaction_context,
+                    )
+
+                    await session.execute(text("SET TRANSACTION READ ONLY"))
+                    await apply_authenticated_transaction_context(
+                        session, tenant_id=tenant_uuid, user_id=user_uuid,
+                    )
+                    if not await self._collections_schema_ready(session):
+                        return RepositoryResult(
+                            success=False, error="conversation_collections_storage_unavailable",
+                        )
                 result = await session.execute(
                     text(
                         f"""
@@ -2344,6 +2433,724 @@ class PostgresConversationRepository(ConversationRepository):
                 return RepositoryResult(success=True, data=result.rowcount > 0)
         except Exception as exc:
             return _repository_failure("delete_message", exc)
+
+    @staticmethod
+    def _is_unique_violation(exc: Exception) -> bool:
+        original = getattr(exc, "orig", None)
+        state = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+        if state == "23505":
+            return True
+        return "UniqueViolation" in type(exc).__name__ or (
+            original is not None and "UniqueViolation" in type(original).__name__
+        )
+
+    @staticmethod
+    async def _collections_schema_ready(session: AsyncSession) -> bool:
+        res = await session.execute(
+            text(
+                """
+                SELECT to_regclass('public.conversation_collections') IS NOT NULL
+                   AND to_regclass('public.conversation_collection_members') IS NOT NULL
+                """
+            )
+        )
+        return bool(res.scalar_one_or_none())
+
+    @instrument_repository(
+        operation="list_collections", repository="PostgresConversationRepository"
+    )
+    async def list_collections(
+        self,
+        tenant_id: str,
+        user_id: str,
+        *,
+        include_archived_members: bool = True,
+    ) -> RepositoryResult[tuple[ConversationCollection, ...]]:
+        try:
+            tenant_uuid = str(uuid.UUID(str(tenant_id)))
+            user_uuid = str(uuid.UUID(str(user_id)))
+        except (ValueError, TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        try:
+            async with await self._session() as session:
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+                await apply_authenticated_transaction_context(
+                    session, tenant_id=tenant_uuid, user_id=user_uuid,
+                )
+                await session.execute(text("SET LOCAL statement_timeout = '1500ms'"))
+                if not await self._collections_schema_ready(session):
+                    return RepositoryResult(
+                        success=False, error="conversation_collections_storage_unavailable",
+                    )
+
+                col_res = await session.execute(
+                    text(
+                        """
+                        SELECT collection_id::text AS collection_id,
+                               tenant_id::text AS tenant_id,
+                               user_id::text AS user_id,
+                               name,
+                               description,
+                               created_at,
+                               updated_at
+                        FROM public.conversation_collections
+                        WHERE tenant_id = CAST(:tenant_id AS uuid)
+                          AND user_id = CAST(:user_id AS uuid)
+                        ORDER BY updated_at DESC, collection_id DESC
+                        """
+                    ),
+                    {"tenant_id": tenant_uuid, "user_id": user_uuid},
+                )
+                col_rows = col_res.fetchall()
+                if not col_rows:
+                    return RepositoryResult(success=True, data=())
+
+                mem_res = await session.execute(
+                    text(
+                        f"""
+                        SELECT ccm.collection_id::text AS collection_id,
+                               c.conversation_id::text AS conversation_id
+                        FROM public.conversation_collection_members ccm
+                        JOIN {self._conversation_table} c
+                          ON c.conversation_id = ccm.conversation_id
+                         AND c.tenant_id = ccm.tenant_id
+                         AND c.user_id = ccm.user_id
+                        WHERE ccm.tenant_id = CAST(:tenant_id AS uuid)
+                          AND ccm.user_id = CAST(:user_id AS uuid)
+                          AND COALESCE(c.conversation_metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb
+                          AND (:include_archived IS TRUE OR c.is_active IS TRUE)
+                        ORDER BY ccm.added_at DESC, c.conversation_id DESC
+                        """
+                    ),
+                    {
+                        "tenant_id": tenant_uuid,
+                        "user_id": user_uuid,
+                        "include_archived": bool(include_archived_members),
+                    },
+                )
+                members_by_col: Dict[str, List[str]] = {}
+                for mrow in mem_res.fetchall():
+                    members_by_col.setdefault(str(mrow.collection_id), []).append(
+                        str(mrow.conversation_id)
+                    )
+
+                collections = tuple(
+                    ConversationCollection(
+                        collection_id=str(row.collection_id),
+                        tenant_id=str(row.tenant_id),
+                        user_id=str(row.user_id),
+                        name=str(row.name),
+                        description=row.description,
+                        created_at=row.created_at,
+                        updated_at=row.updated_at,
+                        conversation_ids=tuple(members_by_col.get(str(row.collection_id), ())),
+                        conversation_count=len(members_by_col.get(str(row.collection_id), ())),
+                    )
+                    for row in col_rows
+                )
+                return RepositoryResult(success=True, data=collections)
+        except Exception as exc:
+            return _repository_failure("list_collections", exc)
+
+    @instrument_repository(
+        operation="create_collection", repository="PostgresConversationRepository"
+    )
+    async def create_collection(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        name: str,
+        description: Optional[str] = None,
+        conversation_ids: Sequence[str] = (),
+    ) -> RepositoryResult[ConversationCollection]:
+        try:
+            tenant_uuid = str(uuid.UUID(str(tenant_id)))
+            user_uuid = str(uuid.UUID(str(user_id)))
+            clean_name = normalize_collection_name(name)
+            clean_desc = normalize_collection_description(description)
+        except ValueError as err:
+            code = str(err)
+            if code in {"invalid_collection_name", "invalid_collection_description"}:
+                return RepositoryResult(success=False, error=code)
+            return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
+        except (TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
+
+        norm_conv_ids: List[str] = []
+        seen_cids: set[str] = set()
+        if len(conversation_ids) > 100:
+            return RepositoryResult(success=False, error="invalid_collection_members")
+        for raw_cid in conversation_ids:
+            try:
+                cid_norm = str(uuid.UUID(str(raw_cid)))
+            except (ValueError, TypeError, AttributeError):
+                return RepositoryResult(success=False, error="invalid_collection_members")
+            if cid_norm not in seen_cids:
+                seen_cids.add(cid_norm)
+                norm_conv_ids.append(cid_norm)
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        collection_id = str(uuid.uuid4())
+        try:
+            async with await self._session() as session:
+                async with session.begin():
+                    await apply_authenticated_transaction_context(
+                        session, tenant_id=tenant_uuid, user_id=user_uuid,
+                    )
+                    if not await self._collections_schema_ready(session):
+                        return RepositoryResult(
+                            success=False, error="conversation_collections_storage_unavailable",
+                        )
+
+                    if norm_conv_ids:
+                        check_res = await session.execute(
+                            text(
+                                f"""
+                                SELECT conversation_id::text AS conversation_id,
+                                       COALESCE(conversation_metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb AS is_ordinary
+                                FROM {self._conversation_table}
+                                WHERE conversation_id::text = ANY(:cids)
+                                  AND tenant_id = CAST(:tenant_id AS uuid)
+                                  AND user_id = CAST(:user_id AS uuid)
+                                """
+                            ),
+                            {
+                                "cids": norm_conv_ids,
+                                "tenant_id": tenant_uuid,
+                                "user_id": user_uuid,
+                            },
+                        )
+                        found = {str(r.conversation_id): bool(r.is_ordinary) for r in check_res.fetchall()}
+                        for cid_norm in norm_conv_ids:
+                            if cid_norm not in found:
+                                return RepositoryResult(success=False, error="conversation_not_found")
+                            if not found[cid_norm]:
+                                return RepositoryResult(
+                                    success=False, error="private_persona_collection_denied",
+                                )
+
+                    ins_res = await session.execute(
+                        text(
+                            """
+                            INSERT INTO public.conversation_collections (
+                                collection_id, tenant_id, user_id, name, normalized_name, description
+                            )
+                            VALUES (
+                                CAST(:cid AS uuid),
+                                CAST(:tenant_id AS uuid),
+                                CAST(:user_id AS uuid),
+                                :name,
+                                lower(:name),
+                                :description
+                            )
+                            RETURNING collection_id::text AS collection_id,
+                                      tenant_id::text AS tenant_id,
+                                      user_id::text AS user_id,
+                                      name,
+                                      description,
+                                      created_at,
+                                      updated_at
+                            """
+                        ),
+                        {
+                            "cid": collection_id,
+                            "tenant_id": tenant_uuid,
+                            "user_id": user_uuid,
+                            "name": clean_name,
+                            "description": clean_desc,
+                        },
+                    )
+                    row = ins_res.fetchone()
+
+                    for cid_norm in norm_conv_ids:
+                        await session.execute(
+                            text(
+                                """
+                                INSERT INTO public.conversation_collection_members (
+                                    collection_id, conversation_id, tenant_id, user_id
+                                )
+                                VALUES (
+                                    CAST(:col_id AS uuid),
+                                    CAST(:conv_id AS uuid),
+                                    CAST(:tenant_id AS uuid),
+                                    CAST(:user_id AS uuid)
+                                )
+                                ON CONFLICT (collection_id, conversation_id) DO NOTHING
+                                """
+                            ),
+                            {
+                                "col_id": collection_id,
+                                "conv_id": cid_norm,
+                                "tenant_id": tenant_uuid,
+                                "user_id": user_uuid,
+                            },
+                        )
+
+                    return RepositoryResult(
+                        success=True,
+                        data=ConversationCollection(
+                            collection_id=str(row.collection_id),
+                            tenant_id=str(row.tenant_id),
+                            user_id=str(row.user_id),
+                            name=str(row.name),
+                            description=row.description,
+                            created_at=row.created_at,
+                            updated_at=row.updated_at,
+                            conversation_ids=tuple(norm_conv_ids),
+                            conversation_count=len(norm_conv_ids),
+                        ),
+                    )
+        except Exception as exc:
+            if self._is_unique_violation(exc):
+                return RepositoryResult(success=False, error="collection_name_conflict")
+            return _repository_failure("create_collection", exc)
+
+    @instrument_repository(
+        operation="rename_collection", repository="PostgresConversationRepository"
+    )
+    async def rename_collection(
+        self,
+        collection_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        name: str,
+        description: Optional[str] = None,
+        update_description: bool = False,
+    ) -> RepositoryResult[Optional[ConversationCollection]]:
+        try:
+            col_uuid = str(uuid.UUID(str(collection_id)))
+            tenant_uuid = str(uuid.UUID(str(tenant_id)))
+            user_uuid = str(uuid.UUID(str(user_id)))
+            clean_name = normalize_collection_name(name)
+            clean_desc = (
+                normalize_collection_description(description) if update_description else None
+            )
+        except ValueError as err:
+            code = str(err)
+            if code in {"invalid_collection_name", "invalid_collection_description"}:
+                return RepositoryResult(success=False, error=code)
+            return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
+        except (TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        try:
+            async with await self._session() as session:
+                async with session.begin():
+                    await apply_authenticated_transaction_context(
+                        session, tenant_id=tenant_uuid, user_id=user_uuid,
+                    )
+                    if not await self._collections_schema_ready(session):
+                        return RepositoryResult(
+                            success=False, error="conversation_collections_storage_unavailable",
+                        )
+                    upd_res = await session.execute(
+                        text(
+                            """
+                            UPDATE public.conversation_collections
+                            SET name = :name,
+                                normalized_name = lower(:name),
+                                description = CASE
+                                    WHEN :update_desc IS TRUE THEN :description
+                                    ELSE description
+                                END,
+                                updated_at = NOW()
+                            WHERE collection_id = CAST(:cid AS uuid)
+                              AND tenant_id = CAST(:tenant_id AS uuid)
+                              AND user_id = CAST(:user_id AS uuid)
+                            RETURNING collection_id::text AS collection_id,
+                                      tenant_id::text AS tenant_id,
+                                      user_id::text AS user_id,
+                                      name,
+                                      description,
+                                      created_at,
+                                      updated_at
+                            """
+                        ),
+                        {
+                            "cid": col_uuid,
+                            "tenant_id": tenant_uuid,
+                            "user_id": user_uuid,
+                            "name": clean_name,
+                            "description": clean_desc,
+                            "update_desc": bool(update_description),
+                        },
+                    )
+                    row = upd_res.fetchone()
+                    if row is None:
+                        return RepositoryResult(success=True, data=None)
+                    mem_res = await session.execute(
+                        text(
+                            f"""
+                            SELECT c.conversation_id::text AS conversation_id
+                            FROM public.conversation_collection_members ccm
+                            JOIN {self._conversation_table} c
+                              ON c.conversation_id = ccm.conversation_id
+                             AND c.tenant_id = ccm.tenant_id
+                             AND c.user_id = ccm.user_id
+                            WHERE ccm.collection_id = CAST(:cid AS uuid)
+                              AND ccm.tenant_id = CAST(:tenant_id AS uuid)
+                              AND ccm.user_id = CAST(:user_id AS uuid)
+                              AND COALESCE(c.conversation_metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb
+                            ORDER BY ccm.added_at DESC, c.conversation_id DESC
+                            """
+                        ),
+                        {"cid": col_uuid, "tenant_id": tenant_uuid, "user_id": user_uuid},
+                    )
+                    conv_ids = tuple(str(r.conversation_id) for r in mem_res.fetchall())
+                    return RepositoryResult(
+                        success=True,
+                        data=ConversationCollection(
+                            collection_id=str(row.collection_id),
+                            tenant_id=str(row.tenant_id),
+                            user_id=str(row.user_id),
+                            name=str(row.name),
+                            description=row.description,
+                            created_at=row.created_at,
+                            updated_at=row.updated_at,
+                            conversation_ids=conv_ids,
+                            conversation_count=len(conv_ids),
+                        ),
+                    )
+        except Exception as exc:
+            if self._is_unique_violation(exc):
+                return RepositoryResult(success=False, error="collection_name_conflict")
+            return _repository_failure("rename_collection", exc)
+
+    @instrument_repository(
+        operation="delete_collection", repository="PostgresConversationRepository"
+    )
+    async def delete_collection(
+        self,
+        collection_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+    ) -> RepositoryResult[bool]:
+        try:
+            col_uuid = str(uuid.UUID(str(collection_id)))
+            tenant_uuid = str(uuid.UUID(str(tenant_id)))
+            user_uuid = str(uuid.UUID(str(user_id)))
+        except (ValueError, TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        try:
+            async with await self._session() as session:
+                async with session.begin():
+                    await apply_authenticated_transaction_context(
+                        session, tenant_id=tenant_uuid, user_id=user_uuid,
+                    )
+                    if not await self._collections_schema_ready(session):
+                        return RepositoryResult(
+                            success=False, error="conversation_collections_storage_unavailable",
+                        )
+                    res = await session.execute(
+                        text(
+                            """
+                            DELETE FROM public.conversation_collections
+                            WHERE collection_id = CAST(:cid AS uuid)
+                              AND tenant_id = CAST(:tenant_id AS uuid)
+                              AND user_id = CAST(:user_id AS uuid)
+                            """
+                        ),
+                        {"cid": col_uuid, "tenant_id": tenant_uuid, "user_id": user_uuid},
+                    )
+                    return RepositoryResult(success=True, data=res.rowcount > 0)
+        except Exception as exc:
+            return _repository_failure("delete_collection", exc)
+
+    @instrument_repository(
+        operation="add_collection_member", repository="PostgresConversationRepository"
+    )
+    async def add_collection_member(
+        self,
+        collection_id: str,
+        conversation_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+    ) -> RepositoryResult[bool]:
+        try:
+            col_uuid = str(uuid.UUID(str(collection_id)))
+            conv_uuid = str(uuid.UUID(str(conversation_id)))
+            tenant_uuid = str(uuid.UUID(str(tenant_id)))
+            user_uuid = str(uuid.UUID(str(user_id)))
+        except (ValueError, TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        try:
+            async with await self._session() as session:
+                async with session.begin():
+                    await apply_authenticated_transaction_context(
+                        session, tenant_id=tenant_uuid, user_id=user_uuid,
+                    )
+                    if not await self._collections_schema_ready(session):
+                        return RepositoryResult(
+                            success=False, error="conversation_collections_storage_unavailable",
+                        )
+                    col_owner = await session.execute(
+                        text(
+                            """
+                            SELECT 1 FROM public.conversation_collections
+                            WHERE collection_id = CAST(:cid AS uuid)
+                              AND tenant_id = CAST(:tenant_id AS uuid)
+                              AND user_id = CAST(:user_id AS uuid)
+                            """
+                        ),
+                        {"cid": col_uuid, "tenant_id": tenant_uuid, "user_id": user_uuid},
+                    )
+                    if col_owner.scalar_one_or_none() is None:
+                        return RepositoryResult(success=False, error="collection_not_found")
+
+                    conv_res = await session.execute(
+                        text(
+                            f"""
+                            SELECT COALESCE(conversation_metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb AS is_ordinary
+                            FROM {self._conversation_table}
+                            WHERE conversation_id = CAST(:conv_id AS uuid)
+                              AND tenant_id = CAST(:tenant_id AS uuid)
+                              AND user_id = CAST(:user_id AS uuid)
+                            """
+                        ),
+                        {"conv_id": conv_uuid, "tenant_id": tenant_uuid, "user_id": user_uuid},
+                    )
+                    conv_row = conv_res.fetchone()
+                    if conv_row is None:
+                        return RepositoryResult(success=False, error="conversation_not_found")
+                    if not bool(conv_row.is_ordinary):
+                        return RepositoryResult(
+                            success=False, error="private_persona_collection_denied",
+                        )
+
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO public.conversation_collection_members (
+                                collection_id, conversation_id, tenant_id, user_id
+                            )
+                            VALUES (
+                                CAST(:cid AS uuid),
+                                CAST(:conv_id AS uuid),
+                                CAST(:tenant_id AS uuid),
+                                CAST(:user_id AS uuid)
+                            )
+                            ON CONFLICT (collection_id, conversation_id) DO NOTHING
+                            """
+                        ),
+                        {
+                            "cid": col_uuid,
+                            "conv_id": conv_uuid,
+                            "tenant_id": tenant_uuid,
+                            "user_id": user_uuid,
+                        },
+                    )
+                    await session.execute(
+                        text(
+                            """
+                            UPDATE public.conversation_collections
+                            SET updated_at = NOW()
+                            WHERE collection_id = CAST(:cid AS uuid)
+                              AND tenant_id = CAST(:tenant_id AS uuid)
+                              AND user_id = CAST(:user_id AS uuid)
+                            """
+                        ),
+                        {"cid": col_uuid, "tenant_id": tenant_uuid, "user_id": user_uuid},
+                    )
+                    return RepositoryResult(success=True, data=True)
+        except Exception as exc:
+            return _repository_failure("add_collection_member", exc)
+
+    @instrument_repository(
+        operation="remove_collection_member", repository="PostgresConversationRepository"
+    )
+    async def remove_collection_member(
+        self,
+        collection_id: str,
+        conversation_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+    ) -> RepositoryResult[bool]:
+        try:
+            col_uuid = str(uuid.UUID(str(collection_id)))
+            conv_uuid = str(uuid.UUID(str(conversation_id)))
+            tenant_uuid = str(uuid.UUID(str(tenant_id)))
+            user_uuid = str(uuid.UUID(str(user_id)))
+        except (ValueError, TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        try:
+            async with await self._session() as session:
+                async with session.begin():
+                    await apply_authenticated_transaction_context(
+                        session, tenant_id=tenant_uuid, user_id=user_uuid,
+                    )
+                    if not await self._collections_schema_ready(session):
+                        return RepositoryResult(
+                            success=False, error="conversation_collections_storage_unavailable",
+                        )
+                    col_owner = await session.execute(
+                        text(
+                            """
+                            SELECT 1 FROM public.conversation_collections
+                            WHERE collection_id = CAST(:cid AS uuid)
+                              AND tenant_id = CAST(:tenant_id AS uuid)
+                              AND user_id = CAST(:user_id AS uuid)
+                            """
+                        ),
+                        {"cid": col_uuid, "tenant_id": tenant_uuid, "user_id": user_uuid},
+                    )
+                    if col_owner.scalar_one_or_none() is None:
+                        return RepositoryResult(success=False, error="collection_not_found")
+
+                    del_res = await session.execute(
+                        text(
+                            """
+                            DELETE FROM public.conversation_collection_members
+                            WHERE collection_id = CAST(:cid AS uuid)
+                              AND conversation_id = CAST(:conv_id AS uuid)
+                              AND tenant_id = CAST(:tenant_id AS uuid)
+                              AND user_id = CAST(:user_id AS uuid)
+                            """
+                        ),
+                        {
+                            "cid": col_uuid,
+                            "conv_id": conv_uuid,
+                            "tenant_id": tenant_uuid,
+                            "user_id": user_uuid,
+                        },
+                    )
+                    if del_res.rowcount > 0:
+                        await session.execute(
+                            text(
+                                """
+                                UPDATE public.conversation_collections
+                                SET updated_at = NOW()
+                                WHERE collection_id = CAST(:cid AS uuid)
+                                  AND tenant_id = CAST(:tenant_id AS uuid)
+                                  AND user_id = CAST(:user_id AS uuid)
+                                """
+                            ),
+                            {"cid": col_uuid, "tenant_id": tenant_uuid, "user_id": user_uuid},
+                        )
+                    return RepositoryResult(success=True, data=del_res.rowcount > 0)
+        except Exception as exc:
+            return _repository_failure("remove_collection_member", exc)
+
+    @instrument_repository(
+        operation="list_organization_candidates",
+        repository="PostgresConversationRepository",
+    )
+    async def list_organization_candidates(
+        self,
+        tenant_id: str,
+        user_id: str,
+        *,
+        include_archived: bool = False,
+        limit: int = 120,
+    ) -> RepositoryResult[tuple[ConversationOrganizationCandidate, ...]]:
+        try:
+            tenant_uuid = str(uuid.UUID(str(tenant_id)))
+            user_uuid = str(uuid.UUID(str(user_id)))
+        except (ValueError, TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_collection_scope")
+        if type(limit) is not int or not 1 <= limit <= 150:
+            return RepositoryResult(success=False, error="invalid_conversation_collection_limit")
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        try:
+            async with await self._session() as session:
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+                await apply_authenticated_transaction_context(
+                    session, tenant_id=tenant_uuid, user_id=user_uuid,
+                )
+                await session.execute(text("SET LOCAL statement_timeout = '1500ms'"))
+                res = await session.execute(
+                    text(
+                        f"""
+                        SELECT c.conversation_id::text AS conversation_id,
+                               left(COALESCE(c.title, ''), 240) AS title,
+                               c.summary AS summary,
+                               COALESCE(c.tags, ARRAY[]::text[]) AS tags,
+                               COALESCE(c.is_active, TRUE) AS is_active,
+                               COALESCE(c.updated_at, c.created_at, TIMESTAMP '1970-01-01') AS updated_at,
+                               COALESCE(m.sample_texts, ARRAY[]::text[]) AS sample_texts
+                        FROM {self._conversation_table} c
+                        LEFT JOIN LATERAL (
+                            SELECT ARRAY(
+                                SELECT left(msg.content, 240)
+                                FROM {self._message_table} msg
+                                WHERE msg.conversation_id = c.conversation_id
+                                  AND msg.role = 'user'
+                                  AND jsonb_typeof(COALESCE(msg.message_metadata, '{{}}'::jsonb)) = 'object'
+                                  AND COALESCE(msg.message_metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb
+                                  AND length(btrim(COALESCE(msg.content, ''))) > 0
+                                ORDER BY msg.created_at ASC NULLS LAST, msg.message_id ASC
+                                LIMIT 2
+                            ) AS sample_texts
+                        ) m ON TRUE
+                        WHERE c.tenant_id = CAST(:tenant_id AS uuid)
+                          AND c.user_id = CAST(:user_id AS uuid)
+                          AND (:include_archived IS TRUE OR c.is_active IS TRUE)
+                          AND jsonb_typeof(COALESCE(c.conversation_metadata, '{{}}'::jsonb)) = 'object'
+                          AND COALESCE(c.conversation_metadata->'persona_scope_id', 'null'::jsonb) = 'null'::jsonb
+                        ORDER BY COALESCE(c.updated_at, c.created_at, TIMESTAMP '1970-01-01') DESC, c.conversation_id DESC
+                        LIMIT :limit
+                        """
+                    ),
+                    {
+                        "tenant_id": tenant_uuid,
+                        "user_id": user_uuid,
+                        "include_archived": bool(include_archived),
+                        "limit": limit,
+                    },
+                )
+                rows = res.fetchall()
+                candidates = tuple(
+                    ConversationOrganizationCandidate(
+                        conversation_id=str(row.conversation_id),
+                        title=str(row.title or ""),
+                        summary=row.summary,
+                        tags=tuple(str(t) for t in (row.tags or ()) if str(t).strip()),
+                        is_active=bool(row.is_active),
+                        updated_at=row.updated_at,
+                        sample_user_texts=tuple(
+                            str(s) for s in (row.sample_texts or ()) if str(s).strip()
+                        ),
+                    )
+                    for row in rows
+                )
+                return RepositoryResult(success=True, data=candidates)
+        except Exception as exc:
+            return _repository_failure("list_organization_candidates", exc)
 
     def _row_to_conversation(self, row: Any) -> Conversation:
         return Conversation(

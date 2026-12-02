@@ -293,6 +293,34 @@ class ConversationHybridSearchPage:
     semantic_status: str
 
 
+@dataclass(frozen=True)
+class ConversationCollection:
+    """User-owned saved conversation collection."""
+
+    collection_id: str
+    tenant_id: str
+    user_id: str
+    name: str
+    description: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+    conversation_ids: tuple[str, ...] = ()
+    conversation_count: int = 0
+
+
+@dataclass(frozen=True)
+class ConversationOrganizationCandidate:
+    """Lightweight read-only projection of an owned non-private conversation."""
+
+    conversation_id: str
+    title: str
+    summary: Optional[str]
+    tags: tuple[str, ...]
+    is_active: bool
+    updated_at: datetime
+    sample_user_texts: tuple[str, ...] = ()
+
+
 @dataclass
 class ConversationQuery:
     """Query parameters for conversations."""
@@ -306,6 +334,7 @@ class ConversationQuery:
     offset: int = 0
     before_updated_at: Optional[datetime] = None
     before_conversation_id: Optional[str] = None
+    collection_id: Optional[str] = None
 
 
 class ConversationRepository(Repository):
@@ -490,3 +519,88 @@ class ConversationRepository(Repository):
     @abstractmethod
     async def delete_message(self, message_id: str, tenant_id: str) -> RepositoryResult[bool]:
         """Delete a message."""
+
+    async def list_collections(
+        self,
+        tenant_id: str,
+        user_id: str,
+        *,
+        include_archived_members: bool = True,
+    ) -> RepositoryResult[tuple[ConversationCollection, ...]]:
+        """List saved user-owned collections; fail closed when unsupported."""
+        del tenant_id, user_id, include_archived_members
+        return RepositoryResult(success=False, error="conversation_collections_storage_unavailable")
+
+    async def create_collection(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        name: str,
+        description: Optional[str] = None,
+        conversation_ids: Sequence[str] = (),
+    ) -> RepositoryResult[ConversationCollection]:
+        """Create one user-owned collection; fail closed when unsupported."""
+        del tenant_id, user_id, name, description, conversation_ids
+        return RepositoryResult(success=False, error="conversation_collections_storage_unavailable")
+
+    async def rename_collection(
+        self,
+        collection_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+        name: str,
+        description: Optional[str] = None,
+        update_description: bool = False,
+    ) -> RepositoryResult[Optional[ConversationCollection]]:
+        """Rename one user-owned collection; fail closed when unsupported."""
+        del collection_id, tenant_id, user_id, name, description, update_description
+        return RepositoryResult(success=False, error="conversation_collections_storage_unavailable")
+
+    async def delete_collection(
+        self,
+        collection_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+    ) -> RepositoryResult[bool]:
+        """Delete one user-owned collection (preserving conversations); fail closed when unsupported."""
+        del collection_id, tenant_id, user_id
+        return RepositoryResult(success=False, error="conversation_collections_storage_unavailable")
+
+    async def add_collection_member(
+        self,
+        collection_id: str,
+        conversation_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+    ) -> RepositoryResult[bool]:
+        """Add an owned non-private conversation to an owned collection."""
+        del collection_id, conversation_id, tenant_id, user_id
+        return RepositoryResult(success=False, error="conversation_collections_storage_unavailable")
+
+    async def remove_collection_member(
+        self,
+        collection_id: str,
+        conversation_id: str,
+        *,
+        tenant_id: str,
+        user_id: str,
+    ) -> RepositoryResult[bool]:
+        """Remove a conversation from an owned collection without deleting the conversation."""
+        del collection_id, conversation_id, tenant_id, user_id
+        return RepositoryResult(success=False, error="conversation_collections_storage_unavailable")
+
+    async def list_organization_candidates(
+        self,
+        tenant_id: str,
+        user_id: str,
+        *,
+        include_archived: bool = False,
+        limit: int = 120,
+    ) -> RepositoryResult[tuple[ConversationOrganizationCandidate, ...]]:
+        """List owned non-private candidates for read-only suggestion and relation analysis."""
+        del tenant_id, user_id, include_archived, limit
+        return RepositoryResult(success=False, error="conversation_collections_storage_unavailable")

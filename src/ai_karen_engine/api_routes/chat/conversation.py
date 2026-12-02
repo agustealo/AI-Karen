@@ -337,6 +337,75 @@ class ConversationRecallResponse(BaseModel):
     unsent_draft: RecallDraftState
     source_message_ids: List[str]
     summary_revision: RecallSummaryRevision
+    related_conversations: List["RelatedConversationResponse"] = []
+
+
+class CreateCollectionRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    name: str = Field(..., strict=True, min_length=1, max_length=80)
+    description: Optional[str] = Field(default=None, max_length=240)
+    conversation_ids: List[str] = Field(default_factory=list, max_length=100)
+
+
+class RenameCollectionRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    name: str = Field(..., strict=True, min_length=1, max_length=80)
+    description: Optional[str] = Field(default=None, max_length=240)
+
+
+class ConversationCollectionResponse(BaseModel):
+    collection_id: str
+    name: str
+    description: Optional[str] = None
+    conversation_ids: List[str]
+    conversation_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationCollectionListResponse(BaseModel):
+    collections: List[ConversationCollectionResponse]
+
+
+class SuggestedGroupMemberResponse(BaseModel):
+    conversation_id: str
+    title: str
+    updated_at: datetime
+    is_active: bool
+
+
+class SuggestedConversationGroupResponse(BaseModel):
+    suggestion_key: str
+    suggested_name: str
+    group_kind: str
+    authority: str
+    persisted: bool
+    reasons: List[str]
+    shared_terms: List[str]
+    members: List[SuggestedGroupMemberResponse]
+
+
+class SuggestedGroupsResponse(BaseModel):
+    groups: List[SuggestedConversationGroupResponse]
+
+
+class RelatedConversationResponse(BaseModel):
+    conversation_id: str
+    title: str
+    updated_at: datetime
+    is_active: bool
+    authority: str
+    persisted: bool
+    relationship_kind: str
+    score: float
+    reasons: List[str]
+    shared_terms: List[str]
+    collection_names: List[str] = []
+
+
+class RelatedConversationsResponse(BaseModel):
+    conversation_id: str
+    related: List[RelatedConversationResponse]
 
 
 
@@ -517,6 +586,264 @@ async def search_conversations_hybrid(
     )
 
 
+def _collection_to_response(col: Any) -> ConversationCollectionResponse:
+    return ConversationCollectionResponse(
+        collection_id=str(col.collection_id),
+        name=str(col.name),
+        description=col.description,
+        conversation_ids=list(col.conversation_ids or ()),
+        conversation_count=int(col.conversation_count),
+        created_at=col.created_at,
+        updated_at=col.updated_at,
+    )
+
+
+def _handle_collection_route_error(exc: Exception, *, default_detail: str) -> None:
+    if isinstance(exc, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid collection request") from None
+    if isinstance(exc, PermissionError):
+        raise HTTPException(status_code=404, detail="Conversation or collection unavailable") from None
+    if isinstance(exc, RuntimeError):
+        code = str(exc)
+        if code == "collection_name_conflict":
+            raise HTTPException(status_code=409, detail="Collection name already exists") from None
+        if code in {"collection_not_found", "conversation_not_found"}:
+            raise HTTPException(status_code=404, detail="Conversation or collection unavailable") from None
+    logger.warning(
+        "conversation_collection_unavailable",
+        extra={"error_type": type(exc).__name__},
+    )
+    raise HTTPException(status_code=503, detail=default_detail) from None
+
+
+@router.get("/collections", response_model=ConversationCollectionListResponse)
+async def list_collections(
+    include_archived: bool = Query(True, description="Include archived member IDs inside collections"),
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """List user-owned saved conversation collections."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        cols = await conversation_gateway.list_owned_collections(
+            _conversation_api_context(tenant_id=tenant_id, user_id=user_id),
+            include_archived_members=include_archived,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _handle_collection_route_error(exc, default_detail="Collections service unavailable")
+    payload = ConversationCollectionListResponse(
+        collections=[_collection_to_response(col) for col in cols],
+    )
+    return JSONResponse(
+        content=payload.model_dump(mode="json"),
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.post("/collections", response_model=ConversationCollectionResponse)
+async def create_collection(
+    request: CreateCollectionRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Create one user-owned saved conversation collection."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        col = await conversation_gateway.create_owned_collection(
+            _conversation_api_context(tenant_id=tenant_id, user_id=user_id),
+            name=request.name,
+            description=request.description,
+            conversation_ids=request.conversation_ids,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _handle_collection_route_error(exc, default_detail="Collections service unavailable")
+    payload = _collection_to_response(col)
+    return JSONResponse(
+        content=payload.model_dump(mode="json"),
+        status_code=201,
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.patch("/collections/{collection_id}", response_model=ConversationCollectionResponse)
+async def rename_collection(
+    collection_id: str,
+    request: RenameCollectionRequest,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Rename (and optionally update description of) an owned collection."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        col = await conversation_gateway.rename_owned_collection(
+            _conversation_api_context(tenant_id=tenant_id, user_id=user_id),
+            collection_id=collection_id,
+            name=request.name,
+            description=request.description,
+            update_description="description" in request.model_fields_set,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _handle_collection_route_error(exc, default_detail="Collections service unavailable")
+    payload = _collection_to_response(col)
+    return JSONResponse(
+        content=payload.model_dump(mode="json"),
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.delete("/collections/{collection_id}")
+async def delete_collection(
+    collection_id: str,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Delete one owned collection without deleting its member conversations."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        await conversation_gateway.delete_owned_collection(
+            _conversation_api_context(tenant_id=tenant_id, user_id=user_id),
+            collection_id=collection_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _handle_collection_route_error(exc, default_detail="Collections service unavailable")
+    return JSONResponse(
+        content={"success": True, "collection_id": collection_id},
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.put("/collections/{collection_id}/members/{conversation_id}")
+async def add_collection_member(
+    collection_id: str,
+    conversation_id: str,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Add an owned non-private conversation to an owned collection."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        await conversation_gateway.add_conversation_to_collection(
+            _conversation_api_context(tenant_id=tenant_id, user_id=user_id),
+            collection_id=collection_id,
+            conversation_id=conversation_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _handle_collection_route_error(exc, default_detail="Collections service unavailable")
+    return JSONResponse(
+        content={"success": True, "collection_id": collection_id, "conversation_id": conversation_id},
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.delete("/collections/{collection_id}/members/{conversation_id}")
+async def remove_collection_member(
+    collection_id: str,
+    conversation_id: str,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Remove a conversation from an owned collection without deleting the conversation."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        removed = await conversation_gateway.remove_conversation_from_collection(
+            _conversation_api_context(tenant_id=tenant_id, user_id=user_id),
+            collection_id=collection_id,
+            conversation_id=conversation_id,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _handle_collection_route_error(exc, default_detail="Collections service unavailable")
+    return JSONResponse(
+        content={
+            "success": True,
+            "removed": removed,
+            "collection_id": collection_id,
+            "conversation_id": conversation_id,
+        },
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.get("/organization/suggestions", response_model=SuggestedGroupsResponse)
+async def get_suggested_organization_groups(
+    include_archived: bool = Query(False, description="Include archived conversations in suggestions"),
+    max_groups: int = Query(8, ge=1, le=20, description="Maximum suggested groups to return"),
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Read-only, non-authoritative topic/language groupings across eligible conversations."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        groups = await conversation_gateway.list_suggested_groups(
+            _conversation_api_context(tenant_id=tenant_id, user_id=user_id),
+            include_archived=include_archived,
+            max_groups=max_groups,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _handle_collection_route_error(exc, default_detail="Organization suggestions unavailable")
+    payload = SuggestedGroupsResponse(
+        groups=[
+            SuggestedConversationGroupResponse(
+                suggestion_key=g.suggestion_key,
+                suggested_name=g.suggested_name,
+                group_kind=g.group_kind,
+                authority=g.authority,
+                persisted=g.persisted,
+                reasons=list(g.reasons),
+                shared_terms=list(g.shared_terms),
+                members=[
+                    SuggestedGroupMemberResponse(
+                        conversation_id=m.conversation_id,
+                        title=m.title,
+                        updated_at=m.updated_at,
+                        is_active=m.is_active,
+                    )
+                    for m in g.members
+                ],
+            )
+            for g in groups
+        ]
+    )
+    return JSONResponse(
+        content=payload.model_dump(mode="json"),
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @router.get("/health")
 async def health_check() -> Dict[str, str]:
     return {
@@ -598,6 +925,9 @@ async def list_conversations(
     before_conversation_id: Optional[str] = Query(
         None, max_length=36, description="Keyset cursor conversation ID tiebreaker"
     ),
+    collection_id: Optional[str] = Query(
+        None, max_length=36, description="Optional saved collection filter"
+    ),
     conversation_gateway: ConversationRuntimeGateway = Depends(
         get_conversation_runtime_gateway
     ),
@@ -620,6 +950,20 @@ async def list_conversations(
             raise HTTPException(
                 status_code=400, detail="Invalid conversation pagination cursor"
             ) from None
+    if (
+        collection_id is not None
+        and not isinstance(collection_id, str)
+        and hasattr(collection_id, "default")
+    ):
+        collection_id = collection_id.default
+    normalized_collection_id: Optional[str] = None
+    if collection_id is not None:
+        try:
+            normalized_collection_id = str(uuid.UUID(str(collection_id)))
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(
+                status_code=400, detail="Invalid collection filter id"
+            ) from None
     try:
         user_id = _require_user_id(user_ctx)
         context = _conversation_api_context(
@@ -627,6 +971,11 @@ async def list_conversations(
             user_id=user_id,
         )
         use_cursor = normalized_before_at is not None
+        collection_kwargs = (
+            {"collection_id": normalized_collection_id}
+            if normalized_collection_id is not None
+            else {}
+        )
         snapshots = await conversation_gateway.list_owned_snapshots(
             context,
             active_only=active_only,
@@ -634,23 +983,29 @@ async def list_conversations(
             offset=0 if use_cursor else offset,
             before_updated_at=normalized_before_at,
             before_conversation_id=normalized_before_id,
+            **collection_kwargs,
         )
         total_count = await conversation_gateway.count_owned_conversations(
             context,
             active_only=active_only,
+            **collection_kwargs,
         )
         if use_cursor:
             has_more = len(snapshots) > limit
-            page_snapshots = snapshots[:limit]
-        else:
-            page_snapshots = snapshots
-            has_more = offset + len(page_snapshots) < total_count
+            snapshots = snapshots[:limit]
+            return ConversationListResponse(
+                conversations=[
+                    _canonical_snapshot_to_response(snapshot) for snapshot in snapshots
+                ],
+                total_count=total_count,
+                has_more=has_more,
+            )
         return ConversationListResponse(
             conversations=[
-                _canonical_snapshot_to_response(snapshot) for snapshot in page_snapshots
+                _canonical_snapshot_to_response(snapshot) for snapshot in snapshots
             ],
             total_count=total_count,
-            has_more=has_more,
+            has_more=offset + len(snapshots) < total_count,
         )
     except HTTPException:
         raise
@@ -955,6 +1310,62 @@ async def refresh_conversation_recall(
             extra={"error_type": type(error).__name__},
         )
         raise HTTPException(status_code=503, detail="Conversation recall unavailable") from None
+
+
+@router.get("/{conversation_id}/related", response_model=RelatedConversationsResponse)
+async def get_related_conversations(
+    conversation_id: str,
+    include_archived: bool = Query(False, description="Include archived conversations in related matches"),
+    limit: int = Query(5, ge=1, le=10, description="Maximum related conversations to return"),
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Read-only related conversations (saved collections + non-authoritative suggestions)."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        normalized_id = str(uuid.UUID(str(conversation_id)))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=400, detail="Invalid conversation id") from None
+    try:
+        items = await conversation_gateway.get_related_conversations(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                conversation_id=normalized_id,
+            ),
+            include_archived=include_archived,
+            limit=limit,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _handle_collection_route_error(exc, default_detail="Related conversations unavailable")
+    payload = RelatedConversationsResponse(
+        conversation_id=normalized_id,
+        related=[
+            RelatedConversationResponse(
+                conversation_id=item.conversation_id,
+                title=item.title,
+                updated_at=item.updated_at,
+                is_active=item.is_active,
+                authority=item.authority,
+                persisted=item.persisted,
+                relationship_kind=item.relationship_kind,
+                score=item.score,
+                reasons=list(item.reasons),
+                shared_terms=list(item.shared_terms),
+                collection_names=list(item.collection_names),
+            )
+            for item in items
+        ],
+    )
+    return JSONResponse(
+        content=payload.model_dump(mode="json"),
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 @router.get("/{conversation_id}/draft", response_model=ComposerDraftResponse | AttachmentComposerDraftResponse)
 async def get_composer_draft(

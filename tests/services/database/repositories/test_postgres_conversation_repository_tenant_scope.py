@@ -684,3 +684,82 @@ async def test_hybrid_search_sql_enforces_scope_and_branches_without_vectors() -
     assert bad_res.success is False
     assert bad_res.error == "invalid_conversation_search_query"
     assert bad_session.executions == []
+
+
+@pytest.mark.asyncio
+async def test_collections_and_organization_sql_enforces_rls_and_non_private_scope() -> None:
+    from ai_karen_engine.services.database.repositories.conversation_repository import (
+        ConversationQuery,
+    )
+
+    class _ScalarResult(_Result):
+        def __init__(self, *, scalar: Any = None, rowcount: int = 0, rows: list[Any] | None = None) -> None:
+            super().__init__(rowcount=rowcount, rows=rows)
+            self._scalar = scalar
+
+        def scalar_one_or_none(self) -> Any:
+            return self._scalar
+
+    tenant_id = "11111111-1111-1111-1111-111111111111"
+    user_id = "22222222-2222-2222-2222-222222222222"
+    col_id = "33333333-3333-3333-3333-333333333333"
+    conv_id = "44444444-4444-4444-4444-444444444444"
+
+    # 1. list_collections fails closed if table missing
+    missing_session = _Session([
+        _Result(), _Result(), _Result(), _Result(), _Result(), _ScalarResult(scalar=False),
+    ])
+    missing_res = await _repository(missing_session).list_collections(tenant_id, user_id)
+    assert missing_res.success is False
+    assert missing_res.error == "conversation_collections_storage_unavailable"
+
+    # 2. add_collection_member rejects private-persona conversation before inserting membership
+    priv_session = _Session([
+        _Result(),
+        _Result(),
+        _Result(),
+        _ScalarResult(scalar=True),
+        _ScalarResult(scalar=1),
+        _Result(rows=[SimpleNamespace(is_ordinary=False)]),
+    ])
+    priv_session.begin = lambda: priv_session  # type: ignore[attr-defined]
+    priv_res = await _repository(priv_session).add_collection_member(
+        col_id, conv_id, tenant_id=tenant_id, user_id=user_id,
+    )
+    assert priv_res.success is False
+    assert priv_res.error == "private_persona_collection_denied"
+
+    # 3. list_organization_candidates runs READ ONLY with RLS and persona exclusion
+    cand_session = _Session([
+        _Result(), _Result(), _Result(), _Result(), _Result(), _Result(rows=[]),
+    ])
+    cand_res = await _repository(cand_session).list_organization_candidates(
+        tenant_id, user_id, include_archived=False, limit=50,
+    )
+    assert cand_res.success is True
+    assert cand_res.data == ()
+    assert "SET TRANSACTION READ ONLY" in cand_session.executions[0][0]
+    cand_sql, _ = cand_session.executions[-1]
+    assert "persona_scope_id" in cand_sql
+    assert "COALESCE(c.is_active, TRUE)" in cand_sql
+
+    # 4. list_conversations(collection_id=...) validates scope and joins conversation_collection_members with RLS
+    bad_col_session = _Session([])
+    bad_col_res = await _repository(bad_col_session).list_conversations(
+        ConversationQuery(tenant_id=tenant_id, user_id=user_id, collection_id="not-a-uuid"),
+    )
+    assert bad_col_res.success is False
+    assert bad_col_res.error == "invalid_conversation_collection_id"
+    assert bad_col_session.executions == []
+
+    list_col_session = _Session([
+        _Result(), _Result(), _Result(), _Result(), _ScalarResult(scalar=True), _Result(rows=[]),
+    ])
+    list_col_res = await _repository(list_col_session).list_conversations(
+        ConversationQuery(tenant_id=tenant_id, user_id=user_id, collection_id=col_id),
+    )
+    assert list_col_res.success is True
+    list_sql, list_params = list_col_session.executions[-1]
+    assert "conversation_collection_members" in list_sql
+    assert "persona_scope_id" in list_sql
+    assert list_params["collection_id"] == col_id

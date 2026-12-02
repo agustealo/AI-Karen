@@ -46,6 +46,45 @@ type HybridSearchPage = {
   retrieval_mode: string;
   semantic_status: string;
 };
+type RelatedConversationBrief = {
+  conversation_id: string;
+  title: string;
+  updated_at: string;
+  is_active: boolean;
+  authority: "saved_collection" | "suggested" | string;
+  persisted: boolean;
+  relationship_kind: string;
+  score: number;
+  reasons: string[];
+  shared_terms: string[];
+  collection_names: string[];
+};
+type ConversationCollection = {
+  collection_id: string;
+  name: string;
+  description?: string | null;
+  conversation_ids: string[];
+  conversation_count: number;
+  created_at: string;
+  updated_at: string;
+};
+type SuggestedGroupMember = {
+  conversation_id: string;
+  title: string;
+  updated_at: string;
+  is_active: boolean;
+};
+type SuggestedConversationGroup = {
+  suggestion_key: string;
+  suggested_name: string;
+  group_kind: string;
+  authority: "suggested" | string;
+  persisted: boolean;
+  reasons: string[];
+  shared_terms: string[];
+  members: SuggestedGroupMember[];
+};
+type DiscoveryBrowseTab = "recent" | "collections" | "suggestions";
 type ConversationRecallBrief = {
   schema_version: string;
   conversation_id: string;
@@ -96,6 +135,7 @@ type ConversationRecallBrief = {
     is_current: boolean;
     stored_at: string | null;
   };
+  related_conversations?: RelatedConversationBrief[];
 };
 const SEARCH_LIMIT = 20;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -279,6 +319,35 @@ function ConversationDiscovery({
   const [hybridResult, setHybridResult] = useState<{ scope: ApiPrincipalScope; page: HybridSearchPage } | null>(null);
   const [error, setError] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [browseTab, setBrowseTab] = useState<DiscoveryBrowseTab>("recent");
+  const [collectionsState, setCollectionsState] = useState<{
+    scope: ApiPrincipalScope;
+    items: ConversationCollection[];
+  } | null>(null);
+  const [collectionsLoading, setCollectionsLoading] = useState(false);
+  const [collectionsError, setCollectionsError] = useState<string | null>(null);
+  const [newCollectionName, setNewCollectionName] = useState("");
+  const [collectionBusy, setCollectionBusy] = useState(false);
+  const [expandedCollectionId, setExpandedCollectionId] = useState<string | null>(null);
+  const [collectionMembersState, setCollectionMembersState] = useState<{
+    scope: ApiPrincipalScope;
+    collectionId: string;
+    items: Array<{ id: string; title: string; is_active?: boolean; summary?: string | null; message_count?: number }>;
+  } | null>(null);
+  const [collectionMembersLoading, setCollectionMembersLoading] = useState(false);
+  const [renamingCollectionId, setRenamingCollectionId] = useState<string | null>(null);
+  const [collectionRenameDraft, setCollectionRenameDraft] = useState("");
+  const [confirmDeleteCollectionId, setConfirmDeleteCollectionId] = useState<string | null>(null);
+  const [suggestionsState, setSuggestionsState] = useState<{
+    scope: ApiPrincipalScope;
+    items: SuggestedConversationGroup[];
+  } | null>(null);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [suggestionsError, setSuggestionsError] = useState<string | null>(null);
+  const [savingSuggestionKey, setSavingSuggestionKey] = useState<string | null>(null);
+  const [orgActionError, setOrgActionError] = useState<string | null>(null);
+  const [orgNotice, setOrgNotice] = useState<string | null>(null);
+  const orgSeqRef = useRef(0);
   const pending = useRef<AbortController | null>(null);
   const live = useRef(false);
 
@@ -288,6 +357,7 @@ function ConversationDiscovery({
   };
   useLayoutEffect(() => {
     live.current = true;
+    orgSeqRef.current += 1;
     setQuery("");
     setSearchMode("exact");
     setDateRange("all");
@@ -296,6 +366,24 @@ function ConversationDiscovery({
     setHybridResult(null);
     setLoading(false);
     setError(false);
+    setBrowseTab("recent");
+    setCollectionsState(null);
+    setCollectionsLoading(false);
+    setCollectionsError(null);
+    setNewCollectionName("");
+    setCollectionBusy(false);
+    setExpandedCollectionId(null);
+    setCollectionMembersState(null);
+    setCollectionMembersLoading(false);
+    setRenamingCollectionId(null);
+    setCollectionRenameDraft("");
+    setConfirmDeleteCollectionId(null);
+    setSuggestionsState(null);
+    setSuggestionsLoading(false);
+    setSuggestionsError(null);
+    setSavingSuggestionKey(null);
+    setOrgActionError(null);
+    setOrgNotice(null);
     return () => { live.current = false; invalidate(); };
   }, [user?.tenant_id, user?.user_id, isAuthenticated]);
 
@@ -308,6 +396,22 @@ function ConversationDiscovery({
   const hybridPage = hybridResult && isAuthenticated && user?.tenant_id === hybridResult.scope.tenant_id &&
     user?.user_id === hybridResult.scope.user_id && isCurrentApiPrincipalScope(hybridResult.scope)
     ? hybridResult.page : null;
+  const scopedCollections = collectionsState && isAuthenticated &&
+    user?.tenant_id === collectionsState.scope.tenant_id &&
+    user?.user_id === collectionsState.scope.user_id &&
+    isCurrentApiPrincipalScope(collectionsState.scope)
+    ? collectionsState.items : null;
+  const scopedSuggestions = suggestionsState && isAuthenticated &&
+    user?.tenant_id === suggestionsState.scope.tenant_id &&
+    user?.user_id === suggestionsState.scope.user_id &&
+    isCurrentApiPrincipalScope(suggestionsState.scope)
+    ? suggestionsState.items : null;
+  const scopedCollectionMembers = collectionMembersState && isAuthenticated &&
+    user?.tenant_id === collectionMembersState.scope.tenant_id &&
+    user?.user_id === collectionMembersState.scope.user_id &&
+    isCurrentApiPrincipalScope(collectionMembersState.scope) &&
+    collectionMembersState.collectionId === expandedCollectionId
+    ? collectionMembersState.items : null;
 
   const search = async (cursor?: SearchHit, hybridCursor?: HybridSearchHit) => {
     if (disabled || pending.current || !needle || !isAuthenticated || !user) return;
@@ -379,6 +483,223 @@ function ConversationDiscovery({
     }
     if (!needle && !captureApiPrincipalScope(user.tenant_id, user.user_id)) return;
     onOpen(id);
+  };
+
+  const loadCollections = async () => {
+    if (!isAuthenticated || !user) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) return;
+    const seq = ++orgSeqRef.current;
+    setCollectionsLoading(true);
+    setCollectionsError(null);
+    try {
+      const resp = await apiClient.get<{ collections?: ConversationCollection[] }>(
+        "/api/conversations/collections",
+        scope,
+      );
+      if (!live.current || seq !== orgSeqRef.current || !isCurrentApiPrincipalScope(scope)) return;
+      setCollectionsState({
+        scope,
+        items: Array.isArray(resp?.collections) ? resp.collections : [],
+      });
+    } catch {
+      if (live.current && seq === orgSeqRef.current && isCurrentApiPrincipalScope(scope)) {
+        setCollectionsError("Collections are unavailable right now.");
+      }
+    } finally {
+      if (live.current && seq === orgSeqRef.current) setCollectionsLoading(false);
+    }
+  };
+
+  const loadCollectionMembers = async (collectionId: string) => {
+    if (!isAuthenticated || !user) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) return;
+    const seq = ++orgSeqRef.current;
+    setExpandedCollectionId(collectionId);
+    setCollectionMembersLoading(true);
+    setOrgActionError(null);
+    try {
+      const resp = await apiClient.get<{
+        conversations?: Array<{
+          id: string;
+          title?: string;
+          is_active?: boolean;
+          summary?: string | null;
+          message_count?: number;
+        }>;
+      }>(
+        `/api/conversations?collection_id=${encodeURIComponent(collectionId)}&active_only=false&limit=50`,
+        scope,
+      );
+      if (!live.current || seq !== orgSeqRef.current || !isCurrentApiPrincipalScope(scope)) return;
+      setCollectionMembersState({
+        scope,
+        collectionId,
+        items: Array.isArray(resp?.conversations)
+          ? resp.conversations.map(item => ({
+              id: item.id,
+              title: item.title || "Untitled conversation",
+              is_active: item.is_active,
+              summary: item.summary ?? null,
+              message_count: item.message_count,
+            }))
+          : [],
+      });
+    } catch {
+      if (live.current && seq === orgSeqRef.current && isCurrentApiPrincipalScope(scope)) {
+        setOrgActionError("Could not load conversations in this collection.");
+      }
+    } finally {
+      if (live.current && seq === orgSeqRef.current) setCollectionMembersLoading(false);
+    }
+  };
+
+  const loadSuggestions = async () => {
+    if (!isAuthenticated || !user) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) return;
+    const seq = ++orgSeqRef.current;
+    setSuggestionsLoading(true);
+    setSuggestionsError(null);
+    try {
+      const resp = await apiClient.get<{ groups?: SuggestedConversationGroup[] }>(
+        "/api/conversations/organization/suggestions",
+        scope,
+      );
+      if (!live.current || seq !== orgSeqRef.current || !isCurrentApiPrincipalScope(scope)) return;
+      setSuggestionsState({
+        scope,
+        items: Array.isArray(resp?.groups) ? resp.groups : [],
+      });
+    } catch {
+      if (live.current && seq === orgSeqRef.current && isCurrentApiPrincipalScope(scope)) {
+        setSuggestionsError("Suggested groups are unavailable right now.");
+      }
+    } finally {
+      if (live.current && seq === orgSeqRef.current) setSuggestionsLoading(false);
+    }
+  };
+
+  const handleCreateCollection = async (name: string, conversationIds: string[] = [], suggestionKey?: string) => {
+    if (!isAuthenticated || !user || collectionBusy) return;
+    const clean = name.trim();
+    if (!clean) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) return;
+    setCollectionBusy(true);
+    if (suggestionKey) setSavingSuggestionKey(suggestionKey);
+    setOrgActionError(null);
+    setOrgNotice(null);
+    try {
+      const created = await apiClient.post<ConversationCollection>(
+        "/api/conversations/collections",
+        { name: clean, conversation_ids: conversationIds },
+        {},
+        scope,
+      );
+      if (!live.current || !isCurrentApiPrincipalScope(scope)) return;
+      setNewCollectionName("");
+      setOrgNotice(`Saved collection "${created.name}".`);
+      await loadCollections();
+    } catch {
+      if (live.current && isCurrentApiPrincipalScope(scope)) {
+        setOrgActionError("Could not save collection. Check that the name is unique.");
+      }
+    } finally {
+      if (live.current) {
+        setCollectionBusy(false);
+        setSavingSuggestionKey(null);
+      }
+    }
+  };
+
+  const handleRenameCollection = async (collectionId: string) => {
+    if (!isAuthenticated || !user || collectionBusy) return;
+    const clean = collectionRenameDraft.trim();
+    if (!clean) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) return;
+    setCollectionBusy(true);
+    setOrgActionError(null);
+    setOrgNotice(null);
+    try {
+      const updated = await apiClient.patch<ConversationCollection>(
+        `/api/conversations/collections/${encodeURIComponent(collectionId)}`,
+        { name: clean },
+        {},
+        scope,
+      );
+      if (!live.current || !isCurrentApiPrincipalScope(scope)) return;
+      setRenamingCollectionId(null);
+      setCollectionRenameDraft("");
+      setOrgNotice(`Renamed collection to "${updated.name}".`);
+      await loadCollections();
+    } catch {
+      if (live.current && isCurrentApiPrincipalScope(scope)) {
+        setOrgActionError("Could not rename collection.");
+      }
+    } finally {
+      if (live.current) setCollectionBusy(false);
+    }
+  };
+
+  const handleDeleteCollection = async (collectionId: string) => {
+    if (!isAuthenticated || !user || collectionBusy) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) return;
+    setCollectionBusy(true);
+    setOrgActionError(null);
+    setOrgNotice(null);
+    try {
+      await apiClient.delete(
+        `/api/conversations/collections/${encodeURIComponent(collectionId)}`,
+        undefined,
+        {},
+        scope,
+      );
+      if (!live.current || !isCurrentApiPrincipalScope(scope)) return;
+      setConfirmDeleteCollectionId(null);
+      if (expandedCollectionId === collectionId) {
+        setExpandedCollectionId(null);
+        setCollectionMembersState(null);
+      }
+      setOrgNotice("Collection deleted. Conversations remain in your history.");
+      await loadCollections();
+    } catch {
+      if (live.current && isCurrentApiPrincipalScope(scope)) {
+        setOrgActionError("Could not delete collection.");
+      }
+    } finally {
+      if (live.current) setCollectionBusy(false);
+    }
+  };
+
+  const handleRemoveFromCollection = async (collectionId: string, conversationId: string) => {
+    if (!isAuthenticated || !user || collectionBusy) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) return;
+    setCollectionBusy(true);
+    setOrgActionError(null);
+    try {
+      await apiClient.delete(
+        `/api/conversations/collections/${encodeURIComponent(collectionId)}/members/${encodeURIComponent(conversationId)}`,
+        undefined,
+        {},
+        scope,
+      );
+      if (!live.current || !isCurrentApiPrincipalScope(scope)) return;
+      await loadCollections();
+      if (expandedCollectionId === collectionId) {
+        await loadCollectionMembers(collectionId);
+      }
+    } catch {
+      if (live.current && isCurrentApiPrincipalScope(scope)) {
+        setOrgActionError("Could not remove conversation from collection.");
+      }
+    } finally {
+      if (live.current) setCollectionBusy(false);
+    }
   };
 
   const renderSessionButton = (session: Session) => {
@@ -502,20 +823,223 @@ function ConversationDiscovery({
           <p role="status" className="py-3 text-sm text-muted-foreground">Verify your account before searching conversations.</p>
         ) : !needle ? (
           <>
-            <p className="py-1 text-xs text-muted-foreground">{recentHeaderText}</p>
-            {dateGroups ? (
-              <div className="space-y-2">
-                {dateGroups.map(group => (
-                  <div key={group.label} role="group" aria-label={group.label}>
-                    <p className="px-3 py-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                      {group.label}
-                    </p>
-                    {group.items.map(renderSessionButton)}
+            <div role="tablist" aria-label="Conversation library view" className="mb-2 flex flex-wrap gap-1">
+              <button type="button" role="tab" aria-selected={browseTab === "recent"}
+                onClick={() => setBrowseTab("recent")}
+                className="rounded-md border border-input px-2 py-1 text-xs font-medium aria-selected:bg-muted">
+                Recent
+              </button>
+              <button type="button" role="tab" aria-selected={browseTab === "collections"}
+                onClick={() => {
+                  setBrowseTab("collections");
+                  setOrgActionError(null);
+                  void loadCollections();
+                }}
+                className="rounded-md border border-input px-2 py-1 text-xs font-medium aria-selected:bg-muted">
+                Collections
+              </button>
+              <button type="button" role="tab" aria-selected={browseTab === "suggestions"}
+                onClick={() => {
+                  setBrowseTab("suggestions");
+                  setOrgActionError(null);
+                  void loadSuggestions();
+                }}
+                className="rounded-md border border-input px-2 py-1 text-xs font-medium aria-selected:bg-muted">
+                Suggested groups
+              </button>
+            </div>
+            {orgActionError && <p role="alert" className="py-1 text-xs text-destructive">{orgActionError}</p>}
+            {orgNotice && <p role="status" className="py-1 text-xs text-muted-foreground">{orgNotice}</p>}
+            {browseTab === "recent" ? (
+              <>
+                <p className="py-1 text-xs text-muted-foreground">{recentHeaderText}</p>
+                {dateGroups ? (
+                  <div className="space-y-2">
+                    {dateGroups.map(group => (
+                      <div key={group.label} role="group" aria-label={group.label}>
+                        <p className="px-3 py-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                          {group.label}
+                        </p>
+                        {group.items.map(renderSessionButton)}
+                      </div>
+                    ))}
                   </div>
-                ))}
+                ) : (
+                  sessions.map(renderSessionButton)
+                )}
+              </>
+            ) : browseTab === "collections" ? (
+              <div className="space-y-2 py-1">
+                <div className="flex flex-wrap gap-1.5">
+                  <input aria-label="New collection name" value={newCollectionName} maxLength={80}
+                    onChange={event => setNewCollectionName(event.target.value)}
+                    placeholder="New collection name"
+                    className="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs" />
+                  <button type="button" disabled={disabled || collectionBusy || !newCollectionName.trim()}
+                    onClick={() => void handleCreateCollection(newCollectionName)}
+                    className="h-8 rounded-md border border-input px-2.5 text-xs font-medium hover:bg-muted disabled:opacity-50">
+                    Create collection
+                  </button>
+                </div>
+                {collectionsLoading ? (
+                  <p role="status" className="py-2 text-xs text-muted-foreground">Loading collections…</p>
+                ) : collectionsError ? (
+                  <p role="alert" className="py-2 text-xs text-destructive">{collectionsError}</p>
+                ) : !scopedCollections || scopedCollections.length === 0 ? (
+                  <p role="status" className="py-2 text-xs text-muted-foreground">
+                    No saved collections yet. Create one or save a suggested group.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {scopedCollections.map(col => {
+                      const isExpanded = expandedCollectionId === col.collection_id;
+                      const isRenaming = renamingCollectionId === col.collection_id;
+                      const isDeleting = confirmDeleteCollectionId === col.collection_id;
+                      return (
+                        <div key={col.collection_id} className="rounded-lg border border-border/60 p-2 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <button type="button" aria-expanded={isExpanded}
+                              onClick={() => {
+                                if (isExpanded) {
+                                  setExpandedCollectionId(null);
+                                  setCollectionMembersState(null);
+                                } else {
+                                  void loadCollectionMembers(col.collection_id);
+                                }
+                              }}
+                              className="min-w-0 flex-1 text-left font-medium hover:underline">
+                              <span className="truncate">{col.name}</span>{" "}
+                              <span className="font-normal text-muted-foreground">({col.conversation_count})</span>
+                            </button>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button type="button" disabled={disabled || collectionBusy}
+                                onClick={() => {
+                                  setRenamingCollectionId(col.collection_id);
+                                  setCollectionRenameDraft(col.name);
+                                  setConfirmDeleteCollectionId(null);
+                                }}
+                                className="rounded border border-input px-1.5 py-0.5 text-[11px] hover:bg-muted disabled:opacity-50">
+                                Rename
+                              </button>
+                              <button type="button" disabled={disabled || collectionBusy}
+                                onClick={() => {
+                                  setConfirmDeleteCollectionId(col.collection_id);
+                                  setRenamingCollectionId(null);
+                                }}
+                                className="rounded border border-destructive/50 px-1.5 py-0.5 text-[11px] text-destructive hover:bg-muted disabled:opacity-50">
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                          {isRenaming && (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              <input aria-label="Collection name" value={collectionRenameDraft} maxLength={80}
+                                onChange={event => setCollectionRenameDraft(event.target.value)}
+                                className="h-8 min-w-0 flex-1 rounded border border-input bg-background px-2 text-xs" />
+                              <button type="button" disabled={collectionBusy || !collectionRenameDraft.trim()}
+                                onClick={() => void handleRenameCollection(col.collection_id)}
+                                className="h-8 rounded border border-input px-2 text-xs font-medium hover:bg-muted disabled:opacity-50">
+                                Save name
+                              </button>
+                              <button type="button" onClick={() => setRenamingCollectionId(null)}
+                                className="h-8 rounded border border-input px-2 text-xs">Cancel</button>
+                            </div>
+                          )}
+                          {isDeleting && (
+                            <div className="mt-2 space-y-1.5 rounded border border-destructive/30 p-2">
+                              <p>Delete collection "{col.name}"? Conversations remain in your history.</p>
+                              <div className="flex gap-1.5">
+                                <button type="button" disabled={collectionBusy}
+                                  onClick={() => void handleDeleteCollection(col.collection_id)}
+                                  className="rounded bg-destructive px-2 py-1 text-[11px] text-destructive-foreground disabled:opacity-50">
+                                  Confirm delete collection
+                                </button>
+                                <button type="button" onClick={() => setConfirmDeleteCollectionId(null)}
+                                  className="rounded border border-input px-2 py-1 text-[11px]">Keep collection</button>
+                              </div>
+                            </div>
+                          )}
+                          {isExpanded && (
+                            <div className="mt-2 space-y-1 border-t border-border/50 pt-1.5">
+                              {collectionMembersLoading ? (
+                                <p role="status" className="text-muted-foreground">Loading collection conversations…</p>
+                              ) : !scopedCollectionMembers || scopedCollectionMembers.length === 0 ? (
+                                <p className="text-muted-foreground">No conversations in this collection yet.</p>
+                              ) : (
+                                scopedCollectionMembers.map(member => (
+                                  <div key={member.id} className="flex items-center justify-between gap-2">
+                                    <button type="button" disabled={disabled}
+                                      onClick={() => openResult(member.id)}
+                                      className="min-w-0 flex-1 truncate rounded px-2 py-1 text-left hover:bg-muted disabled:opacity-50">
+                                      {member.title}{member.is_active === false ? " (Archived)" : ""}
+                                    </button>
+                                    <button type="button" disabled={disabled || collectionBusy}
+                                      onClick={() => void handleRemoveFromCollection(col.collection_id, member.id)}
+                                      className="shrink-0 rounded border border-input px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted disabled:opacity-50">
+                                      Remove
+                                    </button>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             ) : (
-              sessions.map(renderSessionButton)
+              <div className="space-y-2 py-1">
+                <p role="status" className="text-xs text-muted-foreground">
+                  Suggested groups (not saved) — derived from eligible history. Conversations remain separate and are never merged.
+                </p>
+                {suggestionsLoading ? (
+                  <p role="status" className="py-2 text-xs text-muted-foreground">Analyzing related topics…</p>
+                ) : suggestionsError ? (
+                  <p role="alert" className="py-2 text-xs text-destructive">{suggestionsError}</p>
+                ) : !scopedSuggestions || scopedSuggestions.length === 0 ? (
+                  <p role="status" className="py-2 text-xs text-muted-foreground">No suggested groups available yet.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {scopedSuggestions.map(group => (
+                      <div key={group.suggestion_key} className="rounded-lg border border-border/60 p-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-medium text-foreground">
+                              {group.suggested_name}{" "}
+                              <span className="font-normal text-muted-foreground">· Suggested (not saved)</span>
+                            </p>
+                            {group.reasons[0] && (
+                              <p className="text-[11px] text-muted-foreground">{group.reasons[0]}</p>
+                            )}
+                          </div>
+                          <button type="button"
+                            disabled={disabled || collectionBusy || savingSuggestionKey === group.suggestion_key}
+                            onClick={() => void handleCreateCollection(
+                              group.suggested_name,
+                              group.members.map(m => m.conversation_id),
+                              group.suggestion_key,
+                            )}
+                            className="shrink-0 rounded border border-input px-2 py-1 text-[11px] font-medium hover:bg-muted disabled:opacity-50">
+                            {savingSuggestionKey === group.suggestion_key ? "Saving…" : "Save as collection"}
+                          </button>
+                        </div>
+                        <div className="mt-1.5 space-y-1 border-t border-border/50 pt-1">
+                          {group.members.map(member => (
+                            <button key={member.conversation_id} type="button" disabled={disabled}
+                              data-conversation-id={member.conversation_id}
+                              onClick={() => openResult(member.conversation_id)}
+                              className="block w-full truncate rounded px-2 py-1 text-left hover:bg-muted disabled:opacity-50">
+                              {member.title}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
           </>
         ) : loading ? (
@@ -573,7 +1097,7 @@ function ConversationDiscovery({
           <p role="status" className="py-3 text-sm text-muted-foreground">Submit a search to find matching conversations.</p>
         )}
       </div>
-      {!needle && sessionsListError && (
+      {!needle && browseTab === "recent" && sessionsListError && (
         <div role="alert" className="flex items-center justify-between gap-2 text-xs text-destructive">
           <span>{sessionsListError}</span>
           {onRetryList && (
@@ -585,7 +1109,7 @@ function ConversationDiscovery({
           )}
         </div>
       )}
-      {!needle && hasMoreSessions && onLoadMore && (
+      {!needle && browseTab === "recent" && hasMoreSessions && onLoadMore && (
         <button type="button" disabled={disabled || isLoadingMoreSessions}
           onClick={() => void onLoadMore()}
           className="min-h-10 w-full rounded-lg border border-input px-3 text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
@@ -633,6 +1157,7 @@ export function KarenCopilotConsumerChat({
     refreshSessions,
     loadMoreSessions,
     updateSessionTitle,
+    archiveSession,
     deleteSessionWithOutcome,
     isLoadingSessions,
     error: sessionError,
@@ -665,6 +1190,15 @@ export function KarenCopilotConsumerChat({
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [managedConversationId, setManagedConversationId] = useState<string | null>(null);
+  const [manageCollectionsOpen, setManageCollectionsOpen] = useState(false);
+  const [manageCollectionsLoading, setManageCollectionsLoading] = useState(false);
+  const [manageCollectionsError, setManageCollectionsError] = useState<string | null>(null);
+  const [manageCollectionsState, setManageCollectionsState] = useState<{
+    scope: ApiPrincipalScope;
+    items: ConversationCollection[];
+  } | null>(null);
+  const [collectionMembershipBusyId, setCollectionMembershipBusyId] = useState<string | null>(null);
+  const [quickCollectionName, setQuickCollectionName] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
   const historyButtonRef = useRef<HTMLButtonElement>(null);
   const recallButtonRef = useRef<HTMLButtonElement>(null);
@@ -683,6 +1217,12 @@ export function KarenCopilotConsumerChat({
     setDeleteConfirm(false);
     setTitleDraft("");
     setManagedConversationId(null);
+    setManageCollectionsOpen(false);
+    setManageCollectionsLoading(false);
+    setManageCollectionsError(null);
+    setManageCollectionsState(null);
+    setCollectionMembershipBusyId(null);
+    setQuickCollectionName("");
     setRecallOpen(false);
     setRecallLoading(false);
     setRecallRefreshing(false);
@@ -843,6 +1383,123 @@ export function KarenCopilotConsumerChat({
     }
   }, [currentSession, managedConversationId, deleteConfirm, deleteSessionWithOutcome]);
 
+  const toggleArchiveConversation = useCallback(async () => {
+    if (
+      !currentSession ||
+      managedConversationId !== currentSession.id ||
+      pendingRef.current ||
+      busyRef.current ||
+      typeof archiveSession !== "function"
+    ) {
+      return;
+    }
+    const targetArchived = !currentSession.isArchived;
+    pendingRef.current = true;
+    setNavigationBusy(true);
+    setNavigationError(null);
+    try {
+      const saved = await archiveSession(managedConversationId, targetArchived);
+      if (saved !== true) {
+        setNavigationError("Karen could not update archive state for this conversation.");
+        return;
+      }
+      setManageOpen(false);
+    } catch {
+      setNavigationError("Karen could not update archive state for this conversation.");
+    } finally {
+      pendingRef.current = false;
+      setNavigationBusy(false);
+    }
+  }, [archiveSession, currentSession, managedConversationId]);
+
+  const loadManagedCollections = useCallback(async () => {
+    if (!isAuthenticated || !user) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) return;
+    setManageCollectionsLoading(true);
+    setManageCollectionsError(null);
+    try {
+      const resp = await apiClient.get<{ collections?: ConversationCollection[] }>(
+        "/api/conversations/collections",
+        scope,
+      );
+      if (!isCurrentApiPrincipalScope(scope)) return;
+      setManageCollectionsState({
+        scope,
+        items: Array.isArray(resp?.collections) ? resp.collections : [],
+      });
+    } catch {
+      if (isCurrentApiPrincipalScope(scope)) {
+        setManageCollectionsError("Collections are unavailable right now.");
+      }
+    } finally {
+      setManageCollectionsLoading(false);
+    }
+  }, [isAuthenticated, user]);
+
+  const toggleCurrentCollectionMembership = useCallback(async (collection: ConversationCollection) => {
+    if (!currentSession || !isAuthenticated || !user || collectionMembershipBusyId) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) return;
+    const isMember = collection.conversation_ids.includes(currentSession.id);
+    setCollectionMembershipBusyId(collection.collection_id);
+    setManageCollectionsError(null);
+    try {
+      if (isMember) {
+        await apiClient.delete(
+          `/api/conversations/collections/${encodeURIComponent(collection.collection_id)}/members/${encodeURIComponent(currentSession.id)}`,
+          undefined,
+          {},
+          scope,
+        );
+      } else {
+        await apiClient.put(
+          `/api/conversations/collections/${encodeURIComponent(collection.collection_id)}/members/${encodeURIComponent(currentSession.id)}`,
+          undefined,
+          {},
+          scope,
+        );
+      }
+      if (isCurrentApiPrincipalScope(scope)) {
+        await loadManagedCollections();
+      }
+    } catch {
+      if (isCurrentApiPrincipalScope(scope)) {
+        setManageCollectionsError("Could not update collection membership.");
+      }
+    } finally {
+      setCollectionMembershipBusyId(null);
+    }
+  }, [collectionMembershipBusyId, currentSession, isAuthenticated, loadManagedCollections, user]);
+
+  const createQuickCollectionForCurrent = useCallback(async () => {
+    if (!currentSession || !isAuthenticated || !user || collectionMembershipBusyId) return;
+    const clean = quickCollectionName.trim();
+    if (!clean) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) return;
+    setCollectionMembershipBusyId("create");
+    setManageCollectionsError(null);
+    try {
+      await apiClient.post(
+        "/api/conversations/collections",
+        { name: clean, conversation_ids: [currentSession.id] },
+        {},
+        scope,
+      );
+      if (isCurrentApiPrincipalScope(scope)) {
+        setQuickCollectionName("");
+        await loadManagedCollections();
+      }
+    } catch {
+      if (isCurrentApiPrincipalScope(scope)) {
+        setManageCollectionsError("Could not create collection.");
+      }
+    } finally {
+      setCollectionMembershipBusyId(null);
+    }
+  }, [collectionMembershipBusyId, currentSession, isAuthenticated, loadManagedCollections, quickCollectionName, user]);
+
   if (isLoadingSessions) {
     return (
       <div role="status" className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
@@ -946,15 +1603,77 @@ export function KarenCopilotConsumerChat({
       {!strictInitialSession && manageOpen && (
         <section aria-label="Conversation options" className="shrink-0 border-b border-border/60 bg-background px-4 py-3">
           {!editingTitle && !deleteConfirm && (
-            <div className="flex flex-wrap gap-2">
-              <button type="button" disabled={navigationBusy || runBusy}
-                onClick={() => { setEditingTitle(true); setTitleDraft(currentSession.title || ""); }}
-                className="min-h-11 rounded-lg border border-input px-3 text-sm">Rename conversation</button>
-              <button type="button" disabled={navigationBusy || runBusy}
-                onClick={() => setDeleteConfirm(true)}
-                className="min-h-11 rounded-lg border border-destructive/50 px-3 text-sm text-destructive">
-                Delete conversation
-              </button>
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-2">
+                <button type="button" disabled={navigationBusy || runBusy}
+                  onClick={() => { setEditingTitle(true); setTitleDraft(currentSession.title || ""); }}
+                  className="min-h-11 rounded-lg border border-input px-3 text-sm">Rename conversation</button>
+                {typeof archiveSession === "function" && (
+                  <button type="button" disabled={navigationBusy || runBusy}
+                    onClick={() => void toggleArchiveConversation()}
+                    className="min-h-11 rounded-lg border border-input px-3 text-sm">
+                    {currentSession.isArchived ? "Restore conversation" : "Archive conversation"}
+                  </button>
+                )}
+                <button type="button" disabled={navigationBusy || runBusy} aria-expanded={manageCollectionsOpen}
+                  onClick={() => {
+                    const opening = !manageCollectionsOpen;
+                    setManageCollectionsOpen(opening);
+                    if (opening) void loadManagedCollections();
+                  }}
+                  className="min-h-11 rounded-lg border border-input px-3 text-sm">
+                  Collections
+                </button>
+                <button type="button" disabled={navigationBusy || runBusy}
+                  onClick={() => setDeleteConfirm(true)}
+                  className="min-h-11 rounded-lg border border-destructive/50 px-3 text-sm text-destructive">
+                  Delete conversation
+                </button>
+              </div>
+              {manageCollectionsOpen && (
+                <div role="region" aria-label="Conversation collections" className="space-y-2 rounded-lg border border-border/60 p-3 text-xs">
+                  {manageCollectionsLoading ? (
+                    <p role="status" className="text-muted-foreground">Loading collections…</p>
+                  ) : manageCollectionsError ? (
+                    <p role="alert" className="text-destructive">{manageCollectionsError}</p>
+                  ) : null}
+                  {manageCollectionsState &&
+                    user?.tenant_id === manageCollectionsState.scope.tenant_id &&
+                    user?.user_id === manageCollectionsState.scope.user_id &&
+                    isCurrentApiPrincipalScope(manageCollectionsState.scope) && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {manageCollectionsState.items.length === 0 ? (
+                          <p className="text-muted-foreground">No saved collections yet.</p>
+                        ) : (
+                          manageCollectionsState.items.map(col => {
+                            const isMember = col.conversation_ids.includes(currentSession.id);
+                            const busy = collectionMembershipBusyId === col.collection_id;
+                            return (
+                              <button key={col.collection_id} type="button" disabled={busy || navigationBusy || runBusy}
+                                aria-pressed={isMember}
+                                onClick={() => void toggleCurrentCollectionMembership(col)}
+                                className="rounded-md border border-input px-2.5 py-1 text-xs hover:bg-muted aria-pressed:bg-muted aria-pressed:font-medium disabled:opacity-50">
+                                {isMember ? `In "${col.name}" (Remove)` : `Add to "${col.name}"`}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    <input aria-label="New collection for this conversation" value={quickCollectionName} maxLength={80}
+                      onChange={event => setQuickCollectionName(event.target.value)}
+                      placeholder="Create collection and add"
+                      className="h-8 min-w-0 flex-1 rounded border border-input bg-background px-2 text-xs" />
+                    <button type="button"
+                      disabled={Boolean(collectionMembershipBusyId) || !quickCollectionName.trim() || navigationBusy || runBusy}
+                      onClick={() => void createQuickCollectionForCurrent()}
+                      className="h-8 rounded border border-input px-2.5 text-xs font-medium hover:bg-muted disabled:opacity-50">
+                      Create and add
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
           {editingTitle && (
@@ -1120,6 +1839,26 @@ export function KarenCopilotConsumerChat({
                     <ul className="space-y-1 text-muted-foreground">
                       {recallBrief.user_decisions.map(item => (
                         <li key={item.source_message_id}>{item.text}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {recallBrief.related_conversations && recallBrief.related_conversations.length > 0 && (
+                  <div className="sm:col-span-2">
+                    <p className="font-medium text-foreground">Related conversations</p>
+                    <ul className="mt-1 space-y-1">
+                      {recallBrief.related_conversations.map(item => (
+                        <li key={item.conversation_id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/50 px-2 py-1">
+                          <button type="button" disabled={navigationBusy || runBusy}
+                            onClick={() => void performNavigation(() => loadSession(item.conversation_id, { canonicalOnly: true }))}
+                            className="min-w-0 flex-1 truncate text-left font-medium text-foreground hover:underline disabled:opacity-50">
+                            {item.title}
+                          </button>
+                          <span className="shrink-0 text-[11px] text-muted-foreground">
+                            {item.authority === "saved_collection" ? "Saved collection" : "Suggested (not saved)"}
+                            {item.reasons[0] ? ` · ${item.reasons[0]}` : ""}
+                          </span>
+                        </li>
                       ))}
                     </ul>
                   </div>

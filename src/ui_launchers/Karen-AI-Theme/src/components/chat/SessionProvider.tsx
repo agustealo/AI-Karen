@@ -35,6 +35,7 @@ export interface Session {
   titleSource?: 'default' | 'generated' | 'user';
   rawUpdatedAt?: string;
   summary?: string | null;
+  isArchived?: boolean;
 }
 
 interface ConversationApiResponse {
@@ -43,6 +44,7 @@ interface ConversationApiResponse {
     title?: string;
     created_at: string;
     updated_at: string;
+    is_active?: boolean;
     message_count?: number;
     messages?: Array<{ content: string }>;
     last_message?: string;
@@ -82,6 +84,7 @@ interface SessionContextType {
   deleteSessionWithOutcome: (sessionId: string) => Promise<SessionDeletionOutcome>;
   deleteSessions: (sessionIds: string[]) => Promise<boolean>;
   updateSessionTitle: (sessionId: string, newTitle: string) => Promise<boolean>;
+  archiveSession: (sessionId: string, archived: boolean) => Promise<boolean>;
 }
 
 /**
@@ -426,6 +429,7 @@ export function SessionProvider({
         titleSource,
         rawUpdatedAt: conversationResponse.updated_at,
         summary: conversationResponse.summary ?? null,
+        isArchived: conversationResponse.is_active === false,
       };
 
       currentSessionRef.current = session;
@@ -493,6 +497,7 @@ export function SessionProvider({
       titleSource,
       rawUpdatedAt: session.updated_at,
       summary: session.summary ?? null,
+      isArchived: session.is_active === false,
     };
   }, []);
 
@@ -574,7 +579,8 @@ export function SessionProvider({
             match.titleSource !== active.titleSource ||
             match.messageCount !== active.messageCount ||
             match.rawUpdatedAt !== active.rawUpdatedAt ||
-            (match.summary ?? null) !== (active.summary ?? null))
+            (match.summary ?? null) !== (active.summary ?? null) ||
+            Boolean(match.isArchived) !== Boolean(active.isArchived))
         ) {
           const updatedCurrent: Session = {
             ...active,
@@ -584,6 +590,7 @@ export function SessionProvider({
             updatedAt: match.updatedAt,
             messageCount: Math.max(active.messageCount, match.messageCount),
             summary: match.summary ?? active.summary ?? null,
+            isArchived: match.isArchived ?? active.isArchived,
           };
           currentSessionRef.current = updatedCurrent;
           setCurrentSession(updatedCurrent);
@@ -899,6 +906,31 @@ export function SessionProvider({
     }
   }, [strictInitialSession]);
 
+  // Archive or restore a session
+  const archiveSession = useCallback(async (sessionId: string, archived: boolean) => {
+    if (strictInitialSession) {
+      throw new Error('Strict conversation cannot change archive state');
+    }
+    try {
+      await apiClient.put(`/api/conversations/${sessionId}`, { is_active: !archived });
+      const nextSessions = sessionsRef.current.map(s =>
+        s.id === sessionId ? { ...s, isArchived: archived } : s,
+      );
+      sessionsRef.current = nextSessions;
+      setSessions(nextSessions);
+      if (currentSessionRef.current?.id === sessionId) {
+        const updatedCurrent: Session = { ...currentSessionRef.current, isArchived: archived };
+        currentSessionRef.current = updatedCurrent;
+        setCurrentSession(updatedCurrent);
+      }
+      return true;
+    } catch (err) {
+      console.error('Failed to update conversation archive state:', err);
+      setError('Failed to update archive state. Please try again.');
+      return false;
+    }
+  }, [strictInitialSession]);
+
   // Initialize sessions on mount
   useEffect(() => {
     const bootstrapKey = JSON.stringify([strictInitialSession, initialSessionId ?? null, scopedActiveSessionKey]);
@@ -972,6 +1004,7 @@ export function SessionProvider({
       deleteSessionWithOutcome,
       deleteSessions,
       updateSessionTitle,
+      archiveSession,
     }}>
       {children}
     </SessionContext.Provider>
