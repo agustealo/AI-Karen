@@ -208,6 +208,8 @@ class ConversationQuery:
     created_after: Optional[datetime] = None
     limit: int = 50
     offset: int = 0
+    before_updated_at: Optional[datetime] = None
+    before_conversation_id: Optional[str] = None
 
 
 class ConversationRepository(Repository):
@@ -256,6 +258,19 @@ class ConversationRepository(Repository):
     @abstractmethod
     async def update_conversation(self, conversation: Conversation) -> RepositoryResult[bool]:
         """Update conversation metadata, title, tags, etc."""
+
+    async def update_title_if_eligible(
+        self,
+        conversation_id: str,
+        tenant_id: str,
+        *,
+        user_id: str,
+        title: str,
+        expected_title_revision: int,
+        title_source: str = "generated",
+    ) -> RepositoryResult[bool]:
+        """Atomically update title only if revision matches and title is not user-owned."""
+        return RepositoryResult(success=False, error="conversation_storage_unavailable")
 
     @abstractmethod
     async def delete_conversation(

@@ -482,3 +482,100 @@ async def test_owned_text_search_storage_failure_is_not_empty_success() -> None:
     assert not result.success
     assert result.error == "conversation_storage_unavailable"
     assert result.data is None
+
+
+@pytest.mark.asyncio
+async def test_list_conversations_uses_deterministic_tiebreaker_and_keyset_cursor() -> None:
+    from datetime import timezone
+    from ai_karen_engine.services.database.repositories.conversation_repository import (
+        ConversationQuery,
+    )
+
+    session = _Session([_Result(rows=[])])
+    cursor_at = datetime(2026, 12, 1, 15, 30, 0, tzinfo=timezone.utc)
+    cursor_id = "11111111-1111-1111-1111-111111111111"
+    result = await _repository(session).list_conversations(
+        ConversationQuery(
+            tenant_id="tenant-a",
+            user_id="user-a",
+            is_active=True,
+            limit=51,
+            offset=20,
+            before_updated_at=cursor_at,
+            before_conversation_id=cursor_id,
+        )
+    )
+    assert result.success is True
+    sql, params = session.executions[0]
+    normalized = " ".join(sql.split())
+    assert "ORDER BY COALESCE(updated_at, created_at, TIMESTAMP '1970-01-01') DESC, conversation_id DESC" in normalized
+    assert "(COALESCE(updated_at, created_at, TIMESTAMP '1970-01-01'), conversation_id) < (CAST(:before_updated_at AS timestamp), CAST(:before_conversation_id AS uuid))" in normalized
+    assert params["offset"] == 0
+    assert params["limit"] == 51
+    assert params["before_updated_at"] == datetime(2026, 12, 1, 15, 30, 0)
+    assert params["before_conversation_id"] == cursor_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"before_updated_at": datetime(2026, 12, 1, 12, 0, 0), "before_conversation_id": None},
+        {"before_updated_at": None, "before_conversation_id": "11111111-1111-1111-1111-111111111111"},
+        {"before_updated_at": datetime(2026, 12, 1, 12, 0, 0), "before_conversation_id": "invalid-uuid"},
+    ],
+)
+async def test_list_conversations_rejects_invalid_cursor_before_sql(bad_kwargs) -> None:
+    from ai_karen_engine.services.database.repositories.conversation_repository import (
+        ConversationQuery,
+    )
+
+    session = _Session([])
+    result = await _repository(session).list_conversations(
+        ConversationQuery(tenant_id="tenant-a", **bad_kwargs)
+    )
+    assert result.success is False
+    assert result.error == "invalid_conversation_cursor"
+    assert session.executions == []
+
+
+@pytest.mark.asyncio
+async def test_update_title_if_eligible_cas_sql_and_input_validation() -> None:
+    # apply_authenticated_transaction_context executes 3 set_config calls + 1 CAS UPDATE
+    session = _Session([_Result(), _Result(), _Result(), _Result(rowcount=1)])
+    session.begin = lambda: session  # type: ignore[attr-defined]
+    repo = _repository(session)
+
+    res = await repo.update_title_if_eligible(
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222",
+        user_id="33333333-3333-3333-3333-333333333333",
+        title="Stopwatch Chat Integration",
+        expected_title_revision=0,
+    )
+    assert res.success is True
+    assert res.data is True
+    update_sql, update_params = session.executions[-1]
+    normalized = " ".join(update_sql.split())
+    assert "title_source" in normalized and "<> 'user'" in normalized
+    assert "= :expected_revision" in normalized
+    assert update_params["next_revision"] == 1
+
+    # Invalid inputs rejected before DB
+    bad_session = _Session([])
+    bad_repo = _repository(bad_session)
+    assert (await bad_repo.update_title_if_eligible(
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222",
+        user_id="33333333-3333-3333-3333-333333333333",
+        title="   ",
+        expected_title_revision=0,
+    )).error == "invalid_conversation_title"
+    assert (await bad_repo.update_title_if_eligible(
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222",
+        user_id="33333333-3333-3333-3333-333333333333",
+        title="Valid",
+        expected_title_revision=True,  # type: ignore[arg-type]
+    )).error == "invalid_conversation_title_revision"
+    assert bad_session.executions == []

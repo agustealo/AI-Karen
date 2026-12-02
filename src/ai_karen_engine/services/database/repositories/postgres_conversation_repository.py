@@ -11,6 +11,7 @@ import logging
 import time
 import uuid
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -37,6 +38,11 @@ from ai_karen_engine.services.database.repositories.conversation_repository impo
     validate_draft_attachment_references,
     draft_attachment_selection_digest,
     verify_completed_attachment_receipt,
+)
+from ai_karen_engine.core.runtime.conversation_title import (
+    TITLE_USER_MAX_LENGTH,
+    current_title_revision,
+    derive_deterministic_conversation_title,
 )
 from ai_karen_engine.services.database.repositories.observability import (
     instrument_repository,
@@ -341,6 +347,22 @@ class PostgresConversationRepository(ConversationRepository):
         self, query: ConversationQuery
     ) -> RepositoryResult[Sequence[Conversation]]:
         start = time.perf_counter()
+        if (query.before_updated_at is None) != (query.before_conversation_id is None):
+            return RepositoryResult(success=False, error="invalid_conversation_cursor")
+        before_updated_at: Optional[datetime] = None
+        before_conversation_id: Optional[str] = None
+        if query.before_updated_at is not None:
+            if not isinstance(query.before_updated_at, datetime):
+                return RepositoryResult(success=False, error="invalid_conversation_cursor")
+            before_updated_at = (
+                query.before_updated_at.astimezone(timezone.utc).replace(tzinfo=None)
+                if query.before_updated_at.tzinfo is not None
+                else query.before_updated_at
+            )
+            try:
+                before_conversation_id = str(uuid.UUID(str(query.before_conversation_id)))
+            except (ValueError, TypeError, AttributeError):
+                return RepositoryResult(success=False, error="invalid_conversation_cursor")
         try:
             clauses = ["tenant_id = :tenant_id"]
             params: Dict[str, Any] = {"tenant_id": query.tenant_id}
@@ -357,6 +379,13 @@ class PostgresConversationRepository(ConversationRepository):
             if query.created_after:
                 clauses.append("created_at >= :created_after")
                 params["created_after"] = query.created_after
+            if before_updated_at is not None and before_conversation_id is not None:
+                clauses.append(
+                    "(COALESCE(updated_at, created_at, TIMESTAMP '1970-01-01'), conversation_id) < "
+                    "(CAST(:before_updated_at AS timestamp), CAST(:before_conversation_id AS uuid))"
+                )
+                params["before_updated_at"] = before_updated_at
+                params["before_conversation_id"] = before_conversation_id
 
             where = " AND ".join(clauses)
             sql = f"""
@@ -364,11 +393,11 @@ class PostgresConversationRepository(ConversationRepository):
                        summary, tags, conversation_metadata, created_at, updated_at
                 FROM {self._conversation_table}
                 WHERE {where}
-                ORDER BY updated_at DESC
+                ORDER BY COALESCE(updated_at, created_at, TIMESTAMP '1970-01-01') DESC, conversation_id DESC
                 LIMIT :limit OFFSET :offset
             """
             params["limit"] = query.limit
-            params["offset"] = query.offset
+            params["offset"] = 0 if before_updated_at is not None else query.offset
 
             async with await self._session() as session:
                 result = await session.execute(text(sql), params)
@@ -567,6 +596,93 @@ class PostgresConversationRepository(ConversationRepository):
                 return RepositoryResult(success=True, data=result.rowcount > 0)
         except Exception as exc:
             return _repository_failure("update_conversation", exc)
+
+    @instrument_repository(
+        operation="update_title_if_eligible",
+        repository="PostgresConversationRepository",
+    )
+    async def update_title_if_eligible(
+        self,
+        conversation_id: str,
+        tenant_id: str,
+        *,
+        user_id: str,
+        title: str,
+        expected_title_revision: int,
+        title_source: str = "generated",
+    ) -> RepositoryResult[bool]:
+        """Atomically update a non-user-authored title with CAS revision check."""
+        clean_title = " ".join(str(title or "").strip().split())
+        if not clean_title or len(clean_title) > TITLE_USER_MAX_LENGTH:
+            return RepositoryResult(success=False, error="invalid_conversation_title")
+        if title_source not in {"generated", "default"}:
+            return RepositoryResult(success=False, error="invalid_conversation_title_source")
+        if (
+            type(expected_title_revision) is not int
+            or expected_title_revision < 0
+        ):
+            return RepositoryResult(success=False, error="invalid_conversation_title_revision")
+        try:
+            conv_uuid = str(uuid.UUID(str(conversation_id)))
+            tenant_uuid = str(uuid.UUID(str(tenant_id)))
+            user_uuid = str(uuid.UUID(str(user_id)))
+        except (ValueError, TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_title_scope")
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        try:
+            async with await self._session() as session:
+                async with session.begin():
+                    await apply_authenticated_transaction_context(
+                        session, tenant_id=tenant_uuid, user_id=user_uuid,
+                    )
+                    result = await session.execute(
+                        text(
+                            f"""
+                            UPDATE {self._conversation_table}
+                            SET title = :title,
+                                conversation_metadata = jsonb_set(
+                                    jsonb_set(
+                                        COALESCE(conversation_metadata::jsonb, '{{}}'::jsonb),
+                                        '{{title_source}}',
+                                        to_jsonb(CAST(:title_source AS text)),
+                                        true
+                                    ),
+                                    '{{title_revision}}',
+                                    to_jsonb(CAST(:next_revision AS integer)),
+                                    true
+                                ),
+                                updated_at = NOW()
+                            WHERE conversation_id = CAST(:conversation_id AS uuid)
+                              AND tenant_id = CAST(:tenant_id AS uuid)
+                              AND user_id = CAST(:user_id AS uuid)
+                              AND COALESCE(conversation_metadata::jsonb ->> 'title_source', 'default') <> 'user'
+                              AND COALESCE(
+                                  CASE
+                                      WHEN (COALESCE(conversation_metadata::jsonb, '{{}}'::jsonb) ->> 'title_revision') ~ '^[0-9]+$'
+                                      THEN (COALESCE(conversation_metadata::jsonb, '{{}}'::jsonb) ->> 'title_revision')::integer
+                                      ELSE 0
+                                  END,
+                                  0
+                              ) = :expected_revision
+                            """
+                        ),
+                        {
+                            "conversation_id": conv_uuid,
+                            "tenant_id": tenant_uuid,
+                            "user_id": user_uuid,
+                            "title": clean_title,
+                            "title_source": title_source,
+                            "expected_revision": expected_title_revision,
+                            "next_revision": expected_title_revision + 1,
+                        },
+                    )
+                return RepositoryResult(success=True, data=result.rowcount > 0)
+        except Exception as exc:
+            return _repository_failure("update_title_if_eligible", exc)
 
     @instrument_repository(
         operation="delete_conversation", repository="PostgresConversationRepository"
@@ -1525,6 +1641,69 @@ class PostgresConversationRepository(ConversationRepository):
                                 "conversation": run_lease.conversation_id, "revision": draft_revision,
                                 "attachments": json.dumps(submitted_references),
                             })
+                    if persisted == 2:
+                        auto_title = None
+                        if stored_metadata.get("title_source") in (None, "default"):
+                            auto_title = derive_deterministic_conversation_title(
+                                user_message.content, assistant_message.content,
+                            )
+                        if auto_title:
+                            next_rev = current_title_revision(stored_metadata) + 1
+                            await session.execute(
+                                text(f"""
+                                    UPDATE {self._conversation_table}
+                                    SET title = CASE
+                                            WHEN (title IS NULL OR btrim(title) = ''
+                                                  OR lower(btrim(title)) IN ('new conversation', 'new chat', 'untitled conversation', 'untitled chat'))
+                                                 AND COALESCE(conversation_metadata::jsonb ->> 'title_source', 'default') IN ('', 'default')
+                                            THEN :auto_title
+                                            ELSE title
+                                        END,
+                                        conversation_metadata = CASE
+                                            WHEN (title IS NULL OR btrim(title) = ''
+                                                  OR lower(btrim(title)) IN ('new conversation', 'new chat', 'untitled conversation', 'untitled chat'))
+                                                 AND COALESCE(conversation_metadata::jsonb ->> 'title_source', 'default') IN ('', 'default')
+                                            THEN jsonb_set(
+                                                jsonb_set(
+                                                    COALESCE(conversation_metadata::jsonb, '{{}}'::jsonb),
+                                                    '{{title_source}}',
+                                                    '"generated"'::jsonb,
+                                                    true
+                                                ),
+                                                '{{title_revision}}',
+                                                to_jsonb(CAST(:next_rev AS integer)),
+                                                true
+                                            )
+                                            ELSE conversation_metadata
+                                        END,
+                                        updated_at = NOW()
+                                    WHERE conversation_id = :conversation_id
+                                      AND tenant_id = :tenant_id
+                                      AND user_id = :user_id
+                                """),
+                                {
+                                    "auto_title": auto_title,
+                                    "next_rev": next_rev,
+                                    "conversation_id": user_message.conversation_id,
+                                    "tenant_id": user_message.tenant_id,
+                                    "user_id": user_message.metadata["authorized_user_id"],
+                                },
+                            )
+                        else:
+                            await session.execute(
+                                text(f"""
+                                    UPDATE {self._conversation_table}
+                                    SET updated_at = NOW()
+                                    WHERE conversation_id = :conversation_id
+                                      AND tenant_id = :tenant_id
+                                      AND user_id = :user_id
+                                """),
+                                {
+                                    "conversation_id": user_message.conversation_id,
+                                    "tenant_id": user_message.tenant_id,
+                                    "user_id": user_message.metadata["authorized_user_id"],
+                                },
+                            )
                     # Only the transaction exit can commit this staged pair.
                     # An exception during commit or later cleanup is uncertain;
                     # an earlier exception cannot have committed this attempt.

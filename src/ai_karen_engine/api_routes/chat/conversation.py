@@ -9,7 +9,7 @@ service failures to API errors, and never fabricates conversation state.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi.responses import JSONResponse
 from typing import Any, Dict, List, Optional
@@ -432,37 +432,72 @@ async def list_conversations(
     active_only: bool = Query(True, description="Only return active conversations"),
     limit: int = Query(50, ge=1, le=100, description="Maximum number of conversations"),
     offset: int = Query(0, ge=0, description="Number of conversations to skip"),
+    before_updated_at: Optional[datetime] = Query(
+        None, description="Keyset cursor timestamp for deterministic pagination"
+    ),
+    before_conversation_id: Optional[str] = Query(
+        None, max_length=36, description="Keyset cursor conversation ID tiebreaker"
+    ),
     conversation_gateway: ConversationRuntimeGateway = Depends(
         get_conversation_runtime_gateway
     ),
     tenant_id: str = Depends(get_current_tenant_id),
     user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
 ):
+    if (before_updated_at is None) != (before_conversation_id is None):
+        raise HTTPException(status_code=400, detail="Incomplete conversation pagination cursor")
+    normalized_before_at: Optional[datetime] = None
+    normalized_before_id: Optional[str] = None
+    if before_updated_at is not None:
+        normalized_before_at = (
+            before_updated_at.astimezone(timezone.utc).replace(tzinfo=None)
+            if before_updated_at.tzinfo is not None
+            else before_updated_at
+        )
+        try:
+            normalized_before_id = str(uuid.UUID(str(before_conversation_id)))
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(
+                status_code=400, detail="Invalid conversation pagination cursor"
+            ) from None
     try:
         user_id = _require_user_id(user_ctx)
         context = _conversation_api_context(
             tenant_id=tenant_id,
             user_id=user_id,
         )
+        use_cursor = normalized_before_at is not None
         snapshots = await conversation_gateway.list_owned_snapshots(
             context,
             active_only=active_only,
-            limit=limit,
-            offset=offset,
+            limit=(limit + 1) if use_cursor else limit,
+            offset=0 if use_cursor else offset,
+            before_updated_at=normalized_before_at,
+            before_conversation_id=normalized_before_id,
         )
         total_count = await conversation_gateway.count_owned_conversations(
             context,
             active_only=active_only,
         )
+        if use_cursor:
+            has_more = len(snapshots) > limit
+            page_snapshots = snapshots[:limit]
+        else:
+            page_snapshots = snapshots
+            has_more = offset + len(page_snapshots) < total_count
         return ConversationListResponse(
             conversations=[
-                _canonical_snapshot_to_response(snapshot) for snapshot in snapshots
+                _canonical_snapshot_to_response(snapshot) for snapshot in page_snapshots
             ],
             total_count=total_count,
-            has_more=offset + len(snapshots) < total_count,
+            has_more=has_more,
         )
     except HTTPException:
         raise
+    except ValueError:
+        raise HTTPException(
+            status_code=400, detail="Invalid conversation pagination cursor"
+        ) from None
     except Exception as error:
         logger.exception(
             "Failed to list conversations",
@@ -911,6 +946,8 @@ async def update_conversation(
         return {"success": True, "message": "Conversation updated successfully"}
     except HTTPException:
         raise
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid conversation title") from None
     except (PermissionError, RuntimeError) as error:
         if str(error) in {"conversation_user_mismatch", "conversation_not_found"}:
             _raise_not_found(

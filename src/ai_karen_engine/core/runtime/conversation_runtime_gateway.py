@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -19,6 +19,13 @@ if TYPE_CHECKING:
 
 from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+from ai_karen_engine.core.runtime.conversation_title import (
+    TITLE_USER_MAX_LENGTH,
+    current_title_revision,
+    derive_deterministic_conversation_title,
+    is_default_conversation_title,
+    next_title_revision,
+)
 from ai_karen_engine.persistence.postgres import get_postgres_engine
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 from ai_karen_engine.services.database.repositories import (
@@ -236,17 +243,29 @@ class ConversationRuntimeGateway:
                 self._check_persona_scope(existing.data, requested_scope)
             return conversation_id
 
+        initial_title = "New Conversation"
+        title_source = "default"
+        title_revision = 0
+        if not is_default_conversation_title(first_user_message):
+            derived_title = derive_deterministic_conversation_title(first_user_message)
+            if derived_title:
+                initial_title = derived_title
+                title_source = "generated"
+                title_revision = 1
+
         created = await self._repository.create_conversation(
             Conversation(
                 id=conversation_id,
                 tenant_id=context.tenant_id,
                 user_id=context.user_id,
                 session_id=context.session_id,
-                title=(first_user_message.strip()[:120] or None),
+                title=initial_title,
                 metadata={
                     "source": "chat_runtime",
                     "created_request_id": context.request_id,
                     "created_correlation_id": context.correlation_id,
+                    "title_source": title_source,
+                    "title_revision": title_revision,
                     **({"persona_scope_id": requested_scope} if enforce_scope and requested_scope else {}),
                 },
             )
@@ -409,15 +428,32 @@ class ConversationRuntimeGateway:
         limit: int,
         offset: int,
         message_limit: int = 100,
+        before_updated_at: Optional[datetime] = None,
+        before_conversation_id: Optional[str] = None,
     ) -> tuple[ConversationSnapshot, ...]:
         self._require_scope_identity(context)
+        if (before_updated_at is None) != (before_conversation_id is None):
+            raise ValueError("incomplete_conversation_cursor")
+        normalized_before_at: Optional[datetime] = None
+        normalized_before_id: Optional[str] = None
+        if before_updated_at is not None:
+            if not isinstance(before_updated_at, datetime):
+                raise ValueError("invalid_conversation_cursor")
+            normalized_before_at = (
+                before_updated_at.astimezone(timezone.utc).replace(tzinfo=None)
+                if before_updated_at.tzinfo is not None
+                else before_updated_at
+            )
+            normalized_before_id = str(uuid.UUID(str(before_conversation_id)))
         result = await self._repository.list_conversations(
             ConversationQuery(
                 tenant_id=context.tenant_id,
                 user_id=context.user_id,
                 is_active=True if active_only else None,
                 limit=max(1, int(limit)),
-                offset=max(0, int(offset)),
+                offset=0 if normalized_before_at is not None else max(0, int(offset)),
+                before_updated_at=normalized_before_at,
+                before_conversation_id=normalized_before_id,
             )
         )
         if not result.success:
@@ -562,15 +598,21 @@ class ConversationRuntimeGateway:
         existing = await self.require_owned_conversation(context)
 
         next_title = existing.title
+        next_metadata = dict(existing.metadata or {})
         if title is not None:
-            next_title = str(title).strip()
+            next_title = " ".join(str(title).strip().split())
             if not next_title:
                 raise ValueError("conversation_title_empty")
+            if len(next_title) > TITLE_USER_MAX_LENGTH:
+                raise ValueError("conversation_title_too_long")
+            next_metadata["title_source"] = "user"
+            next_metadata["title_revision"] = next_title_revision(next_metadata)
 
         updated = replace(
             existing,
             title=next_title,
             is_active=existing.is_active if is_active is None else bool(is_active),
+            metadata=next_metadata,
             updated_at=datetime.utcnow(),
         )
         result = await self._repository.update_conversation(updated)
@@ -579,6 +621,55 @@ class ConversationRuntimeGateway:
         if result.data is not True:
             raise RuntimeError("conversation_not_found")
         return updated
+
+    async def apply_generated_title(
+        self,
+        context: ChatExecutionContext,
+        *,
+        title: str,
+        expected_title_revision: int,
+    ) -> bool:
+        """Apply a generated title only if expected revision matches and user has not renamed."""
+        clean_title = " ".join(str(title or "").strip().split())
+        if not clean_title or len(clean_title) > TITLE_USER_MAX_LENGTH:
+            raise ValueError("invalid_conversation_title")
+        if type(expected_title_revision) is not int or expected_title_revision < 0:
+            raise ValueError("invalid_conversation_title_revision")
+
+        existing = await self.require_owned_conversation(context)
+        existing_metadata = dict(existing.metadata or {})
+        if existing_metadata.get("title_source") == "user":
+            return False
+
+        result = await self._repository.update_title_if_eligible(
+            str(existing.id),
+            str(context.tenant_id),
+            user_id=str(context.user_id),
+            title=clean_title,
+            expected_title_revision=expected_title_revision,
+            title_source="generated",
+        )
+        if result.success:
+            return bool(result.data)
+        if result.error == "conversation_storage_unavailable":
+            if current_title_revision(existing_metadata) != expected_title_revision:
+                return False
+            existing_metadata["title_source"] = "generated"
+            existing_metadata["title_revision"] = expected_title_revision + 1
+            fallback = await self._repository.update_conversation(
+                replace(
+                    existing,
+                    title=clean_title,
+                    metadata=existing_metadata,
+                    updated_at=datetime.utcnow(),
+                )
+            )
+            if not fallback.success:
+                raise RuntimeError(
+                    _safe_repository_reason(fallback.error, "conversation_update_failed")
+                )
+            return bool(fallback.data)
+        raise RuntimeError(_safe_repository_reason(result.error, "conversation_update_failed"))
 
     @staticmethod
     def _composer_draft_log_fields(context: ChatExecutionContext) -> Dict[str, Any]:

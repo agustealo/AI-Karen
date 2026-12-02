@@ -404,4 +404,148 @@ describe("canonical SessionProvider deletion outcomes", () => {
     expect(provider?.currentSession?.id).toBe(FIRST);
     expect(provider?.sessions.some(session => session.id === FIRST)).toBe(true);
   });
+
+  it("paginates full history via loadMoreSessions without duplicates and reconciles titles on refresh", async () => {
+    const THIRD = "c0e5b98e-4d5a-4f3b-8c2d-1a9f8e7d6c5b";
+    const page1 = {
+      conversations: [
+        { ...firstConversation, id: FIRST, title: "New Conversation", updated_at: "2026-12-01T12:00:00.000000", message_count: 2 },
+        { ...firstConversation, id: SECOND, title: "Page One Older", updated_at: "2026-11-30T10:00:00.000000", message_count: 4 },
+      ],
+      total_count: 3,
+      has_more: true,
+    };
+    const page2 = {
+      conversations: [
+        { ...firstConversation, id: SECOND, title: "Duplicate Should Dedupe", updated_at: "2026-11-30T10:00:00.000000", message_count: 4 },
+        { ...firstConversation, id: THIRD, title: "Page Two Oldest", updated_at: "2026-11-29T08:00:00.000000", message_count: 6 },
+      ],
+      total_count: 3,
+      has_more: false,
+    };
+    backend.get.mockImplementation(async (path: string) => {
+      if (path === `/api/conversations/${FIRST}`) return firstConversation;
+      if (path === "/api/conversations") return page1;
+      if (path.startsWith("/api/conversations?")) return page2;
+      throw new Error(`Unexpected GET ${path}`);
+    });
+
+    render(
+      <SessionProvider initialSessionId={FIRST} storagePrincipal={TEST_PRINCIPAL}>
+        <Probe />
+      </SessionProvider>,
+    );
+    await waitFor(() => expect(provider?.sessions).toHaveLength(2));
+    expect(provider?.hasMoreSessions).toBe(true);
+    expect(provider?.totalSessionCount).toBe(3);
+
+    let loadedMore: boolean | undefined;
+    await act(async () => {
+      loadedMore = await provider!.loadMoreSessions();
+    });
+    expect(loadedMore).toBe(true);
+    expect(provider?.sessions.map(s => s.id)).toEqual([FIRST, SECOND, THIRD]);
+    expect(provider?.hasMoreSessions).toBe(false);
+    expect(provider?.currentSession?.id).toBe(FIRST);
+    expect(backend.get).toHaveBeenCalledWith(
+      `/api/conversations?limit=50&before_updated_at=2026-11-30T10%3A00%3A00.000000&before_conversation_id=${SECOND}`,
+    );
+
+    // Next refresh reconciles updated title onto currentSession without changing identity
+    backend.get.mockImplementation(async (path: string) => {
+      if (path === "/api/conversations") {
+        return {
+          ...page1,
+          conversations: [
+            { ...page1.conversations[0], title: "Stopwatch Chat Integration", metadata: { title_source: "generated", title_revision: 1 } },
+            page1.conversations[1],
+          ],
+        };
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    });
+    await act(async () => {
+      await provider!.refreshSessions();
+    });
+    expect(provider?.currentSession?.id).toBe(FIRST);
+    expect(provider?.currentSession?.title).toBe("Stopwatch Chat Integration");
+    expect(provider?.currentSession?.titleSource).toBe("generated");
+  });
+
+  it("reuses existing most-recent conversation on boot without creating an empty shell", async () => {
+    backend.get.mockImplementation(async (path: string) => {
+      if (path === "/api/conversations") return staleList;
+      if (path === `/api/conversations/${FIRST}`) return firstConversation;
+      throw new Error(`Unexpected GET ${path}`);
+    });
+
+    render(
+      <SessionProvider storagePrincipal={TEST_PRINCIPAL}>
+        <Probe />
+      </SessionProvider>,
+    );
+    await waitFor(() => expect(provider?.currentSession?.id).toBe(FIRST));
+    expect(backend.post).not.toHaveBeenCalled();
+  });
+
+  it("discards stale loadMoreSessions response when principal changes mid-flight", async () => {
+    let resolvePage2!: (value: unknown) => void;
+    backend.get.mockImplementation((path: string) => {
+      if (path === `/api/conversations/${FIRST}`) return Promise.resolve(firstConversation);
+      if (path === `/api/conversations/${SECOND}`) return Promise.resolve({ ...firstConversation, id: SECOND, title: "User B Chat" });
+      if (path === "/api/conversations") {
+        return Promise.resolve({
+          conversations: [{ ...firstConversation, updated_at: "2026-12-01T12:00:00.000000" }],
+          total_count: 2,
+          has_more: true,
+        });
+      }
+      if (path.startsWith("/api/conversations?")) {
+        return new Promise(resolve => { resolvePage2 = resolve; });
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    });
+
+    const view = render(
+      <SessionProvider initialSessionId={FIRST} storagePrincipal={TEST_PRINCIPAL}>
+        <Probe />
+      </SessionProvider>,
+    );
+    await waitFor(() => expect(provider?.hasMoreSessions).toBe(true));
+
+    let loadPromise!: Promise<boolean>;
+    act(() => {
+      loadPromise = provider!.loadMoreSessions();
+    });
+
+    // Principal switches before page 2 resolves
+    backend.get.mockImplementation(async (path: string) => {
+      if (path === "/api/conversations") {
+        return {
+          conversations: [{ ...firstConversation, id: SECOND, title: "User B Chat" }],
+          total_count: 1,
+          has_more: false,
+        };
+      }
+      if (path === `/api/conversations/${SECOND}`) return { ...firstConversation, id: SECOND, title: "User B Chat" };
+      return firstConversation;
+    });
+    view.rerender(
+      <SessionProvider initialSessionId={SECOND} storagePrincipal={SECOND_PRINCIPAL}>
+        <Probe />
+      </SessionProvider>,
+    );
+
+    let result: boolean | undefined;
+    await act(async () => {
+      resolvePage2({
+        conversations: [{ ...firstConversation, id: "deadbeef-dead-4000-8000-000000000000", title: "User A Leaked" }],
+        total_count: 2,
+        has_more: false,
+      });
+      result = await loadPromise;
+    });
+    expect(result).toBe(false);
+    expect(provider?.sessions.some(s => s.title === "User A Leaked")).toBe(false);
+  });
 });

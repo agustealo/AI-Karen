@@ -6,11 +6,17 @@ const state = vi.hoisted(() => ({
   currentSession: null as null | { id: string; title: string },
   workspaceRunId: null as string | null,
   strictInitialSession: false,
-  sessions: [] as Array<{ id: string; title: string }>,
+  sessions: [] as Array<{ id: string; title: string; updatedAt?: Date; messageCount?: number }>,
+  totalSessionCount: 0,
+  hasMoreSessions: false,
+  isLoadingMoreSessions: false,
+  sessionsListError: null as string | null,
   isLoadingSessions: false,
   error: null as string | null,
   createNewSession: vi.fn(),
   loadSession: vi.fn(),
+  refreshSessions: vi.fn(),
+  loadMoreSessions: vi.fn(),
   search: vi.fn(),
   scopeCurrent: true,
   updateSessionTitle: vi.fn(),
@@ -38,10 +44,16 @@ vi.mock("@/components/chat/SessionProvider", () => ({
     workspaceRunId: state.workspaceRunId,
     strictInitialSession: state.strictInitialSession,
     sessions: state.sessions,
+    totalSessionCount: state.totalSessionCount,
+    hasMoreSessions: state.hasMoreSessions,
+    isLoadingMoreSessions: state.isLoadingMoreSessions,
+    sessionsListError: state.sessionsListError,
     isLoadingSessions: state.isLoadingSessions,
     error: state.error,
     createNewSession: state.createNewSession,
     loadSession: state.loadSession,
+    refreshSessions: state.refreshSessions,
+    loadMoreSessions: state.loadMoreSessions,
     updateSessionTitle: state.updateSessionTitle,
     deleteSession: state.deleteSession,
     deleteSessionWithOutcome: state.deleteSessionWithOutcome,
@@ -89,6 +101,10 @@ beforeEach(() => {
   state.workspaceRunId = null;
   state.strictInitialSession = false;
   state.sessions = [];
+  state.totalSessionCount = 0;
+  state.hasMoreSessions = false;
+  state.isLoadingMoreSessions = false;
+  state.sessionsListError = null;
   state.isLoadingSessions = false;
   state.error = null;
   state.mounts.length = 0;
@@ -98,6 +114,8 @@ beforeEach(() => {
   state.onStartNewConversation = undefined;
   state.createNewSession.mockReset().mockResolvedValue(undefined);
   state.loadSession.mockReset().mockResolvedValue(true);
+  state.refreshSessions.mockReset().mockResolvedValue(true);
+  state.loadMoreSessions.mockReset().mockResolvedValue(true);
   state.search.mockReset().mockResolvedValue({ hits: [], has_more: false });
   state.scopeCurrent = true;
   state.updateSessionTitle.mockReset().mockResolvedValue(true);
@@ -564,5 +582,42 @@ describe("CopilotKit consumer session adapter", () => {
     expect(state.createNewSession).toHaveBeenCalledTimes(1);
     resolve();
     await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+  });
+
+  it("groups conversations by date, discloses partial list count, supports load-more/retry, and refreshes after completed turns", async () => {
+    const now = new Date();
+    const olderDate = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+    state.currentSession = { id: FIRST, title: "Today work" };
+    state.sessions = [
+      { id: FIRST, title: "Today work", updatedAt: now, messageCount: 4 },
+      { id: SECOND, title: "Older archive", updatedAt: olderDate, messageCount: 1 },
+    ];
+    state.totalSessionCount = 5;
+    state.hasMoreSessions = true;
+    const view = render(<KarenCopilotConsumerChat />);
+
+    // Transitioning busy false -> no refresh; busy true -> false triggers post-turn refresh
+    expect(state.refreshSessions).not.toHaveBeenCalled();
+    act(() => state.onBusyChange?.(true));
+    act(() => state.onBusyChange?.(false));
+    expect(state.refreshSessions).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Find conversations" }));
+    expect(screen.getByText("Showing 2 of 5 conversations")).not.toBeNull();
+    expect(screen.getByRole("group", { name: "Today" })).not.toBeNull();
+    expect(screen.getByRole("group", { name: "Older" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Today work" })).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Older archive" })).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more conversations" }));
+    await waitFor(() => expect(state.loadMoreSessions).toHaveBeenCalledTimes(1));
+
+    state.sessionsListError = "Unable to load more conversations. Try again.";
+    state.isLoadingMoreSessions = true;
+    view.rerender(<KarenCopilotConsumerChat />);
+    expect(screen.getByRole("button", { name: "Loading more conversations…" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("Unable to load more conversations");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(state.refreshSessions).toHaveBeenCalledTimes(2));
   });
 });

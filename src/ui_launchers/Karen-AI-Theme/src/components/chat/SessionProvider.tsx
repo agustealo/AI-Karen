@@ -32,6 +32,8 @@ export interface Session {
   isActive: boolean;
   lastMessage?: string;
   runtimeSessionId?: string;
+  titleSource?: 'default' | 'generated' | 'user';
+  rawUpdatedAt?: string;
 }
 
 interface ConversationApiResponse {
@@ -44,6 +46,10 @@ interface ConversationApiResponse {
     messages?: Array<{ content: string }>;
     last_message?: string;
     session_id?: string;
+    metadata?: {
+      title_source?: string;
+      title_revision?: number;
+    };
   }>;
   total_count: number;
   has_more: boolean;
@@ -60,11 +66,16 @@ interface SessionContextType {
   workspaceRunId: string | null;
   setWorkspaceRunId: (runId: string | null) => void;
   sessions: Session[];
+  totalSessionCount: number;
+  hasMoreSessions: boolean;
   isLoadingSessions: boolean;
+  isLoadingMoreSessions: boolean;
   error: string | null;
+  sessionsListError: string | null;
   createNewSession: () => Promise<void>;
   loadSession: (sessionId: string, options?: { canonicalOnly?: boolean }) => Promise<boolean>;
   refreshSessions: () => Promise<boolean>;
+  loadMoreSessions: () => Promise<boolean>;
   deleteSession: (sessionId: string) => Promise<boolean | void>;
   deleteSessionWithOutcome: (sessionId: string) => Promise<SessionDeletionOutcome>;
   deleteSessions: (sessionIds: string[]) => Promise<boolean>;
@@ -125,15 +136,44 @@ export function SessionProvider({
   const [currentSession, setCurrentSession] = useState<Session | null>(null);
   const [workspaceRunId, setWorkspaceRunId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [totalSessionCount, setTotalSessionCount] = useState<number>(0);
+  const [hasMoreSessions, setHasMoreSessions] = useState<boolean>(false);
   const [isLoadingSessions, setIsLoadingSessions] = useState(true);
+  const [isLoadingMoreSessions, setIsLoadingMoreSessions] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sessionsListError, setSessionsListError] = useState<string | null>(null);
   const currentSessionRef = useRef<Session | null>(currentSession);
   const sessionsRef = useRef<Session[]>(sessions);
   const sessionListRefreshInFlightRef = useRef<Promise<ConversationApiResponse> | null>(null);
+  const createNewSessionInFlightRef = useRef<Promise<void> | null>(null);
+  const loadMoreInFlightRef = useRef<boolean>(false);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const principalKeyRef = useRef<string | null>(scopedActiveSessionKey);
+  const listEpochRef = useRef<number>(0);
   // Strict Mode effect replays are instance-local; a fresh provider must bootstrap normally.
   const lastInitializedBootstrapKeyRef = useRef<string | null>(null);
   // Backend-confirmed deletions must not reappear in an eventually consistent history response.
   const confirmedDeletedSessionIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (principalKeyRef.current === scopedActiveSessionKey) {
+      return;
+    }
+    principalKeyRef.current = scopedActiveSessionKey;
+    listEpochRef.current += 1;
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
+    sessionListRefreshInFlightRef.current = null;
+    createNewSessionInFlightRef.current = null;
+    loadMoreInFlightRef.current = false;
+    confirmedDeletedSessionIdsRef.current.clear();
+    sessionsRef.current = [];
+    setSessions([]);
+    setTotalSessionCount(0);
+    setHasMoreSessions(false);
+    setIsLoadingMoreSessions(false);
+    setSessionsListError(null);
+  }, [scopedActiveSessionKey]);
 
   const persistActiveSessionId = useCallback((sessionId: string | null) => {
     if (typeof window === 'undefined' || !scopedActiveSessionKey) return;
@@ -213,46 +253,75 @@ export function SessionProvider({
     if (strictInitialSession) {
       throw new Error('Strict conversation cannot create a replacement session');
     }
-    setWorkspaceRunId(null);
-    const sessionId = createSessionId();
-    setIsLoadingSessions(true);
-    if (!strictInitialSession) setError(null);
+    if (createNewSessionInFlightRef.current) {
+      return createNewSessionInFlightRef.current;
+    }
 
-    try {
-      const conversationResponse = await ensureConversationSession(sessionId);
-      const conversationId = conversationResponse.id;
-      const createdAt = new Date(conversationResponse.created_at || Date.now());
-      const updatedAt = new Date(conversationResponse.updated_at || Date.now());
-      const newSession: Session = {
-        id: conversationId,
-        title: conversationResponse.title || 'New Chat',
-        createdAt,
-        updatedAt,
-        messageCount: conversationResponse.messages?.length || 0,
-        isActive: true,
-        lastMessage:
-          conversationResponse.messages?.[conversationResponse.messages.length - 1]?.content,
-        runtimeSessionId: conversationResponse.session_id || sessionId,
-      };
+    const operation = (async () => {
+      setWorkspaceRunId(null);
+      const sessionId = createSessionId();
+      setIsLoadingSessions(true);
+      if (!strictInitialSession) setError(null);
 
-      setCurrentSession(newSession);
-      setSessions((prev) => [
-        newSession,
-        ...prev
-          .filter((session) => session.id !== conversationId)
-          .map((session) => ({ ...session, isActive: false })),
-      ]);
-      persistActiveSessionId(conversationId);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 429) {
-        console.warn('New conversation creation was rate-limited; no local-only session was created.');
-      } else {
-        console.warn('Failed to create durable conversation:', err);
+      try {
+        const conversationResponse = await ensureConversationSession(sessionId);
+        const conversationId = conversationResponse.id;
+        const createdAt = new Date(conversationResponse.created_at || Date.now());
+        const updatedAt = new Date(conversationResponse.updated_at || Date.now());
+        const rawSource = (conversationResponse.metadata as Record<string, unknown> | undefined)?.title_source;
+        const titleSource: Session['titleSource'] =
+          rawSource === 'user' || rawSource === 'generated' || rawSource === 'default'
+            ? rawSource
+            : undefined;
+        const newSession: Session = {
+          id: conversationId,
+          title: conversationResponse.title || 'New Chat',
+          createdAt,
+          updatedAt,
+          messageCount: conversationResponse.messages?.length || 0,
+          isActive: true,
+          lastMessage:
+            conversationResponse.messages?.[conversationResponse.messages.length - 1]?.content,
+          runtimeSessionId: conversationResponse.session_id || sessionId,
+          titleSource,
+          rawUpdatedAt: conversationResponse.updated_at,
+        };
+
+        currentSessionRef.current = newSession;
+        setCurrentSession(newSession);
+        const existedBefore = sessionsRef.current.some((session) => session.id === conversationId);
+        const nextSessions = [
+          newSession,
+          ...sessionsRef.current
+            .filter((session) => session.id !== conversationId)
+            .map((session) => ({ ...session, isActive: false })),
+        ];
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
+        if (!existedBefore) {
+          setTotalSessionCount((count) => Math.max(count + 1, nextSessions.length));
+        }
+        persistActiveSessionId(conversationId);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 429) {
+          console.warn('New conversation creation was rate-limited; no local-only session was created.');
+        } else {
+          console.warn('Failed to create durable conversation:', err);
+        }
+        setError('Unable to create a new chat. No local-only conversation was created.');
+        throw err;
+      } finally {
+        setIsLoadingSessions(false);
       }
-      setError('Unable to create a new chat. No local-only conversation was created.');
-      throw err;
+    })();
+
+    createNewSessionInFlightRef.current = operation;
+    try {
+      await operation;
     } finally {
-      setIsLoadingSessions(false);
+      if (createNewSessionInFlightRef.current === operation) {
+        createNewSessionInFlightRef.current = null;
+      }
     }
   }, [persistActiveSessionId, strictInitialSession]);
 
@@ -332,6 +401,11 @@ export function SessionProvider({
       if (strictInitialSession && conversationId !== sessionId) {
         throw new Error('Strict conversation identity mismatch');
       }
+      const rawSource = (conversationResponse.metadata as Record<string, unknown> | undefined)?.title_source;
+      const titleSource: Session['titleSource'] =
+        rawSource === 'user' || rawSource === 'generated' || rawSource === 'default'
+          ? rawSource
+          : undefined;
       const session: Session = {
         id: conversationId,
         title: conversationResponse.title || generateSessionTitle(conversationResponse.messages?.map(m => ({
@@ -346,8 +420,11 @@ export function SessionProvider({
         isActive: true,
         lastMessage: conversationResponse.messages?.[conversationResponse.messages.length - 1]?.content,
         runtimeSessionId: conversationResponse.session_id || sessionId,
+        titleSource,
+        rawUpdatedAt: conversationResponse.updated_at,
       };
 
+      currentSessionRef.current = session;
       setCurrentSession(session);
       persistActiveSessionId(conversationId);
 
@@ -360,6 +437,7 @@ export function SessionProvider({
       if (strictInitialSession) {
         // An acceptance URL must never create a different conversation or
         // project an unverified ID into a locally fabricated chat session.
+        currentSessionRef.current = null;
         setCurrentSession(null);
         setError('The requested conversation could not be verified. No replacement conversation was created.');
         return false;
@@ -389,10 +467,41 @@ export function SessionProvider({
     initialSessionId,
   ]);
 
+  const mapApiConversation = useCallback((
+    session: ConversationApiResponse['conversations'][number],
+  ): Session => {
+    const rawSource = session.metadata?.title_source;
+    const titleSource: Session['titleSource'] =
+      rawSource === 'user' || rawSource === 'generated' || rawSource === 'default'
+        ? rawSource
+        : undefined;
+    return {
+      id: session.id,
+      title: session.title || 'Untitled Chat',
+      createdAt: new Date(session.created_at),
+      updatedAt: new Date(session.updated_at),
+      messageCount: session.message_count || 0,
+      isActive: currentSessionRef.current?.id === session.id,
+      lastMessage: session.messages && session.messages.length > 0
+        ? session.messages[session.messages.length - 1].content
+        : session.last_message,
+      runtimeSessionId: session.session_id || session.id,
+      titleSource,
+      rawUpdatedAt: session.updated_at,
+    };
+  }, []);
+
   // Refresh sessions list
   const refreshSessions = useCallback(async (): Promise<boolean> => {
     setIsLoadingSessions(true);
     setError(null);
+    setSessionsListError(null);
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
+    loadMoreInFlightRef.current = false;
+    setIsLoadingMoreSessions(false);
+    const requestEpoch = ++listEpochRef.current;
+    const requestPrincipal = principalKeyRef.current;
 
     try {
       let request = sessionListRefreshInFlightRef.current;
@@ -429,37 +538,153 @@ export function SessionProvider({
       }
 
       const response = await request;
-      const sessionsData: Session[] = response.conversations?.filter(
-        session => !confirmedDeletedSessionIdsRef.current.has(session.id),
-      ).map((session) => ({
-        id: session.id,
-        title: session.title || 'Untitled Chat',
-        createdAt: new Date(session.created_at),
-        updatedAt: new Date(session.updated_at),
-        messageCount: session.message_count || 0,
-        isActive: currentSessionRef.current?.id === session.id,
-        lastMessage: session.messages && session.messages.length > 0
-          ? session.messages[session.messages.length - 1].content
-          : session.last_message,
-        runtimeSessionId: session.session_id || session.id,
-      })) || [];
+      if (requestEpoch !== listEpochRef.current || requestPrincipal !== principalKeyRef.current) {
+        return false;
+      }
 
+      const seen = new Set<string>();
+      const sessionsData: Session[] = [];
+      for (const raw of response.conversations || []) {
+        if (confirmedDeletedSessionIdsRef.current.has(raw.id) || seen.has(raw.id)) {
+          continue;
+        }
+        seen.add(raw.id);
+        sessionsData.push(mapApiConversation(raw));
+      }
+
+      sessionsRef.current = sessionsData;
       setSessions(sessionsData);
+      setHasMoreSessions(Boolean(response.has_more));
+      setTotalSessionCount(
+        typeof response.total_count === 'number' ? response.total_count : sessionsData.length,
+      );
+      setSessionsListError(null);
+
+      const active = currentSessionRef.current;
+      if (active) {
+        const match = sessionsData.find((item) => item.id === active.id);
+        if (
+          match &&
+          (match.title !== active.title ||
+            match.titleSource !== active.titleSource ||
+            match.messageCount !== active.messageCount ||
+            match.rawUpdatedAt !== active.rawUpdatedAt)
+        ) {
+          const updatedCurrent: Session = {
+            ...active,
+            title: match.title,
+            titleSource: match.titleSource,
+            rawUpdatedAt: match.rawUpdatedAt,
+            updatedAt: match.updatedAt,
+            messageCount: Math.max(active.messageCount, match.messageCount),
+          };
+          currentSessionRef.current = updatedCurrent;
+          setCurrentSession(updatedCurrent);
+        }
+      }
       return true;
     } catch (err) {
+      if (requestEpoch !== listEpochRef.current || requestPrincipal !== principalKeyRef.current) {
+        return false;
+      }
       if (err instanceof ApiError && err.status === 429) {
         if (!strictInitialSession) setError('Session list is temporarily rate limited. Your current chat remains available.');
+        setSessionsListError('Conversation history is temporarily rate limited. Try again.');
         console.warn('Session list refresh was rate-limited; preserving existing session state.');
       } else {
         console.error('Failed to load sessions:', err);
         if (!strictInitialSession) setError('Failed to load sessions list. Some features may be limited.');
+        setSessionsListError('Unable to load conversation history. Try again.');
       }
       return false;
     } finally {
       sessionListRefreshInFlightRef.current = null;
       setIsLoadingSessions(false);
     }
-  }, [getRateLimitDelayMs, strictInitialSession]);
+  }, [getRateLimitDelayMs, mapApiConversation, strictInitialSession]);
+
+  const loadMoreSessions = useCallback(async (): Promise<boolean> => {
+    if (loadMoreInFlightRef.current || !hasMoreSessions) {
+      return false;
+    }
+    const existingList = sessionsRef.current;
+    if (existingList.length === 0) {
+      return false;
+    }
+    const last = existingList[existingList.length - 1];
+    const cursorUpdatedAt =
+      last.rawUpdatedAt ||
+      (last.updatedAt instanceof Date && !Number.isNaN(last.updatedAt.getTime())
+        ? last.updatedAt.toISOString()
+        : '');
+    if (!cursorUpdatedAt || !last.id) {
+      return false;
+    }
+
+    const controller = new AbortController();
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = controller;
+    loadMoreInFlightRef.current = true;
+    setIsLoadingMoreSessions(true);
+    setSessionsListError(null);
+    const requestEpoch = listEpochRef.current;
+    const requestPrincipal = principalKeyRef.current;
+
+    try {
+      const params = new URLSearchParams({
+        limit: '50',
+        before_updated_at: cursorUpdatedAt,
+        before_conversation_id: last.id,
+      });
+      const response = await apiClient.get<ConversationApiResponse>(
+        `/api/conversations?${params.toString()}`,
+      );
+      if (
+        controller.signal.aborted ||
+        requestEpoch !== listEpochRef.current ||
+        requestPrincipal !== principalKeyRef.current
+      ) {
+        return false;
+      }
+
+      const existingIds = new Set(sessionsRef.current.map((s) => s.id));
+      const appended: Session[] = [];
+      for (const raw of response.conversations || []) {
+        if (confirmedDeletedSessionIdsRef.current.has(raw.id) || existingIds.has(raw.id)) {
+          continue;
+        }
+        existingIds.add(raw.id);
+        appended.push(mapApiConversation(raw));
+      }
+
+      const merged = [...sessionsRef.current, ...appended];
+      sessionsRef.current = merged;
+      setSessions(merged);
+      setHasMoreSessions(Boolean(response.has_more));
+      if (typeof response.total_count === 'number') {
+        setTotalSessionCount(response.total_count);
+      }
+      setSessionsListError(null);
+      return true;
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        requestEpoch !== listEpochRef.current ||
+        requestPrincipal !== principalKeyRef.current
+      ) {
+        return false;
+      }
+      console.error('Failed to load more sessions:', err);
+      setSessionsListError('Unable to load more conversations. Try again.');
+      return false;
+    } finally {
+      if (loadMoreAbortRef.current === controller) {
+        loadMoreAbortRef.current = null;
+      }
+      loadMoreInFlightRef.current = false;
+      setIsLoadingMoreSessions(false);
+    }
+  }, [hasMoreSessions, mapApiConversation]);
 
   // Sync isActive state whenever currentSession ID changes
   useEffect(() => {
@@ -518,11 +743,15 @@ export function SessionProvider({
     // The server has acknowledged deletion. Later errors cannot reverse that fact.
     confirmedDeletedSessionIdsRef.current.add(sessionId);
     removeSessionState(sessionId);
-    setSessions(prev => prev.filter(s => s.id !== sessionId));
+    const filtered = sessionsRef.current.filter(s => s.id !== sessionId);
+    sessionsRef.current = filtered;
+    setSessions(filtered);
+    setTotalSessionCount((count) => Math.max(0, count - 1));
     const wasActive = currentSessionRef.current?.id === sessionId;
     let replacementCreated: boolean | null = null;
 
     if (wasActive) {
+      currentSessionRef.current = null;
       setCurrentSession(null);
       persistActiveSessionId(null);
       try {
@@ -645,11 +874,15 @@ export function SessionProvider({
       await apiClient.put(`/api/conversations/${sessionId}`, { title: newTitle });
       
       // Update sessions list
-      setSessions(prev => prev.map(s => s.id === sessionId ? { ...s, title: newTitle } : s));
+      const nextSessions = sessionsRef.current.map(s =>
+        s.id === sessionId ? { ...s, title: newTitle, titleSource: 'user' as const } : s,
+      );
+      sessionsRef.current = nextSessions;
+      setSessions(nextSessions);
       
       // If updated session is current, update it too
-      if (currentSession?.id === sessionId) {
-        setCurrentSession(prev => prev ? { ...prev, title: newTitle } : null);
+      if (currentSessionRef.current?.id === sessionId) {
+        setCurrentSession(prev => prev ? { ...prev, title: newTitle, titleSource: 'user' } : null);
       }
       return true;
     } catch (err) {
@@ -657,7 +890,7 @@ export function SessionProvider({
       setError('Failed to rename session. Please try again.');
       return false;
     }
-  }, [currentSession?.id, strictInitialSession]);
+  }, [strictInitialSession]);
 
   // Initialize sessions on mount
   useEffect(() => {
@@ -689,8 +922,15 @@ export function SessionProvider({
             );
           }
         } else {
-          await createNewSession();
           await refreshSessions();
+          const existingFirst = sessionsRef.current[0];
+          const reused = existingFirst
+            ? await loadSession(existingFirst.id, { canonicalOnly: true })
+            : false;
+          if (!reused) {
+            await createNewSession();
+            await refreshSessions();
+          }
         }
       } catch (err) {
         console.warn('Session initialization could not establish a durable conversation:', err);
@@ -711,11 +951,16 @@ export function SessionProvider({
       workspaceRunId,
       setWorkspaceRunId,
       sessions,
+      totalSessionCount,
+      hasMoreSessions,
       isLoadingSessions,
+      isLoadingMoreSessions,
       error,
+      sessionsListError,
       createNewSession,
       loadSession,
       refreshSessions,
+      loadMoreSessions,
       deleteSession,
       deleteSessionWithOutcome,
       deleteSessions,

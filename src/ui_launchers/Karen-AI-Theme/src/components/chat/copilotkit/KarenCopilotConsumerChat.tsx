@@ -73,9 +73,45 @@ function readSearchPage(value: unknown, before?: SearchHit): SearchPage {
   return { hits, has_more: page.has_more };
 }
 
+type DateGroupLabel = "Today" | "Yesterday" | "Previous 7 days" | "Older";
+
+function getDateGroupLabel(date: Date, now: Date): DateGroupLabel {
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDate = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const diffDays = Math.floor((startOfToday - startOfDate) / (24 * 60 * 60 * 1000));
+  if (diffDays <= 0) return "Today";
+  if (diffDays === 1) return "Yesterday";
+  if (diffDays <= 7) return "Previous 7 days";
+  return "Older";
+}
+
+function groupSessionsByDate(sessions: Session[]): Array<{ label: DateGroupLabel; items: Session[] }> | null {
+  const hasAnyValidDate = sessions.some(
+    session => session.updatedAt instanceof Date && !Number.isNaN(session.updatedAt.getTime()),
+  );
+  if (!hasAnyValidDate || sessions.length === 0) {
+    return null;
+  }
+  const now = new Date();
+  const order: DateGroupLabel[] = ["Today", "Yesterday", "Previous 7 days", "Older"];
+  const buckets = new Map<DateGroupLabel, Session[]>();
+  for (const label of order) buckets.set(label, []);
+  for (const session of sessions) {
+    const validDate =
+      session.updatedAt instanceof Date && !Number.isNaN(session.updatedAt.getTime());
+    const label: DateGroupLabel = validDate ? getDateGroupLabel(session.updatedAt, now) : "Older";
+    buckets.get(label)!.push(session);
+  }
+  return order
+    .map(label => ({ label, items: buckets.get(label)! }))
+    .filter(group => group.items.length > 0);
+}
+
 /** Both consumer history surfaces share one transient, principal-fenced search. */
 function ConversationDiscovery({
   sessions, currentId, disabled, inputId, label, groupLabel, inputRef, onOpen,
+  hasMoreSessions = false, totalSessionCount, isLoadingMoreSessions = false,
+  sessionsListError = null, onLoadMore, onRetryList,
 }: {
   sessions: Session[];
   currentId?: string;
@@ -85,6 +121,12 @@ function ConversationDiscovery({
   groupLabel: string;
   inputRef?: RefObject<HTMLInputElement>;
   onOpen: (id: string) => void;
+  hasMoreSessions?: boolean;
+  totalSessionCount?: number;
+  isLoadingMoreSessions?: boolean;
+  sessionsListError?: string | null;
+  onLoadMore?: () => Promise<boolean> | void;
+  onRetryList?: () => Promise<boolean> | void;
 }) {
   const { user, isAuthenticated } = useAuth();
   const [query, setQuery] = useState("");
@@ -153,6 +195,39 @@ function ConversationDiscovery({
     onOpen(id);
   };
 
+  const renderSessionButton = (session: Session) => {
+    const titleId = `${inputId}-${session.id}-title`;
+    const metaText = typeof session.messageCount === "number"
+      ? `${session.messageCount} ${session.messageCount === 1 ? "message" : "messages"}`
+      : undefined;
+    const metaId = metaText ? `${inputId}-${session.id}-meta` : undefined;
+    return (
+      <button key={session.id} type="button" disabled={disabled}
+        data-conversation-id={session.id}
+        aria-labelledby={titleId}
+        aria-describedby={metaId}
+        aria-current={session.id === currentId ? "page" : undefined}
+        onClick={() => openResult(session.id)}
+        className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
+        <span id={titleId} className="min-w-0 flex-1 truncate">
+          {session.title || "Untitled conversation"}
+        </span>
+        {metaText && metaId && (
+          <span id={metaId} className="shrink-0 text-xs font-normal text-muted-foreground">
+            {metaText}
+          </span>
+        )}
+      </button>
+    );
+  };
+  const dateGroups = !needle ? groupSessionsByDate(sessions) : null;
+  const recentHeaderText =
+    hasMoreSessions && typeof totalSessionCount === "number" && totalSessionCount > sessions.length
+      ? `Showing ${sessions.length} of ${totalSessionCount} conversations`
+      : sessions.length > 0
+        ? `Recently loaded conversations (${sessions.length})`
+        : "Recently loaded conversations";
+
   return (
     <div className="w-full space-y-2">
       <form onSubmit={event => { event.preventDefault(); void search(); }}>
@@ -177,21 +252,26 @@ function ConversationDiscovery({
         Search eligible active conversations by title or exact message text. Private-persona and archived conversations are excluded.
       </p>
       <div role="group" aria-label={groupLabel} aria-busy={loading}
-        className="max-h-48 overflow-y-auto">
+        className="max-h-64 overflow-y-auto">
         {!principalAvailable ? (
           <p role="status" className="py-3 text-sm text-muted-foreground">Verify your account before searching conversations.</p>
         ) : !needle ? (
           <>
-            <p className="py-1 text-xs text-muted-foreground">Recently loaded conversations</p>
-            {sessions.map(session => (
-              <button key={session.id} type="button" disabled={disabled}
-                data-conversation-id={session.id}
-                aria-current={session.id === currentId ? "page" : undefined}
-                onClick={() => openResult(session.id)}
-                className="block min-h-11 w-full truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
-                {session.title || "Untitled conversation"}
-              </button>
-            ))}
+            <p className="py-1 text-xs text-muted-foreground">{recentHeaderText}</p>
+            {dateGroups ? (
+              <div className="space-y-2">
+                {dateGroups.map(group => (
+                  <div key={group.label} role="group" aria-label={group.label}>
+                    <p className="px-3 py-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                      {group.label}
+                    </p>
+                    {group.items.map(renderSessionButton)}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              sessions.map(renderSessionButton)
+            )}
           </>
         ) : loading ? (
           <p role="status" className="py-3 text-sm text-muted-foreground">Searching conversations…</p>
@@ -219,6 +299,25 @@ function ConversationDiscovery({
           <p role="status" className="py-3 text-sm text-muted-foreground">Submit a search to find matching conversations.</p>
         )}
       </div>
+      {!needle && sessionsListError && (
+        <div role="alert" className="flex items-center justify-between gap-2 text-xs text-destructive">
+          <span>{sessionsListError}</span>
+          {onRetryList && (
+            <button type="button" disabled={disabled}
+              onClick={() => void onRetryList()}
+              className="shrink-0 rounded-md border border-input px-2 py-1 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50">
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+      {!needle && hasMoreSessions && onLoadMore && (
+        <button type="button" disabled={disabled || isLoadingMoreSessions}
+          onClick={() => void onLoadMore()}
+          className="min-h-10 w-full rounded-lg border border-input px-3 text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+          {isLoadingMoreSessions ? "Loading more conversations…" : "Load more conversations"}
+        </button>
+      )}
       {page?.has_more && (
         <button type="button" disabled={disabled || loading}
           onClick={() => void search(page.hits[page.hits.length - 1])}
@@ -244,8 +343,14 @@ export function KarenCopilotConsumerChat({
     strictInitialSession,
     workspaceRunId,
     sessions,
+    totalSessionCount,
+    hasMoreSessions = false,
+    isLoadingMoreSessions = false,
+    sessionsListError = null,
     createNewSession,
     loadSession,
+    refreshSessions,
+    loadMoreSessions,
     updateSessionTitle,
     deleteSessionWithOutcome,
     isLoadingSessions,
@@ -255,9 +360,13 @@ export function KarenCopilotConsumerChat({
   const [runBusy, setRunBusy] = useState(false);
   const busyRef = useRef(false);
   const handleBusyChange = useCallback((busy: boolean) => {
+    const wasBusy = busyRef.current;
     busyRef.current = busy;
     setRunBusy(busy);
-  }, []);
+    if (wasBusy && !busy && !strictInitialSession && typeof refreshSessions === "function") {
+      void refreshSessions();
+    }
+  }, [refreshSessions, strictInitialSession]);
   const handleModelRequest = useCallback((request: ComposerModelRequest) => {
     if (!busyRef.current) setModelRequest(request);
   }, []);
@@ -394,6 +503,9 @@ export function KarenCopilotConsumerChat({
             </button>
             <div className="w-full max-w-md">
               <ConversationDiscovery sessions={sessions} disabled={navigationBusy || runBusy}
+                hasMoreSessions={hasMoreSessions} totalSessionCount={totalSessionCount}
+                isLoadingMoreSessions={isLoadingMoreSessions} sessionsListError={sessionsListError}
+                onLoadMore={loadMoreSessions} onRetryList={refreshSessions}
                 inputId="karen-recover-conversation" label="Recover an existing conversation"
                 groupLabel="Saved conversations"
                 onOpen={id => void performNavigation(() => loadSession(id, { canonicalOnly: true }))} />
@@ -505,6 +617,9 @@ export function KarenCopilotConsumerChat({
           }}
           className="shrink-0 border-b border-border/60 bg-background px-4 py-3">
           <ConversationDiscovery sessions={sessions} currentId={currentSession.id}
+            hasMoreSessions={hasMoreSessions} totalSessionCount={totalSessionCount}
+            isLoadingMoreSessions={isLoadingMoreSessions} sessionsListError={sessionsListError}
+            onLoadMore={loadMoreSessions} onRetryList={refreshSessions}
             disabled={navigationBusy || runBusy} inputId="karen-copilot-history-search"
             label="Find a conversation" groupLabel="Matching conversations" inputRef={inputRef}
             onOpen={id => void performNavigation(() => loadSession(id, { canonicalOnly: true }))} />
