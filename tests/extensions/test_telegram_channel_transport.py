@@ -1323,3 +1323,94 @@ async def test_signed_telegram_http_to_runtime_and_provider_outcome(
             assert provider_client.post.await_count == 1
     finally:
         await worker.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", ["stop", "shutdown", "initialize", "restart"])
+@pytest.mark.parametrize("phase", ["identity", "post", "readback"])
+async def test_registration_revoked_generation_cannot_mutate_or_report_success(revoke, phase):
+    _, adapter, _, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+    destination = f"https://hooks.example.org/api/channels/webhooks/{TENANT}/telegram-conn-1"
+    identity = httpx.Response(200, json={
+        "ok": True, "result": {"id": 123456, "is_bot": True},
+    })
+    observed = httpx.Response(200, json={"ok": True, "result": {"url": destination}})
+    calls = []
+
+    async def revoke_activation():
+        if revoke == "restart":
+            await adapter.stop(connection=original)
+            # The new generation uses the same credentials and bot identity.
+            client.get.side_effect = None
+            await adapter.start(connection=original)
+            client.get.side_effect = get
+        elif revoke == "stop":
+            await adapter.stop(connection=original)
+        else:
+            await getattr(adapter, revoke)()
+
+    async def get(url):
+        current = "identity" if url.endswith("/getMe") else "readback"
+        calls.append(current)
+        if phase == current:
+            await revoke_activation()
+        return identity if current == "identity" else observed
+
+    async def post(*args, **kwargs):
+        calls.append("post")
+        if phase == "post":
+            await revoke_activation()
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    client.get.side_effect = get
+    client.post.side_effect = post
+    with pytest.raises(PermissionError, match="registration unverified") as error:
+        await adapter.register_webhook(
+            connection=original, public_origin="https://hooks.example.org",
+            expected_bot_id=123456,
+        )
+    assert TOKEN not in str(error.value) and SECRET not in str(error.value)
+    assert calls == {
+        "identity": ["identity"],
+        "post": ["identity", "post"],
+        "readback": ["identity", "post", "readback"],
+    }[phase]
+    assert client.post.await_count == (0 if phase == "identity" else 1)
+    assert (await adapter.health(connection=original))["running"] is (revoke == "restart")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", ["stop", "restart"])
+@pytest.mark.parametrize("phase", ["identity", "readback"])
+async def test_recovery_revoked_generation_cannot_publish_provider_evidence(revoke, phase):
+    _, adapter, _, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+    destination = f"https://hooks.example.org/api/channels/webhooks/{TENANT}/telegram-conn-1"
+    identity = httpx.Response(200, json={
+        "ok": True, "result": {"id": 123456, "is_bot": True},
+    })
+    observed = httpx.Response(200, json={"ok": True, "result": {"url": destination}})
+    calls = []
+
+    async def get(url):
+        current = "identity" if url.endswith("/getMe") else "readback"
+        calls.append(current)
+        if phase == current:
+            await adapter.stop(connection=original)
+            if revoke == "restart":
+                client.get.side_effect = None
+                await adapter.start(connection=original)
+                client.get.side_effect = get
+        return identity if current == "identity" else observed
+
+    client.get.side_effect = get
+    with pytest.raises(PermissionError, match="recovery verification unavailable"):
+        await adapter.verify_registration_for_recovery(
+            connection=original, public_origin="https://hooks.example.org",
+        )
+    assert calls == (["identity"] if phase == "identity" else ["identity", "readback"])
+    client.post.assert_not_awaited()
+    assert (await adapter.health(connection=original))["running"] is (revoke == "restart")

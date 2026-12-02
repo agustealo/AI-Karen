@@ -148,6 +148,13 @@ class MainExtension(ExtensionBase):
         ):
             raise PermissionError("Telegram channel is not active in the governed host")
 
+    def _require_activation_generation(
+        self, connection: ChannelConnection, generation: tuple[object, bytes],
+    ) -> None:
+        self._require_active(connection)
+        if self._started.get(self._activation_key(connection)) is not generation:
+            raise PermissionError("Telegram activation credentials changed or revoked")
+
     async def start(self, *, connection: ChannelConnection) -> None:
         if not connection.enabled or self._http_client is None:
             raise PermissionError("Host must provision an enabled connection and network client")
@@ -366,6 +373,7 @@ class MainExtension(ExtensionBase):
             f"{connection.tenant_id}/{connection.connection_id}"
         )
         _, token = await self._secrets(connection)
+        generation = self._started[self._activation_key(connection)]
         try:
             identity_response = await self._http_client.get(
                 f"{_TELEGRAM_API_BASE}/bot{token}/getMe"
@@ -386,6 +394,7 @@ class MainExtension(ExtensionBase):
                 or not 0 < identity["id"] < 2**63
             ):
                 raise ValueError("Bot identity unavailable")
+            self._require_activation_generation(connection, generation)
             webhook_response = await self._http_client.get(
                 f"{_TELEGRAM_API_BASE}/bot{token}/getWebhookInfo"
             )
@@ -403,6 +412,7 @@ class MainExtension(ExtensionBase):
                 or webhook.get("url") != expected
             ):
                 raise ValueError("Webhook registration unverified")
+            self._require_activation_generation(connection, generation)
             return identity["id"]
         except Exception:
             # Httpx errors may contain the bot token in their native URL.
@@ -445,6 +455,7 @@ class MainExtension(ExtensionBase):
         except (ValueError, TypeError, AttributeError):
             raise PermissionError("Telegram webhook registration unavailable") from None
         signing_secret, token = await self._secrets(connection)
+        generation = self._started[self._activation_key(connection)]
         destination = (
             f"{public_origin}/api/channels/webhooks/"
             f"{connection.tenant_id}/{connection.connection_id}"
@@ -472,6 +483,8 @@ class MainExtension(ExtensionBase):
                 or identity["id"] != expected_bot_id
             ):
                 raise ValueError("Telegram bot ownership changed")
+            # A stopped/replaced generation cannot initiate a new mutation.
+            self._require_activation_generation(connection, generation)
             response = await self._http_client.post(
                 f"{_TELEGRAM_API_BASE}/bot{token}/setWebhook",
                 json={
@@ -490,6 +503,9 @@ class MainExtension(ExtensionBase):
                 or accepted.get("result") is not True
             ):
                 raise ValueError("Telegram did not confirm webhook registration")
+            # An already issued POST cannot be recalled. Revocation denies
+            # further provider calls and leaves completion uncertain.
+            self._require_activation_generation(connection, generation)
             proof = await self._http_client.get(
                 f"{_TELEGRAM_API_BASE}/bot{token}/getWebhookInfo"
             )
@@ -504,6 +520,7 @@ class MainExtension(ExtensionBase):
             ):
                 raise ValueError("Telegram webhook URL did not match")
             # This is remote registration evidence only, not a delivery test.
+            self._require_activation_generation(connection, generation)
             return {"provider_registration_verified": True, "live_connected": False}
         except Exception:
             # The POST may have succeeded even if the read-back timed out.

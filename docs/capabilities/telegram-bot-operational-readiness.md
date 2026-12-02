@@ -622,3 +622,17 @@ separate threat models and evidence. Provider API support is not proof that
 Karen currently supports a feature; manifest flags must follow implementation
 and tests. Never represent a Bot API send acknowledgement as read/delivery
 evidence. The current platform's private text scope remains unchanged.
+
+### Multi-await provider operation activation fencing
+
+Registration and recovery now retain the exact process-local activation
+proof across provider awaits. A stopped or replaced activation cannot
+initiate `setWebhook` after a delayed identity response, issue the next
+read-back after revocation, or publish a successful result from a revoked
+generation. The same credential bundle after restart is not the same
+activation. An already dispatched provider request cannot be recalled;
+registration remains uncertain if revocation occurs after dispatch. This
+is local lifecycle fencing, not durable claim or Vault-generation attestation.
+Regression coverage exercises stop, shutdown, initialize, same-credential
+restart, identity, mutation and read-back interleavings. Exact-head CI and
+independent review are required before acceptance.
