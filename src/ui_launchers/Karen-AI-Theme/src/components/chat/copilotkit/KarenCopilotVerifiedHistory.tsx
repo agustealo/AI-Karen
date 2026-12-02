@@ -37,6 +37,12 @@ import {
   KarenPluginManagementPreflight,
   parsePluginManagementPreflight,
 } from "@/components/chat/KarenPluginManagementPreflight";
+import {
+  KarenAutomationProposalCard,
+  KarenAutomationReceiptCard,
+  parseAutomationProposal,
+  parseAutomationReceipt,
+} from "@/components/chat/KarenAutomationCards";
 
 type VerifiedPart =
   | { type: "presentation"; value: KarenPresentationEnvelope }
@@ -45,6 +51,8 @@ type VerifiedPart =
   | { type: "receipt"; value: Record<string, unknown> }
   | { type: "integrity"; value: Record<string, unknown> }
   | { type: "plugin_management"; value: Record<string, unknown> }
+  | { type: "automation_proposal"; value: Record<string, unknown> }
+  | { type: "automation_receipt"; value: Record<string, unknown> }
   | { type: "agent_step"; value: AgentStepEvent; sequence: number };
 export type VerifiedHistoryParts = ReadonlyMap<string, readonly VerifiedPart[]>;
 
@@ -186,7 +194,8 @@ export function parseKarenVerifiedHistory(
   const userIds = new Set(messages.filter(m => m.role === "user").map(m => m.id));
   const attachedUsers = new Set<string>();
   const counters = new Map<string, {
-    presentation: number; receipt: number; integrity: number; pluginManagement: number; citations: number;
+    presentation: number; receipt: number; integrity: number; pluginManagement: number;
+    automationProposal: number; automationReceipt: number; citations: number;
     attachments: number; steps: number; lastStepSequence: number; stepRunId: string | null;
     presentationIds: Set<string>;
   }>();
@@ -200,7 +209,8 @@ export function parseKarenVerifiedHistory(
     const name = candidate.name;
     const id = candidate.messageId;
     const seen = counters.get(id) || {
-      presentation: 0, receipt: 0, integrity: 0, pluginManagement: 0, citations: 0,
+      presentation: 0, receipt: 0, integrity: 0, pluginManagement: 0,
+      automationProposal: 0, automationReceipt: 0, citations: 0,
       attachments: 0, steps: 0, lastStepSequence: 0, stepRunId: null,
       presentationIds: new Set<string>(),
     };
@@ -249,6 +259,18 @@ export function parseKarenVerifiedHistory(
         throw new Error("Unsupported verified plugin management status");
       }
       part = { type: "plugin_management", value: candidate.value };
+    } else if (name === "karen.automation_proposal.v1") {
+      if (!parseAutomationProposal(candidate.value) ||
+          ++seen.automationProposal > 1) {
+        throw new Error("Unsupported verified automation proposal");
+      }
+      part = { type: "automation_proposal", value: candidate.value };
+    } else if (name === "karen.automation_receipt.v1") {
+      if (!parseAutomationReceipt(candidate.value) ||
+          ++seen.automationReceipt > 1) {
+        throw new Error("Unsupported verified automation receipt");
+      }
+      part = { type: "automation_receipt", value: candidate.value };
     } else if (name === "karen.agent_step.v1") {
       const observed = parseSavedAgentStep(candidate.value);
       if (!observed || ++seen.steps > 100 ||
@@ -278,15 +300,33 @@ export function parseKarenVerifiedHistory(
 const VerifiedHistoryContext = createContext<VerifiedHistoryParts>(new Map());
 const VerifiedHistoryThreadContext = createContext<string | null>(null);
 const FeedbackControlsContext = createContext(false);
+const AutomationNavigationContext = createContext<{
+  onOpenTasks?: () => void;
+  onOpenCronJobs?: () => void;
+}>({});
 
 export function KarenVerifiedHistoryProvider({
-  parts, children, conversationId = null, feedbackControlsEnabled = false,
-}: { parts: VerifiedHistoryParts; children: ReactNode; conversationId?: string | null; feedbackControlsEnabled?: boolean }) {
+  parts,
+  children,
+  conversationId = null,
+  feedbackControlsEnabled = false,
+  onOpenTasks,
+  onOpenCronJobs,
+}: {
+  parts: VerifiedHistoryParts;
+  children: ReactNode;
+  conversationId?: string | null;
+  feedbackControlsEnabled?: boolean;
+  onOpenTasks?: () => void;
+  onOpenCronJobs?: () => void;
+}) {
   return (
     <VerifiedHistoryThreadContext.Provider value={conversationId}>
       <VerifiedHistoryContext.Provider value={parts}>
         <FeedbackControlsContext.Provider value={feedbackControlsEnabled}>
-          {children}
+          <AutomationNavigationContext.Provider value={{ onOpenTasks, onOpenCronJobs }}>
+            {children}
+          </AutomationNavigationContext.Provider>
         </FeedbackControlsContext.Provider>
       </VerifiedHistoryContext.Provider>
     </VerifiedHistoryThreadContext.Provider>
@@ -562,14 +602,19 @@ function AuthenticatedResponseFeedback({ threadId, messageId }: { threadId: stri
  */
 function KarenCopilotResponseContent(props: ComponentProps<typeof CopilotChatToolCallsView>) {
   const parts = useContext(VerifiedHistoryContext).get(props.message.id) || [];
+  const { onOpenTasks, onOpenCronJobs } = useContext(AutomationNavigationContext);
   const receiptPart = parts.find(part => part.type === "receipt");
   const receipt = receiptPart?.type === "receipt" ? receiptPart.value : null;
   // Stable order within each group; never render empty agent-step wrappers.
   // Agent steps remain owned by the response context rail.
   const indexed = parts.map((part, index) => ({ part, index }));
   const orderedParts = [
-    ...indexed.filter(({ part }) => part.type === "presentation" ||
-      part.type === "attachment_history" || part.type === "plugin_management"),
+    ...indexed.filter(({ part }) =>
+      part.type === "presentation" ||
+      part.type === "attachment_history" ||
+      part.type === "plugin_management" ||
+      part.type === "automation_proposal" ||
+      part.type === "automation_receipt"),
     ...indexed.filter(({ part }) => part.type === "citations"),
     ...indexed.filter(({ part }) => part.type === "integrity"),
   ];
@@ -590,6 +635,14 @@ function KarenCopilotResponseContent(props: ComponentProps<typeof CopilotChatToo
             <KarenResponseIntegrity data={part.value} />}
           {part.type === "plugin_management" &&
             <KarenPluginManagementPreflight data={part.value} />}
+          {part.type === "automation_proposal" &&
+            <KarenAutomationProposalCard data={part.value} />}
+          {part.type === "automation_receipt" &&
+            <KarenAutomationReceiptCard
+              data={part.value}
+              onOpenTasks={onOpenTasks}
+              onOpenCronJobs={onOpenCronJobs}
+            />}
         </div>
       ))}
       {receipt && <KarenExecutionNotice data={receipt} />}

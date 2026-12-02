@@ -96,17 +96,31 @@ async def resolve_scheduled_principal(
         raise AutomationPrincipalUnavailable("Schedule owner is not active")
     if str(account.tenant_id or "") != str(tenant_id):
         raise AutomationPrincipalUnavailable("Schedule owner tenant changed")
-    return UserData(
+    principal = UserData(
         user_id=account.id,
         email=account.email,
         username=account.username,
         roles=_role_values(account.roles),
+        permissions=[
+            str(item)
+            for item in (getattr(account, "permissions", None) or [])
+            if str(item).strip()
+        ],
         tenant_id=account.tenant_id,
         full_name=account.full_name,
         preferences=dict(account.preferences or {}),
         is_active=True,
         is_verified=bool(account.is_verified),
     )
+    if not principal.permissions:
+        try:
+            from ai_karen_engine.auth.rbac_middleware import get_rbac_manager
+
+            perms = get_rbac_manager().get_user_permissions(principal)
+            principal.permissions = sorted(str(getattr(p, "value", p)) for p in perms)
+        except Exception:
+            principal.permissions = []
+    return principal
 
 
 def _runtime_result_receipt(result: ChatExecutionResult) -> Dict[str, Any]:

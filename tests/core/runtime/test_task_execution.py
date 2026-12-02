@@ -35,6 +35,7 @@ async def test_task_execution_delegates_to_chat_runtime_with_trusted_identity(mo
         user_id="user-a",
         tenant_id="tenant-a",
         roles=["member"],
+        permissions=["scheduler:read", "scheduler:write"],
     )
     task = {
         "id": "task-1",
@@ -64,6 +65,8 @@ async def test_task_execution_delegates_to_chat_runtime_with_trusted_identity(mo
     assert request.context.user_id == "user-a"
     assert request.context.tenant_id == "tenant-a"
     assert request.context.roles == ["member"]
+    assert request.context.permissions == ["scheduler:read", "scheduler:write"]
+    assert request.context.authenticated_user is user
     assert request.context.request_id == "request-ingress-1"
     assert request.context.correlation_id == "correlation-ingress-1"
     assert str(uuid.UUID(request.context.session_id or "")) == request.context.session_id

@@ -234,10 +234,16 @@ export function KarenCopilotConsumerChat({
   onOpenAgents,
   fileExplorerPluginId,
   onOpenProviderSettings,
+  onOpenTasks,
+  onOpenCronJobs,
+  onAutomationCommitted,
 }: {
   onOpenAgents?: () => void;
   fileExplorerPluginId?: string;
   onOpenProviderSettings?: () => void;
+  onOpenTasks?: () => void;
+  onOpenCronJobs?: () => void;
+  onAutomationCommitted?: () => void;
 }) {
   const {
     currentSession,
@@ -560,6 +566,9 @@ export function KarenCopilotConsumerChat({
         onOpenAgents={strictInitialSession ? undefined : onOpenAgents}
         fileExplorerPluginId={strictInitialSession ? undefined : fileExplorerPluginId}
         onBusyChange={handleBusyChange}
+        onOpenTasks={strictInitialSession ? undefined : onOpenTasks}
+        onOpenCronJobs={strictInitialSession ? undefined : onOpenCronJobs}
+        onAutomationCommitted={strictInitialSession ? undefined : onAutomationCommitted}
         onStartNewConversation={strictInitialSession
           ? undefined : () => performNavigation(createNewSession)}
       />

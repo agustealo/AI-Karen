@@ -1,0 +1,103 @@
+# SearXNG Engine Governance Configuration
+# This file contains the reviewed default configuration for SearXNG engines
+# with proper contact_url requirements and security considerations
+
+# General settings
+server:
+  port: 8080
+  bind_address: 0.0.0.0
+  secret_key: "${SEARXNG_SECRET}"
+  
+# Search settings
+search:
+  format: json
+  autocomplete: "duckduckgo"
+  autocomplete_limit: 5
+  safe_search: 0
+  theme: simple
+  results_per_page: 10
+
+# Engine configuration with contact_url requirements
+engines:
+  # Wikipedia - requires contact_url
+  wikipedia:
+    engine: wikipedia
+    shortcut: wiki
+    categories: general
+    enable_http: true
+    contact_url: "${SEARXNG_CONTACT_URL}"
+    timeout: 3.0
+    number_of_results: 3
+    
+  # Wikidata - requires contact_url
+  wikidata:
+    engine: wikidata
+    shortcut: wd
+    categories: general
+    enable_http: true
+    contact_url: "${SEARXNG_CONTACT_URL}"
+    timeout: 3.0
+    number_of_results: 3
+    
+  # OpenStreetMap - requires contact_url
+  openstreetmap:
+    engine: openstreetmap
+    shortcut: osm
+    categories: general
+    enable_http: true
+    contact_url: "${SEARXNG_CONTACT_URL}"
+    timeout: 3.0
+    number_of_results: 3
+    
+  # News sources
+  "bing news":
+    engine: bing_news
+    shortcut: bing
+    categories: news
+    enable_http: true
+    timeout: 3.0
+    number_of_results: 5
+    
+  reuters:
+    engine: reuters
+    shortcut: reuters
+    categories: news
+    enable_http: true
+    timeout: 3.0
+    number_of_results: 5
+    
+  # General search engines
+  duckduckgo:
+    engine: duckduckgo
+    shortcut: ddg
+    categories: general
+    enable_http: true
+    timeout: 3.0
+    number_of_results: 5
+    
+  yandex:
+    engine: yandex
+    shortcut: yx
+    categories: general
+    enable_http: true
+    timeout: 3.0
+    number_of_results: 5
+
+# User agent settings
+user_agent:
+  default: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
+
+# Server settings
+server:
+  limiter: true
+  limiter_dir: /etc/searxng/limiter
+  rate_limit: 20
+  image_proxy: false
+  method: GET
+
+# General settings
+general:
+  debug: false
+  instance_name: "Karen AI Search"
+  contact_url: "${SEARXNG_CONTACT_URL}"
+  enable_metrics: true

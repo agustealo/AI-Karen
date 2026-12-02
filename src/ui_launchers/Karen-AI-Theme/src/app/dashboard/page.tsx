@@ -141,6 +141,7 @@ function DashboardWorkspace() {
   const { createNewSession } = useSession();
   const [activeMainView, setActiveMainView] = useState<ActiveView>("chat");
   const [settingsInitialSection, setSettingsInitialSection] = useState<'behavior' | 'model' | 'voice'>('behavior');
+  const [automationRefreshVersion, setAutomationRefreshVersion] = useState(0);
   // A fixed, host-owned deep link from the Plugin Store opens the same
   // settings panel as Plugins & Tools. No execution or provider decisions
   // are inferred from URL parameters. Only this explicit route is accepted.
@@ -346,9 +347,9 @@ function DashboardWorkspace() {
       />,
       agentsOverview: <AgentsOverviewPage onManageTasks={() => setActiveMainView("tasks")} onManageSequences={() => setActiveMainView("jobs")} />,
       agents: <AgentWorkspaceView openChat={() => setActiveMainView("chat")} />,
-      tasks: <TasksPage />,
+      tasks: <TasksPage refreshVersion={automationRefreshVersion} />,
       jobs: <JobsPage />,
-      cronJobs: <CronJobsPage />,
+      cronJobs: <CronJobsPage refreshVersion={automationRefreshVersion} />,
       commsCenter: <CommsWorkspaceView
         onOpenAgents={() => setActiveMainView("agents")}
         onOpenTasks={() => setActiveMainView("tasks")}
@@ -357,7 +358,7 @@ function DashboardWorkspace() {
       account: <AccountPage />,
       growth: <GrowthPage />,
     }),
-    [settingsInitialSection],
+    [settingsInitialSection, automationRefreshVersion],
   );
 
   const currentViewContent = useMemo(() => {
@@ -555,6 +556,17 @@ function DashboardWorkspace() {
                     <KarenCopilotConsumerChat
                        onOpenAgents={() => setActiveMainView("agents")}
                        fileExplorerPluginId={fileExplorerPluginId}
+                       onOpenTasks={() => {
+                         setKarenPanelOpen(false);
+                         setActiveMainView("tasks");
+                       }}
+                       onOpenCronJobs={() => {
+                         setKarenPanelOpen(false);
+                         setActiveMainView("cronJobs");
+                       }}
+                       onAutomationCommitted={() =>
+                         setAutomationRefreshVersion((version) => version + 1)
+                       }
                        onOpenProviderSettings={() => {
                          setSettingsInitialSection('model');
                          setKarenPanelOpen(false);

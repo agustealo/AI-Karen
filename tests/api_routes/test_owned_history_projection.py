@@ -1089,3 +1089,90 @@ def test_direct_capability_status_rejects_unbounded_or_mismatched_structured_con
         with pytest.raises(UnreplayableHistory, match="unsupported_rich_history"):
             project_attested(snapshot)
 
+
+def test_attested_automation_proposal_needs_input_and_receipt_replay_cleanly():
+    proposal_val = {
+        "proposal_id": "prop_1234",
+        "title": "Daily Detroit news curation",
+        "objective": "Daily Detroit news curation",
+        "schedule_label": "Daily at 07:00 (America/Detroit)",
+        "schedule": "0 7 * * *",
+        "timezone_id": "America/Detroit",
+        "local_time": "07:00:00",
+        "agent": "researcher",
+        "required_capabilities": ["automation.create", "agent:researcher"],
+        "web_search_required": True,
+        "web_search_available": False,
+        "status": "awaiting_confirmation",
+        "confirmed": False,
+        "persisted": False,
+    }
+    receipt_val = {
+        "task_id": "task_1234",
+        "cron_id": "cron_1234",
+        "task_name": "Daily Detroit news curation",
+        "schedule": "0 7 * * *",
+        "next_run": "2026-12-03T12:00:00+00:00",
+        "timestamp_utc": "2026-12-03T12:00:00+00:00",
+        "timezone_id": "America/Detroit",
+        "local_time": "07:00:00",
+        "local_datetime": "2026-12-03T07:00:00-05:00",
+        "agent": "researcher",
+        "status": "scheduled",
+        "replayed": False,
+        "web_search_available": False,
+    }
+
+    needs_input_snap = saved([assistant({
+        "source": "chat_runtime",
+        "request_id": REQUEST_ID,
+        "actual_provider": None,
+        "actual_model": None,
+        "runtime_engine": "direct_capability",
+        "response_source": "capability_unavailable",
+        "degraded_mode": True,
+        "structured_content": {
+            "status": "needs_input",
+            "required_capability": "automation.create",
+            "missing_fields": ["task_purpose", "local_time", "timezone_id", "registered_agent"],
+        },
+    })])
+    assert project_attested(needs_input_snap)["messages"][0]["content"] == "Verified original answer"
+
+    proposal_snap = saved([assistant({
+        "source": "chat_runtime",
+        "request_id": REQUEST_ID,
+        "actual_provider": None,
+        "actual_model": None,
+        "runtime_engine": "direct_capability",
+        "capability_executor": "automation.create",
+        "response_source": "automation_proposal",
+        "degraded_mode": False,
+        "structured_content": {
+            "status": "awaiting_confirmation",
+            "required_capability": "automation.create",
+            "automation_proposal": proposal_val,
+        },
+    })])
+    replayed_proposal = project_attested(proposal_snap)
+    assert [ev["name"] for ev in replayed_proposal["replayEvents"]] == ["karen.automation_proposal.v1"]
+
+    receipt_snap = saved([assistant({
+        "source": "chat_runtime",
+        "request_id": REQUEST_ID,
+        "actual_provider": None,
+        "actual_model": None,
+        "runtime_engine": "direct_capability",
+        "capability_executor": "automation.create",
+        "response_source": "postgresql_automation_schedule",
+        "degraded_mode": False,
+        "structured_content": {
+            "status": "scheduled",
+            "required_capability": "automation.create",
+            "automation_receipt": receipt_val,
+        },
+    })])
+    replayed_receipt = project_attested(receipt_snap)
+    assert [ev["name"] for ev in replayed_receipt["replayEvents"]] == ["karen.automation_receipt.v1"]
+
+

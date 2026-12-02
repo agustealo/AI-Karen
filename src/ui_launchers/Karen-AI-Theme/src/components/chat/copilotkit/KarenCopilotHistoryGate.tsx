@@ -241,12 +241,18 @@ export function KarenCopilotHistoryGate({
   children,
   onStartNewConversation,
   feedbackControlsEnabled = false,
+  onOpenTasks,
+  onOpenCronJobs,
+  onAutomationCommitted,
 }: {
   conversationId: string;
   children: ReactNode;
   feedbackControlsEnabled?: boolean;
   /** Only canonical SessionProvider navigation; never copies an SDK thread. */
   onStartNewConversation?: () => Promise<void>;
+  onOpenTasks?: () => void;
+  onOpenCronJobs?: () => void;
+  onAutomationCommitted?: () => void;
 }) {
   const registration = useAgent({
     agentId: karenScopedAgentId(conversationId),
@@ -277,12 +283,18 @@ export function KarenCopilotHistoryGate({
   const continuationConversationId = useRef(conversationId);
   const recoveryGeneration = useRef(0);
   const restoreHistoryRef = useRef<(() => Promise<boolean>) | null>(null);
+  const onAutomationCommittedRef = useRef(onAutomationCommitted);
+  onAutomationCommittedRef.current = onAutomationCommitted;
+  const seenAutomationTaskIds = useRef<Set<string>>(new Set());
+  const historyInitializedRef = useRef(false);
   const refreshVerifiedHistory = useCallback(async () => {
     return await restoreHistoryRef.current?.() ?? false;
   }, []);
 
   useEffect(() => {
     recoveryGeneration.current += 1;
+    seenAutomationTaskIds.current.clear();
+    historyInitializedRef.current = false;
     // A user's explicit decision to omit rich history is for exactly one
     // conversation. Never carry that authorization into another thread.
     if (continuationConversationId.current !== conversationId) {
@@ -350,6 +362,21 @@ export function KarenCopilotHistoryGate({
               snapshot.replayEvents ?? [], messages,
             );
             if (restoreQueued) continue;
+            const newAutomationIds: string[] = [];
+            for (const partList of parts.values()) {
+              for (const part of partList) {
+                if (part.type !== "automation_receipt") continue;
+                const taskId = typeof part.value.task_id === "string" ? part.value.task_id : "";
+                if (taskId && !seenAutomationTaskIds.current.has(taskId)) {
+                  seenAutomationTaskIds.current.add(taskId);
+                  newAutomationIds.push(taskId);
+                }
+              }
+            }
+            if (historyInitializedRef.current && newAutomationIds.length > 0) {
+              onAutomationCommittedRef.current?.();
+            }
+            historyInitializedRef.current = true;
             agent.setMessages(messages);
             setRecoveryRun(pendingRun);
             // The governed proxy requires the recovery_run field. The
@@ -631,7 +658,8 @@ export function KarenCopilotHistoryGate({
   return (
     <ScopedAgentContext.Provider value={{ ...registration, refreshVerifiedHistory, recoveryRun, revisionBoundSubmission, attachmentDraftSubmission }}>
       <KarenVerifiedHistoryProvider parts={verifiedParts} conversationId={conversationId}
-        feedbackControlsEnabled={feedbackControlsEnabled && !textContinuationActive && !recoveryRun}>
+        feedbackControlsEnabled={feedbackControlsEnabled && !textContinuationActive && !recoveryRun}
+        onOpenTasks={onOpenTasks} onOpenCronJobs={onOpenCronJobs}>
         {recoveryRun && (
           <section aria-label="Saved run recovery" className="space-y-2 border-b border-border px-3 py-2">
             <p role="status" className="text-sm">

@@ -84,6 +84,11 @@ def meter(p: AuthorizedExecutionPlan) -> ExecutionBudgetMeter:
     "Show me an example of a daily task to demonstrate your capabilities",
     "what tools do you currently have available?",
     "What can you actually do?",
+    "What can you do for me?",
+    "Capabilities",
+    "What can you help me with?",
+    "How can you help me?",
+    "What are you capable of?",
     "Can you access tools?",
     "List your available tools.",
     "Which tools are currently available to you?",
@@ -459,3 +464,67 @@ async def test_autonomous_task_demonstration_executes_bounded_inspection_with_re
     assert "Observed execution lifecycle:" in observed.text
     assert "No recurring schedule or personal planner item was created automatically." in observed.text
     assert "def mark_as_complete" not in observed.text
+    proposal = observed.payload.get("action_proposal")
+    assert isinstance(proposal, dict)
+    assert proposal["status"] == "offered"
+    assert proposal["capability"] == "automation.create"
+    assert proposal["authorization_granted"] is False
+
+
+@pytest.mark.asyncio
+async def test_default_core_capabilities_bootstrap_registers_all_contracts() -> None:
+    from ai_karen_engine.core.ai_runtime.capability_registry import get_capability_registry
+    from ai_karen_engine.core.ai_runtime.default_capabilities import (
+        DEFAULT_CAPABILITY_DEFINITIONS,
+        register_default_capabilities,
+    )
+
+    registry = register_default_capabilities()
+    assert registry is get_capability_registry()
+    listed = registry.list()
+    assert len(listed) >= len(DEFAULT_CAPABILITY_DEFINITIONS)
+    expected_ids = {item.id for item in DEFAULT_CAPABILITY_DEFINITIONS}
+    assert expected_ids.issubset({item.id for item in listed})
+
+
+@pytest.mark.asyncio
+async def test_runtime_inspect_reports_observed_agents_and_local_only_web_search(monkeypatch) -> None:
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", "true")
+    schedules = SimpleNamespace(cron_summary=AsyncMock(return_value={
+        "total_cron_jobs": 1,
+        "enabled_cron_jobs": 1,
+    }))
+    fake_agents = SimpleNamespace(
+        get_available_agents=AsyncMock(return_value=[
+            SimpleNamespace(agent_id="analyst"),
+            SimpleNamespace(agent_id="researcher"),
+        ]),
+    )
+    with (
+        patch(
+            "ai_karen_engine.services.automation.definitions.get_automation_definition_service",
+            return_value=schedules,
+        ),
+        patch(
+            "ai_karen_engine.agents.get_agent_integration_service",
+            return_value=fake_agents,
+        ),
+    ):
+        p = plan()
+        observed = await DirectCapabilityExecutor().execute(
+            request=request("What can you do for me?"),
+            decision=SimpleNamespace(intent="runtime.inspect"),
+            plan=p,
+            meter=meter(p),
+        )
+    assert observed.success and not observed.degraded
+    snapshot = observed.payload["capability_snapshot"]
+    assert snapshot["agents"]["status"] == "requires_task_specific_policy"
+    assert snapshot["agents"]["count"] == 2
+    assert snapshot["agents"]["registered_ids"] == ["analyst", "researcher"]
+    assert snapshot["web_search"]["status"] == "unavailable_local_only"
+    assert snapshot["web_search"]["execution_verified"] is False
+    assert snapshot["permissions"]["automation_create_authorized"] is False
+    assert "analyst, researcher" in observed.text
+    assert "unavailable in strict local-only mode" in observed.text
+
