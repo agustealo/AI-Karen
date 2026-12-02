@@ -49,6 +49,19 @@ def production_environment_declared() -> bool:
     )
 
 
+def local_only_mode_enabled() -> bool:
+    """Return whether strict local-only / offline mode is enabled."""
+    raw = os.getenv("KAREN_LOCAL_ONLY_MODE")
+    if raw is None or not raw.strip():
+        return False
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError("KAREN_LOCAL_ONLY_MODE must be a boolean")
+
+
 class RuntimeEngine(str, Enum):
     """Primary runtime engine selection."""
 
