@@ -119,3 +119,25 @@ describe('Intelligent Search supported mode inputs', () => {
     });
   });
 });
+
+describe('Intelligent Search documentation and research controls', () => {
+  const { buildPayload } = useSearchPayload();
+
+  it('passes bounded documentation hints in the existing handler contract', () => {
+    const payload = buildPayload('docs', 'release notes', {
+      product: 'PostgreSQL', version: '17', docTypes: ' API, changelog ' as unknown as string[],
+      allowedDomains: ['postgresql.org'],
+    });
+    expect(payload).toEqual({ mode: 'docs', query: 'release notes', context: {
+      product: 'PostgreSQL', version: '17', target_doc_types: ['API', 'changelog'], allowed_domains: ['postgresql.org'],
+    } });
+    expect(MODE_CONFIG.docs.visibleControls).not.toContain('officialOnly');
+  });
+
+  it('maps deep research query caps without advertising a second hop control', () => {
+    expect(buildPayload('deep_research', 'compare storage engines', { maxSubqueries: 1 }).context)
+      .toEqual({ max_subqueries: 1 });
+    expect(MODE_CONFIG.deep_research.visibleControls).not.toContain('maxHops');
+    expect(MODE_CONFIG.deep_research.visibleControls).toContain('crawlOptions');
+  });
+});
