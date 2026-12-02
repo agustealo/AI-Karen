@@ -928,6 +928,73 @@ class SqlAutomationRepository:
             )
             return _cron_row(result.mappings().one())
 
+    @staticmethod
+    async def _insert_or_replay_task(
+        session: Any,
+        *,
+        tenant_id: str,
+        created_by: str,
+        task_record: Dict[str, Any],
+    ) -> tuple[Dict[str, Any], bool]:
+        """Share the transaction-local insert/readback fence across task commitments."""
+        task_result = await session.execute(
+            text(_TASK_INSERT_SQL + " ON CONFLICT DO NOTHING RETURNING *"),
+            _task_insert_values(tenant_id, created_by, task_record),
+        )
+        raw_task = task_result.mappings().one_or_none()
+        task_inserted = raw_task is not None
+        if raw_task is None:
+            raw_task = (
+                await session.execute(
+                    text("""
+                        SELECT * FROM public.automation_tasks
+                        WHERE task_id = :task_id
+                          AND tenant_id = CAST(:tenant_id AS uuid)
+                          AND created_by = CAST(:created_by AS uuid)
+                    """),
+                    {
+                        "task_id": task_record["id"],
+                        "tenant_id": tenant_id,
+                        "created_by": created_by,
+                    },
+                )
+            ).mappings().one_or_none()
+        if raw_task is None:
+            raise ValueError("Task commitment ID has conflicting ownership")
+        task = _task_row(raw_task)
+        for key in (
+            "name", "description", "primaryAgent",
+            "primaryAgentInstructions", "taskType",
+            "acceptanceCriteria", "verificationContract", "subAgents",
+        ):
+            expected = task_record.get(key)
+            if key == "acceptanceCriteria":
+                expected = expected or ""
+            if key == "verificationContract":
+                expected = expected or {}
+            if key == "subAgents":
+                expected = expected or []
+            if task[key] != expected:
+                raise ValueError("Task commitment ID conflicts with an existing definition")
+        return task, task_inserted
+
+    async def create_chat_task_definition(
+        self,
+        *,
+        tenant_id: str,
+        created_by: str,
+        task_record: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Persist an already-authorized definition without scheduling or execution."""
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            task, inserted = await self._insert_or_replay_task(
+                session, tenant_id=tenant_id, created_by=created_by,
+                task_record=task_record,
+            )
+            receipt = {"task": task, "replayed": not inserted}
+        # The caller observes a receipt only after the transaction exits.
+        return receipt
+
     async def create_chat_scheduled_task(
         self,
         *,
@@ -950,45 +1017,10 @@ class SqlAutomationRepository:
         if cron_record.get("type") != "Task" or cron_record.get("action") != "execute":
             raise ValueError("Unsupported scheduled task target or action")
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
-            task_result = await session.execute(
-                text(_TASK_INSERT_SQL + " ON CONFLICT DO NOTHING RETURNING *"),
-                _task_insert_values(tenant_id, created_by, task_record),
+            task, task_inserted = await self._insert_or_replay_task(
+                session, tenant_id=tenant_id, created_by=created_by,
+                task_record=task_record,
             )
-            raw_task = task_result.mappings().one_or_none()
-            task_inserted = raw_task is not None
-            if raw_task is None:
-                raw_task = (
-                    await session.execute(
-                        text("""
-                            SELECT * FROM public.automation_tasks
-                            WHERE task_id = :task_id
-                              AND tenant_id = CAST(:tenant_id AS uuid)
-                              AND created_by = CAST(:created_by AS uuid)
-                        """),
-                        {
-                            "task_id": task_record["id"],
-                            "tenant_id": tenant_id,
-                            "created_by": created_by,
-                        },
-                    )
-                ).mappings().one_or_none()
-            if raw_task is None:
-                raise ValueError("Scheduled task ID has conflicting ownership")
-            task = _task_row(raw_task)
-            for key in (
-                "name", "description", "primaryAgent",
-                "primaryAgentInstructions", "taskType",
-                "acceptanceCriteria", "verificationContract", "subAgents",
-            ):
-                expected = task_record.get(key)
-                if key == "acceptanceCriteria":
-                    expected = expected or ""
-                if key == "verificationContract":
-                    expected = expected or {}
-                if key == "subAgents":
-                    expected = expected or []
-                if task[key] != expected:
-                    raise ValueError("Scheduled task ID conflicts with an existing definition")
 
             cron_result = await session.execute(
                 text(_CRON_INSERT_SQL + " ON CONFLICT DO NOTHING RETURNING *"),
