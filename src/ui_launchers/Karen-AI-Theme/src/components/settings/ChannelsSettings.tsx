@@ -199,6 +199,280 @@ function TelegramWebhookInspection({ connectionId }: { connectionId: string }) {
   );
 }
 
+type TelegramReadinessEvidence = {
+  host_enabled: boolean;
+  installation_available: boolean;
+  connection_enabled: boolean;
+  connection_revision: number;
+  credential_reference_recorded: boolean;
+  bot_ownership_recorded: boolean;
+  registration_claim_state: 'absent' | 'in_flight' | 'uncertain' | 'verified';
+  registration_claim_revision_matches: boolean;
+  registration_claim_expired: boolean;
+  ingress_mode: 'none' | 'webhook' | 'polling';
+  linked_identity_count: number;
+  round_trip_observed: boolean;
+  round_trip_evidence: {
+    correlation_id: string | null;
+    inbound_status: string | null;
+    outbound_status: string | null;
+    provider_send_receipt: boolean;
+  };
+  connected: boolean;
+  evidence_basis: 'host_persisted_lineage_only';
+  provider_live_verified: false;
+};
+
+const TELEGRAM_READINESS_KEYS = [
+  'host_enabled', 'installation_available', 'connection_enabled',
+  'connection_revision', 'credential_reference_recorded',
+  'bot_ownership_recorded', 'registration_claim_state',
+  'registration_claim_revision_matches', 'registration_claim_expired',
+  'ingress_mode', 'linked_identity_count', 'round_trip_observed',
+  'round_trip_evidence', 'connected', 'evidence_basis',
+  'provider_live_verified',
+] as const;
+
+const TELEGRAM_CLAIM_STATES = ['absent', 'in_flight', 'uncertain', 'verified'] as const;
+const TELEGRAM_INGRESS_MODES = ['none', 'webhook', 'polling'] as const;
+
+function isStrictBoolean(value: unknown): value is boolean {
+  return typeof value === 'boolean';
+}
+
+function isStrictPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1;
+}
+
+function parseTelegramReadiness(value: unknown): TelegramReadinessEvidence {
+  if (!value || typeof value !== 'object') {
+    throw new Error('Telegram readiness evidence is unavailable.');
+  }
+  const result = value as Record<string, unknown>;
+  const roundTrip = result.round_trip_evidence;
+  if (
+    TELEGRAM_READINESS_KEYS.some((key) => !(key in result)) ||
+    Object.keys(result).some((key) =>
+      !(TELEGRAM_READINESS_KEYS as readonly string[]).includes(key),
+    ) ||
+    !isStrictBoolean(result.host_enabled) ||
+    !isStrictBoolean(result.installation_available) ||
+    !isStrictBoolean(result.connection_enabled) ||
+    !isStrictBoolean(result.credential_reference_recorded) ||
+    !isStrictBoolean(result.bot_ownership_recorded) ||
+    !isStrictBoolean(result.registration_claim_revision_matches) ||
+    !isStrictBoolean(result.registration_claim_expired) ||
+    !isStrictBoolean(result.round_trip_observed) ||
+    !isStrictBoolean(result.connected) ||
+    !isStrictPositiveInteger(result.connection_revision) ||
+    typeof result.linked_identity_count !== 'number' ||
+    !Number.isInteger(result.linked_identity_count) ||
+    result.linked_identity_count < 0 ||
+    !TELEGRAM_CLAIM_STATES.includes(
+      result.registration_claim_state as typeof TELEGRAM_CLAIM_STATES[number],
+    ) ||
+    !TELEGRAM_INGRESS_MODES.includes(
+      result.ingress_mode as typeof TELEGRAM_INGRESS_MODES[number],
+    ) ||
+    result.evidence_basis !== 'host_persisted_lineage_only' ||
+    result.provider_live_verified !== false ||
+    !roundTrip ||
+    typeof roundTrip !== 'object' ||
+    Object.keys(roundTrip as Record<string, unknown>).some((key) =>
+      !['correlation_id', 'inbound_status', 'outbound_status', 'provider_send_receipt']
+        .includes(key),
+    )
+  ) {
+    throw new Error('Karen returned invalid Telegram readiness evidence.');
+  }
+  const lineage = roundTrip as Record<string, unknown>;
+  const observed = result.round_trip_observed as boolean;
+  const correlation = lineage.correlation_id;
+  if (
+    (observed && (
+      typeof correlation !== 'string' ||
+      correlation.length === 0 ||
+      lineage.inbound_status !== 'completed'
+    )) ||
+    (!observed && (
+      correlation !== null ||
+      lineage.inbound_status !== null ||
+      lineage.outbound_status !== null ||
+      lineage.provider_send_receipt !== false
+    )) ||
+    (observed && !isStrictBoolean(lineage.provider_send_receipt))
+  ) {
+    throw new Error('Karen returned invalid Telegram readiness evidence.');
+  }
+  const connected = result.connected as boolean;
+  if (
+    connected && !(
+      result.host_enabled &&
+      result.installation_available &&
+      result.connection_enabled &&
+      result.bot_ownership_recorded &&
+      result.registration_claim_state === 'verified' &&
+      result.registration_claim_revision_matches &&
+      !result.registration_claim_expired &&
+      result.ingress_mode !== 'none'
+    )
+  ) {
+    throw new Error('Karen returned invalid Telegram readiness evidence.');
+  }
+  if (result.ingress_mode === 'polling') {
+    throw new Error('Karen returned invalid Telegram readiness evidence.');
+  }
+  return {
+    host_enabled: result.host_enabled as boolean,
+    installation_available: result.installation_available as boolean,
+    connection_enabled: result.connection_enabled as boolean,
+    connection_revision: result.connection_revision as number,
+    credential_reference_recorded: result.credential_reference_recorded as boolean,
+    bot_ownership_recorded: result.bot_ownership_recorded as boolean,
+    registration_claim_state:
+      result.registration_claim_state as TelegramReadinessEvidence['registration_claim_state'],
+    registration_claim_revision_matches:
+      result.registration_claim_revision_matches as boolean,
+    registration_claim_expired: result.registration_claim_expired as boolean,
+    ingress_mode: result.ingress_mode as TelegramReadinessEvidence['ingress_mode'],
+    linked_identity_count: result.linked_identity_count as number,
+    round_trip_observed: observed,
+    round_trip_evidence: {
+      correlation_id: (correlation as string | null) ?? null,
+      inbound_status: (lineage.inbound_status as string | null) ?? null,
+      outbound_status: (lineage.outbound_status as string | null) ?? null,
+      provider_send_receipt: observed
+        ? lineage.provider_send_receipt as boolean
+        : false,
+    },
+    connected,
+    evidence_basis: 'host_persisted_lineage_only',
+    provider_live_verified: false,
+  };
+}
+
+function telegramReadinessNextStep(evidence: TelegramReadinessEvidence): string | null {
+  if (!evidence.host_enabled || !evidence.installation_available) {
+    return 'The channel host is not running with the Telegram transport installed.';
+  }
+  if (!evidence.connection_enabled) {
+    return 'Next: activate this connection, then register ingress.';
+  }
+  if (
+    evidence.registration_claim_state === 'absent' ||
+    evidence.registration_claim_state === 'in_flight'
+  ) {
+    return 'Next: register the webhook for this connection revision.';
+  }
+  if (
+    evidence.registration_claim_state === 'uncertain' ||
+    (evidence.registration_claim_state === 'verified' && evidence.registration_claim_expired)
+  ) {
+    return 'Next: verify the uncertain registration with a provider read-back.';
+  }
+  if (
+    evidence.registration_claim_state === 'verified' &&
+    !evidence.registration_claim_revision_matches
+  ) {
+    return 'The verified registration belongs to an older revision. Re-register after activation.';
+  }
+  if (evidence.ingress_mode === 'webhook' && evidence.linked_identity_count === 0) {
+    return 'Next: send the /link command from your Telegram chat to link your account.';
+  }
+  if (evidence.ingress_mode === 'webhook' && !evidence.round_trip_observed) {
+    return 'Next: send a test message in the linked Telegram chat to complete a round trip.';
+  }
+  return null;
+}
+
+function TelegramReadinessPanel({ connectionId }: { connectionId: string }) {
+  const [evidence, setEvidence] = useState<TelegramReadinessEvidence | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const inspect = useCallback(async () => {
+    if (loading) return;
+    setLoading(true);
+    setError(null);
+    setEvidence(null);
+    try {
+      const response = await apiClient.get<unknown>(
+        '/api/channels/personal/connections/' +
+          encodeURIComponent(connectionId) + '/telegram-readiness',
+      );
+      setEvidence(parseTelegramReadiness(response));
+    } catch (cause) {
+      setError(cause instanceof ApiError && cause.status === 403
+        ? 'Telegram readiness is not authorized for this account or connection.'
+        : 'Telegram readiness could not be read. No status claim is available.');
+    } finally {
+      setLoading(false);
+    }
+  }, [connectionId, loading]);
+
+  const nextStep = evidence ? telegramReadinessNextStep(evidence) : null;
+
+  return (
+    <section className="space-y-2 border-t border-border/50 pt-3" aria-label="Telegram readiness">
+      <p className="text-xs text-muted-foreground">
+        Durable Karen evidence only. No live provider request is made here and
+        stored evidence is separate from a live connection check.
+      </p>
+      <Button type="button" size="sm" variant="outline" onClick={() => void inspect()}
+        disabled={loading} aria-label="Check Telegram readiness">
+        {loading ? 'Reading durable evidence...' : 'Check readiness'}
+      </Button>
+      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+      {evidence && (
+        <div role="status" className="space-y-1 text-xs">
+          <p>
+            Connection status:{' '}
+            <strong>{evidence.connected ? 'Connected (durable evidence)' : 'Not connected'}</strong>
+            {' '}(no live provider check was performed by this view)
+          </p>
+          <p>Channel host runtime: {evidence.host_enabled ? 'Enabled' : 'Disabled'}</p>
+          <p>
+            Telegram transport:{' '}
+            {evidence.installation_available ? 'Installed and canonical' : 'Unavailable'}
+          </p>
+          <p>
+            Connection: {evidence.connection_enabled ? 'Enabled' : 'Disabled'}
+            {' '}(revision {evidence.connection_revision})
+          </p>
+          <p>
+            Credential reference:{' '}
+            {evidence.credential_reference_recorded ? 'Recorded (value never displayed)' : 'None'}
+          </p>
+          <p>
+            Bot ownership:{' '}
+            {evidence.bot_ownership_recorded
+              ? 'Provider-verified, durably recorded'
+              : 'No verified ownership recorded'}
+          </p>
+          <p>
+            Webhook registration claim: {evidence.registration_claim_state}
+            {evidence.registration_claim_state === 'verified' &&
+              !evidence.registration_claim_revision_matches && ' (older revision)'}
+            {evidence.registration_claim_expired && ' (expired)'}
+          </p>
+          <p>Ingress mode: {evidence.ingress_mode === 'none' ? 'None registered' : evidence.ingress_mode}</p>
+          <p>Linked Telegram accounts: {evidence.linked_identity_count}</p>
+          <p>
+            Round trip:{' '}
+            {evidence.round_trip_observed
+              ? 'Completed durable exchange recorded'
+              : 'No completed exchange recorded'}
+            {evidence.round_trip_observed &&
+              evidence.round_trip_evidence.provider_send_receipt && ' (provider send acknowledged)'}
+          </p>
+          {nextStep && <p className="font-medium">{nextStep}</p>}
+        </div>
+      )}
+    </section>
+  );
+}
+
+
 type ConsentStatus = {
   acknowledged: boolean;
   has_active_consent: boolean;
@@ -1228,10 +1502,16 @@ export default function ChannelsSettings() {
                 </p>
                 {channel.installation_id === 'telegram-bot' &&
                   (user?.roles || []).some((role) => role === 'admin' || role === 'super_admin') && (
-                    <TelegramWebhookInspection
-                      key={principalKey + ':' + channel.connection_id}
-                      connectionId={channel.connection_id}
-                    />
+                    <>
+                      <TelegramReadinessPanel
+                        key={'readiness:' + principalKey + ':' + channel.connection_id}
+                        connectionId={channel.connection_id}
+                      />
+                      <TelegramWebhookInspection
+                        key={principalKey + ':' + channel.connection_id}
+                        connectionId={channel.connection_id}
+                      />
+                    </>
                   )}
                 {channel.last_observed_phase && (
                   <p>
