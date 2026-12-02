@@ -397,6 +397,7 @@ class InternetCapabilityService:
         discovered_sources: List[Dict[str, Any]] = []
         crawl_attempts: List[str] = []
         crawl_elapsed_ms = 0
+        effective_timeout = request.timeout_seconds
 
         logger.info(
             "internet_capability.started",
@@ -496,6 +497,10 @@ class InternetCapabilityService:
                     }
 
             effective_timeout = self._effective_timeout(request, budget)
+            acquisition_deadline = start_time + effective_timeout
+            discovery_timeout = await self._remaining_acquisition_timeout(
+                acquisition_deadline, execution_meter,
+            )
             effective_max_urls = self._effective_max_urls(strategy, request, budget)
 
             urls, search_providers = await asyncio.wait_for(
@@ -508,7 +513,7 @@ class InternetCapabilityService:
                     discovery_sink=discovered_sources,
                     **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                 ),
-                timeout=effective_timeout,
+                timeout=discovery_timeout,
             )
 
             if not urls:
@@ -533,6 +538,9 @@ class InternetCapabilityService:
                     status="no_results",
                 )
 
+            crawl_timeout = await self._remaining_acquisition_timeout(
+                acquisition_deadline, execution_meter,
+            )
             crawl_started = time.perf_counter()
             try:
                 crawl_results = await asyncio.wait_for(
@@ -541,10 +549,12 @@ class InternetCapabilityService:
                         attempt_sink=crawl_attempts,
                         **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                     ),
-                    timeout=effective_timeout,
+                    timeout=crawl_timeout,
                 )
             finally:
                 crawl_elapsed_ms = int((time.perf_counter() - crawl_started) * 1000)
+
+            await self._remaining_acquisition_timeout(acquisition_deadline, execution_meter)
 
             if len(crawl_attempts) > len(crawl_results):
                 degraded = True
@@ -593,7 +603,7 @@ class InternetCapabilityService:
         except asyncio.TimeoutError:
             degraded = True
             warnings.append(
-                f"Internet capability timed out after {effective_timeout:.1f}s."
+                "Internet acquisition stopped at its original time or execution budget limit."
             )
             logger.warning(
                 "internet_capability.timeout",
@@ -1288,8 +1298,23 @@ class InternetCapabilityService:
         if budget is None:
             return requested
         remaining_ms = budget.max_duration_ms
-        remaining_seconds = max(0.1, remaining_ms / 1000.0)
+        remaining_seconds = max(0.0, remaining_ms / 1000.0)
         return min(requested, remaining_seconds)
+
+    @staticmethod
+    async def _remaining_acquisition_timeout(
+        deadline: float, meter: Optional[ExecutionBudgetMeter],
+    ) -> float:
+        """Bound each new acquisition stage by the same original deadlines."""
+        remaining = deadline - time.perf_counter()
+        if meter is not None:
+            if not meter.retains_initial_budget_limits():
+                raise PermissionError("External execution budget changed.")
+            meter_remaining = await meter.remaining_duration_ms()
+            remaining = min(deadline - time.perf_counter(), meter_remaining / 1000.0)
+        if remaining <= 0:
+            raise asyncio.TimeoutError("Internet acquisition budget exhausted.")
+        return remaining
 
     def _effective_max_urls(
         self,
