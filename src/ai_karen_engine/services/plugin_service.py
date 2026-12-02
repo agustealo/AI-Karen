@@ -1732,6 +1732,12 @@ class PluginService:
         if (runtime_context is not None or execution_meter is not None) and authorized_plan is None:
             return failure("extension_runtime_authority_invalid", "Original runtime plan required")
 
+        standalone_search_decision = None
+        if (
+            plugin_name == "intelligent-search" and authorized_plan is not None
+            and (runtime_context is None or execution_meter is None)
+        ):
+            return failure("extension_runtime_authority_invalid", "Original runtime search authority required")
         if authorized_plan is None:
             if policy_decision_id:
                 return failure(
@@ -1758,6 +1764,8 @@ class PluginService:
                     "policy_denied", "Plugin execution denied by RuntimePolicy"
                 )
             authorized_plan = decision.to_authorized_plan()
+            if plugin_name == "intelligent-search":
+                standalone_search_decision = decision
         elif policy_decision_id and policy_decision_id != authorized_plan.policy_decision_id:
             return failure(
                 "policy_decision_mismatch",
@@ -1830,6 +1838,14 @@ class PluginService:
                 context.bind_runtime_authority(runtime_context, authorized_plan, execution_meter, plugin_name)
             except PermissionError:
                 return failure("extension_runtime_authority_invalid", "Original runtime authority does not match plugin execution")
+        elif standalone_search_decision is not None:
+            try:
+                self._policy_enforcer.bind_standalone_search_policy(
+                    context=context, decision=standalone_search_decision,
+                    plan=authorized_plan, payload=validated_parameters,
+                )
+            except (PermissionError, ValueError, TypeError):
+                return failure("extension_runtime_authority_invalid", "Standalone search authority is invalid")
 
         canonical_request = ExtensionExecutionRequest(
             plugin_id=plugin_name,

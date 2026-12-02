@@ -960,3 +960,73 @@ async def test_host_operation_releases_pin_on_failure_and_denial(tmp_path):
         async with kernel.admitted_host_operation(denied):
             pytest.fail("Denied host operation must never execute")
     assert kernel.active_executions() == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", [
+    "valid", "wrong_payload", "copied_context", "mutated_budget",
+    "rebind", "unbound", "concurrent",
+])
+async def test_standalone_search_issuer_grant_is_scoped_and_single_use(scenario):
+    import asyncio
+    from copy import copy
+    from dataclasses import replace
+    from ai_karen_engine.core.runtime.policy import PolicyEvaluationRequest, RuntimePolicyEnforcer
+
+    class SearchRegistry(FakeRegistry):
+        def get(self, plugin_id):
+            return super().get("echo") if plugin_id == "intelligent-search" else None
+
+    class SearchHandler(FakeHandler):
+        async def execute(self, payload, context):
+            plan, meter = context.standalone_search_authority(
+                "intelligent-search", payload=payload, transition="started",
+            )
+            assert meter.budget is plan.budget
+            return await super().execute(payload, context)
+
+    issuer = RuntimePolicyEnforcer()
+    decision = await issuer.evaluate(PolicyEvaluationRequest(
+        user_id="user-1", tenant_id="tenant-1", session_id="session-1",
+        correlation_id="corr-1", action="plugin_execution", plugin_id="intelligent-search",
+    ))
+    assert decision.allowed
+    plan = decision.to_authorized_plan()
+    context = replace(_context(), policy_decision_id=plan.policy_decision_id)
+    payload = {"message": "hello"}
+    if scenario != "unbound":
+        issuer.bind_standalone_search_policy(
+            context=context, decision=decision, plan=plan, payload=payload,
+        )
+    if scenario == "rebind":
+        with pytest.raises(PermissionError):
+            issuer.bind_standalone_search_policy(
+                context=replace(context), decision=decision,
+                plan=decision.to_authorized_plan(), payload=payload,
+            )
+        return
+    if scenario == "copied_context":
+        context = copy(context)
+    if scenario == "mutated_budget":
+        plan.budget.max_external_requests += 1
+    handler = SearchHandler()
+    manifest = _manifest().model_copy(update={"id": "intelligent-search"})
+    service = ExtensionExecutionService(
+        registry=SearchRegistry(handler=handler, manifest=manifest),
+        lifecycle=FakeLifecycle(),
+    )
+    request = replace(
+        _request(plan=plan, context=context), plugin_id="intelligent-search",
+        capability="execute", payload={"message": "substituted"} if scenario == "wrong_payload" else payload,
+    )
+    if scenario == "concurrent":
+        outcomes = await asyncio.gather(service.execute(request), service.execute(request))
+        assert sorted(result.status for result in outcomes) == ["failed", "success"]
+        assert handler.calls == 1
+    elif scenario == "valid":
+        assert (await service.execute(request)).status == "success"
+        assert (await service.execute(request)).error_code == "extension_runtime_authority_invalid"
+        assert handler.calls == 1
+    else:
+        assert (await service.execute(request)).error_code == "extension_runtime_authority_invalid"
+        assert handler.calls == 0
