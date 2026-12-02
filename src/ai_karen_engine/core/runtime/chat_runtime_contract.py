@@ -538,6 +538,12 @@ class PersonaExecutionSnapshot:
     verbosity: str = ""
     language_style: str = ""
     memory_filter_required: bool = False
+    # Bounded, server-resolved definition evidence; never a policy grant.
+    persona_name: str = ""
+    definition_updated_at: str = ""
+    definition_digest: str = ""
+    declared_purpose: str = ""
+    declared_specialties: tuple[str, ...] = ()
 
     def matches(self, context: ChatExecutionContext) -> bool:
         return (
