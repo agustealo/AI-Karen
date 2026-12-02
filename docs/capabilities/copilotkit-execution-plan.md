@@ -47,6 +47,13 @@
 | Production and release | Last attested production Vercel READY at prior `main@5d2c8231279041ec309e5af1c99f2d384c0440a2`; current `main@590dea2a2c2330d914cd83af7e9fb9720c2b0034` deployment parity NOT_VERIFIED; Render canonical API still points to the October 31 feature branch, has no configured health path, auto-deploy off, and three post-build exit-1 failures. Existing PostgreSQL is available/free with 2026-12-01 expiration; migration 43 remains unverified due denied external DB access. Redis is available/nonpersistent; authentic API health and KCON-770 signed-in browser proof NOT_RUN. **NO CONSUMER SIGNOFF** |
 
 
+### KCON-490 standalone agent-task persistence (2026-12-02)
+
+- Base: `main@c3171432e44eea9827483b84fe543149d96d3ab3`. Branch: `fix/kcon490-standalone-task-authority`. SOURCE_CANDIDATE, no deployment or release signoff.
+- Existing AutomationDefinitionService and SqlAutomationRepository share the same transaction-local insert/replay validation for scheduled and standalone tasks. Standalone creation requires an authenticated owner plus a caller-verified conversation and stable server-owned commitment ID; a changed definition under that identity fails closed. It never inserts cron or executes an agent.
+- Extended the existing isolated PostgreSQL integration test for concurrent retries, owner-scoped list/read, conflicting payload, unregistered agent, invalid identity, distinct identical commitments, and absence of extra cron rows. Run with `KAREN_TEST_POSTGRES_MEMORY=1 python -m pytest -q tests/integration/test_live_automation_task_claims.py` **only against the existing disposable proof database**. Actual tests NOT_RUN.
+- Next: existing CORTEX/RuntimePolicy/ChatRuntime admission, trusted commitment identity, authorized agent selection, typed save-only receipt and actual Task Definitions navigation. Do not expose the new method through an ungoverned route; inspect cancellation/deletion/replay semantics before consumer release. Existing scheduling, execution, and personal planner remain separate. No task created in a user deployment by this PR.
+
 ### Reconciled engineering status and remaining proof (2026-11-13)
 
 **Checklist inventory:** 109 unique KCON tasks, **0 checked DONE**. This does not mean zero code delivered. The checklist's strict DONE rule above requires evidence of each task's complete source/runtime/browser acceptance; maintain all 109 original task IDs and do not mark work complete based solely on merged code, mocked tests or skipped opt-in browser cases.
@@ -123,7 +130,7 @@ Definitions: **TAKE** = adopt native CopilotKit behavior/hooks/UI where availabl
 | Agent discovery and invoke | Native chat entry points, optional tool UI | Registry/catalog, eligibility intersection, Medusa execution | SOURCE_ONLY separate workspace; one-prompt journey gap | KCON-460 |
 | Multi-step workflows / checkpoints | Render statuses and interrupts | LangGraph only when graph required; Medusa governed, durable run owner | SOURCE_ONLY; Deep Agents disabled by default | KCON-470 |
 | Agent run artifacts | Native message cards where appropriate | Canonical verified artifacts and authorization | GAP for general durable artifact experience | KCON-480 |
-| Schedules / tasks / planner | Agent-driven interaction / approval presentations | Existing tasks/jobs/planner and durable ownership | SOURCE_ONLY separate screens; connection gap | KCON-490 |
+| Schedules / tasks / planner | Agent-driven interaction / approval presentations | Existing tasks/jobs/planner and durable ownership | SOURCE_ONLY: standalone persistence candidate (KCON-490); chat admission, receipt and browser journey remain open | KCON-490 |
 
 ### 2C. Intelligence, identity, resources and safety
 
