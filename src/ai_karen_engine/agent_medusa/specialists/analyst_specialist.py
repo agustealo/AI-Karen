@@ -1,13 +1,25 @@
 from typing import Any, Dict, Optional
 import json
 import logging
-import re
 from .specialist_base import SpecialistBase
 from ..contracts.subagent_contract import SubagentContract, AgentCapability
 from ..contracts.specialist_execution import SpecialistExecutionContext
 from ..specialists.bridges import GenerationBridge
 
 logger = logging.getLogger(__name__)
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("analyst_response_duplicate_key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError("analyst_response_invalid_json_constant")
+
 
 class AnalystSpecialist(SpecialistBase):
     """The Analyst: specialized in parsing intent and structuring data.
@@ -34,6 +46,8 @@ class AnalystSpecialist(SpecialistBase):
         execution: Optional[SpecialistExecutionContext] = None,
     ) -> Dict[str, Any]:
         query = input_data.get("query", "")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("analyst_query_required")
         self.logger.info("medusa_analyst_processing_query")
 
         messages = [{"role": "user", "content": query}]
@@ -52,10 +66,13 @@ class AnalystSpecialist(SpecialistBase):
                 execution=execution,
             )
 
-            json_match = re.search(r"\{.*\}", full_response, re.DOTALL)
-            if json_match is None:
+            if not isinstance(full_response, str) or not full_response.strip():
                 raise ValueError("analyst_response_missing_json")
-            result = json.loads(json_match.group(0))
+            result = json.loads(
+                full_response,
+                object_pairs_hook=_unique_json_object,
+                parse_constant=_reject_json_constant,
+            )
             if (
                 not isinstance(result, dict)
                 or not isinstance(result.get("intent"), str)

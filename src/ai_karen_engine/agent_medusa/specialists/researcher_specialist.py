@@ -58,12 +58,24 @@ class ResearcherSpecialist(SpecialistBase):
             raise RuntimeError("researcher_tool_result_unacknowledged")
         if "result" not in result or result["result"] is None:
             raise RuntimeError("researcher_tool_evidence_missing")
+        receipt_id = result.get("receipt_id")
+        if (
+            result.get("tool") != tool_name
+            or not isinstance(receipt_id, str)
+            or not receipt_id.strip()
+        ):
+            raise RuntimeError("researcher_tool_receipt_missing")
 
         tool_results = [{"tool": tool_name, "result": result["result"]}]
-        messages = [{
-            "role": "user",
-            "content": json.dumps({"query": query, "findings": tool_results}, default=str),
-        }]
+        # Acknowledged evidence must be serializable without inventing a
+        # textual representation of an unsupported object or non-finite value.
+        try:
+            evidence = json.dumps(
+                {"query": query, "findings": tool_results}, allow_nan=False
+            )
+        except (TypeError, ValueError, OverflowError):
+            raise RuntimeError("researcher_tool_evidence_invalid") from None
+        messages = [{"role": "user", "content": evidence}]
         # Do not return private raw findings after a failed or denied synthesis.
         # The coordinator owns failure handling; no synthetic confidence score.
         summary = await GenerationBridge().invoke(

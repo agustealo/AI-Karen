@@ -39,6 +39,14 @@ async def test_analyst_preserves_valid_observed_result(bridge, research):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("response", [
     "not JSON",
+    None,
+    123,
+    'prefix {"intent":"query","key_terms":[],"requires_research":false}',
+    '{"intent":"query","key_terms":[],"requires_research":false} trailing',
+    '[{"intent":"query","key_terms":[],"requires_research":false}]',
+    '```json\n{"intent":"query","key_terms":[],"requires_research":false}\n```',
+    '{"intent":"query","intent":"other","key_terms":[],"requires_research":false}',
+    '{"intent":"query","key_terms":[],"requires_research":false,"extra":NaN}',
     "{}",
     '{"intent":"", "key_terms":[], "requires_research":false}',
     '{"intent":"query", "key_terms":"wrong", "requires_research":false}',
@@ -124,7 +132,10 @@ async def test_researcher_propagates_denied_or_failed_stage(research_bridges, re
     from ai_karen_engine.agent_medusa.specialists.researcher_specialist import ResearcherSpecialist
 
     tool, generate = research_bridges
-    tool.return_value = {"success": True, "result": ["private-evidence"]}
+    tool.return_value = {
+        "tool": "web_search", "success": True, "result": ["private-evidence"],
+        "receipt_id": "out_tool_" + "a" * 32,
+    }
     failure = error("private-failure")
     (tool if stage == "tool" else generate).side_effect = failure
     with pytest.raises(error) as raised:
@@ -142,7 +153,10 @@ async def test_researcher_preserves_acknowledged_evidence(research_bridges, rese
     from ai_karen_engine.agent_medusa.specialists.researcher_specialist import ResearcherSpecialist
 
     tool, generate = research_bridges
-    tool.return_value = {"success": True, "result": evidence}
+    tool.return_value = {
+        "tool": "web_search", "success": True, "result": evidence,
+        "receipt_id": "out_tool_" + "a" * 32,
+    }
     generate.return_value = "Observed synthesis"
     result = await ResearcherSpecialist().run({"query": "query"}, execution=research_execution)
     assert result == {
@@ -172,7 +186,10 @@ async def test_researcher_empty_synthesis_never_succeeds(research_bridges, resea
     from ai_karen_engine.agent_medusa.specialists.researcher_specialist import ResearcherSpecialist
 
     tool, generate = research_bridges
-    tool.return_value = {"success": True, "result": ["observed"]}
+    tool.return_value = {
+        "tool": "web_search", "success": True, "result": ["observed"],
+        "receipt_id": "out_tool_" + "a" * 32,
+    }
     generate.return_value = " "
     with pytest.raises(RuntimeError, match="researcher_synthesis_empty"):
         await ResearcherSpecialist().run({"query": "query"}, execution=research_execution)
@@ -289,3 +306,67 @@ async def test_registered_prompt_budget_includes_fixed_assembler_messages(tmp_pa
     result = await service.assemble_prompt(request, require_registered=True)
     assert result.token_estimate >= registry.estimate_assembled_messages(result.messages)
     assert result.metadata["context_policy"]["final_tokens"] == result.token_estimate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [None, "", "   ", 123, [], {}])
+async def test_analyst_rejects_invalid_query_before_generation(bridge, query):
+    with pytest.raises(ValueError, match="analyst_query_required"):
+        await AnalystSpecialist().run({"query": query})
+    bridge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_analyst_accepts_json_whitespace_without_rewriting_query(bridge):
+    bridge.return_value = (
+        ' \n{"intent":"query","key_terms":[],"requires_research":false}\n '
+    )
+    result = await AnalystSpecialist().run({"query": "  user's query  "})
+    assert result["structured_query"]["raw"] == "  user's query  "
+    assert bridge.await_args.kwargs["messages"] == [
+        {"role": "user", "content": "  user's query  "}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides", [
+    {"receipt_id": None},
+    {"receipt_id": ""},
+    {"receipt_id": "   "},
+    {"receipt_id": 123},
+    {"tool": None},
+    {"tool": "other_tool"},
+])
+async def test_researcher_requires_matching_acknowledgment(
+    research_bridges, research_execution, overrides
+):
+    from ai_karen_engine.agent_medusa.specialists.researcher_specialist import ResearcherSpecialist
+
+    tool, generate = research_bridges
+    tool.return_value = {
+        "tool": "web_search", "success": True, "result": ["observed"],
+        "receipt_id": "out_tool_" + "a" * 32,
+        **overrides,
+    }
+    with pytest.raises(RuntimeError, match="researcher_tool_receipt_missing"):
+        await ResearcherSpecialist().run({"query": "query"}, execution=research_execution)
+    generate.assert_not_awaited()
+    tool.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", [object(), float("nan"), float("inf"), {"value": object()}])
+async def test_researcher_does_not_stringify_invalid_tool_evidence(
+    research_bridges, research_execution, evidence
+):
+    from ai_karen_engine.agent_medusa.specialists.researcher_specialist import ResearcherSpecialist
+
+    tool, generate = research_bridges
+    tool.return_value = {
+        "tool": "web_search", "success": True, "result": evidence,
+        "receipt_id": "out_tool_" + "a" * 32,
+    }
+    with pytest.raises(RuntimeError, match="researcher_tool_evidence_invalid"):
+        await ResearcherSpecialist().run({"query": "query"}, execution=research_execution)
+    generate.assert_not_awaited()
+    tool.assert_awaited_once()
