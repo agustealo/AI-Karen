@@ -192,6 +192,178 @@ async def test_connection_revision_rotation_must_be_reactivated_by_host():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["token", "secret", "handle"])
+async def test_active_telegram_rejects_credential_drift_before_native_work(change):
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+    candidate = original
+    if change == "token":
+        resolver.return_value = {
+            "bot_token": "654321:replacement-test-bot-token",
+            "webhook_secret": SECRET,
+        }
+    elif change == "secret":
+        resolver.return_value = {
+            "bot_token": TOKEN, "webhook_secret": "replacement-webhook-secret",
+        }
+    else:
+        candidate = original.model_copy(update={"credential_handle": "vault://other"})
+    client.get.reset_mock()
+    supplied = resolver.return_value["webhook_secret"]
+    with pytest.raises(PermissionError, match="credentials changed or revoked") as caught:
+        await adapter.verify_event(
+            connection=candidate,
+            headers={"X-Telegram-Bot-Api-Secret-Token": supplied},
+            body=native_message(),
+        )
+    assert TOKEN not in str(caught.value)
+    assert supplied not in str(caught.value)
+    with pytest.raises(PermissionError, match="credentials changed or revoked"):
+        await adapter.send(connection=candidate, delivery=delivery())
+    with pytest.raises(PermissionError, match="credentials changed or revoked"):
+        await adapter.identify_bot(connection=candidate)
+    with pytest.raises(PermissionError, match="credentials changed or revoked"):
+        await adapter.start(connection=candidate)
+    client.get.assert_not_awaited()
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rotated_credentials_require_new_host_activation_revision():
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+    resolver.return_value = {
+        "bot_token": TOKEN, "webhook_secret": "replacement-webhook-secret",
+    }
+    await adapter.stop(connection=original)
+    rotated = original.model_copy(update={"revision": 3})
+    await adapter.start(connection=rotated)
+    assert await adapter.verify_event(
+        connection=rotated,
+        headers={"X-Telegram-Bot-Api-Secret-Token": "replacement-webhook-secret"},
+        body=native_message(),
+    )
+    with pytest.raises(PermissionError, match="not active"):
+        await adapter.send(connection=original, delivery=delivery())
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_vault_resolution_denies_outbound():
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+
+    async def resolve_and_stop(**_kwargs):
+        await adapter.stop(connection=original)
+        return {"bot_token": TOKEN, "webhook_secret": SECRET}
+
+    resolver.side_effect = resolve_and_stop
+    with pytest.raises(PermissionError, match="credentials changed or revoked"):
+        await adapter.send(connection=original, delivery=delivery())
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", ["stop", "shutdown", "initialize"])
+@pytest.mark.parametrize("phase", ["vault", "provider"])
+async def test_revoked_telegram_start_cannot_restore_activation(revoke, phase):
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+
+    async def revoke_activation():
+        if revoke == "stop":
+            await adapter.stop(connection=original)
+        else:
+            await getattr(adapter, revoke)()
+
+    async def resolve_and_revoke(**_kwargs):
+        await revoke_activation()
+        return {"bot_token": TOKEN, "webhook_secret": SECRET}
+
+    async def probe_and_revoke(*_args, **_kwargs):
+        await revoke_activation()
+        return httpx.Response(200, json={
+            "ok": True, "result": {"id": 123456, "is_bot": True},
+        })
+
+    if phase == "vault":
+        resolver.side_effect = resolve_and_revoke
+    else:
+        client.get.side_effect = probe_and_revoke
+    with pytest.raises(PermissionError, match="revoked during startup"):
+        await adapter.start(connection=original)
+    assert (await adapter.health(connection=original))["running"] is False
+    if phase == "vault":
+        client.get.assert_not_awaited()
+    with pytest.raises(PermissionError, match="not active"):
+        await adapter.send(connection=original, delivery=delivery())
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_same_credentials_new_activation_cannot_reauthorize_old_vault_read():
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+
+    async def resolve_stop_and_restart(**_kwargs):
+        resolver.side_effect = None
+        await adapter.stop(connection=original)
+        await adapter.start(connection=original)
+        return {"bot_token": TOKEN, "webhook_secret": SECRET}
+
+    resolver.side_effect = resolve_stop_and_restart
+    with pytest.raises(PermissionError, match="credentials changed or revoked"):
+        await adapter.send(connection=original, delivery=delivery())
+    client.post.assert_not_awaited()
+    assert (await adapter.health(connection=original))["running"] is True
+
+
+@pytest.mark.asyncio
+async def test_stale_start_cannot_overwrite_new_activation_attempt():
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+
+    async def resolve_stop_and_restart(**_kwargs):
+        resolver.side_effect = None
+        await adapter.stop(connection=original)
+        await adapter.start(connection=original)
+        return {"bot_token": TOKEN, "webhook_secret": SECRET}
+
+    resolver.side_effect = resolve_stop_and_restart
+    with pytest.raises(PermissionError, match="revoked during startup"):
+        await adapter.start(connection=original)
+    assert client.get.await_count == 1
+    assert (await adapter.health(connection=original))["running"] is True
+    assert await adapter.verify_event(
+        connection=original,
+        headers={"X-Telegram-Bot-Api-Secret-Token": SECRET},
+        body=native_message(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_parallel_start_and_host_rebind_denied_during_vault_resolution():
+    _, adapter, resolver, client = load_transport()
+    original = connection()
+
+    async def resolve_and_attempt_reentry(**_kwargs):
+        with pytest.raises(PermissionError, match="already in progress"):
+            await adapter.start(connection=original)
+        with pytest.raises(RuntimeError, match="while active"):
+            adapter.bind_host_services(secret_resolver=resolver, http_client=client)
+        return {"bot_token": TOKEN, "webhook_secret": SECRET}
+
+    resolver.side_effect = resolve_and_attempt_reentry
+    await adapter.start(connection=original)
+    assert client.get.await_count == 1
+    assert (await adapter.health(connection=original))["running"] is True
+
+
+@pytest.mark.asyncio
 async def test_tenant_scoped_activation_cannot_enable_another_tenant():
     _, adapter, _, client = load_transport()
     await adapter.start(connection=connection())
@@ -1151,3 +1323,94 @@ async def test_signed_telegram_http_to_runtime_and_provider_outcome(
             assert provider_client.post.await_count == 1
     finally:
         await worker.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", ["stop", "shutdown", "initialize", "restart"])
+@pytest.mark.parametrize("phase", ["identity", "post", "readback"])
+async def test_registration_revoked_generation_cannot_mutate_or_report_success(revoke, phase):
+    _, adapter, _, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+    destination = f"https://hooks.example.org/api/channels/webhooks/{TENANT}/telegram-conn-1"
+    identity = httpx.Response(200, json={
+        "ok": True, "result": {"id": 123456, "is_bot": True},
+    })
+    observed = httpx.Response(200, json={"ok": True, "result": {"url": destination}})
+    calls = []
+
+    async def revoke_activation():
+        if revoke == "restart":
+            await adapter.stop(connection=original)
+            # The new generation uses the same credentials and bot identity.
+            client.get.side_effect = None
+            await adapter.start(connection=original)
+            client.get.side_effect = get
+        elif revoke == "stop":
+            await adapter.stop(connection=original)
+        else:
+            await getattr(adapter, revoke)()
+
+    async def get(url):
+        current = "identity" if url.endswith("/getMe") else "readback"
+        calls.append(current)
+        if phase == current:
+            await revoke_activation()
+        return identity if current == "identity" else observed
+
+    async def post(*args, **kwargs):
+        calls.append("post")
+        if phase == "post":
+            await revoke_activation()
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    client.get.side_effect = get
+    client.post.side_effect = post
+    with pytest.raises(PermissionError, match="registration unverified") as error:
+        await adapter.register_webhook(
+            connection=original, public_origin="https://hooks.example.org",
+            expected_bot_id=123456,
+        )
+    assert TOKEN not in str(error.value) and SECRET not in str(error.value)
+    assert calls == {
+        "identity": ["identity"],
+        "post": ["identity", "post"],
+        "readback": ["identity", "post", "readback"],
+    }[phase]
+    assert client.post.await_count == (0 if phase == "identity" else 1)
+    assert (await adapter.health(connection=original))["running"] is (revoke == "restart")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", ["stop", "restart"])
+@pytest.mark.parametrize("phase", ["identity", "readback"])
+async def test_recovery_revoked_generation_cannot_publish_provider_evidence(revoke, phase):
+    _, adapter, _, client = load_transport()
+    original = connection()
+    await adapter.start(connection=original)
+    destination = f"https://hooks.example.org/api/channels/webhooks/{TENANT}/telegram-conn-1"
+    identity = httpx.Response(200, json={
+        "ok": True, "result": {"id": 123456, "is_bot": True},
+    })
+    observed = httpx.Response(200, json={"ok": True, "result": {"url": destination}})
+    calls = []
+
+    async def get(url):
+        current = "identity" if url.endswith("/getMe") else "readback"
+        calls.append(current)
+        if phase == current:
+            await adapter.stop(connection=original)
+            if revoke == "restart":
+                client.get.side_effect = None
+                await adapter.start(connection=original)
+                client.get.side_effect = get
+        return identity if current == "identity" else observed
+
+    client.get.side_effect = get
+    with pytest.raises(PermissionError, match="recovery verification unavailable"):
+        await adapter.verify_registration_for_recovery(
+            connection=original, public_origin="https://hooks.example.org",
+        )
+    assert calls == (["identity"] if phase == "identity" else ["identity", "readback"])
+    client.post.assert_not_awaited()
+    assert (await adapter.health(connection=original))["running"] is (revoke == "restart")

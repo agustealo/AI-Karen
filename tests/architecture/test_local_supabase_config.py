@@ -102,3 +102,51 @@ def test_validator_emits_generic_failure_without_private_values(module, monkeypa
     assert "host.docker.internal" not in captured.err
     assert "database identity" in captured.err.lower()
 
+
+@pytest.mark.parametrize("host", [
+    "db.example.com", "db.project.supabase.co", "192.168.1.20",
+    "10.0.0.2", "host.docker.internal.example.com", "host.docker.internal.",
+])
+def test_consistent_noncanonical_database_target_is_denied(module, host):
+    bad = config(DB_HOST=host)
+    env = bad["services"]["api"]["environment"]
+    for key in ("DATABASE_URL", "POSTGRES_URL", "AUTH_DATABASE_URL"):
+        env[key] = env[key].replace("host.docker.internal", host)
+    with pytest.raises(module.ConfigError) as caught:
+        module.verify(bad)
+    assert host not in str(caught.value)
+
+
+@pytest.mark.parametrize("key", ["DATABASE_URL", "POSTGRES_URL", "AUTH_DATABASE_URL"])
+@pytest.mark.parametrize("query", [
+    "host=db.example.com", "port=5432", "dbname=other",
+    "user=other", "service=remote", "hostaddr=203.0.113.1",
+    "sslmode=require", "host=host.docker.internal&host=db.example.com",
+])
+def test_connection_query_overrides_are_denied(module, key, query):
+    bad = config()
+    env = bad["services"]["api"]["environment"]
+    env[key] += "?" + query
+    with pytest.raises(module.ConfigError) as caught:
+        module.verify(bad)
+    assert query not in str(caught.value)
+
+
+@pytest.mark.parametrize("authority", [
+    "host.docker.internal", "host.docker.internal:", "host.docker.internal:0",
+])
+def test_explicit_nonzero_local_port_required(module, authority):
+    bad = config(DB_PORT="5432")
+    env = bad["services"]["api"]["environment"]
+    for key in ("DATABASE_URL", "POSTGRES_URL", "AUTH_DATABASE_URL"):
+        env[key] = env[key].replace("host.docker.internal:54322", authority)
+    with pytest.raises(module.ConfigError):
+        module.verify(bad)
+
+
+def test_explicit_alternate_local_port_still_supported(module):
+    bad = config(DB_PORT="54342")
+    env = bad["services"]["api"]["environment"]
+    for key in ("DATABASE_URL", "POSTGRES_URL", "AUTH_DATABASE_URL"):
+        env[key] = env[key].replace(":54322/", ":54342/")
+    module.verify(bad)

@@ -545,6 +545,64 @@ async def test_live_postgres_outbound_race_and_unknown_quarantine(monkeypatch):
             tenant_a, webhook_connection,
         ) == 1
 
+        # KTELEGRAM-V2-02D1: abandoned in-flight claims can be quarantined
+        # without releasing ownership or attesting a remote mutation.
+        abandoned = f"telegram-abandoned-{uuid.uuid4().hex}"
+        await raw.execute(
+            """INSERT INTO public.channel_connections
+               (connection_id, tenant_id, installation_id,
+                provider_account_id, credential_handle, enabled, revision)
+               VALUES ($1,$2,'telegram-bot','abandoned',
+                       'vault://abandoned',true,1)""",
+            abandoned, tenant_a,
+        )
+        abandoned_token = await webhook_store.claim_telegram_webhook_registration(
+            tenant_id=str(tenant_a), connection_id=abandoned,
+            expected_revision=1, provider_bot_id=123457,
+        )
+        assert abandoned_token is not None
+        scope = dict(
+            tenant_id=str(tenant_a), connection_id=abandoned, expected_revision=1,
+        )
+        assert await webhook_store.quarantine_expired_telegram_webhook_claim(**scope) is False
+        await raw.execute(
+            """UPDATE public.channel_telegram_webhook_claims
+               SET claim_expires_at=clock_timestamp()-interval '1 second'
+               WHERE tenant_id=$1 AND connection_id=$2""",
+            tenant_a, abandoned,
+        )
+        assert await webhook_store.quarantine_expired_telegram_webhook_claim(
+            **{**scope, "tenant_id": str(tenant_b)}
+        ) is False
+        assert await webhook_store.quarantine_expired_telegram_webhook_claim(
+            **{**scope, "expected_revision": 2}
+        ) is False
+        outcomes = await asyncio.gather(*(
+            webhook_store.quarantine_expired_telegram_webhook_claim(**scope)
+            for _ in range(3)
+        ))
+        assert outcomes.count(True) == 1
+        assert outcomes.count(False) == 2
+        assert await webhook_store.complete_telegram_webhook_registration(
+            **scope, claim_token=abandoned_token, verified=True,
+        ) is False
+        assert await webhook_store.inspect_telegram_webhook_claim(**scope) == {
+            "claim_state": "uncertain", "claim_revision_matches": True,
+            "claim_expired": True,
+        }
+        assert await raw.fetchval(
+            """SELECT claim_token FROM public.channel_telegram_webhook_claims
+               WHERE tenant_id=$1 AND connection_id=$2""", tenant_a, abandoned,
+        ) == uuid.UUID(abandoned_token)
+        assert await webhook_store.inspect_telegram_bot_ownership(
+            **scope, provider_bot_id=123457,
+        ) is True
+        assert await webhook_store.claim_telegram_webhook_registration(
+            **scope, provider_bot_id=123457,
+        ) is None
+        with pytest.raises(IntegrityError):
+            await webhook_store.set_connection_enabled(**scope, enabled=False)
+
         # KWA-01C2: real SQL proves a signed Meta customer timestamp,
         # a closed 24h window, a later customer reset, immutable evidence,
         # and denial of tenant/recipient substitution after a one-shot claim.

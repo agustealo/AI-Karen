@@ -3,6 +3,9 @@
 Reads the rendered Compose JSON only from stdin. No credentials, URLs, Compose
 payloads or database error bodies are ever printed. Does not connect to a DB,
 run migrations, create identities, or install a second configuration owner.
+This preflight requires the canonical host-gateway and an explicit port;
+query options are not accepted because drivers may override URI identity.
+Actual local host routing, service identity and network isolation need separate proof.
 """
 from __future__ import annotations
 
@@ -12,6 +15,8 @@ from urllib.parse import unquote, urlsplit
 
 URL_KEYS = ("DATABASE_URL", "POSTGRES_URL", "AUTH_DATABASE_URL")
 DETAIL_KEYS = ("DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME")
+# The existing local Compose API reaches Supabase through Docker host-gateway.
+LOCAL_DB_HOST = "host.docker.internal"
 
 
 class ConfigError(ValueError):
@@ -32,18 +37,20 @@ def _identity(value: object, key: str) -> tuple[str, int, str, str, str]:
             or not parts.path.startswith("/")
             or parts.path == "/"
             or parts.fragment
-            or not (1 <= (parts.port or 5432) <= 65535)
+            or parts.query
+            or parts.port is None
+            or not (1 <= parts.port <= 65535)
         ):
             raise ConfigError(f"Invalid canonical {key} connection")
         host = parts.hostname.lower()
-        if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0", "api", "postgres"}:
-            raise ConfigError(f"Local-only {key} host is unreachable from the canonical API container")
+        if host != LOCAL_DB_HOST:
+            raise ConfigError(f"Noncanonical local {key} host")
         user = unquote(parts.username)
         password = unquote(parts.password)
         name = unquote(parts.path[1:])
         if not user or not password or not name or "/" in name:
             raise ConfigError(f"Incomplete canonical {key} connection")
-        return (host, parts.port or 5432, user, password, name)
+        return (host, parts.port, user, password, name)
     except (ValueError, TypeError):
         raise ConfigError(f"Invalid canonical {key} connection") from None
 
