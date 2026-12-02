@@ -133,6 +133,7 @@ _CANONICAL_META_KEYS = (
     "learned_memory_refs_included",
     "actual_target",
     "runtime_engine",
+    "capability_executor",
     "protocol",
     "locality",
     "response_source",
@@ -8499,6 +8500,7 @@ class ChatRuntime:
                 "learned_memory_refs_included", 0
             ),
             "runtime_engine": provider_meta.get("runtime_engine"),
+            "capability_executor": provider_meta.get("capability_executor"),
             "protocol": provider_meta.get("protocol"),
             "locality": provider_meta.get("locality"),
             "response_source": provider_meta.get("response_source"),
