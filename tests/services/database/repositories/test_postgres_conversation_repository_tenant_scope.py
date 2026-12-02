@@ -579,3 +579,50 @@ async def test_update_title_if_eligible_cas_sql_and_input_validation() -> None:
         expected_title_revision=True,  # type: ignore[arg-type]
     )).error == "invalid_conversation_title_revision"
     assert bad_session.executions == []
+
+
+@pytest.mark.asyncio
+async def test_update_summary_if_current_cas_sql_and_private_persona_denial() -> None:
+    conv_id = "11111111-1111-1111-1111-111111111111"
+    tenant_id = "22222222-2222-2222-2222-222222222222"
+    user_id = "33333333-3333-3333-3333-333333333333"
+    tail_id = "44444444-4444-4444-4444-444444444444"
+
+    # 3 set_config + 1 SELECT FOR UPDATE + 1 SELECT COUNT + 1 SELECT tail + 1 UPDATE
+    session = _Session([
+        _Result(),
+        _Result(),
+        _Result(),
+        _Result(rows=[SimpleNamespace(conversation_id=conv_id, conversation_metadata={})]),
+        _Result(rows=[SimpleNamespace(msg_count=2)]),
+        _Result(rows=[SimpleNamespace(message_id=tail_id)]),
+        _Result(rowcount=1),
+    ])
+    session.begin = lambda: session  # type: ignore[attr-defined]
+    res = await _repository(session).update_summary_if_current(
+        conv_id,
+        tenant_id,
+        user_id=user_id,
+        summary_text="Kenya news · 1 verified result",
+        recall_envelope={"schema_version": "recall_summary_v1", "message_count": 2},
+        expected_message_count=2,
+        expected_last_message_id=tail_id,
+    )
+    assert res.success is True
+    assert res.data is True
+    update_sql, _ = session.executions[-1]
+    normalized = " ".join(update_sql.split())
+    assert "recall_summary_v1" in normalized
+    assert "persona_scope_id" in normalized
+    assert "updated_at =" not in normalized
+
+    # Rejects private persona scope before DB
+    priv_session = _Session([])
+    priv_res = await _repository(priv_session).update_summary_if_current(
+        conv_id, tenant_id, user_id=user_id, summary_text="Secret",
+        recall_envelope={}, expected_message_count=2, expected_last_message_id=tail_id,
+        expected_persona_scope_id="persona-1",
+    )
+    assert priv_res.success is False
+    assert priv_res.error == "private_persona_summary_denied"
+    assert priv_session.executions == []

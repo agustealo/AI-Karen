@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
   loadSession: vi.fn(),
   refreshSessions: vi.fn(),
   loadMoreSessions: vi.fn(),
+  get: vi.fn(),
   search: vi.fn(),
   scopeCurrent: true,
   updateSessionTitle: vi.fn(),
@@ -33,7 +34,7 @@ vi.mock("@/lib/useAuth", () => ({
   useAuth: () => ({ user: { tenant_id: "tenant-a", user_id: "user-a" }, isAuthenticated: true }),
 }));
 vi.mock("@/lib/api", () => ({
-  apiClient: { post: state.search },
+  apiClient: { get: state.get, post: state.search },
   captureApiPrincipalScope: () => state.scopeCurrent ? { tenant_id: "tenant-a", user_id: "user-a", revision: 1 } : null,
   isCurrentApiPrincipalScope: () => state.scopeCurrent,
 }));
@@ -116,6 +117,25 @@ beforeEach(() => {
   state.loadSession.mockReset().mockResolvedValue(true);
   state.refreshSessions.mockReset().mockResolvedValue(true);
   state.loadMoreSessions.mockReset().mockResolvedValue(true);
+  state.get.mockReset().mockResolvedValue({
+    schema_version: "recall_summary_v1",
+    conversation_id: FIRST,
+    title: "Project Alpha",
+    status: "empty",
+    read_only: true,
+    execution_notice: "Read-only resumption summary.",
+    preview: null,
+    last_verified_objective: null,
+    subjects: [],
+    user_decisions: [],
+    verified_outcomes: [],
+    assistant_recommendations: [],
+    outstanding_work: [],
+    blockers: [],
+    unsent_draft: { present: false, char_count: 0, attachment_count: 0 },
+    source_message_ids: [],
+    summary_revision: { message_count: 0, last_message_id: null, transcript_digest: "0", is_current: false, stored_at: null },
+  });
   state.search.mockReset().mockResolvedValue({ hits: [], has_more: false });
   state.scopeCurrent = true;
   state.updateSessionTitle.mockReset().mockResolvedValue(true);
@@ -619,5 +639,88 @@ describe("CopilotKit consumer session adapter", () => {
     expect(screen.getByRole("alert").textContent).toContain("Unable to load more conversations");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(state.refreshSessions).toHaveBeenCalledTimes(2));
+  });
+
+  it("renders conversation summary previews and read-only Resume brief with refresh and principal safety", async () => {
+    state.currentSession = { id: FIRST, title: "Morning News Briefing" };
+    state.sessions = [
+      { id: FIRST, title: "Morning News Briefing", updatedAt: new Date(), messageCount: 4, summary: "1 verified result · awaiting input" } as never,
+    ];
+    state.get.mockResolvedValueOnce({
+      schema_version: "recall_summary_v1",
+      conversation_id: FIRST,
+      title: "Morning News Briefing",
+      status: "ready",
+      read_only: true,
+      execution_notice: "Read-only resumption summary. Opening or refreshing this view does not repeat any previous tool call, schedule, or agent run.",
+      preview: "Morning News Briefing · 1 verified result",
+      last_verified_objective: { text: "What are your capabilities?", actor: "user", source_message_id: "m1" },
+      subjects: ["Capabilities"],
+      user_decisions: [{ text: "Yes, prepare a morning briefing", actor: "user", source_message_id: "m3" }],
+      verified_outcomes: [{ kind: "runtime_observation", summary: "Observed 11 core contracts", verified: true, source_message_id: "m2" }],
+      assistant_recommendations: [{ text: "prepare a morning briefing of relevant news", actor: "assistant", executed: false, source_message_id: "m2" }],
+      outstanding_work: [{ kind: "pending_clarification", summary: "Awaiting user input (automation.details): missing: local_time", slot: "automation.details", missing_fields: ["local_time"], source_message_id: "m4" }],
+      blockers: [{ kind: "capability_blocker", reason: "automation_requirements_missing", summary: "Specify time and timezone", source_message_id: "m4" }],
+      unsent_draft: { present: false, char_count: 0, attachment_count: 0 },
+      source_message_ids: ["m1", "m2", "m3", "m4"],
+      summary_revision: { message_count: 4, last_message_id: "m4", transcript_digest: "abc", is_current: false, stored_at: null },
+    });
+
+    const view = render(<KarenCopilotConsumerChat />);
+    // Never fetches /recall eagerly on mount
+    expect(state.get).not.toHaveBeenCalled();
+
+    // Preview shown in history drawer without altering accessible button name
+    fireEvent.click(screen.getByRole("button", { name: "Find conversations" }));
+    expect(screen.getByRole("button", { name: "Morning News Briefing" })).not.toBeNull();
+    expect(screen.getByText("1 verified result · awaiting input")).not.toBeNull();
+
+    // Opening Resume brief fetches /recall once and displays verified vs suggested vs outstanding work
+    fireEvent.click(screen.getByRole("button", { name: "Resume brief" }));
+    const panel = await screen.findByRole("region", { name: "Conversation resumption brief" });
+    expect(state.get).toHaveBeenCalledWith(
+      `/api/conversations/${FIRST}/recall`,
+      { tenant_id: "tenant-a", user_id: "user-a", revision: 1 },
+    );
+    expect(panel.textContent).toContain("Observed 11 core contracts");
+    expect(panel.textContent).toContain("Suggested next steps (not executed)");
+    expect(panel.textContent).toContain("prepare a morning briefing of relevant news");
+    expect(panel.textContent).toContain("Awaiting user input (automation.details)");
+
+    // Refresh summary calls /recall/refresh and refreshes history list
+    state.search.mockResolvedValueOnce({
+      schema_version: "recall_summary_v1",
+      conversation_id: FIRST,
+      title: "Morning News Briefing",
+      status: "ready",
+      read_only: true,
+      execution_notice: "Read-only resumption summary.",
+      preview: "Morning News Briefing · refreshed",
+      last_verified_objective: { text: "What are your capabilities?", actor: "user", source_message_id: "m1" },
+      subjects: ["Capabilities"],
+      user_decisions: [],
+      verified_outcomes: [],
+      assistant_recommendations: [],
+      outstanding_work: [],
+      blockers: [],
+      unsent_draft: { present: false, char_count: 0, attachment_count: 0 },
+      source_message_ids: ["m1"],
+      summary_revision: { message_count: 4, last_message_id: "m4", transcript_digest: "abc", is_current: true, stored_at: "2026-12-01T19:00:00Z" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh summary" }));
+    await waitFor(() =>
+      expect(state.search).toHaveBeenCalledWith(
+        `/api/conversations/${FIRST}/recall/refresh`,
+        {},
+        {},
+        { tenant_id: "tenant-a", user_id: "user-a", revision: 1 },
+      ),
+    );
+    expect(state.refreshSessions).toHaveBeenCalled();
+
+    // Switching conversations closes and resets the Resume brief panel
+    state.currentSession = { id: SECOND, title: "Other Thread" };
+    view.rerender(<KarenCopilotConsumerChat />);
+    expect(screen.queryByRole("region", { name: "Conversation resumption brief" })).toBeNull();
   });
 });

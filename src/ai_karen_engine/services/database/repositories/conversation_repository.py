@@ -272,6 +272,21 @@ class ConversationRepository(Repository):
         """Atomically update title only if revision matches and title is not user-owned."""
         return RepositoryResult(success=False, error="conversation_storage_unavailable")
 
+    async def update_summary_if_current(
+        self,
+        conversation_id: str,
+        tenant_id: str,
+        *,
+        user_id: str,
+        summary_text: str,
+        recall_envelope: Dict[str, Any],
+        expected_message_count: int,
+        expected_last_message_id: Optional[str],
+        expected_persona_scope_id: Optional[str] = None,
+    ) -> RepositoryResult[bool]:
+        """Atomically persist summary + revision metadata only if transcript head matches."""
+        return RepositoryResult(success=False, error="conversation_storage_unavailable")
+
     @abstractmethod
     async def delete_conversation(
         self, conversation_id: str, tenant_id: str, *, user_id: str

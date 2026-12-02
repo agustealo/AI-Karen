@@ -548,4 +548,30 @@ describe("canonical SessionProvider deletion outcomes", () => {
     expect(result).toBe(false);
     expect(provider?.sessions.some(s => s.title === "User A Leaked")).toBe(false);
   });
+
+  it("maps and reconciles conversation summary previews without changing conversation identity", async () => {
+    backend.get.mockImplementation(async (path: string) => {
+      if (path === `/api/conversations/${FIRST}`) {
+        return { ...firstConversation, summary: "Initial preview" };
+      }
+      if (path === "/api/conversations") {
+        return {
+          conversations: [
+            { ...firstConversation, summary: "Stopwatch · 1 verified result", message_count: 4 },
+          ],
+          total_count: 1,
+          has_more: false,
+        };
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    });
+
+    render(
+      <SessionProvider initialSessionId={FIRST} storagePrincipal={TEST_PRINCIPAL}>
+        <Probe />
+      </SessionProvider>,
+    );
+    await waitFor(() => expect(provider?.currentSession?.summary).toBe("Stopwatch · 1 verified result"));
+    expect(provider?.sessions[0]?.summary).toBe("Stopwatch · 1 verified result");
+  });
 });

@@ -685,6 +685,142 @@ class PostgresConversationRepository(ConversationRepository):
             return _repository_failure("update_title_if_eligible", exc)
 
     @instrument_repository(
+        operation="update_summary_if_current",
+        repository="PostgresConversationRepository",
+    )
+    async def update_summary_if_current(
+        self,
+        conversation_id: str,
+        tenant_id: str,
+        *,
+        user_id: str,
+        summary_text: str,
+        recall_envelope: Dict[str, Any],
+        expected_message_count: int,
+        expected_last_message_id: Optional[str],
+        expected_persona_scope_id: Optional[str] = None,
+    ) -> RepositoryResult[bool]:
+        """Atomically persist conversation summary iff transcript count & tail message match."""
+        if expected_persona_scope_id is not None:
+            return RepositoryResult(success=False, error="private_persona_summary_denied")
+        clean_summary = " ".join(str(summary_text or "").strip().split())
+        if not clean_summary or len(clean_summary) > 240:
+            return RepositoryResult(success=False, error="invalid_conversation_summary")
+        if not isinstance(recall_envelope, dict):
+            return RepositoryResult(success=False, error="invalid_conversation_summary")
+        if type(expected_message_count) is not int or expected_message_count < 1:
+            return RepositoryResult(success=False, error="invalid_conversation_summary_revision")
+        try:
+            conv_uuid = str(uuid.UUID(str(conversation_id)))
+            tenant_uuid = str(uuid.UUID(str(tenant_id)))
+            user_uuid = str(uuid.UUID(str(user_id)))
+            last_msg_uuid = str(uuid.UUID(str(expected_last_message_id)))
+        except (ValueError, TypeError, AttributeError):
+            return RepositoryResult(success=False, error="invalid_conversation_summary_scope")
+
+        from ai_karen_engine.persistence.postgres.transactions import (
+            apply_authenticated_transaction_context,
+        )
+
+        stored_envelope = {
+            **recall_envelope,
+            "stored_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+
+        try:
+            async with await self._session() as session:
+                async with session.begin():
+                    await apply_authenticated_transaction_context(
+                        session, tenant_id=tenant_uuid, user_id=user_uuid,
+                    )
+                    owner = await session.execute(
+                        text(
+                            f"""
+                            SELECT conversation_id, conversation_metadata
+                            FROM {self._conversation_table}
+                            WHERE conversation_id = CAST(:cid AS uuid)
+                              AND tenant_id = CAST(:tid AS uuid)
+                              AND user_id = CAST(:uid AS uuid)
+                            FOR UPDATE
+                            """
+                        ),
+                        {"cid": conv_uuid, "tid": tenant_uuid, "uid": user_uuid},
+                    )
+                    owner_row = owner.fetchone()
+                    if owner_row is None:
+                        return RepositoryResult(success=True, data=False)
+                    raw_meta = owner_row.conversation_metadata
+                    if isinstance(raw_meta, str):
+                        raw_meta = json.loads(raw_meta)
+                    if isinstance(raw_meta, dict) and raw_meta.get("persona_scope_id") is not None:
+                        return RepositoryResult(success=False, error="private_persona_summary_denied")
+
+                    count_res = await session.execute(
+                        text(
+                            """
+                            SELECT COUNT(*)::integer AS msg_count
+                            FROM messages
+                            WHERE conversation_id = CAST(:cid AS uuid)
+                              AND role IN ('user', 'assistant')
+                            """
+                        ),
+                        {"cid": conv_uuid},
+                    )
+                    count_row = count_res.fetchone()
+                    actual_count = int(getattr(count_row, "msg_count", 0) or 0)
+                    if actual_count != expected_message_count:
+                        return RepositoryResult(success=True, data=False)
+
+                    tail_res = await session.execute(
+                        text(
+                            """
+                            SELECT message_id
+                            FROM messages
+                            WHERE conversation_id = CAST(:cid AS uuid)
+                              AND role IN ('user', 'assistant')
+                            ORDER BY created_at DESC NULLS LAST,
+                                     CASE role WHEN 'assistant' THEN 0 WHEN 'user' THEN 1 ELSE 2 END ASC,
+                                     message_id DESC
+                            LIMIT 1
+                            """
+                        ),
+                        {"cid": conv_uuid},
+                    )
+                    tail_row = tail_res.fetchone()
+                    actual_tail = str(getattr(tail_row, "message_id", "") or "")
+                    if actual_tail != last_msg_uuid:
+                        return RepositoryResult(success=True, data=False)
+
+                    updated = await session.execute(
+                        text(
+                            f"""
+                            UPDATE {self._conversation_table}
+                            SET summary = :summary,
+                                conversation_metadata = jsonb_set(
+                                    COALESCE(conversation_metadata::jsonb, '{{}}'::jsonb),
+                                    '{{recall_summary_v1}}',
+                                    CAST(:envelope AS jsonb),
+                                    true
+                                )
+                            WHERE conversation_id = CAST(:cid AS uuid)
+                              AND tenant_id = CAST(:tid AS uuid)
+                              AND user_id = CAST(:uid AS uuid)
+                              AND COALESCE(conversation_metadata::jsonb ->> 'persona_scope_id', '') = ''
+                            """
+                        ),
+                        {
+                            "cid": conv_uuid,
+                            "tid": tenant_uuid,
+                            "uid": user_uuid,
+                            "summary": clean_summary,
+                            "envelope": json.dumps(stored_envelope),
+                        },
+                    )
+                return RepositoryResult(success=True, data=updated.rowcount > 0)
+        except Exception as exc:
+            return _repository_failure("update_summary_if_current", exc)
+
+    @instrument_repository(
         operation="delete_conversation", repository="PostgresConversationRepository"
     )
     async def delete_conversation(

@@ -9,7 +9,7 @@
  * release parity remain unverified until acceptance runs against that revision.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { Loader2, MoreHorizontal, Plus, Search } from "lucide-react";
+import { FileText, Loader2, MoreHorizontal, Plus, Search } from "lucide-react";
 
 import { useSession, type Session } from "@/components/chat/SessionProvider";
 import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
@@ -27,6 +27,57 @@ type SearchHit = {
   message_id: string | null;
 };
 type SearchPage = { hits: SearchHit[]; has_more: boolean };
+type ConversationRecallBrief = {
+  schema_version: string;
+  conversation_id: string;
+  title: string;
+  status: "empty" | "ready" | string;
+  read_only: boolean;
+  execution_notice: string;
+  preview: string | null;
+  last_verified_objective: { text: string; actor: string; source_message_id: string } | null;
+  subjects: string[];
+  user_decisions: Array<{ text: string; actor: string; source_message_id: string }>;
+  verified_outcomes: Array<{
+    kind: string;
+    summary: string;
+    verified: boolean;
+    source_message_id: string;
+    task_id?: string | null;
+    cron_id?: string | null;
+    timezone_id?: string | null;
+    agent?: string | null;
+    source_count?: number | null;
+  }>;
+  assistant_recommendations: Array<{
+    text: string;
+    actor: string;
+    executed?: boolean | null;
+    source_message_id: string;
+  }>;
+  outstanding_work: Array<{
+    kind: string;
+    summary: string;
+    slot?: string | null;
+    missing_fields: string[];
+    source_message_id?: string | null;
+  }>;
+  blockers: Array<{
+    kind: string;
+    reason: string;
+    summary: string;
+    source_message_id: string;
+  }>;
+  unsent_draft: { present: boolean; char_count: number; attachment_count: number };
+  source_message_ids: string[];
+  summary_revision: {
+    message_count: number;
+    last_message_id: string | null;
+    transcript_digest: string;
+    is_current: boolean;
+    stored_at: string | null;
+  };
+};
 const SEARCH_LIMIT = 20;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CURSOR_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?$/;
@@ -197,23 +248,36 @@ function ConversationDiscovery({
 
   const renderSessionButton = (session: Session) => {
     const titleId = `${inputId}-${session.id}-title`;
+    const previewText =
+      typeof session.summary === "string" && session.summary.trim()
+        ? session.summary.trim()
+        : undefined;
+    const previewId = previewText ? `${inputId}-${session.id}-preview` : undefined;
     const metaText = typeof session.messageCount === "number"
       ? `${session.messageCount} ${session.messageCount === 1 ? "message" : "messages"}`
       : undefined;
     const metaId = metaText ? `${inputId}-${session.id}-meta` : undefined;
+    const describedBy = [previewId, metaId].filter(Boolean).join(" ") || undefined;
     return (
       <button key={session.id} type="button" disabled={disabled}
         data-conversation-id={session.id}
         aria-labelledby={titleId}
-        aria-describedby={metaId}
+        aria-describedby={describedBy}
         aria-current={session.id === currentId ? "page" : undefined}
         onClick={() => openResult(session.id)}
-        className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
-        <span id={titleId} className="min-w-0 flex-1 truncate">
-          {session.title || "Untitled conversation"}
+        className="flex min-h-11 w-full items-start justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
+        <span className="min-w-0 flex-1">
+          <span id={titleId} className="block truncate">
+            {session.title || "Untitled conversation"}
+          </span>
+          {previewText && previewId && (
+            <span id={previewId} className="block truncate text-xs font-normal text-muted-foreground">
+              {previewText}
+            </span>
+          )}
         </span>
         {metaText && metaId && (
-          <span id={metaId} className="shrink-0 text-xs font-normal text-muted-foreground">
+          <span id={metaId} className="shrink-0 pt-0.5 text-xs font-normal text-muted-foreground">
             {metaText}
           </span>
         )}
@@ -371,6 +435,12 @@ export function KarenCopilotConsumerChat({
     if (!busyRef.current) setModelRequest(request);
   }, []);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [recallOpen, setRecallOpen] = useState(false);
+  const [recallLoading, setRecallLoading] = useState(false);
+  const [recallRefreshing, setRecallRefreshing] = useState(false);
+  const [recallError, setRecallError] = useState<string | null>(null);
+  const [recallBrief, setRecallBrief] = useState<ConversationRecallBrief | null>(null);
+  const { user, isAuthenticated } = useAuth();
   const [navigationError, setNavigationError] = useState<string | null>(null);
   const [navigationBusy, setNavigationBusy] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
@@ -380,6 +450,8 @@ export function KarenCopilotConsumerChat({
   const [managedConversationId, setManagedConversationId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const historyButtonRef = useRef<HTMLButtonElement>(null);
+  const recallButtonRef = useRef<HTMLButtonElement>(null);
+  const recallRequestSeqRef = useRef(0);
   const pendingRef = useRef(false);
 
   useEffect(() => {
@@ -387,13 +459,92 @@ export function KarenCopilotConsumerChat({
   }, [historyOpen]);
 
   useEffect(() => {
+    recallRequestSeqRef.current += 1;
     setModelRequest(null);
     setManageOpen(false);
     setEditingTitle(false);
     setDeleteConfirm(false);
     setTitleDraft("");
     setManagedConversationId(null);
-  }, [currentSession?.id]);
+    setRecallOpen(false);
+    setRecallLoading(false);
+    setRecallRefreshing(false);
+    setRecallError(null);
+    setRecallBrief(null);
+  }, [currentSession?.id, user?.tenant_id, user?.user_id, isAuthenticated]);
+
+  const closeRecall = useCallback(() => {
+    setRecallOpen(false);
+    recallButtonRef.current?.focus();
+  }, []);
+
+  const loadRecallBrief = useCallback(async (conversationId: string) => {
+    if (!isAuthenticated || !user) {
+      setRecallError("Verify your account before opening a resumption brief.");
+      return;
+    }
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) {
+      setRecallError("Verify your account before opening a resumption brief.");
+      return;
+    }
+    const seq = ++recallRequestSeqRef.current;
+    setRecallLoading(true);
+    setRecallError(null);
+    try {
+      const response = await apiClient.get<ConversationRecallBrief>(
+        `/api/conversations/${conversationId}/recall`,
+        scope,
+      );
+      if (seq !== recallRequestSeqRef.current || !isCurrentApiPrincipalScope(scope)) {
+        return;
+      }
+      setRecallBrief(response);
+    } catch {
+      if (seq === recallRequestSeqRef.current && isCurrentApiPrincipalScope(scope)) {
+        setRecallError("Resumption brief is unavailable right now.");
+      }
+    } finally {
+      if (seq === recallRequestSeqRef.current) {
+        setRecallLoading(false);
+      }
+    }
+  }, [isAuthenticated, user]);
+
+  const refreshRecallBrief = useCallback(async (conversationId: string) => {
+    if (!isAuthenticated || !user || recallRefreshing) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope) {
+      setRecallError("Verify your account before refreshing a summary.");
+      return;
+    }
+    const seq = ++recallRequestSeqRef.current;
+    setRecallRefreshing(true);
+    setRecallError(null);
+    try {
+      const response = await apiClient.post<ConversationRecallBrief>(
+        `/api/conversations/${conversationId}/recall/refresh`,
+        {},
+        {},
+        scope,
+      );
+      if (seq !== recallRequestSeqRef.current || !isCurrentApiPrincipalScope(scope)) {
+        return;
+      }
+      setRecallBrief(response);
+      if (typeof refreshSessions === "function") {
+        void refreshSessions();
+      }
+    } catch {
+      if (seq === recallRequestSeqRef.current && isCurrentApiPrincipalScope(scope)) {
+        setRecallError("Could not refresh conversation summary.");
+      }
+    } finally {
+      if (seq === recallRequestSeqRef.current) {
+        setRecallRefreshing(false);
+      }
+    }
+  }, [isAuthenticated, recallRefreshing, refreshSessions, user]);
 
   const closeHistory = useCallback(() => {
     setHistoryOpen(false);
@@ -542,6 +693,21 @@ export function KarenCopilotConsumerChat({
               className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-input hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
               <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
             </button>
+            <button type="button" ref={recallButtonRef} disabled={navigationBusy || runBusy}
+              aria-label="Resume brief" aria-expanded={recallOpen}
+              aria-controls={recallOpen ? "karen-copilot-recall" : undefined}
+              onClick={() => {
+                if (busyRef.current || pendingRef.current) return;
+                const opening = !recallOpen;
+                setRecallOpen(opening);
+                if (opening) {
+                  void loadRecallBrief(currentSession.id);
+                }
+              }}
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-input px-3 text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+              <FileText aria-hidden="true" className="h-4 w-4" />
+              <span className="hidden md:inline">Resume brief</span>
+            </button>
             <button type="button" ref={historyButtonRef} disabled={navigationBusy || runBusy}
               aria-label="Find conversations" aria-expanded={historyOpen}
               aria-controls={historyOpen ? "karen-copilot-history" : undefined}
@@ -623,6 +789,127 @@ export function KarenCopilotConsumerChat({
             disabled={navigationBusy || runBusy} inputId="karen-copilot-history-search"
             label="Find a conversation" groupLabel="Matching conversations" inputRef={inputRef}
             onOpen={id => void performNavigation(() => loadSession(id, { canonicalOnly: true }))} />
+        </section>
+      )}
+      {!strictInitialSession && recallOpen && (
+        <section id="karen-copilot-recall" aria-label="Conversation resumption brief"
+          onKeyDown={event => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              closeRecall();
+            }
+          }}
+          className="max-h-72 shrink-0 space-y-3 overflow-y-auto border-b border-border/60 bg-background px-4 py-3 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold">Work resumption brief</h3>
+              <p className="text-xs text-muted-foreground">
+                {recallBrief?.execution_notice ||
+                  "Read-only resumption summary. Opening or refreshing this view does not repeat any previous tool call, schedule, or agent run."}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {recallBrief?.status === "ready" && (
+                <button type="button" disabled={recallLoading || recallRefreshing}
+                  onClick={() => void refreshRecallBrief(currentSession.id)}
+                  className="min-h-9 rounded-lg border border-input px-2.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+                  {recallRefreshing ? "Refreshing summary…" : "Refresh summary"}
+                </button>
+              )}
+              <button type="button" onClick={closeRecall}
+                className="min-h-9 rounded-lg border border-input px-2.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring">
+                Close
+              </button>
+            </div>
+          </div>
+          {recallLoading ? (
+            <p role="status" className="text-xs text-muted-foreground">Loading resumption brief…</p>
+          ) : recallError ? (
+            <div role="alert" className="flex items-center justify-between gap-2 text-xs text-destructive">
+              <span>{recallError}</span>
+              <button type="button" onClick={() => void loadRecallBrief(currentSession.id)}
+                className="rounded-md border border-input px-2 py-1 text-xs font-medium text-foreground hover:bg-muted">
+                Retry
+              </button>
+            </div>
+          ) : recallBrief ? (
+            recallBrief.status === "empty" ? (
+              <div className="space-y-1 text-xs text-muted-foreground">
+                <p role="status">No saved messages yet.</p>
+                {recallBrief.unsent_draft.present && (
+                  <p>{recallBrief.outstanding_work[0]?.summary}</p>
+                )}
+              </div>
+            ) : (
+              <div className="grid gap-2 text-xs sm:grid-cols-2">
+                {recallBrief.last_verified_objective && (
+                  <div>
+                    <p className="font-medium text-foreground">Last verified objective</p>
+                    <p className="text-muted-foreground">{recallBrief.last_verified_objective.text}</p>
+                  </div>
+                )}
+                {recallBrief.subjects.length > 0 && (
+                  <div>
+                    <p className="font-medium text-foreground">Subjects</p>
+                    <p className="text-muted-foreground">{recallBrief.subjects.join(" · ")}</p>
+                  </div>
+                )}
+                {recallBrief.verified_outcomes.length > 0 && (
+                  <div>
+                    <p className="font-medium text-foreground">Verified outcomes</p>
+                    <ul className="space-y-1 text-muted-foreground">
+                      {recallBrief.verified_outcomes.map(item => (
+                        <li key={item.source_message_id}>
+                          <span className="font-medium text-foreground">Verified: </span>
+                          {item.summary}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {recallBrief.assistant_recommendations.length > 0 && (
+                  <div>
+                    <p className="font-medium text-foreground">Suggested next steps (not executed)</p>
+                    <ul className="space-y-1 text-muted-foreground">
+                      {recallBrief.assistant_recommendations.map(item => (
+                        <li key={item.source_message_id}>{item.text}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {recallBrief.outstanding_work.length > 0 && (
+                  <div>
+                    <p className="font-medium text-foreground">Outstanding work</p>
+                    <ul className="space-y-1 text-muted-foreground">
+                      {recallBrief.outstanding_work.map((item, idx) => (
+                        <li key={`${item.kind}-${item.source_message_id ?? idx}`}>{item.summary}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {recallBrief.blockers.length > 0 && (
+                  <div>
+                    <p className="font-medium text-foreground">Blockers</p>
+                    <ul className="space-y-1 text-muted-foreground">
+                      {recallBrief.blockers.map(item => (
+                        <li key={item.source_message_id}>{item.summary}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {recallBrief.user_decisions.length > 0 && (
+                  <div>
+                    <p className="font-medium text-foreground">User decisions</p>
+                    <ul className="space-y-1 text-muted-foreground">
+                      {recallBrief.user_decisions.map(item => (
+                        <li key={item.source_message_id}>{item.text}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )
+          ) : null}
         </section>
       )}
       <KarenCopilotChat

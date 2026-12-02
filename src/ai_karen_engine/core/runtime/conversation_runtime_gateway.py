@@ -19,6 +19,10 @@ if TYPE_CHECKING:
 
 from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+from ai_karen_engine.core.runtime.conversation_recall import (
+    RECALL_SUMMARY_SCHEMA_VERSION,
+    build_conversation_recall_summary,
+)
 from ai_karen_engine.core.runtime.conversation_title import (
     TITLE_USER_MAX_LENGTH,
     current_title_revision,
@@ -671,6 +675,132 @@ class ConversationRuntimeGateway:
             return bool(fallback.data)
         raise RuntimeError(_safe_repository_reason(result.error, "conversation_update_failed"))
 
+    async def get_owned_recall_brief(
+        self,
+        context: ChatExecutionContext,
+        *,
+        message_limit: int = 200,
+    ) -> Dict[str, Any]:
+        """Build a strictly read-only resumption brief for an eligible owned conversation."""
+        bounded_limit = max(1, min(int(message_limit), 500))
+        supports_newest_first = False
+        try:
+            import inspect
+
+            params = inspect.signature(self._repository.get_messages).parameters
+            supports_newest_first = "newest_first" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            supports_newest_first = False
+
+        snapshot = (
+            await self.get_owned_recent_snapshot(context, message_limit=bounded_limit)
+            if supports_newest_first
+            else await self.get_owned_snapshot(context, message_limit=bounded_limit)
+        )
+        if (snapshot.conversation.metadata or {}).get("persona_scope_id") is not None:
+            raise PermissionError("conversation_persona_scope_mismatch")
+
+        draft_info: Optional[Dict[str, Any]] = None
+        try:
+            att_res = await self._repository.get_composer_draft_with_attachments(
+                str(snapshot.conversation.id),
+                context.tenant_id,
+                user_id=context.user_id,
+            )
+            if att_res.success and isinstance(att_res.data, dict):
+                draft_info = att_res.data
+            else:
+                text_res = await self._repository.get_composer_draft(
+                    str(snapshot.conversation.id),
+                    context.tenant_id,
+                    user_id=context.user_id,
+                )
+                if text_res.success and isinstance(text_res.data, dict):
+                    draft_info = text_res.data
+        except Exception:
+            draft_info = None
+
+        return build_conversation_recall_summary(
+            snapshot.conversation,
+            snapshot.messages,
+            draft_info=draft_info,
+            expected_persona_scope_id=None,
+        )
+
+    async def refresh_conversation_summary(
+        self,
+        context: ChatExecutionContext,
+        *,
+        message_limit: int = 200,
+        allow_fallback_update: bool = True,
+    ) -> tuple[Dict[str, Any], bool]:
+        """Compute and atomically persist a revision-bound summary without mutating updated_at."""
+        brief = await self.get_owned_recall_brief(context, message_limit=message_limit)
+        preview = brief.get("preview")
+        rev = brief.get("summary_revision") or {}
+        if brief.get("status") != "ready" or not preview:
+            return brief, False
+
+        result = await self._repository.update_summary_if_current(
+            str(brief["conversation_id"]),
+            str(context.tenant_id),
+            user_id=str(context.user_id),
+            summary_text=str(preview),
+            recall_envelope=dict(brief.get("envelope") or {}),
+            expected_message_count=int(rev.get("message_count") or 0),
+            expected_last_message_id=rev.get("last_message_id"),
+            expected_persona_scope_id=None,
+        )
+        if result.success:
+            updated = bool(result.data)
+            brief["summary_revision"]["is_current"] = updated
+            if updated:
+                brief["summary_revision"]["stored_at"] = (
+                    datetime.utcnow().isoformat() + "Z"
+                )
+            return brief, updated
+        if result.error == "private_persona_summary_denied":
+            raise PermissionError("conversation_persona_scope_mismatch")
+        if result.error == "conversation_storage_unavailable":
+            if not allow_fallback_update:
+                return brief, False
+            current_snap = await self.get_owned_snapshot(context, message_limit=500)
+            canonical = [
+                m for m in current_snap.messages
+                if str(getattr(m, "role", "")).lower() in {"user", "assistant"}
+            ]
+            actual_last = str(canonical[-1].id) if canonical else None
+            if (
+                len(canonical) != rev.get("message_count")
+                or actual_last != rev.get("last_message_id")
+            ):
+                return brief, False
+            stored_at = datetime.utcnow().isoformat() + "Z"
+            next_meta = dict(current_snap.conversation.metadata or {})
+            next_meta[RECALL_SUMMARY_SCHEMA_VERSION] = {
+                **dict(brief.get("envelope") or {}),
+                "stored_at": stored_at,
+            }
+            fallback = await self._repository.update_conversation(
+                replace(
+                    current_snap.conversation,
+                    summary=str(preview),
+                    metadata=next_meta,
+                )
+            )
+            if not fallback.success:
+                raise RuntimeError(
+                    _safe_repository_reason(fallback.error, "conversation_update_failed")
+                )
+            updated = bool(fallback.data)
+            brief["summary_revision"]["is_current"] = updated
+            if updated:
+                brief["summary_revision"]["stored_at"] = stored_at
+            return brief, updated
+        raise RuntimeError(_safe_repository_reason(result.error, "conversation_update_failed"))
+
     @staticmethod
     def _composer_draft_log_fields(context: ChatExecutionContext) -> Dict[str, Any]:
         """Trace draft authority without emitting private draft text."""
@@ -1246,6 +1376,22 @@ class ConversationRuntimeGateway:
                     reason=_safe_repository_reason(write_result.error, "completed_turn_write_failed"),
                 )
             persisted_count = int(write_result.data or 0)
+            if persisted_count > 0 and persona_scope_id is None:
+                try:
+                    await self.refresh_conversation_summary(
+                        replace(context, conversation_id=conversation_id),
+                        allow_fallback_update=False,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "conversation_summary_refresh_skipped",
+                        extra={
+                            "conversation_id": conversation_id,
+                            "tenant_id": context.tenant_id,
+                            "user_id": context.user_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
             return TranscriptPersistenceResult(
                 status="already_persisted" if persisted_count == 0 else "persisted",
                 conversation_id=conversation_id,

@@ -34,6 +34,7 @@ export interface Session {
   runtimeSessionId?: string;
   titleSource?: 'default' | 'generated' | 'user';
   rawUpdatedAt?: string;
+  summary?: string | null;
 }
 
 interface ConversationApiResponse {
@@ -46,6 +47,7 @@ interface ConversationApiResponse {
     messages?: Array<{ content: string }>;
     last_message?: string;
     session_id?: string;
+    summary?: string | null;
     metadata?: {
       title_source?: string;
       title_revision?: number;
@@ -285,6 +287,7 @@ export function SessionProvider({
           runtimeSessionId: conversationResponse.session_id || sessionId,
           titleSource,
           rawUpdatedAt: conversationResponse.updated_at,
+          summary: conversationResponse.summary ?? null,
         };
 
         currentSessionRef.current = newSession;
@@ -422,6 +425,7 @@ export function SessionProvider({
         runtimeSessionId: conversationResponse.session_id || sessionId,
         titleSource,
         rawUpdatedAt: conversationResponse.updated_at,
+        summary: conversationResponse.summary ?? null,
       };
 
       currentSessionRef.current = session;
@@ -488,6 +492,7 @@ export function SessionProvider({
       runtimeSessionId: session.session_id || session.id,
       titleSource,
       rawUpdatedAt: session.updated_at,
+      summary: session.summary ?? null,
     };
   }, []);
 
@@ -568,7 +573,8 @@ export function SessionProvider({
           (match.title !== active.title ||
             match.titleSource !== active.titleSource ||
             match.messageCount !== active.messageCount ||
-            match.rawUpdatedAt !== active.rawUpdatedAt)
+            match.rawUpdatedAt !== active.rawUpdatedAt ||
+            (match.summary ?? null) !== (active.summary ?? null))
         ) {
           const updatedCurrent: Session = {
             ...active,
@@ -577,6 +583,7 @@ export function SessionProvider({
             rawUpdatedAt: match.rawUpdatedAt,
             updatedAt: match.updatedAt,
             messageCount: Math.max(active.messageCount, match.messageCount),
+            summary: match.summary ?? active.summary ?? null,
           };
           currentSessionRef.current = updatedCurrent;
           setCurrentSession(updatedCurrent);

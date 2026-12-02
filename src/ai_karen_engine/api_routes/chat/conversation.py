@@ -237,6 +237,74 @@ class ConversationListResponse(BaseModel):
     has_more: bool
 
 
+class RecallEvidenceItem(BaseModel):
+    text: str
+    actor: str
+    executed: Optional[bool] = None
+    source_message_id: str
+
+
+class RecallOutcomeItem(BaseModel):
+    kind: str
+    summary: str
+    verified: bool
+    source_message_id: str
+    task_id: Optional[str] = None
+    cron_id: Optional[str] = None
+    timezone_id: Optional[str] = None
+    agent: Optional[str] = None
+    source_count: Optional[int] = None
+
+
+class RecallOutstandingItem(BaseModel):
+    kind: str
+    summary: str
+    slot: Optional[str] = None
+    missing_fields: List[str] = []
+    source_message_id: Optional[str] = None
+
+
+class RecallBlockerItem(BaseModel):
+    kind: str
+    reason: str
+    summary: str
+    source_message_id: str
+
+
+class RecallDraftState(BaseModel):
+    present: bool
+    char_count: int
+    attachment_count: int
+
+
+class RecallSummaryRevision(BaseModel):
+    message_count: int
+    last_message_id: Optional[str] = None
+    transcript_digest: str
+    is_current: bool
+    stored_at: Optional[str] = None
+
+
+class ConversationRecallResponse(BaseModel):
+    schema_version: str
+    conversation_id: str
+    title: str
+    status: str
+    read_only: bool
+    execution_notice: str
+    preview: Optional[str] = None
+    last_verified_objective: Optional[RecallEvidenceItem] = None
+    subjects: List[str]
+    user_decisions: List[RecallEvidenceItem]
+    verified_outcomes: List[RecallOutcomeItem]
+    assistant_recommendations: List[RecallEvidenceItem]
+    outstanding_work: List[RecallOutstandingItem]
+    blockers: List[RecallBlockerItem]
+    unsent_draft: RecallDraftState
+    source_message_ids: List[str]
+    summary_revision: RecallSummaryRevision
+
+
 
 def _canonical_message_to_response(message: Any) -> MessageResponse:
     metadata = redact_revocable_code_metadata(dict(getattr(message, "metadata", {}) or {}))
@@ -268,6 +336,9 @@ def _canonical_snapshot_to_response(
 ) -> ConversationResponse:
     conversation = snapshot.conversation
     metadata = redact_revocable_code_metadata(dict(conversation.metadata or {}))
+    is_private_persona = metadata.get("persona_scope_id") is not None
+    if is_private_persona:
+        metadata.pop("recall_summary_v1", None)
     messages = [_canonical_message_to_response(message) for message in snapshot.messages]
     last_message_at = (
         snapshot.messages[-1].created_at.isoformat() if snapshot.messages else None
@@ -287,7 +358,7 @@ def _canonical_snapshot_to_response(
         ui_context=dict(metadata.get("ui_context", {}) or {}),
         ai_insights=dict(metadata.get("ai_insights", {}) or {}),
         user_settings=dict(metadata.get("user_settings", {}) or {}),
-        summary=conversation.summary,
+        summary=None if is_private_persona else conversation.summary,
         tags=list(conversation.tags or []),
         last_ai_response_id=metadata.get("last_ai_response_id"),
         status="active" if conversation.is_active else "inactive",
@@ -699,6 +770,102 @@ async def get_conversation(
             error=error,
             user_message="Failed to get conversation. Please try again.",
         )
+
+
+def _public_recall_response(brief: Dict[str, Any]) -> ConversationRecallResponse:
+    sanitized = {k: v for k, v in brief.items() if k != "envelope"}
+    return ConversationRecallResponse(**sanitized)
+
+
+@router.get("/{conversation_id}/recall", response_model=ConversationRecallResponse)
+async def get_conversation_recall(
+    conversation_id: str,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Read-only work resumption brief for an authorized non-private conversation."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        normalized_id = str(uuid.UUID(str(conversation_id)))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=400, detail="Invalid conversation id") from None
+    try:
+        brief = await conversation_gateway.get_owned_recall_brief(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                conversation_id=normalized_id,
+            )
+        )
+        response = _public_recall_response(brief)
+        return JSONResponse(
+            content=response.model_dump(mode="json"),
+            headers={"Cache-Control": "private, no-store"},
+        )
+    except HTTPException:
+        raise
+    except PermissionError:
+        raise HTTPException(status_code=404, detail="Conversation unavailable") from None
+    except RuntimeError as error:
+        if str(error) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Conversation unavailable") from None
+        logger.warning(
+            "Conversation recall unavailable",
+            extra={"error_type": type(error).__name__},
+        )
+        raise HTTPException(status_code=503, detail="Conversation recall unavailable") from None
+
+
+@router.post("/{conversation_id}/recall/refresh", response_model=ConversationRecallResponse)
+async def refresh_conversation_recall(
+    conversation_id: str,
+    conversation_gateway: ConversationRuntimeGateway = Depends(
+        get_conversation_runtime_gateway
+    ),
+    tenant_id: str = Depends(get_current_tenant_id),
+    user_ctx: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Persist a revision-bound grounded summary if transcript state matches current tail."""
+    user_id = _require_user_id(user_ctx)
+    try:
+        normalized_id = str(uuid.UUID(str(conversation_id)))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=400, detail="Invalid conversation id") from None
+    try:
+        brief, persisted = await conversation_gateway.refresh_conversation_summary(
+            _conversation_api_context(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                conversation_id=normalized_id,
+            )
+        )
+        if brief.get("status") == "ready" and not persisted:
+            raise HTTPException(
+                status_code=409,
+                detail="Conversation changed during summary refresh; reload and retry",
+            )
+        response = _public_recall_response(brief)
+        return JSONResponse(
+            content=response.model_dump(mode="json"),
+            headers={"Cache-Control": "private, no-store"},
+        )
+    except HTTPException:
+        raise
+    except PermissionError:
+        raise HTTPException(status_code=404, detail="Conversation unavailable") from None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid conversation summary request") from None
+    except RuntimeError as error:
+        if str(error) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Conversation unavailable") from None
+        logger.warning(
+            "Conversation recall refresh unavailable",
+            extra={"error_type": type(error).__name__},
+        )
+        raise HTTPException(status_code=503, detail="Conversation recall unavailable") from None
 
 @router.get("/{conversation_id}/draft", response_model=ComposerDraftResponse | AttachmentComposerDraftResponse)
 async def get_composer_draft(
