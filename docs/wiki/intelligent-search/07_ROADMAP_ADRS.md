@@ -6,6 +6,7 @@
 
 | ID | Work | Status at snapshot | Authoritative evidence |
 | --- | --- | --- | --- |
+| **KIS consumer integration / #1474** | General Search label, mode controls, bounded query hints, request continuity, source provenance, deterministic extraction fence | Source candidate; local tests and live acceptance required | [PR #1474](https://github.com/agustealo/AI-Karen/pull/1474) |
 | **SR-01** | Consumer routing, cited synthesis, live provider and authenticated deployment acceptance | **RED**, not consumer-certified | [Consumer Release SR-01](../../intelligent-search/CONSUMER_RELEASE_SR01.md) |
 | **KIS-GRAPH-01A** | Graph-native UX, ownership, safety contract | **Merged** | [PR #1117](https://github.com/agustealo/AI-Karen/pull/1117), `f9ff898` |
 | **KIS-GRAPH-01B** | Draft vs completed search, stale labeling, retained tabs, race/cancel tests | **Merged** into main at `be559566b` | [PR #1118](https://github.com/agustealo/AI-Karen/pull/1118) |
