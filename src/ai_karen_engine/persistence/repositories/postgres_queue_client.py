@@ -25,6 +25,26 @@ class PostgresQueueClient(QueueClient):
             text("SELECT set_config('app.automation_worker', '1', true)")
         )
 
+    @classmethod
+    async def lock_automation_dispatch_claim(cls, session, *, item_id: str,
+                                             claim_token: str, tenant_id: str) -> Optional[dict]:
+        """Lock only the exact automation queue source; use existing worker RLS."""
+        await cls._authorize_worker(session)
+        row = (await session.execute(text("""
+            SELECT payload FROM public.automation_queue_items
+            WHERE item_id = :item_id
+              AND queue_name = 'automation'
+              AND tenant_id = CAST(:tenant_id AS uuid)
+              AND status = 'processing'
+              AND claim_token = CAST(:claim_token AS uuid)
+              AND claim_expires_at > clock_timestamp()
+            FOR UPDATE
+        """), {"item_id": item_id, "claim_token": claim_token,
+               "tenant_id": tenant_id})).mappings().one_or_none()
+        # Do not carry queue-worker privileges into target writes.
+        await session.execute(text("SELECT set_config('app.automation_worker', '0', true)"))
+        return dict(row["payload"]) if row is not None else None
+
     async def enqueue(self, item: QueueItem) -> RepositoryResult[str]:
         try:
             async with async_transaction_scope() as session:
@@ -163,7 +183,7 @@ class PostgresQueueClient(QueueClient):
                           AND queue_name = :queue_name
                           AND status = 'processing'
                           AND claim_token = CAST(:claim_token AS uuid)
-                          AND claim_expires_at > now()
+                          AND claim_expires_at > clock_timestamp()
                         RETURNING item_id
                         """
                     ),
@@ -205,6 +225,7 @@ class PostgresQueueClient(QueueClient):
                           AND queue_name = :queue_name
                           AND status = 'processing'
                           AND claim_token = CAST(:claim_token AS uuid)
+                          AND claim_expires_at > clock_timestamp()
                         RETURNING item_id
                         """
                     ),
@@ -255,6 +276,7 @@ class PostgresQueueClient(QueueClient):
                           AND queue_name = :queue_name
                           AND status = 'processing'
                           AND claim_token = CAST(:claim_token AS uuid)
+                          AND claim_expires_at > clock_timestamp()
                         RETURNING item_id
                         """
                     ),

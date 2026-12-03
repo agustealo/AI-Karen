@@ -151,7 +151,8 @@ async def test_queue_worker_preserves_owner_and_cron_provenance(monkeypatch):
         calls.append(("principal", user_id, tenant_id))
         return principal
 
-    async def execute(*, job_type, target_id, user, source_id, occurrence_key):
+    async def execute(*, job_type, target_id, user, source_id, occurrence_key, source_claim):
+        assert (source_claim.kind, source_claim.row_id, source_claim.claim_token) == ("queue", "queue-item-1", "claim-token-1")
         assert occurrence_key == cron.legacy_queue_occurrence_key(
             tenant_id="tenant-a", owner_id="owner-a", item_id="queue-item-1",
         )
@@ -197,7 +198,7 @@ async def test_queue_worker_failed_execution_is_not_success(monkeypatch):
     async def resolve(*, user_id, tenant_id):
         return (user_id, tenant_id)
 
-    async def fail_execute(*, job_type, target_id, user, source_id, occurrence_key):
+    async def fail_execute(*, job_type, target_id, user, source_id, occurrence_key, source_claim):
         assert user == ("owner-a", "tenant-a")
         assert source_id == "cron-a"
         raise RuntimeError("Durable task outcome unavailable")
@@ -259,7 +260,7 @@ async def test_queue_worker_acknowledges_only_successful_owned_execution(
         events.append("principal")
         return (user_id, tenant_id)
 
-    async def execute(*, job_type, target_id, user, source_id, occurrence_key):
+    async def execute(*, job_type, target_id, user, source_id, occurrence_key, source_claim):
         assert (job_type, target_id, user, source_id) == (
             "Task", "task-a", ("owner-a", "tenant-a"), "cron-a",
         )

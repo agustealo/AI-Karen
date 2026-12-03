@@ -192,9 +192,18 @@ async def test_scheduled_job_uses_current_account_authority(job, monkeypatch):
     monkeypatch.setattr(execution, "resolve_scheduled_principal", fresh)
     monkeypatch.setattr(job_service, "execute_task_definition", runtime)
     monkeypatch.setattr(job_service, "get_job_service", lambda: service)
+    from ai_karen_engine.persistence.repositories.postgres_queue_client import PostgresQueueClient
+
+    async def lock(session, *, item_id, claim_token, tenant_id):
+        assert session is repo
+        return {"tenant_id": tenant_id, "created_by": str(user.user_id),
+                "job_type": "Sequence", "target_id": "job-a"}
+
+    monkeypatch.setattr(PostgresQueueClient, "lock_automation_dispatch_claim", staticmethod(lock))
     result = await execution.execute_automation_target(
         job_type="Sequence", target_id="job-a", user=user,
         source_id="queue-job", occurrence_key=key,
+            source_claim=execution.ScheduledSourceClaim("queue", "queue-job", str(uuid.uuid4())),
     )
     assert result["status"] == "Success"
     assert seen == ["account", "account", "account", "job-a:step:0",
@@ -203,6 +212,7 @@ async def test_scheduled_job_uses_current_account_authority(job, monkeypatch):
         await execution.execute_automation_target(
             job_type="Job", target_id="job-a", user=user,
             source_id="queue-job", occurrence_key=key,
+            source_claim=execution.ScheduledSourceClaim("queue", "queue-job", str(uuid.uuid4())),
         )
     assert seen.count("job-a:step:0") == 1
     assert len(repo.finished) == 1
@@ -212,6 +222,7 @@ async def test_scheduled_job_uses_current_account_authority(job, monkeypatch):
     await execution.execute_automation_target(
         job_type="Sequence", target_id="job-a", user=user,
         source_id="next-queue-job", occurrence_key=next_key,
+        source_claim=execution.ScheduledSourceClaim("queue", "next-queue-job", str(uuid.uuid4())),
     )
     assert seen.count("job-a:step:0") == 2
     assert len(repo.finished) == 2

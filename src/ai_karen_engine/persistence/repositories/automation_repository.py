@@ -1762,6 +1762,29 @@ class SqlAutomationRepository:
                 ),
             }
 
+    @staticmethod
+    async def lock_cron_dispatch_claim(
+        session: AsyncSession, *, cron_id: str, claim_token: str,
+        tenant_id: str, created_by: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Lock a currently due direct-execution source inside target admission."""
+        row = (await session.execute(text("""
+            SELECT job_type, target_id, next_run_at
+            FROM public.automation_cron_jobs
+            WHERE cron_id = :cron_id
+              AND tenant_id = CAST(:tenant_id AS uuid)
+              AND created_by = CAST(:created_by AS uuid)
+              AND enabled AND action = 'execute'
+              AND next_run_at <= clock_timestamp()
+              AND claim_token = CAST(:claim_token AS uuid)
+              AND claim_expires_at > clock_timestamp()
+            FOR UPDATE
+        """), {
+            "cron_id": cron_id, "claim_token": claim_token,
+            "tenant_id": tenant_id, "created_by": created_by,
+        })).mappings().one_or_none()
+        return dict(row) if row is not None else None
+
     async def claim_due_cron_jobs(
         self,
         worker_id: str,
@@ -1816,7 +1839,7 @@ class SqlAutomationRepository:
                         updated_at = now()
                     WHERE cron_id = :cron_id
                       AND claim_token = CAST(:claim_token AS uuid)
-                      AND claim_expires_at > now()
+                      AND claim_expires_at > clock_timestamp()
                     RETURNING cron_id
                     """
                 ),
@@ -1852,6 +1875,7 @@ class SqlAutomationRepository:
                         updated_at = now()
                     WHERE cron_id = :cron_id
                       AND claim_token = CAST(:claim_token AS uuid)
+                      AND claim_expires_at > clock_timestamp()
                     RETURNING cron_id
                     """
                 ),

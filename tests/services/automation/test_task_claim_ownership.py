@@ -19,6 +19,17 @@ from ai_karen_engine.core.runtime.chat_runtime_contract import (
 from ai_karen_engine.services.automation import execution
 
 
+@pytest.fixture(autouse=True)
+def persisted_task_source(monkeypatch):
+    from ai_karen_engine.persistence.repositories.postgres_queue_client import PostgresQueueClient
+
+    async def lock(session, *, item_id, claim_token, tenant_id):
+        return {"tenant_id": tenant_id, "created_by": "user-a",
+                "job_type": "Task", "target_id": "task-a"}
+
+    monkeypatch.setattr(PostgresQueueClient, "lock_automation_dispatch_claim", staticmethod(lock))
+
+
 class ClaimRepository:
     """Deterministic test model of the PostgreSQL claim CAS."""
     def __init__(self) -> None:
@@ -28,6 +39,9 @@ class ClaimRepository:
         self.completed = []
         self.fail_renew = False
         self.reject_completion = False
+
+    def in_transaction(self):
+        return True
 
     async def get_task(self, task_id, tenant_id, *, created_by=None):
         if tenant_id != "tenant-a" or task_id != "task-a" or (
@@ -114,12 +128,12 @@ async def test_only_one_live_worker_can_execute_a_saved_task(monkeypatch):
 
     monkeypatch.setattr(execution, "execute_task_definition", fake_runtime)
     first = asyncio.create_task(
-        execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=user(), repository=repo)
+        execution._execute_scheduled_saved_task("task-a", source_claim=execution.ScheduledSourceClaim("queue", "fixture", str(uuid4())), occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=user(), repository=repo)
     )
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         with pytest.raises(execution.AutomationTaskBusy):
-            await execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=user(), repository=repo
+            await execution._execute_scheduled_saved_task("task-a", source_claim=execution.ScheduledSourceClaim("queue", "fixture", str(uuid4())), occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=user(), repository=repo
             )
         assert invocations == ["task-a"]
         assert repo.run_count == 1
@@ -153,7 +167,7 @@ async def test_lost_lease_interrupts_execution_without_success(monkeypatch):
 
     monkeypatch.setattr(execution, "execute_task_definition", fake_runtime)
     attempt = asyncio.create_task(
-        execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=user(), repository=repo)
+        execution._execute_scheduled_saved_task("task-a", source_claim=execution.ScheduledSourceClaim("queue", "fixture", str(uuid4())), occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=user(), repository=repo)
     )
     await asyncio.wait_for(started.wait(), timeout=10)
     repo.fail_renew = True
@@ -173,7 +187,7 @@ async def test_stale_completion_is_not_published_as_success(monkeypatch):
 
     monkeypatch.setattr(execution, "execute_task_definition", fake_runtime)
     with pytest.raises(execution.AutomationTaskClaimLost):
-        await execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=user(), repository=repo)
+        await execution._execute_scheduled_saved_task("task-a", source_claim=execution.ScheduledSourceClaim("queue", "fixture", str(uuid4())), occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=user(), repository=repo)
     assert repo.completed == []
 
 
@@ -186,7 +200,7 @@ async def test_fenced_executor_hides_foreign_tenant_task(monkeypatch):
 
     monkeypatch.setattr(execution, "execute_task_definition", forbidden_runtime)
     with pytest.raises(execution.AutomationTargetNotFound):
-        await execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=user("tenant-b"), repository=repo
+        await execution._execute_scheduled_saved_task("task-a", source_claim=execution.ScheduledSourceClaim("queue", "fixture", str(uuid4())), occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=user("tenant-b"), repository=repo
         )
     assert repo.run_count == 0
 
@@ -271,7 +285,7 @@ async def test_same_tenant_other_creator_cannot_claim_or_execute(monkeypatch):
 
     monkeypatch.setattr(execution, "execute_task_definition", forbidden)
     with pytest.raises(execution.AutomationTargetNotFound):
-        await execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"),
+        await execution._execute_scheduled_saved_task("task-a", source_claim=execution.ScheduledSourceClaim("queue", "fixture", str(uuid4())), occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"),
             user=UserData(user_id="user-b", tenant_id="tenant-a", roles=["user"]),
             repository=repo,
         )

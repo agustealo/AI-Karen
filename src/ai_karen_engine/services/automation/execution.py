@@ -66,6 +66,17 @@ class AutomationTaskBusy(AutomationExecutionError):
     """A task already has a live owner or an unreconciled legacy owner."""
 
 
+class ScheduledSourceClaimLost(ClaimLeaseLost, AutomationExecutionError):
+    """The persisted scheduler source cannot authorize target admission."""
+
+
+@dataclass(frozen=True)
+class ScheduledSourceClaim:
+    kind: str
+    row_id: str
+    claim_token: str
+
+
 class AutomationTaskClaimLost(ClaimLeaseLost, AutomationExecutionError):
     """A stale or expired owner cannot publish the current task result."""
 
@@ -460,11 +471,89 @@ def legacy_queue_occurrence_key(
     ], separators=(",", ":")))
 
 
+def scheduled_source_authorizer(
+    source_claim: ScheduledSourceClaim, *, user: UserData, job_type: str,
+    target_id: str, occurrence_key: uuid.UUID,
+) -> Callable[[AsyncSession], Awaitable[None]]:
+    """Validate and lock persisted source in the target's own transaction.
+
+    Worker-supplied scope is only a lookup hint. Recompute the stable identity
+    from the locked row; never trust a payload to authorize a different target.
+    """
+    if (
+        not isinstance(source_claim, ScheduledSourceClaim)
+        or source_claim.kind not in ("cron", "queue")
+        or not source_claim.row_id
+        or not isinstance(occurrence_key, uuid.UUID)
+        or occurrence_key.version != 5
+    ):
+        raise ScheduledSourceClaimLost("Scheduled execution requires a durable source claim")
+    try:
+        token = str(uuid.UUID(source_claim.claim_token))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ScheduledSourceClaimLost("Invalid scheduler claim identity") from exc
+
+    tenant_id, owner_id = str(user.tenant_id), str(user.user_id)
+    expected_kind = "Job" if job_type in ("Job", "Sequence") else job_type
+
+    async def authorize(session: AsyncSession) -> None:
+        if not session.in_transaction():
+            raise ScheduledSourceClaimLost("Scheduler source requires target transaction")
+        if source_claim.kind == "cron":
+            record = await SqlAutomationRepository.lock_cron_dispatch_claim(
+                session, cron_id=source_claim.row_id, claim_token=token,
+                tenant_id=tenant_id, created_by=owner_id,
+            )
+            if record is None:
+                raise ScheduledSourceClaimLost("Cron source claim expired or changed")
+            actual_kind = record["job_type"]
+            actual_target = record["target_id"]
+            key = scheduled_occurrence_key(
+                tenant_id=tenant_id, owner_id=owner_id,
+                source_id=source_claim.row_id, due_at=record["next_run_at"],
+            )
+        else:
+            from ai_karen_engine.persistence.repositories.postgres_queue_client import PostgresQueueClient
+
+            payload = await PostgresQueueClient.lock_automation_dispatch_claim(
+                session, item_id=source_claim.row_id, claim_token=token, tenant_id=tenant_id,
+            )
+            if (
+                not isinstance(payload, dict)
+                or payload.get("tenant_id") != tenant_id
+                or payload.get("created_by") != owner_id
+            ):
+                raise ScheduledSourceClaimLost("Queue source claim expired or scope changed")
+            actual_kind, actual_target = payload.get("job_type"), payload.get("target_id")
+            try:
+                if "due_at" in payload or "occurrence_key" in payload:
+                    key = scheduled_occurrence_key(
+                        tenant_id=tenant_id, owner_id=owner_id,
+                        source_id=str(payload.get("cron_id") or source_claim.row_id),
+                        due_at=datetime.fromisoformat(payload["due_at"]),
+                    )
+                    if str(key) != payload["occurrence_key"]:
+                        raise ValueError("Mismatched persisted occurrence")
+                else:
+                    key = legacy_queue_occurrence_key(
+                        tenant_id=tenant_id, owner_id=owner_id, item_id=source_claim.row_id,
+                    )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ScheduledSourceClaimLost("Invalid persisted queue occurrence") from exc
+        if actual_kind in ("Job", "Sequence"):
+            actual_kind = "Job"
+        if actual_kind != expected_kind or actual_target != target_id or key != occurrence_key:
+            raise ScheduledSourceClaimLost("Scheduler source target or occurrence changed")
+
+    return authorize
+
+
 async def _execute_scheduled_saved_task(
     task_id: str,
     *,
     user: UserData,
     occurrence_key: uuid.UUID,
+    source_claim: ScheduledSourceClaim,
     request_id: Optional[str] = None,
     correlation_id: Optional[str] = None,
     repository: Optional[SqlAutomationRepository] = None,
@@ -475,6 +564,7 @@ async def _execute_scheduled_saved_task(
     return await _execute_saved_task(
         task_id, user=user, request_id=request_id, correlation_id=correlation_id,
         repository=repository, require_session=False, idempotency_key=occurrence_key,
+        source_claim=source_claim,
     )
 
 
@@ -482,6 +572,7 @@ async def _execute_saved_task(
     task_id: str, *, user: UserData, request_id: Optional[str],
     correlation_id: Optional[str], repository: Optional[SqlAutomationRepository],
     require_session: bool, idempotency_key: uuid.UUID,
+    source_claim: Optional[ScheduledSourceClaim] = None,
 ) -> SavedTaskExecution:
     """One durable execution lifecycle for manual and scheduled invocations."""
     repo = repository or get_automation_repository()
@@ -506,7 +597,18 @@ async def _execute_saved_task(
         correlation_id=resolved_correlation_id,
     ) if require_session else None
 
-    authorize_claim = owned_execution_authorizer(user, context=context)
+    authorize_account = owned_execution_authorizer(user, context=context)
+    if require_session:
+        authorize_claim = authorize_account
+    else:
+        authorize_source = scheduled_source_authorizer(
+            source_claim, user=user, job_type="Task", target_id=task_id,
+            occurrence_key=idempotency_key,
+        )
+
+        async def authorize_claim(session: AsyncSession) -> None:
+            await authorize_account(session)
+            await authorize_source(session)
 
     claim_token = str(uuid.uuid4())
     task = await repo.mark_task_running(
@@ -621,6 +723,7 @@ async def execute_automation_target(
     user: UserData,
     source_id: str,
     occurrence_key: uuid.UUID,
+    source_claim: ScheduledSourceClaim,
 ) -> Dict[str, Any]:
     """Execute one durable task or job through its canonical authority."""
     if not isinstance(occurrence_key, uuid.UUID) or occurrence_key.version != 5:
@@ -630,7 +733,7 @@ async def execute_automation_target(
         outcome = await _execute_scheduled_saved_task(
             target_id,
             user=user,
-            occurrence_key=occurrence_key,
+            occurrence_key=occurrence_key, source_claim=source_claim,
             request_id=correlation_id,
             correlation_id=correlation_id,
         )
@@ -646,7 +749,7 @@ async def execute_automation_target(
         from ai_karen_engine.services.job_service import get_job_service
 
         result = await get_job_service().execute_scheduled_job(
-            target_id, user=user, occurrence_key=occurrence_key,
+            target_id, user=user, occurrence_key=occurrence_key, source_claim=source_claim,
         )
         return {
             "target_type": "Job",
@@ -670,6 +773,7 @@ __all__ = [
     "list_saved_task_reviews",
     "list_saved_task_tool_receipts",
     "AutomationTaskClaimLost",
+    "ScheduledSourceClaim", "ScheduledSourceClaimLost",
     "SavedTaskExecution",
     "execute_automation_target",
     "execute_saved_task",

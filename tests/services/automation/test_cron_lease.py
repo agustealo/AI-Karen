@@ -96,7 +96,8 @@ async def test_claimed_cron_dispatch_uses_fresh_owner_principal(monkeypatch):
         calls.append(("principal", user_id, tenant_id))
         return {"user_id": user_id, "tenant_id": tenant_id}
 
-    async def execute(*, job_type, target_id, user, source_id, occurrence_key):
+    async def execute(*, job_type, target_id, user, source_id, occurrence_key, source_claim):
+        assert (source_claim.kind, source_claim.row_id, source_claim.claim_token) == ("cron", "cron-a", "claim-a")
         calls.append(("execute", job_type, target_id, user, source_id, occurrence_key))
 
     monkeypatch.setattr(cron, "resolve_scheduled_principal", resolve)

@@ -20,7 +20,7 @@ from ai_karen_engine.core.runtime.task_execution import (
 )
 from ai_karen_engine.services.automation.execution import (
     AutomationTaskExecutionForbidden, owned_execution_authorizer,
-    owned_execution_claim_settings,
+    owned_execution_claim_settings, ScheduledSourceClaim, scheduled_source_authorizer,
 )
 from ai_karen_engine.services.automation.claim_lease import (
     ClaimLeaseLost, run_with_claim_heartbeat,
@@ -175,6 +175,7 @@ class JobService:
 
     async def execute_scheduled_job(
         self, job_id: str, *, user: UserData, occurrence_key: uuid.UUID,
+        source_claim: ScheduledSourceClaim,
     ) -> Dict[str, Any]:
         """Internal scheduled execution uses fresh account authority."""
         if not isinstance(user, UserData):
@@ -183,11 +184,13 @@ class JobService:
             raise ValueError("Stable scheduled occurrence required")
         return await self._execute_job(
             job_id, user, require_session=False, idempotency_key=occurrence_key,
+            source_claim=source_claim,
         )
 
     async def _execute_job(
         self, job_id: str, user: UserData, *, require_session: bool,
         idempotency_key: uuid.UUID,
+        source_claim: Optional[ScheduledSourceClaim] = None,
     ) -> Dict[str, Any]:
         """Run serial steps through ChatRuntime under one exclusive job lease."""
         self._assert_legacy_cutover()
@@ -203,9 +206,20 @@ class JobService:
             job_id, user=user, request_id=request_id, correlation_id=request_id,
         ) if require_session else None
         authorize = owned_execution_authorizer(user, context=context)
+        authorize_claim = authorize
+        if not require_session:
+            authorize_source = scheduled_source_authorizer(
+                source_claim, user=user, job_type="Job", target_id=job_id,
+                occurrence_key=idempotency_key,
+            )
+
+            async def authorize_claim(session):
+                await authorize(session)
+                await authorize_source(session)
+
         job = await self._repository.mark_job_running(
             job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
-            lease_seconds=lease_seconds, authorize_claim=authorize,
+            lease_seconds=lease_seconds, authorize_claim=authorize_claim,
             idempotency_key=idempotency_key,
         )
         if job is None:

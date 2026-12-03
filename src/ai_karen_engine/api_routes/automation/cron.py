@@ -30,6 +30,7 @@ from ai_karen_engine.services.automation.execution import (
     legacy_queue_occurrence_key,
     resolve_scheduled_principal,
     scheduled_occurrence_key,
+    ScheduledSourceClaim,
 )
 from ai_karen_engine.services.automation.queue_lease import (
     run_with_queue_claim_heartbeat,
@@ -187,6 +188,7 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> Optional[str]:
         user=principal,
         source_id=cron_id,
         occurrence_key=occurrence_key,
+        source_claim=ScheduledSourceClaim("cron", cron_id, str(job.get("claim_token") or "")),
     )
     return None
 
@@ -294,6 +296,7 @@ async def _execute_claimed_queue_item(item: QueueItem) -> str:
         user=principal,
         source_id=source_id,
         occurrence_key=occurrence_key,
+        source_claim=ScheduledSourceClaim("queue", item.id, str(item.claim_token or "")),
     )
     return tenant_id
 
