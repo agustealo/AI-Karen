@@ -915,6 +915,7 @@ class SqlAutomationRepository:
                     WHERE job_id = :job_id
                       AND tenant_id = CAST(:tenant_id AS uuid)
                       AND created_by = CAST(:created_by AS uuid)
+                      AND status <> 'Running'
                     RETURNING job_id
                     """
                 ),
@@ -923,62 +924,98 @@ class SqlAutomationRepository:
             return result.scalar_one_or_none() is not None
 
     async def mark_job_running(
-        self, job_id: str, tenant_id: str, *, created_by: str
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        claim_token: str, lease_seconds: int,
+        authorize_claim: Callable[[AsyncSession], Awaitable[None]],
     ) -> Optional[Dict[str, Any]]:
+        """Acquire an exclusive, freshly authorized job claim.
+
+        Expired and legacy Running rows require explicit reconciliation: a
+        partially executed chain must not restart from step zero silently.
+        """
+        if lease_seconds <= 0:
+            raise ValueError("Job lease_seconds must be positive")
+        if not callable(authorize_claim):
+            raise PermissionError("job_claim_authorization_required")
+        token = str(uuid.UUID(claim_token))
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
-            result = await session.execute(
-                text(
-                    """
-                    UPDATE public.automation_jobs
-                    SET status = 'Running',
-                        last_run_at = now(),
-                        last_error = NULL,
-                        updated_at = now()
-                    WHERE job_id = :job_id
-                      AND tenant_id = CAST(:tenant_id AS uuid)
-                      AND created_by = CAST(:created_by AS uuid)
-                    RETURNING *
-                    """
-                ),
-                {"job_id": job_id, "tenant_id": tenant_id, "created_by": created_by},
-            )
+            await authorize_claim(session)
+            result = await session.execute(text("""
+                UPDATE public.automation_jobs
+                SET status = 'Running',
+                    claim_token = CAST(:claim_token AS uuid),
+                    claim_expires_at = clock_timestamp() + make_interval(secs => :lease_seconds),
+                    last_run_at = now(), last_error = NULL,
+                    last_results = '[]'::jsonb, updated_at = now()
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status <> 'Running'
+                RETURNING *
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+                "claim_token": token, "lease_seconds": lease_seconds,
+            })
             row = result.mappings().one_or_none()
             return _job_row(row) if row else None
 
-    async def complete_job(
-        self,
-        job_id: str,
-        tenant_id: str,
-        *,
-        created_by: str,
-        status: str,
-        results: List[Dict[str, Any]],
-        last_error: Optional[str],
-    ) -> Optional[Dict[str, Any]]:
+    async def renew_job_claim(
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        claim_token: str, lease_seconds: int,
+        authorize_claim: Callable[[AsyncSession], Awaitable[None]],
+    ) -> bool:
+        """Revalidate authority and renew only a still-live owned claim."""
+        if lease_seconds <= 0:
+            raise ValueError("Job lease_seconds must be positive")
+        if not callable(authorize_claim):
+            raise PermissionError("job_claim_authorization_required")
+        token = str(uuid.UUID(claim_token))
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
-            result = await session.execute(
-                text(
-                    """
-                    UPDATE public.automation_jobs
-                    SET status = :status,
-                        last_results = CAST(:results AS jsonb),
-                        last_error = :last_error,
-                        updated_at = now()
-                    WHERE job_id = :job_id
-                      AND tenant_id = CAST(:tenant_id AS uuid)
-                      AND created_by = CAST(:created_by AS uuid)
-                    RETURNING *
-                    """
-                ),
-                {
-                    "job_id": job_id,
-                    "tenant_id": tenant_id,
-                    "created_by": created_by,
-                    "status": status,
-                    "results": json.dumps(results),
-                    "last_error": last_error,
-                },
-            )
+            await authorize_claim(session)
+            result = await session.execute(text("""
+                UPDATE public.automation_jobs
+                SET claim_expires_at = clock_timestamp() + make_interval(secs => :lease_seconds),
+                    updated_at = now()
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token = CAST(:claim_token AS uuid)
+                  AND claim_expires_at > clock_timestamp()
+                RETURNING job_id
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+                "claim_token": token, "lease_seconds": lease_seconds,
+            })
+            return result.scalar_one_or_none() is not None
+
+    async def complete_job(
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        claim_token: str, status: str,
+        results: List[Dict[str, Any]], last_error: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Only the live claim may publish the observed job outcome."""
+        if status not in {"Success", "Failed"}:
+            raise ValueError("Invalid terminal job execution status")
+        token = str(uuid.UUID(claim_token))
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            result = await session.execute(text("""
+                UPDATE public.automation_jobs
+                SET status = :status, last_results = CAST(:results AS jsonb),
+                    last_error = :last_error, updated_at = now(),
+                    claim_token = NULL, claim_expires_at = NULL
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token = CAST(:claim_token AS uuid)
+                  AND claim_expires_at > clock_timestamp()
+                RETURNING *
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+                "claim_token": token, "status": status,
+                "results": json.dumps(results), "last_error": last_error,
+            })
             row = result.mappings().one_or_none()
             return _job_row(row) if row else None
 

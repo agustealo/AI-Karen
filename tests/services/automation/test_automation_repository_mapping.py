@@ -201,11 +201,16 @@ async def test_job_consumer_sql_fences_authenticated_tenant_and_creator(
     elif operation == "delete":
         assert await repo.delete_job("job-a", TENANT, created_by=OWNER) is False
     elif operation == "mark":
-        assert await repo.mark_job_running("job-a", TENANT, created_by=OWNER) is None
+        async def authorize_claim(transaction):
+            assert transaction is session
+        assert await repo.mark_job_running(
+            "job-a", TENANT, created_by=OWNER, claim_token=str(uuid4()),
+            lease_seconds=60, authorize_claim=authorize_claim,
+        ) is None
     else:
         assert await repo.complete_job(
             "job-a", TENANT, created_by=OWNER, status="Failed",
-            results=[], last_error="cancelled",
+            claim_token=str(uuid4()), results=[], last_error="cancelled",
         ) is None
 
     assert scopes == [(TENANT, OWNER)]
@@ -267,7 +272,7 @@ class _OwnedJobDefinitions:
         self.calls.append(("delete", tenant_id, created_by))
         return job_id == "job-a" and self._authorized(tenant_id, created_by)
 
-    async def mark_job_running(self, job_id, tenant_id, *, created_by):
+    async def mark_job_running(self, job_id, tenant_id, *, created_by, **kwargs):
         self.calls.append(("mark", tenant_id, created_by))
         return None
 
@@ -302,8 +307,10 @@ async def test_job_service_and_execute_admission_reject_other_tenant_members(mon
         with pytest.raises(JobNotFoundError, match="not found"):
             await service.execute_job("job-a", user_context=forbidden)
 
-    assert ("mark", TENANT, OTHER) in repo.calls
-    assert ("mark", FOREIGN_TENANT, OWNER) in repo.calls
+    assert ("mark", TENANT, OTHER) not in repo.calls
+    assert ("mark", FOREIGN_TENANT, OWNER) not in repo.calls
+    assert ("get", TENANT, OTHER) in repo.calls
+    assert ("get", FOREIGN_TENANT, OWNER) in repo.calls
     assert all(
         call[1:] in {
             (TENANT, OWNER), (TENANT, OTHER), (FOREIGN_TENANT, OWNER),

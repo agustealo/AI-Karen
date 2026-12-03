@@ -14,7 +14,7 @@ import logging
 import uuid
 from urllib.parse import urlsplit
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,7 @@ from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
 from ai_karen_engine.config.runtime import get_runtime_settings
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
+    ChatExecutionContext,
     ChatExecutionResult,
     ChatExecutionStatus,
 )
@@ -399,6 +400,37 @@ async def execute_saved_task(
     )
 
 
+def owned_execution_claim_settings() -> tuple[int, int]:
+    settings = get_runtime_settings().timeouts
+    lease = settings.saved_task_claim_lease_seconds
+    heartbeat = settings.saved_task_claim_heartbeat_seconds
+    if lease < 30 or heartbeat < 1 or 2 * heartbeat >= lease:
+        raise AutomationExecutionError("Invalid saved execution claim configuration")
+    return lease, heartbeat
+
+
+def owned_execution_authorizer(
+    user: UserData, *, context: Optional[ChatExecutionContext],
+) -> Callable[[AsyncSession], Awaitable[None]]:
+    """One authorization contract for owned tasks and multi-step jobs."""
+    _require_saved_task_execution(user)
+
+    async def authorize(db_session: AsyncSession) -> None:
+        if context is None:
+            await _revalidate_saved_task_execution(user, db_session=db_session)
+            return
+        if context.authenticated_user is not user:
+            raise AutomationTaskExecutionForbidden("saved_task_principal_authority_changed")
+        try:
+            await context.revalidate_runtime_task_execution_session(db_session=db_session)
+        except PermissionError as exc:
+            raise AutomationTaskExecutionForbidden("saved_task_session_not_authorized") from exc
+        except Exception as exc:
+            raise AutomationExecutionError("Saved task session authorization unavailable") from exc
+
+    return authorize
+
+
 def scheduled_occurrence_key(
     *, tenant_id: str, owner_id: str, source_id: str, due_at: datetime,
 ) -> uuid.UUID:
@@ -460,15 +492,7 @@ async def _execute_saved_task(
 
     _require_saved_task_execution(user)
 
-    settings = get_runtime_settings().timeouts
-    lease_seconds = settings.saved_task_claim_lease_seconds
-    heartbeat_seconds = settings.saved_task_claim_heartbeat_seconds
-    if (
-        lease_seconds < 30
-        or heartbeat_seconds < 1
-        or 2 * heartbeat_seconds >= lease_seconds
-    ):
-        raise AutomationExecutionError("Invalid saved task claim configuration")
+    lease_seconds, heartbeat_seconds = owned_execution_claim_settings()
 
     # Caller must own the task before acquiring an execution lease.
     # The SQL claim repeats this authorization condition atomically.
@@ -482,16 +506,7 @@ async def _execute_saved_task(
         correlation_id=resolved_correlation_id,
     ) if require_session else None
 
-    async def authorize_claim(db_session: AsyncSession) -> None:
-        if context is None:
-            await _revalidate_saved_task_execution(user, db_session=db_session)
-            return
-        try:
-            await context.revalidate_runtime_task_execution_session(db_session=db_session)
-        except PermissionError as exc:
-            raise AutomationTaskExecutionForbidden("saved_task_session_not_authorized") from exc
-        except Exception as exc:
-            raise AutomationExecutionError("Saved task session authorization unavailable") from exc
+    authorize_claim = owned_execution_authorizer(user, context=context)
 
     claim_token = str(uuid.uuid4())
     task = await repo.mark_task_running(
@@ -630,7 +645,9 @@ async def execute_automation_target(
     if job_type in {"Job", "Sequence"}:
         from ai_karen_engine.services.job_service import get_job_service
 
-        result = await get_job_service().execute_job(target_id, user_context=user)
+        result = await get_job_service().execute_scheduled_job(
+            target_id, user=user, occurrence_key=occurrence_key,
+        )
         return {
             "target_type": "Job",
             "target_id": target_id,

@@ -10,9 +10,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ai_karen_engine.auth.models import UserData
-from ai_karen_engine.auth.session import get_current_user
+from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
+from ai_karen_engine.services.automation.execution import AutomationTaskExecutionForbidden
 from ai_karen_engine.services.job_service import (
     JobExecutionError,
+    JobBusyError,
+    JobClaimLost,
     JobNotFoundError,
     JobService,
     LegacyAutomationMigrationRequired,
@@ -146,7 +149,7 @@ async def delete_job(
 @router.post("/{job_id}/execute")
 async def execute_job(
     job_id: str,
-    user: UserData = Depends(get_current_user),
+    user: UserData = Depends(get_current_user_with_session_witness),
     job_service: JobService = Depends(get_job_service),
 ):
     try:
@@ -155,6 +158,10 @@ async def execute_job(
         raise _migration_required(exc) from exc
     except JobNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
+    except AutomationTaskExecutionForbidden as exc:
+        raise HTTPException(status_code=403, detail="Job execution not authorized") from exc
+    except (JobBusyError, JobClaimLost) as exc:
+        raise HTTPException(status_code=409, detail="Job has an active or unreconciled execution") from exc
     except JobExecutionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
