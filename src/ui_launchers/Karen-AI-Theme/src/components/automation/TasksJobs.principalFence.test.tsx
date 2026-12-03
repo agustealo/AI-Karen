@@ -124,10 +124,10 @@ describe("KARI OS task and job principal isolation", () => {
     });
     render(<TasksPage />);
     fireEvent.click(await screen.findByRole("button", { name: "Run task Task A" }));
-    const retry = await screen.findByRole("button", { name: "Retry same execution request" });
-    await waitFor(() => expect((retry as HTMLButtonElement).disabled).toBe(false));
+    const retryName = "Retry same execution request";
+    await waitFor(() => expect((screen.getByRole("button", { name: retryName }) as HTMLButtonElement).disabled).toBe(false));
     const original = mocks.post.mock.calls[0][1];
-    fireEvent.click(retry);
+    fireEvent.click(screen.getByRole("button", { name: retryName }));
     await screen.findByText(/original execution request is already consumed/);
     expect(mocks.post).toHaveBeenCalledTimes(2);
     expect(mocks.post.mock.calls[1][1]).toEqual(original);
