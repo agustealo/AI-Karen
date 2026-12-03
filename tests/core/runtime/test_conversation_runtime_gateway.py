@@ -383,6 +383,36 @@ async def test_history_load_returns_previous_completed_turn_for_next_request() -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retry_latest", [False, True])
+async def test_history_load_reads_recent_window_in_chronological_order(
+    retry_latest: bool,
+) -> None:
+    repository = _Repository()
+    gateway = ConversationRuntimeGateway(repository=repository)
+
+    for index in range(8):
+        result = await gateway.persist_completed_turn(
+            _context(request_id=f"window-{index}"),
+            user_text=f"Request {index}",
+            assistant_text=f"Reply {index}",
+        )
+        assert result.status == "persisted"
+
+    history = await gateway.load_history(
+        _context(request_id="window-7" if retry_latest else "window-next"),
+        limit=12,
+    )
+
+    assert history.status == "loaded"
+    expected_indices = range(2, 7 if retry_latest else 8)
+    assert [(message.role, message.content) for message in history.messages] == [
+        item
+        for index in expected_indices
+        for item in (("user", f"Request {index}"), ("assistant", f"Reply {index}"))
+    ]
+
+
+@pytest.mark.asyncio
 async def test_history_load_filters_rows_from_same_request_identity() -> None:
     repository = _Repository()
     gateway = ConversationRuntimeGateway(repository=repository)

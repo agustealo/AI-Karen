@@ -782,6 +782,7 @@ class ConversationRuntimeGateway:
         """Load authorized durable transcript rows for prompt continuity.
 
         Reads never create conversations and never invoke semantic-memory logic.
+        Read the newest bounded page and restore canonical chronological order.
         Rows produced by the same request identity are excluded so a reconnect or
         exact retry cannot feed its already-persisted turn back into itself.
         """
@@ -830,6 +831,7 @@ class ConversationRuntimeGateway:
                 context.tenant_id,
                 limit=requested_limit,
                 offset=0,
+                newest_first=True,
             )
             if not result.success:
                 return TranscriptHistoryResult(
@@ -840,7 +842,7 @@ class ConversationRuntimeGateway:
 
             # Don't exclude a prior same-request row until AFTER checking
             # the scope. A private persona may claim only a truly empty shell.
-            all_messages = tuple(result.data or [])
+            all_messages = tuple(reversed(result.data or []))
             if stored_scope_id is None and persona_scope_id and all_messages:
                 raise PermissionError("conversation_persona_scope_mismatch")
             messages = tuple(
