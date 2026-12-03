@@ -239,8 +239,13 @@ async def _cron_executor_loop() -> None:
                 # Unknown or failed admission is not a terminal receipt.
                 # Preserve the occurrence for lease-expiry recovery.
                 continue
-            if job["action"] != "enqueue":
-                if receipt not in {"ReviewRequired", "Success", "Rejected", "Failed"}:
+            if job["action"] == "enqueue":
+                if not isinstance(receipt, str) or not receipt:
+                    continue
+            else:
+                if not isinstance(receipt, str) or receipt not in {
+                    "ReviewRequired", "Success", "Rejected", "Failed",
+                }:
                     continue
                 if receipt in {"Failed", "Rejected"}:
                     error = f"scheduled_target_{receipt.lower()}"

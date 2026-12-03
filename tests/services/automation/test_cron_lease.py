@@ -195,7 +195,7 @@ async def test_claimed_cron_enqueue_returns_only_provider_receipt(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [
     "cancelled", "failure", "success", "enqueue_failure", "terminal_failure",
-    "terminal_rejection", "unproven_result",
+    "terminal_rejection", "unproven_result", "missing_enqueue_receipt",
 ])
 async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, outcome):
     """Cancellation leaves a fenced due claim for lease-expiry recovery."""
@@ -204,7 +204,7 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
     from ai_karen_engine.api_routes.automation import cron
 
     due = {
-        **_claimed_task(action="enqueue" if outcome == "enqueue_failure" else "execute"),
+        **_claimed_task(action="enqueue" if outcome in {"enqueue_failure", "missing_enqueue_receipt"} else "execute"),
         "schedule": "0 7 * * *",
         "timezone_id": "America/Detroit",
     }
@@ -241,6 +241,7 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
             "terminal_failure": "Failed",
             "terminal_rejection": "Rejected",
             "unproven_result": "Running",
+            "missing_enqueue_receipt": None,
         }[outcome]
 
     def resolve_next(schedule, *, now, timezone_id):
@@ -265,7 +266,7 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
         # The existing lease expires; the original due timestamp stays due.
         assert calls == ["claim", "dispatch"]
         assert completions == []
-    elif outcome in {"enqueue_failure", "failure", "unproven_result"}:
+    elif outcome in {"enqueue_failure", "failure", "unproven_result", "missing_enqueue_receipt"}:
         assert calls == ["claim", "dispatch", "claim"]
         assert completions == []
     else:

@@ -1644,7 +1644,7 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
         await connection.close()
 
 
-async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fence():
+async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fence(monkeypatch):
     """Use actual migration 82; no inferred ownership of an old partial chain."""
     import asyncpg
 
@@ -1903,7 +1903,61 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
                 )
 
         assert await job_terminal() is None
-        assert await finish(str(attempt), status="Failed")
+        from ai_karen_engine.services.automation import execution
+
+        async def replay(**kwargs):
+            # Use real admission and the persisted request conflict; isolate
+            # account revalidation and the runtime which must never re-enter.
+            return await scheduled_claim(execution.scheduled_source_authorizer(
+                kwargs["source_claim"], user=kwargs["user"], job_type=kwargs["job_type"],
+                target_id=kwargs["target_id"], occurrence_key=kwargs["occurrence_key"],
+            ))
+
+        async def recover(token=source_token):
+            return await execution.execute_automation_target(
+                job_type="Sequence", target_id=job_id, user=principal,
+                source_id=item_id, occurrence_key=occurrence,
+                source_claim=ScheduledSourceClaim("queue", item_id, str(token)),
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(execution, "_execute_automation_target", replay)
+            patch.setattr(execution, "owned_execution_authorizer",
+                          lambda user, *, context: _fixture_authorize_claim)
+            patch.setattr(execution, "get_automation_repository", lambda: repo)
+            with pytest.raises(TaskExecutionRequestConflict):
+                await recover()  # consumed but still running
+            assert await finish(str(attempt), status="Failed")
+            recovered = await recover()
+            assert recovered == {
+                "target_type": "Job", "target_id": job_id, "execution_id": str(attempt),
+                "status": "Failed", "recovered_terminal": True,
+                "independently_verified": False,
+            }
+            with pytest.raises(ScheduledSourceClaimLost):
+                await recover(uuid.uuid4())
+            original = repo.read_scheduled_terminal_status
+
+            async def expire_after_read(session, **kwargs):
+                status = await original(session, **kwargs)
+                assert status == "Failed"
+                await session.execute(text("SELECT set_config('app.automation_worker', '1', true)"))
+                await session.execute(text("""
+                    UPDATE public.automation_queue_items
+                    SET claim_expires_at=clock_timestamp()-interval '1 second'
+                    WHERE item_id=:item_id
+                """), {"item_id": item_id})
+                await session.execute(text("SELECT set_config('app.automation_worker', '0', true)"))
+                return status
+
+            patch.setattr(repo, "read_scheduled_terminal_status", expire_after_read)
+            with pytest.raises(ScheduledSourceClaimLost):
+                await recover()
+            # The injected expiry rolled back; the real terminal evidence and
+            # consumed request are unchanged, so the owned retry can recover.
+            patch.setattr(repo, "read_scheduled_terminal_status", original)
+            assert await recover() == recovered
+
         assert await job_terminal() == "Failed"
         assert await job_terminal(actor=other) is None
         assert await job_terminal(execution_id=str(uuid.uuid4())) is None
