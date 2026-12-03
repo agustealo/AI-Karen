@@ -667,12 +667,17 @@ class BeliefEngine:
                             neg[s].add(p)
                             changed = True
 
+        # Self-disjointness in the existing closure proves a class empty.
+        # Absence of known members does not. Subclasses of empty classes
+        # already inherit self-disjointness through exclusion propagation.
+        empty = {p for p, excluded in disjoint.items() if p in excluded}
+
         # A named member cannot simultaneously belong and not belong to a
         # class in this formal fragment. Universal rules alone may still be
         # consistent with empty classes. Do not select a side or fall back to
         # the provider when the admitted premise set itself is inconsistent.
         inconsistent_premises = any(
-            memberships & neg.get(subject, set())
+            memberships & (neg.get(subject, set()) | empty)
             for subject, memberships in pos.items()
         )
 
@@ -682,20 +687,20 @@ class BeliefEngine:
         for kind, left, right in cand_clauses:
             if kind == "is":
                 entailed = right in pos.get(left, set())
-                refuted = right in neg.get(left, set())
+                refuted = right in empty or right in neg.get(left, set())
             elif kind == "is_not":
-                entailed = right in neg.get(left, set())
+                entailed = right in empty or right in neg.get(left, set())
                 refuted = right in pos.get(left, set())
             elif kind == "all":
-                entailed = left == right or right in subset.get(left, set())
+                entailed = left in empty or left == right or right in subset.get(left, set())
                 # Disjointness alone does not establish that the subject class
                 # has members. Refute a universal only with a counterexample.
                 refuted = any(
-                    left in pos.get(s, set()) and right in neg.get(s, set())
+                    left in pos.get(s, set()) and (right in empty or right in neg.get(s, set()))
                     for s in pos
                 )
             else:  # "no"
-                entailed = right in disjoint.get(left, set())
+                entailed = left in empty or right in empty or right in disjoint.get(left, set())
                 # A subset relation can hold for an empty class. A shared
                 # member, not the relation itself, refutes disjointness.
                 refuted = any(

@@ -655,6 +655,75 @@ class TestCategoricalEntailmentReconciliation:
         assert result.verdict is BeliefVerdict.ACTIVE
         assert "inconsistent_premises" not in result.reason_codes
 
+    @pytest.mark.parametrize("premises,candidate,expected", [
+        (("No A is A.",), "X is A.", BeliefVerdict.CONFLICTING),
+        (("No A is A.",), "X is not A.", BeliefVerdict.ACTIVE),
+        (("No A is A.",), "All A are Z.", BeliefVerdict.ACTIVE),
+        (("No A is A.",), "No Z is A.", BeliefVerdict.ACTIVE),
+        (("No A is A.",), "All Z are A.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+        (("All A are B. No A is B.",), "X is not A.", BeliefVerdict.ACTIVE),
+        (("All A are B. No A is B.",), "X is not B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+        (("All C are A. All A are B. No B is B.",), "X is C.", BeliefVerdict.CONFLICTING),
+        (("No A is A. X is B.",), "All B are A.", BeliefVerdict.CONFLICTING),
+        (("All A are B.",), "X is not A.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+        (("No A is B.",), "X is not A.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+        (("No A is A. X is A.",), "X is not A.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+    ])
+    def test_proven_empty_class_is_not_unknown_membership(self, premises, candidate, expected):
+        result = BeliefEngine().assess_categorical_entailment(premises, candidate)
+        assert result is not None and result.verdict is expected
+
+    def test_categorical_two_class_fragment_against_independent_finite_model_oracle(self):
+        from itertools import combinations, product
+
+        classes = ("A", "B")
+        # One named individual and one arbitrary witness suffice for a
+        # single query in this unary universal/membership fragment. Neither
+        # predicate is assumed inhabited; no relation to the actual world.
+        assignments = [
+            (frozenset(c for c, bit in zip(classes, bits[:2]) if bit),
+             frozenset(c for c, bit in zip(classes, bits[2:]) if bit))
+            for bits in product((False, True), repeat=4)
+        ]
+        clauses = [
+            *(("all", a, b) for a, b in product(classes, repeat=2)),
+            *(("no", a, b) for a, b in product(classes, repeat=2)),
+            *(("is", "X", b) for b in classes),
+            *(("is_not", "X", b) for b in classes),
+        ]
+
+        def render(clause):
+            kind, a, b = clause
+            return {
+                "all": f"All {a} are {b}.", "no": f"No {a} is {b}.",
+                "is": f"{a} is {b}.", "is_not": f"{a} is not {b}.",
+            }[kind]
+
+        def holds(clause, model):
+            kind, a, b = clause
+            if kind == "all":
+                return all(a not in member or b in member for member in model)
+            if kind == "no":
+                return all(not (a in member and b in member) for member in model)
+            return (b in model[0]) == (kind == "is")
+
+        engine = BeliefEngine()
+        for size in (1, 2, 3):
+            for assumptions in combinations(clauses, size):
+                models = [m for m in assignments if all(holds(p, m) for p in assumptions)]
+                premises = tuple(render(p) for p in assumptions)
+                for query in clauses:
+                    truth = {holds(query, m) for m in models}
+                    expected = (
+                        BeliefVerdict.ACTIVE if truth == {True}
+                        else BeliefVerdict.CONFLICTING if truth == {False}
+                        else BeliefVerdict.INSUFFICIENT_EVIDENCE
+                    )
+                    result = engine.assess_categorical_entailment(premises, render(query))
+                    assert result is not None and result.verdict is expected, (premises, query)
+                    if not models:
+                        assert "inconsistent_premises" in result.reason_codes
+
     def test_non_supporting_qualifying_evidence_returns_insufficient_evidence(self):
         engine = BeliefEngine()
         claim = make_claim(
