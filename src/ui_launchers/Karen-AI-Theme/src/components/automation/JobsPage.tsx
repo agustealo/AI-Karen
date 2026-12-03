@@ -61,7 +61,7 @@ export default function SequencesPage() {
   principalRef.current = principal;
   const executionRequests = React.useRef(new Set<string>());
   const [pendingRuns, setPendingRuns] = React.useState<ReadonlySet<string>>(new Set());
-  const [runNotice, setRunNotice] = React.useState<{ principal: string; revision: number; message: string } | null>(null);
+  const [runNotice, setRunNotice] = React.useState<{ principal: string; revision: number; jobId: string; message: string; retryKey?: string } | null>(null);
   const runKey = (id: string) => JSON.stringify([principal, id]);
   const jobsRevision = React.useRef(0);
   const tasksRevision = React.useRef(0);
@@ -198,7 +198,7 @@ export default function SequencesPage() {
     }
   };
 
-  const handleExecuteJob = async (id: string) => {
+  const handleExecuteJob = async (id: string, retryKey?: string) => {
     if (!principal || !verifiedJobs) {
       setErrorMsg("Sign in to manage jobs.");
       return;
@@ -213,16 +213,27 @@ export default function SequencesPage() {
     executionRequests.current.add(key);
     setPendingRuns(new Set(executionRequests.current));
     setRunNotice(null);
+    let idempotencyKey = retryKey;
     try {
+      idempotencyKey ??= globalThis.crypto.randomUUID();
       const { apiClient } = await import('@/lib/api');
       if (!current()) return;
-      await apiClient.post(`/api/automation/jobs/${encodeURIComponent(id)}/execute`, {}, {}, scope);
+      await apiClient.post(`/api/automation/jobs/${encodeURIComponent(id)}/execute`,
+        { idempotency_key: idempotencyKey }, {}, scope);
       if (!current()) return;
       await fetchJobs(scope);
-    } catch {
+    } catch (error: unknown) {
       if (!current()) return;
-      setRunNotice({ principal: actionPrincipal, revision: scope.revision,
-        message: "Job execution outcome is unverified. Check the saved job status before requesting another execution." });
+      const response = error as { status?: number; details?: { detail?: { code?: string } } } | null;
+      const consumed = response?.status === 409 &&
+        response.details?.detail?.code === "execution_request_consumed";
+      setRunNotice({ principal: actionPrincipal, revision: scope.revision, jobId: id,
+        retryKey: consumed ? undefined : idempotencyKey,
+        message: consumed
+          ? "The original job request is already consumed. No additional execution was started."
+          : idempotencyKey
+            ? "Job execution outcome is unverified. Check the saved job status or retry the same request."
+            : "A secure execution request identity could not be created. No execution request was sent." });
       await fetchJobs(scope);
     } finally {
       executionRequests.current.delete(key);
@@ -484,7 +495,21 @@ export default function SequencesPage() {
             Job definitions and recorded outcomes are stored by the backend. Execution uses Karen's canonical runtime. An interrupted job may require reconciliation; restart does not establish that its steps completed.
             {runNotice?.principal === principal && user?.tenant_id && user.user_id &&
               isCurrentApiPrincipalScope({ tenant_id: user.tenant_id, user_id: user.user_id, revision: runNotice.revision }) && (
-                <span role="alert" className="block mt-2">{runNotice.message}</span>
+                <div className="mt-2 space-y-2">
+                  <p role="alert">{runNotice.message}</p>
+                  {runNotice.retryKey && verifiedJobs &&
+                    jobs.some(job => job.id === runNotice.jobId && job.status !== "Running") && (
+                      <Button variant="outline" size="sm"
+                        disabled={pendingRuns.has(runKey(runNotice.jobId))}
+                        onClick={() => {
+                          if (isCurrentApiPrincipalScope({ tenant_id: user.tenant_id, user_id: user.user_id, revision: runNotice.revision })) {
+                            void handleExecuteJob(runNotice.jobId, runNotice.retryKey);
+                          }
+                        }}>
+                        Retry same job request
+                      </Button>
+                    )}
+                </div>
             )}
           </AlertDescription>
         </Alert>

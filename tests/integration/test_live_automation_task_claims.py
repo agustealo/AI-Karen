@@ -63,6 +63,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         SELECT to_regclass('public.tenants') IS NOT NULL
             OR to_regclass('public.auth_users') IS NOT NULL
             OR to_regclass('public.automation_task_execution_requests') IS NOT NULL
+            OR to_regclass('public.automation_execution_requests') IS NOT NULL
     """)
     if exists or existing_outcomes or existing_parents:
         await connection.close()
@@ -77,6 +78,20 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         await connection.execute((root / "supabase/migrations/"
             "20261203010000_81_automation_task_execution_requests.sql").read_text(encoding="utf-8"))
         created_tables.append("automation_task_execution_requests")
+        migrated_key, migrated_attempt = uuid.uuid4(), uuid.uuid4()
+        await connection.execute("""
+            INSERT INTO public.automation_task_execution_requests
+            (tenant_id, created_by, idempotency_key, task_id, execution_id)
+            VALUES ($1, $2, $3, 'pre-upgrade-task', $4)
+        """, tenant, user, migrated_key, migrated_attempt)
+        await connection.execute((root / "supabase/migrations/"
+            "20261203030000_83_automation_shared_execution_requests.sql").read_text(encoding="utf-8"))
+        created_tables[-1] = "automation_execution_requests"
+        migrated = await connection.fetchrow("""
+            SELECT target_type, target_id, execution_id
+            FROM public.automation_execution_requests WHERE idempotency_key=$1
+        """, migrated_key)
+        assert tuple(migrated) == ("Task", "pre-upgrade-task", migrated_attempt)
         await connection.execute(
             """
             CREATE TABLE public.automation_tasks (
@@ -691,7 +706,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         with pytest.raises(Exception):
             await claim_manual(manual_task, fresh_key, fresh_token)
         assert await connection.fetchval(
-            "SELECT count(*) FROM public.automation_task_execution_requests WHERE idempotency_key=$1",
+            "SELECT count(*) FROM public.automation_execution_requests WHERE idempotency_key=$1",
             fresh_key,
         ) == 0
         assert (await repo.get_task(manual_task, str(tenant), created_by=str(user)))["runCount"] == 1
@@ -702,7 +717,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         )
         assert await repo.delete_task(manual_task, str(tenant), created_by=str(user))
         assert await connection.fetchval(
-            "SELECT count(*) FROM public.automation_task_execution_requests WHERE task_id=$1",
+            "SELECT count(*) FROM public.automation_execution_requests WHERE target_id=$1",
             manual_task,
         ) == 2
         # Even a recreated task ID cannot inherit a previously consumed request.
@@ -749,7 +764,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
             f"GRANT USAGE ON SCHEMA public TO {receipt_role}"
         )
         await connection.execute(
-            f"GRANT SELECT, INSERT, UPDATE, DELETE ON public.automation_task_execution_requests TO {receipt_role}"
+            f"GRANT SELECT, INSERT, UPDATE, DELETE ON public.automation_execution_requests TO {receipt_role}"
         )
         async with connection.transaction():
             await connection.execute(f"SET LOCAL ROLE {receipt_role}")
@@ -760,7 +775,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
                 ("", "", 0),
                 (str(tenant), str(uuid.uuid4()), 0),
                 (str(foreign_tenant), str(user), 0),
-                (str(tenant), str(user), 4),
+                (str(tenant), str(user), 5),
             ):
                 await connection.execute(
                     "SELECT set_config('app.current_tenant_id', $1, true), "
@@ -768,23 +783,23 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
                     scope_tenant, scope_user,
                 )
                 assert await connection.fetchval(
-                    "SELECT count(*) FROM public.automation_task_execution_requests"
+                    "SELECT count(*) FROM public.automation_execution_requests"
                 ) == count
             assert await connection.execute(
-                "UPDATE public.automation_task_execution_requests SET task_id='forged'"
+                "UPDATE public.automation_execution_requests SET target_id='forged'"
             ) == "UPDATE 0"
             assert await connection.execute(
-                "DELETE FROM public.automation_task_execution_requests"
+                "DELETE FROM public.automation_execution_requests"
             ) == "DELETE 0"
             with pytest.raises(asyncpg.InsufficientPrivilegeError):
                 async with connection.transaction():
                     await connection.execute("""
-                        INSERT INTO public.automation_task_execution_requests
-                        (tenant_id, created_by, idempotency_key, task_id, execution_id)
-                        VALUES ($1, $2, $3, $4, $5)
+                        INSERT INTO public.automation_execution_requests
+                        (tenant_id, created_by, idempotency_key, target_type, target_id, execution_id)
+                        VALUES ($1, $2, $3, 'Task', $4, $5)
                     """, foreign_tenant, user, uuid.uuid4(), manual_task, uuid.uuid4())
         await connection.execute("DELETE FROM public.auth_users WHERE user_id=$1", user)
-        assert await connection.fetchval("SELECT count(*) FROM public.automation_task_execution_requests") == 0
+        assert await connection.fetchval("SELECT count(*) FROM public.automation_execution_requests") == 0
     finally:
         try:
             for table in reversed(created_tables):
@@ -1484,9 +1499,27 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
     tenant, owner, other = (uuid.uuid4() for _ in range(3))
     job_id = f"job-proof-{uuid.uuid4().hex}"
     created = False
+    receipt_tables = []
     try:
-        if await connection.fetchval("SELECT to_regclass('public.automation_jobs') IS NOT NULL"):
+        if await connection.fetchval("""
+            SELECT to_regclass('public.automation_jobs') IS NOT NULL
+                OR to_regclass('public.tenants') IS NOT NULL
+                OR to_regclass('public.auth_users') IS NOT NULL
+                OR to_regclass('public.automation_task_execution_requests') IS NOT NULL
+                OR to_regclass('public.automation_execution_requests') IS NOT NULL
+        """):
             pytest.skip("Refusing destructive DDL on existing job schema")
+        await connection.execute("CREATE TABLE public.tenants (id uuid PRIMARY KEY)")
+        receipt_tables.append("tenants")
+        await connection.execute("CREATE TABLE public.auth_users (user_id uuid PRIMARY KEY)")
+        receipt_tables.append("auth_users")
+        await connection.execute("INSERT INTO public.tenants VALUES ($1)", tenant)
+        await connection.execute("INSERT INTO public.auth_users VALUES ($1), ($2)", owner, other)
+        migrations = Path(__file__).resolve().parents[2] / "supabase/migrations"
+        await connection.execute((migrations / "20261203010000_81_automation_task_execution_requests.sql").read_text(encoding="utf-8"))
+        receipt_tables.append("automation_task_execution_requests")
+        await connection.execute((migrations / "20261203030000_83_automation_shared_execution_requests.sql").read_text(encoding="utf-8"))
+        receipt_tables[-1] = "automation_execution_requests"
         await connection.execute("""
             CREATE TABLE public.automation_jobs (
                 job_id text PRIMARY KEY, tenant_id uuid NOT NULL, created_by uuid NOT NULL,
@@ -1511,10 +1544,10 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
             assert session.in_transaction()
             raise PermissionError("revoked")
 
-        async def claim(token, *, authorizer=_fixture_authorize_claim, actor=owner):
+        async def claim(token, *, authorizer=_fixture_authorize_claim, actor=owner, key=None):
             return await repo.mark_job_running(
                 job_id, str(tenant), created_by=str(actor), claim_token=token,
-                lease_seconds=60, authorize_claim=authorizer,
+                lease_seconds=60, authorize_claim=authorizer, idempotency_key=key or uuid.uuid4(),
             )
 
         async def finish(token, status="Success", authorizer=_fixture_authorize_claim):
@@ -1529,9 +1562,13 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Pending"
         assert await claim(str(uuid.uuid4()), actor=other) is None
         tokens = [str(uuid.uuid4()), str(uuid.uuid4())]
-        accepted = await asyncio.gather(*(claim(token) for token in tokens))
-        assert sum(item is not None for item in accepted) == 1
-        winner, loser = (tokens if accepted[0] is not None else list(reversed(tokens)))
+        request_key = uuid.uuid4()
+        accepted = await asyncio.gather(
+            *(claim(token, key=request_key) for token in tokens), return_exceptions=True,
+        )
+        assert sum(isinstance(item, dict) for item in accepted) == 1
+        assert sum(isinstance(item, TaskExecutionRequestConflict) for item in accepted) == 1
+        winner, loser = (tokens if isinstance(accepted[0], dict) else list(reversed(tokens)))
         assert await repo.delete_job(job_id, str(tenant), created_by=str(owner)) is False
         assert await finish(loser) is None
         assert await repo.renew_job_claim(
@@ -1542,6 +1579,19 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
             await finish(winner, authorizer=denied)
         assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Running"
         assert await finish(winner, status="Failed")
+        with pytest.raises(TaskExecutionRequestConflict) as replay:
+            await claim(str(uuid.uuid4()), key=request_key)
+        assert replay.value.execution_id == winner
+        # A Task with the same ID is a different target, even if the key matches.
+        cross_key = uuid.uuid4()
+        await connection.execute("""
+            INSERT INTO public.automation_execution_requests
+            (tenant_id, created_by, idempotency_key, target_type, target_id, execution_id)
+            VALUES ($1, $2, $3, 'Task', $4, $5)
+        """, tenant, owner, cross_key, job_id, uuid.uuid4())
+        with pytest.raises(TaskExecutionRequestConflict) as cross:
+            await claim(str(uuid.uuid4()), key=cross_key)
+        assert cross.value.execution_id is None
         successor = str(uuid.uuid4())
         assert await claim(successor)
         assert await finish(winner) is None
@@ -1570,5 +1620,7 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         try:
             if created:
                 await connection.execute("DROP TABLE public.automation_jobs")
+            for table in reversed(receipt_tables):
+                await connection.execute(f"DROP TABLE public.{table}")
         finally:
             await connection.close()

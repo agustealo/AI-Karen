@@ -7,11 +7,13 @@ from datetime import datetime
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, UUID4
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
-from ai_karen_engine.services.automation.execution import AutomationTaskExecutionForbidden
+from ai_karen_engine.services.automation.execution import (
+    AutomationTaskExecutionForbidden, TaskExecutionRequestConflict,
+)
 from ai_karen_engine.services.job_service import (
     JobExecutionError,
     JobBusyError,
@@ -25,6 +27,10 @@ from ai_karen_engine.services.job_service import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/automation/jobs", tags=["automation-jobs"])
+
+
+class JobExecutionRequest(BaseModel):
+    idempotency_key: UUID4
 
 
 class JobTask(BaseModel):
@@ -149,17 +155,25 @@ async def delete_job(
 @router.post("/{job_id}/execute")
 async def execute_job(
     job_id: str,
+    execution_request: JobExecutionRequest,
     user: UserData = Depends(get_current_user_with_session_witness),
     job_service: JobService = Depends(get_job_service),
 ):
     try:
-        return await job_service.execute_job(job_id, user_context=user)
+        return await job_service.execute_job(
+            job_id, user_context=user, idempotency_key=execution_request.idempotency_key,
+        )
     except LegacyAutomationMigrationRequired as exc:
         raise _migration_required(exc) from exc
     except JobNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     except AutomationTaskExecutionForbidden as exc:
         raise HTTPException(status_code=403, detail="Job execution not authorized") from exc
+    except TaskExecutionRequestConflict as exc:
+        detail = {"code": "execution_request_consumed", "message": str(exc)}
+        if exc.execution_id is not None:
+            detail["execution_id"] = exc.execution_id
+        raise HTTPException(status_code=409, detail=detail) from exc
     except (JobBusyError, JobClaimLost) as exc:
         raise HTTPException(status_code=409, detail="Job has an active or unreconciled execution") from exc
     except JobExecutionError as exc:

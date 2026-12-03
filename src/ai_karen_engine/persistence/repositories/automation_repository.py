@@ -183,7 +183,7 @@ class TaskExecutionRequestConflict(RuntimeError):
     """A consumed request cannot admit another execution."""
 
     def __init__(self, *, execution_id: Optional[str] = None) -> None:
-        super().__init__("Task execution request already consumed or conflicts")
+        super().__init__("Execution request already consumed or conflicts")
         self.execution_id = execution_id
 
 
@@ -420,6 +420,57 @@ class SqlAutomationRepository:
             )
             return result.scalar_one_or_none() is not None
 
+    @staticmethod
+    async def _reject_consumed_execution_request(
+        session: AsyncSession, *, tenant_id: str, created_by: str,
+        idempotency_key: uuid.UUID, target_type: str, target_id: str,
+    ) -> None:
+        consumed = (await session.execute(text("""
+            SELECT target_type, target_id, execution_id
+            FROM public.automation_execution_requests
+            WHERE tenant_id = CAST(:tenant_id AS uuid)
+              AND created_by = CAST(:created_by AS uuid)
+              AND idempotency_key = CAST(:idempotency_key AS uuid)
+        """), {
+            "tenant_id": tenant_id, "created_by": created_by,
+            "idempotency_key": str(idempotency_key),
+        })).mappings().one_or_none()
+        if consumed is not None:
+            raise TaskExecutionRequestConflict(
+                execution_id=str(consumed["execution_id"])
+                if (consumed["target_type"], consumed["target_id"]) == (target_type, target_id)
+                else None,
+            )
+
+    async def _consume_execution_request(
+        self, session: AsyncSession, *, tenant_id: str, created_by: str,
+        idempotency_key: uuid.UUID, target_type: str, target_id: str,
+        execution_id: str,
+    ) -> None:
+        accepted = await session.execute(text("""
+            INSERT INTO public.automation_execution_requests (
+                tenant_id, created_by, idempotency_key, target_type, target_id, execution_id
+            ) VALUES (
+                CAST(:tenant_id AS uuid), CAST(:created_by AS uuid),
+                CAST(:idempotency_key AS uuid), :target_type, :target_id,
+                CAST(:execution_id AS uuid)
+            )
+            ON CONFLICT (tenant_id, created_by, idempotency_key)
+            DO NOTHING RETURNING execution_id
+        """), {
+            "tenant_id": tenant_id, "created_by": created_by,
+            "idempotency_key": str(idempotency_key), "target_type": target_type,
+            "target_id": target_id, "execution_id": execution_id,
+        })
+        if accepted.scalar_one_or_none() is None:
+            # A racing request may have won after the earlier lookup.
+            # Raising rolls back the target claim and its start evidence.
+            await self._reject_consumed_execution_request(
+                session, tenant_id=tenant_id, created_by=created_by,
+                idempotency_key=idempotency_key, target_type=target_type, target_id=target_id,
+            )
+            raise TaskExecutionRequestConflict()
+
     async def mark_task_running(
         self,
         task_id: str,
@@ -454,27 +505,11 @@ class SqlAutomationRepository:
             # Lock fresh account authority before the task row and hold it
             # through the execution-start receipt and transaction commit.
             await authorize_claim(session)
-            key_params = {
-                "tenant_id": tenant_id, "created_by": created_by,
-                "idempotency_key": str(idempotency_key),
-            }
-
-            async def reject_consumed_request() -> None:
-                consumed = (await session.execute(text("""
-                    SELECT task_id, execution_id
-                    FROM public.automation_task_execution_requests
-                    WHERE tenant_id = CAST(:tenant_id AS uuid)
-                      AND created_by = CAST(:created_by AS uuid)
-                      AND idempotency_key = CAST(:idempotency_key AS uuid)
-                """), key_params)).mappings().one_or_none()
-                if consumed is not None:
-                    raise TaskExecutionRequestConflict(
-                        execution_id=str(consumed["execution_id"])
-                        if consumed["task_id"] == task_id else None,
-                    )
-
             if idempotency_key is not None:
-                await reject_consumed_request()
+                await self._reject_consumed_execution_request(
+                    session, tenant_id=tenant_id, created_by=created_by,
+                    idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
+                )
             result = await session.execute(
                 text(
                     """
@@ -516,25 +551,17 @@ class SqlAutomationRepository:
             row = result.mappings().one_or_none()
             if row is None:
                 if idempotency_key is not None:
-                    await reject_consumed_request()
-                return None
-
-            if idempotency_key is not None:
-                accepted = await session.execute(text("""
-                    INSERT INTO public.automation_task_execution_requests (
-                        tenant_id, created_by, idempotency_key, task_id, execution_id
-                    ) VALUES (
-                        CAST(:tenant_id AS uuid), CAST(:created_by AS uuid),
-                        CAST(:idempotency_key AS uuid), :task_id, CAST(:execution_id AS uuid)
+                    await self._reject_consumed_execution_request(
+                        session, tenant_id=tenant_id, created_by=created_by,
+                        idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
                     )
-                    ON CONFLICT (tenant_id, created_by, idempotency_key)
-                    DO NOTHING RETURNING execution_id
-                """), {**key_params, "task_id": task_id, "execution_id": token})
-                if accepted.scalar_one_or_none() is None:
-                    # A competing transaction may have consumed this key
-                    # after the read. Raising rolls back this task claim.
-                    await reject_consumed_request()
-                    raise TaskExecutionRequestConflict()
+                return None
+            if idempotency_key is not None:
+                await self._consume_execution_request(
+                    session, tenant_id=tenant_id, created_by=created_by,
+                    idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
+                    execution_id=token,
+                )
 
             # The accepted, fenced PostgreSQL claim is the only authority for
             # a task execution START. Record one append-only receipt in the
@@ -927,8 +954,9 @@ class SqlAutomationRepository:
         self, job_id: str, tenant_id: str, *, created_by: str,
         claim_token: str, lease_seconds: int,
         authorize_claim: Callable[[AsyncSession], Awaitable[None]],
+        idempotency_key: uuid.UUID,
     ) -> Optional[Dict[str, Any]]:
-        """Acquire an exclusive, freshly authorized job claim.
+        """Acquire an exclusive, freshly authorized job claim and consume its request.
 
         Expired and legacy Running rows require explicit reconciliation: a
         partially executed chain must not restart from step zero silently.
@@ -937,9 +965,15 @@ class SqlAutomationRepository:
             raise ValueError("Job lease_seconds must be positive")
         if not callable(authorize_claim):
             raise PermissionError("job_claim_authorization_required")
+        if not isinstance(idempotency_key, uuid.UUID) or idempotency_key.version not in (4, 5):
+            raise ValueError("A UUIDv4 or UUIDv5 execution request key is required")
         token = str(uuid.UUID(claim_token))
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
             await authorize_claim(session)
+            await self._reject_consumed_execution_request(
+                session, tenant_id=tenant_id, created_by=created_by,
+                idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
+            )
             result = await session.execute(text("""
                 UPDATE public.automation_jobs
                 SET status = 'Running',
@@ -957,7 +991,18 @@ class SqlAutomationRepository:
                 "claim_token": token, "lease_seconds": lease_seconds,
             })
             row = result.mappings().one_or_none()
-            return _job_row(row) if row else None
+            if row is None:
+                await self._reject_consumed_execution_request(
+                    session, tenant_id=tenant_id, created_by=created_by,
+                    idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
+                )
+                return None
+            await self._consume_execution_request(
+                session, tenant_id=tenant_id, created_by=created_by,
+                idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
+                execution_id=token,
+            )
+            return _job_row(row)
 
     async def renew_job_claim(
         self, job_id: str, tenant_id: str, *, created_by: str,

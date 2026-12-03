@@ -205,7 +205,7 @@ async def test_job_consumer_sql_fences_authenticated_tenant_and_creator(
             assert transaction is session
         assert await repo.mark_job_running(
             "job-a", TENANT, created_by=OWNER, claim_token=str(uuid4()),
-            lease_seconds=60, authorize_claim=authorize_claim,
+            lease_seconds=60, authorize_claim=authorize_claim, idempotency_key=uuid4(),
         ) is None
     else:
         assert await repo.complete_job(
@@ -214,8 +214,11 @@ async def test_job_consumer_sql_fences_authenticated_tenant_and_creator(
         ) is None
 
     assert scopes == [(TENANT, OWNER)]
-    assert len(session.executed) == 1
-    sql, parameters = session.executed[0]
+    assert len(session.executed) == (3 if operation == "mark" else 1)
+    if operation == "mark":
+        assert "automation_execution_requests" in session.executed[0][0]
+        assert "automation_execution_requests" in session.executed[2][0]
+    sql, parameters = session.executed[1 if operation == "mark" else 0]
     assert "tenant_id = CAST(:tenant_id AS uuid)" in sql
     assert parameters["tenant_id"] == TENANT
     assert parameters["created_by"] == OWNER
@@ -305,7 +308,7 @@ async def test_job_service_and_execute_admission_reject_other_tenant_members(mon
 
     for forbidden in (other, foreign):
         with pytest.raises(JobNotFoundError, match="not found"):
-            await service.execute_job("job-a", user_context=forbidden)
+            await service.execute_job("job-a", user_context=forbidden, idempotency_key=uuid4())
 
     assert ("mark", TENANT, OTHER) not in repo.calls
     assert ("mark", FOREIGN_TENANT, OWNER) not in repo.calls

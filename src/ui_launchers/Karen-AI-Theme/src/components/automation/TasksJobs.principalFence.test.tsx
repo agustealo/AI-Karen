@@ -162,7 +162,8 @@ describe("KARI OS task and job principal isolation", () => {
     const run = await screen.findByRole("button", { name: "Run job Job A" });
     act(() => { fireEvent.click(run); fireEvent.click(run); });
     await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
-    expect(mocks.post).toHaveBeenCalledWith("/api/automation/jobs/job-a/execute", {}, {},
+    expect(mocks.post).toHaveBeenCalledWith("/api/automation/jobs/job-a/execute",
+      { idempotency_key: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i) }, {},
       { tenant_id: "tenant-A", user_id: "user-A", revision: 1 });
     expect((run as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText("Execution request in progress. Waiting for the backend response.")).toBeTruthy();

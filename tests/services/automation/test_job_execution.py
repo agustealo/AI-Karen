@@ -22,16 +22,22 @@ class Repository:
         self.steps = [{"name": "First", "agent": "assistant"},
                       {"name": "Second", "agent": "assistant"}]
         self.lose = False
+        self.consumed = {}
 
     async def get_job(self, job_id, tenant_id, *, created_by):
         return {"id": job_id}
 
     async def mark_job_running(self, job_id, tenant_id, *, created_by, claim_token,
-                               lease_seconds, authorize_claim):
+                               lease_seconds, authorize_claim, idempotency_key):
         await authorize_claim(self)
+        if idempotency_key in self.consumed:
+            raise execution.TaskExecutionRequestConflict(
+                execution_id=self.consumed[idempotency_key],
+            )
         if self.claim is not None:
             return None
         self.claim = claim_token
+        self.consumed[idempotency_key] = claim_token
         return {"id": job_id, "tasks": self.steps}
 
     async def renew_job_claim(self, job_id, tenant_id, *, created_by, claim_token,
@@ -68,7 +74,7 @@ async def test_manual_job_requires_witness(job, monkeypatch):
         pytest.fail("sessionless job reached runtime")
     monkeypatch.setattr(job_service, "execute_task_definition", forbidden)
     with pytest.raises(execution.AutomationTaskExecutionForbidden):
-        await service.execute_job("job-a", user)
+        await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
     assert repo.claim is None and repo.finished == []
 
 
@@ -95,11 +101,11 @@ async def test_job_rechecks_same_session_and_excludes_parallel_admission(job, mo
 
     monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
     monkeypatch.setattr(job_service, "execute_task_definition", runtime)
-    first = asyncio.create_task(service.execute_job("job-a", user))
+    first = asyncio.create_task(service.execute_job("job-a", user, idempotency_key=uuid.uuid4()))
     try:
         await asyncio.wait_for(entered.wait(), timeout=2)
         with pytest.raises(job_service.JobBusyError):
-            await service.execute_job("job-a", user)
+            await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
     finally:
         release.set()
         result = await first
@@ -135,7 +141,7 @@ async def test_job_stops_after_degradation_revocation_or_claim_loss(job, monkeyp
                 "revoked": execution.AutomationTaskExecutionForbidden,
                 "lost": job_service.JobClaimLost}[failure]
     with pytest.raises(expected):
-        await service.execute_job("job-a", user)
+        await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
     assert steps == ["job-a:step:0"]
     if failure == "lost":
         assert repo.finished == []
@@ -172,3 +178,23 @@ async def test_scheduled_job_uses_current_account_authority(job, monkeypatch):
     )
     assert result["status"] == "Success"
     assert seen == ["account", "account", "job-a:step:0", "account", "job-a:step:1", "account"]
+
+
+@pytest.mark.asyncio
+async def test_job_consumed_key_cannot_restart_completed_chain(job, monkeypatch):
+    service, repo, user = job
+    seen = []
+    key = uuid.uuid4()
+    async def authorize(context, *, db_session):
+        assert context.authenticated_user is user
+    async def runtime(task, *, user, request_id, correlation_id):
+        seen.append(task["id"])
+        return ChatExecutionResult(answer="done", status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id))
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    await service.execute_job("job-a", user, idempotency_key=key)
+    with pytest.raises(execution.TaskExecutionRequestConflict) as conflict:
+        await service.execute_job("job-a", user, idempotency_key=key)
+    assert conflict.value.execution_id == repo.consumed[key]
+    assert len(seen) == 2 and len(repo.finished) == 1
