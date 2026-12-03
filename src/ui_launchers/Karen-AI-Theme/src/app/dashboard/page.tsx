@@ -138,9 +138,12 @@ const BACKOFF_MAX_MS = 30000;
 
 function DashboardWorkspace() {
   const { isAdmin } = useAuth();
+  const canAdmin = isAdmin();
   const { createNewSession } = useSession();
   const [activeMainView, setActiveMainView] = useState<ActiveView>("chat");
-  const [settingsInitialSection, setSettingsInitialSection] = useState<'behavior' | 'model' | 'voice'>('behavior');
+  const [settingsInitialSection, setSettingsInitialSection] = useState<
+    'behavior' | 'model' | 'voice' | 'channels' | 'telegram-bot' | 'whatsapp-cloud'
+  >('behavior');
   const [automationRefreshVersion, setAutomationRefreshVersion] = useState(0);
   // A fixed, host-owned deep link from the Plugin Store opens the same
   // settings panel as Plugins & Tools. No execution or provider decisions
@@ -318,7 +321,12 @@ function DashboardWorkspace() {
   const staticViewMap = useMemo<Record<string, React.ReactNode>>(
     () => ({
 
-      settings: <SettingsDialogComponent initialSection={settingsInitialSection} />,
+      settings: (
+        <SettingsDialogComponent
+          initialSection={settingsInitialSection}
+          adminMode={canAdmin}
+        />
+      ),
       cardStudio: <CardStudioWorkspace />,
       personaStudio: (
         <section data-testid="persona-studio-workspace" className="mx-auto w-full max-w-5xl space-y-5 overflow-y-auto p-4 md:p-7">
@@ -334,10 +342,25 @@ function DashboardWorkspace() {
           <PersonaSettings />
         </section>
       ),
-      pluginOverview: <PluginOverviewPage onOpenVoiceStudio={() => {
-        setSettingsInitialSection('voice');
-        setActiveMainView('settings');
-      }} onOpenPocketTts={() => setActiveMainView("pocketTts")} />,
+      pluginOverview: (
+        <PluginOverviewPage
+          onOpenVoiceStudio={() => {
+            setSettingsInitialSection('voice');
+            setActiveMainView('settings');
+          }}
+          onOpenPocketTts={() => setActiveMainView("pocketTts")}
+          onOpenChannels={(pluginId) => {
+            if (pluginId === 'telegram-bot') {
+              setSettingsInitialSection(canAdmin ? 'telegram-bot' : 'channels');
+            } else if (pluginId === 'whatsapp-cloud') {
+              setSettingsInitialSection(canAdmin ? 'whatsapp-cloud' : 'channels');
+            } else {
+              setSettingsInitialSection('channels');
+            }
+            setActiveMainView('settings');
+          }}
+        />
+      ),
       pocketTts: <PocketTTSWorkspace
         onOpenVoiceStudio={() => {
           setSettingsInitialSection("voice");
@@ -358,7 +381,7 @@ function DashboardWorkspace() {
       account: <AccountPage />,
       growth: <GrowthPage />,
     }),
-    [settingsInitialSection, automationRefreshVersion],
+    [settingsInitialSection, automationRefreshVersion, canAdmin],
   );
 
   const currentViewContent = useMemo(() => {

@@ -134,6 +134,7 @@ type PluginHealthCardProps = {
   rawStatus?: string;
   onOpenVoiceStudio?: () => void;
   onOpenPocketTts?: () => void;
+  onOpenChannels?: (pluginId: string) => void;
 };
 
 type OperationOverrideState = {
@@ -557,6 +558,7 @@ function PluginHealthCard({
   rawStatus,
   onOpenVoiceStudio,
   onOpenPocketTts,
+  onOpenChannels,
 }: PluginHealthCardProps) {
   const { refresh } = usePluginRegistry();
   const health = usePluginHealth(pluginId);
@@ -1034,6 +1036,21 @@ function PluginHealthCard({
             Open Voice Studio
           </Button>
         )}
+        {isCommunicationChannel && onOpenChannels && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => onOpenChannels(pluginId)}
+          >
+            <Settings2 className="mr-1.5 h-4 w-4" aria-hidden="true" />
+            {pluginId === 'telegram-bot'
+              ? 'Open Telegram Setup'
+              : pluginId === 'whatsapp-cloud'
+                ? 'Open WhatsApp Setup'
+                : 'Open Channel Settings'}
+          </Button>
+        )}
         {supportsVoiceOutput && showModelSetup && (
           <div className="w-full">
             <PluginRecommendedModels key={pluginId} pluginId={pluginId} />
@@ -1151,7 +1168,12 @@ function PluginHealthCard({
 export default function PluginOverviewPage({
   onOpenVoiceStudio,
   onOpenPocketTts,
-}: { onOpenVoiceStudio?: () => void; onOpenPocketTts?: () => void } = {}) {
+  onOpenChannels,
+}: {
+  onOpenVoiceStudio?: () => void;
+  onOpenPocketTts?: () => void;
+  onOpenChannels?: (pluginId: string) => void;
+} = {}) {
   const { plugins, loading, error } = usePluginRegistry();
 
   // Catalog totals are derived strictly from the same registry snapshot as
@@ -1269,6 +1291,7 @@ export default function PluginOverviewPage({
                   rawStatus={plugin.rawStatus}
                   onOpenVoiceStudio={onOpenVoiceStudio}
                   onOpenPocketTts={onOpenPocketTts}
+                  onOpenChannels={onOpenChannels}
                 />
               ))}
             </div>

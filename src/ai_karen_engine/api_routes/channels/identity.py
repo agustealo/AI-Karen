@@ -70,6 +70,121 @@ class WhatsAppLinkChallengeStatus(BaseModel):
     delivery_verified: Literal[False] = False
 
 
+def _set_no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+
+
+async def _list_self_link_connections_impl(
+    *, request: Request, response: Response, user: UserData,
+    installation_id: str, label: str, log_key: str,
+    host_method: str, inventory_model: type[WhatsAppSelfLinkConnectionInventory],
+):
+    _set_no_store(response)
+    tenant_id, user_id = _verified_actor(user)
+    host = getattr(request.app.state, "channel_host_services", None)
+    if not isinstance(host, ChannelHostServices) or host.activation is None:
+        raise HTTPException(503, f"{label} connection choices unavailable")
+    session_id = str(uuid4())
+    try:
+        plan = await host.activation.issue_action_plan(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id=installation_id, action="channel.link",
+        )
+        rows = await getattr(host, host_method)(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            authorized_plan=plan,
+        )
+        return inventory_model.model_validate({"connections": rows})
+    except PermissionError:
+        raise HTTPException(403, f"{label} connection choices denied") from None
+    except Exception as exc:
+        logger.error(log_key, extra={"error_type": type(exc).__name__})
+        raise HTTPException(503, f"{label} connection choices unavailable") from None
+
+
+async def _inspect_self_link_status_impl(
+    *, connection_id: UUID, challenge_id: UUID,
+    request: Request, response: Response, user: UserData,
+    installation_id: str, label: str, host_method: str,
+    invalid_log_key: str, unavailable_log_key: str,
+    status_model: type[WhatsAppLinkChallengeStatus],
+):
+    _set_no_store(response)
+    tenant_id, user_id = _verified_actor(user)
+    host = getattr(request.app.state, "channel_host_services", None)
+    if not isinstance(host, ChannelHostServices) or host.activation is None:
+        raise HTTPException(503, f"{label} identity linking unavailable")
+    session_id = str(uuid4())
+    try:
+        plan = await host.activation.issue_action_plan(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id=installation_id, action="channel.link",
+        )
+        status = await getattr(host, host_method)(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            connection_id=str(connection_id), challenge_id=str(challenge_id),
+            authorized_plan=plan,
+        )
+        if status is None:
+            raise HTTPException(404, f"{label} link challenge not found")
+        return status_model.model_validate({
+            "challenge_id": str(challenge_id), "status": status,
+        })
+    except HTTPException:
+        raise
+    except PermissionError:
+        raise HTTPException(403, f"{label} identity linking denied") from None
+    except ValueError as exc:
+        # With UUID route parameters already validated by FastAPI, invalid
+        # persisted status/Pydantic response data is a host inconsistency,
+        # never a malformed caller request. Do not reveal internal values.
+        logger.error(invalid_log_key, extra={"error_type": type(exc).__name__})
+        raise HTTPException(503, f"{label} link status unavailable") from None
+    except Exception as exc:
+        logger.error(unavailable_log_key, extra={"error_type": type(exc).__name__})
+        raise HTTPException(503, f"{label} link status unavailable") from None
+
+
+async def _issue_self_link_challenge_impl(
+    *, connection_id: UUID, request: Request, response: Response,
+    user: UserData, installation_id: str, label: str,
+    host_method: str, log_key: str,
+    challenge_model: type[WhatsAppSelfLinkChallenge],
+):
+    # Prevent any browser/intermediary reuse of the returned bearer proof.
+    _set_no_store(response)
+    tenant_id, user_id = _verified_actor(user)
+    host = getattr(request.app.state, "channel_host_services", None)
+    if not isinstance(host, ChannelHostServices) or host.activation is None:
+        raise HTTPException(503, f"{label} identity linking unavailable")
+    session_id = str(uuid4())
+    try:
+        plan = await host.activation.issue_action_plan(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id=installation_id, action="channel.link",
+        )
+        issued = await getattr(host, host_method)(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            connection_id=str(connection_id), authorized_plan=plan,
+        )
+        return challenge_model.model_validate({
+            "challenge_id": issued.challenge_id,
+            "command": issued.command,
+            "expires_in_seconds": issued.expires_in_seconds,
+        })
+    except PermissionError:
+        raise HTTPException(403, f"{label} identity linking denied") from None
+    except ChannelLinkConflict:
+        raise HTTPException(409, f"{label} identity linking conflict") from None
+    except ValueError:
+        raise HTTPException(422, f"Invalid {label} identity linking request") from None
+    except Exception as exc:
+        # The one-time secret is not logged, nor are upstream/provider payloads.
+        logger.error(log_key, extra={"error_type": type(exc).__name__})
+        raise HTTPException(503, f"{label} identity linking unavailable") from None
+
+
 @router.get(
     "/connections",
     response_model=WhatsAppSelfLinkConnectionInventory,
@@ -79,33 +194,13 @@ async def list_whatsapp_self_link_connections(
     user: UserData = Depends(get_current_user),
 ) -> WhatsAppSelfLinkConnectionInventory:
     """List only the current verified user's enabled tenant connection choices."""
-    response.headers["Cache-Control"] = "no-store, private"
-    response.headers["Pragma"] = "no-cache"
-    tenant_id, user_id = _verified_actor(user)
-    host = getattr(request.app.state, "channel_host_services", None)
-    if not isinstance(host, ChannelHostServices) or host.activation is None:
-        raise HTTPException(503, "WhatsApp connection choices unavailable")
-    session_id = str(uuid4())
-    try:
-        plan = await host.activation.issue_action_plan(
-            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
-            installation_id="whatsapp-cloud", action="channel.link",
-        )
-        rows = await host.list_whatsapp_self_link_connections(
-            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
-            authorized_plan=plan,
-        )
-        return WhatsAppSelfLinkConnectionInventory.model_validate({
-            "connections": rows,
-        })
-    except PermissionError:
-        raise HTTPException(403, "WhatsApp connection choices denied") from None
-    except Exception as exc:
-        logger.error(
-            "channel.identity.self_link_connections_unavailable",
-            extra={"error_type": type(exc).__name__},
-        )
-        raise HTTPException(503, "WhatsApp connection choices unavailable") from None
+    return await _list_self_link_connections_impl(
+        request=request, response=response, user=user,
+        installation_id="whatsapp-cloud", label="WhatsApp",
+        log_key="channel.identity.self_link_connections_unavailable",
+        host_method="list_whatsapp_self_link_connections",
+        inventory_model=WhatsAppSelfLinkConnectionInventory,
+    )
 
 
 @router.get(
@@ -118,47 +213,15 @@ async def inspect_whatsapp_self_link_status(
     user: UserData = Depends(get_current_user),
 ) -> WhatsAppLinkChallengeStatus:
     """Report only the caller's persisted challenge transition, not Meta status."""
-    response.headers["Cache-Control"] = "no-store, private"
-    response.headers["Pragma"] = "no-cache"
-    tenant_id, user_id = _verified_actor(user)
-    host = getattr(request.app.state, "channel_host_services", None)
-    if not isinstance(host, ChannelHostServices) or host.activation is None:
-        raise HTTPException(503, "WhatsApp identity linking unavailable")
-    session_id = str(uuid4())
-    try:
-        plan = await host.activation.issue_action_plan(
-            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
-            installation_id="whatsapp-cloud", action="channel.link",
-        )
-        status = await host.inspect_whatsapp_self_link_status(
-            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
-            connection_id=str(connection_id), challenge_id=str(challenge_id),
-            authorized_plan=plan,
-        )
-        if status is None:
-            raise HTTPException(404, "WhatsApp link challenge not found")
-        return WhatsAppLinkChallengeStatus.model_validate({
-            "challenge_id": str(challenge_id), "status": status,
-        })
-    except HTTPException:
-        raise
-    except PermissionError:
-        raise HTTPException(403, "WhatsApp identity linking denied") from None
-    except ValueError as exc:
-        # With UUID route parameters already validated by FastAPI, invalid
-        # persisted status/Pydantic response data is a host inconsistency,
-        # never a malformed caller request. Do not reveal internal values.
-        logger.error(
-            "channel.identity.challenge_status_invalid",
-            extra={"error_type": type(exc).__name__},
-        )
-        raise HTTPException(503, "WhatsApp link status unavailable") from None
-    except Exception as exc:
-        logger.error(
-            "channel.identity.challenge_status_unavailable",
-            extra={"error_type": type(exc).__name__},
-        )
-        raise HTTPException(503, "WhatsApp link status unavailable") from None
+    return await _inspect_self_link_status_impl(
+        connection_id=connection_id, challenge_id=challenge_id,
+        request=request, response=response, user=user,
+        installation_id="whatsapp-cloud", label="WhatsApp",
+        host_method="inspect_whatsapp_self_link_status",
+        invalid_log_key="channel.identity.challenge_status_invalid",
+        unavailable_log_key="channel.identity.challenge_status_unavailable",
+        status_model=WhatsAppLinkChallengeStatus,
+    )
 
 
 @router.post(
@@ -174,43 +237,119 @@ async def issue_whatsapp_self_link_challenge(
     user: UserData = Depends(get_current_user),
 ) -> WhatsAppSelfLinkChallenge:
     """Issue one digest-backed proof for the signed-in verified Karen user."""
-
-    # Prevent any browser/intermediary reuse of the returned bearer proof.
-    response.headers["Cache-Control"] = "no-store, private"
-    response.headers["Pragma"] = "no-cache"
-    tenant_id, user_id = _verified_actor(user)
-    host = getattr(request.app.state, "channel_host_services", None)
-    if not isinstance(host, ChannelHostServices) or host.activation is None:
-        raise HTTPException(503, "WhatsApp identity linking unavailable")
-
-    session_id = str(uuid4())
-    try:
-        plan = await host.activation.issue_action_plan(
-            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
-            installation_id="whatsapp-cloud", action="channel.link",
-        )
-        issued = await host.issue_whatsapp_self_link_challenge(
-            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
-            connection_id=str(connection_id), authorized_plan=plan,
-        )
-        return WhatsAppSelfLinkChallenge.model_validate({
-            "challenge_id": issued.challenge_id,
-            "command": issued.command,
-            "expires_in_seconds": issued.expires_in_seconds,
-        })
-    except PermissionError:
-        raise HTTPException(403, "WhatsApp identity linking denied") from None
-    except ChannelLinkConflict:
-        raise HTTPException(409, "WhatsApp identity linking conflict") from None
-    except ValueError:
-        raise HTTPException(422, "Invalid WhatsApp identity linking request") from None
-    except Exception as exc:
-        # The one-time secret is not logged, nor are upstream/provider payloads.
-        logger.error(
-            "channel.identity.challenge_unavailable",
-            extra={"error_type": type(exc).__name__},
-        )
-        raise HTTPException(503, "WhatsApp identity linking unavailable") from None
+    return await _issue_self_link_challenge_impl(
+        connection_id=connection_id, request=request, response=response,
+        user=user, installation_id="whatsapp-cloud", label="WhatsApp",
+        host_method="issue_whatsapp_self_link_challenge",
+        log_key="channel.identity.challenge_unavailable",
+        challenge_model=WhatsAppSelfLinkChallenge,
+    )
 
 
-__all__ = ["WhatsAppLinkChallengeStatus", "WhatsAppSelfLinkChallenge", "WhatsAppSelfLinkConnection", "WhatsAppSelfLinkConnectionInventory", "WhatsAppSelfLinkRequest", "inspect_whatsapp_self_link_status", "issue_whatsapp_self_link_challenge", "list_whatsapp_self_link_connections", "router"]
+class TelegramSelfLinkRequest(WhatsAppSelfLinkRequest):
+    """Strict self-link request for Telegram Bot transport."""
+
+
+class TelegramSelfLinkChallenge(WhatsAppSelfLinkChallenge):
+    """Single-use Telegram /link proof command; never cacheable."""
+
+
+class TelegramSelfLinkConnection(WhatsAppSelfLinkConnection):
+    """Backend-confirmed enabled Telegram connection, never live bot health."""
+
+
+class TelegramSelfLinkConnectionInventory(WhatsAppSelfLinkConnectionInventory):
+    connections: list[TelegramSelfLinkConnection] = Field(max_length=50)
+
+
+class TelegramLinkChallengeStatus(WhatsAppLinkChallengeStatus):
+    """Caller-scoped Telegram link challenge status from durable ledger."""
+
+
+telegram_router = APIRouter(
+    prefix="/api/channels/identity/telegram",
+    tags=["communication-channels"],
+)
+
+
+@telegram_router.get(
+    "/connections",
+    response_model=TelegramSelfLinkConnectionInventory,
+)
+async def list_telegram_self_link_connections(
+    request: Request, response: Response,
+    user: UserData = Depends(get_current_user),
+) -> TelegramSelfLinkConnectionInventory:
+    """List only the current verified user's enabled Telegram connection choices."""
+    return await _list_self_link_connections_impl(
+        request=request, response=response, user=user,
+        installation_id="telegram-bot", label="Telegram",
+        log_key="channel.identity.telegram_self_link_connections_unavailable",
+        host_method="list_telegram_self_link_connections",
+        inventory_model=TelegramSelfLinkConnectionInventory,
+    )
+
+
+@telegram_router.get(
+    "/connections/{connection_id}/challenges/{challenge_id}/status",
+    response_model=TelegramLinkChallengeStatus,
+)
+async def inspect_telegram_self_link_status(
+    connection_id: UUID, challenge_id: UUID,
+    request: Request, response: Response,
+    user: UserData = Depends(get_current_user),
+) -> TelegramLinkChallengeStatus:
+    """Report only the caller's persisted Telegram challenge status."""
+    return await _inspect_self_link_status_impl(
+        connection_id=connection_id, challenge_id=challenge_id,
+        request=request, response=response, user=user,
+        installation_id="telegram-bot", label="Telegram",
+        host_method="inspect_telegram_self_link_status",
+        invalid_log_key="channel.identity.telegram_challenge_status_invalid",
+        unavailable_log_key="channel.identity.telegram_challenge_status_unavailable",
+        status_model=TelegramLinkChallengeStatus,
+    )
+
+
+@telegram_router.post(
+    "/connections/{connection_id}/challenge",
+    status_code=201,
+    response_model=TelegramSelfLinkChallenge,
+)
+async def issue_telegram_self_link_challenge(
+    connection_id: UUID,
+    request: Request,
+    response: Response,
+    _payload: TelegramSelfLinkRequest | None = Body(default=None),
+    user: UserData = Depends(get_current_user),
+) -> TelegramSelfLinkChallenge:
+    """Issue one digest-backed Telegram proof for the signed-in verified user."""
+    return await _issue_self_link_challenge_impl(
+        connection_id=connection_id, request=request, response=response,
+        user=user, installation_id="telegram-bot", label="Telegram",
+        host_method="issue_telegram_self_link_challenge",
+        log_key="channel.identity.telegram_challenge_unavailable",
+        challenge_model=TelegramSelfLinkChallenge,
+    )
+
+
+__all__ = [
+    "TelegramLinkChallengeStatus",
+    "TelegramSelfLinkChallenge",
+    "TelegramSelfLinkConnection",
+    "TelegramSelfLinkConnectionInventory",
+    "TelegramSelfLinkRequest",
+    "WhatsAppLinkChallengeStatus",
+    "WhatsAppSelfLinkChallenge",
+    "WhatsAppSelfLinkConnection",
+    "WhatsAppSelfLinkConnectionInventory",
+    "WhatsAppSelfLinkRequest",
+    "inspect_telegram_self_link_status",
+    "inspect_whatsapp_self_link_status",
+    "issue_telegram_self_link_challenge",
+    "issue_whatsapp_self_link_challenge",
+    "list_telegram_self_link_connections",
+    "list_whatsapp_self_link_connections",
+    "router",
+    "telegram_router",
+]
