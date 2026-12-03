@@ -263,13 +263,44 @@ def _latency_metrics(payload: dict, model: str) -> dict:
     return result
 
 
-async def _measure_native_latency(client: httpx.AsyncClient, model: str) -> dict:
+def _representative_latency_messages() -> list[dict[str, str]]:
+    """Synthetic ordinary-chat shape; never capture a consumer prompt.
+
+    Reuse the source-owned fixed conversation contract and workflow serializer.
+    The fixture does not establish the actual authenticated wire message bytes,
+    provider tokenizer, queue residence, or runtime acceptance.
+    """
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import (
+        PromptAssembler, _EVIDENCE_FIRST_INSTRUCTION,
+    )
+
+    workflow = PromptAssembler._build_workflow_message({
+        "workflow_id": None,
+        "workflow_version": None,
+        "requires_human_gate": False,
+        "requires_resumability": False,
+    })
+    return [
+        {"role": "system", "content": _EVIDENCE_FIRST_INSTRUCTION},
+        {"role": workflow["role"], "content": workflow["content"]},
+        {"role": "user", "content": _LATENCY_PROMPT},
+    ]
+
+
+async def _measure_native_latency(
+    client: httpx.AsyncClient, model: str,
+    *, messages: list[dict[str, str]] | None = None,
+) -> dict:
     started = time.perf_counter()
     try:
         async with asyncio.timeout(_LATENCY_SECONDS):
             raw = bytearray()
             async with client.stream("POST", "/api/chat", json={
-                "model": model, "messages": [{"role": "user", "content": _LATENCY_PROMPT}],
+                "model": model,
+                "messages": (
+                    [{"role": "user", "content": _LATENCY_PROMPT}]
+                    if messages is None else messages
+                ),
                 "stream": False,
                 "options": {"temperature": 0.0, "num_predict": _LATENCY_OUTPUT_TOKENS},
             }) as response:
@@ -320,6 +351,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
         "max_output_tokens": _LATENCY_OUTPUT_TOKENS,
         "manifest_sha256": None, "revision_consistent": False,
         "cold": {"status": "not_run"}, "resident": {"status": "not_run"},
+        "representative_resident": {"status": "not_run"},
         "queue_duration_proven": False, "executed_model_revision_proven": False,
     }
     async with httpx.AsyncClient(
@@ -348,6 +380,22 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         report["resident"] = {"status": "eligible"}
                 if report["resident"]["status"] == "eligible":
                     report["resident"] = await _measure_native_latency(native, model)
+            # Compare the completed small resident request with a synthetic
+            # assembled-shape request. Never dispatch after an uncertain
+            # terminal, lost residency, or changed installed manifest.
+            if report["resident"]["status"] == "observed":
+                async with asyncio.timeout(_LATENCY_SECONDS):
+                    resident, _ = await _is_loaded(native, model)
+                    if await _latency_manifest(native, model) != before:
+                        raise LiveInferenceProofError("native_latency_revision_unverified")
+                if resident:
+                    messages = _representative_latency_messages()
+                    report["representative_resident"] = {
+                        "workload_scope": "synthetic_source_owned_prompt_shape",
+                        "messages": len(messages),
+                        "content_chars": sum(len(m["content"]) for m in messages),
+                        **await _measure_native_latency(native, model, messages=messages),
+                    }
             async with asyncio.timeout(_LATENCY_SECONDS):
                 report["revision_consistent"] = (
                     await _latency_manifest(native, model) == before

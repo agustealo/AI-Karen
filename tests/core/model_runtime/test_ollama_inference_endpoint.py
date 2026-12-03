@@ -119,12 +119,18 @@ async def test_native_latency_diagnostic_requires_explicit_opt_in(monkeypatch, t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case,expected_calls,revision_consistent", [
-    ("both_complete", 2, True),
+    ("both_complete", 3, True),
     ("cold_timeout", 1, True),
     ("cold_invalid", 1, True),
     ("resident_missing", 1, True),
     ("revision_changed", 1, False),
     ("wrong_initial_manifest", 0, False),
+    ("resident_timeout", 2, True),
+    ("resident_invalid", 2, True),
+    ("resident_lost_after_small", 2, True),
+    ("revision_changed_after_small", 2, False),
+    ("representative_timeout", 3, True),
+    ("representative_invalid", 3, True),
 ])
 async def test_native_latency_runs_only_verified_sequential_trials(
     monkeypatch, tmp_path, case, expected_calls, revision_consistent,
@@ -172,8 +178,24 @@ async def test_native_latency_runs_only_verified_sequential_trials(
             resident = case != "resident_missing"
             if case == "revision_changed":
                 revision = "d" * 64
-        else:
+        elif len(calls) == 2:
             assert resident and payload == calls[0]
+            if case == "resident_timeout":
+                raise httpx.ReadTimeout("private-error-marker")
+            if case == "resident_invalid":
+                return httpx.Response(200, json={"private": "unverified"})
+            if case == "resident_lost_after_small":
+                resident = False
+            if case == "revision_changed_after_small":
+                revision = "d" * 64
+        else:
+            assert len(calls) == 3 and resident and revision == manifest
+            assert payload["messages"] == probe._representative_latency_messages()
+            assert payload["messages"] != calls[0]["messages"]
+            if case == "representative_timeout":
+                raise httpx.ReadTimeout("private-error-marker")
+            if case == "representative_invalid":
+                return httpx.Response(200, json={"private": "unverified"})
         return httpx.Response(200, json=_native_latency_payload())
 
     original_client = httpx.AsyncClient
@@ -195,7 +217,42 @@ async def test_native_latency_runs_only_verified_sequential_trials(
     assert report["executed_model_revision_proven"] is False
     assert "private-output-marker" not in str(report)
     assert "private-error-marker" not in str(report)
-    if expected_calls == 2:
-        assert report["cold"]["status"] == report["resident"]["status"] == "observed"
+    if expected_calls >= 2:
+        assert report["cold"]["status"] == "observed"
+        assert report["resident"]["status"] == {
+            "resident_timeout": "deadline_exceeded",
+            "resident_invalid": "unavailable",
+        }.get(case, "observed")
     else:
         assert report["resident"]["status"] == "not_run"
+    if expected_calls == 3:
+        representative = report["representative_resident"]
+        assert representative["status"] == {
+            "representative_timeout": "deadline_exceeded",
+            "representative_invalid": "unavailable",
+        }.get(case, "observed")
+        assert representative["workload_scope"] == "synthetic_source_owned_prompt_shape"
+        assert representative["messages"] == 3
+        assert representative["content_chars"] == sum(
+            len(m["content"]) for m in calls[2]["messages"]
+        )
+        if case != "both_complete":
+            assert "generated_tokens" not in representative
+    else:
+        assert report["representative_resident"] == {"status": "not_run"}
+
+def test_representative_latency_shape_reuses_canonical_source_and_user_turn():
+    from scripts.ci import ollama_live_cancellation_probe as probe
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import _EVIDENCE_FIRST_INSTRUCTION
+
+    messages = probe._representative_latency_messages()
+    assert messages[0] == {"role": "system", "content": _EVIDENCE_FIRST_INSTRUCTION}
+    assert messages[1] == {
+        "role": "system",
+        "content": (
+            "Workflow Context: {'workflow_id': None, 'workflow_version': None, "
+            "'requires_human_gate': False, 'requires_resumability': False}"
+        ),
+    }
+    assert messages[2] == {"role": "user", "content": probe._LATENCY_PROMPT}
+    assert all(set(m) == {"role", "content"} for m in messages)
