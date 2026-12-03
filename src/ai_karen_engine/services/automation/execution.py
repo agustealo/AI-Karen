@@ -780,6 +780,51 @@ async def execute_automation_target(
     occurrence_key: uuid.UUID,
     source_claim: ScheduledSourceClaim,
 ) -> Dict[str, Any]:
+    """Execute or recover the exact terminal receipt without replaying effects."""
+    try:
+        return await _execute_automation_target(
+            job_type=job_type, target_id=target_id, user=user, source_id=source_id,
+            occurrence_key=occurrence_key, source_claim=source_claim,
+        )
+    except TaskExecutionRequestConflict as exc:
+        if not exc.execution_id:
+            raise
+        from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+
+        target_type = "Job" if job_type in ("Job", "Sequence") else job_type
+        tenant_id, owner_id = str(user.tenant_id), str(user.user_id)
+        authorize = owned_execution_authorizer(user, context=None)
+        source = scheduled_source_authorizer(
+            source_claim, user=user, job_type=job_type,
+            target_id=target_id, occurrence_key=occurrence_key,
+        )
+        async with async_transaction_scope(tenant_id, user_id=owner_id) as session:
+            await authorize(session)
+            await source(session)
+            status = await get_automation_repository().read_scheduled_terminal_status(
+                session, tenant_id=tenant_id, created_by=owner_id,
+                occurrence_key=occurrence_key, target_type=target_type,
+                target_id=target_id, execution_id=exc.execution_id,
+            )
+            await source(session)
+        if status is None:
+            raise
+        return {
+            "target_type": target_type, "target_id": target_id,
+            "execution_id": exc.execution_id, "status": status,
+            "recovered_terminal": True, "independently_verified": False,
+        }
+
+
+async def _execute_automation_target(
+    *,
+    job_type: str,
+    target_id: str,
+    user: UserData,
+    source_id: str,
+    occurrence_key: uuid.UUID,
+    source_claim: ScheduledSourceClaim,
+) -> Dict[str, Any]:
     """Execute one durable task or job through its canonical authority."""
     if not isinstance(occurrence_key, uuid.UUID) or occurrence_key.version != 5:
         raise ValueError("A stable scheduled occurrence key is required")

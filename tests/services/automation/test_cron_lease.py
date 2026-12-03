@@ -99,13 +99,14 @@ async def test_claimed_cron_dispatch_uses_fresh_owner_principal(monkeypatch):
     async def execute(*, job_type, target_id, user, source_id, occurrence_key, source_claim):
         assert (source_claim.kind, source_claim.row_id, source_claim.claim_token) == ("cron", "cron-a", "claim-a")
         calls.append(("execute", job_type, target_id, user, source_id, occurrence_key))
+        return {"target_type": "Task", "target_id": target_id, "status": "ReviewRequired"}
 
     monkeypatch.setattr(cron, "resolve_scheduled_principal", resolve)
     monkeypatch.setattr(cron, "execute_automation_target", execute)
 
     result = await cron._dispatch_claimed_cron(_claimed_task())
 
-    assert result is None
+    assert result == "ReviewRequired"
     assert calls == [
         ("principal", "owner-a", "tenant-a"),
         (
@@ -192,7 +193,10 @@ async def test_claimed_cron_enqueue_returns_only_provider_receipt(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["cancelled", "failure", "success", "enqueue_failure"])
+@pytest.mark.parametrize("outcome", [
+    "cancelled", "failure", "success", "enqueue_failure", "terminal_failure",
+    "terminal_rejection", "unproven_result",
+])
 async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, outcome):
     """Cancellation leaves a fenced due claim for lease-expiry recovery."""
     from datetime import datetime, timezone
@@ -232,6 +236,12 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
             raise asyncio.CancelledError()
         if outcome in ("failure", "enqueue_failure"):
             raise RuntimeError("dispatch failed")
+        return {
+            "success": "ReviewRequired",
+            "terminal_failure": "Failed",
+            "terminal_rejection": "Rejected",
+            "unproven_result": "Running",
+        }[outcome]
 
     def resolve_next(schedule, *, now, timezone_id):
         assert schedule == "0 7 * * *"
@@ -255,15 +265,17 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
         # The existing lease expires; the original due timestamp stays due.
         assert calls == ["claim", "dispatch"]
         assert completions == []
-    elif outcome == "enqueue_failure":
+    elif outcome in {"enqueue_failure", "failure", "unproven_result"}:
         assert calls == ["claim", "dispatch", "claim"]
         assert completions == []
     else:
         assert len(completions) == 1
         receipt = completions[0]
         assert receipt[1:4] == ("cron-a", "claim-a", next_instant)
-        if outcome == "failure":
-            assert receipt[4] == "RuntimeError: dispatch failed"
+        if outcome == "terminal_failure":
+            assert receipt[4] == "scheduled_target_failed"
+        elif outcome == "terminal_rejection":
+            assert receipt[4] == "scheduled_target_rejected"
         else:
             assert receipt[4] is None
         assert calls[-1] == "claim"

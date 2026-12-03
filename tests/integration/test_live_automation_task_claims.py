@@ -740,10 +740,24 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         )
         scheduled_token = str(uuid.uuid4())
         assert await claim_manual(other_task, scheduled_key, scheduled_token)
+
+        async def task_terminal(*, attempt=scheduled_token, target=other_task):
+            async with async_transaction_scope(str(tenant), user_id=str(user)) as session:
+                return await repo.read_scheduled_terminal_status(
+                    session, tenant_id=str(tenant), created_by=str(user),
+                    occurrence_key=scheduled_key, target_type="Task",
+                    target_id=target, execution_id=attempt,
+                )
+
+        assert await task_terminal() is None
         assert await repo.complete_task(
             other_task, str(tenant), claim_token=scheduled_token,
             status="Failed", last_error="proof",
+            result_receipt={"execution_request_id": f"automation:{scheduled_key}"},
         )
+        assert await task_terminal() == "Failed"
+        assert await task_terminal(attempt=str(uuid.uuid4())) is None
+        assert await task_terminal(target=manual_task) is None
         with pytest.raises(TaskExecutionRequestConflict):
             await claim_manual(other_task, scheduled_key, str(uuid.uuid4()))
         assert (await repo.get_task(other_task, str(tenant), created_by=str(user)))["runCount"] == 1
@@ -753,6 +767,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         )
         next_token = str(uuid.uuid4())
         assert await claim_manual(other_task, next_key, next_token)
+        assert await task_terminal() is None
         assert await repo.complete_task(
             other_task, str(tenant), claim_token=next_token, status="Failed", last_error="proof",
         )
@@ -1878,12 +1893,26 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
             SELECT execution_id FROM public.automation_execution_requests WHERE idempotency_key=$1
         """, occurrence)
         assert attempt is not None
+
+        async def job_terminal(*, execution_id=str(attempt), actor=owner):
+            async with async_transaction_scope(str(tenant), user_id=str(actor)) as session:
+                return await repo.read_scheduled_terminal_status(
+                    session, tenant_id=str(tenant), created_by=str(actor),
+                    occurrence_key=occurrence, target_type="Job",
+                    target_id=job_id, execution_id=execution_id,
+                )
+
+        assert await job_terminal() is None
         assert await finish(str(attempt), status="Failed")
+        assert await job_terminal() == "Failed"
+        assert await job_terminal(actor=other) is None
+        assert await job_terminal(execution_id=str(uuid.uuid4())) is None
         with pytest.raises(TaskExecutionRequestConflict):
             await scheduled_claim(guard)
 
         expired = str(uuid.uuid4())
         assert await claim(expired)
+        assert await job_terminal() == "Failed"
         assert await finish(expired) is None
 
         assert await step(winner, 0, "dispatch") is False

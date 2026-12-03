@@ -442,6 +442,67 @@ class SqlAutomationRepository:
                 else None,
             )
 
+    async def read_scheduled_terminal_status(
+        self, session: AsyncSession, *, tenant_id: str, created_by: str,
+        occurrence_key: uuid.UUID, target_type: str, target_id: str,
+        execution_id: str,
+    ) -> Optional[str]:
+        """Read terminal evidence for the exact consumed occurrence.
+
+        The caller holds fresh account and scheduler source authority in this
+        transaction. A consumed request alone is not terminal evidence.
+        """
+        if not session.in_transaction() or occurrence_key.version != 5:
+            raise ValueError("Scoped scheduled occurrence transaction required")
+        token = str(uuid.UUID(execution_id))
+        params = {
+            "tenant_id": tenant_id, "created_by": created_by,
+            "occurrence_key": str(occurrence_key), "target_type": target_type,
+            "target_id": target_id, "execution_id": token,
+            "request_id": f"automation:{occurrence_key}",
+            "terminal_id": f"out_job_terminal_{token.replace('-', '')}",
+        }
+        receipt = (await session.execute(text("""
+            SELECT execution_id FROM public.automation_execution_requests
+            WHERE tenant_id = CAST(:tenant_id AS uuid)
+              AND created_by = CAST(:created_by AS uuid)
+              AND idempotency_key = CAST(:occurrence_key AS uuid)
+              AND target_type = :target_type AND target_id = :target_id
+              AND execution_id = CAST(:execution_id AS uuid)
+        """), params)).scalar_one_or_none()
+        if receipt is None:
+            return None
+        if target_type == "Task":
+            # Only the matching current task attempt is recoverable.
+            return (await session.execute(text("""
+                SELECT status FROM public.automation_tasks
+                WHERE tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND task_id = :target_id
+                  AND execution_id = CAST(:execution_id AS uuid)
+                  AND claim_token IS NULL
+                  AND status IN ('ReviewRequired', 'Success', 'Rejected', 'Failed')
+                  AND result_receipt->>'execution_request_id' = :request_id
+            """), params)).scalar_one_or_none()
+        if target_type == "Job":
+            # The append-only terminal journal survives later attempts.
+            # Abandonment and partial step evidence are not terminal proof.
+            return (await session.execute(text("""
+                SELECT payload->'metadata'->>'status' FROM public.outcome_records
+                WHERE tenant_id = CAST(:tenant_id AS uuid)
+                  AND user_id = CAST(:created_by AS uuid)
+                  AND outcome_id = :terminal_id
+                  AND source = 'runtime.execution'
+                  AND trajectory_id = 'job:' || :target_id
+                  AND payload->>'execution_id' = :execution_id
+                  AND payload->'metadata'->>'event_type' = 'automation.job.execution_terminal'
+                  AND payload->'metadata'->>'receipt_version' = 'automation-job-terminal.v1'
+                  AND payload->'metadata'->>'status' IN ('Success', 'Failed')
+                  AND payload->'metadata'->'independently_verified' = 'false'::jsonb
+                  AND payload->'metadata'->'external_effects_verified' = 'false'::jsonb
+            """), params)).scalar_one_or_none()
+        raise ValueError("Unsupported scheduled target type")
+
     async def _consume_execution_request(
         self, session: AsyncSession, *, tenant_id: str, created_by: str,
         idempotency_key: uuid.UUID, target_type: str, target_id: str,

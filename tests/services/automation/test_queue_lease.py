@@ -157,11 +157,12 @@ async def test_queue_worker_preserves_owner_and_cron_provenance(monkeypatch):
             tenant_id="tenant-a", owner_id="owner-a", item_id="queue-item-1",
         )
         calls.append(("execute", job_type, target_id, user, source_id))
+        return {"target_type": "Task", "target_id": target_id, "status": "ReviewRequired"}
 
     monkeypatch.setattr(cron, "resolve_scheduled_principal", resolve)
     monkeypatch.setattr(cron, "execute_automation_target", execute)
 
-    assert await cron._execute_claimed_queue_item(_scheduled_item()) == "tenant-a"
+    assert await cron._execute_claimed_queue_item(_scheduled_item()) == ("tenant-a", "ReviewRequired")
     assert calls == [
         ("principal", "owner-a", "tenant-a"),
         ("execute", "Task", "task-a", principal, "cron-a"),
@@ -211,7 +212,9 @@ async def test_queue_worker_failed_execution_is_not_success(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "execution_failure", "ack_failure"])
+@pytest.mark.parametrize("outcome", [
+    "success", "execution_failure", "ack_failure", "unproven_result", "terminal_failure",
+])
 async def test_queue_worker_acknowledges_only_successful_owned_execution(
     monkeypatch, outcome,
 ):
@@ -267,6 +270,12 @@ async def test_queue_worker_acknowledges_only_successful_owned_execution(
         events.append("execute")
         if outcome == "execution_failure":
             raise RuntimeError("task runtime failed")
+        return {
+            "target_type": "Task", "target_id": target_id,
+            "status": {"unproven_result": "Running", "terminal_failure": "Failed"}.get(
+                outcome, "ReviewRequired",
+            ),
+        }
 
     client = OneShotQueue()
     monkeypatch.setattr(cron, "get_queue_client", lambda: client)
@@ -280,11 +289,15 @@ async def test_queue_worker_acknowledges_only_successful_owned_execution(
     assert client.dequeues == 2
     if outcome == "success":
         assert events == ["dequeue", "principal", "execute", "ack"]
-    elif outcome == "execution_failure":
+    elif outcome in {"execution_failure", "unproven_result", "terminal_failure"}:
         assert "ack" not in events
         assert len(events) == 4
         assert events[3][0] == "nack"
-        assert "task runtime failed" in events[3][1]
+        assert {
+            "execution_failure": "task runtime failed",
+            "unproven_result": "terminal execution evidence",
+            "terminal_failure": "terminal failure",
+        }[outcome] in events[3][1]
     else:
         assert events[3] == "ack"
         assert len(events) == 5
@@ -309,6 +322,7 @@ async def test_queue_redelivery_and_duplicate_enqueue_preserve_due_identity(monk
 
     async def execute(**kwargs):
         seen.append(kwargs["occurrence_key"])
+        return {"target_type": "Task", "target_id": kwargs["target_id"], "status": "ReviewRequired"}
 
     monkeypatch.setattr(cron, "resolve_scheduled_principal", resolve)
     monkeypatch.setattr(cron, "execute_automation_target", execute)
@@ -316,7 +330,7 @@ async def test_queue_redelivery_and_duplicate_enqueue_preserve_due_identity(monk
         item = _scheduled_item()
         item.id, item.claim_token = item_id, token
         item.payload.update(due_at=due.isoformat(), occurrence_key=str(key))
-        assert await cron._execute_claimed_queue_item(item) == "tenant-a"
+        assert await cron._execute_claimed_queue_item(item) == ("tenant-a", "ReviewRequired")
     assert seen == [key, key, key]
 
     item.payload["occurrence_key"] = str(cron.legacy_queue_occurrence_key(
