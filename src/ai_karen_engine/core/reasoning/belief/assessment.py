@@ -586,29 +586,14 @@ class BeliefEngine:
             parsed.append((kind, left, right))
         return parsed
 
-    def assess_categorical_entailment(
-        self,
-        premises: tuple[str, ...],
-        candidate: str,
-    ) -> BeliefAssessment | None:
-        """Assess open-world categorical entailment via canonical BeliefEngine.
-
-        Returns a ``BeliefAssessment`` only when every sentence in ``premises``
-        and ``candidate`` is an unambiguous categorical/propositional clause.
-        Returns ``None`` for general natural-language prose so the governed
-        model assessor handles it.
-        """
-        cand_clauses = self._parse_categorical_clauses(candidate)
-        if not cand_clauses:
-            return None
-        premise_clauses: list[tuple[int, str, str, str]] = []
-        for ordinal, premise in enumerate(premises):
-            clauses = self._parse_categorical_clauses(premise)
-            if not clauses:
-                return None
-            for kind, left, right in clauses:
-                premise_clauses.append((ordinal, kind, left, right))
-
+    @staticmethod
+    def _categorical_closure(
+        clauses: list[tuple[str, str, str]],
+    ) -> tuple[
+        dict[str, set[str]], dict[str, set[str]],
+        dict[str, set[str]], dict[str, set[str]], set[str], bool,
+    ]:
+        """One closure for asserted assumptions and hypothetical conjunctions."""
         # Build open-world deductive closure:
         # subset[P] = {Q | All P are Q}
         # disjoint[P] = {Q | No P is Q} (symmetric)
@@ -618,7 +603,7 @@ class BeliefEngine:
         disjoint: dict[str, set[str]] = {}
         pos: dict[str, set[str]] = {}
         neg: dict[str, set[str]] = {}
-        for _ord, kind, left, right in premise_clauses:
+        for kind, left, right in clauses:
             if kind == "all":
                 subset.setdefault(left, set()).add(right)
             elif kind == "no":
@@ -676,9 +661,39 @@ class BeliefEngine:
         # class in this formal fragment. Universal rules alone may still be
         # consistent with empty classes. Do not select a side or fall back to
         # the provider when the admitted premise set itself is inconsistent.
-        inconsistent_premises = any(
+        inconsistent = any(
             memberships & (neg.get(subject, set()) | empty)
             for subject, memberships in pos.items()
+        )
+
+        return subset, disjoint, pos, neg, empty, inconsistent
+
+    def assess_categorical_entailment(
+        self,
+        premises: tuple[str, ...],
+        candidate: str,
+    ) -> BeliefAssessment | None:
+        """Assess open-world categorical entailment via canonical BeliefEngine.
+
+        Returns a ``BeliefAssessment`` only when every sentence in ``premises``
+        and ``candidate`` is an unambiguous categorical/propositional clause.
+        Returns ``None`` for general natural-language prose so the governed
+        model assessor handles it.
+        """
+        if type(premises) is not tuple or not premises or len(premises) > _FORMAL_MAX_PREMISES:
+            return None
+        cand_clauses = self._parse_categorical_clauses(candidate)
+        if not cand_clauses or len(cand_clauses) > _FORMAL_MAX_PREMISES:
+            return None
+        premise_clauses: list[tuple[str, str, str]] = []
+        for premise in premises:
+            clauses = self._parse_categorical_clauses(premise)
+            if not clauses or len(premise_clauses) + len(clauses) > _FORMAL_MAX_PREMISES:
+                return None
+            premise_clauses.extend(clauses)
+
+        subset, disjoint, pos, neg, empty, inconsistent_premises = self._categorical_closure(
+            premise_clauses,
         )
 
         # Check each candidate clause against open-world closure.
@@ -711,6 +726,17 @@ class BeliefEngine:
                 any_contradicted = True
             if not entailed:
                 all_supported = False
+
+        # A conjunction can be impossible even when each clause individually
+        # remains possible. Test its hypothetical addition in a fresh closure,
+        # not by treating any candidate clause as an original premise.
+        if (
+            not inconsistent_premises and not all_supported
+            and not any_contradicted and len(cand_clauses) > 1
+        ):
+            _, _, _, _, _, any_contradicted = self._categorical_closure(
+                premise_clauses + cand_clauses,
+            )
 
         relation: EvidenceRelation | None = (
             EvidenceRelation.CONTRADICTS

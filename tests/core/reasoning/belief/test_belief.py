@@ -673,12 +673,49 @@ class TestCategoricalEntailmentReconciliation:
         result = BeliefEngine().assess_categorical_entailment(premises, candidate)
         assert result is not None and result.verdict is expected
 
-    def test_categorical_two_class_fragment_against_independent_finite_model_oracle(self):
+    @pytest.mark.parametrize("premises,candidate,expected", [
+        (("No A is B.",), "X is A. X is B.", BeliefVerdict.CONFLICTING),
+        (("All A are B.",), "X is A. X is not B.", BeliefVerdict.CONFLICTING),
+        (("X is A.",), "All A are B. No A is B.", BeliefVerdict.CONFLICTING),
+        (("X is A.",), "Y is B. Y is not B.", BeliefVerdict.CONFLICTING),
+        (("All A are B.",), "X is A. X is B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+        (("No A is B.",), "All A are B. All B are A.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+        (("X is A. X is not A.",), "Y is B. Y is not B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+        (("All A are B. X is A.",), "X is A. X is B.", BeliefVerdict.ACTIVE),
+        (("X is A.",), "X is A. X is B.", BeliefVerdict.INSUFFICIENT_EVIDENCE),
+        (("X is A.",), "X is A. X is not A.", BeliefVerdict.CONFLICTING),
+    ])
+    def test_compound_candidate_requires_joint_consistency(self, premises, candidate, expected):
+        engine = BeliefEngine()
+        result = engine.assess_categorical_entailment(premises, candidate)
+        assert result is not None and result.verdict is expected
+        # Hypothetical candidate facts must not leak into a subsequent judgment.
+        after = engine.assess_categorical_entailment(premises, "Y is B.")
+        assert after is not None and after.verdict is BeliefVerdict.INSUFFICIENT_EVIDENCE
+
+    @pytest.mark.parametrize("premises,candidate", [
+        ((), "X is B."),
+        (["X is B."], "X is B."),
+        (("X is B.",) * 129, "X is B."),
+        (("X is B. " * 129,), "X is B."),
+        (("X is B.",), "X is B. " * 129),
+    ])
+    def test_categorical_closure_rejects_unbounded_or_untyped_inventory(self, premises, candidate):
+        assert BeliefEngine().assess_categorical_entailment(premises, candidate) is None
+
+    def test_categorical_closure_accepts_exact_inventory_limit(self):
+        result = BeliefEngine().assess_categorical_entailment(
+            ("X is B.",) * 128, "X is B. " * 128,
+        )
+        assert result is not None and result.verdict is BeliefVerdict.ACTIVE
+
+    @pytest.mark.parametrize("compound", [False, True])
+    def test_categorical_two_class_fragment_against_independent_finite_model_oracle(self, compound):
         from itertools import combinations, product
 
         classes = ("A", "B")
         # One named individual and one arbitrary witness suffice for a
-        # single query in this unary universal/membership fragment. Neither
+        # conjunctive query in this unary universal/membership fragment. Neither
         # predicate is assumed inhabited; no relation to the actual world.
         assignments = [
             (frozenset(c for c, bit in zip(classes, bits[:2]) if bit),
@@ -708,18 +745,19 @@ class TestCategoricalEntailmentReconciliation:
             return (b in model[0]) == (kind == "is")
 
         engine = BeliefEngine()
-        for size in (1, 2, 3):
+        queries = tuple(combinations(clauses, 2)) if compound else tuple((q,) for q in clauses)
+        for size in ((1, 2) if compound else (1, 2, 3)):
             for assumptions in combinations(clauses, size):
                 models = [m for m in assignments if all(holds(p, m) for p in assumptions)]
                 premises = tuple(render(p) for p in assumptions)
-                for query in clauses:
-                    truth = {holds(query, m) for m in models}
+                for query in queries:
+                    truth = {all(holds(q, m) for q in query) for m in models}
                     expected = (
                         BeliefVerdict.ACTIVE if truth == {True}
                         else BeliefVerdict.CONFLICTING if truth == {False}
                         else BeliefVerdict.INSUFFICIENT_EVIDENCE
                     )
-                    result = engine.assess_categorical_entailment(premises, render(query))
+                    result = engine.assess_categorical_entailment(premises, " ".join(map(render, query)))
                     assert result is not None and result.verdict is expected, (premises, query)
                     if not models:
                         assert "inconsistent_premises" in result.reason_codes
