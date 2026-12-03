@@ -664,7 +664,8 @@ def test_comparison_gold_is_replayable_and_has_independent_expected_labels():
     )
     labels = {"entailed": "supported", "refuted": "contradicted",
               "undetermined": "insufficient_evidence"}
-    assert len({case.case_id for case in FORMALIZATION_COMPARISON_CASES}) == 7
+    assert len({case.case_id for case in FORMALIZATION_COMPARISON_CASES}) == 9
+    assert sum(case.inventory_partition == "failure_targeted" for case in FORMALIZATION_COMPARISON_CASES) == 2
     assert sum(case.inventory_partition == "additional_curated" for case in FORMALIZATION_COMPARISON_CASES) == 3
     assert len(formalization_comparison_inventory_sha256()) == 64
     for case in FORMALIZATION_COMPARISON_CASES:
@@ -901,3 +902,32 @@ def test_comparison_entrypoint_retains_partial_diagnostic_as_failure(monkeypatch
     report = json.loads(capsys.readouterr().out)["formalization_comparison"]
     assert report["stop_reason"] == "assessment_deadline"
     assert report["not_attempted_arms"] == 13
+
+
+@pytest.mark.parametrize("case_id,gold_index,mutation", [
+    ("conditional_forward_conflict", 1, "drop_negation"),
+    ("conditional_forward_conflict", 1, "reverse_implication"),
+    ("conditional_forward_conflict", 2, "invent_fact"),
+    ("negative_consequent", 0, "flip_consequent"),
+    ("negative_consequent", 1, "reverse_implication"),
+    ("negative_consequent", 2, "invent_fact"),
+])
+def test_failure_targeted_formalization_rejects_changed_source_or_query(case_id, gold_index, mutation):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, _reviewed_representation_matches,
+    )
+    case = next(item for item in FORMALIZATION_COMPARISON_CASES if item.case_id == case_id)
+    gold = case.gold[gold_index]
+    premises = list(case.formal_premises)
+    candidate = gold.formal_candidate
+    assert _reviewed_representation_matches(case, gold, (tuple(premises),), candidate)
+    if mutation == "drop_negation":
+        candidate = candidate.replace("-", "+")
+    elif mutation == "reverse_implication":
+        prefix, kind, left, right = premises[0].split()
+        premises[0] = f"{prefix} {kind} {right} {left}"
+    elif mutation == "invent_fact":
+        premises.append(candidate)
+    elif mutation == "flip_consequent":
+        premises[0] = premises[0].replace("-warning_light_on", "+warning_light_on")
+    assert not _reviewed_representation_matches(case, gold, (tuple(premises),), candidate)

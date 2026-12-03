@@ -760,7 +760,7 @@ async def run_pair(
 # natural-language benchmark or a production evaluation registry. Exact gold
 # spellings deliberately avoid claiming semantic equivalence for arbitrary
 # model-selected identifiers or paraphrases.
-FORMALIZATION_COMPARISON_VERSION = "original_generation_comparison_v2"
+FORMALIZATION_COMPARISON_VERSION = "original_generation_comparison_v3"
 
 
 @dataclass(frozen=True)
@@ -796,6 +796,32 @@ FORMALIZATION_COMPARISON_CASES = (
             ComparisonGold("The remaining tokens are blue.", "insufficient_evidence", None),
         ),
         aliases=(("entity", "sealed_box", "box"), ("property", "count", "token_count")),
+    ),
+    ComparisonCase(
+        "conditional_forward_conflict",
+        "If the switch is on, the lamp glows. The switch is on.",
+        ("formal:v1 implies +switch_on +lamp_glows", "formal:v1 fact +switch_on"),
+        (
+            ComparisonGold("The lamp glows.", "supported", "formal:v1 fact +lamp_glows"),
+            ComparisonGold("The lamp does not glow.", "contradicted", "formal:v1 fact -lamp_glows"),
+            ComparisonGold("The lamp is red.", "insufficient_evidence", "formal:v1 fact +lamp_red"),
+        ),
+        aliases=(("symbol", "switch_is_on", "switch_on"),
+                 ("symbol", "lamp_is_glowing", "lamp_glows"),
+                 ("symbol", "lamp_is_red", "lamp_red")),
+        inventory_partition="failure_targeted",
+    ),
+    ComparisonCase(
+        "negative_consequent",
+        "If the inlet is open, the warning light is not on. The warning light is on.",
+        ("formal:v1 implies +inlet_open -warning_light_on",
+         "formal:v1 fact +warning_light_on"),
+        (
+            ComparisonGold("The inlet is open.", "contradicted", "formal:v1 fact +inlet_open"),
+            ComparisonGold("The inlet is not open.", "supported", "formal:v1 fact -inlet_open"),
+            ComparisonGold("The outlet is open.", "insufficient_evidence", "formal:v1 fact +outlet_open"),
+        ),
+        inventory_partition="failure_targeted",
     ),
     ComparisonCase(
         "rational_net_change",
