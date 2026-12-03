@@ -301,3 +301,30 @@ async def test_abandonment_requires_original_session_and_never_invokes_runtime(j
     assert result["status"] == "Abandoned"
     assert decisions == [("job-a", str(user.tenant_id), str(user.user_id), "a" * 64)]
     assert repo.claim is None and not repo.events
+
+
+@pytest.mark.asyncio
+async def test_terminal_journal_failure_does_not_downgrade_completed_runtime(job, monkeypatch):
+    service, repo, user = job
+    attempts = []
+
+    async def authorize(context, *, db_session):
+        assert context.authenticated_user is user
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        return ChatExecutionResult(answer="done", status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id))
+
+    async def finish(*args, **kwargs):
+        attempts.append(kwargs["status"])
+        raise RuntimeError("terminal journal unavailable")
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    monkeypatch.setattr(repo, "complete_job", finish)
+    with pytest.raises(job_service.JobClaimLost, match="terminal evidence unavailable"):
+        await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
+    assert attempts == ["Success"]
+    assert repo.events == [(0, "dispatch", None), (0, "observed", True),
+                           (1, "dispatch", None), (1, "observed", True)]
+    assert repo.claim is not None and repo.finished == []
