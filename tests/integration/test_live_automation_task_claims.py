@@ -1534,6 +1534,7 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
     try:
         if await connection.fetchval("""
             SELECT to_regclass('public.automation_jobs') IS NOT NULL
+                OR to_regclass('public.automation_queue_items') IS NOT NULL
                 OR to_regclass('public.outcome_records') IS NOT NULL
                 OR to_regclass('public.tenants') IS NOT NULL
                 OR to_regclass('public.auth_users') IS NOT NULL
@@ -1687,6 +1688,91 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
             WHERE payload->>'execution_id'=$1
               AND payload->'metadata'->>'event_type'='automation.job.execution_terminal'
         """, successor) == 1
+
+        # Actual queue source and target CAS share the same transaction.
+        # Mirror the migration-16 queue table in this isolated proof only.
+        await connection.execute("""
+            CREATE TABLE public.automation_queue_items (
+                item_id text PRIMARY KEY, queue_name text NOT NULL,
+                tenant_id uuid NOT NULL, payload jsonb NOT NULL,
+                status varchar(24) NOT NULL, claim_token uuid,
+                claim_expires_at timestamptz
+            );
+            ALTER TABLE public.automation_queue_items ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE public.automation_queue_items FORCE ROW LEVEL SECURITY;
+            CREATE POLICY automation_queue_worker_scope ON public.automation_queue_items
+                FOR ALL USING (current_setting('app.automation_worker', true) = '1')
+                WITH CHECK (current_setting('app.automation_worker', true) = '1')
+        """)
+        receipt_tables.append("automation_queue_items")
+        from ai_karen_engine.auth.models import UserData
+        from ai_karen_engine.services.automation.execution import (
+            ScheduledSourceClaim, ScheduledSourceClaimLost,
+            scheduled_source_authorizer, legacy_queue_occurrence_key,
+        )
+        item_id, source_token = f"queue-{uuid.uuid4().hex}", uuid.uuid4()
+        occurrence = legacy_queue_occurrence_key(
+            tenant_id=str(tenant), owner_id=str(owner), item_id=item_id,
+        )
+        principal = UserData(user_id=str(owner), tenant_id=str(tenant), roles=["user"])
+        guard = scheduled_source_authorizer(
+            ScheduledSourceClaim("queue", item_id, str(source_token)),
+            user=principal, job_type="Job", target_id=job_id, occurrence_key=occurrence,
+        )
+        await connection.execute("""
+            INSERT INTO public.automation_queue_items
+            VALUES ($1, 'automation', $2, $3::jsonb, 'processing', $4, clock_timestamp()-interval '1 second')
+        """, item_id, tenant, json.dumps({
+            "tenant_id": str(tenant), "created_by": str(owner),
+            "job_type": "Sequence", "target_id": job_id,
+        }), source_token)
+        async def scheduled_claim(source_guard):
+            return await repo.mark_job_running(
+                job_id, str(tenant), created_by=str(owner), claim_token=str(uuid.uuid4()),
+                lease_seconds=60, authorize_claim=_fixture_authorize_claim,
+                idempotency_key=occurrence, authorize_source=source_guard,
+            )
+        with pytest.raises(PermissionError, match="scheduled_source_authorization_required"):
+            await scheduled_claim(None)
+        with pytest.raises(ScheduledSourceClaimLost):
+            await scheduled_claim(guard)
+        await connection.execute("""
+            UPDATE public.automation_queue_items SET claim_expires_at=clock_timestamp()+interval '60 seconds'
+            WHERE item_id=$1
+        """, item_id)
+        checks = 0
+        async def expire_during_admission(session):
+            nonlocal checks
+            checks += 1
+            await guard(session)
+            assert (await session.execute(text("SELECT current_setting('app.automation_worker', true)"))).scalar_one() == "0"
+            if checks == 1:
+                # Deterministic expiry injection inside the locked transaction,
+                # proving the second check rolls back the target CAS.
+                await session.execute(text("SELECT set_config('app.automation_worker', '1', true)"))
+                await session.execute(text("""
+                    UPDATE public.automation_queue_items
+                    SET claim_expires_at=clock_timestamp()-interval '1 second'
+                    WHERE item_id=:item_id
+                """), {"item_id": item_id})
+                await session.execute(text("SELECT set_config('app.automation_worker', '0', true)"))
+        with pytest.raises(ScheduledSourceClaimLost):
+            await scheduled_claim(expire_during_admission)
+        assert checks == 2
+        assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Success"
+        assert await connection.fetchval("""
+            SELECT count(*) FROM public.automation_execution_requests WHERE idempotency_key=$1
+        """, occurrence) == 0
+        # The failed admission did not consume the occurrence; valid retry can own it.
+        accepted = await scheduled_claim(guard)
+        assert accepted is not None
+        attempt = await connection.fetchval("""
+            SELECT execution_id FROM public.automation_execution_requests WHERE idempotency_key=$1
+        """, occurrence)
+        assert attempt is not None
+        assert await finish(str(attempt), status="Failed")
+        with pytest.raises(TaskExecutionRequestConflict):
+            await scheduled_claim(guard)
 
         expired = str(uuid.uuid4())
         assert await claim(expired)
