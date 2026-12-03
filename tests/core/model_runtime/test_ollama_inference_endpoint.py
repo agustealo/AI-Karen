@@ -274,6 +274,7 @@ async def test_native_latency_runs_only_verified_sequential_trials(
         assert structured["workload_scope"] == "synthetic_native_schema_generation_not_assessment"
         assert structured["schema_requested"] is True
         assert structured["schema_conformance_proven"] is False
+        assert structured["wire_footprint"] == probe._structured_latency_footprint(calls[3]["format"])
         assert structured["messages"] == 2
         assert structured["content_chars"] == sum(len(m["content"]) for m in calls[3]["messages"])
         assert ("generated_tokens" in structured) is (case == "both_complete")
@@ -294,6 +295,42 @@ def test_structured_latency_uses_canonical_bound_assessment_contract():
     assert messages == ResponsePromptBuilder.build_premise_assessment_messages(binding)
     assert schema == binding.to_response_schema()
     assert all(set(message) == {"role", "content"} for message in messages)
+
+
+def test_structured_latency_footprint_is_bound_to_exact_schema():
+    import json
+    from jsonschema import Draft202012Validator
+    from scripts.ci import ollama_live_cancellation_probe as probe
+
+    _, schema = probe._structured_latency_request()
+    props = schema["properties"]
+    reference = props["evidence_refs"]["items"]["properties"]
+    report = probe._structured_latency_footprint(schema)
+    assert report["unbound_projection_admissible"] is False
+    assert report["digest_value_utf8_bytes"] == 128
+    for label in props["label"]["enum"]:
+        payload = {
+            "schema_version": props["schema_version"]["const"],
+            "input_sha256": props["input_sha256"]["const"],
+            "label": label,
+            "evidence_refs": [{
+                "ordinal": reference["ordinal"]["const"],
+                "content_sha256": reference["content_sha256"]["const"],
+            }],
+        }
+        projection = {"label": label, "evidence_ordinals": [0]}
+        validator = Draft202012Validator(schema)
+        assert validator.is_valid(payload)
+        assert not validator.is_valid(projection)
+        for key, value in (
+            ("canonical_minified_utf8_bytes_by_label", payload),
+            ("unbound_projection_utf8_bytes_by_label", projection),
+        ):
+            assert report[key][label] == len(json.dumps(
+                value, ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8"))
+    assert props["input_sha256"]["const"] not in str(report)
+    assert reference["content_sha256"]["const"] not in str(report)
 
 
 def test_representative_latency_shape_reuses_canonical_source_and_user_turn():
@@ -328,7 +365,7 @@ async def test_representative_stream_observes_redacted_bounded_progress(case, ex
 
     model = "fixture:latest"
     content = {"model": model, "done": False,
-               "message": {"role": "assistant", "content": "private-output-marker"}}
+               "message": {"role": "assistant", "content": "private-output-marker\u00e9"}}
     thinking = {"model": model, "done": False,
                 "message": {"role": "assistant", "content": "",
                             "thinking": "private-thinking-marker"}}
@@ -383,6 +420,10 @@ async def test_representative_stream_observes_redacted_bounded_progress(case, ex
     assert result["thinking_events"] == 1
     assert result["first_thinking_ms"] is not None
     assert result["content_events"] == (0 if case in {"timeout_after_thinking", "empty_content"} else 1)
+    assert result["generated_thinking_chars"] == len(thinking["message"]["thinking"])
+    assert result["generated_thinking_utf8_bytes"] == len(thinking["message"]["thinking"].encode("utf-8"))
+    assert result["generated_content_chars"] == result["content_events"] * len(content["message"]["content"])
+    assert result["generated_content_utf8_bytes"] == result["content_events"] * len(content["message"]["content"].encode("utf-8"))
     if result["content_events"]:
         assert result["first_content_ms"] >= result["first_thinking_ms"]
     else:

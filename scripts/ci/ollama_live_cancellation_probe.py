@@ -316,6 +316,45 @@ def _structured_latency_request() -> tuple[list[dict[str, str]], dict]:
     )
 
 
+def _structured_latency_footprint(schema: dict) -> dict:
+    """Static size of the single-premise fixture, not a new wire contract.
+
+    Derive the exact fixed values from the canonical schema. The unbound
+    projection omits mandatory integrity fields and is never admissible
+    provider output. Sizes are UTF-8 bytes, not tokenizer estimates.
+    """
+    properties = schema["properties"]
+    references = properties["evidence_refs"]
+    if references.get("minItems") != 1 or references.get("maxItems") != 1:
+        raise LiveInferenceProofError("native_latency_fixture_shape_unverified")
+    ref_properties = references["items"]["properties"]
+    ordinal = ref_properties["ordinal"]["const"]
+    input_digest = properties["input_sha256"]["const"]
+    premise_digest = ref_properties["content_sha256"]["const"]
+    version = properties["schema_version"]["const"]
+
+    def encoded_size(value: dict) -> int:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    full = {}
+    projected = {}
+    for label in properties["label"]["enum"]:
+        full[label] = encoded_size({
+            "schema_version": version, "input_sha256": input_digest,
+            "label": label, "evidence_refs": [
+                {"ordinal": ordinal, "content_sha256": premise_digest},
+            ],
+        })
+        projected[label] = encoded_size({"label": label, "evidence_ordinals": [ordinal]})
+    return {
+        "scope": "static_fixture_serialization_not_protocol_or_token_measurement",
+        "canonical_minified_utf8_bytes_by_label": full,
+        "unbound_projection_utf8_bytes_by_label": projected,
+        "digest_value_utf8_bytes": len(input_digest.encode("utf-8")) + len(premise_digest.encode("utf-8")),
+        "unbound_projection_admissible": False,
+    }
+
+
 async def _measure_native_latency(
     client: httpx.AsyncClient, model: str,
     *, messages: list[dict[str, str]] | None = None,
@@ -367,6 +406,8 @@ async def _measure_native_stream_latency(
     progress = {
         "first_content_ms": None, "first_thinking_ms": None,
         "content_events": 0, "thinking_events": 0, "stream_events": 0,
+        "generated_content_chars": 0, "generated_content_utf8_bytes": 0,
+        "generated_thinking_chars": 0, "generated_thinking_utf8_bytes": 0,
     }
     terminal = None
     content_observed = False
@@ -397,6 +438,9 @@ async def _measure_native_stream_latency(
         elapsed = round((time.perf_counter() - started) * 1000, 3)
         for field, value in (("content", content), ("thinking", thinking)):
             if value:
+                encoded_size = len(value.encode("utf-8"))
+                progress["generated_" + field + "_chars"] += len(value)
+                progress["generated_" + field + "_utf8_bytes"] += encoded_size
                 progress[field + "_events"] += 1
                 if progress["first_" + field + "_ms"] is None:
                     progress["first_" + field + "_ms"] = elapsed
@@ -538,8 +582,8 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         **await _measure_native_stream_latency(native, model, messages=messages),
                     }
             # Native schema-constrained generation is a separate diagnostic,
-            # never a governed assessment or a semantic verdict. Do not
-            # collect output text or claim the schema was actually satisfied.
+            # never a governed assessment or a semantic verdict. The cost
+            # comparison inspects bounded synthetic output in memory only.
             prerequisite = "resident" if structured_cost_mode else "representative_resident"
             if report[prerequisite]["status"] == "observed":
                 async with asyncio.timeout(_LATENCY_SECONDS):
@@ -555,6 +599,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         "content_chars": sum(len(m["content"]) for m in messages),
                         "schema_requested": schema_requested,
                         "schema_conformance_proven": False,
+                        "wire_footprint": _structured_latency_footprint(schema),
                         **await _measure_native_stream_latency(
                             native, model, messages=messages,
                             response_schema=schema if schema_requested else None,
