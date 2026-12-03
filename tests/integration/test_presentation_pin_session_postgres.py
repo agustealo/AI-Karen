@@ -8,6 +8,7 @@ auth-focused contract from making unrelated pin ledger writes.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from contextlib import asynccontextmanager
@@ -21,7 +22,7 @@ import jwt
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ai_karen_engine.api_routes.chat import runtime as ingress
@@ -29,7 +30,8 @@ from ai_karen_engine.auth import auth_middleware, auth_service as auth_facade
 from ai_karen_engine.core.runtime.presentation_pin_mutation import PresentationPinMutation
 from ai_karen_engine.core.security.auth_config import auth_config
 from ai_karen_engine.database.models import AuthSession, AuthUser, Tenant
-from ai_karen_engine.services.auth.auth_service import AuthService
+from ai_karen_engine.services.auth.auth_service import AuthService, _db_session_ctx
+from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
 
 pytestmark = pytest.mark.asyncio
 
@@ -129,6 +131,12 @@ async def test_real_postgres_session_authority_blocks_revoked_and_drifted_http_m
 
         @asynccontextmanager
         async def real_db_scope():
+            # Preserve the canonical transaction context for in-transaction
+            # revalidation; only the fallback database factory is a fixture.
+            bound = _db_session_ctx.get()
+            if bound is not None:
+                yield bound
+                return
             async with maker() as session:
                 async with session.begin():
                     yield session
@@ -192,6 +200,71 @@ async def test_real_postgres_session_authority_blocks_revoked_and_drifted_http_m
         assert context.roles == ["user"]
         assert context.permissions == []
         execute.reset_mock()
+
+        # Standalone task guard uses an original middleware-issued principal,
+        # not the stale JWT admin role and not a manufactured session witness.
+        principal = await middleware._authenticate_token_principal(token, issue_witness=True)
+        task_context = ChatExecutionContext(
+            user_id=str(user_id), tenant_id=str(tenant_id),
+            roles=list(principal.roles), permissions=list(principal.permissions),
+            authenticated_user=principal, request_id="standalone-auth-proof",
+        )
+        assert principal.roles == ["user"]
+        await task_context.revalidate_runtime_task_creation_session()
+        async with maker.begin() as tx:
+            await task_context.revalidate_runtime_task_creation_session(db_session=tx)
+
+        # Durable role removal must override the admitted principal's cached role.
+        async with maker.begin() as session:
+            account = (await session.execute(
+                select(AuthUser).where(AuthUser.user_id == user_id)
+            )).scalar_one()
+            account.roles = ["readonly"]
+        with pytest.raises(PermissionError, match="task_definition_create_permission_revoked"):
+            async with maker.begin() as tx:
+                await task_context.revalidate_runtime_task_creation_session(db_session=tx)
+        async with maker.begin() as session:
+            account = (await session.execute(
+                select(AuthUser).where(AuthUser.user_id == user_id)
+            )).scalar_one()
+            account.roles = ["user"]
+
+        # An independently committed logout cannot slip between the guarded
+        # mutation's auth check and commit. Verify PostgreSQL's lock graph.
+        async def revoke():
+            async with maker.begin() as session:
+                row = (await session.execute(
+                    select(AuthSession).where(AuthSession.user_id == user_id)
+                    .with_for_update()
+                )).scalar_one()
+                row.is_active = False
+
+        logout = None
+        try:
+            async with maker.begin() as tx:
+                await task_context.revalidate_runtime_task_creation_session(db_session=tx)
+                holder = (await tx.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                logout = asyncio.create_task(revoke())
+                for _ in range(100):
+                    if await raw.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a "
+                        "WHERE $1 = ANY(pg_blocking_pids(a.pid)))", holder,
+                    ):
+                        break
+                    assert not logout.done(), "Logout bypassed the held authorization lock"
+                    await asyncio.sleep(0.05)
+                else:
+                    pytest.fail("Logout did not block on the task authorization transaction")
+                await task_context.revalidate_runtime_task_creation_session(db_session=tx)
+                assert not logout.done()
+            await asyncio.wait_for(logout, timeout=10)
+        finally:
+            if logout is not None and not logout.done():
+                logout.cancel()
+                await asyncio.gather(logout, return_exceptions=True)
+        with pytest.raises(PermissionError, match="runtime_attachment_session_revoked"):
+            async with maker.begin() as tx:
+                await task_context.revalidate_runtime_task_creation_session(db_session=tx)
 
         async with maker.begin() as session:
             row = (await session.execute(
