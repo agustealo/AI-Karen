@@ -53,3 +53,64 @@ def test_non_ollama_compatible_endpoint_keeps_its_original_path(
         base_url="https://custom.example.com/openai/v1",
     )
     assert adapter.base_url == "https://custom.example.com/openai/v1"
+
+
+def _native_latency_payload():
+    return {
+        "model": "fixture:latest", "done": True, "done_reason": "stop",
+        "message": {"role": "assistant", "content": "private-output-marker"},
+        "total_duration": 4_000_000_000, "load_duration": 1_000_000_000,
+        "prompt_eval_duration": 500_000_000, "eval_duration": 2_000_000_000,
+        "prompt_eval_count": 20, "eval_count": 40,
+    }
+
+
+def test_native_latency_metrics_are_numeric_and_redacted():
+    from scripts.ci.ollama_live_cancellation_probe import _latency_metrics
+    result = _latency_metrics(_native_latency_payload(), "fixture:latest")
+    assert result["total_duration_ms"] == 4000
+    assert result["prompt_tokens_per_second"] == 40
+    assert result["generation_tokens_per_second"] == 20
+    assert "private-output-marker" not in str(result)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("model", "foreign"), ("done", False), ("done_reason", "unknown"),
+    ("eval_count", True), ("eval_count", 513), ("load_duration", -1),
+    ("eval_duration", 5_000_000_000), ("prompt_eval_count", None),
+])
+def test_native_latency_rejects_unverified_metrics(field, value):
+    from scripts.ci.ollama_live_cancellation_probe import (
+        LiveInferenceProofError, _latency_metrics,
+    )
+    with pytest.raises(LiveInferenceProofError):
+        _latency_metrics({**_native_latency_payload(), field: value}, "fixture:latest")
+
+
+@pytest.mark.asyncio
+async def test_native_latency_timeout_does_not_fabricate_metrics(monkeypatch):
+    import httpx
+    from scripts.ci import ollama_live_cancellation_probe as probe
+
+    def handler(request):
+        raise httpx.ReadTimeout("private-error-marker")
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        result = await probe._measure_native_latency(client, "fixture:latest")
+    assert result["status"] == "deadline_exceeded"
+    assert set(result) == {"status", "wall_ms"}
+    assert "private-error-marker" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_native_latency_diagnostic_requires_explicit_opt_in(monkeypatch, tmp_path):
+    from scripts.ci import ollama_live_cancellation_probe as probe
+    monkeypatch.delenv("KAREN_CI_OLLAMA_LATENCY_PROOF", raising=False)
+    with pytest.raises(probe.LiveInferenceProofError, match="not_authorized"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11434/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "report.json",
+        )

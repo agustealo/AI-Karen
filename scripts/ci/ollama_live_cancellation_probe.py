@@ -24,6 +24,7 @@ import argparse
 import asyncio
 import json
 import math
+import os
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -219,6 +220,144 @@ async def _unload(
     return await _wait_for_unload(client, model, timeout=wait_seconds)
 
 
+# Isolated CI diagnostic only. The original Settings -> ChatRuntime smoke
+# outcome is never replaced by this independent synthetic comparison.
+_LATENCY_SECONDS = 30
+_LATENCY_OUTPUT_TOKENS = 512
+_LATENCY_PROMPT = "In one sentence, explain what a lighthouse does for ships at night."
+
+
+def _latency_metrics(payload: dict, model: str) -> dict:
+    message = payload.get("message")
+    if not (
+        payload.get("model") == model and payload.get("done") is True
+        and payload.get("done_reason") in ("stop", "length")
+        and isinstance(message, dict) and message.get("role") == "assistant"
+        and isinstance(message.get("content"), str) and message["content"].strip()
+    ):
+        raise LiveInferenceProofError("native_latency_terminal_unverified")
+    keys = ("total_duration", "load_duration", "prompt_eval_duration",
+            "eval_duration", "prompt_eval_count", "eval_count")
+    if any(type(payload.get(key)) is not int or payload[key] < 0
+           or payload[key] > 10**15 for key in keys):
+        raise LiveInferenceProofError("native_latency_metrics_unverified")
+    if not 0 < payload["eval_count"] <= _LATENCY_OUTPUT_TOKENS:
+        raise LiveInferenceProofError("native_latency_metrics_unverified")
+    if any(payload[key] > payload["total_duration"]
+           for key in ("load_duration", "prompt_eval_duration", "eval_duration")):
+        raise LiveInferenceProofError("native_latency_metrics_unverified")
+    result = {key + "_ms": round(payload[key] / 1_000_000, 3)
+              for key in keys[:4]}
+    result.update(prompt_tokens=payload["prompt_eval_count"],
+                  generated_tokens=payload["eval_count"],
+                  finish_reason=payload["done_reason"])
+    for prefix, count, duration in (
+        ("prompt", "prompt_eval_count", "prompt_eval_duration"),
+        ("generation", "eval_count", "eval_duration"),
+    ):
+        result[prefix + "_tokens_per_second"] = (
+            round(payload[count] * 1_000_000_000 / payload[duration], 3)
+            if payload[duration] > 0 else None
+        )
+    return result
+
+
+async def _measure_native_latency(client: httpx.AsyncClient, model: str) -> dict:
+    started = time.perf_counter()
+    try:
+        async with asyncio.timeout(_LATENCY_SECONDS):
+            raw = bytearray()
+            async with client.stream("POST", "/api/chat", json={
+                "model": model, "messages": [{"role": "user", "content": _LATENCY_PROMPT}],
+                "stream": False,
+                "options": {"temperature": 0.0, "num_predict": _LATENCY_OUTPUT_TOKENS},
+            }) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    if len(raw) + len(chunk) > 1024 * 1024:
+                        raise LiveInferenceProofError("native_latency_response_too_large")
+                    raw.extend(chunk)
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise LiveInferenceProofError("native_latency_terminal_unverified")
+            metrics = _latency_metrics(payload, model)
+        outcome = {"status": "observed", **metrics}
+    except (TimeoutError, httpx.TimeoutException):
+        outcome = {"status": "deadline_exceeded"}
+    except Exception:
+        # Unknown provider content and exception messages stay private.
+        outcome = {"status": "unavailable"}
+    outcome["wall_ms"] = round((time.perf_counter() - started) * 1000, 3)
+    return outcome
+
+
+async def _latency_manifest(client: httpx.AsyncClient, model: str) -> str:
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        parse_ollama_revision_inventory,
+    )
+    payload = await _native_json(client, "GET", "/api/tags")
+    rows = parse_ollama_revision_inventory(payload)
+    records = [row for row in payload["models"]
+               if row.get("name") == model or row.get("model") == model]
+    matches = [row for row in rows if row.model_id == model]
+    if not (len(records) == len(matches) == 1
+            and matches[0].manifest_sha256 is not None):
+        raise LiveInferenceProofError("native_latency_revision_unverified")
+    return matches[0].manifest_sha256
+
+
+async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
+                           report_path: Path) -> dict:
+    if (os.environ.get("KAREN_CI_OLLAMA_LATENCY_PROOF") != "enabled"
+            or timeout_seconds != _LATENCY_SECONDS):
+        raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
+    endpoint = _get_local_endpoint(base_url, model, timeout_seconds)
+    report = {
+        "scope": "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance",
+        "model": model, "deadline_seconds": _LATENCY_SECONDS,
+        "max_output_tokens": _LATENCY_OUTPUT_TOKENS,
+        "manifest_sha256": None, "revision_consistent": False,
+        "cold": {"status": "not_run"}, "resident": {"status": "not_run"},
+        "queue_duration_proven": False, "executed_model_revision_proven": False,
+    }
+    async with httpx.AsyncClient(
+        base_url=endpoint.base_url.removesuffix("/v1").rstrip("/"),
+        timeout=httpx.Timeout(_LATENCY_SECONDS), trust_env=False,
+        follow_redirects=False,
+    ) as native:
+        try:
+            async with asyncio.timeout(_LATENCY_SECONDS):
+                before = await _latency_manifest(native, model)
+                await _unload(native, model, wait_seconds=_LATENCY_SECONDS)
+                if (await _is_loaded(native, model))[0]:
+                    raise LiveInferenceProofError("native_latency_cold_unverified")
+            report["manifest_sha256"] = before
+            report["cold"] = await _measure_native_latency(native, model)
+            # A cancelled or invalid request is not known to have retired.
+            # Do not dispatch another trial after such a result.
+            if report["cold"]["status"] == "observed":
+                async with asyncio.timeout(_LATENCY_SECONDS):
+                    resident, _ = await _is_loaded(native, model)
+                    if resident and await _latency_manifest(native, model) == before:
+                        report["resident"] = {"status": "eligible"}
+                if report["resident"]["status"] == "eligible":
+                    report["resident"] = await _measure_native_latency(native, model)
+            async with asyncio.timeout(_LATENCY_SECONDS):
+                report["revision_consistent"] = (
+                    await _latency_manifest(native, model) == before
+                )
+        except Exception:
+            # Keep already observed bounded evidence, but no qualification.
+            report["revision_consistent"] = False
+            report["diagnostic_status"] = "unavailable"
+    if report["resident"]["status"] == "eligible":
+        report["resident"] = {"status": "not_run"}
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n",
+                           encoding="utf-8")
+    return report
+
+
 async def run(
     *,
     base_url: str,
@@ -394,7 +533,20 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--timeout-seconds", type=float, default=120.0)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--diagnose-latency", action="store_true")
     args = parser.parse_args()
+
+    if args.diagnose_latency:
+        try:
+            report = asyncio.run(diagnose_latency(
+                base_url=args.base_url, model=args.model,
+                timeout_seconds=args.timeout_seconds, report_path=args.report,
+            ))
+        except Exception:
+            print(json.dumps({"diagnostic_status": "unavailable"}))
+            return 1
+        print(json.dumps(report, sort_keys=True))
+        return 0
 
     # Real host probes fail closed: no skipped checks or canned model output.
     try:
