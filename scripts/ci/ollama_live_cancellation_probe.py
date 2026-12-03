@@ -275,12 +275,15 @@ def _representative_latency_messages() -> list[dict[str, str]]:
     from ai_karen_engine.core.runtime.prompt.prompt_assembler import PromptAssembler
     from ai_karen_engine.core.runtime.prompt.prompt_contract import PromptAssemblyRequest
 
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+
+    decision = ExecutionDecision()
     request = PromptAssemblyRequest(
         workflow_context={
-            "workflow_id": None,
-            "workflow_version": None,
-            "requires_human_gate": False,
-            "requires_resumability": False,
+            "workflow_id": decision.workflow_id,
+            "workflow_version": decision.workflow_version,
+            "requires_human_gate": decision.requires_human_gate,
+            "requires_resumability": decision.requires_resumability,
         },
         messages=[{"role": "user", "content": _LATENCY_PROMPT}],
     )

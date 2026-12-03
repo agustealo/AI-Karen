@@ -289,7 +289,14 @@ async def test_assembled_budget_pressure_trims_history_without_losing_protected_
     ({}, False),
     ({"discourse_guidance": "Continue the established topic."}, False),
     ({"workflow_id": "wf-1"}, True),
-    ({"workflow_version": "v1"}, True),
+    ({"workflow_version": "v1"}, False),
+    ({"workflow_version": "v2"}, True),
+    ({"workflow_version": ""}, True),
+    ({"workflow_version": False}, True),
+    ({"workflow_id": "wf-1", "workflow_version": "v1"}, True),
+    ({"workflow_version": "v1", "requires_human_gate": True}, True),
+    ({"workflow_version": "v1", "requires_resumability": True}, True),
+    ({"workflow_version": "v1", "future_field": None}, True),
     ({"requires_human_gate": True}, True),
     ({"requires_resumability": True}, True),
     ({"requires_human_gate": 0}, True),
@@ -371,3 +378,34 @@ def test_assembled_shape_refuses_unattributed_or_nontext_content():
     assert observe([fixed, fixed], 0) is None
     assert observe([fixed], 2) is None
     assert observe([fixed, {"role": "user", "content": ["private"]}], 1) is None
+
+
+@pytest.mark.asyncio
+async def test_registered_default_chat_omits_inert_real_execution_decision(tmp_path):
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+    from ai_karen_engine.core.runtime.prompt.prompt_registry import PromptRegistry
+    from ai_karen_engine.core.runtime.prompt.prompt_service import PromptRuntimeService
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import _EVIDENCE_FIRST_INSTRUCTION
+
+    decision = ExecutionDecision()
+    context = {
+        "workflow_id": decision.workflow_id,
+        "workflow_version": decision.workflow_version,
+        "requires_human_gate": decision.requires_human_gate,
+        "requires_resumability": decision.requires_resumability,
+    }
+    active = {"role": "user", "content": "In one sentence, explain what a lighthouse does for ships at night."}
+    service = PromptRuntimeService(registry=PromptRegistry(tmp_path))
+    result = await service.assemble_prompt(PromptAssemblyRequest(
+        prompt_id="karen.chat.default", prompt_version="v1.0.0",
+        workflow_context=context, messages=[active],
+    ))
+    assert decision.workflow_id is None and decision.workflow_version == "v1"
+    assert result.messages == [
+        {"role": "system", "content": _EVIDENCE_FIRST_INSTRUCTION,
+         "source": "evidence_first_conversation_contract"},
+        active,
+    ]
+    shape = result.metadata["consumer_token_telemetry"]["assembled_shape"]
+    assert shape["messages"] == 2 and shape["other_prefix_chars"] == 0
+    assert shape["content_chars"] == len(_EVIDENCE_FIRST_INSTRUCTION) + len(active["content"])

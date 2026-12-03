@@ -456,7 +456,13 @@ class PromptAssembler:
                 "requires_resumability",
             }
             and context["workflow_id"] is None
-            and context["workflow_version"] is None
+            and (
+                context["workflow_version"] is None
+                # ExecutionDecision.workflow_version defaults to v1 even
+                # when no workflow is selected. Preserve all other versions.
+                or (type(context["workflow_version"]) is str
+                    and context["workflow_version"] == "v1")
+            )
             and context["requires_human_gate"] is False
             and context["requires_resumability"] is False
         )
