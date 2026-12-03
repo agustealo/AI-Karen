@@ -1781,23 +1781,25 @@ class SqlAutomationRepository:
     @staticmethod
     async def lock_cron_dispatch_claim(
         session: AsyncSession, *, cron_id: str, claim_token: str,
-        tenant_id: str, created_by: str,
+        tenant_id: str, created_by: str, action: str = "execute",
     ) -> Optional[Dict[str, Any]]:
-        """Lock a currently due direct-execution source inside target admission."""
+        """Lock a currently due source in its authorized dispatch transaction."""
+        if action not in ("execute", "enqueue"):
+            raise ValueError("Invalid cron dispatch action")
         row = (await session.execute(text("""
             SELECT job_type, target_id, next_run_at
             FROM public.automation_cron_jobs
             WHERE cron_id = :cron_id
               AND tenant_id = CAST(:tenant_id AS uuid)
               AND created_by = CAST(:created_by AS uuid)
-              AND enabled AND action = 'execute'
+              AND enabled AND action = :action
               AND next_run_at <= clock_timestamp()
               AND claim_token = CAST(:claim_token AS uuid)
               AND claim_expires_at > clock_timestamp()
             FOR UPDATE
         """), {
             "cron_id": cron_id, "claim_token": claim_token,
-            "tenant_id": tenant_id, "created_by": created_by,
+            "tenant_id": tenant_id, "created_by": created_by, "action": action,
         })).mappings().one_or_none()
         return dict(row) if row is not None else None
 

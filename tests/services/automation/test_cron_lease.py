@@ -150,61 +150,49 @@ async def test_claimed_cron_enqueue_requires_durable_queue_receipt(monkeypatch):
     from ai_karen_engine.api_routes.automation import cron
 
     queued = []
+    principal = object()
 
-    async def unavailable_queue(queue, payload, *, tenant_id):
-        queued.append((queue, payload, tenant_id))
+    async def resolve(**kwargs):
+        assert kwargs == {"user_id": "owner-a", "tenant_id": "tenant-a"}
+        return principal
+
+    async def unavailable_queue(*, source_claim, user, occurrence_key):
+        assert user is principal
+        assert (source_claim.kind, source_claim.row_id, source_claim.claim_token) == ("cron", "cron-a", "claim-a")
+        queued.append(occurrence_key)
         return None
 
-    async def forbidden_principal(**kwargs):
-        raise AssertionError("Enqueue mode must not call the execution path")
-
-    monkeypatch.setattr(cron, "enqueue", unavailable_queue)
-    monkeypatch.setattr(cron, "resolve_scheduled_principal", forbidden_principal)
-
+    monkeypatch.setattr(cron, "enqueue_claimed_cron_occurrence", unavailable_queue)
+    monkeypatch.setattr(cron, "resolve_scheduled_principal", resolve)
     with pytest.raises(RuntimeError, match="Durable queue enqueue failed"):
         await cron._dispatch_claimed_cron(_claimed_task(action="enqueue"))
-
-    assert queued == [
-        (
-            "automation",
-            {
-                "cron_id": "cron-a",
-                "target_id": "task-a",
-                "job_type": "Task",
-                "tenant_id": "tenant-a",
-                "created_by": "owner-a",
-                "trigger": "cron",
-                "due_at": "2026-12-03T12:00:00.000000+00:00",
-                "occurrence_key": str(scheduled_occurrence_key(
-                    tenant_id="tenant-a", owner_id="owner-a", source_id="cron-a",
-                    due_at=_claimed_task()["next_run_at"],
-                )),
-            },
-            "tenant-a",
-        ),
-    ]
+    assert queued == [scheduled_occurrence_key(
+        tenant_id="tenant-a", owner_id="owner-a", source_id="cron-a",
+        due_at=_claimed_task()["next_run_at"],
+    )]
 
 
 @pytest.mark.asyncio
 async def test_claimed_cron_enqueue_returns_only_provider_receipt(monkeypatch):
-    """Queue acceptance is reported as a queue ID, not task completion."""
     from ai_karen_engine.api_routes.automation import cron
 
-    async def durable_queue(queue, payload, *, tenant_id):
-        assert queue == "automation"
-        assert payload["created_by"] == "owner-a"
-        assert tenant_id == "tenant-a"
+    principal = object()
+    async def resolve(**kwargs):
+        return principal
+
+    async def durable_queue(*, source_claim, user, occurrence_key):
+        assert user is principal
+        assert source_claim.row_id == "cron-a"
+        assert occurrence_key.version == 5
         return "queue-receipt-1"
 
-    monkeypatch.setattr(cron, "enqueue", durable_queue)
-    assert (
-        await cron._dispatch_claimed_cron(_claimed_task(action="enqueue"))
-        == "queue-receipt-1"
-    )
+    monkeypatch.setattr(cron, "resolve_scheduled_principal", resolve)
+    monkeypatch.setattr(cron, "enqueue_claimed_cron_occurrence", durable_queue)
+    assert await cron._dispatch_claimed_cron(_claimed_task(action="enqueue")) == "queue-receipt-1"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["cancelled", "failure", "success"])
+@pytest.mark.parametrize("outcome", ["cancelled", "failure", "success", "enqueue_failure"])
 async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, outcome):
     """Cancellation leaves a fenced due claim for lease-expiry recovery."""
     from datetime import datetime, timezone
@@ -212,7 +200,7 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
     from ai_karen_engine.api_routes.automation import cron
 
     due = {
-        **_claimed_task(),
+        **_claimed_task(action="enqueue" if outcome == "enqueue_failure" else "execute"),
         "schedule": "0 7 * * *",
         "timezone_id": "America/Detroit",
     }
@@ -242,7 +230,7 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
         calls.append("dispatch")
         if outcome == "cancelled":
             raise asyncio.CancelledError()
-        if outcome == "failure":
+        if outcome in ("failure", "enqueue_failure"):
             raise RuntimeError("dispatch failed")
 
     def resolve_next(schedule, *, now, timezone_id):
@@ -266,6 +254,9 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
     if outcome == "cancelled":
         # The existing lease expires; the original due timestamp stays due.
         assert calls == ["claim", "dispatch"]
+        assert completions == []
+    elif outcome == "enqueue_failure":
+        assert calls == ["claim", "dispatch", "claim"]
         assert completions == []
     else:
         assert len(completions) == 1

@@ -548,6 +548,67 @@ def scheduled_source_authorizer(
     return authorize
 
 
+async def enqueue_claimed_cron_occurrence(
+    *, source_claim: ScheduledSourceClaim, user: UserData,
+    occurrence_key: uuid.UUID,
+) -> str:
+    """Persist one claimed cron occurrence, without executing its target.
+
+    The account, cron source and queue insertion share one transaction. A
+    reclaimed occurrence returns the existing identical queue receipt.
+    """
+    from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+    from ai_karen_engine.persistence.repositories.postgres_queue_client import PostgresQueueClient
+    from ai_karen_engine.services.database.repositories.queue_client import QueueItem
+
+    if not isinstance(source_claim, ScheduledSourceClaim) or source_claim.kind != "cron":
+        raise ScheduledSourceClaimLost("Cron enqueue requires a persisted source")
+    try:
+        token = str(uuid.UUID(source_claim.claim_token))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ScheduledSourceClaimLost("Invalid cron source identity") from exc
+    tenant_id, owner_id = str(user.tenant_id), str(user.user_id)
+    authorize = owned_execution_authorizer(user, context=None)
+
+    async with async_transaction_scope(tenant_id, user_id=owner_id) as session:
+        await authorize(session)
+
+        async def read_source() -> Dict[str, Any]:
+            row = await SqlAutomationRepository.lock_cron_dispatch_claim(
+                session, cron_id=source_claim.row_id, claim_token=token,
+                tenant_id=tenant_id, created_by=owner_id, action="enqueue",
+            )
+            if row is None or scheduled_occurrence_key(
+                tenant_id=tenant_id, owner_id=owner_id,
+                source_id=source_claim.row_id, due_at=row["next_run_at"],
+            ) != occurrence_key:
+                raise ScheduledSourceClaimLost("Cron enqueue source expired or changed")
+            return row
+
+        row = await read_source()
+        if row["job_type"] not in ("Task", "Job", "Sequence") or not row["target_id"]:
+            raise AutomationExecutionError("Invalid persisted cron target")
+        now = datetime.now(timezone.utc)
+        item = QueueItem(
+            id=f"cron-occurrence:{occurrence_key}", queue="automation",
+            tenant_id=tenant_id, created_at=now, available_at=now,
+            payload={
+                "cron_id": source_claim.row_id,
+                "target_id": row["target_id"],
+                "job_type": row["job_type"],
+                "tenant_id": tenant_id,
+                "created_by": owner_id,
+                "trigger": "cron",
+                "due_at": row["next_run_at"].astimezone(timezone.utc).isoformat(timespec="microseconds"),
+                "occurrence_key": str(occurrence_key),
+            },
+        )
+        item_id = await PostgresQueueClient.persist_cron_occurrence(session, item)
+        if await read_source() != row:
+            raise ScheduledSourceClaimLost("Cron enqueue source changed during persistence")
+        return item_id
+
+
 async def _execute_scheduled_saved_task(
     task_id: str,
     *,
@@ -768,6 +829,7 @@ __all__ = [
     "list_saved_task_tool_receipts",
     "AutomationTaskClaimLost",
     "ScheduledSourceClaim", "ScheduledSourceClaimLost",
+    "enqueue_claimed_cron_occurrence",
     "SavedTaskExecution",
     "execute_automation_target",
     "execute_saved_task",

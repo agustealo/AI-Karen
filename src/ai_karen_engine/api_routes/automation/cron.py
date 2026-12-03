@@ -31,12 +31,12 @@ from ai_karen_engine.services.automation.execution import (
     resolve_scheduled_principal,
     scheduled_occurrence_key,
     ScheduledSourceClaim,
+    enqueue_claimed_cron_occurrence,
 )
 from ai_karen_engine.services.automation.queue_lease import (
     run_with_queue_claim_heartbeat,
 )
 from ai_karen_engine.services.database.repositories.queue_accessor import (
-    enqueue,
     get_queue_client,
 )
 from ai_karen_engine.services.database.repositories.queue_client import QueueItem
@@ -151,20 +151,13 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> Optional[str]:
         tenant_id=tenant_id, owner_id=created_by, source_id=cron_id, due_at=due_at,
     )
 
+    principal = await resolve_scheduled_principal(
+        user_id=created_by, tenant_id=tenant_id,
+    )
     if job["action"] == "enqueue":
-        item_id = await enqueue(
-            _AUTOMATION_QUEUE,
-            {
-                "cron_id": cron_id,
-                "target_id": target_id,
-                "job_type": job_type,
-                "tenant_id": tenant_id,
-                "created_by": created_by,
-                "trigger": "cron",
-                "due_at": due_at.astimezone(timezone.utc).isoformat(timespec="microseconds"),
-                "occurrence_key": str(occurrence_key),
-            },
-            tenant_id=tenant_id,
+        item_id = await enqueue_claimed_cron_occurrence(
+            source_claim=ScheduledSourceClaim("cron", cron_id, str(job.get("claim_token") or "")),
+            user=principal, occurrence_key=occurrence_key,
         )
         if not item_id:
             raise RuntimeError("Durable queue enqueue failed")
@@ -178,10 +171,6 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> Optional[str]:
         )
         return item_id
 
-    principal = await resolve_scheduled_principal(
-        user_id=created_by,
-        tenant_id=tenant_id,
-    )
     await execute_automation_target(
         job_type=job_type,
         target_id=target_id,
@@ -228,6 +217,11 @@ async def _cron_executor_loop() -> None:
                         "worker_id": worker_id,
                     },
                 )
+
+            if job["action"] == "enqueue" and error is not None:
+                # Unknown/failed queue persistence is not a dispatch receipt.
+                # Keep the due instant for retry after the source lease expires.
+                continue
 
             # Only a terminal dispatch attempt may advance the recurrence.
             # Cancellation must never acknowledge or skip this occurrence.
