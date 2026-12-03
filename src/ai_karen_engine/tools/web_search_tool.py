@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 from ai_karen_engine.services.tooling.tool_service import BaseTool, ToolMetadata, ToolCategory, ToolParameter, List
 from ai_karen_engine.services.tooling.internet_capability_service import InternetCapabilityService
 from ai_karen_engine.core.runtime.contracts import (
+    ActionExecutionGate,
     AuthorizedExecutionPlan,
     ExecutionContext,
     ExecutionBudgetMeter,
@@ -126,49 +127,52 @@ class WebSearchTool(BaseTool):
         ):
             raise ValueError("Weather observations do not support web source restrictions")
 
+        # A serialized tool request, even from an authenticated HTTP caller,
+        # is not the original RuntimePolicy grant. Standalone consumers use
+        # the governed Search plugin ingress; no child grant is minted here.
+        from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+
         raw_context = dict(context or {})
         authorized_plan = raw_context.get("authorized_plan")
-        if not isinstance(authorized_plan, AuthorizedExecutionPlan):
-            authorized_plan = None
-
         meter = raw_context.get("execution_meter")
         runtime_context = raw_context.get("runtime_search_context")
-        if meter is not None or runtime_context is not None:
-            from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
-
-            if (
-                not isinstance(meter, ExecutionBudgetMeter)
-                or not isinstance(runtime_context, ChatExecutionContext)
-                or authorized_plan is None
-                or not runtime_context.is_runtime_model_plan_authorized(authorized_plan, meter)
-                or "web_search" not in authorized_plan.allowed_tools
-                or any(
-                    raw_context.get(key) != getattr(runtime_context, key)
-                    for key in ("user_id", "tenant_id", "session_id", "correlation_id")
+        if (
+            not isinstance(authorized_plan, AuthorizedExecutionPlan)
+            or not isinstance(meter, ExecutionBudgetMeter)
+            or not isinstance(runtime_context, ChatExecutionContext)
+            or not runtime_context.is_runtime_model_plan_authorized(authorized_plan, meter)
+            or "web_search" not in authorized_plan.allowed_tools
+            or "web.search" not in authorized_plan.allowed_capabilities
+            or raw_context.get("policy_decision_id") != authorized_plan.policy_decision_id
+            or any(
+                raw_context.get(key) != getattr(runtime_context, key)
+                for key in (
+                    "user_id", "tenant_id", "session_id", "correlation_id",
+                    "request_id", "conversation_id",
                 )
-            ):
-                raise PermissionError("Invalid runtime search execution authority")
+            )
+        ):
+            raise PermissionError("Original runtime search authority required; use Chat or Search workspace.")
+        runtime_context.require_authenticated_user()
+        if not await ActionExecutionGate.authorize(authorized_plan, "web_search"):
+            raise PermissionError("Runtime search execution denied.")
+        if (
+            meter.exhausted
+            or meter.tool_calls <= 0
+            or await meter.remaining_admitted_duration_ms() <= 0
+        ):
+            raise PermissionError("Original search execution budget exhausted.")
 
         execution_context = ExecutionContext(
-            request_id=str(raw_context.get("request_id") or ""),
-            correlation_id=str(raw_context.get("correlation_id") or ""),
-            user_id=str(raw_context.get("user_id") or ""),
-            tenant_id=str(raw_context.get("tenant_id") or ""),
-            session_id=raw_context.get("session_id"),
-            conversation_id=raw_context.get("conversation_id"),
-            policy_decision_id=(
-                authorized_plan.policy_decision_id
-                if authorized_plan is not None
-                else raw_context.get("policy_decision_id")
-            ),
-            allowed_capabilities=list(
-                raw_context.get("allowed_capabilities") or []
-            ),
-            budget=(
-                authorized_plan.budget
-                if authorized_plan is not None
-                else None
-            ),
+            request_id=runtime_context.request_id,
+            correlation_id=runtime_context.correlation_id,
+            user_id=runtime_context.user_id,
+            tenant_id=runtime_context.tenant_id,
+            session_id=runtime_context.session_id,
+            conversation_id=runtime_context.conversation_id,
+            policy_decision_id=authorized_plan.policy_decision_id,
+            allowed_capabilities=list(authorized_plan.allowed_capabilities),
+            budget=authorized_plan.budget,
         )
 
         service = self._get_service()
@@ -177,7 +181,7 @@ class WebSearchTool(BaseTool):
             config_override=config_override,
             context=execution_context,
             authorized_plan=authorized_plan,
-            **({"execution_meter": meter} if meter is not None else {}),
+            execution_meter=meter,
         )
 
         return result

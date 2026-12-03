@@ -19,7 +19,7 @@ class StructuredExtractHandler(BaseWebSearchModeHandler):
         "require_citations": True,
         "query_strategy": "targeted_extract",
         "extraction_preference": "schema_first",
-        "allow_llm_fallback": True,
+        "allow_llm_fallback": False,
         "freshness_bias": 0.5,
     }
 

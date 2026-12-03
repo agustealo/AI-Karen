@@ -8,7 +8,7 @@ function isSearchResponse(value: unknown): value is IntelligentSearchResponse {
 
   const record = value as Record<string, unknown>;
   return (
-    record.status === 'needs_location' ||
+    record.status === 'needs_location' || record.status === 'needs_query' ||
     typeof record.summary === 'string' ||
     Array.isArray(record.sources) ||
     Array.isArray(record.results) ||
@@ -23,8 +23,8 @@ function normalizeSearchResponse(value: unknown): IntelligentSearchResponse {
     // The plugin envelope can be HTTP-successful while capability execution
     // failed. Honor execution truth rather than rendering diagnostics as results.
     const status = typeof value.status === 'string' ? value.status.toLowerCase() : '';
-    if (status === 'needs_location') return value;
-    if (status === 'error' || status === 'failed' || value.can_execute === false && value.reason) {
+    if (status === 'needs_location' || status === 'needs_query') return value;
+    if (status === 'error' || status === 'failed' || status === 'permission_denied' || value.can_execute === false) {
       throw new Error(
         typeof value.reason === 'string' && value.reason.trim()
           ? value.reason
@@ -95,6 +95,19 @@ export function normalizeRuntimeSearch(value: unknown, query: string): Intellige
       ...(typeof source.snippet === 'string' ? { snippet: source.snippet } : {}),
       ...(typeof source.content === 'string' ? { content: source.content } : {}),
       ...(typeof source.article_id === 'string' ? { article_id: source.article_id } : {}),
+      // Preserve the producer's evidence classification; do not infer that a
+      // page was fetched merely because it has a snippet or citation.
+      ...(source.evidence_level === 'fetched_page' || source.evidence_level === 'search_snippet'
+        ? { evidence_level: source.evidence_level as 'fetched_page' | 'search_snippet' } : {}),
+      ...(typeof source.domain === 'string' ? { domain: source.domain } : {}),
+      ...(typeof source.publishedDate === 'string' ? { publishedDate: source.publishedDate } : {}),
+      ...(typeof source.readable_content === 'string' ? { readable_content: source.readable_content } : {}),
+      ...(typeof source.article_preview === 'string' ? { article_preview: source.article_preview } : {}),
+      ...(typeof source.full_content === 'string' ? { full_content: source.full_content } : {}),
+      ...(typeof source.markdown === 'string' ? { markdown: source.markdown } : {}),
+      ...(typeof source.article_complete === 'boolean' ? { article_complete: source.article_complete } : {}),
+      ...(typeof source.article_char_count === 'number' && Number.isSafeInteger(source.article_char_count) && source.article_char_count >= 0
+        ? { article_char_count: source.article_char_count } : {}),
     }];
   });
   if (!sources.length) throw new Error('Search returned no usable source evidence.');
@@ -113,12 +126,13 @@ export function normalizeRuntimeSearch(value: unknown, query: string): Intellige
     metadata.degraded_mode === false &&
     typeof metadata.actual_provider === 'string' && Boolean(metadata.actual_provider.trim()) &&
     typeof metadata.actual_model === 'string' && Boolean(metadata.actual_model.trim()) &&
-    typeof response.content === 'string' && Boolean(response.content.trim());
+    typeof response.content === 'string' && Boolean(response.content.trim()) &&
+    citations.length > 0;
   return {
     summary: '',
     query,
     mode: 'general',
-    status: 'success',
+    status: metadata.degraded_mode === true ? 'degraded' : 'success',
     can_execute: true,
     sources,
     citations,
@@ -175,12 +189,13 @@ export const IntelligentSearchApi = {
       response && typeof response === 'object' && 'response' in response
         ? (response as { response?: unknown }).response : undefined,
     ].filter((candidate) => candidate !== undefined);
-    const directResponse = responseCandidates.length === 0 && isSearchResponse(response) &&
-      (response as IntelligentSearchResponse).status === 'needs_location';
-    const locationRequired = directResponse || (responseCandidates.length > 0 &&
-      responseCandidates.every((candidate) =>
-        isSearchResponse(candidate) && candidate.status === 'needs_location'));
-    if (envelope?.success === false && !locationRequired) {
+    const clarificationStatus = (candidate: unknown) => isSearchResponse(candidate) &&
+      (candidate.status === 'needs_location' || candidate.status === 'needs_query')
+      ? candidate.status : null;
+    const firstClarification = clarificationStatus(responseCandidates[0] ?? response);
+    const clarificationRequired = firstClarification !== null &&
+      responseCandidates.every(candidate => clarificationStatus(candidate) === firstClarification);
+    if (envelope?.success === false && !clarificationRequired) {
       throw new Error(envelope.message || 'Search could not be completed. Please try again.');
     }
 

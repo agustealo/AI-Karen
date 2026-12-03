@@ -67,11 +67,13 @@ export function useIntelligentSearch() {
       return;
     }
 
+    // Enter and click can arrive before React publishes the disabled state.
+    if (activeRequest.current) return;
     invalidatePending();
     const requestId = requestSequence.current;
     const controller = new AbortController();
     activeRequest.current = controller;
-    setState((prev) => ({ ...prev, isLoading: true, error: null }));
+    setState((prev) => ({ ...prev, isLoading: true, error: null, isResultsStale: Boolean(prev.response) }));
 
     try {
       const payload = buildPayload(state.mode, state.query, state.options);
@@ -89,6 +91,7 @@ export function useIntelligentSearch() {
         setState((prev) => ({
           ...prev,
           isLoading: false,
+          isResultsStale: Boolean(prev.response),
           error: error instanceof Error ? error : new Error(String(error))
         }));
       }
@@ -96,6 +99,13 @@ export function useIntelligentSearch() {
       if (activeRequest.current === controller) activeRequest.current = null;
     }
   }, [state.query, state.mode, state.options, buildPayload, invalidatePending]);
+
+  const cancelSearch = useCallback(() => {
+    invalidatePending();
+    setState((prev) => ({ ...prev, isLoading: false, error: null,
+      isResultsStale: Boolean(prev.response),
+    }));
+  }, [invalidatePending]);
 
   const resetSearch = useCallback(() => {
     invalidatePending();
@@ -105,16 +115,23 @@ export function useIntelligentSearch() {
     }));
   }, [invalidatePending]);
 
+  const observedMode = state.response?.mode;
+  const resultMode = typeof observedMode === 'string' &&
+    Object.prototype.hasOwnProperty.call(MODE_CONFIG, observedMode)
+    ? observedMode as SearchModeId
+    : state.completedSearch?.mode ?? state.mode;
+
   return {
     state,
     modeConfig: MODE_CONFIG[state.mode],
     // The evidence workspace always reflects the completed request, never
     // mutable draft mode controls. Retained tabs must not disappear on edits.
-    resultModeConfig: MODE_CONFIG[state.completedSearch?.mode ?? state.mode],
+    resultModeConfig: MODE_CONFIG[resultMode],
     setQuery,
     setMode,
     updateOptions,
     executeSearch,
+    cancelSearch,
     resetSearch,
   };
 }

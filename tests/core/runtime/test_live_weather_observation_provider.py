@@ -26,7 +26,14 @@ def test_no_implicit_weather_location() -> None:
 
 
 @pytest.mark.asyncio
-async def test_weather_adapter_returns_timestamped_observation(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("limit", "used", "duration_ms", "expected_requests"),
+    [(None, 0, 30000, 2), (0, 0, 30000, 0), (1, 0, 30000, 1),
+     (2, 0, 30000, 2), (2, 1, 30000, 1), (2, 0, 0, 0)],
+)
+async def test_weather_adapter_returns_timestamped_observation(
+    monkeypatch, limit, used, duration_ms, expected_requests,
+) -> None:
     import ai_karen_engine.services.search.weather_observation_provider as module
 
     requests = []
@@ -63,7 +70,27 @@ async def test_weather_adapter_returns_timestamped_observation(monkeypatch) -> N
 
     monkeypatch.setattr(module.httpx, "AsyncClient", Client)
     monkeypatch.setattr(module, "get_config_value", lambda key, default=None: default)
-    observation = await fetch_weather_observation("What's the weather today in Detroit?")
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudget, ExecutionBudgetMeter
+
+    meter = None if limit is None else ExecutionBudgetMeter(ExecutionBudget(
+        max_external_requests=limit, max_duration_ms=duration_ms,
+    ))
+    if meter is not None:
+        for _ in range(used):
+            assert await meter.reserve_external_request()
+    if expected_requests < 2:
+        with pytest.raises(PermissionError, match="External weather"):
+            await fetch_weather_observation(
+                "What's the weather today in Detroit?", execution_meter=meter,
+            )
+        assert len(requests) == expected_requests
+        assert meter.external_requests == used + expected_requests
+        return
+    observation = await fetch_weather_observation(
+        "What's the weather today in Detroit?", execution_meter=meter,
+    )
+    if meter is not None:
+        assert meter.external_requests == 2
     assert observation["location"] == "Detroit, Michigan, US"
     assert observation["temperature"] == "60 °F"
     assert observation["observed_at"] == "2026-10-14T14:00"

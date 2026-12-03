@@ -679,14 +679,8 @@ class ToolService:
             Tool output with result or error
         """
         try:
-            # Check cache first
-            if self.enable_caching and not tool_input.governed_execution:
-                cached_result = self._get_cached_result(tool_input)
-                if cached_result:
-                    self.metrics["executions_cached"] += 1
-                    return cached_result
-            
-            # Get tool
+            # Resolve the registered implementation before consulting cache:
+            # aliases must not bypass the governed Search admission boundary.
             tool = self.registry.get_tool(tool_input.tool_name)
             if not tool:
                 return ToolOutput(
@@ -697,6 +691,20 @@ class ToolService:
                     request_id=tool_input.request_id
                 )
             
+            runtime_search = getattr(tool.metadata, "name", None) == "web_search"
+            if runtime_search and not tool_input.governed_execution:
+                raise PermissionError(
+                    "Original runtime search authority required; use Chat or Search workspace."
+                )
+            cache_allowed = self.enable_caching and not (
+                tool_input.governed_execution or runtime_search
+            )
+            if cache_allowed:
+                cached_result = self._get_cached_result(tool_input)
+                if cached_result:
+                    self.metrics["executions_cached"] += 1
+                    return cached_result
+
             # Check the actual resolved implementation, not a graph alias.
             if tool_input.workflow_local_compute and (
                 not tool_input.governed_execution
@@ -719,7 +727,7 @@ class ToolService:
             result = await tool.execute(tool_input)
             
             # Cache successful results
-            if self.enable_caching and result.success and not tool_input.governed_execution:
+            if cache_allowed and result.success:
                 self._cache_result(tool_input, result)
             
             # Update metrics

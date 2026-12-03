@@ -204,8 +204,16 @@ class WebSearchDispatcher(ExtensionBase):
                 if isinstance(execution_context, ExtensionExecutionContext)
                 else None
             )
+            standalone = (
+                execution_context.standalone_search_authority(
+                    "intelligent-search", payload=safe_params, transition="started",
+                )
+                if isinstance(execution_context, ExtensionExecutionContext) else None
+            )
+            if isinstance(execution_context, ExtensionExecutionContext) and authority is None:
+                raise PermissionError("Governed search authority is required")
             if authority is not None and (
-                self._internet_service is None or mode != "general"
+                self._internet_service is None or (standalone is None and mode != "general")
             ):
                 raise PermissionError("Governed search acquisition is unavailable")
             prepared = await handler.prepare(query, context)

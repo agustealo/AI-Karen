@@ -345,3 +345,36 @@ async def test_plugin_service_awaits_action_gate_before_kernel(monkeypatch):
     assert result.correlation_id == "corr-1"
     assert result.policy_decision_id == "policy-1"
     assert kernel.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_standalone_search_service_binds_issued_plan_and_one_meter(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    service, kernel = _service()
+    kernel.record["manifest"] = _manifest().model_copy(update={"name": "intelligent-search"})
+    monkeypatch.setattr(kernel, "get_record", lambda plugin_id: kernel.record)
+    monkeypatch.setattr(service, "_validate_parameter_contract", lambda name, params: params)
+    monkeypatch.setattr(service, "_execution_configuration_readiness", AsyncMock(return_value=None))
+    params = {"query": "release notes", "mode": "docs"}
+    result = await service.execute_plugin(
+        "intelligent-search", parameters=params,
+        user_id="user-1", tenant_id="tenant-1", session_id="session-1",
+        correlation_id="corr-1",
+    )
+    assert result.status is ExecutionStatus.COMPLETED
+    request = kernel.request
+    plan, meter = request.context.runtime_authority("intelligent-search")
+    assert plan is request.authorized_plan
+    assert meter.budget is plan.budget
+    assert meter.retains_initial_budget_limits()
+    assert await meter.remaining_admitted_duration_ms() > 0
+    # A caller with a serialized/existing plan cannot reset the quota.
+    result = await service.execute_plugin(
+        "intelligent-search", parameters=params, user_id="user-1",
+        tenant_id="tenant-1", session_id="session-1", correlation_id="corr-1",
+        authorized_plan=plan,
+    )
+    assert result.status is ExecutionStatus.FAILED
+    assert result.error_code == "extension_runtime_authority_invalid"
+    assert kernel.calls == 1

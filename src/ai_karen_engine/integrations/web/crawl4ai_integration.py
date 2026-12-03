@@ -777,21 +777,11 @@ class Crawl4AIIntegration:
                 return JsonXPathExtractionStrategy(schema, verbose=self.settings.verbose)
                 
             elif strategy_type in {"llm", "schema", "instruction"}:
-                from crawl4ai.extraction_strategy import LLMExtractionStrategy
-                
-                # LLM strategy requires provider and other details
-                # If they aren't provided, we use a default instruction-based one if possible
-                instruction = config.get("instruction") or config.get("schema")
-                if not instruction:
-                    return None
-                    
-                return LLMExtractionStrategy(
-                    provider=config.get("provider", "openai/gpt-4o-mini"),
-                    api_token=config.get("api_token"),
-                    instruction=str(instruction),
-                    schema=config.get("schema") if strategy_type == "schema" else None,
-                    verbose=self.settings.verbose
-                )
+                # Never construct an SDK model client from acquisition options.
+                # Deterministic schema/instruction processing belongs to the
+                # existing InternetCapabilityService. Model inference requires
+                # a separate authorized ChatRuntime plan and budget.
+                return None
         except Exception as e:
             logger.warning(f"Failed to build extraction strategy: {e}")
             

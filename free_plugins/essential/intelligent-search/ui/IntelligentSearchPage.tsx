@@ -11,7 +11,7 @@ import { ResultsWorkspace } from './components/ResultsWorkspace';
  */
 export default function IntelligentSearchPage() {
   const {
-    state, modeConfig, resultModeConfig, setQuery, setMode, updateOptions, executeSearch, resetSearch,
+    state, modeConfig, resultModeConfig, setQuery, setMode, updateOptions, executeSearch, cancelSearch, resetSearch,
   } = useIntelligentSearch();
   const [showControls, setShowControls] = React.useState(false);
 
@@ -30,27 +30,25 @@ export default function IntelligentSearchPage() {
               <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
               {showControls ? 'Hide search settings' : 'Search settings'}
             </button>
-            {(state.response || state.isLoading) && <button type="button" onClick={resetSearch}
+            {(state.response || state.isLoading) && <button type="button" onClick={state.isLoading ? cancelSearch : resetSearch}
               className="inline-flex min-h-10 items-center gap-2 rounded-xl px-3 py-2 text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
               <RotateCcw className="h-4 w-4" aria-hidden="true" /> {state.isLoading ? 'Cancel search' : 'Clear'}
             </button>}
           </div>
         </div>
         <div className="flex min-w-0 flex-col gap-4">
-          <aside id="search-advanced-controls" className={showControls
-            ? 'min-w-0'
-            : 'min-w-0'}>
+          <aside id="search-advanced-controls" className="min-w-0">
             <SearchControlsPanel state={state} modeConfig={modeConfig}
               onQueryChange={setQuery} onModeChange={setMode}
               onOptionsChange={updateOptions} onSubmit={executeSearch}
               showAdvanced={showControls} />
           </aside>
           <main className="min-w-0" aria-label="Search evidence and results">
-            {state.isResultsStale && state.response && !state.isLoading && (
+            {state.isResultsStale && state.response && (
               <div role="status" className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-foreground">
                 <strong>Previous search evidence.</strong> These results belong to your last completed search
                 {state.completedSearch?.query ? ` for “${state.completedSearch.query}”` : ""}.
-                Your search settings have changed. Run Search to update the results.
+                {state.isLoading ? ' A new search is in progress.' : ' Run Search to update the results.'}
               </div>
             )}
             <ResultsWorkspace state={state} modeConfig={resultModeConfig} />

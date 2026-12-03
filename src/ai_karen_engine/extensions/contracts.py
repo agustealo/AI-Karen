@@ -18,7 +18,7 @@ try:
 except ImportError:
     from ai_karen_engine.pydantic_stub import BaseModel, ConfigDict, Field
 
-from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
+from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan, ExecutionContext
 
 
 class TrustTier(str, Enum):
@@ -292,6 +292,8 @@ class ExtensionExecutionContext:
             or not self._matches_runtime_authority(runtime_context, plan, plugin_id)
         ):
             raise PermissionError("extension_runtime_authority_invalid")
+        if self.__dict__.get("_standalone_search_authority") is not None:
+            raise PermissionError("extension_runtime_authority_invalid")
         binding = self.__dict__.get("_runtime_authority")
         if binding is not None:
             if not (
@@ -321,8 +323,51 @@ class ExtensionExecutionContext:
             )
         )
 
+    def _standalone_search_scope(self) -> ExecutionContext:
+        """Project the outer invocation into the existing inner runtime contract."""
+        return ExecutionContext(
+            request_id=self.request_id, correlation_id=self.correlation_id,
+            user_id=self.user_id, tenant_id=self.tenant_id, session_id=self.session_id,
+            conversation_id=self.conversation_id, policy_decision_id=self.policy_decision_id,
+            allowed_capabilities=list(self.allowed_capabilities),
+            resource_scope=dict(self.resource_scope), audit_context=self.to_audit_dict(),
+        )
+
+    def bind_standalone_search_authority(
+        self, issuer: Any, decision: Any, plan: AuthorizedExecutionPlan,
+        payload: Dict[str, Any],
+    ) -> None:
+        """Bind at the composition edge; Core never imports extension types."""
+        if (self.__dict__.get("_runtime_authority") is not None
+                or self.__dict__.get("_standalone_search_authority") is not None):
+            raise PermissionError("extension_runtime_authority_invalid")
+        binding = issuer.bind_standalone_search_policy(
+            owner=self, context=self._standalone_search_scope(), decision=decision,
+            plan=plan, payload=payload,
+        )
+        object.__setattr__(self, "_standalone_search_authority", (issuer, binding))
+
+    def standalone_search_authority(
+        self, plugin_id: str, *, payload: Optional[Dict[str, Any]] = None,
+        transition: Optional[str] = None,
+    ) -> Optional[tuple[Any, Any]]:
+        """Project the policy issuer's original standalone grant, never mint one."""
+        issued = self.__dict__.get("_standalone_search_authority")
+        if issued is None:
+            return None
+        if plugin_id != "intelligent-search":
+            raise PermissionError("extension_runtime_authority_invalid")
+        issuer, binding = issued
+        return issuer.verify_standalone_search_policy(
+            owner=self, context=self._standalone_search_scope(), binding=binding,
+            payload=payload, transition=transition,
+        )
+
     def runtime_authority(self, plugin_id: str) -> Optional[tuple[Any, Any]]:
         """Return the original plan and meter only for this bound instance."""
+        standalone = self.standalone_search_authority(plugin_id)
+        if standalone is not None:
+            return standalone
         binding = self.__dict__.get("_runtime_authority")
         if binding is None:
             return None
