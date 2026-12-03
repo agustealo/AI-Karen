@@ -302,7 +302,7 @@ export default function SequencesPage() {
           <div className="min-w-0 space-y-4 xl:col-span-2">
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-semibold">Active Job Definitions</h3>
-              <Button variant="outline" size="sm" onClick={fetchJobs} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
+              <Button variant="outline" size="sm" onClick={() => void fetchJobs()} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
             </div>
             
             {isAuthLoading ? (
