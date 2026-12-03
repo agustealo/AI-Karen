@@ -201,6 +201,71 @@ class PremiseAssessmentInput:
         return sha256(encoded).hexdigest()
 
 
+    def supports_formalization(self) -> bool:
+        """Bound the optional interpretation contract before hashing or generation."""
+        return (
+            len(self.premises) <= 128
+            and len(self.candidate) <= 65536
+            and sum(map(len, self.premises)) <= 65536
+        )
+
+    def to_formalization_payload(self) -> dict[str, Any]:
+        """Reuse original assessment identity; never bind replacement prose."""
+        if not self.supports_formalization():
+            raise ValueError("formalization_input_too_large")
+        return {
+            **self.to_assessor_payload(),
+            "schema_version": "premise_formalization_v1",
+            "input_sha256": self.input_sha256,
+        }
+
+    def to_formalization_schema(self) -> dict[str, Any]:
+        """Portable wire shape; ordered coverage and aggregate limits stay in parser.
+
+        Null candidate is an explicit abstention, not a successful proposal.
+        Empty statement groups are representable for abstention; the parser
+        admits no derivation from an incomplete group.
+        """
+        source = self.to_formalization_payload()
+        rows = [
+            {
+                "type": "object",
+                "properties": {
+                    "ordinal": {"type": "integer", "const": row["ordinal"]},
+                    "content_sha256": {"type": "string", "const": row["content_sha256"]},
+                    "statements": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "maxItems": 128,
+                    },
+                },
+                "required": ["ordinal", "content_sha256", "statements"],
+                "additionalProperties": False,
+            }
+            for row in source["premises"]
+        ]
+        return {
+            "type": "object",
+            "properties": {
+                "schema_version": {"type": "string", "const": "premise_formalization_v1"},
+                "input_sha256": {"type": "string", "const": source["input_sha256"]},
+                "premises": {
+                    "type": "array",
+                    "items": rows[0] if len(rows) == 1 else {"anyOf": rows},
+                    "minItems": len(rows),
+                    "maxItems": len(rows),
+                },
+                "candidate": {
+                    "anyOf": [
+                        {"type": "string", "minLength": 1, "maxLength": 256},
+                        {"type": "null"},
+                    ],
+                },
+            },
+            "required": ["schema_version", "input_sha256", "premises", "candidate"],
+            "additionalProperties": False,
+        }
+
     def to_response_schema(self) -> dict[str, Any]:
         """Constrain generation to this input; the validator remains authoritative."""
         references = [

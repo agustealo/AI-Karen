@@ -175,9 +175,7 @@ class ResponseValidator:
         if (
             type(raw) is not str or not raw or len(raw) > 65536
             or type(binding) is not PremiseAssessmentInput
-            or len(binding.premises) > 128
-            or len(binding.candidate) > 65536
-            or sum(map(len, binding.premises)) > 65536
+            or not binding.supports_formalization()
         ):
             return None
         try:
@@ -193,6 +191,12 @@ class ResponseValidator:
                 or type(payload["candidate"]) is not str
                 or len(payload["candidate"]) > 256
             ):
+                return None
+            # The portable schema is a wire constraint, never sufficient
+            # admission. Full ordered coverage and aggregate bounds follow.
+            from jsonschema import Draft202012Validator
+
+            if not Draft202012Validator(binding.to_formalization_schema()).is_valid(payload):
                 return None
             groups: list[tuple[str, ...]] = []
             flat: list[str] = []
