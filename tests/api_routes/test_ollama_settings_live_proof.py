@@ -386,3 +386,103 @@ def test_live_proof_refuses_unverified_assembled_shape(source, overrides):
     }}}, 2)
     assert result["assembled_prompt_shape"] is None
     assert "private" not in str(result)
+
+
+@pytest.mark.parametrize("fault", [None, "alias", "missing", "drift", "wrong_model",
+                                    "no_actual_model", "truncated", "fallback", "degraded"])
+def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failure(
+    monkeypatch, fault,
+):
+    from urllib.parse import urlsplit
+    from scripts.ci import ollama_settings_live_proof as proof
+
+    a, b = "fixture:a", "fixture:b"
+    endpoint = "http://host.docker.internal:11434/v1"
+    selected = a
+    saved_models = []
+    sessions = []
+
+    def request(url, *, timeout, cookies=None, method="GET", body=None):
+        nonlocal selected
+        path = urlsplit(url).path
+        assert timeout == 120
+        if path == "/api/tags":
+            assert cookies is None
+            second_digest = "a" * 64 if fault == "alias" else "b" * 64
+            if fault == "drift" and sessions:
+                second_digest = "c" * 64
+            rows = [{"name": a, "model": a, "digest": "a" * 64}]
+            if fault != "missing":
+                rows.append({"name": b, "model": b, "digest": second_digest})
+            return {"models": rows}
+        assert cookies == "cookie-jar"
+        if path == "/api/settings/model":
+            if method == "PUT":
+                assert body == {
+                    "provider": "ollama", "model": body["model"],
+                    "base_url": endpoint, "runtime_source": "host",
+                    "chat_response_mode": "non_streaming",
+                }
+                selected = body["model"]
+                saved_models.append(selected)
+            else:
+                assert method == "GET" and body is None
+            return {
+                "selected_provider": "ollama", "selected_model": selected,
+                "chat_response_mode": "non_streaming",
+                "providers": [{"id": "ollama", "enabled": True,
+                               "selected_model": selected, "base_url": endpoint,
+                               "runtime_source": "host",
+                               "runtime_options": [{"source": "host", "available": True}]}],
+            }
+        if path == "/api/settings/model/providers/ollama/models":
+            return {"provider": "ollama", "models": [
+                {"id": model, "is_installed": True} for model in (a, b)
+            ]}
+        if path == "/api/runtime/providers":
+            return {"default_provider": "ollama", "default_model": selected,
+                    "providers": [{"id": "ollama", "selected_model": selected,
+                                   "models": [{"id": model, "available": True}
+                                              for model in (a, b)]}]}
+        assert path == "/api/chat" and method == "POST"
+        assert set(body) == {"messages", "session_id", "max_tokens", "temperature", "stream"}
+        assert body["max_tokens"] == 512 and body["stream"] is False
+        assert body["session_id"] not in sessions
+        sessions.append(body["session_id"])
+        metadata = {"actual_provider": "ollama-local", "actual_model": selected,
+                    "response_source": "model", "fallback_level": 0,
+                    "degraded_mode": False, "finish_reason": "stop"}
+        if selected == b:
+            if fault == "wrong_model":
+                metadata["actual_model"] = a
+            elif fault == "no_actual_model":
+                metadata.pop("actual_model")
+            elif fault == "truncated":
+                metadata.update(finish_reason="length", output_truncated=True,
+                                degraded_mode=True, degradation_reason="output_token_limit")
+            elif fault == "fallback":
+                metadata["fallback_level"] = 1
+            elif fault == "degraded":
+                metadata["degraded_mode"] = True
+        return {"content": "Synthetic controlled response", "model": selected,
+                "metadata": metadata}
+
+    monkeypatch.setattr(proof, "_request", request)
+    kwargs = dict(api_url="http://127.0.0.1:18000", ollama_url="http://127.0.0.1:11434",
+                  backend_ollama_url=endpoint, cookie_file="cookie-jar",
+                  configured_model=a, switch_model=b, timeout=120)
+    if fault is None:
+        report = proof.run_switching(**kwargs)
+        assert report["status"] == "passed"
+        assert report["verification"] == "authenticated_ollama_settings_model_switch_aba"
+        assert report["distinct_installed_manifests"] is True
+        assert report["executed_model_revision_proven"] is False
+        assert [stage["actual_model"] for stage in report["stages"]] == [a, b, a]
+        assert saved_models == [a, b, a]
+        assert len(sessions) == 3
+    else:
+        with pytest.raises(LiveProofError):
+            proof.run_switching(**kwargs)
+        expected = [] if fault in {"alias", "missing"} else [a] if fault == "drift" else [a, b]
+        assert saved_models == expected
+        assert len(sessions) == len(expected)
