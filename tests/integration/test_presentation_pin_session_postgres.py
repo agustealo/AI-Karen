@@ -238,7 +238,57 @@ async def test_real_postgres_session_authority_blocks_revoked_and_drifted_http_m
             )).scalar_one()
             account.roles = ["user"]
 
-        # An independently committed logout cannot slip between the guarded
+        # Scheduled execution's account-only admission must serialize with
+        # role removal independently of any active browser session.
+        async def revoke_role():
+            async with maker.begin() as session:
+                row = (await session.execute(
+                    select(AuthUser).where(AuthUser.user_id == user_id).with_for_update()
+                )).scalar_one()
+                row.roles = ["readonly"]
+
+        async def assert_blocked(holder, pending, message):
+            for _ in range(100):
+                if await raw.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a "
+                    "WHERE $1 = ANY(pg_blocking_pids(a.pid)))", holder,
+                ):
+                    return
+                assert not pending.done(), message
+                await asyncio.sleep(0.05)
+            pytest.fail(message)
+
+        role_change = None
+        try:
+            async with maker.begin() as tx:
+                account = await service.lock_user_account_in_transaction(
+                    user_id=str(user_id), tenant_id=str(tenant_id), db_session=tx,
+                )
+                assert account is not None and account.roles == ["user"]
+                assert await service.lock_user_account_in_transaction(
+                    user_id=str(user_id), tenant_id=str(other_tenant_id), db_session=tx,
+                ) is None
+                holder = (await tx.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                role_change = asyncio.create_task(revoke_role())
+                await assert_blocked(holder, role_change, "Role removal bypassed account lock")
+                assert not role_change.done()
+            await asyncio.wait_for(role_change, timeout=10)
+        finally:
+            if role_change is not None and not role_change.done():
+                role_change.cancel()
+                await asyncio.gather(role_change, return_exceptions=True)
+        async with maker.begin() as tx:
+            account = await service.lock_user_account_in_transaction(
+                user_id=str(user_id), tenant_id=str(tenant_id), db_session=tx,
+            )
+            assert account is not None and account.roles == ["readonly"]
+        async with maker.begin() as session:
+            account = (await session.execute(
+                select(AuthUser).where(AuthUser.user_id == user_id)
+            )).scalar_one()
+            account.roles = ["user"]
+
+        # An independently committed logout cannot slip between either guarded
         # mutation's auth check and commit. Verify PostgreSQL's lock graph.
         async def revoke():
             async with maker.begin() as session:
@@ -248,35 +298,34 @@ async def test_real_postgres_session_authority_blocks_revoked_and_drifted_http_m
                 )).scalar_one()
                 row.is_active = False
 
-        logout = None
-        try:
-            async with maker.begin() as tx:
-                await task_context.revalidate_runtime_task_execution_session(db_session=tx)
-                holder = (await tx.execute(text("SELECT pg_backend_pid()"))).scalar_one()
-                logout = asyncio.create_task(revoke())
-                for _ in range(100):
-                    if await raw.fetchval(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a "
-                        "WHERE $1 = ANY(pg_blocking_pids(a.pid)))", holder,
-                    ):
-                        break
-                    assert not logout.done(), "Logout bypassed the held authorization lock"
-                    await asyncio.sleep(0.05)
-                else:
-                    pytest.fail("Logout did not block on the task authorization transaction")
-                await task_context.revalidate_runtime_task_execution_session(db_session=tx)
-                assert not logout.done()
-            await asyncio.wait_for(logout, timeout=10)
-        finally:
-            if logout is not None and not logout.done():
-                logout.cancel()
-                await asyncio.gather(logout, return_exceptions=True)
-        with pytest.raises(PermissionError, match="runtime_attachment_session_revoked"):
-            async with maker.begin() as tx:
-                await task_context.revalidate_runtime_task_creation_session(db_session=tx)
-        with pytest.raises(PermissionError, match="runtime_attachment_session_revoked"):
-            async with maker.begin() as tx:
-                await task_context.revalidate_runtime_task_execution_session(db_session=tx)
+        for guard in (
+            task_context.revalidate_runtime_task_creation_session,
+            task_context.revalidate_runtime_task_execution_session,
+        ):
+            async with maker.begin() as session:
+                row = (await session.execute(
+                    select(AuthSession).where(AuthSession.user_id == user_id)
+                )).scalar_one()
+                row.is_active = True
+            logout = None
+            try:
+                async with maker.begin() as tx:
+                    await guard(db_session=tx)
+                    holder = (await tx.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                    logout = asyncio.create_task(revoke())
+                    await assert_blocked(
+                        holder, logout, "Logout bypassed the held authorization lock",
+                    )
+                    await guard(db_session=tx)
+                    assert not logout.done()
+                await asyncio.wait_for(logout, timeout=10)
+            finally:
+                if logout is not None and not logout.done():
+                    logout.cancel()
+                    await asyncio.gather(logout, return_exceptions=True)
+            with pytest.raises(PermissionError, match="runtime_attachment_session_revoked"):
+                async with maker.begin() as tx:
+                    await guard(db_session=tx)
 
         async with maker.begin() as session:
             row = (await session.execute(

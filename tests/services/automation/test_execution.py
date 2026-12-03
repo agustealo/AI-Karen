@@ -29,6 +29,9 @@ class FakeRepository:
         self.completed = []
         self.claims = []
 
+    def in_transaction(self):
+        return True
+
     async def mark_task_running(
         self, task_id, tenant_id, *, claim_token, lease_seconds, created_by,
         authorize_claim,

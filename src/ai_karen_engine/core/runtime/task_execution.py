@@ -131,13 +131,16 @@ async def execute_task_definition(
 ) -> ChatExecutionResult:
     """Execute a saved task through the single authoritative ChatRuntime."""
     task_id = str(task.get("id") or "").strip()
-    expected = build_task_execution_context(
-        task_id, user=user, request_id=request_id, correlation_id=correlation_id,
-    )
     if context is None:
-        context = expected
-    elif context.authenticated_user is not user or context != expected:
-        raise PermissionError("task_execution_context_changed")
+        context = build_task_execution_context(
+            task_id, user=user, request_id=request_id, correlation_id=correlation_id,
+        )
+    else:
+        expected = build_task_execution_context(
+            task_id, user=user, request_id=request_id, correlation_id=correlation_id,
+        )
+        if context.authenticated_user is not user or context != expected:
+            raise PermissionError("task_execution_context_changed")
     requested_agents = _requested_agents(task)
     request = ChatExecutionRequest(
         messages=[{"role": "user", "content": _task_message(task)}],
