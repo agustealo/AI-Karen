@@ -33,13 +33,17 @@ def main() -> None:
         cmd = [
             "curl", "--silent", "--show-error", "--max-time", "90",
             "--cookie", args.cookie_file, "--request", method,
-            "--write-out", "\n%{http_code}", base + path,
+            "--write-out", "\n%{http_code}\n%header{x-karen-history-replay-reason}", base + path,
         ]
         if payload is not None:
             cmd += ["-H", "Content-Type: application/json", "--data", json.dumps(payload)]
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        body, code = result.stdout.rsplit("\n", 1)
-        assert int(code) == expected, f"{method} {path.split('/')[2]} returned HTTP {code}"
+        body, code, reason = result.stdout.rsplit("\n", 2)
+        # Only the canonical fixed reason header, not response content.
+        safe_reason = reason if re.fullmatch(r"[a-z_]{1,80}", reason) else "none"
+        assert int(code) == expected, (
+            f"{method} {path.split('/')[2]} returned HTTP {code}; replay_reason={safe_reason}"
+        )
         return body
 
     def sql(statement: str):
@@ -209,8 +213,11 @@ def main() -> None:
         )
         assert counts() == stable_counts, "Expired-lease save left a task, receipt or cron"
         assert sql(f"SELECT count(*) FROM public.automation_tasks WHERE {scope} AND name='{fault_purpose}'") == "0"
-        denied_history = json.loads(http(f"/api/chat/ag-ui/threads/{fault_thread}/history"))["replayEvents"]
-        assert not any(event.get("name") == save_name for event in denied_history)
+        print("Standalone task late-denial SQL proof: fault reached, both inserts rolled back, "
+              "no cron or live saved event.")
+        denied_history = json.loads(http(f"/api/chat/ag-ui/threads/{fault_thread}/history"))
+        assert denied_history["messages"][-1]["content"] == denied
+        assert not any(event.get("name") == save_name for event in denied_history["replayEvents"])
     finally:
         sql(f"""
             DROP TRIGGER {fixture} ON public.automation_tasks;

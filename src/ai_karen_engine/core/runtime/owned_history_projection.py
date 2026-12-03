@@ -35,6 +35,7 @@ from ai_karen_engine.core.runtime.plugin_management_contract import (
 from ai_karen_engine.core.runtime.automation_receipt_contract import (
     validate_automation_proposal,
     standalone_task_display_event,
+    STANDALONE_TASK_SAVE_CAPABILITY,
     validate_automation_receipt,
 )
 from ai_karen_engine.services.database.repositories.conversation_repository import (
@@ -149,6 +150,19 @@ def _is_bounded_direct_capability_status_context(metadata: Mapping[str, Any]) ->
         return False
     resp = metadata.get("response_source")
     status = structured.get("status")
+    # A save whose commit could not be verified is not a successful receipt
+    # and is not proof that nothing was persisted. Restore only its bounded
+    # text/status, never an action, receipt or a generic unknown status.
+    if status == "unverified":
+        return (
+            resp == "capability_unavailable"
+            and metadata.get("degraded_mode") is True
+            and metadata.get("capability_executor") == STANDALONE_TASK_SAVE_CAPABILITY
+            and structured == {
+                "status": "unverified",
+                "required_capability": STANDALONE_TASK_SAVE_CAPABILITY,
+            }
+        )
     valid_pair = (
         (resp == "capability_unavailable" and metadata.get("degraded_mode") is True and status == "unavailable")
         or (resp in {"missing_context", "capability_unavailable"} and status == "needs_input")

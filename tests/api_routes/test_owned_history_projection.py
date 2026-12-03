@@ -1064,6 +1064,59 @@ def test_attested_bounded_direct_capability_status_restores_without_forging_pres
         project_owned_history(snapshot, attestations={})
 
 
+def test_attested_unverified_standalone_save_restores_only_bounded_text():
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        STANDALONE_TASK_SAVE_CAPABILITY,
+    )
+    from ai_karen_engine.core.runtime.direct_capability_executor import DirectCapabilityResult
+
+    answer = "The task save could not be verified. Check Task Definitions before retrying."
+    result = DirectCapabilityResult(
+        handled=True, success=False, degraded=True, source="capability_unavailable",
+        source_id=STANDALONE_TASK_SAVE_CAPABILITY, error="standalone_task_save_unverified",
+        text=answer, payload={"status": "unverified",
+                             "required_capability": STANDALONE_TASK_SAVE_CAPABILITY},
+    )
+    msg = assistant({"source": "chat_runtime", "request_id": REQUEST_ID,
+                     **result.normalized_metadata()})
+    msg.content = result.text
+    snapshot = saved([msg])
+    proof = attested(snapshot)
+    projected = project_owned_history(snapshot, attestations=proof)
+    assert projected["messages"][0]["content"] == answer
+    assert not any(event.get("name") in {
+        "karen.standalone_task_save_receipt.v1", "karen.standalone_task_proposal.v1",
+        "karen.automation_receipt.v1", "karen.presentation.v1",
+    } for event in projected["replayEvents"])
+    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
+        project_owned_history(snapshot, attestations={})
+    msg.content = "Task saved"
+    with pytest.raises(UnreplayableHistory, match="modified_attested_message"):
+        project_owned_history(snapshot, attestations=proof)
+
+
+@pytest.mark.parametrize("change", [
+    {"capability_executor": "automation.create"},
+    {"degraded_mode": False},
+    {"response_source": "standalone_task_save"},
+    {"structured_content": {"status": "unverified", "required_capability": "web.search"}},
+    {"structured_content": {"status": "unverified", "required_capability": "automation.task.save",
+                            "next_action": "retry"}},
+    {"structured_content": {"status": "unverified", "required_capability": "automation.task.save",
+                            "standalone_task_save_receipt": {"status": "saved"}}},
+])
+def test_unverified_save_history_rejects_forged_authority_even_with_digest(change):
+    metadata = {
+        "source": "chat_runtime", "request_id": REQUEST_ID,
+        "actual_provider": None, "actual_model": None,
+        "runtime_engine": "direct_capability", "response_source": "capability_unavailable",
+        "degraded_mode": True, "capability_executor": "automation.task.save",
+        "structured_content": {"status": "unverified", "required_capability": "automation.task.save"},
+    }
+    with pytest.raises(UnreplayableHistory, match="unsupported_rich_history"):
+        project_attested(saved([assistant({**metadata, **change})]))
+
+
 def test_direct_capability_status_rejects_unbounded_or_mismatched_structured_content():
     bad_cases = [
         # Wrong status for capability_unavailable
