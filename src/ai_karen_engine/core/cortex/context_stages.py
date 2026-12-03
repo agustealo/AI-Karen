@@ -31,9 +31,11 @@ def build_context_requirements(
     """Stage 1: translate preliminary cognition into typed evidence requirements."""
     ctx = request.context
     requirements: list[ContextRequirement] = []
-    from ai_karen_engine.core.runtime.automation_receipt_contract import STANDALONE_TASK_SAVE_CAPABILITY
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        STANDALONE_TASK_SAVE_CAPABILITY, STANDALONE_TASK_PROPOSE_CAPABILITY,
+    )
 
-    if preliminary.intent == STANDALONE_TASK_SAVE_CAPABILITY:
+    if preliminary.intent in {STANDALONE_TASK_SAVE_CAPABILITY, STANDALONE_TASK_PROPOSE_CAPABILITY}:
         # The mutation has its own exact attested transcript binding. Do not
         # add optional recall, proactive context, or reasoning to this action.
         return ContextRequirements(

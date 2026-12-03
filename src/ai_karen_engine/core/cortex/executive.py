@@ -87,10 +87,14 @@ class CortexExecutionDecider:
             None,
         )
         from ai_karen_engine.core.runtime.automation_receipt_contract import (
-            STANDALONE_TASK_SAVE_CAPABILITY, validated_standalone_confirmation,
+            STANDALONE_TASK_SAVE_CAPABILITY, STANDALONE_TASK_PROPOSE_CAPABILITY,
+            validated_standalone_confirmation,
         )
+        from ai_karen_engine.core.cortex.routing_intents import is_standalone_task_proposal_request
 
-        if getattr(request, "standalone_task_confirmation", None) is not None:
+        confirmed = getattr(request, "standalone_task_confirmation", None) is not None
+        if confirmed or is_standalone_task_proposal_request(latest_user):
+            capability = STANDALONE_TASK_SAVE_CAPABILITY if confirmed else STANDALONE_TASK_PROPOSE_CAPABILITY
             # Internal continuation only; a keyword or metadata cannot select
             # this mutation. CORTEX recommends a route, never a grant.
             incompatible = self._force_graph or any(meta.get(key) for key in (
@@ -102,14 +106,20 @@ class CortexExecutionDecider:
                 "approval_id", "clarification_effective_query",
             ))
             forbidden = list(meta.get("forbidden_capabilities") or [])
-            if incompatible or validated_standalone_confirmation(request) is None:
-                forbidden.append(STANDALONE_TASK_SAVE_CAPABILITY)
+            if (
+                incompatible
+                or getattr(request, "attachment_references", None)
+                or getattr(request, "search_retrieval_options", None) is not None
+                or (confirmed and validated_standalone_confirmation(request) is None)
+            ):
+                forbidden.append(capability)
             return ExecutionDecision(
-                intent=STANDALONE_TASK_SAVE_CAPABILITY, intent_confidence=1.0,
-                required_capabilities=[STANDALONE_TASK_SAVE_CAPABILITY],
+                intent=capability, intent_confidence=1.0,
+                required_capabilities=[capability],
                 forbidden_capabilities=list(dict.fromkeys(forbidden)),
                 max_model_calls=0, max_steps=1,
-                reason_codes=["attested_standalone_task_confirmation"],
+                reason_codes=["attested_standalone_task_confirmation" if confirmed
+                              else "explicit_standalone_task_authoring"],
                 policy_constraints={
                     "direct_capability": True, "memory_write_requested": False,
                     "memory_write_denied": True,

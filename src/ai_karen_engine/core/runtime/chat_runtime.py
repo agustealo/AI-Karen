@@ -890,8 +890,8 @@ class ChatRuntime:
                     extra={"error_code": "SEARCH_RETRIEVAL_UNSUPPORTED"},
                 ),
             )
-        if decision.intent == "automation.task.save" and (
-            set(decision.required_capabilities) != {"automation.task.save"}
+        if decision.intent in {"automation.task.save", "automation.task.propose"} and (
+            set(decision.required_capabilities) != {decision.intent}
             or decision.requires_human_gate
         ):
             self._emitter.emit(
@@ -1759,8 +1759,8 @@ class ChatRuntime:
                 sequence, request_id, response_id, conversation_id,
             )
             return
-        if decision.intent == "automation.task.save" and (
-            set(decision.required_capabilities) != {"automation.task.save"}
+        if decision.intent in {"automation.task.save", "automation.task.propose"} and (
+            set(decision.required_capabilities) != {decision.intent}
             or decision.requires_human_gate
         ):
             denial = {"status": "error", "error_code": "STANDALONE_TASK_SAVE_DENIED",
@@ -3483,9 +3483,13 @@ class ChatRuntime:
         )
         from ai_karen_engine.core.cortex.routing_intents import (
             parse_attached_document_command, parse_owner_generated_text_request,
+            is_standalone_task_proposal_request,
         )
 
-        if getattr(request, "standalone_task_confirmation", None) is not None:
+        if (
+            getattr(request, "standalone_task_confirmation", None) is not None
+            or is_standalone_task_proposal_request(self._extract_user_message(request.messages))
+        ):
             return False
         user_text = self._extract_user_message(request.messages)
         return (

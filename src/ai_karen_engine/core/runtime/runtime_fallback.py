@@ -27,6 +27,7 @@ _ACTIONABLE_NON_LLM_INTENTS = frozenset({
     "plugin.inspect",
     "automation.create",
     "automation.task.save",
+    "automation.task.propose",
     "planner.create",
     "planner.update",
     "planner.read",

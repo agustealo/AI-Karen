@@ -214,6 +214,7 @@ def validate_standalone_task_save_receipt(raw: Any) -> StandaloneTaskSaveReceipt
 
 
 STANDALONE_TASK_SAVE_CAPABILITY = "automation.task.save"
+STANDALONE_TASK_PROPOSE_CAPABILITY = "automation.task.propose"
 
 
 def is_standalone_task_affirmation(answer: Any) -> bool:
@@ -222,6 +223,24 @@ def is_standalone_task_affirmation(answer: Any) -> bool:
         r"save it|save that task|yes,? save it)[.!]?",
         " ".join(answer.casefold().split()),
     ) is not None
+
+
+def standalone_task_scope_valid(request: Any) -> bool:
+    """Require a runtime-owned lease and frozen persona for task authoring."""
+    context = request.context
+    lease = request.runtime_run_lease
+    snapshot = request.persona_snapshot
+    return bool(
+        not request.attachment_references
+        and request.search_retrieval_options is None
+        and lease is not None and snapshot is not None
+        and snapshot.matches(context) and snapshot.status in {"ready", "none"}
+        and (not snapshot.memory_filter_required or snapshot.persona_id)
+        and (lease.tenant_id, lease.user_id, lease.conversation_id,
+             lease.request_id, lease.correlation_id)
+        == (context.tenant_id, context.user_id, context.conversation_id,
+            context.request_id, context.correlation_id)
+    )
 
 
 def validated_standalone_confirmation(request: Any) -> StandaloneTaskProposalBinding | None:
@@ -233,20 +252,7 @@ def validated_standalone_confirmation(request: Any) -> StandaloneTaskProposalBin
     binding = request.standalone_task_confirmation
     messages = request.messages
     context = request.context
-    lease = request.runtime_run_lease
-    snapshot = request.persona_snapshot
-    if (
-        binding is None or request.attachment_references
-        or request.search_retrieval_options is not None
-        or len(messages) < 3 or lease is None
-        or snapshot is None or not snapshot.matches(context)
-        or snapshot.status not in {"ready", "none"}
-        or (snapshot.memory_filter_required and not snapshot.persona_id)
-        or (lease.tenant_id, lease.user_id, lease.conversation_id,
-            lease.request_id, lease.correlation_id)
-        != (context.tenant_id, context.user_id, context.conversation_id,
-            context.request_id, context.correlation_id)
-    ):
+    if binding is None or len(messages) < 3 or not standalone_task_scope_valid(request):
         return None
     original, assistant, current = messages[-3:]
     if (

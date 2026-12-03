@@ -117,7 +117,7 @@ class RuntimeDecisionPipeline:
         if get_runtime_settings().features.enable_verification_strategy_policy_probe:
             direct_plan = (
                 policy.allowed
-                and authorized_decision.intent != "automation.task.save"
+                and authorized_decision.intent not in {"automation.task.save", "automation.task.propose"}
                 and authorized_decision.topology == ExecutionTopology.DIRECT
                 and not authorized_decision.reasoning_modes
                 and not authorized_decision.requires_human_gate

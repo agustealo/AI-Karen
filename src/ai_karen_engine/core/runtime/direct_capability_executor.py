@@ -19,11 +19,15 @@ from ai_karen_engine.core.cortex.routing_intents import (
     parse_attached_document_command,
     parse_plugin_inspection_request,
     parse_research_handoff_question,
+    parse_standalone_task_proposal_request,
 )
 from ai_karen_engine.core.runtime.automation_receipt_contract import (
     validate_automation_proposal,
     validate_automation_receipt,
     STANDALONE_TASK_SAVE_CAPABILITY,
+    STANDALONE_TASK_PROPOSE_CAPABILITY,
+    build_standalone_task_proposal_binding,
+    standalone_task_scope_valid,
     validated_standalone_confirmation,
     validate_standalone_task_save_receipt,
 )
@@ -444,6 +448,102 @@ class DirectCapabilityExecutor:
                 "enabled_providers": [],
                 "execution_verified": False,
             }
+
+    async def _execute_standalone_task_proposal(
+        self, request: ChatExecutionRequest, decision: ExecutionDecision,
+        plan: AuthorizedExecutionPlan, meter: ExecutionBudgetMeter,
+    ) -> DirectCapabilityResult:
+        """Stage an inert server proposal; only a later attested turn may save."""
+        capability = STANDALONE_TASK_PROPOSE_CAPABILITY
+        started = time.perf_counter()
+
+        def unavailable(reason: str, text: str, status: str = "unavailable") -> DirectCapabilityResult:
+            return DirectCapabilityResult(
+                handled=True, success=False, degraded=True, source="capability_unavailable",
+                source_id=capability, error=reason, text=text,
+                payload={"status": status, "required_capability": capability},
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+            )
+
+        context = request.context
+        if (
+            not standalone_task_scope_valid(request)
+            or decision.intent != capability or decision.is_graph_required
+            or decision.requires_human_gate or decision.memory_recall_required
+            or decision.memory_write_allowed or decision.reasoning_modes
+            or not (decision.policy_constraints or {}).get("direct_capability")
+            or not isinstance(plan, AuthorizedExecutionPlan)
+            or context.original_runtime_model_plan(meter) is not plan
+            or set(plan.allowed_capabilities) != {capability}
+            or plan.resource_scope or plan.allowed_tools or plan.allowed_plugins or plan.allowed_agents
+            or plan.budget.max_model_calls != 0 or plan.budget.max_tool_calls != 1
+            or not await ActionExecutionGate.authorize(plan, capability)
+        ):
+            return unavailable("standalone_proposal_authority_denied", "Task authoring is not authorized. No task was saved.")
+        raw = request.messages[-1].get("content") if request.messages and request.messages[-1].get("role") == "user" else None
+        fields = parse_standalone_task_proposal_request(raw)
+        if fields is None:
+            return unavailable(
+                "standalone_proposal_details_required",
+                "Specify a save-only task and its exact agent. For example: "
+                "Create a standalone task to inspect registered tools using agent researcher. "
+                "Optional: append ; acceptance criteria: followed by the desired result. "
+                "No task was saved or scheduled.", "needs_input",
+            )
+        try:
+            from ai_karen_engine.core.runtime.conversation_runtime_gateway import get_conversation_runtime_gateway
+            from ai_karen_engine.persistence.repositories.chat_run_repository import SqlChatRunRepository
+            from ai_karen_engine.agent_medusa.registry import get_medusa_registry
+
+            principal = context.require_authenticated_user()
+            await context.revalidate_runtime_task_creation_session()
+            registry = get_medusa_registry()
+            await registry.initialize()
+            health = await registry.get_agent_health(fields["primary_agent"])
+            if health.get("healthy") is not True or health.get("lifecycle_state") != "active":
+                return unavailable("standalone_proposal_agent_unavailable", "The selected agent is unavailable or unverified. No task was saved.")
+            if not await meter.consume_tool_call():
+                return unavailable("standalone_proposal_budget", "Task authoring budget expired. No task was saved.")
+            if not await SqlChatRunRepository().renew(request.runtime_run_lease):
+                return unavailable("standalone_proposal_lease_lost", "Task authoring is unavailable. No task was saved.")
+            snapshot = request.persona_snapshot
+            gateway = get_conversation_runtime_gateway()
+            conversation_id = await gateway.ensure_conversation(
+                context, first_user_message=raw,
+                persona_scope_id=snapshot.persona_id if snapshot.memory_filter_required else None,
+            )
+            await gateway.require_owned_conversation(context)
+            if (
+                not standalone_task_scope_valid(request)
+                or context.original_runtime_model_plan(meter) is not plan
+                or context.require_authenticated_user() is not principal
+                or conversation_id != context.require_conversation_id()
+                or not await meter.check_duration()
+            ):
+                return unavailable("standalone_proposal_authority_changed", "Task authoring is unavailable. No task was saved.")
+            binding = build_standalone_task_proposal_binding(
+                owner_user_id=str(principal.user_id), owner_tenant_id=str(principal.tenant_id),
+                owner_conversation_id=conversation_id, original_request=raw,
+                now=datetime.now(timezone.utc), **fields,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("standalone_proposal_failed", extra={"error_type": type(exc).__name__})
+            return unavailable("standalone_proposal_unverified", "Task proposal could not be verified. No task was saved.")
+        criteria = binding["acceptance_criteria"] or "Not specified"
+        return DirectCapabilityResult(
+            handled=True, success=True, source="standalone_task_proposal",
+            source_id=capability,
+            text=(f"Proposed standalone task: {binding['purpose']}\\n"
+                  f"Agent: {binding['primary_agent']}\\nAcceptance criteria: {criteria}\\n"
+                  "Save this definition? Reply Confirm or Save it. "
+                  "Nothing has been saved, scheduled or run."),
+            payload={"status": "awaiting_confirmation", "required_capability": capability,
+                     "missing_requirement": "standalone_task.confirm", "proposal_binding": binding},
+            attempts=[{"type": "capability", "id": capability, "status": "success"}],
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+        )
 
     async def _execute_standalone_task_save(
         self, request: ChatExecutionRequest, decision: ExecutionDecision,
@@ -2281,7 +2381,7 @@ class DirectCapabilityExecutor:
         )
 
     def can_handle(self, decision: ExecutionDecision) -> bool:
-        if decision.intent == STANDALONE_TASK_SAVE_CAPABILITY:
+        if decision.intent in {STANDALONE_TASK_SAVE_CAPABILITY, STANDALONE_TASK_PROPOSE_CAPABILITY}:
             return not decision.is_graph_required and bool(
                 (decision.policy_constraints or {}).get("direct_capability")
             )
@@ -2302,6 +2402,8 @@ class DirectCapabilityExecutor:
         meter: ExecutionBudgetMeter,
         resolved_context: Optional[Dict[str, Any]] = None,
     ) -> DirectCapabilityResult:
+        if decision.intent == STANDALONE_TASK_PROPOSE_CAPABILITY:
+            return await self._execute_standalone_task_proposal(request, decision, plan, meter)
         if decision.intent == STANDALONE_TASK_SAVE_CAPABILITY:
             return await self._execute_standalone_task_save(request, decision, plan, meter)
         route = CAPABILITY_ROUTES.get(str(decision.intent or ""))

@@ -1026,6 +1026,13 @@ class RuntimePolicyEnforcer:
                 or plan.reasoning_modes or plan.approval_requirements
             ):
                 return False
+            if "automation.task.propose" in decision.allowed_capabilities and (
+                plan.resource_scope or set(plan.allowed_capabilities) != {"automation.task.propose"}
+                or plan.topology != ExecutionTopology.DIRECT
+                or plan.budget.max_model_calls != 0 or plan.budget.max_tool_calls != 1
+                or plan.reasoning_modes or plan.approval_requirements
+            ):
+                return False
             # A standalone coordinator must not self-issue tool/plugin/agent
             # grants by modifying a serialized plan before first binding.
             # These are the *actual*, issuer-returned allowlists. Empty means
@@ -1588,8 +1595,8 @@ class RuntimePolicyEnforcer:
         # execution grant; those boundaries remain the runtime caller's job.
         standalone_digest = request.standalone_task_proposal_digest
         if (
-            "automation.task.save" in request.requested_capabilities
-            or request.action == "automation.task.save" or standalone_digest is not None
+            {"automation.task.save", "automation.task.propose"}.intersection(request.requested_capabilities)
+            or request.action in {"automation.task.save", "automation.task.propose"} or standalone_digest is not None
         ):
             from ai_karen_engine.auth.models import UserData
             from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
@@ -1601,10 +1608,13 @@ class RuntimePolicyEnforcer:
                 permissions=list(request.permissions),
             )
             if (
-                request.action != "automation.task.save"
-                or set(request.requested_capabilities) != {"automation.task.save"}
-                or not isinstance(standalone_digest, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", standalone_digest)
+                request.action not in {"automation.task.save", "automation.task.propose"}
+                or set(request.requested_capabilities) != {request.action}
+                or (request.action == "automation.task.save" and (
+                    not isinstance(standalone_digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", standalone_digest)
+                ))
+                or (request.action == "automation.task.propose" and standalone_digest is not None)
                 or request.attachment_references or request.document_operation
                 or request.resource_scope is not None
                 or request.max_model_calls != 0 or request.requested_reasoning_modes
@@ -1623,7 +1633,7 @@ class RuntimePolicyEnforcer:
                     policy_version=policy_version,
                     allowed=False,
                     reason_codes=[PolicyReasonCode.INSUFFICIENT_PERMISSION],
-                    denied_capabilities=["automation.task.save"],
+                    denied_capabilities=list(request.requested_capabilities),
                     denied_reasoning_modes=list(request.requested_reasoning_modes),
                     evaluated_at=evaluated_at,
                 )
@@ -1794,6 +1804,7 @@ class RuntimePolicyEnforcer:
 
         if standalone_digest is not None:
             runtime_constraints["standalone_task_proposal_digest"] = standalone_digest
+        if request.action in {"automation.task.save", "automation.task.propose"}:
             runtime_constraints["max_tool_calls"] = 1
 
         reason_codes = [PolicyReasonCode.POLICY_CHECK_PASSED]
