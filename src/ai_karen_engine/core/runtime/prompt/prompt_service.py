@@ -78,9 +78,10 @@ class PromptRuntimeService:
                 )
 
         def estimate(candidate: PromptAssemblyRequest) -> TokenEstimate:
-            if require_registered:
-                return self.registry.estimate_tokens(candidate, definition=prompt_definition)
-            return self.registry.estimate_tokens(candidate)
+            snapshot = self.assembler.assemble_snapshot(candidate, prompt_definition)
+            return self._account_for_assembled_messages(
+                candidate, prompt_definition, snapshot.messages,
+            )
 
         try:
             initial_estimate = estimate(working_request)
@@ -95,19 +96,13 @@ class PromptRuntimeService:
                 estimate,
             )
 
-        final_estimate = estimate(working_request)
         assembly_result = await self.assembler.assemble_prompt(
             working_request,
             prompt_definition,
         )
-        if require_registered:
-            # Account for fixed assembler instructions and actual message overhead
-            # too. The strict caller must not dispatch if this estimate exceeds
-            # its admitted input limit, even after protected-section trimming.
-            assembled_tokens = self.registry.estimate_assembled_messages(assembly_result.messages)
-            additional_tokens = max(0, assembled_tokens - final_estimate.total_tokens)
-            final_estimate.overhead_tokens += additional_tokens
-            final_estimate.total_tokens += additional_tokens
+        final_estimate = self._account_for_assembled_messages(
+            working_request, prompt_definition, assembly_result.messages,
+        )
         if final_estimate.total_tokens > working_request.token_budget:
             logger.warning(
                 "Prompt remains above budget after protected-section enforcement: %s > %s",
@@ -123,6 +118,7 @@ class PromptRuntimeService:
                 "final_tokens": final_estimate.total_tokens,
                 "token_budget": working_request.token_budget,
                 "truncation_count": len(truncation_events),
+                "over_budget": final_estimate.total_tokens > working_request.token_budget,
                 "policy": "hierarchical_prompt_truncation",
             }
         )
@@ -154,6 +150,24 @@ class PromptRuntimeService:
                 )
 
         return assembly_result
+
+    def _account_for_assembled_messages(
+        self,
+        request: PromptAssemblyRequest,
+        definition: Optional[PromptDefinition],
+        messages: List[Dict[str, Any]],
+    ) -> TokenEstimate:
+        """Retain conservative request estimates and cover rendered overhead.
+
+        Both estimates are heuristic unless a provider tokenizer is installed.
+        The larger estimate is a budget floor, not measured provider usage.
+        """
+        estimate = self.registry.estimate_tokens(request, definition=definition)
+        assembled_tokens = self.registry.estimate_assembled_messages(messages)
+        additional_tokens = max(0, assembled_tokens - estimate.total_tokens)
+        estimate.overhead_tokens += additional_tokens
+        estimate.total_tokens += additional_tokens
+        return estimate
 
     def build_request_from_runtime_context(
         self,
@@ -327,6 +341,7 @@ class PromptRuntimeService:
         return self.registry.validate_output_schema(prompt_id, output, version)
 
     def estimate_tokens(self, request: PromptAssemblyRequest) -> TokenEstimate:
+        """Estimate request fields only; assembly reports the rendered budget floor."""
         return self.registry.estimate_tokens(request)
 
 

@@ -214,3 +214,69 @@ def test_attachment_only_user_records_do_not_define_active_turn() -> None:
 
     assert HierarchicalTruncationPolicy().enforce(request, _budget_estimate) == []
     assert request.messages == messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_registered", [False, True])
+@pytest.mark.parametrize("enforce_budget", [False, True])
+async def test_runtime_prompt_accounting_includes_protected_assembled_overhead(
+    tmp_path, require_registered, enforce_budget,
+):
+    from ai_karen_engine.core.runtime.prompt.prompt_registry import PromptRegistry
+    from ai_karen_engine.core.runtime.prompt.prompt_service import PromptRuntimeService
+
+    registry = PromptRegistry(tmp_path)
+    service = PromptRuntimeService(registry=registry)
+    active = {"role": "user", "content": "Write a short note."}
+    request = PromptAssemblyRequest(
+        messages=[active], token_budget=1,
+        prompt_id="karen.artifact.text.create" if require_registered else None,
+        prompt_version="v1.0.0" if require_registered else None,
+    )
+    result = await service.assemble_prompt(
+        request, enforce_budget=enforce_budget, require_registered=require_registered,
+    )
+    telemetry = result.metadata["consumer_token_telemetry"]
+    policy = result.metadata["context_policy"]
+    assert result.token_estimate >= registry.estimate_assembled_messages(result.messages)
+    assert result.token_estimate > registry.estimate_tokens(request).total_tokens
+    assert telemetry["estimated_input_tokens"] == result.token_estimate
+    assert sum(telemetry["breakdown"].values()) == result.token_estimate
+    assert policy["initial_tokens"] == policy["final_tokens"] == result.token_estimate
+    assert policy["over_budget"] is True
+    assert result.truncation_events == []
+    assert result.messages[-1] == active
+    assert any(m.get("source") == "evidence_first_conversation_contract" for m in result.messages)
+    assert request.messages == [active]
+    if require_registered:
+        assert any(m.get("source") == "prompt_definition" for m in result.messages)
+
+
+@pytest.mark.asyncio
+async def test_assembled_budget_pressure_trims_history_without_losing_protected_turn(tmp_path):
+    from ai_karen_engine.core.runtime.prompt.prompt_registry import PromptRegistry
+    from ai_karen_engine.core.runtime.prompt.prompt_service import PromptRuntimeService
+
+    registry = PromptRegistry(tmp_path)
+    service = PromptRuntimeService(registry=registry)
+    active = {"role": "user", "content": "Write the final note."}
+    protected = PromptAssembler.build_verified_attachment_messages(
+        [active], [{"source_id": "doc", "revision": "1", "text": "Verified evidence"}],
+    )
+    baseline = await service.assemble_prompt(PromptAssemblyRequest(messages=protected))
+    messages = [
+        {"role": "user", "content": "Old objective " * 100},
+        {"role": "assistant", "content": "Old answer " * 100},
+        *protected,
+    ]
+    request = PromptAssemblyRequest(messages=messages, token_budget=baseline.token_estimate + 20)
+    assert registry.estimate_tokens(request).total_tokens < request.token_budget
+    result = await service.assemble_prompt(request)
+    assert result.metadata["context_policy"]["initial_tokens"] > request.token_budget
+    assert result.token_estimate <= request.token_budget
+    assert result.metadata["context_policy"]["over_budget"] is False
+    assert result.messages == baseline.messages
+    assert result.truncation_events
+    assert all(event.section == "history" for event in result.truncation_events)
+    assert request.messages == messages
+    assert result.messages[-len(protected):] == protected

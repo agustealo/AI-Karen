@@ -144,6 +144,14 @@ class PromptAssembler:
         request: PromptAssemblyRequest,
         prompt_definition: Optional[PromptDefinition] = None,
     ) -> PromptAssemblyResult:
+        return self.assemble_snapshot(request, prompt_definition)
+
+    def assemble_snapshot(
+        self,
+        request: PromptAssemblyRequest,
+        prompt_definition: Optional[PromptDefinition] = None,
+    ) -> PromptAssemblyResult:
+        """Pure assembly shared by budget estimation and final serialization."""
         messages: List[Dict[str, Any]] = []
         included_memory_refs: List[str] = []
         included_continuity_refs: List[str] = []
