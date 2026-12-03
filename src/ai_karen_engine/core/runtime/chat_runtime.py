@@ -6356,16 +6356,23 @@ class ChatRuntime:
             if formalizing and not (
                 type(assessment) is PremiseAssessmentInput
                 and assessment.supports_formalization()
+                and isinstance(context, ChatExecutionContext)
+                and isinstance(plan, AuthorizedExecutionPlan)
+                and isinstance(meter, ExecutionBudgetMeter)
+                and isinstance(decision, ExecutionDecision)
                 and type(candidate) is ExpressionResult
                 and candidate.task_id == f"expr_{context.correlation_id}"
                 and type(candidate.text) is str and candidate.text.strip()
-                and candidate.provider and candidate.model
+                and type(candidate.provider) is str and bool(candidate.provider)
+                and type(candidate.model) is str and bool(candidate.model)
+                and type(candidate.response_source) is str
                 and candidate.response_source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
                 and candidate.degraded is False
+                and type(candidate.metadata) is dict
                 and type(candidate.metadata.get("fallback_level")) is int
                 and candidate.metadata["fallback_level"] == 0
                 and candidate.metadata.get("output_truncated") is not True
-                and type(meter.model_calls) is int
+                and type(decision.max_model_calls) is int
                 and 0 < meter.model_calls < decision.max_model_calls
             ):
                 return None

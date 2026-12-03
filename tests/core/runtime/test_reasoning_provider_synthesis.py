@@ -737,6 +737,8 @@ def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
     "supported", "fabricated", "uncharged", "replayed", "wrong_model",
     "fallback", "substituted", "mutated", "foreign_source", "foreign_candidate",
     "wrong_topology", "wrong_modes", "spent_budget", "abstained",
+    "invalid_context", "invalid_metadata", "invalid_provider", "invalid_response_source",
+    "foreign_task", "candidate_fallback", "candidate_truncated",
 ])
 async def test_formalization_uses_existing_governed_transport_without_delivery_authority(
     outcome, monkeypatch, assessment_transport_result,
@@ -768,6 +770,20 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         decision.reasoning_modes = ["metacognition"]
     elif outcome == "spent_budget":
         assert await meter.consume_model_call()
+    elif outcome == "invalid_context":
+        request.context = SimpleNamespace(correlation_id="corr-a")
+    elif outcome == "invalid_metadata":
+        candidate.metadata = None
+    elif outcome == "invalid_provider":
+        candidate.provider = 42
+    elif outcome == "invalid_response_source":
+        candidate.response_source = []
+    elif outcome == "foreign_task":
+        candidate.task_id = "expr_foreign"
+    elif outcome == "candidate_fallback":
+        candidate.metadata["fallback_level"] = 1
+    elif outcome == "candidate_truncated":
+        candidate.metadata["output_truncated"] = True
 
     async def generate(task):
         assert task.task_id == "premise_formalization_corr-a"
@@ -811,7 +827,11 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         assert meter.model_calls == 2
     else:
         assert result is None
-    if outcome in {"foreign_source", "foreign_candidate", "wrong_topology", "wrong_modes", "spent_budget"}:
+    if outcome in {
+        "foreign_source", "foreign_candidate", "wrong_topology", "wrong_modes",
+        "spent_budget", "invalid_context", "invalid_metadata", "invalid_provider",
+        "invalid_response_source", "foreign_task", "candidate_fallback", "candidate_truncated",
+    }:
         runtime._composition.expression_gateway.generate.assert_not_awaited()
     else:
         runtime._composition.expression_gateway.generate.assert_awaited_once()
