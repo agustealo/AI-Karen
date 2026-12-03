@@ -282,16 +282,26 @@ class _ConsumedAssessmentTransport:
     result: ExpressionResult
 
 
+@dataclass(slots=True)
+class _AssessmentDispatchObservation:
+    """Ephemeral gateway invocation marker, not provider execution proof."""
+
+    gateway_invoked: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class _FormalizationObservation:
     """Request-local evaluation result; no delivery or authorization authority.
 
-    Unverified includes admission refusal, missing receipts and execution
-    failure without a consumed completion. Deadline exceptions still propagate.
+    Not dispatched means the assessment gateway was not invoked; unverified
+    means it was invoked without a verified completion. Neither proves that
+    provider inference occurred. Deadline exceptions still propagate.
     Only an authenticated consumed completion can yield abstained or rejected.
     """
 
-    status: Literal["proposed", "abstained", "rejected", "invalid_input", "unverified"]
+    status: Literal[
+        "proposed", "abstained", "rejected", "invalid_input", "not_dispatched", "unverified",
+    ]
     proposal: PremiseFormalizationProposal | None = field(default=None, repr=False)
     transport: _ConsumedAssessmentTransport | None = field(default=None, repr=False)
 
@@ -6389,16 +6399,25 @@ class ChatRuntime:
         if type(binding) is not PremiseAssessmentInput or not binding.supports_formalization():
             return _FormalizationObservation("invalid_input")
         consumed: list[_ConsumedAssessmentTransport] = []
+        dispatch = _AssessmentDispatchObservation()
         calls_before = meter.model_calls
         result = await self._execute_bound_assessment(
             request, decision, plan, meter, candidate,
             binding=PremiseFormalizationInput(binding), consumed_evidence=consumed,
+            dispatch_observation=dispatch,
         )
+        if not dispatch.gateway_invoked:
+            return _FormalizationObservation("not_dispatched")
         if result is None or len(consumed) != 1:
             return _FormalizationObservation("unverified")
         transport = consumed[0]
         if not (
-            transport.result is result
+            await meter.check_duration()
+            and request.context.original_runtime_model_plan(meter) is plan
+            and self._composition.runtime_policy.verifies_chat_model_policy(
+                context=request.context, plan=plan,
+            )
+            and transport.result is result
             and transport.admission.plan is plan
             and transport.admission.meter is meter
             and transport.admission.authenticated_context is request.context
@@ -6406,7 +6425,6 @@ class ChatRuntime:
                 transport.completion, result,
             )
             and 0 < calls_before < meter.model_calls <= decision.max_model_calls
-            and await meter.check_duration()
         ):
             return _FormalizationObservation("unverified")
         inspection = ResponseValidator.inspect_premise_formalization(result.text, binding)
@@ -6420,6 +6438,7 @@ class ChatRuntime:
     async def _execute_bound_assessment(
         self, request, decision, plan, meter, candidate, *, binding,
         consumed_evidence: Optional[list[_ConsumedAssessmentTransport]] = None,
+        dispatch_observation: Optional[_AssessmentDispatchObservation] = None,
     ):
         """Canonical assessment execution; admit only known typed contracts.
 
@@ -6582,6 +6601,8 @@ class ChatRuntime:
         # The governed endpoint charges the actual transport. Never reserve a
         # second initial call here or create a fresh execution meter.
         calls_before = meter.model_calls
+        if dispatch_observation is not None:
+            dispatch_observation.gateway_invoked = True
         result = await self._composition.expression_gateway.generate(task)
         if not (
             await meter.check_duration()

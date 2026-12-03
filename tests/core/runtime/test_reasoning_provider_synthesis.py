@@ -737,7 +737,8 @@ def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
 @pytest.mark.parametrize("outcome", [
     "supported", "fabricated", "uncharged", "replayed", "wrong_model",
     "fallback", "substituted", "mutated", "foreign_source", "foreign_candidate",
-    "wrong_topology", "wrong_modes", "spent_budget", "abstained", "malformed_abstention", "fabricated_abstention",
+    "wrong_topology", "wrong_modes", "spent_budget", "abstained",
+    "malformed_abstention", "fabricated_abstention", "invalid_binding",
     "invalid_context", "invalid_metadata", "invalid_provider", "invalid_response_source",
     "foreign_task", "candidate_fallback", "candidate_truncated",
     "uncaptured_candidate", "equal_copy", "changed_source", "changed_candidate",
@@ -868,14 +869,23 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         return result
 
     runtime._composition.expression_gateway.generate = AsyncMock(side_effect=generate)
+    not_dispatched = {
+        "foreign_source", "foreign_candidate", "wrong_topology", "wrong_modes",
+        "spent_budget", "invalid_context", "invalid_metadata", "invalid_provider",
+        "invalid_response_source", "foreign_task", "candidate_fallback", "candidate_truncated",
+        "uncaptured_candidate", "equal_copy", "changed_source", "changed_candidate",
+        "copied_request", "capture_not_requested", "invalid_binding",
+    }
+    if outcome == "invalid_binding":
+        binding = None
     if observe:
         observation = await runtime._observe_premise_formalization(
             request, decision, plan, meter, candidate, binding,
         )
         expected = {
             "supported": "proposed", "abstained": "abstained",
-            "malformed_abstention": "rejected",
-        }.get(outcome, "unverified")
+            "malformed_abstention": "rejected", "invalid_binding": "invalid_input",
+        }.get(outcome, "not_dispatched" if outcome in not_dispatched else "unverified")
         assert observation.status == expected
         if expected in {"proposed", "abstained", "rejected"}:
             assert observation.transport is not None
@@ -907,13 +917,7 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         assert meter.model_calls == 2
     else:
         assert result is None
-    if outcome in {
-        "foreign_source", "foreign_candidate", "wrong_topology", "wrong_modes",
-        "spent_budget", "invalid_context", "invalid_metadata", "invalid_provider",
-        "invalid_response_source", "foreign_task", "candidate_fallback", "candidate_truncated",
-        "uncaptured_candidate", "equal_copy", "changed_source", "changed_candidate",
-        "copied_request", "capture_not_requested",
-    }:
+    if outcome in not_dispatched:
         runtime._composition.expression_gateway.generate.assert_not_awaited()
     else:
         runtime._composition.expression_gateway.generate.assert_awaited_once()
