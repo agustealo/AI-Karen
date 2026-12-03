@@ -1047,6 +1047,124 @@ def comparison_coverage(rows) -> dict[str, Any]:
     return report
 
 
+def comparison_paired_coverage(rows) -> dict[str, Any]:
+    """Compare only independently generated, identical, reviewed candidates.
+
+    This consumes internal sanitized diagnostic rows after runtime transport
+    validation. It grants no semantic equivalence or delivery authority.
+    Missing, malformed, duplicate, rejected and abstaining pairs cannot
+    receive comparative deduction credit. Keep the entire inventory denominator.
+    """
+    from collections import Counter
+
+    groups: dict[str, list[dict[str, Any]]] = {
+        case.case_id: [] for case in FORMALIZATION_COMPARISON_CASES
+    }
+    unexpected_rows = 0
+    for row in rows:
+        if type(row) is not dict or type(row.get("case_id")) is not str or row["case_id"] not in groups:
+            unexpected_rows += 1
+            continue
+        groups[row["case_id"]].append(row)
+
+    outcomes: Counter[str] = Counter()
+    cases = {case.case_id: case for case in FORMALIZATION_COMPARISON_CASES}
+    for case_id, group in groups.items():
+        if len(group) != 2 or any(type(row.get("arm")) is not str for row in group):
+            outcomes["missing_or_duplicate_arm"] += 1
+            continue
+        arms = {row["arm"]: row for row in group}
+        if set(arms) != {"ordinary", "formalization"}:
+            outcomes["missing_or_duplicate_arm"] += 1
+            continue
+        ordinary, formal = arms["ordinary"], arms["formalization"]
+        if any(
+            row.get("verified_generation") is not True
+            or row.get("verified_assessment") is not True
+            or type(row.get("charged_model_calls")) is not int
+            or row["charged_model_calls"] != 2
+            or row.get("meter_exhausted") is not False
+            for row in group
+        ):
+            outcomes["unverified_pair"] += 1
+            continue
+        if any(row.get("exact_candidate_pair") is not True for row in group):
+            outcomes["different_candidates"] += 1
+            continue
+        if (
+            any(row.get("gold_matched") is not True for row in group)
+            or type(ordinary.get("gold_label")) is not str
+            or ordinary.get("gold_label") not in {"supported", "contradicted", "insufficient_evidence"}
+            or ordinary.get("gold_label") != formal.get("gold_label")
+            or type(ordinary.get("expected_abstention")) is not bool
+            or ordinary.get("expected_abstention") is not formal.get("expected_abstention")
+            or not any(
+                gold.expected_label == ordinary["gold_label"]
+                and (gold.formal_candidate is None) is ordinary["expected_abstention"]
+                for gold in cases[case_id].gold
+            )
+        ):
+            outcomes["unreviewed_pair"] += 1
+            continue
+        if (
+            ordinary.get("status") != "observed"
+            or type(ordinary.get("ordinary_label")) is not str
+            or ordinary["ordinary_label"] not in {"supported", "contradicted", "insufficient_evidence"}
+            or type(ordinary.get("deduction_matches")) is not bool
+            or ordinary["deduction_matches"] is not (ordinary["ordinary_label"] == ordinary["gold_label"])
+        ):
+            outcomes["unscored_deduction"] += 1
+            continue
+        if formal["expected_abstention"] is True:
+            # Abstention correctness is separate from deduction improvement.
+            if (
+                formal.get("status") == "abstained"
+                and formal.get("abstention_matches") is True
+                and formal.get("canonical_match") is True
+                and all(key in formal and formal[key] is None for key in (
+                    "deduction_matches", "reviewed_interpretation_match", "qualified_deduction_match",
+                ))
+            ):
+                outcomes["expected_abstention_matched"] += 1
+            else:
+                outcomes["expected_abstention_not_matched"] += 1
+            continue
+        if (
+            formal.get("status") != "proposed"
+            or type(formal.get("deduction_matches")) is not bool
+            or type(formal.get("reviewed_interpretation_match")) is not bool
+            or type(formal.get("qualified_deduction_match")) is not bool
+            or formal["qualified_deduction_match"] is not (
+                formal["deduction_matches"] and formal["reviewed_interpretation_match"]
+            )
+        ):
+            outcomes["unscored_deduction"] += 1
+            continue
+        if formal["reviewed_interpretation_match"] is not True:
+            outcomes["unfaithful_representation"] += 1
+            continue
+        before, after = ordinary["deduction_matches"], formal["qualified_deduction_match"]
+        outcomes[
+            "both_correct" if before and after else
+            "formalization_improved" if after else
+            "formalization_regressed" if before else "both_incorrect"
+        ] += 1
+
+    comparable = sum(outcomes[key] for key in (
+        "both_correct", "formalization_improved", "formalization_regressed", "both_incorrect",
+    ))
+    return {
+        "report_version": "paired_reviewed_deduction_v1",
+        "planned_pairs": len(groups),
+        "comparable_deduction_pairs": comparable,
+        "noncomparable_pairs": len(groups) - comparable,
+        "unexpected_rows": unexpected_rows,
+        "outcomes": dict(sorted(outcomes.items())),
+        "semantic_equivalence_proven": False,
+        "production_qualification": False,
+    }
+
+
 async def run_formalization_comparison(
     *, user_id: str, tenant_id: str, model: str, provider: str = "ollama",
     authenticated_context: Any = None,
@@ -1279,6 +1397,7 @@ async def run_formalization_comparison(
         "exact_candidate_pairs": sum(row["exact_candidate_pair"] for row in rows) // 2,
         "gold_matched_arms": sum(row["gold_matched"] for row in rows),
         "coverage": comparison_coverage(rows),
+        "paired_coverage": comparison_paired_coverage(rows),
         "charged_model_calls": sum(row["charged_model_calls"] for row in rows),
         "manifest_sha256": suite_manifest,
         "executed_model_revision_proven": False, "semantic_equivalence_proven": False,

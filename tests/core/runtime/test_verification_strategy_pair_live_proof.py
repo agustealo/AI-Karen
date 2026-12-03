@@ -1029,3 +1029,130 @@ def test_forward_conditional_scores_fidelity_independently_of_correct_verdict(
     assert result["reviewed_interpretation_match"] is fidelity
     assert result["qualified_deduction_match"] is (verdict_correct and fidelity)
     assert result["false_support"] is (mutation == "candidate_sign")
+
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("both_correct", "both_correct"),
+    ("improved", "formalization_improved"),
+    ("regressed", "formalization_regressed"),
+    ("both_wrong", "both_incorrect"),
+    ("different_candidates", "different_candidates"),
+    ("missing_assessment", "unverified_pair"),
+    ("missing_generation", "unverified_pair"),
+    ("unmatched_gold", "unreviewed_pair"),
+    ("conflicting_gold", "unreviewed_pair"),
+    ("malformed_gold", "unreviewed_pair"),
+    ("false_pair_flag", "different_candidates"),
+    ("duplicate", "missing_or_duplicate_arm"),
+    ("missing", "missing_or_duplicate_arm"),
+    ("expected_abstention", "expected_abstention_matched"),
+    ("failed_abstention", "expected_abstention_not_matched"),
+    ("unexpected_abstention", "unscored_deduction"),
+    ("correct_but_unfaithful", "unfaithful_representation"),
+    ("inconsistent_qualified_flag", "unscored_deduction"),
+    ("numeric_boolean", "unscored_deduction"),
+    ("wrong_call_count", "unverified_pair"),
+    ("boolean_call_count", "unverified_pair"),
+    ("exhausted_meter", "unverified_pair"),
+    ("missing_budget_evidence", "unverified_pair"),
+    ("ordinary_label_mismatch", "unscored_deduction"),
+    ("ordinary_rejected", "unscored_deduction"),
+    ("impossible_gold", "unreviewed_pair"),
+    ("inconsistent_abstention", "expected_abstention_not_matched"),
+])
+def test_paired_coverage_excludes_unqualified_comparisons(mutation, expected):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, comparison_paired_coverage,
+    )
+
+    case_id = FORMALIZATION_COMPARISON_CASES[0].case_id
+    base = dict(case_id=case_id, verified_generation=True, verified_assessment=True,
+                exact_candidate_pair=True, gold_matched=True, gold_label="supported",
+                expected_abstention=False, deduction_matches=True,
+                charged_model_calls=2, meter_exhausted=False)
+    ordinary = dict(base, arm="ordinary", status="observed", ordinary_label="supported")
+    formal = dict(base, arm="formalization", status="proposed",
+                  reviewed_interpretation_match=True, qualified_deduction_match=True)
+    rows = [ordinary, formal]
+    if mutation in {"improved", "both_wrong"}:
+        ordinary.update(deduction_matches=False, ordinary_label="contradicted")
+    if mutation in {"regressed", "both_wrong"}:
+        formal.update(deduction_matches=False, qualified_deduction_match=False)
+    if mutation == "different_candidates":
+        ordinary["exact_candidate_pair"] = formal["exact_candidate_pair"] = False
+    elif mutation == "missing_assessment":
+        formal["verified_assessment"] = False
+    elif mutation == "missing_generation":
+        ordinary["verified_generation"] = False
+    elif mutation == "unmatched_gold":
+        formal["gold_matched"] = False
+    elif mutation == "conflicting_gold":
+        formal["gold_label"] = "contradicted"
+    elif mutation == "malformed_gold":
+        ordinary["gold_label"] = []
+    elif mutation == "false_pair_flag":
+        formal["exact_candidate_pair"] = 1
+    elif mutation == "duplicate":
+        rows.append(dict(formal))
+    elif mutation == "missing":
+        rows.pop()
+    elif mutation in {"expected_abstention", "failed_abstention", "inconsistent_abstention"}:
+        ordinary["expected_abstention"] = formal["expected_abstention"] = True
+        ordinary["gold_label"] = formal["gold_label"] = "insufficient_evidence"
+        ordinary["ordinary_label"] = "insufficient_evidence"
+        abstained = mutation != "failed_abstention"
+        formal.update(status="abstained" if abstained else "proposed",
+                      canonical_match=abstained, abstention_matches=abstained,
+                      deduction_matches=None, reviewed_interpretation_match=None,
+                      qualified_deduction_match=None)
+        if mutation == "inconsistent_abstention":
+            formal["deduction_matches"] = True
+    elif mutation == "unexpected_abstention":
+        formal.update(status="abstained", deduction_matches=None)
+    elif mutation == "correct_but_unfaithful":
+        formal.update(reviewed_interpretation_match=False, qualified_deduction_match=False)
+    elif mutation == "inconsistent_qualified_flag":
+        formal["reviewed_interpretation_match"] = False
+    elif mutation == "numeric_boolean":
+        ordinary["deduction_matches"] = 1
+    elif mutation == "wrong_call_count":
+        formal["charged_model_calls"] = 1
+    elif mutation == "boolean_call_count":
+        formal["charged_model_calls"] = True
+    elif mutation == "exhausted_meter":
+        ordinary["meter_exhausted"] = True
+    elif mutation == "missing_budget_evidence":
+        del formal["meter_exhausted"]
+    elif mutation == "ordinary_label_mismatch":
+        ordinary["ordinary_label"] = "contradicted"
+    elif mutation == "ordinary_rejected":
+        ordinary["status"] = "rejected"
+    elif mutation == "impossible_gold":
+        # The quantity group's supported gold is not an abstention case.
+        ordinary["expected_abstention"] = formal["expected_abstention"] = True
+
+    report = comparison_paired_coverage(rows)
+    planned = len(FORMALIZATION_COMPARISON_CASES)
+    assert report["planned_pairs"] == planned
+    assert sum(report["outcomes"].values()) == planned
+    assert report["outcomes"][expected] == (planned if expected == "missing_or_duplicate_arm" else 1)
+    comparable = int(expected in {
+        "both_correct", "formalization_improved", "formalization_regressed", "both_incorrect",
+    })
+    assert report["comparable_deduction_pairs"] == comparable
+    assert report["noncomparable_pairs"] == planned - comparable
+    assert report["semantic_equivalence_proven"] is False
+    assert report["production_qualification"] is False
+    assert report["unexpected_rows"] == 0
+
+
+def test_paired_coverage_preserves_empty_inventory_denominator_and_rejects_foreign_rows():
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, comparison_paired_coverage,
+    )
+
+    report = comparison_paired_coverage([{"case_id": "foreign"}, None, {"case_id": []}])
+    assert report["unexpected_rows"] == 3
+    assert report["planned_pairs"] == len(FORMALIZATION_COMPARISON_CASES)
+    assert report["comparable_deduction_pairs"] == 0
+    assert report["outcomes"] == {"missing_or_duplicate_arm": report["planned_pairs"]}
