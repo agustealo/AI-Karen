@@ -117,6 +117,7 @@ class RuntimeDecisionPipeline:
         if get_runtime_settings().features.enable_verification_strategy_policy_probe:
             direct_plan = (
                 policy.allowed
+                and authorized_decision.intent != "automation.task.save"
                 and authorized_decision.topology == ExecutionTopology.DIRECT
                 and not authorized_decision.reasoning_modes
                 and not authorized_decision.requires_human_gate
@@ -349,7 +350,15 @@ class RuntimeDecisionPipeline:
         cognitive: ExecutionDecision,
     ) -> PolicyEvaluationRequest:
         """Single request-construction owner for selected and shadow checks."""
+        from ai_karen_engine.core.runtime.automation_receipt_contract import (
+            STANDALONE_TASK_SAVE_CAPABILITY, validated_standalone_confirmation,
+        )
+
         ctx = request.context
+        binding = (
+            validated_standalone_confirmation(request)
+            if cognitive.intent == STANDALONE_TASK_SAVE_CAPABILITY else None
+        )
         requested_agents = [
             str(agent_id).strip()
             for agent_id in list(request.metadata.get("requested_agents") or [])
@@ -363,6 +372,7 @@ class RuntimeDecisionPipeline:
             roles=list(ctx.roles or []),
             permissions=list(ctx.permissions or []),
             action=cognitive.intent or "general_assist",
+            standalone_task_proposal_digest=binding["proposal_digest"] if binding else None,
             attachment_references=[dict(item) for item in request.attachment_references],
             document_operation=(
                 parse_attached_document_command(
@@ -530,6 +540,7 @@ class RuntimeDecisionPipeline:
                 ],
                 # Only the policy issuer may populate this commitment.
                 "document_operation_digest": policy.runtime_constraints.get("document_operation_digest"),
+                "standalone_task_proposal_digest": policy.runtime_constraints.get("standalone_task_proposal_digest"),
             },
         )
 

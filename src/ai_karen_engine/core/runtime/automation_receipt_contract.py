@@ -213,6 +213,71 @@ def validate_standalone_task_save_receipt(raw: Any) -> StandaloneTaskSaveReceipt
     }
 
 
+STANDALONE_TASK_SAVE_CAPABILITY = "automation.task.save"
+
+
+def is_standalone_task_affirmation(answer: Any) -> bool:
+    return isinstance(answer, str) and re.fullmatch(
+        r"(?:yes(?:,? please)?|confirm|approve|proceed|go ahead|"
+        r"save it|save that task|yes,? save it)[.!]?",
+        " ".join(answer.casefold().split()),
+    ) is not None
+
+
+def validated_standalone_confirmation(request: Any) -> StandaloneTaskProposalBinding | None:
+    """Recheck the exact internal confirmation, not a client-provided grant.
+
+    This is a consistency and scope check. Execution must independently
+    verify the completed-run attestation and fresh authenticated session.
+    """
+    binding = request.standalone_task_confirmation
+    messages = request.messages
+    context = request.context
+    lease = request.runtime_run_lease
+    snapshot = request.persona_snapshot
+    if (
+        binding is None or request.attachment_references
+        or request.search_retrieval_options is not None
+        or len(messages) < 3 or lease is None
+        or snapshot is None or not snapshot.matches(context)
+        or snapshot.status not in {"ready", "none"}
+        or (snapshot.memory_filter_required and not snapshot.persona_id)
+        or (lease.tenant_id, lease.user_id, lease.conversation_id,
+            lease.request_id, lease.correlation_id)
+        != (context.tenant_id, context.user_id, context.conversation_id,
+            context.request_id, context.correlation_id)
+    ):
+        return None
+    original, assistant, current = messages[-3:]
+    if (
+        original.get("role") != "user" or assistant.get("role") != "assistant"
+        or current.get("role") != "user"
+        or not is_standalone_task_affirmation(current.get("content"))
+    ):
+        return None
+    metadata = assistant.get("metadata")
+    pending = metadata.get("pending_clarification") if isinstance(metadata, dict) else None
+    if (
+        not isinstance(pending, dict)
+        or pending.get("slot") != "standalone_task.confirm"
+        or pending.get("proposal_binding") != binding
+        or not isinstance(original.get("content"), str)
+        or pending.get("original_request") != original["content"].strip()
+    ):
+        return None
+    try:
+        principal = context.require_authenticated_user()
+        conversation = context.require_conversation_id()
+        return validate_standalone_task_proposal_binding(
+            binding, owner_user_id=str(principal.user_id),
+            owner_tenant_id=str(principal.tenant_id),
+            owner_conversation_id=conversation, original_request=original["content"],
+            now=datetime.now(timezone.utc),
+        )
+    except (PermissionError, ValueError, TypeError):
+        return None
+
+
 def _standalone_binding_digest(fields: Mapping[str, Any]) -> str:
     """Detect changes to trusted transcript metadata; not a signature."""
     payload = {key: value for key, value in fields.items() if key != "proposal_digest"}

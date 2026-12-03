@@ -300,17 +300,26 @@ class ChatExecutionContext:
             db_session=db_session, require_feedback_write=True,
         )
 
+    async def revalidate_runtime_task_creation_session(self) -> None:
+        """Fresh own-task creation grant, independent of attachment access."""
+        await self._revalidate_runtime_data_session(require_task_creation=True)
+
     async def _revalidate_runtime_data_session(
         self, *, db_session: Any = None, require_write: bool = False,
-        require_feedback_write: bool = False,
+        require_feedback_write: bool = False, require_task_creation: bool = False,
     ) -> None:
         """Shared original session-witness and durable permission boundary."""
         from ai_karen_engine.auth.models import UserData
         from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
 
-        self.require_runtime_attachment_read_permission()
+        if not require_task_creation:
+            self.require_runtime_attachment_read_permission()
         principal = self.require_authenticated_user()
         manager = get_rbac_manager()
+        if require_task_creation and not manager.has_permission(
+            principal, Permission.TASK_DEFINITION_CREATE_OWN,
+        ):
+            raise PermissionError("task_definition_create_not_authorized")
         if require_write and not manager.has_permission(principal, Permission.ARTIFACT_CREATE_OWN):
             raise PermissionError("generated_artifact_write_permission_denied")
         if require_feedback_write and not manager.has_permission(
@@ -351,8 +360,14 @@ class ChatExecutionContext:
             user_id=str(account.id), tenant_id=str(account.tenant_id),
             roles=list(account.roles or []), permissions=[],
         )
-        if not manager.has_permission(fresh, Permission.DATA_READ):
+        if not require_task_creation and not manager.has_permission(fresh, Permission.DATA_READ):
             raise PermissionError("runtime_attachment_read_permission_revoked")
+        if require_task_creation:
+            # Only durable current account claims, never the original token's
+            # cached claims, may supply a fresh explicit entitlement.
+            fresh.permissions = list(getattr(account, "permissions", None) or [])
+            if not manager.has_permission(fresh, Permission.TASK_DEFINITION_CREATE_OWN):
+                raise PermissionError("task_definition_create_permission_revoked")
         # An admitted document operation also relies on the plugin's original
         # role projection. A changed account role must not reuse that grant.
         runtime_binding = self.__dict__.get("_runtime_model_authority")

@@ -3446,6 +3446,8 @@ class ChatRuntime:
             parse_attached_document_command, parse_owner_generated_text_request,
         )
 
+        if request.standalone_task_confirmation is not None:
+            return False
         user_text = self._extract_user_message(request.messages)
         return (
             parse_owner_generated_text_request(user_text) is None
@@ -4359,7 +4361,7 @@ class ChatRuntime:
         if slot == "standalone_task.confirm":
             from datetime import datetime, timezone
             from ai_karen_engine.core.runtime.automation_receipt_contract import (
-                validate_standalone_task_proposal_binding,
+                is_standalone_task_affirmation, validate_standalone_task_proposal_binding,
             )
 
             # The local completed-run attestation witness is supplied by
@@ -4376,12 +4378,7 @@ class ChatRuntime:
                 or messages[-3]["content"].strip() != original
             ):
                 return False
-            normalized = " ".join(answer.casefold().split())
-            if not re.fullmatch(
-                r"(?:yes(?:,? please)?|confirm|approve|proceed|go ahead|"
-                r"save it|save that task|yes,? save it)[.!]?",
-                normalized,
-            ):
+            if not is_standalone_task_affirmation(answer):
                 return False
             try:
                 principal = request.context.require_authenticated_user()
@@ -4963,14 +4960,17 @@ class ChatRuntime:
             allowed_tools=allowed_tools,
             allowed_plugins=allowed_plugins,
             allowed_agents=allowed_agents,
-            resource_scope={
+            resource_scope=(
+                {"standalone_task_proposal_digest": policy_constraints["standalone_task_proposal_digest"]}
+                if policy_constraints.get("standalone_task_proposal_digest") is not None else {
                 "attachment_references": [
                     dict(item) for item in
                     (policy_constraints.get("attachment_references") or [])
                 ],
                 **({"document_operation_digest": policy_constraints["document_operation_digest"]}
                    if policy_constraints.get("document_operation_digest") is not None else {}),
-            } if policy_constraints.get("attachment_references") else {},
+            } if policy_constraints.get("attachment_references") else {}
+            ),
             budget=budget,
             memory_scope=decision.memory_scope,
             reasoning_modes=list(decision.reasoning_modes),

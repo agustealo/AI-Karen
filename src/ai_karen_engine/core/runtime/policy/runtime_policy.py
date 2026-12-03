@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from copy import deepcopy
@@ -144,6 +145,7 @@ class PolicyEvaluationRequest:
     execution_topology: Dict[str, Any] = field(default_factory=dict)
     # Explicit host-selected operation; never a capability or source grant by itself.
     document_operation: Optional[Dict[str, Any]] = field(default=None, repr=False)
+    standalone_task_proposal_digest: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass
@@ -227,6 +229,11 @@ class PolicyDecision:
                 "attachment_references": deepcopy(self.runtime_constraints["attachment_references"]),
                 "document_operation_digest": document_digest,
             }
+        standalone_digest = self.runtime_constraints.get("standalone_task_proposal_digest")
+        if self.allowed and standalone_digest is not None:
+            if plan_scope or set(self.allowed_capabilities) != {"automation.task.save"}:
+                raise ValueError("policy_operation_scope_invalid")
+            plan_scope = {"standalone_task_proposal_digest": standalone_digest}
         return AuthorizedExecutionPlan(
             execution_id=self.decision_id,
             policy_decision_id=self.decision_id,
@@ -1008,6 +1015,17 @@ class RuntimePolicyEnforcer:
                 or set(plan.allowed_plugins) != {"content-intelligence"}
             ):
                 return False
+            standalone_digest = constraints.get("standalone_task_proposal_digest")
+            if plan.resource_scope.get("standalone_task_proposal_digest") != standalone_digest:
+                return False
+            if standalone_digest is not None and (
+                plan.resource_scope != {"standalone_task_proposal_digest": standalone_digest}
+                or set(plan.allowed_capabilities) != {"automation.task.save"}
+                or plan.topology != ExecutionTopology.DIRECT
+                or plan.budget.max_model_calls != 0 or plan.budget.max_tool_calls != 1
+                or plan.reasoning_modes or plan.approval_requirements
+            ):
+                return False
             # A standalone coordinator must not self-issue tool/plugin/agent
             # grants by modifying a serialized plan before first binding.
             # These are the *actual*, issuer-returned allowlists. Empty means
@@ -1568,7 +1586,11 @@ class RuntimePolicyEnforcer:
         # Saving a task definition is distinct from scheduling or running it.
         # This entitlement alone is not confirmation, agent admission, or an
         # execution grant; those boundaries remain the runtime caller's job.
-        if "automation.task.save" in request.requested_capabilities:
+        standalone_digest = request.standalone_task_proposal_digest
+        if (
+            "automation.task.save" in request.requested_capabilities
+            or request.action == "automation.task.save" or standalone_digest is not None
+        ):
             from ai_karen_engine.auth.models import UserData
             from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
 
@@ -1578,8 +1600,23 @@ class RuntimePolicyEnforcer:
                 roles=list(request.roles),
                 permissions=list(request.permissions),
             )
-            if not get_rbac_manager().has_permission(
-                principal, Permission.TASK_DEFINITION_CREATE_OWN,
+            if (
+                request.action != "automation.task.save"
+                or set(request.requested_capabilities) != {"automation.task.save"}
+                or not isinstance(standalone_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", standalone_digest)
+                or request.attachment_references or request.document_operation
+                or request.resource_scope is not None
+                or request.max_model_calls != 0 or request.requested_reasoning_modes
+                or request.tool_id or request.plugin_id or request.extension_id
+                or any(request.execution_topology.get(key) for key in (
+                    "tool_requirements", "plugin_candidates", "requested_agents",
+                    "requires_human_gate", "graph_required", "requires_parallel_execution",
+                    "requires_resumability", "workflow_id", "agent_delegation",
+                ))
+                or not get_rbac_manager().has_permission(
+                    principal, Permission.TASK_DEFINITION_CREATE_OWN,
+                )
             ):
                 return PolicyDecision(
                     decision_id=decision_id,
@@ -1753,6 +1790,10 @@ class RuntimePolicyEnforcer:
 
         if document_digest is not None:
             runtime_constraints["document_operation_digest"] = document_digest
+            runtime_constraints["max_tool_calls"] = 1
+
+        if standalone_digest is not None:
+            runtime_constraints["standalone_task_proposal_digest"] = standalone_digest
             runtime_constraints["max_tool_calls"] = 1
 
         reason_codes = [PolicyReasonCode.POLICY_CHECK_PASSED]

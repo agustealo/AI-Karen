@@ -86,6 +86,35 @@ class CortexExecutionDecider:
              if item.get("role") == "user"),
             None,
         )
+        from ai_karen_engine.core.runtime.automation_receipt_contract import (
+            STANDALONE_TASK_SAVE_CAPABILITY, validated_standalone_confirmation,
+        )
+
+        if request.standalone_task_confirmation is not None:
+            # Internal continuation only; a keyword or metadata cannot select
+            # this mutation. CORTEX recommends a route, never a grant.
+            incompatible = self._force_graph or any(meta.get(key) for key in (
+                "graph_required", "force_graph", "workflow_required", "agent_delegation",
+                "tool_requirements", "plugin_candidates", "required_capabilities",
+                "requested_agents", "reasoning_modes", "memory_recall_required",
+                "memory_write_requested", "requires_resumability",
+                "requires_parallel_execution", "workflow_id", "requires_human_gate",
+                "approval_id", "clarification_effective_query",
+            ))
+            forbidden = list(meta.get("forbidden_capabilities") or [])
+            if incompatible or validated_standalone_confirmation(request) is None:
+                forbidden.append(STANDALONE_TASK_SAVE_CAPABILITY)
+            return ExecutionDecision(
+                intent=STANDALONE_TASK_SAVE_CAPABILITY, intent_confidence=1.0,
+                required_capabilities=[STANDALONE_TASK_SAVE_CAPABILITY],
+                forbidden_capabilities=list(dict.fromkeys(forbidden)),
+                max_model_calls=0, max_steps=1,
+                reason_codes=["attested_standalone_task_confirmation"],
+                policy_constraints={
+                    "direct_capability": True, "memory_write_requested": False,
+                    "memory_write_denied": True,
+                },
+            )
         document_command = parse_attached_document_command(
             latest_user, request.attachment_references,
         )
