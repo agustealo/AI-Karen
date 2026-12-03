@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException, Request
@@ -96,7 +97,10 @@ async def test_cross_tenant_definition_access_is_hidden(operation, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_execute_task_preserves_ingress_identity(monkeypatch):
-    async def execute(task_id, *, user, request_id=None, correlation_id=None):
+    key = uuid4()
+
+    async def execute(task_id, *, user, idempotency_key, request_id=None, correlation_id=None):
+        assert idempotency_key == key
         assert task_id == "task-a"
         assert user.tenant_id == "tenant-a"
         assert request_id == "request-ingress-1"
@@ -116,6 +120,7 @@ async def test_execute_task_preserves_ingress_identity(monkeypatch):
     response = await tasks.execute_task(
         "task-a",
         request=_request(),
+        execution_request=tasks.TaskExecutionRequest(idempotency_key=key),
         user=UserData(user_id="user-a", tenant_id="tenant-a"),
     )
 
@@ -136,6 +141,7 @@ async def test_execute_task_propagates_cancellation(monkeypatch):
         await tasks.execute_task(
             "task-a",
             request=_request(),
+            execution_request=tasks.TaskExecutionRequest(idempotency_key=uuid4()),
             user=UserData(user_id="user-a", tenant_id="tenant-a"),
         )
 
@@ -183,7 +189,10 @@ async def test_manual_execute_http_requires_issued_session_principal(monkeypatch
         authenticated.append(request)
         return payload
 
-    async def execute(task_id, *, user, request_id, correlation_id):
+    key = uuid4()
+
+    async def execute(task_id, *, user, idempotency_key, request_id, correlation_id):
+        assert idempotency_key == key
         assert user is principal
         executions.append(task_id)
         record = _record(task_id)
@@ -205,14 +214,42 @@ async def test_manual_execute_http_requires_issued_session_principal(monkeypatch
         transport=ASGITransport(app=app), base_url="http://test",
     ) as client:
         url = tasks.router.prefix + "/task-a/execute"
-        response = await client.post(url)
+        response = await client.post(url, json={"idempotency_key": str(key)})
         assert response.status_code == 200, response.text
         assert executions == ["task-a"]
+        missing = await client.post(url, json={})
+        assert missing.status_code == 422
+        invalid = await client.post(url, json={"idempotency_key": "not-a-uuid"})
+        assert invalid.status_code == 422
         payload = dict(principal)
-        response = await client.post(url)
+        response = await client.post(url, json={"idempotency_key": str(key)})
         assert response.status_code == 401
         bypass = True
-        response = await client.post(url)
+        response = await client.post(url, json={"idempotency_key": str(key)})
         assert response.status_code == 403
-    assert len(authenticated) == 2
+    assert len(authenticated) == 4
     assert executions == ["task-a"]
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_task", [True, False])
+async def test_consumed_request_never_reports_runtime_success(monkeypatch, same_task):
+    from ai_karen_engine.services.automation.execution import TaskExecutionRequestConflict
+
+    attempt = str(uuid4())
+
+    async def replay(*args, **kwargs):
+        raise TaskExecutionRequestConflict(execution_id=attempt if same_task else None)
+
+    monkeypatch.setattr(tasks, "execute_saved_task", replay)
+    with pytest.raises(HTTPException) as raised:
+        await tasks.execute_task(
+            "task-a", request=_request(),
+            execution_request=tasks.TaskExecutionRequest(idempotency_key=uuid4()),
+            user=UserData(user_id="user-a", tenant_id="tenant-a"),
+        )
+    assert raised.value.status_code == 409
+    assert raised.value.detail["code"] == "execution_request_consumed"
+    assert raised.value.detail.get("execution_id") == (attempt if same_task else None)
+    assert "response" not in raised.value.detail

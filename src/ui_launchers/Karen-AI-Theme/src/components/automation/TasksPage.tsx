@@ -324,7 +324,11 @@ export default function TasksPage({
     try {
       // ApiClient already refuses mutation replay. Bind its dispatch and
       // response to the original authentication revision as well.
-      await apiClient.post(`/api/tasks/${encodeURIComponent(task.id)}/execute`, {}, {}, scope);
+      const idempotencyKey = globalThis.crypto.randomUUID();
+      await apiClient.post(
+        `/api/tasks/${encodeURIComponent(task.id)}/execute`,
+        { idempotency_key: idempotencyKey }, {}, scope,
+      );
       if (!current()) return;
       // Neither local submission nor a returned HTTP response is the durable
       // execution status; re-read the canonical owned inventory.

@@ -13,7 +13,9 @@ from sqlalchemy import text
 
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 from ai_karen_engine.platform.memory.postgres.ledger_models import Base
-from ai_karen_engine.persistence.repositories.automation_repository import SqlAutomationRepository
+from ai_karen_engine.persistence.repositories.automation_repository import (
+    SqlAutomationRepository, TaskExecutionRequestConflict,
+)
 from ai_karen_engine.core.runtime.outcome.store import PostgresOutcomeStore
 from ai_karen_engine.core.runtime.outcome.recorder import OutcomeRecorder
 
@@ -54,10 +56,21 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
     existing_outcomes = await connection.fetchval(
         "SELECT to_regclass('public.outcome_records') IS NOT NULL"
     )
-    if exists or existing_outcomes:
+    existing_parents = await connection.fetchval("""
+        SELECT to_regclass('public.tenants') IS NOT NULL
+            OR to_regclass('public.auth_users') IS NOT NULL
+            OR to_regclass('public.automation_task_execution_requests') IS NOT NULL
+    """)
+    if exists or existing_outcomes or existing_parents:
         await connection.close()
         pytest.skip("Refusing destructive test DDL on existing automation schema")
     try:
+        await connection.execute("CREATE TABLE public.tenants (id uuid PRIMARY KEY)")
+        await connection.execute("CREATE TABLE public.auth_users (user_id uuid PRIMARY KEY)")
+        await connection.execute("INSERT INTO public.tenants VALUES ($1), ($2)", tenant, foreign_tenant)
+        await connection.execute("INSERT INTO public.auth_users VALUES ($1)", user)
+        await connection.execute((root / "supabase/migrations/"
+            "20261203010000_81_automation_task_execution_requests.sql").read_text(encoding="utf-8"))
         await connection.execute(
             """
             CREATE TABLE public.automation_tasks (
@@ -624,9 +637,83 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
             task_id, str(tenant), claim_token=str(uuid.uuid4()),
             lease_seconds=60, created_by=str(user), authorize_claim=_fixture_authorize_claim,
         ) is None
+        # A manual submission is consumed atomically with its first accepted
+        # claim. Terminal failure, newer attempts and deletion do not reopen it.
+        manual_task = f"test-manual-{uuid.uuid4().hex}"
+        other_task = f"test-manual-{uuid.uuid4().hex}"
+        for target in (manual_task, other_task):
+            await connection.execute("""
+                INSERT INTO public.automation_tasks (
+                    task_id, tenant_id, created_by, name, description, primary_agent, task_type
+                ) VALUES ($1, $2, $3, 'manual proof', 'one request', 'assistant', 'proof')
+            """, target, tenant, user)
+
+        key = uuid.uuid4()
+        async def claim_manual(target, request_key, token):
+            return await repo.mark_task_running(
+                target, str(tenant), claim_token=token, lease_seconds=60,
+                created_by=str(user), authorize_claim=_fixture_authorize_claim,
+                idempotency_key=request_key,
+            )
+
+        tokens = [str(uuid.uuid4()), str(uuid.uuid4())]
+        concurrent = await asyncio.gather(
+            *(claim_manual(manual_task, key, token) for token in tokens),
+            return_exceptions=True,
+        )
+        assert sum(isinstance(item, dict) for item in concurrent) == 1
+        assert sum(isinstance(item, TaskExecutionRequestConflict) for item in concurrent) == 1
+        winner = tokens[0] if isinstance(concurrent[0], dict) else tokens[1]
+        assert await repo.complete_task(
+            manual_task, str(tenant), claim_token=winner, status="Failed", last_error="proof",
+        )
+        for target in (manual_task, other_task):
+            with pytest.raises(TaskExecutionRequestConflict) as replay:
+                await claim_manual(target, key, str(uuid.uuid4()))
+            assert replay.value.execution_id == (winner if target == manual_task else None)
+        assert (await repo.get_task(manual_task, str(tenant), created_by=str(user)))["runCount"] == 1
+        assert (await repo.get_task(other_task, str(tenant), created_by=str(user)))["runCount"] == 0
+
+        fresh_key, fresh_token = uuid.uuid4(), str(uuid.uuid4())
+        await connection.execute("""
+            ALTER TABLE public.outcome_records ADD CONSTRAINT forbid_manual_start
+            CHECK (COALESCE(payload->'metadata'->>'event_type', '') <> 'automation.task.execution_started')
+            NOT VALID
+        """)
+        with pytest.raises(Exception):
+            await claim_manual(manual_task, fresh_key, fresh_token)
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_task_execution_requests WHERE idempotency_key=$1",
+            fresh_key,
+        ) == 0
+        assert (await repo.get_task(manual_task, str(tenant), created_by=str(user)))["runCount"] == 1
+        await connection.execute("ALTER TABLE public.outcome_records DROP CONSTRAINT forbid_manual_start")
+        assert await claim_manual(manual_task, fresh_key, fresh_token)
+        assert await repo.complete_task(
+            manual_task, str(tenant), claim_token=fresh_token, status="Failed", last_error="proof",
+        )
+        assert await repo.delete_task(manual_task, str(tenant), created_by=str(user))
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_task_execution_requests WHERE task_id=$1",
+            manual_task,
+        ) == 2
+        # Even a recreated task ID cannot inherit a previously consumed request.
+        await connection.execute("""
+            INSERT INTO public.automation_tasks (
+                task_id, tenant_id, created_by, name, description, primary_agent, task_type
+            ) VALUES ($1, $2, $3, 'new definition', 'different', 'assistant', 'proof')
+        """, manual_task, tenant, user)
+        with pytest.raises(TaskExecutionRequestConflict):
+            await claim_manual(manual_task, key, str(uuid.uuid4()))
+        assert (await repo.get_task(manual_task, str(tenant), created_by=str(user)))["runCount"] == 0
+        await connection.execute("DELETE FROM public.auth_users WHERE user_id=$1", user)
+        assert await connection.fetchval("SELECT count(*) FROM public.automation_task_execution_requests") == 0
     finally:
+        await connection.execute("DROP TABLE IF EXISTS public.automation_task_execution_requests")
         await connection.execute("DROP TABLE IF EXISTS public.outcome_records")
         await connection.execute("DROP TABLE IF EXISTS public.automation_tasks")
+        await connection.execute("DROP TABLE IF EXISTS public.auth_users")
+        await connection.execute("DROP TABLE IF EXISTS public.tenants")
         await connection.close()
 
 

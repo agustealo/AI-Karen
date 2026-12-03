@@ -179,6 +179,14 @@ def _cron_row(row: Any) -> Dict[str, Any]:
     }
 
 
+class TaskExecutionRequestConflict(RuntimeError):
+    """A consumed request cannot admit another execution."""
+
+    def __init__(self, *, execution_id: Optional[str] = None) -> None:
+        super().__init__("Task execution request already consumed or conflicts")
+        self.execution_id = execution_id
+
+
 class SqlAutomationRepository:
     """Single durable source of truth for automation definitions and cron claims."""
 
@@ -421,8 +429,12 @@ class SqlAutomationRepository:
         lease_seconds: int,
         created_by: str,
         authorize_claim: Callable[[AsyncSession], Awaitable[None]],
+        idempotency_key: Optional[uuid.UUID] = None,
     ) -> Optional[Dict[str, Any]]:
         """Atomically authorize and acquire the task; refuse an existing owner.
+
+        Manual requests consume their owner-scoped key only with an accepted
+        claim and start receipt. A replay never acquires a fresh lease.
 
         Concurrent UPDATEs serialize on the PostgreSQL row. The later caller
         sees the committed Running claim and gets no row. Claim tokens are
@@ -433,10 +445,35 @@ class SqlAutomationRepository:
         if not callable(authorize_claim):
             raise PermissionError("saved_task_claim_authorization_required")
         token = str(uuid.UUID(claim_token))
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, uuid.UUID) or idempotency_key.version != 4
+        ):
+            raise ValueError("A UUIDv4 execution request key is required")
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
             # Lock fresh account authority before the task row and hold it
             # through the execution-start receipt and transaction commit.
             await authorize_claim(session)
+            key_params = {
+                "tenant_id": tenant_id, "created_by": created_by,
+                "idempotency_key": str(idempotency_key),
+            }
+
+            async def reject_consumed_request() -> None:
+                consumed = (await session.execute(text("""
+                    SELECT task_id, execution_id
+                    FROM public.automation_task_execution_requests
+                    WHERE tenant_id = CAST(:tenant_id AS uuid)
+                      AND created_by = CAST(:created_by AS uuid)
+                      AND idempotency_key = CAST(:idempotency_key AS uuid)
+                """), key_params)).mappings().one_or_none()
+                if consumed is not None:
+                    raise TaskExecutionRequestConflict(
+                        execution_id=str(consumed["execution_id"])
+                        if consumed["task_id"] == task_id else None,
+                    )
+
+            if idempotency_key is not None:
+                await reject_consumed_request()
             result = await session.execute(
                 text(
                     """
@@ -477,7 +514,26 @@ class SqlAutomationRepository:
             )
             row = result.mappings().one_or_none()
             if row is None:
+                if idempotency_key is not None:
+                    await reject_consumed_request()
                 return None
+
+            if idempotency_key is not None:
+                accepted = await session.execute(text("""
+                    INSERT INTO public.automation_task_execution_requests (
+                        tenant_id, created_by, idempotency_key, task_id, execution_id
+                    ) VALUES (
+                        CAST(:tenant_id AS uuid), CAST(:created_by AS uuid),
+                        CAST(:idempotency_key AS uuid), :task_id, CAST(:execution_id AS uuid)
+                    )
+                    ON CONFLICT (tenant_id, created_by, idempotency_key)
+                    DO NOTHING RETURNING execution_id
+                """), {**key_params, "task_id": task_id, "execution_id": token})
+                if accepted.scalar_one_or_none() is None:
+                    # A competing transaction may have consumed this key
+                    # after the read. Raising rolls back this task claim.
+                    await reject_consumed_request()
+                    raise TaskExecutionRequestConflict()
 
             # The accepted, fenced PostgreSQL claim is the only authority for
             # a task execution START. Record one append-only receipt in the

@@ -210,7 +210,8 @@ async def test_execute_route_distinguishes_claim_conflicts(monkeypatch, exc, cod
 
     with pytest.raises(HTTPException) as raised:
         await task_routes.execute_task(
-            "task-a", request=Request({"type": "http"}), user=user()
+            "task-a", request=Request({"type": "http"}), user=user(),
+            execution_request=task_routes.TaskExecutionRequest(idempotency_key=__import__("uuid").uuid4()),
         )
     assert raised.value.status_code == code
 

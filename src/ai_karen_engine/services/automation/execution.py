@@ -32,6 +32,7 @@ from ai_karen_engine.core.runtime.task_execution import (
 )
 from ai_karen_engine.persistence.repositories.automation_repository import (
     SqlAutomationRepository,
+    TaskExecutionRequestConflict,
     get_automation_repository,
 )
 from ai_karen_engine.services.automation.claim_lease import (
@@ -382,14 +383,17 @@ async def execute_saved_task(
     task_id: str,
     *,
     user: UserData,
+    idempotency_key: uuid.UUID,
     request_id: Optional[str] = None,
     correlation_id: Optional[str] = None,
     repository: Optional[SqlAutomationRepository] = None,
 ) -> SavedTaskExecution:
-    """Manual admission requires the original session, not merely an account."""
+    """Manual admission requires an original session and explicit request key."""
+    if not isinstance(idempotency_key, uuid.UUID) or idempotency_key.version != 4:
+        raise ValueError("A UUIDv4 execution request key is required")
     return await _execute_saved_task(
         task_id, user=user, request_id=request_id, correlation_id=correlation_id,
-        repository=repository, require_session=True,
+        repository=repository, require_session=True, idempotency_key=idempotency_key,
     )
 
 
@@ -404,14 +408,14 @@ async def _execute_scheduled_saved_task(
     """Internal scheduler adapter: fresh account authority, no synthetic session."""
     return await _execute_saved_task(
         task_id, user=user, request_id=request_id, correlation_id=correlation_id,
-        repository=repository, require_session=False,
+        repository=repository, require_session=False, idempotency_key=None,
     )
 
 
 async def _execute_saved_task(
     task_id: str, *, user: UserData, request_id: Optional[str],
     correlation_id: Optional[str], repository: Optional[SqlAutomationRepository],
-    require_session: bool,
+    require_session: bool, idempotency_key: Optional[uuid.UUID],
 ) -> SavedTaskExecution:
     """One durable execution lifecycle for manual and scheduled invocations."""
     repo = repository or get_automation_repository()
@@ -460,6 +464,7 @@ async def _execute_saved_task(
         task_id, tenant_id,
         claim_token=claim_token, lease_seconds=lease_seconds,
         created_by=user_id, authorize_claim=authorize_claim,
+        **({"idempotency_key": idempotency_key} if idempotency_key is not None else {}),
     )
     if task is None:
         if await repo.get_task(task_id, tenant_id, created_by=user_id) is None:
@@ -602,6 +607,7 @@ __all__ = [
     "AutomationPrincipalUnavailable",
     "AutomationTargetNotFound",
     "AutomationTaskBusy",
+    "TaskExecutionRequestConflict",
     "AutomationTaskExecutionForbidden",
     "AutomationReviewConflict",
     "AutomationReviewForbidden",

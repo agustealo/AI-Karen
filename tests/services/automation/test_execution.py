@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from uuid import uuid4
 from types import SimpleNamespace
 
 import pytest
@@ -34,7 +35,7 @@ class FakeRepository:
 
     async def mark_task_running(
         self, task_id, tenant_id, *, claim_token, lease_seconds, created_by,
-        authorize_claim,
+        authorize_claim, idempotency_key=None,
     ):
         await authorize_claim(self)
         self.claims.append((task_id, tenant_id, claim_token, lease_seconds))
@@ -306,7 +307,7 @@ async def test_manual_task_requires_session_before_claim(monkeypatch):
     with pytest.raises(execution.AutomationTaskExecutionForbidden):
         await execution.execute_saved_task(
             "task-a", user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
-            repository=repo,
+            repository=repo, idempotency_key=uuid4(),
         )
     assert repo.claims == [] and repo.completed == []
 
@@ -336,6 +337,8 @@ async def test_manual_claim_and_runtime_share_exact_context(monkeypatch):
 
     monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", guard)
     monkeypatch.setattr(execution, "execute_task_definition", runtime)
-    result = await execution.execute_saved_task("task-a", user=original, repository=repo)
+    result = await execution.execute_saved_task(
+        "task-a", user=original, repository=repo, idempotency_key=uuid4(),
+    )
     assert result.task["status"] == "ReviewRequired"
     assert len(admitted) == len(repo.claims) == 1
