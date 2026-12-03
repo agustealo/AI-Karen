@@ -466,6 +466,11 @@ const approvedUrl = process.env.KAREN_BASE_URL;
 const approvedEmail = process.env.KAREN_UX_EMAIL;
 const approvedPassword = process.env.KAREN_UX_PASSWORD;
 const generatedDocumentAcceptance = process.env.KAREN_GENERATED_DOCUMENT_ACCEPTANCE === "true";
+const standaloneTaskAcceptance = process.env.KAREN_STANDALONE_TASK_ACCEPTANCE === "1";
+const standaloneOwner = {
+  user: process.env.KAREN_STANDALONE_TASK_USER_ID || "",
+  tenant: process.env.KAREN_STANDALONE_TASK_TENANT_ID || "",
+};
 const taskContinuityAcceptance = process.env.KAREN_TASK_CONTINUITY_ACCEPTANCE === "1";
 const researchContinuityAcceptance = process.env.KAREN_RESEARCH_CONTINUITY_ACCEPTANCE === "1";
 const taskExecutor: ApprovedLocalExecutor = {
@@ -517,6 +522,19 @@ if (generatedDocumentAcceptance && (
     !documentProvider?.trim() || !documentModel?.trim() ||
     !["lmstudio", "vllm", "sglang", "llamacpp", "tensorrt_llm", "ollama", "transformers"].includes(documentEngine || "")
 )) throw new Error("Generated document trial requires approved disposable loopback, exact revision, three principals and local executor identity");
+
+if (standaloneTaskAcceptance && (
+    !localMode || releaseMode || authState || personalContextAcceptance ||
+    taskContinuityAcceptance || researchContinuityAcceptance || generatedDocumentAcceptance ||
+    kcon770FaultAcceptance || process.env.KAREN_SPECIALIST_ORDINARY_CHAT_ACCEPTANCE === "true" ||
+    process.env.KAREN_STANDALONE_TASK_MUTATION_APPROVED !== "true" ||
+    process.env.KAREN_SANITIZED_ACCOUNT !== "true" ||
+    process.env.VERCEL_AUTOMATION_BYPASS_SECRET !== undefined ||
+    approvedUrl !== "http://127.0.0.1:8010" ||
+    !expectedRevision || !/^[0-9a-f]{40}$/.test(expectedRevision) ||
+    !approvedEmail?.trim() || !approvedPassword ||
+    !canonicalDocumentUuid.test(standaloneOwner.user) || !canonicalDocumentUuid.test(standaloneOwner.tenant)
+)) throw new Error("Standalone save proof requires explicit disposable loopback approval, exact revision and scoped credentials");
 
 const ordinarySpecialistAcceptance = process.env.KAREN_SPECIALIST_ORDINARY_CHAT_ACCEPTANCE === "true";
 const approvedSpecialist: ApprovedSpecialist | undefined = ordinarySpecialistAcceptance ? {
@@ -587,7 +605,7 @@ if (enabled) {
 async function requireReviewedRevision(page: Page, target: URL): Promise<void> {
   // Generic local dev builds may omit the revision endpoint. Signed release
   // and explicit local specialist acceptance both require the reviewed SHA.
-  if (!releaseMode && !localSpecialistMode && !generatedDocumentAcceptance && !taskContinuityAcceptance) return;
+  if (!releaseMode && !localSpecialistMode && !generatedDocumentAcceptance && !taskContinuityAcceptance && !standaloneTaskAcceptance) return;
   const response = await page.context().request.get(
     new URL("/api/deployment-revision", target).toString(),
     { failOnStatusCode: false, maxRedirects: 0, timeout: 20_000 },
@@ -595,7 +613,7 @@ async function requireReviewedRevision(page: Page, target: URL): Promise<void> {
   expect(response.status()).toBe(200);
   const body: unknown = await response.json();
   expect(body).toBeTruthy();
-  if (localSpecialistMode || generatedDocumentAcceptance || taskContinuityAcceptance) {
+  if (localSpecialistMode || generatedDocumentAcceptance || taskContinuityAcceptance || standaloneTaskAcceptance) {
     expect(response.headers()["content-type"] ?? "").toMatch(/^application\/json(?:;|$)/i);
     expect(response.headers()["cache-control"] ?? "").toContain("no-store");
     expect(body).toEqual({ status: "ok", revision: expectedRevision });
@@ -1972,6 +1990,185 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
     if (kcon770TranscriptFaultAcceptance) {
       await expectObservedTranscriptPersistenceFailure(page, conversationId!, observedRunIds[0]);
     }
+  });
+
+  test("KCON-490C3 local standalone task save survives reload without execution", async ({ page }, testInfo) => {
+    test.skip(!standaloneTaskAcceptance, "Explicit disposable standalone task approval required");
+    test.setTimeout(360_000);
+    expect(testInfo.retry, "Never retry a mutation scenario").toBe(0);
+    const target = new URL(approvedUrl!);
+    await requireReviewedRevision(page, target);
+    await requireLiveCanonicalBackend(page, target);
+    await signInApprovedKaren(page, approvedEmail!, approvedPassword!, { allowLocalLoopback: true });
+    await page.goto(new URL("/dashboard", target).toString());
+
+    async function requireOwner() {
+      const response = await readAuthorizedSameOriginJson(page, "/api/auth/validate-session");
+      const body = response.body as { valid?: boolean; session_valid?: boolean; authenticated?: boolean;
+        user?: { user_id?: string; tenant_id?: string; roles?: unknown[] } } | null;
+      expect(response.ok && body?.valid === true && body.session_valid === true &&
+        body.authenticated === true && body.user?.user_id === standaloneOwner.user &&
+        body.user?.tenant_id === standaloneOwner.tenant && Array.isArray(body.user?.roles) &&
+        body.user.roles.length > 0 && body.user.roles.every(role =>
+          typeof role === "string" && !/(?:admin|administrator)/i.test(role)),
+        "Exact approved non-admin principal required").toBe(true);
+    }
+    async function openChat() {
+      const shell = page.getByTestId("karen-copilot-consumer-chat");
+      const launch = page.getByRole("button", { name: "Ask Karen", exact: true });
+      if (!(await shell.isVisible().catch(() => false)) &&
+          await launch.isVisible().catch(() => false)) await launch.click();
+      await expect(shell).toBeVisible({ timeout: 30_000 });
+      await expect(shell.getByTestId("karen-copilot-controlled-chat")).toBeVisible({ timeout: 30_000 });
+      return shell;
+    }
+    async function rows(path: string): Promise<Record<string, unknown>[]> {
+      const response = await readAuthorizedSameOriginJson(page, path);
+      if (!response.ok || !Array.isArray(response.body) || !response.body.every(row =>
+        row !== null && typeof row === "object" && !Array.isArray(row))) {
+        throw new Error("Owned list unavailable");
+      }
+      return response.body as Record<string, unknown>[];
+    }
+    const taskPath = "/api/tasks/";
+    const cronPath = "/api/automation/cron";
+    const taskIds = (tasks: Record<string, unknown>[]) => {
+      const ids = tasks.map(task => task.id);
+      if (ids.some(id => typeof id !== "string" || !id) || new Set(ids).size !== ids.length) {
+        throw new Error("Invalid task identity inventory");
+      }
+      return (ids as string[]).sort();
+    };
+    await requireOwner();
+    const originalTasks = taskIds(await rows(taskPath));
+    const originalCron = await rows(cronPath);
+    const shell = await openChat();
+    const previous = await shell.getAttribute("data-conversation-id");
+    await shell.getByRole("button", { name: "New conversation" }).click();
+    await expect.poll(async () => {
+      const id = await shell.getAttribute("data-conversation-id");
+      return id && id !== previous && canonicalDocumentUuid.test(id) ? id : null;
+    }, { timeout: 30_000 }).not.toBeNull();
+    const thread = (await shell.getAttribute("data-conversation-id"))!;
+    const historyPath = "/api/copilotkit/threads/" + thread + "/messages";
+    const initial = await readAuthorizedSameOriginJson(page, historyPath);
+    expect(initial.ok && emptyFreshSpecialistHistory(initial.body, thread)).toBe(true);
+
+    const purpose = "Inspect registered tools " + crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+    const criteria = "Report actual registered tools";
+    const prompt = "Create a standalone task to " + purpose + " using agent researcher; acceptance criteria: " + criteria;
+    const observedRuns: string[] = [];
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.origin === target.origin && request.method() === "POST" &&
+          ["/api/copilotkit/agent/default/run", "/api/chat/ag-ui", "/api/chat/stream"].includes(url.pathname)) {
+        observedRuns.push(url.pathname);
+      }
+    });
+    async function send(text: string) {
+      await requireOwner();
+      await expect(shell).toHaveAttribute("data-conversation-id", thread);
+      const composer = shell.getByTestId("karen-copilot-sdk-chat").locator("textarea").first();
+      await expect(composer).toBeEditable();
+      await composer.fill(text);
+      await composer.press("Enter");
+    }
+    type History = { threadId: string; recovery_run: unknown; messages: { id: string; role: string; content: string }[];
+      replayEvents: { type: string; name: string; messageId: string; value: Record<string, unknown> }[] };
+    async function completedHistory(turns: string[]): Promise<History> {
+      let saved: History | undefined;
+      await expect.poll(async () => {
+        const result = await readAuthorizedSameOriginJson(page, historyPath);
+        const body = result.body as History | null;
+        if (!result.ok || body?.threadId !== thread || body.recovery_run !== null ||
+            !Array.isArray(body.messages) || !Array.isArray(body.replayEvents) ||
+            body.messages.length !== turns.length * 2 ||
+            turns.some((text, i) => body.messages[2*i].role !== "user" ||
+              body.messages[2*i].content !== text || body.messages[2*i+1].role !== "assistant")) return false;
+        saved = body;
+        return true;
+      }, { timeout: 30_000 }).toBe(true);
+      return saved!;
+    }
+    function evidence(history: History, name: string, index: number) {
+      const matches = history.replayEvents.filter(event => event.name === name);
+      expect(matches).toHaveLength(1);
+      expect(matches[0].type).toBe("CUSTOM");
+      expect(matches[0].messageId).toBe(history.messages[index].id);
+      return matches[0].value;
+    }
+    async function reloadChat() {
+      await page.reload();
+      await requireOwner();
+      const reopened = await openChat();
+      await expect(reopened).toHaveAttribute("data-conversation-id", thread);
+    }
+
+    await send(prompt);
+    const proposalCard = shell.getByTestId("karen-standalone-task-proposal");
+    await expect(proposalCard).toHaveCount(1, { timeout: 120_000 });
+    await expect(proposalCard).toBeVisible();
+    await expect(proposalCard).toContainText(purpose);
+    await expect(proposalCard).toContainText(criteria);
+    await expect(proposalCard).toContainText("researcher");
+    const proposalHistory = await completedHistory([prompt]);
+    const proposalName = "karen.standalone_task_proposal.v1";
+    const saveName = "karen.standalone_task_save_receipt.v1";
+    const proposal = evidence(proposalHistory, proposalName, 1);
+    expect(Object.keys(proposal).sort()).toEqual(
+      ["acceptance_criteria", "expires_at", "persisted", "primary_agent", "purpose", "status"]);
+    expect(proposal).toMatchObject({ purpose, primary_agent: "researcher", acceptance_criteria: criteria,
+      status: "awaiting_confirmation", persisted: false });
+    expect(proposalHistory.replayEvents.some(event => event.name === saveName)).toBe(false);
+    expect(taskIds(await rows(taskPath))).toEqual(originalTasks);
+    expect(await rows(cronPath)).toEqual(originalCron);
+    expect(observedRuns).toHaveLength(1);
+
+    await reloadChat();
+    await expect(proposalCard).toHaveCount(1);
+    await expect(proposalCard).toBeVisible();
+    expect(evidence(await completedHistory([prompt]), proposalName, 1)).toEqual(proposal);
+    expect(observedRuns).toHaveLength(1);
+
+    await send("Confirm");
+    const receiptCard = shell.getByTestId("karen-standalone-task-save-receipt");
+    await expect(receiptCard).toHaveCount(1, { timeout: 120_000 });
+    await expect(receiptCard).toBeVisible();
+    await expect(receiptCard).toContainText(purpose);
+    const confirmedHistory = await completedHistory([prompt, "Confirm"]);
+    const receipt = evidence(confirmedHistory, saveName, 3);
+    expect(Object.keys(receipt).sort()).toEqual(
+      ["agent", "persisted_at", "replayed", "status", "task_id", "task_name"]);
+    expect(receipt).toMatchObject({ task_name: purpose, agent: "researcher", status: "saved", replayed: false });
+    const taskId = receipt.task_id;
+    if (typeof taskId !== "string" || !/^task_[0-9a-f]{32}$/.test(taskId)) throw new Error("Invalid save receipt identity");
+    await expect(receiptCard).toContainText(taskId);
+    async function verifyDefinition() {
+      const result = await readAuthorizedSameOriginJson(page, taskPath + taskId);
+      expect(result.ok).toBe(true);
+      expect(result.body).toMatchObject({ id: taskId, name: purpose, primaryAgent: "researcher",
+        acceptanceCriteria: criteria, status: "Pending", runCount: 0, executionId: null, runtimeTaskId: null });
+      expect(taskIds(await rows(taskPath))).toEqual([...originalTasks, taskId].sort());
+      expect(await rows(cronPath)).toEqual(originalCron);
+    }
+    await verifyDefinition();
+    expect(observedRuns).toHaveLength(2);
+
+    await reloadChat();
+    await expect(receiptCard).toHaveCount(1);
+    await expect(receiptCard).toBeVisible();
+    const restored = await completedHistory([prompt, "Confirm"]);
+    expect(restored.messages).toEqual(confirmedHistory.messages);
+    expect(evidence(restored, proposalName, 1)).toEqual(proposal);
+    expect(evidence(restored, saveName, 3)).toEqual(receipt);
+    await openAutomationWorkspace(page, "My tasks", false);
+    const workspace = page.locator(".karen-automation-workflow");
+    await expect(workspace.getByRole("heading", { name: "Task Management", exact: true })).toBeVisible();
+    await expect(workspace.getByText(purpose, { exact: true })).toBeVisible();
+    await verifyDefinition();
+    expect(observedRuns).toHaveLength(2);
+    await requireOwner();
+    await requireReviewedRevision(page, target);
   });
 
   // KCON-490: real signed-in consumer first turn, not a mocked intent result.

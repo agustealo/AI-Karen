@@ -489,3 +489,37 @@ async def test_feature_gate_and_malformed_thread_denied_before_history_lookup(
         )
     assert malformed.value.status_code == 422
     assert calls == []
+
+
+@pytest.mark.parametrize("save", [False, True])
+def test_standalone_history_requires_exact_completed_run_attestation(save):
+    from ai_karen_engine.core.runtime.owned_history_projection import (
+        project_owned_history, UnreplayableHistory,
+    )
+    snap = snapshot()
+    message = snap.messages[1]
+    key = "standalone_task_save_receipt" if save else "standalone_task_proposal"
+    status = "saved" if save else "awaiting_confirmation"
+    capability = "automation.task.save" if save else "automation.task.propose"
+    stamp = "2026-12-03T12:00:00+00:00"
+    value = (
+        {"task_id": "task_" + "a" * 32, "task_name": "Inspect tools",
+         "agent": "researcher", "persisted_at": stamp, "status": status, "replayed": False}
+        if save else {"purpose": "Inspect tools", "primary_agent": "researcher",
+                      "acceptance_criteria": "", "expires_at": stamp, "status": status, "persisted": False}
+    )
+    message.metadata.update({
+        "source": "chat_runtime", "request_id": REQUEST, "runtime_engine": "direct_capability",
+        "response_source": "standalone_task_save" if save else key,
+        "capability_executor": capability,
+        "structured_content": {"status": status, "required_capability": capability, key: value},
+    })
+    attested = {ASSISTANT: (REQUEST, canonical_message_digest(message))}
+    assert project_owned_history(snap, attestations=attested)["replayEvents"] == [
+        {"type": "CUSTOM", "name": f"karen.{key}.v1", "messageId": ASSISTANT, "value": value},
+    ]
+    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
+        project_owned_history(snap, attestations={})
+    message.metadata["structured_content"][key] = {**value, "agent" if save else "primary_agent": "other"}
+    with pytest.raises(UnreplayableHistory, match="modified_attested_message"):
+        project_owned_history(snap, attestations=attested)

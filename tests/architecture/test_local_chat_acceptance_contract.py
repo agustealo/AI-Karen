@@ -450,3 +450,28 @@ def test_kiq_task_and_research_require_approved_local_executor_attribution() -> 
     assert "matchesApprovedLocalExecutorReceipt(metadata, taskExecutor)" in research
     assert "expect(replayedReceipt).toEqual(firstReceipt)" in source
     assert "expectVerifiedExecutionReceipt(page, id!, taskContinuationProof.clarification)" in source
+
+
+def test_standalone_save_browser_proof_is_explicit_and_save_only() -> None:
+    source = SPEC.read_text(encoding="utf-8")
+    guard = source.split("if (standaloneTaskAcceptance && (", 1)[1].split(")) throw", 1)[0]
+    for required in (
+        "!localMode", "releaseMode", "authState", "taskContinuityAcceptance",
+        "KAREN_STANDALONE_TASK_MUTATION_APPROVED", "KAREN_SANITIZED_ACCOUNT",
+        "VERCEL_AUTOMATION_BYPASS_SECRET", "expectedRevision",
+        "standaloneOwner.user", "standaloneOwner.tenant",
+    ):
+        assert required in guard
+    scenario = source.split('test("KCON-490C3 local standalone task save survives reload without execution"', 1)[1].split(
+        "// KCON-490: real signed-in consumer first turn", 1
+    )[0]
+    assert "expect(testInfo.retry" in scenario
+    assert "Exact approved non-admin principal required" in scenario
+    assert scenario.index("await send(prompt)") < scenario.index("await expect(proposalCard).toBeVisible()") < scenario.index("await completedHistory([prompt])")
+    assert scenario.index("await reloadChat()") < scenario.index('await send("Confirm")')
+    assert scenario.count("await reloadChat()") == 2
+    assert 'status: "Pending", runCount: 0, executionId: null, runtimeTaskId: null' in scenario
+    assert 'openAutomationWorkspace(page, "My tasks", false)' in scenario
+    assert "expect(observedRuns).toHaveLength(2)" in scenario
+    assert "page.route(" not in scenario
+    assert "route.fulfill(" not in scenario
