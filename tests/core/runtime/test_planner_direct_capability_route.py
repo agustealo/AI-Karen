@@ -1106,3 +1106,142 @@ async def test_conversational_task_creation_proposal_proceed_and_refinement(monk
         policy_constraints={"direct_capability": True},
     )) is True
 
+
+
+def _standalone_confirmation_fixture():
+    from datetime import datetime, timezone
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        build_standalone_task_proposal_binding,
+    )
+
+    original = "Save an agent task to inspect registered tools"
+    request = _schedule_request(original)
+    conversation = request.context.require_conversation_id()
+    binding = build_standalone_task_proposal_binding(
+        owner_user_id=request.context.user_id,
+        owner_tenant_id=request.context.tenant_id,
+        owner_conversation_id=conversation,
+        original_request=original,
+        purpose="Inspect registered tools",
+        primary_agent="research",
+        now=datetime.now(timezone.utc),
+    )
+    result = SimpleNamespace(
+        handled=True, success=True, source="standalone_task_proposal",
+        payload={
+            "status": "awaiting_confirmation",
+            "missing_requirement": "standalone_task.confirm",
+            "proposal_binding": binding,
+        },
+    )
+    pending = ChatRuntime._pending_clarification_from_result(request, result)
+    assert pending is not None
+    assert pending["slot"] == "standalone_task.confirm"
+    return request, result, pending, binding
+
+
+@pytest.mark.parametrize("answer", ["Yes", "Confirm", "Proceed", "Save it."])
+def test_standalone_confirmation_preserves_binding_without_grant(answer):
+    request, _, pending, binding = _standalone_confirmation_fixture()
+    confirmation = _schedule_request(
+        answer, context=request.context,
+        messages=[
+            *request.messages,
+            {"role": "assistant", "content": "Save this task?",
+             "metadata": {"pending_clarification": pending}},
+            {"role": "user", "content": answer},
+        ],
+    )
+    assert ChatRuntime._resolve_typed_pending_clarification(
+        confirmation, canonical_history_verified=True,
+    ) is True
+    assert confirmation.standalone_task_confirmation == binding
+    assert confirmation.standalone_task_confirmation["authorization_granted"] is False
+    assert "clarification_effective_query" not in confirmation.metadata
+
+
+@pytest.mark.parametrize("answer", [
+    "No", "Cancel", "Proceed and run it", "Yes but use another agent",
+    "Schedule it daily", '"Proceed"', "Proceed?", "What does confirm mean?",
+])
+def test_standalone_confirmation_rejects_ambiguous_or_changed_request(answer):
+    request, _, pending, _ = _standalone_confirmation_fixture()
+    confirmation = _schedule_request(
+        answer, context=request.context,
+        messages=[
+            *request.messages,
+            {"role": "assistant", "content": "Save this task?",
+             "metadata": {"pending_clarification": pending}},
+            {"role": "user", "content": answer},
+        ],
+    )
+    assert ChatRuntime._resolve_typed_pending_clarification(
+        confirmation, canonical_history_verified=True,
+    ) is False
+    assert confirmation.standalone_task_confirmation is None
+
+
+def test_standalone_confirmation_cannot_use_transport_history_or_metadata():
+    request, _, pending, binding = _standalone_confirmation_fixture()
+    confirmation = _schedule_request(
+        "Proceed", context=request.context,
+        metadata={
+            "standalone_task_confirmation": binding,
+            "clarification_standalone_binding": binding,
+            "conversation_history_materialized": True,
+            "conversation_history_source": "canonical_repository",
+        },
+        messages=[
+            *request.messages,
+            {"role": "assistant", "content": "Save this task?",
+             "metadata": {"pending_clarification": pending}},
+            {"role": "user", "content": "Proceed"},
+        ],
+    )
+    ChatRuntime._discard_untrusted_clarification_metadata(confirmation)
+    assert "standalone_task_confirmation" not in confirmation.metadata
+    assert "clarification_standalone_binding" not in confirmation.metadata
+    assert ChatRuntime._resolve_typed_pending_clarification(confirmation) is False
+    assert confirmation.standalone_task_confirmation is None
+
+
+@pytest.mark.parametrize("tamper", ["payload", "scope", "stale", "intervening", "extra"])
+def test_standalone_confirmation_rejects_tampered_or_stale_proposal(tamper):
+    request, _, pending, binding = _standalone_confirmation_fixture()
+    history = list(request.messages)
+    if tamper == "payload":
+        pending = {**pending, "proposal_binding": {**binding, "purpose": "Changed"}}
+    elif tamper == "scope":
+        request = _schedule_request(request.messages[0]["content"])
+    elif tamper == "stale":
+        pending = {
+            **pending, "proposal_binding": {
+                **binding, "expires_at": "2000-01-01T00:00:00+00:00",
+            },
+        }
+    elif tamper == "intervening":
+        history.append({"role": "user", "content": "A different request"})
+    else:
+        pending = {**pending, "authorization_granted": True}
+    confirmation = _schedule_request(
+        "Proceed", context=request.context,
+        messages=[
+            *history,
+            {"role": "assistant", "content": "Save this task?",
+             "metadata": {"pending_clarification": pending}},
+            {"role": "user", "content": "Proceed"},
+        ],
+    )
+    assert ChatRuntime._resolve_typed_pending_clarification(
+        confirmation, canonical_history_verified=True,
+    ) is False
+    assert confirmation.standalone_task_confirmation is None
+
+
+def test_standalone_staging_refuses_untrusted_result_source():
+    request, result, _, _ = _standalone_confirmation_fixture()
+    result.source = "provider"
+    assert ChatRuntime._pending_clarification_from_result(request, result) is None
+    result.source = "standalone_task_proposal"
+    result.success = False
+    assert ChatRuntime._pending_clarification_from_result(request, result) is None

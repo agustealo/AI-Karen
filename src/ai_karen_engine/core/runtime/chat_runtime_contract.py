@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.automation_receipt_contract import StandaloneTaskProposalBinding
     from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunLease
     from ai_karen_engine.services.database.repositories.artifact_store import VerifiedArtifactText
 
@@ -625,6 +626,11 @@ class ChatExecutionRequest:
     # Runtime-owned read-only continuation. None means no matching task;
     # empty means an observed prior task without verified retrieval settings.
     research_continuation_question: Optional[str] = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+    # Runtime-owned confirmation evidence, not mutation or execution authority.
+    # Never constructed from transport metadata; cleared before history reload.
+    standalone_task_confirmation: Optional["StandaloneTaskProposalBinding"] = field(
         default=None, init=False, repr=False, compare=False,
     )
 

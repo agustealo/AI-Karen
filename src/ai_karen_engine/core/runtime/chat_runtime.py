@@ -3820,6 +3820,8 @@ class ChatRuntime:
         they are reloaded from the tenant/user-owned canonical repository.
         """
         request.research_continuation_question = None
+        request.standalone_task_confirmation = None
+        canonical_history_verified = False
         # Scrub before any early exit, including an unavailable persona.
         self._discard_untrusted_clarification_metadata(request)
         if not request.messages:
@@ -3878,6 +3880,7 @@ class ChatRuntime:
                 ]
                 if prior:
                     request.messages = [*prior, current]
+                    canonical_history_verified = True
                     request.metadata["conversation_history_source"] = "canonical_repository"
                     request.metadata["conversation_history_materialized"] = True
                     request.metadata["conversation_history_status"] = "materialized"
@@ -3911,7 +3914,9 @@ class ChatRuntime:
             request.metadata["history_message_count"] = 0
         if request.research_continuation_question is not None:
             return
-        if not self._resolve_typed_pending_clarification(request):
+        if not self._resolve_typed_pending_clarification(
+            request, canonical_history_verified=canonical_history_verified,
+        ):
             self._resolve_pending_weather_followup(request)
 
     @staticmethod
@@ -3929,6 +3934,8 @@ class ChatRuntime:
             "clarification_inputs",
             "clarification_from_task_purpose",
             "clarification_confirmed_proposal_id",
+            "standalone_task_confirmation",
+            "clarification_standalone_binding",
             "weather_followup_location",
             "weather_followup_resolved",
         ):
@@ -4047,6 +4054,47 @@ class ChatRuntime:
         payload = getattr(result, "payload", None)
         if not isinstance(payload, dict):
             return None
+
+        # Standalone save proposals have a separate slot and never inherit
+        # recurring schedule authority. No current result producer emits this
+        # source until the governed proposal admission path is implemented.
+        if getattr(result, "source", None) == "standalone_task_proposal":
+            from datetime import datetime, timezone
+            from ai_karen_engine.core.runtime.automation_receipt_contract import (
+                validate_standalone_task_proposal_binding,
+            )
+
+            if (
+                getattr(result, "handled", None) is not True
+                or getattr(result, "success", None) is not True
+                or payload.get("status") != "awaiting_confirmation"
+                or payload.get("missing_requirement") != "standalone_task.confirm"
+                or not request.messages
+                or request.messages[-1].get("role") != "user"
+            ):
+                return None
+            original = request.messages[-1].get("content")
+            try:
+                principal = request.context.require_authenticated_user()
+                conversation = request.context.require_conversation_id()
+            except (PermissionError, ValueError):
+                return None
+            binding = validate_standalone_task_proposal_binding(
+                payload.get("proposal_binding"),
+                owner_user_id=str(principal.user_id),
+                owner_tenant_id=str(principal.tenant_id),
+                owner_conversation_id=conversation,
+                original_request=original,
+                now=datetime.now(timezone.utc),
+            )
+            if binding is None:
+                return None
+            return {
+                "status": "awaiting_user",
+                "slot": "standalone_task.confirm",
+                "original_request": original.strip(),
+                "proposal_binding": binding,
+            }
 
         # Governed recurring-task proposal staged after objective capture.
         # Bound by SHA-256 digest to actor, tenant, conversation and expiry;
@@ -4247,7 +4295,9 @@ class ChatRuntime:
         return pending
 
     @staticmethod
-    def _resolve_typed_pending_clarification(request: ChatExecutionRequest) -> bool:
+    def _resolve_typed_pending_clarification(
+        request: ChatExecutionRequest, *, canonical_history_verified: bool = False,
+    ) -> bool:
         """Resume any explicitly registered pending slot, never guess one.
 
         The assistant turn's metadata is part of the scoped canonical transcript.
@@ -4290,6 +4340,52 @@ class ChatRuntime:
             for item in messages[:-2]
         ):
             return False
+        if slot == "standalone_task.confirm":
+            from datetime import datetime, timezone
+            from ai_karen_engine.core.runtime.automation_receipt_contract import (
+                validate_standalone_task_proposal_binding,
+            )
+
+            # The local history-load witness is supplied by ChatRuntime, never
+            # by metadata. Only the immediately preceding original user turn
+            # and assistant proposal may establish confirmation evidence.
+            if (
+                canonical_history_verified is not True
+                or set(pending) != {
+                    "status", "slot", "original_request", "proposal_binding",
+                }
+                or request.attachment_references
+                or messages[-3].get("role") != "user"
+                or not isinstance(messages[-3].get("content"), str)
+                or messages[-3]["content"].strip() != original
+            ):
+                return False
+            normalized = " ".join(answer.casefold().split())
+            if not re.fullmatch(
+                r"(?:yes(?:,? please)?|confirm|approve|proceed|go ahead|"
+                r"save it|save that task|yes,? save it)[.!]?",
+                normalized,
+            ):
+                return False
+            try:
+                principal = request.context.require_authenticated_user()
+                conversation = request.context.require_conversation_id()
+            except (PermissionError, ValueError):
+                return False
+            binding = validate_standalone_task_proposal_binding(
+                pending.get("proposal_binding"),
+                owner_user_id=str(principal.user_id),
+                owner_tenant_id=str(principal.tenant_id),
+                owner_conversation_id=conversation,
+                original_request=messages[-3]["content"],
+                now=datetime.now(timezone.utc),
+            )
+            if binding is None:
+                return False
+            # This is evidence for later CORTEX/RuntimePolicy admission only.
+            # Do not manufacture an effective recurring command or grant.
+            request.standalone_task_confirmation = binding
+            return True
         if slot == "action_proposal.automation.create":
             from datetime import datetime, timezone
             from ai_karen_engine.core.cortex.routing_intents import (
