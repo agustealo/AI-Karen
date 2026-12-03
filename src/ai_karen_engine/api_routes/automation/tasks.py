@@ -23,6 +23,7 @@ from ai_karen_engine.services.automation.definitions import (
 from ai_karen_engine.services.automation.execution import (
     AutomationExecutionError,
     AutomationTaskBusy,
+    AutomationTaskExecutionForbidden,
     AutomationTaskClaimLost,
     AutomationTargetNotFound,
     AutomationReviewConflict,
@@ -311,6 +312,8 @@ async def execute_task(
         raise
     except AutomationTargetNotFound as exc:
         raise HTTPException(status_code=404, detail="Task not found") from exc
+    except AutomationTaskExecutionForbidden as exc:
+        raise HTTPException(status_code=403, detail="Task execution not authorized") from exc
     except AutomationTaskBusy as exc:
         raise HTTPException(
             status_code=409,

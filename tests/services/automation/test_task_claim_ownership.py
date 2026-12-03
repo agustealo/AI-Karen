@@ -79,7 +79,14 @@ class ClaimRepository:
 
 
 def user(tenant="tenant-a"):
-    return UserData(user_id="user-a", tenant_id=tenant)
+    return UserData(user_id="user-a", tenant_id=tenant, roles=["user"])
+
+
+@pytest.fixture(autouse=True)
+def fresh_claim_principal(monkeypatch):
+    async def resolve(*, user_id, tenant_id):
+        return UserData(user_id=user_id, tenant_id=tenant_id, roles=["user"])
+    monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
 
 
 def runtime_result(*, status=ChatExecutionStatus.OK, answer="real response"):
@@ -187,6 +194,7 @@ async def test_fenced_executor_hides_foreign_tenant_task(monkeypatch):
     ("exc", "code"),
     [
         (execution.AutomationTaskBusy("busy"), 409),
+        (execution.AutomationTaskExecutionForbidden("denied"), 403),
         (execution.AutomationTaskClaimLost("lost"), 409),
     ],
 )
@@ -262,7 +270,7 @@ async def test_same_tenant_other_creator_cannot_claim_or_execute(monkeypatch):
     with pytest.raises(execution.AutomationTargetNotFound):
         await execution.execute_saved_task(
             "task-a",
-            user=UserData(user_id="user-b", tenant_id="tenant-a"),
+            user=UserData(user_id="user-b", tenant_id="tenant-a", roles=["user"]),
             repository=repo,
         )
     assert repo.run_count == 0

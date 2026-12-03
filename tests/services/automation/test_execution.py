@@ -15,6 +15,14 @@ from ai_karen_engine.services.automation import execution
 from ai_karen_engine.services.auth.auth_service import UserStatus
 
 
+@pytest.fixture
+def fresh_execution_principal(monkeypatch):
+    async def fresh(*, user_id, tenant_id):
+        return UserData(user_id=user_id, tenant_id=tenant_id, roles=["user"])
+
+    monkeypatch.setattr(execution, "resolve_scheduled_principal", fresh)
+
+
 class FakeRepository:
     def __init__(self):
         self.completed = []
@@ -67,7 +75,7 @@ class FakeRepository:
 
 
 @pytest.mark.asyncio
-async def test_saved_task_execution_persists_runtime_identity(monkeypatch):
+async def test_saved_task_execution_persists_runtime_identity(monkeypatch, fresh_execution_principal):
     repo = FakeRepository()
 
     async def runtime(task, *, user, request_id=None, correlation_id=None):
@@ -84,7 +92,7 @@ async def test_saved_task_execution_persists_runtime_identity(monkeypatch):
     monkeypatch.setattr(execution, "execute_task_definition", runtime)
     outcome = await execution.execute_saved_task(
         "task-a",
-        user=UserData(user_id="user-a", tenant_id="tenant-a"),
+        user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
         request_id="request-a",
         correlation_id="corr-a",
         repository=repo,
@@ -96,7 +104,7 @@ async def test_saved_task_execution_persists_runtime_identity(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_saved_task_cancellation_is_terminal(monkeypatch):
+async def test_saved_task_cancellation_is_terminal(monkeypatch, fresh_execution_principal):
     repo = FakeRepository()
 
     async def runtime(*args, **kwargs):
@@ -107,7 +115,7 @@ async def test_saved_task_cancellation_is_terminal(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await execution.execute_saved_task(
             "task-a",
-            user=UserData(user_id="user-a", tenant_id="tenant-a"),
+            user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
             repository=repo,
         )
 
@@ -176,3 +184,53 @@ async def test_scheduled_principal_fails_closed_when_fresh_user_is_absent(monkey
             user_id="stale-user",
             tenant_id="tenant-a",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original,fresh", [
+    ({"roles": ["readonly"]}, {"roles": ["user"]}),
+    ({"permissions": ["task_definition:create_own"]}, {"roles": ["user"]}),
+    ({"roles": ["user"], "is_active": False}, {"roles": ["user"]}),
+    ({"roles": ["user"], "is_verified": False}, {"roles": ["user"]}),
+    ({"roles": ["user"]}, {"roles": ["readonly"]}),
+    ({"roles": ["user"]}, {"roles": ["user"], "is_active": False}),
+    ({"roles": ["user"]}, {"roles": ["user"], "is_verified": False}),
+    ({"roles": ["user", "admin"]}, {"roles": ["user"]}),
+    ({"roles": ["user"], "permissions": ["admin:system"]}, {"roles": ["user"]}),
+    ({"roles": ["user"]}, {"roles": ["user"], "tenant_id": "tenant-b"}),
+    ({"roles": ["user"]}, {"roles": ["user"], "user_id": "user-b"}),
+])
+async def test_saved_task_denies_original_or_revoked_authority_before_claim(monkeypatch, original, fresh):
+    repo = FakeRepository()
+    identity = {"user_id": "user-a", "tenant_id": "tenant-a"}
+    async def resolve(**_kwargs):
+        return UserData(**{**identity, **fresh})
+    async def forbidden(*_args, **_kwargs):
+        pytest.fail("Denied principal reached runtime")
+    monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
+    monkeypatch.setattr(execution, "execute_task_definition", forbidden)
+    with pytest.raises(execution.AutomationTaskExecutionForbidden):
+        await execution.execute_saved_task(
+            "task-a", user=UserData(**{**identity, **original}), repository=repo,
+        )
+    assert repo.claims == []
+    assert repo.completed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,expected", [
+    (execution.AutomationPrincipalUnavailable("missing"), execution.AutomationTaskExecutionForbidden),
+    (RuntimeError("auth down"), execution.AutomationExecutionError),
+])
+async def test_saved_task_fresh_authority_failure_never_claims(monkeypatch, error, expected):
+    repo = FakeRepository()
+    async def resolve(**_kwargs):
+        raise error
+    monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
+    with pytest.raises(expected):
+        await execution.execute_saved_task(
+            "task-a", user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
+            repository=repo,
+        )
+    assert repo.claims == []
+    assert repo.completed == []

@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 
 from ai_karen_engine.auth.auth_service import get_auth_service
 from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
 from ai_karen_engine.config.runtime import get_runtime_settings
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionResult,
@@ -47,6 +48,10 @@ class AutomationReviewConflict(AutomationExecutionError):
 
 class AutomationReviewForbidden(PermissionError):
     """Only the authenticated task creator can attest to completion."""
+
+
+class AutomationTaskExecutionForbidden(PermissionError):
+    """The original or current principal cannot start an owned task."""
 
 
 class AutomationTaskBusy(AutomationExecutionError):
@@ -83,7 +88,7 @@ async def resolve_scheduled_principal(
     user_id: str,
     tenant_id: str,
 ) -> UserData:
-    """Revalidate the durable schedule owner against fresh database-backed auth state."""
+    """Resolve an automation owner against fresh database-backed auth state."""
     auth = await get_auth_service()
     account = await get_fresh_user_by_id(
         auth,
@@ -114,8 +119,6 @@ async def resolve_scheduled_principal(
     )
     if not principal.permissions:
         try:
-            from ai_karen_engine.auth.rbac_middleware import get_rbac_manager
-
             perms = get_rbac_manager().get_user_permissions(principal)
             principal.permissions = sorted(str(getattr(p, "value", p)) for p in perms)
         except Exception:
@@ -326,6 +329,45 @@ async def review_saved_task(
     return reviewed
 
 
+def _require_saved_task_execution(user: UserData) -> None:
+    """Definition creation, ownership and task execution are separate grants."""
+    if (
+        user.is_active is not True
+        or user.is_verified is not True
+        or not get_rbac_manager().has_permission(
+            user, Permission.TASK_DEFINITION_EXECUTE_OWN,
+        )
+    ):
+        raise AutomationTaskExecutionForbidden("saved_task_execution_not_authorized")
+
+
+async def _revalidate_saved_task_execution(user: UserData) -> None:
+    """Fail closed on revoked or changed privileges before durable admission.
+
+    Reuse the automation principal resolver. Fresh privileges cannot augment
+    the original invocation: any loss of its roles or effective permissions
+    requires a fresh authenticated request. This is a preclaim account check,
+    not an atomic session/claim lock or an authorization for agent tools.
+    """
+    try:
+        fresh = await resolve_scheduled_principal(
+            user_id=str(user.user_id), tenant_id=str(user.tenant_id),
+        )
+    except AutomationPrincipalUnavailable as exc:
+        raise AutomationTaskExecutionForbidden("saved_task_principal_unavailable") from exc
+    except Exception as exc:
+        raise AutomationExecutionError("Saved task authorization unavailable") from exc
+    _require_saved_task_execution(fresh)
+    manager = get_rbac_manager()
+    if (
+        str(fresh.user_id) != str(user.user_id)
+        or str(fresh.tenant_id) != str(user.tenant_id)
+        or not set(_role_values(user.roles)).issubset(_role_values(fresh.roles))
+        or not manager.get_user_permissions(user).issubset(manager.get_user_permissions(fresh))
+    ):
+        raise AutomationTaskExecutionForbidden("saved_task_principal_authority_changed")
+
+
 async def execute_saved_task(
     task_id: str,
     *,
@@ -340,6 +382,8 @@ async def execute_saved_task(
     user_id = str(user.user_id or "").strip()
     if not tenant_id or tenant_id == "default" or not user_id:
         raise AutomationExecutionError("Authenticated tenant and user are required")
+
+    _require_saved_task_execution(user)
 
     settings = get_runtime_settings().timeouts
     lease_seconds = settings.saved_task_claim_lease_seconds
@@ -356,6 +400,7 @@ async def execute_saved_task(
     owned = await repo.get_task(task_id, tenant_id, created_by=user_id)
     if owned is None:
         raise AutomationTargetNotFound("Task not found")
+    await _revalidate_saved_task_execution(user)
     claim_token = str(uuid.uuid4())
     task = await repo.mark_task_running(
         task_id, tenant_id,
@@ -505,6 +550,7 @@ __all__ = [
     "AutomationPrincipalUnavailable",
     "AutomationTargetNotFound",
     "AutomationTaskBusy",
+    "AutomationTaskExecutionForbidden",
     "AutomationReviewConflict",
     "AutomationReviewForbidden",
     "review_saved_task",
