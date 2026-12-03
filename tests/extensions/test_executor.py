@@ -1007,7 +1007,12 @@ async def test_standalone_search_issuer_grant_is_scoped_and_single_use(scenario)
     if scenario == "mutated_budget":
         plan.budget.max_external_requests += 1
     handler = SearchHandler()
-    manifest = _manifest().model_copy(update={"id": "intelligent-search"})
+    # Match the canonical PluginKernel execution capability, not the echo
+    # fixture's unrelated capability. Keep every authorization assertion.
+    manifest = _manifest().model_copy(update={
+        "id": "intelligent-search",
+        "capabilities": [ExtensionCapability(id="execute", version="1.0.0")],
+    })
     service = ExtensionExecutionService(
         registry=SearchRegistry(handler=handler, manifest=manifest),
         lifecycle=FakeLifecycle(),
