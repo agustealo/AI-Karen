@@ -813,7 +813,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
             await connection.close()
 
 
-async def test_live_postgres_cron_lease_expiry_reclaims_and_fences_old_worker():
+async def test_live_postgres_cron_lease_expiry_reclaims_and_fences_old_worker(monkeypatch):
     """A migrated due occurrence is reclaimable, but its stale token cannot commit."""
     import asyncpg
 
@@ -824,11 +824,13 @@ async def test_live_postgres_cron_lease_expiry_reclaims_and_fences_old_worker():
     cron_id = f"kcon490-cron-{uuid.uuid4().hex[:16]}"
     tenant_id, creator_id = uuid.uuid4(), uuid.uuid4()
     created = False
+    queue_created = False
 
     try:
-        exists = await connection.fetchval(
-            "SELECT to_regclass('public.automation_cron_jobs') IS NOT NULL"
-        )
+        exists = await connection.fetchval("""
+            SELECT to_regclass('public.automation_cron_jobs') IS NOT NULL
+                OR to_regclass('public.automation_queue_items') IS NOT NULL
+        """)
         if exists:
             pytest.skip("Refusing to alter or drop an existing cron schema")
 
@@ -989,12 +991,118 @@ async def test_live_postgres_cron_lease_expiry_reclaims_and_fences_old_worker():
         assert row["local_time"].strftime("%H:%M:%S") == "07:00:00"
         assert row["last_error"] is None
         assert await repo.claim_due_cron_jobs("worker-c", limit=1) == []
-    finally:
-        if created:
-            await connection.execute(
-                "DROP TABLE IF EXISTS public.automation_cron_jobs"
+
+        # Isolated mirror of the migration-16 queue authority. The production
+        # queue insert and cron lock are exercised against real PostgreSQL.
+        await connection.execute("""
+            CREATE TABLE public.automation_queue_items (
+                item_id text PRIMARY KEY, queue_name text NOT NULL,
+                tenant_id uuid, payload jsonb NOT NULL,
+                status varchar(24) NOT NULL, claim_token uuid,
+                claimed_by text, claimed_at timestamptz, claim_expires_at timestamptz,
+                created_at timestamptz NOT NULL, available_at timestamptz NOT NULL,
+                attempts integer NOT NULL, max_attempts integer NOT NULL,
+                last_error text, completed_at timestamptz
+            );
+            ALTER TABLE public.automation_queue_items ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE public.automation_queue_items FORCE ROW LEVEL SECURITY;
+            CREATE POLICY automation_queue_worker_scope ON public.automation_queue_items
+                FOR ALL USING (current_setting('app.automation_worker', true) = '1')
+                WITH CHECK (current_setting('app.automation_worker', true) = '1')
+        """)
+        queue_created = True
+        await connection.execute("""
+            UPDATE public.automation_cron_jobs
+            SET action='enqueue', next_run_at=clock_timestamp()-interval '1 minute'
+            WHERE cron_id=$1
+        """, cron_id)
+        claimed = (await repo.claim_due_cron_jobs("enqueue-a", limit=1))[0]
+        key = occurrence(claimed)
+        from ai_karen_engine.services.automation import execution
+        from ai_karen_engine.persistence.repositories.postgres_queue_client import PostgresQueueClient
+
+        # The account guard has separate integration proofs. This fixture
+        # isolates the atomic source/queue persistence boundary.
+        def authorized(user, *, context):
+            assert user is principal and context is None
+            return _fixture_authorize_claim
+        monkeypatch.setattr(execution, "owned_execution_authorizer", authorized)
+
+        async def enqueue(token, occurrence_key=key):
+            return await execution.enqueue_claimed_cron_occurrence(
+                source_claim=ScheduledSourceClaim("cron", cron_id, token),
+                user=principal, occurrence_key=occurrence_key,
             )
-        await connection.close()
+
+        with pytest.raises(ScheduledSourceClaimLost):
+            await enqueue(new_token)
+        with pytest.raises(ScheduledSourceClaimLost):
+            await enqueue(claimed["claim_token"], uuid.uuid5(uuid.NAMESPACE_URL, "wrong"))
+        assert await connection.fetchval("SELECT count(*) FROM public.automation_queue_items") == 0
+
+        persist = PostgresQueueClient.persist_cron_occurrence
+        async def expire_after_insert(session, item):
+            receipt = await persist(session, item)
+            assert (await session.execute(text("SELECT current_setting('app.automation_worker', true)"))).scalar_one() == "0"
+            await session.execute(text("""
+                UPDATE public.automation_cron_jobs
+                SET claim_expires_at=clock_timestamp()-interval '1 second'
+                WHERE cron_id=:cron_id
+            """), {"cron_id": cron_id})
+            return receipt
+        monkeypatch.setattr(PostgresQueueClient, "persist_cron_occurrence", staticmethod(expire_after_insert))
+        with pytest.raises(ScheduledSourceClaimLost):
+            await enqueue(claimed["claim_token"])
+        assert await connection.fetchval("SELECT count(*) FROM public.automation_queue_items") == 0
+        monkeypatch.setattr(PostgresQueueClient, "persist_cron_occurrence", persist)
+
+        receipt = await enqueue(claimed["claim_token"])
+        assert receipt == f"cron-occurrence:{key}"
+        assert await enqueue(claimed["claim_token"]) == receipt
+        assert await connection.fetchval("SELECT count(*) FROM public.automation_queue_items") == 1
+        persisted = await connection.fetchrow("""
+            SELECT tenant_id, payload->>'created_by' AS owner,
+                payload->>'target_id' AS target, payload->>'occurrence_key' AS occurrence
+            FROM public.automation_queue_items WHERE item_id=$1
+        """, receipt)
+        assert tuple(persisted) == (tenant_id, str(creator_id), "owned-task", str(key))
+
+        # A crash between enqueue and recurrence acknowledgement may rotate
+        # the cron claim. Recovery returns the same receipt without reopening
+        # an already completed or dead-lettered queue item.
+        await connection.execute("""
+            UPDATE public.automation_queue_items SET status='completed', attempts=1 WHERE item_id=$1
+        """, receipt)
+        await connection.execute("""
+            UPDATE public.automation_cron_jobs SET claim_expires_at=clock_timestamp()-interval '1 second'
+            WHERE cron_id=$1
+        """, cron_id)
+        reclaimed = (await repo.claim_due_cron_jobs("enqueue-b", limit=1))[0]
+        assert occurrence(reclaimed) == key
+        assert reclaimed["claim_token"] != claimed["claim_token"]
+        with pytest.raises(ScheduledSourceClaimLost):
+            await enqueue(claimed["claim_token"])
+        assert await enqueue(reclaimed["claim_token"]) == receipt
+        completed = await connection.fetchrow("""
+            SELECT status, attempts FROM public.automation_queue_items WHERE item_id=$1
+        """, receipt)
+        assert tuple(completed) == ("completed", 1)
+        await connection.execute("""
+            UPDATE public.automation_queue_items
+            SET payload=jsonb_set(payload, '{target_id}', '"other-target"'::jsonb)
+            WHERE item_id=$1
+        """, receipt)
+        with pytest.raises(ValueError, match="occurrence identity conflict"):
+            await enqueue(reclaimed["claim_token"])
+        assert await connection.fetchval("SELECT count(*) FROM public.automation_queue_items") == 1
+    finally:
+        try:
+            if queue_created:
+                await connection.execute("DROP TABLE public.automation_queue_items")
+            if created:
+                await connection.execute("DROP TABLE public.automation_cron_jobs")
+        finally:
+            await connection.close()
 
 
 async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(monkeypatch):
