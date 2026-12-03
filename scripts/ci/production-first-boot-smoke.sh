@@ -616,7 +616,7 @@ if [[ -n "${LIVE_MODEL_BASE_URL}" && ( "${LIVE_MODEL_PROVIDER}" == "ollama" || "
   fi
   validated_live_principal() {
     local c3d_session_json
-    c3d_session_json="$(curl -fsS -b "${COOKIE_JAR}" "${BASE_URL}/api/auth/validate-session")"
+    c3d_session_json="$(curl -fsS -b "${COOKIE_JAR}" "${BASE_URL}/api/auth/validate-session")" || return 1
     "${PYTHON_BIN}" - "${me_after_restart}" "${c3d_session_json}" <<'PY'
 import json
 import sys
@@ -694,24 +694,59 @@ PY
       -e "KAREN_CI_C3D_VALIDATED_PRINCIPAL=${principal_json}" \
       "${API_CONTAINER}" python -c 'from scripts.ci.verification_strategy_pair_live_proof import comparison_main; raise SystemExit(comparison_main())'
   }
-  if [[ "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then
-    echo "[smoke] proving both independently policy-authorized response paths on installed Ollama"
-    # The proof module is streamed in from the exact checked-out CI source.
-    # It is not installed as a production API route and never samples actions
-    # during consumer chat. No raw assistant text or authenticated IDs printed.
+  run_baseline_pair() {
     docker exec -i \
       -e KAREN_CI_DUAL_STRATEGY_PROOF=enabled \
       -e "KAREN_CI_DUAL_USER_ID=${dual_identity[0]}" \
       -e "KAREN_CI_DUAL_TENANT_ID=${dual_identity[1]}" \
       -e "KAREN_CI_DUAL_MODEL=${LIVE_MODEL_NAME}" \
       "${API_CONTAINER}" python - \
-      < scripts/ci/verification_strategy_pair_live_proof.py || {
-        baseline_status=$?
-        if [[ "${FORMALIZATION_COMPARISON}" == "true" ]]; then
-          run_formalization_diagnostic || echo "[smoke] formalization diagnostic failed; baseline failure retained" >&2
-        fi
-        exit "$baseline_status"
-      }
+      < scripts/ci/verification_strategy_pair_live_proof.py
+  }
+
+  run_mandatory_pair_with_optional_diagnostic() {
+    local baseline_status=0 baseline_log
+    if [[ "${FORMALIZATION_COMPARISON}" != "true" ]]; then
+      run_baseline_pair
+      return $?
+    fi
+    baseline_log="$(mktemp)" || return 1
+    run_baseline_pair 2>"$baseline_log" || baseline_status=$?
+    cat "$baseline_log" >&2
+    if [[ "$baseline_status" -ne 0 ]]; then
+      # Only a completed, known semantic failure permits an additional
+      # diagnostic. Never launch another model after unknown execution,
+      # admission, deadline, transport or native retirement failure.
+      if "${PYTHON_BIN}" - "$baseline_log" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+try:
+    lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+    last = json.loads(lines[-1])
+    accepted = last == {
+        "status": "failed", "error_type": "LiveStrategyProofError",
+        "error_code": "semantic_calibration_failed", "execution_stage": "unclassified",
+    }
+except (OSError, ValueError, IndexError):
+    accepted = False
+raise SystemExit(0 if accepted else 1)
+PY
+      then
+        run_formalization_diagnostic || echo "[smoke] formalization diagnostic failed; baseline failure retained" >&2
+      fi
+      rm -f "$baseline_log"
+      return "$baseline_status"
+    fi
+    rm -f "$baseline_log"
+    return 0
+  }
+
+  if [[ "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then
+    echo "[smoke] proving both independently policy-authorized response paths on installed Ollama"
+    # Mandatory exact-source gate. Optional diagnostic cannot convert failure.
+    run_mandatory_pair_with_optional_diagnostic
     echo "INDEPENDENT RESPONSE STRATEGY REAL-MODEL PROOF PASSED"
   fi
   if [[ "${KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then

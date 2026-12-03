@@ -162,7 +162,44 @@ exit "$SMOKE_STATUS"
         self.assertIn("inputs.formalization_comparison == true", workflow)
         self.assertIn("Formalization diagnostic requires mandatory Ollama acceptance", smoke)
         self.assertIn("baseline_status=$?", smoke)
-        self.assertIn('exit "$baseline_status"', smoke)
+        self.assertIn('return "$baseline_status"', smoke)
         self.assertIn("comparison_main; raise SystemExit(comparison_main())", smoke)
         self.assertIn('principal_json="$(validated_live_principal)" || return 1', smoke)
         self.assertEqual(smoke.count("/api/auth/validate-session\")"), 1)
+
+    def test_optional_diagnostic_preserves_baseline_exit_and_only_follows_semantic_failure(self):
+        smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")
+        helper = smoke.split("  run_mandatory_pair_with_optional_diagnostic() {", 1)[1].split(
+            '\n  if [[ "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then', 1,
+        )[0]
+        script = """set -euo pipefail
+run_baseline_pair() {
+  echo baseline
+  printf '%s\\n' "$BASELINE_ERROR" >&2
+  return "$BASELINE_STATUS"
+}
+run_formalization_diagnostic() {
+  echo diagnostic
+  return "$DIAGNOSTIC_STATUS"
+}
+run_mandatory_pair_with_optional_diagnostic() {""" + helper + """
+run_mandatory_pair_with_optional_diagnostic
+"""
+        semantic = json.dumps({"status": "failed", "error_type": "LiveStrategyProofError",
+                               "error_code": "semantic_calibration_failed", "execution_stage": "unclassified"})
+        for opt_in, status, message, diagnostic_status, expected in (
+            ("false", 23, semantic, 0, False),
+            ("true", 23, semantic, 0, True),
+            ("true", 23, semantic, 1, True),
+            ("true", 23, "ExecutionDeadlineExceeded", 0, False),
+            ("true", 23, "private-unknown-error", 0, False),
+            ("true", 0, "", 0, False),
+        ):
+            with self.subTest(opt_in=opt_in, status=status, message=message, diagnostic_status=diagnostic_status):
+                env = dict(os.environ, FORMALIZATION_COMPARISON=opt_in,
+                           BASELINE_STATUS=str(status), BASELINE_ERROR=message,
+                           DIAGNOSTIC_STATUS=str(diagnostic_status), PYTHON_BIN=os.sys.executable)
+                result = subprocess.run(["bash", "-c", script], env=env, text=True,
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["baseline", "diagnostic"] if expected else ["baseline"])
