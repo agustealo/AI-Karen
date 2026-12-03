@@ -344,7 +344,7 @@ def test_arm05c5b_private_participation_acceptance_suppresses_failure_context() 
     assert "const generatedDocumentAcceptance = process.env.KAREN_GENERATED_DOCUMENT_ACCEPTANCE === 'true';" in config
     assert "const feedbackAcceptance = process.env.KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED === 'true';" in config
     assert "const historyAcceptance = process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED === 'true';" in config
-    assert "const privateLifecycleAcceptance = participationAcceptance || inboxAcceptance || generatedDocumentAcceptance || historyAcceptance || feedbackAcceptance || kexpAcceptance;" in config
+    assert "const privateLifecycleAcceptance = participationAcceptance || inboxAcceptance || generatedDocumentAcceptance || historyAcceptance || feedbackAcceptance || kexpAcceptance || standaloneTaskAcceptance;" in config
     assert "process.env.KAREN_KEXP_RETRY_ACCEPTANCE_REQUIRED === 'true'" in config
     assert "process.env.KAREN_KEXP_CONTENT_ACCEPTANCE_REQUIRED === 'true'" in config
     retries = config.split("retries:", 1)[1].split("\n", 1)[0]
@@ -481,3 +481,42 @@ def test_standalone_save_browser_proof_is_explicit_and_save_only() -> None:
     assert "expect(observedRuns).toHaveLength(2)" in scenario
     assert "page.route(" not in scenario
     assert "route.fulfill(" not in scenario
+
+
+
+def test_standalone_local_runner_and_private_report_contract():
+    import subprocess
+    from scripts.ci.verify_local_browser_report import (
+        STANDALONE_TASK_SPEC, STANDALONE_TASK_TITLE, validate_report,
+    )
+    import pytest
+
+    runner = ROOT / "scripts/ci/kui-local-acceptance.sh"
+    subprocess.run(["bash", "-n", str(runner)], check=True)
+    source = runner.read_text(encoding="utf-8")
+    branch = source.split('if [[ "${RUN_STANDALONE_TASK_LOCAL:-0}" == \'1\' ]]; then', 1)[1].split("# Real browser acceptance", 1)[0]
+    for item in ("KAREN_STANDALONE_TASK_MUTATION_APPROVED", "KAREN_SANITIZED_ACCOUNT",
+                 "KAREN_CHAT_BOOT_REVISION", "KAREN_E2E_AUTH_STATE", "VERCEL_AUTOMATION_BYPASS_SECRET",
+                 "GITHUB_ACTIONS", "KAREN_STANDALONE_TASK_USER_ID", "KAREN_STANDALONE_TASK_TENANT_ID",
+                 "--workers=1 --retries=0 --forbid-only", "--standalone-task --list-only",
+                 "--standalone-task", "git status --porcelain", "trap 'rm -rf", STANDALONE_TASK_TITLE):
+        assert item in branch
+    config = (SPEC.parent / "playwright.config.ts").read_text(encoding="utf-8")
+    assert "const standaloneTaskAcceptance = process.env.KAREN_STANDALONE_TASK_ACCEPTANCE === '1';" in config
+    assert "kexpAcceptance || standaloneTaskAcceptance;" in config
+    def evidence(title=STANDALONE_TASK_TITLE, file=STANDALONE_TASK_SPEC, **overrides):
+        entry = {"projectName": "chromium", "expectedStatus": "passed", "status": "expected",
+                 "results": [{"status": "passed", "retry": 0}], **overrides}
+        return {"errors": [], "stats": {"expected": 1, "unexpected": 0, "skipped": 0, "flaky": 0},
+                "suites": [{"specs": [{"title": title, "file": file, "tests": [entry]}]}]}
+    def verify(value, **kwargs):
+        validate_report(value, (STANDALONE_TASK_TITLE,), STANDALONE_TASK_SPEC, **kwargs)
+    verify(evidence())
+    verify(evidence(results=[]), list_only=True)
+    for invalid in (evidence(title=STANDALONE_TASK_TITLE + " extra"), evidence(file="other.spec.ts"),
+                    evidence(results=[]), evidence(results=[{"status": "passed", "retry": 1}]),
+                    evidence(status="skipped"), evidence(projectName="firefox")):
+        with pytest.raises(ValueError):
+            verify(invalid)
+    with pytest.raises(ValueError):
+        verify(evidence(), list_only=True)
