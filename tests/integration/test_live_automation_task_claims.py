@@ -1035,7 +1035,7 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
         standalone = dict(
             user=owner,
             purpose="Inspect available research tools",
-            primary_agent="research",
+            primary_agent="researcher",
             conversation_id=commitment["conversation_id"],
             commitment_id=str(uuid.uuid4()),
             acceptance_criteria="Report actual registered tools",

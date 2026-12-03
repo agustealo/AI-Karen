@@ -133,23 +133,38 @@ class AutomationDefinitionService:
 
     async def _normalize_task_record(
         self, payload: Dict[str, Any], *, record_id: Optional[str] = None,
+        require_medusa: bool = False,
     ) -> Dict[str, Any]:
         """One validation and agent registry path for UI and chat task authors."""
         primary_agent = str(payload.get("primaryAgent") or "").strip()
         if not primary_agent:
             raise AutomationDefinitionError("primaryAgent is required")
 
-        # Compatibility metadata lookup only. Execution authority remains ChatRuntime.
-        integration = get_agent_integration_service()
-        await integration.initialize()
-        if not await integration.get_agent_info(primary_agent):
-            raise AutomationNotFoundError(f"Primary agent {primary_agent} not found")
-
         sub_agents = list(payload.get("subAgents") or [])
-        for sub_agent in sub_agents:
-            agent_id = str(sub_agent.get("agentId") or "").strip()
-            if agent_id and not await integration.get_agent_info(agent_id):
-                raise AutomationNotFoundError(f"Sub-agent {agent_id} not found")
+        if require_medusa:
+            # Standalone chat authoring uses the same canonical target registry
+            # as proposal and save admission. Never reintroduce a legacy agent
+            # registry requirement after Medusa accepted the exact target.
+            from ai_karen_engine.agent_medusa.registry import get_medusa_registry
+
+            if sub_agents:
+                raise AutomationDefinitionError("Standalone chat tasks do not delegate sub-agents")
+            registry = get_medusa_registry()
+            await registry.initialize()
+            health = await registry.get_agent_health(primary_agent)
+            if health.get("healthy") is not True or health.get("lifecycle_state") != "active":
+                raise AutomationNotFoundError(f"Primary agent {primary_agent} not found or unavailable")
+        else:
+            # Existing UI and recurring definitions still accept compatibility
+            # metadata. This is not execution permission; migration is separate.
+            integration = get_agent_integration_service()
+            await integration.initialize()
+            if not await integration.get_agent_info(primary_agent):
+                raise AutomationNotFoundError(f"Primary agent {primary_agent} not found")
+            for sub_agent in sub_agents:
+                agent_id = str(sub_agent.get("agentId") or "").strip()
+                if agent_id and not await integration.get_agent_info(agent_id):
+                    raise AutomationNotFoundError(f"Sub-agent {agent_id} not found")
 
         record = {
             "id": record_id or f"task_{uuid.uuid4().hex[:12]}",
@@ -242,6 +257,7 @@ class AutomationDefinitionService:
                 "acceptanceCriteria": acceptance_criteria,
             },
             record_id=f"task_{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}",
+            require_medusa=True,
         )
         return await self._repository.create_chat_task_definition(
             tenant_id=str(user.tenant_id),

@@ -1,0 +1,113 @@
+"""Authenticated two-turn standalone save against the disposable first-boot stack.
+
+Run only via the first-boot harness: this creates an actual saved definition.
+No direct service calls, synthetic transcript, or model fixture.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import uuid
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--api-url", required=True)
+    parser.add_argument("--cookie-file", required=True)
+    parser.add_argument("--postgres-container", required=True)
+    parser.add_argument("--db-user", required=True)
+    parser.add_argument("--db-name", required=True)
+    args = parser.parse_args()
+    assert args.postgres_container.startswith("karen-beta-postgres-")
+    assert args.db_name == "karen_beta_smoke"
+    base = args.api_url.rstrip("/")
+
+    def http(path: str, payload=None, *, method="GET", expected=200):
+        cmd = [
+            "curl", "--silent", "--show-error", "--max-time", "90",
+            "--cookie", args.cookie_file, "--request", method,
+            "--write-out", "\n%{http_code}", base + path,
+        ]
+        if payload is not None:
+            cmd += ["-H", "Content-Type: application/json", "--data", json.dumps(payload)]
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        body, code = result.stdout.rsplit("\n", 1)
+        assert int(code) == expected, f"{method} {path.split('/')[2]} returned HTTP {code}"
+        return body
+
+    def sql(statement: str):
+        result = subprocess.run([
+            "docker", "exec", args.postgres_container, "psql", "-At",
+            "-v", "ON_ERROR_STOP=1", "-U", args.db_user, "-d", args.db_name,
+            "-c", statement,
+        ], capture_output=True, text=True, check=True)
+        return result.stdout.strip()
+
+    me = json.loads(http("/api/auth/me"))
+    owner, tenant = str(uuid.UUID(me["user_id"])), str(uuid.UUID(me["tenant_id"]))
+    scope = f"tenant_id='{tenant}'::uuid AND created_by='{owner}'::uuid"
+
+    def counts():
+        return tuple(int(sql(f"SELECT count(*) FROM public.{table} WHERE {scope}"))
+                     for table in ("automation_tasks", "automation_cron_jobs",
+                                   "automation_standalone_commitment_receipts"))
+
+    def status(thread, run):
+        return json.loads(http(f"/api/chat/ag-ui/runs/{thread}/{run}/status"))
+
+    def send(thread, text):
+        run, submission = uuid.uuid4().hex, uuid.uuid4().hex
+        payload = {
+            "threadId": thread, "runId": run,
+            "messages": [{"id": submission, "role": "user", "content": text}],
+            "tools": [], "context": [], "state": {}, "forwardedProps": {},
+        }
+        body = http("/api/chat/ag-ui", payload, method="POST")
+        events = [json.loads(line[5:].strip()) for line in body.splitlines()
+                  if line.startswith("data:") and line[5:].strip()]
+        assert events and events[0]["type"] == "RUN_STARTED", "Missing AG-UI start"
+        assert events[-1]["type"] == "RUN_FINISHED", "Run failed to finish"
+        assert not any(e["type"] == "RUN_ERROR" for e in events), "AG-UI run error"
+        assert status(thread, run)["status"] == "completed", "Run not durably completed"
+        return payload, "".join(e.get("delta", "") for e in events
+                                if e["type"] == "TEXT_MESSAGE_CONTENT")
+
+    baseline = counts()
+    session = str(uuid.uuid4())
+    thread = str(uuid.UUID(json.loads(http(
+        f"/api/conversations/ensure-session/{session}", method="POST",
+    ))["id"]))
+    purpose = "Inspect registered tools " + uuid.uuid4().hex[:12]
+    criteria = "Report actual registered tools"
+    _, proposal = send(thread, f"Create a standalone task to {purpose} using agent researcher; acceptance criteria: {criteria}")
+    assert "Save this definition?" in proposal
+    assert "Nothing has been saved, scheduled or run." in proposal
+    assert counts() == baseline, "Proposal created a task, cron or receipt"
+
+    confirmation, saved = send(thread, "Confirm")
+    assert "Task saved:" in saved and "did not schedule or run" in saved
+    matches = re.findall(r"\btask_[0-9a-f]{32}\b", saved)
+    assert len(set(matches)) == 1, "Missing unique standalone task ID"
+    task_id = matches[0]
+    task = json.loads(http(f"/api/tasks/{task_id}"))
+    assert task["name"] == purpose and task["primaryAgent"] == "researcher"
+    assert task["acceptanceCriteria"] == criteria
+    assert task["status"] == "Pending" and task["runCount"] == 0
+    assert task["executionId"] is None
+    assert counts() == (baseline[0] + 1, baseline[1], baseline[2] + 1)
+    row = sql(f"SELECT task_id FROM public.automation_standalone_commitment_receipts WHERE {scope} AND task_id='{task_id}'")
+    assert row == task_id, "Missing owner-scoped SQL receipt"
+    assert sql(f"SELECT count(*) FROM public.automation_tasks WHERE {scope} AND task_id='{task_id}' AND run_count=0 AND runtime_task_id IS NULL") == "1"
+
+    # Same durable submission cannot execute twice, even with a new run ID.
+    retry = {**confirmation, "runId": uuid.uuid4().hex}
+    http("/api/chat/ag-ui", retry, method="POST", expected=409)
+    assert counts() == (baseline[0] + 1, baseline[1], baseline[2] + 1)
+    print("Standalone task live proof: authenticated AG-UI proposal and confirmation, "
+          "durable completion, owner SQL receipt, no cron or execution, duplicate refused.")
+
+
+if __name__ == "__main__":
+    main()
