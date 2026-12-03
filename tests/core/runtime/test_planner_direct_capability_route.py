@@ -1392,12 +1392,14 @@ async def test_confirmed_standalone_save_requires_original_issued_scope_and_fres
     assert executor.can_handle(decision)
     result = await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
     if case in {"saved", "replayed", "invalid_receipt"}:
+        guard = save.await_args.kwargs["authorize_write"]
+        assert callable(guard)
         save.assert_awaited_once_with(
             user=ctx.authenticated_user, purpose=binding["purpose"],
             primary_agent=binding["primary_agent"],
             conversation_id=binding["owner_conversation_id"],
             commitment_id=binding["commitment_id"],
-            acceptance_criteria=binding["acceptance_criteria"],
+            acceptance_criteria=binding["acceptance_criteria"], authorize_write=guard,
         )
     else:
         save.assert_not_awaited()

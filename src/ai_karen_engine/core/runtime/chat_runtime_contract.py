@@ -300,9 +300,11 @@ class ChatExecutionContext:
             db_session=db_session, require_feedback_write=True,
         )
 
-    async def revalidate_runtime_task_creation_session(self) -> None:
-        """Fresh own-task creation grant, independent of attachment access."""
-        await self._revalidate_runtime_data_session(require_task_creation=True)
+    async def revalidate_runtime_task_creation_session(self, *, db_session: Any = None) -> None:
+        """Fresh own-task grant; lock durable auth rows for a mutation transaction."""
+        await self._revalidate_runtime_data_session(
+            db_session=db_session, require_task_creation=True,
+        )
 
     async def _revalidate_runtime_data_session(
         self, *, db_session: Any = None, require_write: bool = False,

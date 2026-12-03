@@ -7,11 +7,13 @@ here.
 
 from __future__ import annotations
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 import json
 import uuid
 from datetime import datetime, time as clock_time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Awaitable, Callable
 
 from croniter import croniter
 
@@ -211,13 +213,15 @@ class AutomationDefinitionService:
         primary_agent: str,
         conversation_id: str,
         commitment_id: str,
+        authorize_write: Callable[[AsyncSession], Awaitable[None]],
         acceptance_criteria: str = "",
     ) -> StandaloneTaskSaveResult:
         """Save an authorized standalone task using the existing definition authority.
 
         The runtime caller must establish user authorization, conversation
         ownership and a stable server-owned commitment identity before calling.
-        This is not an HTTP entrypoint or a permission grant. The same
+        The trusted runtime guard must revalidate those authorities inside the
+        actual storage transaction. This is not an HTTP entrypoint or a permission grant. The same
         commitment ID must be reused after an uncertain response, not generated
         anew per transport attempt. A changed payload under the same identity
         is rejected by the shared repository fence.
@@ -263,6 +267,7 @@ class AutomationDefinitionService:
             tenant_id=str(user.tenant_id),
             created_by=str(user.user_id),
             task_record=record,
+            authorize_write=authorize_write,
         )
 
     async def create_chat_recurring_task(

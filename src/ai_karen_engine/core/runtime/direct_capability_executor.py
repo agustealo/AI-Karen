@@ -635,11 +635,38 @@ class DirectCapabilityExecutor:
             logger.warning("standalone_task_admission_failed", extra={"error_type": type(exc).__name__})
             return unavailable("standalone_task_admission_failed")
 
+        async def authorize_write(db_session: Any) -> None:
+            # This closure is internal to the exact issued runtime plan. It
+            # cannot be supplied by an HTTP payload or a model response.
+            from ai_karen_engine.services.database.repositories.postgres_conversation_repository import (
+                PostgresConversationRepository,
+            )
+            await context.revalidate_runtime_task_creation_session(db_session=db_session)
+            if not await SqlChatRunRepository().lock_active_lease(
+                request.runtime_run_lease, db_session=db_session,
+            ):
+                raise PermissionError("standalone_task_write_lease_lost")
+            if not await PostgresConversationRepository.lock_verified_latest_standalone_proposal(
+                db_session, tenant_id=str(context.tenant_id), user_id=str(context.user_id),
+                conversation_id=binding["owner_conversation_id"],
+                user_turn=request.messages[-3], assistant_turn=request.messages[-2],
+                persona_scope_id=snapshot.persona_id if snapshot.memory_filter_required else None,
+            ):
+                raise PermissionError("standalone_task_write_proposal_changed")
+            if (
+                validated_standalone_confirmation(request) != binding
+                or context.original_runtime_model_plan(meter) is not plan
+                or context.require_authenticated_user() is not principal
+                or not await meter.check_duration()
+            ):
+                raise PermissionError("standalone_task_write_authority_changed")
+
         try:
             saved = await service.create_chat_task_definition(
                 user=principal, purpose=binding["purpose"], primary_agent=binding["primary_agent"],
                 conversation_id=binding["owner_conversation_id"],
                 commitment_id=binding["commitment_id"], acceptance_criteria=binding["acceptance_criteria"],
+                authorize_write=authorize_write,
             )
             receipt = validate_standalone_task_save_receipt(saved.get("save_receipt"))
             task = saved.get("task")

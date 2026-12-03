@@ -360,6 +360,39 @@ class SqlChatRunRepository:
             )
             return result.scalar_one_or_none() is not None
 
+    async def lock_active_lease(self, lease: ChatRunLease, *, db_session: AsyncSession) -> bool:
+        """Hold the original active lease against Stop and reclaim until commit."""
+        if not db_session.in_transaction():
+            return False
+        scope = self._scope(
+            lease, run_id=lease.transport_run_id, request_id=lease.request_id,
+            correlation_id=lease.correlation_id, submission_id=lease.submission_id,
+        )
+        # Check again after acquisition: wall-clock expiry can occur while
+        # waiting for a conflicting writer, even without a row update.
+        predicate = """
+            WHERE execution_id = CAST(:execution AS uuid)
+              AND tenant_id = CAST(:tenant AS uuid)
+              AND user_id = CAST(:owner AS uuid)
+              AND conversation_id = CAST(:conversation AS uuid)
+              AND transport_run_id = :run_id
+              AND request_id = :request_id
+              AND correlation_id = :correlation_id
+              AND submission_id IS NOT DISTINCT FROM CAST(:submission_id AS text)
+              AND lease_token = CAST(:token AS uuid)
+              AND status = 'running' AND cancel_requested_at IS NULL
+              AND lease_expires_at > clock_timestamp()
+        """
+        locked = await db_session.execute(text(
+            "SELECT 1 FROM public.runtime_chat_runs " + predicate + " FOR UPDATE"
+        ), scope)
+        if locked.scalar_one_or_none() is None:
+            return False
+        fresh = await db_session.execute(text(
+            "SELECT 1 FROM public.runtime_chat_runs " + predicate
+        ), scope)
+        return fresh.scalar_one_or_none() is not None
+
     async def finish(
         self,
         lease: ChatRunLease,

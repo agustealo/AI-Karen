@@ -7,12 +7,14 @@ registries. Schema creation is migration-owned.
 
 from __future__ import annotations
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 import hashlib
 import json
 import uuid
 from datetime import datetime, time as clock_time, timezone
 from zoneinfo import ZoneInfo
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Awaitable, Callable
 
 from sqlalchemy import text
 
@@ -993,8 +995,11 @@ class SqlAutomationRepository:
         tenant_id: str,
         created_by: str,
         task_record: Dict[str, Any],
+        authorize_write: Callable[[AsyncSession], Awaitable[None]],
     ) -> StandaloneTaskSaveResult:
         """Persist a standalone definition and its consumed identity atomically."""
+        if not callable(authorize_write):
+            raise PermissionError("standalone_task_write_guard_required")
         digest = hashlib.sha256(json.dumps(
             task_record, sort_keys=True, separators=(",", ":"), allow_nan=False,
         ).encode("utf-8")).hexdigest()
@@ -1003,6 +1008,7 @@ class SqlAutomationRepository:
             "created_by": created_by, "definition_digest": digest,
         }
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            await authorize_write(session)
             # The unique receipt serializes concurrent attempts. On conflict,
             # only read the existing owned task; never recreate a deleted row.
             marker = await session.execute(text("""
@@ -1047,6 +1053,9 @@ class SqlAutomationRepository:
                 # Invalid evidence cannot be published or consume a fresh
                 # identity. Roll back both writes inside the transaction.
                 raise ValueError("Standalone task save receipt is invalid")
+            # Recheck expiry, cancellation, proposal and the original grant
+            # after possible insert/conflict waits, before releasing locks.
+            await authorize_write(session)
             receipt: StandaloneTaskSaveResult = {
                 "task": task, "replayed": not fresh, "save_receipt": save_receipt,
             }

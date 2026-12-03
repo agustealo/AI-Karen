@@ -1032,8 +1032,14 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
 
         # The same PostgreSQL authority must support standalone chat tasks
         # without manufacturing a schedule or a run. Race two retries.
+        # This isolated storage fixture has no issued chat session. Explicitly
+        # inject only a transaction witness; auth/session acceptance belongs
+        # to the authenticated first-boot path, not this storage regression.
+        async def storage_fixture_guard(session):
+            assert session.in_transaction()
+
         standalone = dict(
-            user=owner,
+            user=owner, authorize_write=storage_fixture_guard,
             purpose="Inspect available research tools",
             primary_agent="researcher",
             conversation_id=commitment["conversation_id"],
@@ -1046,6 +1052,21 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
         assert await connection.fetchval(
             "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
         ) == 0
+        guard_calls = []
+
+        async def deny_after_write(session):
+            assert session.in_transaction()
+            guard_calls.append(session)
+            if len(guard_calls) == 2:
+                raise PermissionError("fixture_revoked_before_commit")
+
+        with pytest.raises(PermissionError, match="fixture_revoked_before_commit"):
+            await service.create_chat_task_definition(**{**standalone, "authorize_write": deny_after_write})
+        assert len(guard_calls) == 2 and guard_calls[0] is guard_calls[1]
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
+        ) == 0
+        assert await connection.fetchval("SELECT count(*) FROM public.automation_tasks") == 2
         first, second = await asyncio.gather(
             service.create_chat_task_definition(**standalone),
             service.create_chat_task_definition(**standalone),
