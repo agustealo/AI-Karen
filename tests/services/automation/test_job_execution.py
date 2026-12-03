@@ -178,6 +178,22 @@ async def test_scheduled_job_uses_current_account_authority(job, monkeypatch):
     )
     assert result["status"] == "Success"
     assert seen == ["account", "account", "job-a:step:0", "account", "job-a:step:1", "account"]
+    with pytest.raises(execution.TaskExecutionRequestConflict):
+        await execution.execute_automation_target(
+            job_type="Job", target_id="job-a", user=user,
+            source_id="queue-job", occurrence_key=key,
+        )
+    assert seen.count("job-a:step:0") == 1
+    assert len(repo.finished) == 1
+    next_key = execution.legacy_queue_occurrence_key(
+        tenant_id=str(user.tenant_id), owner_id=str(user.user_id), item_id="next-queue-job",
+    )
+    await execution.execute_automation_target(
+        job_type="Sequence", target_id="job-a", user=user,
+        source_id="next-queue-job", occurrence_key=next_key,
+    )
+    assert seen.count("job-a:step:0") == 2
+    assert len(repo.finished) == 2
 
 
 @pytest.mark.asyncio

@@ -175,6 +175,26 @@ describe("KARI OS task and job principal isolation", () => {
     expect(mocks.post).toHaveBeenCalledTimes(1);
   });
 
+  it("reuses the original job request key after an uncertain response", async () => {
+    mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"
+      ? Promise.resolve([{ id: "job-a", name: "Job A", description: "Owned", status: "Pending" }])
+      : Promise.resolve([]));
+    mocks.post.mockReset();
+    mocks.post.mockRejectedValueOnce(new Error("response lost")).mockRejectedValueOnce({
+      status: 409, details: { detail: { code: "execution_request_consumed" } },
+    });
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Run job Job A" }));
+    const retryName = "Retry same job request";
+    await waitFor(() => expect((screen.getByRole("button", { name: retryName }) as HTMLButtonElement).disabled).toBe(false));
+    const original = mocks.post.mock.calls[0][1];
+    fireEvent.click(screen.getByRole("button", { name: retryName }));
+    await screen.findByText(/original job request is already consumed/);
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+    expect(mocks.post.mock.calls[1][1]).toEqual(original);
+    expect(screen.queryByRole("button", { name: retryName })).toBeNull();
+  });
+
   it("does not refresh or publish a previous session's job result", async () => {
     const response = deferred<unknown>();
     mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"

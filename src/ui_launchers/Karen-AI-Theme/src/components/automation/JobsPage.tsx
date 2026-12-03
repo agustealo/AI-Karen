@@ -61,7 +61,7 @@ export default function SequencesPage() {
   principalRef.current = principal;
   const executionRequests = React.useRef(new Set<string>());
   const [pendingRuns, setPendingRuns] = React.useState<ReadonlySet<string>>(new Set());
-  const [runNotice, setRunNotice] = React.useState<{ principal: string; revision: number; jobId: string; message: string; retryKey?: string } | null>(null);
+  const [runNotice, setRunNotice] = React.useState<{ scope: ApiPrincipalScope; jobId: string; message: string; retryKey?: string } | null>(null);
   const runKey = (id: string) => JSON.stringify([principal, id]);
   const jobsRevision = React.useRef(0);
   const tasksRevision = React.useRef(0);
@@ -227,7 +227,7 @@ export default function SequencesPage() {
       const response = error as { status?: number; details?: { detail?: { code?: string } } } | null;
       const consumed = response?.status === 409 &&
         response.details?.detail?.code === "execution_request_consumed";
-      setRunNotice({ principal: actionPrincipal, revision: scope.revision, jobId: id,
+      setRunNotice({ scope, jobId: id,
         retryKey: consumed ? undefined : idempotencyKey,
         message: consumed
           ? "The original job request is already consumed. No additional execution was started."
@@ -493,8 +493,7 @@ export default function SequencesPage() {
           <AlertTitle>System Integrity</AlertTitle>
           <AlertDescription>
             Job definitions and recorded outcomes are stored by the backend. Execution uses Karen's canonical runtime. An interrupted job may require reconciliation; restart does not establish that its steps completed.
-            {runNotice?.principal === principal && user?.tenant_id && user.user_id &&
-              isCurrentApiPrincipalScope({ tenant_id: user.tenant_id, user_id: user.user_id, revision: runNotice.revision }) && (
+            {runNotice && isCurrentApiPrincipalScope(runNotice.scope) && (
                 <div className="mt-2 space-y-2">
                   <p role="alert">{runNotice.message}</p>
                   {runNotice.retryKey && verifiedJobs &&
@@ -502,7 +501,7 @@ export default function SequencesPage() {
                       <Button variant="outline" size="sm"
                         disabled={pendingRuns.has(runKey(runNotice.jobId))}
                         onClick={() => {
-                          if (isCurrentApiPrincipalScope({ tenant_id: user.tenant_id, user_id: user.user_id, revision: runNotice.revision })) {
+                          if (isCurrentApiPrincipalScope(runNotice.scope)) {
                             void handleExecuteJob(runNotice.jobId, runNotice.retryKey);
                           }
                         }}>

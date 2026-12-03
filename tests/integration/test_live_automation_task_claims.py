@@ -1592,8 +1592,21 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         with pytest.raises(TaskExecutionRequestConflict) as cross:
             await claim(str(uuid.uuid4()), key=cross_key)
         assert cross.value.execution_id is None
+        # Failed request persistence must roll back a newly admitted job.
+        failed_key = uuid.uuid4()
+        await connection.execute(f"""
+            ALTER TABLE public.automation_execution_requests ADD CONSTRAINT reject_job_receipt
+            CHECK (idempotency_key <> '{failed_key}'::uuid) NOT VALID
+        """)
+        with pytest.raises(Exception):
+            await claim(str(uuid.uuid4()), key=failed_key)
+        assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Failed"
+        assert await connection.fetchval("""
+            SELECT count(*) FROM public.automation_execution_requests WHERE idempotency_key=$1
+        """, failed_key) == 0
+        await connection.execute("ALTER TABLE public.automation_execution_requests DROP CONSTRAINT reject_job_receipt")
         successor = str(uuid.uuid4())
-        assert await claim(successor)
+        assert await claim(successor, key=failed_key)
         assert await finish(winner) is None
         assert await finish(successor)
         assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Success"
