@@ -1182,6 +1182,44 @@ class TestUnverifiedPremiseFormalization:
             raw = raw[:-1]
         assert ResponseValidator.parse_premise_formalization(raw, binding) is None
 
+    @pytest.mark.parametrize("mutation", [
+        "none", "nonempty_group", "wrong_hash", "wrong_digest", "wrong_ordinal",
+        "boolean_ordinal", "missing_row", "reordered_rows", "extra_key",
+        "duplicate_key", "invalid_json",
+    ])
+    def test_explicit_abstention_requires_complete_exact_binding(self, mutation):
+        import json
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        binding = PremiseAssessmentInput("The lamp glows.", ("Maybe it is on.", "No certainty."))
+        payload = self.payload(binding, ((), ()), None)
+        if mutation == "nonempty_group":
+            payload["premises"][0]["statements"] = ["formal:v1 fact +on"]
+        elif mutation == "wrong_hash":
+            payload["premises"][0]["content_sha256"] = "a" * 64
+        elif mutation == "wrong_digest":
+            payload["input_sha256"] = "b" * 64
+        elif mutation == "wrong_ordinal":
+            payload["premises"][0]["ordinal"] = 1
+        elif mutation == "boolean_ordinal":
+            payload["premises"][0]["ordinal"] = False
+        elif mutation == "missing_row":
+            payload["premises"].pop()
+        elif mutation == "reordered_rows":
+            payload["premises"].reverse()
+        elif mutation == "extra_key":
+            payload["semantic_equivalence_proven"] = True
+        raw = json.dumps(payload)
+        if mutation == "duplicate_key":
+            raw = raw[:-1] + ', "candidate": null}'
+        elif mutation == "invalid_json":
+            raw = raw[:-1]
+        inspection = ResponseValidator.inspect_premise_formalization(raw, binding)
+        assert inspection.status == ("abstained" if mutation == "none" else "rejected")
+        assert inspection.proposal is None
+        assert ResponseValidator.parse_premise_formalization(raw, binding) is None
+
     def test_conditional_inconsistency_and_unknown_do_not_claim_grounding(self):
         import json
         from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput

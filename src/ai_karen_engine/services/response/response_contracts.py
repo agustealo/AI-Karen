@@ -352,6 +352,22 @@ class PremiseFormalizationProposal:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class PremiseFormalizationInspection:
+    """Structural observation only; neither interpretation fidelity nor authority."""
+
+    status: Literal["proposed", "abstained", "rejected"]
+    proposal: PremiseFormalizationProposal | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            self.status not in {"proposed", "abstained", "rejected"}
+            or (self.status == "proposed") != (type(self.proposal) is PremiseFormalizationProposal)
+            or (self.status != "proposed" and self.proposal is not None)
+        ):
+            raise ValueError("invalid_formalization_inspection")
+
+
 @dataclass(slots=True)
 class ResponseContract:
     purpose: ResponsePurpose = "chat"

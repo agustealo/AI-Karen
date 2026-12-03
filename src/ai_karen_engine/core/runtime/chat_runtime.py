@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict, List, Literal, Optional, Tuple
 
 from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.core.logging import get_logger
@@ -89,7 +89,9 @@ from ai_karen_engine.services.approvals import (
 if TYPE_CHECKING:
     from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
     from ai_karen_engine.core.model_runtime.provider_execution import StructuredTransportCompletion
-    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput, PremiseAssessmentProposal
+    from ai_karen_engine.services.response.response_contracts import (
+        PremiseAssessmentInput, PremiseAssessmentProposal, PremiseFormalizationProposal,
+    )
 
 logger = get_logger(__name__)
 
@@ -278,6 +280,20 @@ class _ConsumedAssessmentTransport:
     admission: GovernedToolModelAdmission
     completion: StructuredTransportCompletion
     result: ExpressionResult
+
+
+@dataclass(frozen=True, slots=True)
+class _FormalizationObservation:
+    """Request-local evaluation result; no delivery or authorization authority.
+
+    Unverified includes admission refusal, missing receipts and execution
+    failure without a consumed completion. Deadline exceptions still propagate.
+    Only an authenticated consumed completion can yield abstained or rejected.
+    """
+
+    status: Literal["proposed", "abstained", "rejected", "invalid_input", "unverified"]
+    proposal: PremiseFormalizationProposal | None = field(default=None, repr=False)
+    transport: _ConsumedAssessmentTransport | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -6348,6 +6364,17 @@ class ChatRuntime:
     async def _propose_premise_formalization(
         self, request, decision, plan, meter, candidate, binding,
     ):
+        """Compatibility projection: never return an abstention as a proposal."""
+        observation = await self._observe_premise_formalization(
+            request, decision, plan, meter, candidate, binding,
+        )
+        if observation.status != "proposed":
+            return None
+        return observation.proposal, observation.transport
+
+    async def _observe_premise_formalization(
+        self, request, decision, plan, meter, candidate, binding,
+    ) -> _FormalizationObservation:
         """Internal conditional observation; never a delivery judgment.
 
         No automatic caller is registered. A future caller must select this
@@ -6360,7 +6387,7 @@ class ChatRuntime:
         from ai_karen_engine.services.response.response_validator import ResponseValidator
 
         if type(binding) is not PremiseAssessmentInput or not binding.supports_formalization():
-            return None
+            return _FormalizationObservation("invalid_input")
         consumed: list[_ConsumedAssessmentTransport] = []
         calls_before = meter.model_calls
         result = await self._execute_bound_assessment(
@@ -6368,7 +6395,7 @@ class ChatRuntime:
             binding=PremiseFormalizationInput(binding), consumed_evidence=consumed,
         )
         if result is None or len(consumed) != 1:
-            return None
+            return _FormalizationObservation("unverified")
         transport = consumed[0]
         if not (
             transport.result is result
@@ -6381,13 +6408,14 @@ class ChatRuntime:
             and 0 < calls_before < meter.model_calls <= decision.max_model_calls
             and await meter.check_duration()
         ):
-            return None
-        proposal = ResponseValidator.parse_premise_formalization(result.text, binding)
-        if proposal is None or proposal.input_sha256 != binding.input_sha256:
-            return None
-        # Distinct ephemeral return shape; cannot be consumed as
-        # _PremiseAssessmentExecution or PremiseAssessmentProposal.
-        return proposal, transport
+            return _FormalizationObservation("unverified")
+        inspection = ResponseValidator.inspect_premise_formalization(result.text, binding)
+        proposal = inspection.proposal
+        if proposal is not None and proposal.input_sha256 != binding.input_sha256:
+            return _FormalizationObservation("unverified")
+        # Preserve the consumed transport only within this internal evaluation
+        # result. An explicit abstention is not a successful deduction.
+        return _FormalizationObservation(inspection.status, proposal, transport)
 
     async def _execute_bound_assessment(
         self, request, decision, plan, meter, candidate, *, binding,

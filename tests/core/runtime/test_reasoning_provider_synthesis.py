@@ -733,10 +733,11 @@ def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
         assert "provenance" not in combined
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("observe", [False, True])
 @pytest.mark.parametrize("outcome", [
     "supported", "fabricated", "uncharged", "replayed", "wrong_model",
     "fallback", "substituted", "mutated", "foreign_source", "foreign_candidate",
-    "wrong_topology", "wrong_modes", "spent_budget", "abstained",
+    "wrong_topology", "wrong_modes", "spent_budget", "abstained", "malformed_abstention", "fabricated_abstention",
     "invalid_context", "invalid_metadata", "invalid_provider", "invalid_response_source",
     "foreign_task", "candidate_fallback", "candidate_truncated",
     "uncaptured_candidate", "equal_copy", "changed_source", "changed_candidate",
@@ -744,7 +745,7 @@ def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
     "capture_not_requested", "changed_during_transport",
 ])
 async def test_formalization_uses_existing_governed_transport_without_delivery_authority(
-    outcome, monkeypatch, assessment_transport_result,
+    outcome, observe, monkeypatch, assessment_transport_result,
 ):
     import json
     from ai_karen_engine.core.expression.contracts import ExpressionResult
@@ -847,26 +848,52 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
             "input_sha256": source["input_sha256"],
             "premises": [{
                 "ordinal": row["ordinal"], "content_sha256": row["content_sha256"],
-                "statements": [] if outcome == "abstained" else [
+                "statements": [] if outcome in {"abstained", "fabricated_abstention"} else [
                     "formal:v1 fact +A", "formal:v1 implies +A +B",
                 ],
             }],
-            "candidate": None if outcome == "abstained" else "formal:v1 fact +B",
+            "candidate": None if outcome in {
+                "abstained", "malformed_abstention", "fabricated_abstention",
+            } else "formal:v1 fact +B",
         }
         raw = json.dumps(payload)
         assert ResponseValidator.parse_premise_assessment(raw, binding) is None
         result = await assessment_transport_result(
             monkeypatch, task, candidate,
-            "uncharged" if outcome == "retry_after_failed_transport" else outcome, raw,
+            ("uncharged" if outcome == "retry_after_failed_transport" else
+             "fabricated" if outcome == "fabricated_abstention" else outcome), raw,
         )
         if outcome == "changed_during_transport":
             candidate.text = "Mutated while the assessor was executing."
         return result
 
     runtime._composition.expression_gateway.generate = AsyncMock(side_effect=generate)
-    result = await runtime._propose_premise_formalization(
-        request, decision, plan, meter, candidate, binding,
-    )
+    if observe:
+        observation = await runtime._observe_premise_formalization(
+            request, decision, plan, meter, candidate, binding,
+        )
+        expected = {
+            "supported": "proposed", "abstained": "abstained",
+            "malformed_abstention": "rejected",
+        }.get(outcome, "unverified")
+        assert observation.status == expected
+        if expected in {"proposed", "abstained", "rejected"}:
+            assert observation.transport is not None
+            assert observation.transport.admission.verifies_consumed_structured_completion(
+                observation.transport.completion, observation.transport.result,
+            )
+            assert meter.model_calls == 2
+        else:
+            assert observation.transport is None
+        if expected == "proposed":
+            result = (observation.proposal, observation.transport)
+        else:
+            assert observation.proposal is None
+            result = None
+    else:
+        result = await runtime._propose_premise_formalization(
+            request, decision, plan, meter, candidate, binding,
+        )
     if outcome == "supported":
         assert result is not None
         proposal, transport = result
