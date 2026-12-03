@@ -71,7 +71,9 @@ def assert_inventory_matches(native: list[str], discovered: dict[str, Any]) -> N
         )
 
 
-def assert_saved_selection(payload: dict[str, Any], model: str) -> None:
+def assert_saved_selection(
+    payload: dict[str, Any], model: str, *, expected_base_url: str,
+) -> None:
     if payload.get("selected_provider") != "ollama" or payload.get("selected_model") != model:
         raise LiveProofError("Saved model settings were not returned by the backend")
     provider = next(
@@ -82,6 +84,10 @@ def assert_saved_selection(payload: dict[str, Any], model: str) -> None:
         raise LiveProofError("Per-provider Ollama selection did not persist")
     if provider.get("runtime_source") != "host":
         raise LiveProofError("Ollama runtime source was not retained")
+    # Settings persists the exact submitted endpoint. A matching model and
+    # source label alone cannot certify that the connection target survived.
+    if provider.get("base_url") != expected_base_url:
+        raise LiveProofError("Saved Ollama endpoint did not round-trip")
     if payload.get("chat_response_mode") != "non_streaming":
         raise LiveProofError("Chat response mode did not round-trip")
 
@@ -452,9 +458,9 @@ def run(
         f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file,
         method="PUT", body=update,
     )
-    assert_saved_selection(saved, selected)
+    assert_saved_selection(saved, selected, expected_base_url=backend_ollama_url)
     reloaded = _request(f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file)
-    assert_saved_selection(reloaded, selected)
+    assert_saved_selection(reloaded, selected, expected_base_url=backend_ollama_url)
 
     chat_catalog = _request(
         f"{api}/api/runtime/providers", timeout=timeout, cookies=cookie_file,

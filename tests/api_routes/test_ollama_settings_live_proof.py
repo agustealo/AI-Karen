@@ -73,12 +73,39 @@ def test_settings_round_trip_requires_host_source_and_selected_model() -> None:
             "id": "ollama",
             "selected_model": "smollm2:135m",
             "runtime_source": "host",
+            "base_url": "http://host.docker.internal:11434/v1",
         }],
     }
-    assert_saved_selection(response, "smollm2:135m")
+    endpoint = "http://host.docker.internal:11434/v1"
+    assert_saved_selection(response, "smollm2:135m", expected_base_url=endpoint)
     response["providers"][0]["selected_model"] = "not-installed"
     with pytest.raises(LiveProofError):
-        assert_saved_selection(response, "smollm2:135m")
+        assert_saved_selection(response, "smollm2:135m", expected_base_url=endpoint)
+
+
+@pytest.mark.parametrize("returned_endpoint", [
+    None, "", 123, "http://ollama:11434/v1",
+    "http://host.docker.internal:11435/v1",
+    "http://host.docker.internal:11434/api",
+    "https://host.docker.internal:11434/v1",
+])
+def test_settings_round_trip_rejects_missing_or_changed_endpoint(returned_endpoint) -> None:
+    endpoint = "http://host.docker.internal:11434/v1"
+    provider = {
+        "id": "ollama",
+        "selected_model": "smollm2:135m",
+        "runtime_source": "host",
+    }
+    if returned_endpoint is not None:
+        provider["base_url"] = returned_endpoint
+    response = {
+        "selected_provider": "ollama",
+        "selected_model": "smollm2:135m",
+        "chat_response_mode": "non_streaming",
+        "providers": [provider],
+    }
+    with pytest.raises(LiveProofError, match="Saved Ollama endpoint did not round-trip"):
+        assert_saved_selection(response, "smollm2:135m", expected_base_url=endpoint)
 
 
 def test_default_runtime_must_not_relabel_fallback_as_ollama_success() -> None:
