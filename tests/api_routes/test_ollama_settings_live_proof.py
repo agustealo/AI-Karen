@@ -222,3 +222,62 @@ def test_live_http_success_requires_observed_2xx(monkeypatch, status):
     else:
         with pytest.raises(LiveProofError, match="unverified HTTP success status"):
             proof._request("http://localhost:18000/api/chat", timeout=120)
+
+def test_successful_chat_workload_uses_only_bounded_observations():
+    from scripts.ci.ollama_settings_live_proof import observed_chat_workload
+
+    result = observed_chat_workload({
+        "content": "private-assistant-text",
+        "metadata": {
+            "usage": {"prompt_tokens": 1512, "completion_tokens": 27,
+                      "total_tokens": 1539, "private": "private-credential"},
+            "prompt_telemetry": {"estimated_input_tokens": 1550,
+                                 "assembly_duration_ms": 4.126},
+            "execution_spans": [
+                {"name": "provider_generation", "source": "expression_gateway",
+                 "duration_ms": 8120.456, "private": "private-prompt"},
+            ],
+            "finish_reason": "stop",
+        },
+    }, 8271.123)
+    assert result == {
+        "scope": "authenticated_chat_response_metadata_not_native_daemon_timing",
+        "http_elapsed_ms": 8271.12,
+        "estimated_input_tokens": 1550,
+        "reported_prompt_tokens": 1512,
+        "reported_completion_tokens": 27,
+        "reported_total_tokens": 1539,
+        "prompt_assembly_ms": 4.13,
+        "expression_gateway_generation_ms": 8120.46,
+        "finish_reason": "stop",
+    }
+
+
+@pytest.mark.parametrize("value", [True, -1, 10**100, float("nan"), float("inf"), "private"])
+def test_successful_chat_workload_does_not_invent_missing_or_malformed_observations(value):
+    from scripts.ci.ollama_settings_live_proof import observed_chat_workload
+
+    result = observed_chat_workload({
+        "metadata": {
+            "usage": {"prompt_tokens": value},
+            "prompt_telemetry": {"estimated_input_tokens": value,
+                                 "assembly_duration_ms": value},
+            "execution_spans": [
+                {"name": "provider_generation", "source": "expression_gateway",
+                 "duration_ms": value},
+            ],
+            "finish_reason": value,
+        },
+    }, value)
+    assert all(v is None for key, v in result.items() if key != "scope")
+
+
+def test_successful_chat_workload_refuses_ambiguous_or_unattributed_generation_time():
+    from scripts.ci.ollama_settings_live_proof import observed_chat_workload
+
+    span = {"name": "provider_generation", "source": "expression_gateway", "duration_ms": 1}
+    for spans in ([span, span], [{**span, "source": "unverified"}], None):
+        result = observed_chat_workload({"metadata": {"execution_spans": spans}}, 2)
+        assert result["expression_gateway_generation_ms"] is None
+        assert result["reported_prompt_tokens"] is None
+        assert result["http_elapsed_ms"] == 2

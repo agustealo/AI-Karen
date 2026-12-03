@@ -11,6 +11,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 import uuid
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -277,6 +278,52 @@ def assert_default_runtime_response(payload: dict[str, Any], model: str) -> dict
     return {"actual_provider": provider, "actual_model": actual_model}
 
 
+
+def observed_chat_workload(payload: dict[str, Any], http_elapsed_ms: float) -> dict[str, Any]:
+    """Allowlisted observations from the successful authenticated chat response.
+
+    Missing or malformed telemetry stays unavailable; no prompt, response text,
+    identifiers, arbitrary metadata, or inferred provider token counts are emitted.
+    Timings are reported by their respective owners, not daemon compute timings.
+    """
+    def mapping(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    def tokens(value: Any) -> int | None:
+        return value if type(value) is int and 0 <= value <= 10_000_000 else None
+
+    def duration(value: Any) -> float | None:
+        if type(value) not in (int, float) or not 0 <= value <= 3_600_000:
+            return None
+        return round(value, 2)
+
+    metadata = mapping(payload.get("metadata"))
+    usage = mapping(metadata.get("usage"))
+    prompt = mapping(metadata.get("prompt_telemetry"))
+    spans = metadata.get("execution_spans")
+    generation_ms = None
+    if isinstance(spans, list) and len(spans) <= 64:
+        matches = [
+            span for span in spans if isinstance(span, dict)
+            and span.get("name") == "provider_generation"
+            and span.get("source") == "expression_gateway"
+        ]
+        if len(matches) == 1:
+            generation_ms = duration(matches[0].get("duration_ms"))
+    finish = metadata.get("finish_reason")
+    return {
+        "scope": "authenticated_chat_response_metadata_not_native_daemon_timing",
+        "http_elapsed_ms": duration(http_elapsed_ms),
+        "estimated_input_tokens": tokens(prompt.get("estimated_input_tokens")),
+        "reported_prompt_tokens": tokens(usage.get("prompt_tokens")),
+        "reported_completion_tokens": tokens(usage.get("completion_tokens")),
+        "reported_total_tokens": tokens(usage.get("total_tokens")),
+        "prompt_assembly_ms": duration(prompt.get("assembly_duration_ms")),
+        "expression_gateway_generation_ms": generation_ms,
+        "finish_reason": finish if isinstance(finish, str) and finish in {"stop", "length"} else None,
+    }
+
+
 def _request(
     url: str,
     *,
@@ -397,6 +444,7 @@ def run(
         and all(char in "0123456789abcdef" for char in session_id[9:])
     ):
         raise LiveProofError("Invalid governed durable proof session")
+    chat_started = time.perf_counter()
     response = _request(
         f"{api}/api/chat", timeout=timeout, cookies=cookie_file,
         method="POST",
@@ -408,6 +456,7 @@ def run(
             "stream": False,
         },
     )
+    chat_elapsed_ms = (time.perf_counter() - chat_started) * 1000.0
     provenance = assert_default_runtime_response(response, selected)
     return {
         "status": "passed",
@@ -415,6 +464,7 @@ def run(
         "installed_model_count": len(native),
         "chat_catalog_model_count": len(native),
         "selected_model": selected,
+        "observed_chat_workload": observed_chat_workload(response, chat_elapsed_ms),
         **provenance,
     }
 
