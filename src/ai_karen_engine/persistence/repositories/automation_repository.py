@@ -1053,8 +1053,7 @@ class SqlAutomationRepository:
         elif phase == "observed":
             if (
                 authorize_start is not None or type(runtime_completed) is not bool
-                or not isinstance(runtime_status, str) or not runtime_status
-                or len(runtime_status) > 64
+                or runtime_status not in ("ok", "degraded", "error", "gate")
                 or (runtime_completed and runtime_status != "ok")
             ):
                 raise ValueError("Invalid observed job runtime result")

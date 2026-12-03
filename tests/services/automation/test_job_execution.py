@@ -26,6 +26,10 @@ class Repository:
         self.events = []
         self.fail_observation = False
 
+    def in_transaction(self):
+        # Repository methods pass this fixture as the active SQL transaction.
+        return True
+
     async def get_job(self, job_id, tenant_id, *, created_by):
         return {"id": job_id}
 

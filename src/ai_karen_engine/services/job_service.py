@@ -208,18 +208,20 @@ class JobService:
                 correlation_id = f"job:{claim_token}:step:{index}"
                 # The dispatch marker commits before execution. If its
                 # commit is uncertain, do not invoke runtime or clear the claim.
+                unresolved_step = True
                 try:
                     dispatched = await self._repository.record_job_step(
                         job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
                         step_index=index, phase="dispatch", authorize_start=authorize,
                     )
                 except AutomationTaskExecutionForbidden:
+                    # The transaction guard denied before writing dispatch.
+                    unresolved_step = False
                     raise
                 except Exception as exc:
                     raise JobClaimLost("Job step dispatch evidence unavailable") from exc
                 if not dispatched:
                     raise JobClaimLost("Job step dispatch lost its durable ownership")
-                unresolved_step = True
                 runtime_result = await execute_task_definition(
                     inline_task, user=user,
                     request_id=correlation_id, correlation_id=correlation_id,
