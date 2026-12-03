@@ -781,3 +781,29 @@ def test_premise_assessment_prompt_preserves_exact_untrusted_binding(premises):
         assert schema["properties"]["evidence_refs"]["minItems"] == 1
     else:
         assert "an empty evidence_refs list is permitted" in system
+
+
+@pytest.mark.parametrize("premises,cap", [
+    (("An account starts with an exact balance.",), 1850),
+    (("Every cedar is a tree.", "Trees cannot be minerals."), 1750),
+])
+def test_premise_assessment_fixed_instruction_footprint(premises, cap):
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+    binding = PremiseAssessmentInput("A candidate.", premises)
+    system = ResponsePromptBuilder.build_premise_assessment_messages(binding)[0]["content"]
+    # Character ceiling, not a token estimate or live latency guarantee.
+    assert len(system) <= cap
+    for obligation in (
+        "open-world logic",
+        "premises are assumptions, not verified facts",
+        "explicitly negate or logically exclude a material conclusion",
+        "are mutually inconsistent",
+        "unstated links are insufficient_evidence",
+        "Copy schema_version and input_sha256 from input",
+        "content_sha256 copied from a supplied premise",
+        "Supported and contradicted require a reference",
+        "No confidence, authority, or truth claims",
+    ):
+        assert obligation in system
