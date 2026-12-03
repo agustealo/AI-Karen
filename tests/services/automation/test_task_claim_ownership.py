@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -211,7 +212,7 @@ async def test_execute_route_distinguishes_claim_conflicts(monkeypatch, exc, cod
     with pytest.raises(HTTPException) as raised:
         await task_routes.execute_task(
             "task-a", request=Request({"type": "http"}), user=user(),
-            execution_request=task_routes.TaskExecutionRequest(idempotency_key=__import__("uuid").uuid4()),
+            execution_request=task_routes.TaskExecutionRequest(idempotency_key=uuid4()),
         )
     assert raised.value.status_code == code
 

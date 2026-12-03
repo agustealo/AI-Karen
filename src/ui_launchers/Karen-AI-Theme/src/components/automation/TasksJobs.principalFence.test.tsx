@@ -115,6 +115,25 @@ describe("KARI OS task and job principal isolation", () => {
     expect(mocks.post).toHaveBeenCalledTimes(1);
   });
 
+  it("reuses the original execution key on an explicit uncertain-response retry", async () => {
+    mocks.get.mockImplementation((path: string) =>
+      path === "/api/tasks/" ? Promise.resolve([{ id: "task-a", name: "Task A", status: "Pending" }])
+        : Promise.resolve({ agents: [] }));
+    mocks.post.mockRejectedValueOnce(new Error("response lost")).mockRejectedValueOnce({
+      status: 409, details: { detail: { code: "execution_request_consumed" } },
+    });
+    render(<TasksPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Run task Task A" }));
+    const retry = await screen.findByRole("button", { name: "Retry same execution request" });
+    await waitFor(() => expect((retry as HTMLButtonElement).disabled).toBe(false));
+    const original = mocks.post.mock.calls[0][1];
+    fireEvent.click(retry);
+    await screen.findByText(/original execution request is already consumed/);
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+    expect(mocks.post.mock.calls[1][1]).toEqual(original);
+    expect(screen.queryByRole("button", { name: "Retry same execution request" })).toBeNull();
+  });
+
   it("does not publish an earlier session's task execution response after reauthentication", async () => {
     const response = deferred<unknown>();
     mocks.get.mockImplementation((path: string) =>

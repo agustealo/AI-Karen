@@ -41,6 +41,9 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
     connection = await asyncpg.connect(database_url)
     tenant, foreign_tenant, user = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     task_id = f"test-mi08-{uuid.uuid4().hex[:16]}"
+    receipt_role = f"karen_ci_execution_receipt_{uuid.uuid4().hex}"
+    receipt_role_created = False
+    created_tables = []
     repo = SqlAutomationRepository()
     root = Path(__file__).resolve().parents[2]
     migration = (
@@ -66,11 +69,14 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         pytest.skip("Refusing destructive test DDL on existing automation schema")
     try:
         await connection.execute("CREATE TABLE public.tenants (id uuid PRIMARY KEY)")
+        created_tables.append("tenants")
         await connection.execute("CREATE TABLE public.auth_users (user_id uuid PRIMARY KEY)")
+        created_tables.append("auth_users")
         await connection.execute("INSERT INTO public.tenants VALUES ($1), ($2)", tenant, foreign_tenant)
         await connection.execute("INSERT INTO public.auth_users VALUES ($1)", user)
         await connection.execute((root / "supabase/migrations/"
             "20261203010000_81_automation_task_execution_requests.sql").read_text(encoding="utf-8"))
+        created_tables.append("automation_task_execution_requests")
         await connection.execute(
             """
             CREATE TABLE public.automation_tasks (
@@ -93,6 +99,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
             )
             """
         )
+        created_tables.append("automation_tasks")
         await connection.execute(migration)
         # Isolated CI mirror of the pre-existing canonical outcome_records
         # migration. Do not create schema dynamically in application code.
@@ -117,6 +124,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
             )
             """
         )
+        created_tables.append("outcome_records")
         await connection.execute(
             """
             ALTER TABLE public.outcome_records ENABLE ROW LEVEL SECURITY;
@@ -706,15 +714,59 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         with pytest.raises(TaskExecutionRequestConflict):
             await claim_manual(manual_task, key, str(uuid.uuid4()))
         assert (await repo.get_task(manual_task, str(tenant), created_by=str(user)))["runCount"] == 0
+        # Prove the receipt policy under a non-bypass role, not just the
+        # privileged isolated fixture connection.
+        await connection.execute(f"CREATE ROLE {receipt_role} NOLOGIN NOSUPERUSER NOBYPASSRLS")
+        receipt_role_created = True
+        await connection.execute(
+            f"GRANT USAGE ON SCHEMA public TO {receipt_role}"
+        )
+        await connection.execute(
+            f"GRANT SELECT, INSERT, UPDATE, DELETE ON public.automation_task_execution_requests TO {receipt_role}"
+        )
+        async with connection.transaction():
+            await connection.execute(f"SET LOCAL ROLE {receipt_role}")
+            assert await connection.fetchval(
+                "SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname=current_user"
+            ) is True
+            for scope_tenant, scope_user, count in (
+                ("", "", 0),
+                (str(tenant), str(uuid.uuid4()), 0),
+                (str(foreign_tenant), str(user), 0),
+                (str(tenant), str(user), 2),
+            ):
+                await connection.execute(
+                    "SELECT set_config('app.current_tenant_id', $1, true), "
+                    "set_config('app.current_user_id', $2, true)",
+                    scope_tenant, scope_user,
+                )
+                assert await connection.fetchval(
+                    "SELECT count(*) FROM public.automation_task_execution_requests"
+                ) == count
+            assert await connection.execute(
+                "UPDATE public.automation_task_execution_requests SET task_id='forged'"
+            ) == "UPDATE 0"
+            assert await connection.execute(
+                "DELETE FROM public.automation_task_execution_requests"
+            ) == "DELETE 0"
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                async with connection.transaction():
+                    await connection.execute("""
+                        INSERT INTO public.automation_task_execution_requests
+                        (tenant_id, created_by, idempotency_key, task_id, execution_id)
+                        VALUES ($1, $2, $3, $4, $5)
+                    """, foreign_tenant, user, uuid.uuid4(), manual_task, uuid.uuid4())
         await connection.execute("DELETE FROM public.auth_users WHERE user_id=$1", user)
         assert await connection.fetchval("SELECT count(*) FROM public.automation_task_execution_requests") == 0
     finally:
-        await connection.execute("DROP TABLE IF EXISTS public.automation_task_execution_requests")
-        await connection.execute("DROP TABLE IF EXISTS public.outcome_records")
-        await connection.execute("DROP TABLE IF EXISTS public.automation_tasks")
-        await connection.execute("DROP TABLE IF EXISTS public.auth_users")
-        await connection.execute("DROP TABLE IF EXISTS public.tenants")
-        await connection.close()
+        try:
+            for table in reversed(created_tables):
+                await connection.execute(f"DROP TABLE public.{table}")
+            if receipt_role_created:
+                await connection.execute(f"DROP OWNED BY {receipt_role}")
+                await connection.execute(f"DROP ROLE {receipt_role}")
+        finally:
+            await connection.close()
 
 
 async def test_live_postgres_cron_lease_expiry_reclaims_and_fences_old_worker():

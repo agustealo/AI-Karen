@@ -133,7 +133,7 @@ export default function TasksPage({
   const executionRequests = useRef(new Set<string>());
   const [pendingExecutionKeys, setPendingExecutionKeys] = useState<ReadonlySet<string>>(new Set());
   const [executionNotice, setExecutionNotice] = useState<{
-    scope: ApiPrincipalScope; taskId: string; message: string;
+    scope: ApiPrincipalScope; taskId: string; message: string; retryKey?: string;
   } | null>(null);
   const executionKey = (taskId: string) => JSON.stringify([principal, taskId]);
   const [tasksOwner, setTasksOwner] = useState<string | null>(null);
@@ -308,7 +308,7 @@ export default function TasksPage({
     }
   };
 
-  const handleExecuteTask = async (task: Task) => {
+  const handleExecuteTask = async (task: Task, retryKey?: string) => {
     if (!principal || !verifiedTasks || !user?.tenant_id || !user.user_id ||
         !tasks.some(row => row.id === task.id && row.status === task.status) ||
         task.status === "ReviewRequired") return;
@@ -321,10 +321,11 @@ export default function TasksPage({
     executionRequests.current.add(key);
     setPendingExecutionKeys(new Set(executionRequests.current));
     setExecutionNotice(null);
+    let idempotencyKey = retryKey;
     try {
-      // ApiClient already refuses mutation replay. Bind its dispatch and
-      // response to the original authentication revision as well.
-      const idempotencyKey = globalThis.crypto.randomUUID();
+      // A deliberate retry reuses the original key, while a new run must
+      // allocate a fresh identity. Never fall back to nonsecure randomness.
+      idempotencyKey ??= globalThis.crypto.randomUUID();
       await apiClient.post(
         `/api/tasks/${encodeURIComponent(task.id)}/execute`,
         { idempotency_key: idempotencyKey }, {}, scope,
@@ -333,11 +334,19 @@ export default function TasksPage({
       // Neither local submission nor a returned HTTP response is the durable
       // execution status; re-read the canonical owned inventory.
       await fetchLiveData(scope);
-    } catch {
+    } catch (error: unknown) {
       if (!current()) return;
+      const response = error as { status?: number; details?: { detail?: { code?: string } } } | null;
+      const consumed = response?.status === 409 &&
+        response.details?.detail?.code === "execution_request_consumed";
       setExecutionNotice({
         scope, taskId: task.id,
-        message: "The execution request outcome could not be verified. Check the saved task status before starting another attempt. Karen did not automatically retry.",
+        retryKey: consumed ? undefined : idempotencyKey,
+        message: consumed
+          ? "The original execution request is already consumed. Karen did not start another execution. Check the saved task and its review history."
+          : idempotencyKey
+            ? "The execution request outcome could not be verified. Check the saved task status or retry the same request without starting a new attempt. Karen did not automatically retry."
+            : "A secure execution request identity could not be created. No execution request was sent.",
       });
       await fetchLiveData(scope);
     } finally {
@@ -597,7 +606,20 @@ export default function TasksPage({
                 )}
                 {executionNotice?.taskId === task.id && isCurrentApiPrincipalScope(executionNotice.scope) &&
                     JSON.stringify([executionNotice.scope.tenant_id, executionNotice.scope.user_id]) === principal && (
-                  <p role="alert">{executionNotice.message}</p>
+                  <div className="space-y-2">
+                    <p role="alert">{executionNotice.message}</p>
+                    {executionNotice.retryKey && task.status !== "ReviewRequired" && (
+                      <Button variant="outline" size="sm"
+                        disabled={pendingExecutionKeys.has(executionKey(task.id))}
+                        onClick={() => {
+                          if (isCurrentApiPrincipalScope(executionNotice.scope)) {
+                            void handleExecuteTask(task, executionNotice.retryKey);
+                          }
+                        }}>
+                        Retry same execution request
+                      </Button>
+                    )}
+                  </div>
                 )}
                 <div className="flex flex-wrap items-start gap-x-6 gap-y-2">
                     <div className="flex items-center gap-2">
