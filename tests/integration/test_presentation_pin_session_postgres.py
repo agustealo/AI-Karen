@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -128,6 +129,10 @@ async def test_real_postgres_session_authority_blocks_revoked_and_drifted_http_m
             jwt_algorithm="HS256",
         )
         service._user_cache = {}
+        # This fixture bypasses __init__; restore the per-instance random
+        # signing key normally initialized by AuthService. Issuance and
+        # validation remain real.
+        service._runtime_witness_key = secrets.token_bytes(32)
 
         @asynccontextmanager
         async def real_db_scope():

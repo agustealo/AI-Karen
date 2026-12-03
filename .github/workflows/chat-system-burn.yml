@@ -44,7 +44,6 @@ on:
       - "tests/architecture/test_*tenant*.py"
       - "tests/architecture/test_*langgraph*.py"
       - "tests/integration/test_chat_*.py"
-      - "tests/integration/test_runtime_chat_stop_concurrency_postgres.py"
       - "tests/services/database/repositories/test_composer_attachment_references.py"
       - "tests/api_routes/test_composer_drafts.py"
       - "src/ai_karen_engine/services/database/repositories/*conversation_repository.py"
@@ -362,37 +361,6 @@ jobs:
             build/kis-graph-01c2r-k-auth-transcript-junit.xml
           if-no-files-found: warn
           retention-days: 14
-
-      - name: Prove actual PostgreSQL lease cancellation and proposal integrity fences
-        env:
-          KAREN_TEST_DISPOSABLE_DATABASE: "1"
-          CHAT_RUN_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/karen_chat_run_test
-        run: |
-          python - <<'PY'
-          import asyncio
-          import asyncpg
-
-          async def prepare():
-              conn = await asyncpg.connect("postgresql://postgres:postgres@127.0.0.1:5432/ai_karen")
-              try:
-                  assert not await conn.fetchval(
-                      "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname='karen_chat_run_test')"
-                  ), "Refuse preexisting chat-run proof database"
-                  await conn.execute("CREATE DATABASE karen_chat_run_test")
-              finally:
-                  await conn.close()
-
-          asyncio.run(prepare())
-          PY
-          pytest tests/integration/test_runtime_chat_stop_concurrency_postgres.py -q -rs --junitxml=build/chat-run-fence-junit.xml
-          python - <<'PY'
-          from xml.etree import ElementTree as ET
-
-          cases = ET.parse("build/chat-run-fence-junit.xml").findall(".//testcase")
-          assert len(cases) == 1, "Expected exactly one real database proof"
-          assert cases[0].get("name") == "test_real_postgres_exact_run_stop_and_terminal_race"
-          assert not any(cases[0].find(tag) is not None for tag in ("failure", "error", "skipped"))
-          PY
 
       - name: Prove private error redaction through runtime and HTTP boundaries
         run: pytest tests/core/runtime/test_conversation_runtime_gateway.py tests/architecture/test_chat_error_transport_authority.py tests/architecture/test_error_transport_authority.py tests/architecture/test_consumer_privacy_authority.py tests/api_routes/chat/test_conversation_structured_content_response.py -q

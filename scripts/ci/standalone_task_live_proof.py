@@ -10,6 +10,7 @@ import json
 import re
 import subprocess
 import uuid
+from urllib.parse import urlparse
 
 
 def main() -> None:
@@ -23,6 +24,10 @@ def main() -> None:
     assert args.postgres_container.startswith("karen-beta-postgres-")
     assert args.db_name == "karen_beta_smoke"
     base = args.api_url.rstrip("/")
+    target = urlparse(base)
+    assert target.scheme == "http" and target.hostname in {"127.0.0.1", "localhost"}
+    assert not target.username and not target.password and not target.path
+    assert not target.query and not target.fragment and target.port is not None
 
     def http(path: str, payload=None, *, method="GET", expected=200):
         cmd = [
@@ -57,8 +62,8 @@ def main() -> None:
     def status(thread, run):
         return json.loads(http(f"/api/chat/ag-ui/runs/{thread}/{run}/status"))
 
-    def send(thread, text):
-        run, submission = uuid.uuid4().hex, uuid.uuid4().hex
+    def send(thread, text, *, run_id=None):
+        run, submission = run_id or uuid.uuid4().hex, uuid.uuid4().hex
         payload = {
             "threadId": thread, "runId": run,
             "messages": [{"id": submission, "role": "user", "content": text}],
@@ -144,6 +149,76 @@ def main() -> None:
     assert counts() == (baseline[0] + 1, baseline[1], baseline[2] + 1)
     print("Standalone task live proof: authenticated AG-UI proposal and confirmation, "
           "durable completion, exact journal readback, owner SQL receipt, no cron or execution, duplicate refused.")
+
+    # Fault injection belongs only to this disposable integration harness.
+    # Force lease expiry INSIDE the actual save transaction after the task
+    # INSERT and receipt INSERT have occurred. A nontransactional sequence
+    # proves the scoped fault was reached even when both writes roll back.
+    fault_thread = str(uuid.UUID(json.loads(http(
+        f"/api/conversations/ensure-session/{uuid.uuid4()}", method="POST",
+    ))["id"]))
+    fault_purpose = "Inspect registered tools " + uuid.uuid4().hex[:12]
+    _, fault_proposal, fault_events = send(
+        fault_thread, f"Create a standalone task to {fault_purpose} using agent researcher; acceptance criteria: {criteria}",
+    )
+    assert "Save this definition?" in fault_proposal
+    assert one_event(fault_events, proposal_name)["purpose"] == fault_purpose
+    stable_counts = counts()
+    assert stable_counts == (baseline[0] + 1, baseline[1], baseline[2] + 1)
+    fault_run = uuid.uuid4().hex
+    fixture = "standalone_fence_" + uuid.uuid4().hex
+    # Only generated UUIDs and the fixed ASCII purpose prefix enter DDL.
+    sql(f"""
+        CREATE SEQUENCE public.{fixture};
+        CREATE FUNCTION public.{fixture}() RETURNS trigger LANGUAGE plpgsql AS $proof$
+        DECLARE affected integer;
+        BEGIN
+            IF NEW.name = '{fault_purpose}'
+               AND NEW.created_by = '{owner}'::uuid AND NEW.tenant_id = '{tenant}'::uuid THEN
+                IF NOT EXISTS (
+                    SELECT 1 FROM public.automation_standalone_commitment_receipts
+                    WHERE task_id = NEW.task_id AND created_by = NEW.created_by
+                      AND tenant_id = NEW.tenant_id
+                ) THEN
+                    RAISE EXCEPTION 'standalone fault reached without original receipt';
+                END IF;
+                UPDATE public.runtime_chat_runs
+                SET lease_expires_at = clock_timestamp() - interval '1 second'
+                WHERE tenant_id = NEW.tenant_id AND user_id = NEW.created_by
+                  AND conversation_id = '{fault_thread}'::uuid
+                  AND transport_run_id = '{fault_run}' AND status = 'running'
+                  AND cancel_requested_at IS NULL AND lease_expires_at > clock_timestamp();
+                GET DIAGNOSTICS affected = ROW_COUNT;
+                IF affected <> 1 THEN
+                    RAISE EXCEPTION 'standalone fault requires exactly one live lease';
+                END IF;
+                PERFORM nextval('public.{fixture}'::regclass);
+            END IF;
+            RETURN NEW;
+        END;
+        $proof$;
+        CREATE TRIGGER {fixture} AFTER INSERT ON public.automation_tasks
+            FOR EACH ROW EXECUTE FUNCTION public.{fixture}();
+    """)
+    try:
+        _, denied, denied_events = send(fault_thread, "Confirm", run_id=fault_run)
+        assert "The task save could not be verified." in denied
+        assert not any(event.get("name") == save_name for event in denied_events)
+        assert sql(f"SELECT last_value::text || ':' || is_called::text FROM public.{fixture}") == "1:true", (
+            "Fault never reached the transaction after both inserts"
+        )
+        assert counts() == stable_counts, "Expired-lease save left a task, receipt or cron"
+        assert sql(f"SELECT count(*) FROM public.automation_tasks WHERE {scope} AND name='{fault_purpose}'") == "0"
+        denied_history = json.loads(http(f"/api/chat/ag-ui/threads/{fault_thread}/history"))["replayEvents"]
+        assert not any(event.get("name") == save_name for event in denied_history)
+    finally:
+        sql(f"""
+            DROP TRIGGER {fixture} ON public.automation_tasks;
+            DROP FUNCTION public.{fixture}();
+            DROP SEQUENCE public.{fixture};
+        """)
+    print("Standalone task adversarial proof: injected lease expiry after both inserts, "
+          "actual final guard denial, no task/commitment/cron residue and no saved event.")
 
 
 if __name__ == "__main__":
