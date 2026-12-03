@@ -1004,3 +1004,28 @@ def test_premise_assessment_fixed_instruction_footprint(premises, cap):
         "No confidence, authority, or truth claims",
     ):
         assert obligation in system
+
+
+@pytest.mark.parametrize("premises,candidate", [
+    (("X is B?",), "X is B."),
+    (("All A are B? X is A.",), "X is B."),
+    (("X is B.",), "X is B?"),
+])
+@pytest.mark.parametrize("provider_label", ["insufficient_evidence", None])
+def test_interrogative_source_cannot_override_or_create_provider_judgment(
+    premises, candidate, provider_label,
+):
+    from ai_karen_engine.core.runtime.chat_runtime import _resolve_premise_judgment
+    from ai_karen_engine.services.response.response_contracts import (
+        PremiseAssessmentInput, PremiseAssessmentProposal,
+    )
+
+    binding = PremiseAssessmentInput(candidate, premises)
+    proposal = (
+        PremiseAssessmentProposal(
+            input_sha256=binding.input_sha256, label=provider_label, evidence_refs=(),
+        ) if provider_label is not None else None
+    )
+    resolved, authority = _resolve_premise_judgment(binding, proposal)
+    assert resolved is proposal
+    assert authority == "provider"

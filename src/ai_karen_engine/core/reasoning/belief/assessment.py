@@ -525,11 +525,16 @@ class BeliefEngine:
         Returns ``None`` if any non-empty sentence falls outside unambiguous
         categorical form (e.g. general natural-language prose).
         """
-        raw = str(text or "").strip()
+        # A question is not an asserted premise or a candidate proposition.
+        # Reject the entire input rather than erase interrogative punctuation
+        # and derive a conclusion from the resulting fabricated assertion.
+        if type(text) is not str or "?" in text:
+            return None
+        raw = text.strip()
         if not raw:
             return None
         sentences = [
-            s.strip() for s in re.split(r"[.!?;]+", raw) if s.strip()
+            s.strip() for s in re.split(r"[.!;]+", raw) if s.strip()
         ]
         if not sentences:
             return None

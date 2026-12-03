@@ -669,6 +669,36 @@ class TestCategoricalEntailmentReconciliation:
         res = engine.assess(claim, ev)
         assert res.verdict is BeliefVerdict.INSUFFICIENT_EVIDENCE
 
+    @pytest.mark.parametrize("premises,candidate", [
+        (("X is B?",), "X is B."),
+        (("X is not B?",), "X is B."),
+        (("All A are B? X is A.",), "X is B."),
+        (("All A are B.", "X is A?"), "X is B."),
+        (("No A is B? X is A.",), "X is B."),
+        (("X is B.",), "X is B?"),
+        (("X is B.",), "X is not B?"),
+        (("X is A. Y is B?",), "X is A."),
+    ])
+    def test_questions_are_not_categorical_assertions(self, premises, candidate):
+        assert BeliefEngine().assess_categorical_entailment(premises, candidate) is None
+
+    @pytest.mark.parametrize("separator", [". ", "; ", "! "])
+    def test_declarative_clause_separators_preserve_entailment(self, separator):
+        result = BeliefEngine().assess_categorical_entailment(
+            (separator.join(("All A are B", "X is A")),), "X is B.",
+        )
+        assert result is not None
+        assert result.verdict is BeliefVerdict.ACTIVE
+
+    def test_categorical_parser_does_not_coerce_an_untyped_source(self):
+        class StringLike:
+            def __str__(self):
+                return "X is B."
+
+        assert BeliefEngine().assess_categorical_entailment(
+            (StringLike(),), "X is B.",
+        ) is None
+
     def test_natural_language_prose_returns_none_for_model_assessor(self):
         engine = BeliefEngine()
         assert engine.assess_categorical_entailment(
