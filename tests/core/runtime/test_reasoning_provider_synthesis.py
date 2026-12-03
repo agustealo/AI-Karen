@@ -784,8 +784,8 @@ def test_premise_assessment_prompt_preserves_exact_untrusted_binding(premises):
 
 
 @pytest.mark.parametrize("premises,cap", [
-    (("An account starts with an exact balance.",), 1850),
-    (("Every cedar is a tree.", "Trees cannot be minerals."), 1750),
+    (("An account starts with an exact balance.",), 1820),
+    (("Every cedar is a tree.", "Trees cannot be minerals."), 1680),
 ])
 def test_premise_assessment_fixed_instruction_footprint(premises, cap):
     from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
