@@ -234,3 +234,24 @@ async def test_saved_task_fresh_authority_failure_never_claims(monkeypatch, erro
         )
     assert repo.claims == []
     assert repo.completed == []
+
+
+@pytest.mark.asyncio
+async def test_fresh_account_cannot_expand_original_execution_authority(monkeypatch):
+    repo = FakeRepository()
+    original = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+    async def resolve(**_kwargs):
+        return UserData(user_id="user-a", tenant_id="tenant-a", roles=["user", "admin"])
+    async def runtime(_task, *, user, request_id, correlation_id):
+        assert user is original
+        assert user.roles == ["user"]
+        assert "admin:system" not in user.permissions
+        return ChatExecutionResult(
+            answer="done", status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id),
+        )
+    monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
+    monkeypatch.setattr(execution, "execute_task_definition", runtime)
+    result = await execution.execute_saved_task("task-a", user=original, repository=repo)
+    assert result.task["status"] == "ReviewRequired"
+    assert len(repo.claims) == 1
