@@ -1473,3 +1473,102 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
         if task_table_created:
             await connection.execute("DROP TABLE IF EXISTS public.automation_tasks")
         await connection.close()
+
+
+async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fence():
+    """Use actual migration 82; no inferred ownership of an old partial chain."""
+    import asyncpg
+
+    connection = await asyncpg.connect(os.environ["DATABASE_URL"])
+    repo = SqlAutomationRepository()
+    tenant, owner, other = (uuid.uuid4() for _ in range(3))
+    job_id = f"job-proof-{uuid.uuid4().hex}"
+    created = False
+    try:
+        if await connection.fetchval("SELECT to_regclass('public.automation_jobs') IS NOT NULL"):
+            pytest.skip("Refusing destructive DDL on existing job schema")
+        await connection.execute("""
+            CREATE TABLE public.automation_jobs (
+                job_id text PRIMARY KEY, tenant_id uuid NOT NULL, created_by uuid NOT NULL,
+                name text NOT NULL, description text NOT NULL,
+                tasks jsonb NOT NULL DEFAULT '[]', trigger text NOT NULL DEFAULT 'Manual Run',
+                status varchar(32) NOT NULL DEFAULT 'Pending',
+                last_results jsonb NOT NULL DEFAULT '[]', last_run_at timestamptz,
+                last_error text, created_at timestamptz NOT NULL DEFAULT now(),
+                updated_at timestamptz NOT NULL DEFAULT now(),
+                CHECK (status IN ('Pending', 'Running', 'Success', 'Failed'))
+            )
+        """)
+        created = True
+        migration = Path(__file__).resolve().parents[2] / "supabase/migrations/20261203020000_82_automation_job_fenced_claims.sql"
+        await connection.execute(migration.read_text(encoding="utf-8"))
+        await connection.execute("""
+            INSERT INTO public.automation_jobs (job_id, tenant_id, created_by, name, description)
+            VALUES ($1, $2, $3, 'Proof job', 'Proof')
+        """, job_id, tenant, owner)
+
+        async def denied(session):
+            assert session.in_transaction()
+            raise PermissionError("revoked")
+
+        async def claim(token, *, authorizer=_fixture_authorize_claim, actor=owner):
+            return await repo.mark_job_running(
+                job_id, str(tenant), created_by=str(actor), claim_token=token,
+                lease_seconds=60, authorize_claim=authorizer,
+            )
+
+        async def finish(token, status="Success", authorizer=_fixture_authorize_claim):
+            return await repo.complete_job(
+                job_id, str(tenant), created_by=str(owner), claim_token=token,
+                status=status, results=[{"status": status}], last_error=None,
+                authorize_success=authorizer,
+            )
+
+        with pytest.raises(PermissionError):
+            await claim(str(uuid.uuid4()), authorizer=denied)
+        assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Pending"
+        assert await claim(str(uuid.uuid4()), actor=other) is None
+        tokens = [str(uuid.uuid4()), str(uuid.uuid4())]
+        accepted = await asyncio.gather(*(claim(token) for token in tokens))
+        assert sum(item is not None for item in accepted) == 1
+        winner, loser = (tokens if accepted[0] is not None else list(reversed(tokens)))
+        assert await repo.delete_job(job_id, str(tenant), created_by=str(owner)) is False
+        assert await finish(loser) is None
+        assert await repo.renew_job_claim(
+            job_id, str(tenant), created_by=str(owner), claim_token=loser,
+            lease_seconds=60, authorize_claim=_fixture_authorize_claim,
+        ) is False
+        with pytest.raises(PermissionError):
+            await finish(winner, authorizer=denied)
+        assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Running"
+        assert await finish(winner, status="Failed")
+        successor = str(uuid.uuid4())
+        assert await claim(successor)
+        assert await finish(winner) is None
+        assert await finish(successor)
+        assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Success"
+
+        expired = str(uuid.uuid4())
+        assert await claim(expired)
+        await connection.execute("""
+            UPDATE public.automation_jobs SET claim_expires_at=clock_timestamp()-interval '1 second'
+            WHERE job_id=$1
+        """, job_id)
+        assert await finish(expired) is None
+        assert await claim(str(uuid.uuid4())) is None
+        assert await repo.renew_job_claim(
+            job_id, str(tenant), created_by=str(owner), claim_token=expired,
+            lease_seconds=60, authorize_claim=_fixture_authorize_claim,
+        ) is False
+        await connection.execute("""
+            UPDATE public.automation_jobs SET claim_token=NULL, claim_expires_at=NULL
+            WHERE job_id=$1
+        """, job_id)
+        assert await claim(str(uuid.uuid4())) is None
+        assert await repo.delete_job(job_id, str(tenant), created_by=str(owner)) is False
+    finally:
+        try:
+            if created:
+                await connection.execute("DROP TABLE public.automation_jobs")
+        finally:
+            await connection.close()

@@ -220,6 +220,7 @@ class JobService:
             return await self._repository.complete_job(
                 job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
                 status=status, results=results, last_error=error,
+                authorize_success=authorize if status == "Success" else None,
             )
 
         try:
@@ -227,9 +228,10 @@ class JobService:
                 run_steps(), renew=renew, heartbeat_seconds=heartbeat_seconds,
                 lost_error=JobClaimLost, lost_message="Job execution lost its durable ownership",
             )
-            # Revalidate account/session authority before success publication.
-            if not await renew():
-                raise JobClaimLost("Job execution lost its durable ownership")
+            # Authorization and the live claim fence share the final transaction.
+            completed = await finish("Success", None)
+            if completed is None:
+                raise JobClaimLost("Job completion lost its durable ownership")
         except asyncio.CancelledError:
             try:
                 await finish("Failed", "Job execution cancelled")
@@ -245,9 +247,6 @@ class JobService:
                 raise JobClaimLost("Job failed after ownership was lost") from exc
             raise
 
-        completed = await finish("Success", None)
-        if completed is None:
-            raise JobClaimLost("Job completion lost its durable ownership")
         return {
             "message": "Job runtime steps completed",
             "job_id": job_id,

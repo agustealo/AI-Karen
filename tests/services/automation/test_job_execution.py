@@ -1,0 +1,144 @@
+"""Job runtime ownership uses the canonical task execution authority."""
+from __future__ import annotations
+
+import asyncio
+import uuid
+
+import pytest
+
+from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.core.runtime.chat_runtime_contract import (
+    ChatExecutionContext, ChatExecutionResult, ChatExecutionStatus, ChatRuntimeMetadata,
+)
+from ai_karen_engine.services import job_service
+from ai_karen_engine.services.automation import execution
+
+
+class Repository:
+    def __init__(self):
+        self.claim = None
+        self.finished = []
+        self.renewals = 0
+        self.steps = [{"name": "First", "agent": "assistant"},
+                      {"name": "Second", "agent": "assistant"}]
+        self.lose = False
+
+    async def get_job(self, job_id, tenant_id, *, created_by):
+        return {"id": job_id}
+
+    async def mark_job_running(self, job_id, tenant_id, *, created_by, claim_token,
+                               lease_seconds, authorize_claim):
+        await authorize_claim(self)
+        if self.claim is not None:
+            return None
+        self.claim = claim_token
+        return {"id": job_id, "tasks": self.steps}
+
+    async def renew_job_claim(self, job_id, tenant_id, *, created_by, claim_token,
+                              lease_seconds, authorize_claim):
+        await authorize_claim(self)
+        self.renewals += 1
+        return self.claim == claim_token and not self.lose
+
+    async def complete_job(self, job_id, tenant_id, *, created_by, claim_token,
+                           status, results, last_error, authorize_success):
+        if status == "Success":
+            assert authorize_success is not None
+            await authorize_success(self)
+        if self.claim != claim_token or self.lose:
+            return None
+        self.finished.append((status, list(results), last_error))
+        self.claim = None
+        return {"id": job_id, "status": status}
+
+
+@pytest.fixture
+def job(monkeypatch):
+    repo = Repository()
+    monkeypatch.setattr(job_service.JobService, "_assert_legacy_cutover", staticmethod(lambda: None))
+    service = job_service.JobService(repository=repo)
+    user = UserData(user_id=str(uuid.uuid4()), tenant_id=str(uuid.uuid4()), roles=["user"])
+    return service, repo, user
+
+
+@pytest.mark.asyncio
+async def test_manual_job_requires_witness(job, monkeypatch):
+    service, repo, user = job
+    async def forbidden(*args, **kwargs):
+        pytest.fail("sessionless job reached runtime")
+    monkeypatch.setattr(job_service, "execute_task_definition", forbidden)
+    with pytest.raises(execution.AutomationTaskExecutionForbidden):
+        await service.execute_job("job-a", user)
+    assert repo.claim is None and repo.finished == []
+
+
+@pytest.mark.asyncio
+async def test_job_rechecks_same_session_and_excludes_parallel_admission(job, monkeypatch):
+    service, repo, user = job
+    contexts = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    steps = []
+
+    async def authorize(context, *, db_session):
+        assert db_session is repo
+        assert context.authenticated_user is user
+        contexts.append(context)
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        steps.append(task["id"])
+        if len(steps) == 1:
+            entered.set()
+            await release.wait()
+        return ChatExecutionResult(answer="done", status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id))
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    first = asyncio.create_task(service.execute_job("job-a", user))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        with pytest.raises(job_service.JobBusyError):
+            await service.execute_job("job-a", user)
+    finally:
+        release.set()
+        result = await first
+    assert result["status"] == "Success" and result["independently_verified"] is False
+    assert steps == ["job-a:step:0", "job-a:step:1"]
+    assert repo.renewals == 2
+    assert len(repo.finished) == 1
+    assert contexts[0] is contexts[1] is contexts[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["degraded", "revoked", "lost"])
+async def test_job_stops_after_degradation_revocation_or_claim_loss(job, monkeypatch, failure):
+    service, repo, user = job
+    steps = []
+
+    async def authorize(context, *, db_session):
+        if failure == "revoked" and steps:
+            raise PermissionError("revoked")
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        steps.append(task["id"])
+        if failure == "lost":
+            repo.lose = True
+        return ChatExecutionResult(
+            answer="done", status=ChatExecutionStatus.DEGRADED if failure == "degraded" else ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id),
+        )
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    expected = {"degraded": job_service.JobExecutionError,
+                "revoked": execution.AutomationTaskExecutionForbidden,
+                "lost": job_service.JobClaimLost}[failure]
+    with pytest.raises(expected):
+        await service.execute_job("job-a", user)
+    assert steps == ["job-a:step:0"]
+    if failure == "lost":
+        assert repo.finished == []
+    else:
+        assert repo.finished[0][0] == "Failed"
+        assert len(repo.finished[0][1]) == 1

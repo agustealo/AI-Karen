@@ -993,12 +993,18 @@ class SqlAutomationRepository:
         self, job_id: str, tenant_id: str, *, created_by: str,
         claim_token: str, status: str,
         results: List[Dict[str, Any]], last_error: Optional[str],
+        authorize_success: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Only the live claim may publish the observed job outcome."""
         if status not in {"Success", "Failed"}:
             raise ValueError("Invalid terminal job execution status")
+        if status == "Success" and not callable(authorize_success):
+            raise PermissionError("job_success_authorization_required")
         token = str(uuid.UUID(claim_token))
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            if status == "Success":
+                assert authorize_success is not None
+                await authorize_success(session)
             result = await session.execute(text("""
                 UPDATE public.automation_jobs
                 SET status = :status, last_results = CAST(:results AS jsonb),

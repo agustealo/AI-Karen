@@ -128,7 +128,7 @@ async def delete_job(
 ):
     try:
         if not await job_service.delete_job(job_id, user_context=user):
-            raise HTTPException(status_code=404, detail="Job not found")
+            raise HTTPException(status_code=404, detail="Job not found or unavailable for deletion")
         return {"message": f"Job {job_id} deleted successfully"}
     except LegacyAutomationMigrationRequired as exc:
         raise _migration_required(exc) from exc

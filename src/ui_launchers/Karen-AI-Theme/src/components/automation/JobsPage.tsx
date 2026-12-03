@@ -3,6 +3,7 @@
 
 import React, { useCallback } from "react";
 import useAuth from "@/lib/useAuth";
+import { captureApiPrincipalScope, isCurrentApiPrincipalScope } from "@/lib/api";
 import { AutomationListNotice } from "@/components/automation/AutomationListNotice";
 import { AutomationWorkflowHeader } from "@/components/automation/AutomationWorkflowHeader";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
@@ -58,6 +59,10 @@ export default function SequencesPage() {
     ? JSON.stringify([user.tenant_id, user.user_id]) : "";
   const principalRef = React.useRef(principal);
   principalRef.current = principal;
+  const executionRequests = React.useRef(new Set<string>());
+  const [pendingRuns, setPendingRuns] = React.useState<ReadonlySet<string>>(new Set());
+  const [runNotice, setRunNotice] = React.useState<{ principal: string; revision: number; message: string } | null>(null);
+  const runKey = (id: string) => JSON.stringify([principal, id]);
   const jobsRevision = React.useRef(0);
   const tasksRevision = React.useRef(0);
   const [jobsOwner, setJobsOwner] = React.useState<string | null>(null);
@@ -197,17 +202,30 @@ export default function SequencesPage() {
       setErrorMsg("Sign in to manage jobs.");
       return;
     }
+    if (!user?.tenant_id || !user.user_id || jobs.find(job => job.id === id)?.status === "Running") return;
     const actionPrincipal = principal;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    const current = () => principalRef.current === actionPrincipal && isCurrentApiPrincipalScope(scope);
+    const key = runKey(id);
+    if (executionRequests.current.has(key)) return;
+    executionRequests.current.add(key);
+    setPendingRuns(new Set(executionRequests.current));
+    setRunNotice(null);
     try {
       const { apiClient } = await import('@/lib/api');
-      if (principalRef.current !== actionPrincipal) return;
-      await apiClient.post(`/api/automation/jobs/${id}/execute`, {});
-      if (principalRef.current !== actionPrincipal) return;
-      alert("Job execution started.");
-      fetchJobs();
-    } catch (err: unknown) {
-      if (principalRef.current !== actionPrincipal) return;
-      alert("Failed to execute job: " + (err as Error).message);
+      if (!current()) return;
+      await apiClient.post(`/api/automation/jobs/${encodeURIComponent(id)}/execute`, {}, {}, scope);
+      if (!current()) return;
+      await fetchJobs();
+    } catch {
+      if (!current()) return;
+      setRunNotice({ principal: actionPrincipal, revision: scope.revision,
+        message: "Job execution outcome is unverified. Check the saved job status before requesting another execution." });
+      await fetchJobs();
+    } finally {
+      executionRequests.current.delete(key);
+      setPendingRuns(new Set(executionRequests.current));
     }
   };
 
@@ -297,10 +315,14 @@ export default function SequencesPage() {
                       <CardDescription className="text-xs">{job.description}</CardDescription>
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
-                        <Button variant="ghost" size="icon" onClick={() => handleExecuteJob(job.id)}>
+                        <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
+                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running"}
+                          onClick={() => handleExecuteJob(job.id)}>
                           <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
-                        <Button variant="ghost" size="icon" onClick={() => handleDeleteJob(job.id)}>
+                        <Button variant="ghost" size="icon" aria-label={`Delete job ${job.name}`}
+                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running"}
+                          onClick={() => handleDeleteJob(job.id)}>
                           <Trash2 className="h-4 w-4 text-muted-foreground hover:text-destructive" />
                         </Button>
                     </div>
@@ -457,7 +479,11 @@ export default function SequencesPage() {
           <Info className="h-4 w-4" />
           <AlertTitle>System Integrity</AlertTitle>
           <AlertDescription>
-            This dashboard is synchronized with the AI Karen backend. Job sequences are executed through the live LangGraph runtime and persist across restarts.
+            Job definitions and recorded outcomes are stored by the backend. Execution uses Karen's canonical runtime. An interrupted job may require reconciliation; restart does not establish that its steps completed.
+            {runNotice?.principal === principal && user?.tenant_id && user.user_id &&
+              isCurrentApiPrincipalScope({ tenant_id: user.tenant_id, user_id: user.user_id, revision: runNotice.revision }) && (
+                <span role="alert" className="block mt-2">{runNotice.message}</span>
+            )}
           </AlertDescription>
         </Alert>
       </div>
