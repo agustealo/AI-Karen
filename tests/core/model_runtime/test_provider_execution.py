@@ -308,17 +308,22 @@ async def test_cancelled_json_transport_closes_response(monkeypatch, structured,
             await asyncio.wait_for(task, timeout=2)
     assert closed.is_set()
     messages = [r.getMessage() for r in caplog.records if r.name == provider_execution.__name__]
-    assert len(messages) == 1
+    assert len(messages) == 2
     assert messages[0].startswith(
         "provider_json_transport_interrupted outcome=cancelled phase=reading_response_body "
+    )
+    assert messages[1] == (
+        "provider_json_interrupted_workload messages=0 content_chars=0 "
+        f"max_output_tokens=8 structured={'yes' if structured else 'no'}"
     )
     assert "wire_elapsed_ms=unobserved" not in messages[0]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("logger_failure", [False, True])
+@pytest.mark.parametrize("valid_workload", [False, True])
 async def test_cancelled_json_transport_before_headers_is_neutral_and_redacted(
-    monkeypatch, caplog, logger_failure,
+    monkeypatch, caplog, logger_failure, valid_workload,
 ):
     from ai_karen_engine.core.model_runtime import provider_execution
 
@@ -338,7 +343,8 @@ async def test_cancelled_json_transport_before_headers_is_neutral_and_redacted(
     endpoint = _endpoint("ollama-local")
     task = asyncio.create_task(provider_execution._post_chat_completions(
         endpoint, provider_execution._resolve_base_url(endpoint),
-        {"messages": [{"role": "user", "content": "private-prompt-marker"}]},
+        {"messages": [{"role": "user", "content": "private-prompt-marker"}],
+         "max_tokens": 512 if valid_workload else True},
         personal_key="private-key-marker",
     ))
     try:
@@ -351,10 +357,15 @@ async def test_cancelled_json_transport_before_headers_is_neutral_and_redacted(
     if logger_failure:
         assert not messages
     else:
-        assert len(messages) == 1
+        assert len(messages) == (2 if valid_workload else 1)
         assert messages[0].startswith(
             "provider_json_transport_interrupted outcome=cancelled phase=awaiting_response_headers "
         )
+        if valid_workload:
+            assert messages[1] == (
+                "provider_json_interrupted_workload messages=1 "
+                "content_chars=21 max_output_tokens=512 structured=no"
+            )
         assert "wire_elapsed_ms=unobserved" not in messages[0]
         assert "private-prompt-marker" not in messages[0]
         assert "private-key-marker" not in messages[0]
@@ -409,9 +420,13 @@ async def test_async_json_transport_has_total_wire_deadline(monkeypatch, caplog)
         )
     assert closed.is_set()
     messages = [r.getMessage() for r in caplog.records if r.name == provider_execution.__name__]
-    assert len(messages) == 1
+    assert len(messages) == 2
     assert messages[0].startswith(
         "provider_json_transport_interrupted outcome=provider_timeout phase=reading_response_body "
+    )
+    assert messages[1] == (
+        "provider_json_interrupted_workload messages=0 content_chars=0 "
+        "max_output_tokens=8 structured=no"
     )
 
 

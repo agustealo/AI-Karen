@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# CI-only orchestration. Inference and manifest observation reuse the existing
+# native latency probe; no production daemon, registry or execution path changes.
+set -euo pipefail
+if [[ "${KAREN_CI_OLLAMA_SCHEDULING_PROOF:-}" != enabled ||
+      "${GITHUB_ACTIONS:-}" != true ||
+      "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
+  echo "isolated scheduling diagnostic not authorized" >&2
+  exit 1
+fi
+[[ "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ && "${GITHUB_RUN_ATTEMPT:-}" =~ ^[0-9]+$ ]]
+[[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
+[[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+[[ "${OLLAMA_CI_IMAGE:-}" =~ ^ollama/ollama@sha256:[0-9a-f]{64}$ ]]
+[[ -n "${OLLAMA_CI_MODEL:-}" ]]
+export PYTHONPATH=src
+mode="${1:-scheduling}"
+[[ "$#" -le 1 && ( "$mode" == scheduling || "$mode" == structured-cost || "$mode" == combined ) ]]
+volume="karen-native-scheduling-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+trial_id=""
+volume_created=false
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if [[ -n "$trial_id" ]]; then
+    docker rm -f "$trial_id" >/dev/null || status=1
+  fi
+  if [[ "$volume_created" == true ]]; then
+    docker volume rm "$volume" >/dev/null || status=1
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if docker volume inspect "$volume" >/dev/null 2>&1; then
+  echo "diagnostic volume already exists" >&2
+  exit 1
+fi
+docker volume create "$volume" >/dev/null
+volume_created=true
+timeout 300s docker pull "$OLLAMA_CI_IMAGE" >/dev/null
+image_id="$(docker image inspect --format '{{.Id}}' "$OLLAMA_CI_IMAGE")"
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+# Host-wide boundary samples, not peak usage or proof of per-request contention.
+snapshot_host() {
+  python - "$1" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+
+report = {"scope": "host_boundary_snapshot_not_per_request_attribution",
+          "logical_cpus": os.cpu_count()}
+for line in Path("/proc/meminfo").read_text().splitlines():
+    if line.startswith(("MemTotal:", "MemAvailable:")):
+        key, value = line.split(":", 1)
+        report[key + "_kib"] = int(value.split()[0])
+for resource in ("cpu", "memory"):
+    path = Path("/proc/pressure") / resource
+    if path.is_file():
+        report[resource + "_pressure_total_us"] = {
+            fields[0]: int(fields[-1].split("=")[1])
+            for line in path.read_text().splitlines()
+            if (fields := line.split())[0] in {"some", "full"}
+            and fields[-1].startswith("total=")
+        }
+Path(sys.argv[1]).write_text(json.dumps(report, sort_keys=True) + "\n")
+PY
+}
+
+capture_manifest() {
+  python - <<'PY'
+import asyncio
+import os
+import httpx
+from scripts.ci.ollama_live_cancellation_probe import _latency_manifest
+
+async def main():
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:11434", timeout=httpx.Timeout(10),
+        trust_env=False, follow_redirects=False,
+    ) as client:
+        async with asyncio.timeout(10):
+            return await _latency_manifest(client, os.environ["OLLAMA_CI_MODEL"])
+
+print(asyncio.run(main()))
+PY
+}
+
+# One pinned image and verified installed model inventory for the invocation.
+# Fresh daemons still isolate every arm, including across phase boundaries.
+expected_manifest=""
+run_phase() {
+  local mode="$1"
+  local out=build/ollama-native-scheduling
+  local ordinal=0 slots arm cost_arm ready attempt actual_parallel
+  local -a cost_args=()
+  if [[ "$mode" == structured-cost ]]; then
+    out="$out/structured-cost"
+  fi
+  mkdir -p "$out"
+  echo "Native diagnostic phase: $mode"
+# Hash only synthetic source-owned workloads. Never collect model outputs or
+# consumer prompt content. Same exact checkout and fixture across all arms.
+python - "$out/experiment.json" "$image_id" "$mode" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+from scripts.ci import ollama_live_cancellation_probe as probe
+
+messages, schema = probe._structured_latency_request()
+workloads = {
+    "small": probe._LATENCY_PROMPT,
+    "representative": probe._representative_latency_messages(),
+    "structured": {"messages": messages, "schema": schema},
+    "deadline_seconds": probe._LATENCY_SECONDS,
+    "max_output_tokens": probe._LATENCY_OUTPUT_TOKENS,
+}
+report = {
+    "scope": "same_host_native_scheduling_diagnostic_not_runtime_acceptance",
+    "checkout_sha": os.environ["GITHUB_SHA"],
+    "model": os.environ["OLLAMA_CI_MODEL"],
+    "image_pin": os.environ["OLLAMA_CI_IMAGE"],
+    "image_id": sys.argv[2],
+    "parallel_order": [2, 2, 2, 2] if sys.argv[3] == "structured-cost" else [1, 2, 2, 1],
+    "experiment_mode": sys.argv[3],
+    "schema_order": (["schema", "unconstrained", "unconstrained", "schema"]
+                     if sys.argv[3] == "structured-cost" else None),
+    "workload_sha256": hashlib.sha256(json.dumps(
+        workloads, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest(),
+    "deadline_seconds": probe._LATENCY_SECONDS,
+    "max_output_tokens": probe._LATENCY_OUTPUT_TOKENS,
+    "queue_duration_proven": False,
+    "executed_model_revision_proven": False,
+}
+Path(sys.argv[1]).write_text(json.dumps(report, sort_keys=True) + "\n")
+PY
+
+# ABBA order partially controls order effects. Each arm has a new daemon,
+# the same installed model volume and no concurrent sibling daemon.
+for slots in 1 2 2 1; do
+  ordinal=$((ordinal + 1))
+  cost_args=()
+  if [[ "$mode" == structured-cost ]]; then
+    cost_arm=schema
+    [[ "$slots" == 1 ]] || cost_arm=unconstrained
+    slots=2
+    cost_args=(--structured-cost-mode "$cost_arm")
+    arm="$out/trial-$ordinal-$cost_arm"
+  else
+    arm="$out/trial-$ordinal-parallel-$slots"
+  fi
+  mkdir -p "$arm"
+  trial_id="$(docker create --name "$volume-$mode-trial-$ordinal" \
+    --pull never -e "OLLAMA_NUM_PARALLEL=$slots" \
+    -v "$volume:/root/.ollama" \
+    -p 127.0.0.1:11434:11434 "$image_id")"
+  [[ "$trial_id" =~ ^[0-9a-f]{64}$ ]]
+  [[ "$(docker inspect --format '{{.Image}}' "$trial_id")" == "$image_id" ]]
+  actual_parallel="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' \
+    "$trial_id" | grep '^OLLAMA_NUM_PARALLEL=')"
+  [[ "$actual_parallel" == "OLLAMA_NUM_PARALLEL=$slots" ]]
+  docker start "$trial_id" >/dev/null
+  ready=false
+  for attempt in $(seq 1 30); do
+    if curl --fail --silent --max-time 3 --max-filesize 4194304 \
+      http://127.0.0.1:11434/api/tags >/dev/null; then
+      ready=true
+      break
+    fi
+    sleep 1
+  done
+  [[ "$ready" == true ]]
+  if [[ -z "$expected_manifest" ]]; then
+    timeout 300s docker exec "$trial_id" ollama pull "$OLLAMA_CI_MODEL" >/dev/null
+    expected_manifest="$(capture_manifest)"
+    [[ "$expected_manifest" =~ ^[0-9a-f]{64}$ ]]
+  fi
+  [[ "$(capture_manifest)" == "$expected_manifest" ]]
+  python - "$arm/identity.json" "$ordinal" "$slots" "$trial_id" "$image_id" "$expected_manifest" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+path, ordinal, slots, container, image, manifest = sys.argv[1:]
+Path(path).write_text(json.dumps({
+    "trial": int(ordinal), "configured_parallel_slots": int(slots),
+    "container_id": container, "image_id": image, "manifest_sha256": manifest,
+    "native_parallel_execution_proven": False,
+}, sort_keys=True) + "\n")
+PY
+  snapshot_host "$arm/host-before.json"
+  KAREN_CI_OLLAMA_LATENCY_PROOF=enabled \
+    python scripts/ci/ollama_live_cancellation_probe.py \
+      --diagnose-latency --base-url http://127.0.0.1:11434/v1 \
+      --model "$OLLAMA_CI_MODEL" --timeout-seconds 30 \
+      --expected-manifest "$expected_manifest" --report "$arm/latency.json" "${cost_args[@]}"
+  snapshot_host "$arm/host-after.json"
+  python - "$arm/latency.json" "$expected_manifest" "${cost_args[@]}" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+
+report = json.loads(Path(sys.argv[1]).read_text())
+assert report["scope"] == "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance"
+assert report["model"] == os.environ["OLLAMA_CI_MODEL"]
+assert report["manifest_sha256"] == sys.argv[2]
+assert report["revision_consistent"] is True
+assert report["deadline_seconds"] == 30
+assert report["max_output_tokens"] == 512
+if len(sys.argv) > 3:
+    assert sys.argv[3] == "--structured-cost-mode"
+    assert report["structured_cost_mode"] == sys.argv[4]
+    assert report["representative_resident"]["status"] == "not_run"
+    observation = report["structured_resident"]
+    if observation["status"] != "not_run":
+        assert observation["schema_requested"] == (sys.argv[4] == "schema")
+# Deadline-exceeded / not-run arms are diagnostic outcomes, not a pass.
+PY
+  [[ "$(capture_manifest)" == "$expected_manifest" ]]
+  # Always retire the disposable daemon before dispatching another arm.
+  # A failed removal aborts; never overlap or reuse an uncertain daemon.
+  docker rm -f "$trial_id" >/dev/null
+  trial_id=""
+done
+}
+
+if [[ "$mode" == combined ]]; then
+  run_phase scheduling
+  run_phase structured-cost
+else
+  run_phase "$mode"
+fi

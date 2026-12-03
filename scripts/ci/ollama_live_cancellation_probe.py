@@ -24,9 +24,15 @@ import argparse
 import asyncio
 import json
 import math
+import os
+import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
 from urllib.parse import urlsplit
 
 import httpx
@@ -219,6 +225,405 @@ async def _unload(
     return await _wait_for_unload(client, model, timeout=wait_seconds)
 
 
+# Isolated CI diagnostic only. The original Settings -> ChatRuntime smoke
+# outcome is never replaced by this independent synthetic comparison.
+_LATENCY_SECONDS = 30
+_LATENCY_OUTPUT_TOKENS = 512
+_LATENCY_PROMPT = "In one sentence, explain what a lighthouse does for ships at night."
+
+
+def _latency_metrics(
+    payload: dict, model: str, *, content_observed: bool = False,
+) -> dict:
+    message = payload.get("message")
+    if not (
+        payload.get("model") == model and payload.get("done") is True
+        and payload.get("done_reason") in ("stop", "length")
+        and isinstance(message, dict) and message.get("role") == "assistant"
+        and isinstance(message.get("content"), str)
+        and (content_observed or message["content"].strip())
+    ):
+        raise LiveInferenceProofError("native_latency_terminal_unverified")
+    keys = ("total_duration", "load_duration", "prompt_eval_duration",
+            "eval_duration", "prompt_eval_count", "eval_count")
+    if any(type(payload.get(key)) is not int or payload[key] < 0
+           or payload[key] > 10**15 for key in keys):
+        raise LiveInferenceProofError("native_latency_metrics_unverified")
+    if not 0 < payload["eval_count"] <= _LATENCY_OUTPUT_TOKENS:
+        raise LiveInferenceProofError("native_latency_metrics_unverified")
+    if any(payload[key] > payload["total_duration"]
+           for key in ("load_duration", "prompt_eval_duration", "eval_duration")):
+        raise LiveInferenceProofError("native_latency_metrics_unverified")
+    result = {key + "_ms": round(payload[key] / 1_000_000, 3)
+              for key in keys[:4]}
+    result.update(prompt_tokens=payload["prompt_eval_count"],
+                  generated_tokens=payload["eval_count"],
+                  finish_reason=payload["done_reason"])
+    for prefix, count, duration in (
+        ("prompt", "prompt_eval_count", "prompt_eval_duration"),
+        ("generation", "eval_count", "eval_duration"),
+    ):
+        result[prefix + "_tokens_per_second"] = (
+            round(payload[count] * 1_000_000_000 / payload[duration], 3)
+            if payload[duration] > 0 else None
+        )
+    return result
+
+
+def _representative_latency_messages() -> list[dict[str, str]]:
+    """Synthetic ordinary-chat shape; never capture a consumer prompt.
+
+    Reuse canonical assembly with an inert workflow envelope. This fixture
+    does not establish actual authenticated wire bytes or runtime acceptance.
+    """
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import PromptAssembler
+    from ai_karen_engine.core.runtime.prompt.prompt_contract import PromptAssemblyRequest
+
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+
+    decision = ExecutionDecision()
+    request = PromptAssemblyRequest(
+        workflow_context={
+            "workflow_id": decision.workflow_id,
+            "workflow_version": decision.workflow_version,
+            "requires_human_gate": decision.requires_human_gate,
+            "requires_resumability": decision.requires_resumability,
+        },
+        messages=[{"role": "user", "content": _LATENCY_PROMPT}],
+    )
+    result = PromptAssembler(registry=None).assemble_snapshot(request)
+    return [{"role": message["role"], "content": message["content"]}
+            for message in result.messages]
+
+
+def _structured_latency_binding() -> PremiseAssessmentInput:
+    """Source-owned synthetic assessment, separate from calibration inventory."""
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    return PremiseAssessmentInput(
+        "The container holds three sealed packets.",
+        ("The container initially holds four sealed packets. One is removed.",),
+    )
+
+
+def _structured_latency_request() -> tuple[list[dict[str, str]], dict]:
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+    binding = _structured_latency_binding()
+    return (
+        ResponsePromptBuilder.build_premise_assessment_messages(binding),
+        binding.to_response_schema(),
+    )
+
+
+def _structured_latency_footprint(schema: dict) -> dict:
+    """Static size of the single-premise fixture, not a new wire contract.
+
+    Derive the exact fixed values from the canonical schema. The unbound
+    projection omits mandatory integrity fields and is never admissible
+    provider output. Sizes are UTF-8 bytes, not tokenizer estimates.
+    """
+    properties = schema["properties"]
+    references = properties["evidence_refs"]
+    if references.get("minItems") != 1 or references.get("maxItems") != 1:
+        raise LiveInferenceProofError("native_latency_fixture_shape_unverified")
+    ref_properties = references["items"]["properties"]
+    ordinal = ref_properties["ordinal"]["const"]
+    input_digest = properties["input_sha256"]["const"]
+    premise_digest = ref_properties["content_sha256"]["const"]
+    version = properties["schema_version"]["const"]
+
+    def encoded_size(value: dict) -> int:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    full = {}
+    projected = {}
+    for label in properties["label"]["enum"]:
+        full[label] = encoded_size({
+            "schema_version": version, "input_sha256": input_digest,
+            "label": label, "evidence_refs": [
+                {"ordinal": ordinal, "content_sha256": premise_digest},
+            ],
+        })
+        projected[label] = encoded_size({"label": label, "evidence_ordinals": [ordinal]})
+    return {
+        "scope": "static_fixture_serialization_not_protocol_or_token_measurement",
+        "canonical_minified_utf8_bytes_by_label": full,
+        "unbound_projection_utf8_bytes_by_label": projected,
+        "digest_value_utf8_bytes": len(input_digest.encode("utf-8")) + len(premise_digest.encode("utf-8")),
+        "unbound_projection_admissible": False,
+    }
+
+
+async def _measure_native_latency(
+    client: httpx.AsyncClient, model: str,
+    *, messages: list[dict[str, str]] | None = None,
+) -> dict:
+    started = time.perf_counter()
+    try:
+        async with asyncio.timeout(_LATENCY_SECONDS):
+            raw = bytearray()
+            async with client.stream("POST", "/api/chat", json={
+                "model": model,
+                "messages": (
+                    [{"role": "user", "content": _LATENCY_PROMPT}]
+                    if messages is None else messages
+                ),
+                "stream": False,
+                "options": {"temperature": 0.0, "num_predict": _LATENCY_OUTPUT_TOKENS},
+            }) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    if len(raw) + len(chunk) > 1024 * 1024:
+                        raise LiveInferenceProofError("native_latency_response_too_large")
+                    raw.extend(chunk)
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise LiveInferenceProofError("native_latency_terminal_unverified")
+            metrics = _latency_metrics(payload, model)
+        outcome = {"status": "observed", **metrics}
+    except (TimeoutError, httpx.TimeoutException):
+        outcome = {"status": "deadline_exceeded"}
+    except Exception:
+        # Unknown provider content and exception messages stay private.
+        outcome = {"status": "unavailable"}
+    outcome["wall_ms"] = round((time.perf_counter() - started) * 1000, 3)
+    return outcome
+
+
+
+async def _measure_native_stream_latency(
+    client: httpx.AsyncClient, model: str, *, messages: list[dict[str, str]],
+    response_schema: dict | None = None,
+    assessment_binding: PremiseAssessmentInput | None = None,
+) -> dict:
+    """Observe a bounded native NDJSON prefix even if no terminal arrives.
+
+    Event arrival is client-observed, not daemon queue or tokenizer timing.
+    Keep only counts, elapsed times and verified terminal metrics in the report.
+    """
+    started = time.perf_counter()
+    progress = {
+        "first_content_ms": None, "first_thinking_ms": None,
+        "content_events": 0, "thinking_events": 0, "stream_events": 0,
+        "generated_content_chars": 0, "generated_content_utf8_bytes": 0,
+        "generated_thinking_chars": 0, "generated_thinking_utf8_bytes": 0,
+    }
+    terminal = None
+    content_observed = False
+    pending = bytearray()
+    received = 0
+    assessment_chunks: list[str] = []
+
+    def observe(raw: bytes) -> None:
+        nonlocal terminal, content_observed
+        if not raw.strip():
+            return
+        if terminal is not None or progress["stream_events"] >= 4096:
+            raise LiveInferenceProofError("native_latency_stream_unverified")
+        event = json.loads(raw)
+        if not isinstance(event, dict) or (
+            event.get("model") != model or type(event.get("done")) is not bool
+            or "error" in event
+        ):
+            raise LiveInferenceProofError("native_latency_stream_unverified")
+        message = event.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            raise LiveInferenceProofError("native_latency_stream_unverified")
+        content = message.get("content")
+        thinking = message.get("thinking", "")
+        if not isinstance(content, str) or not isinstance(thinking, str):
+            raise LiveInferenceProofError("native_latency_stream_unverified")
+        progress["stream_events"] += 1
+        elapsed = round((time.perf_counter() - started) * 1000, 3)
+        for field, value in (("content", content), ("thinking", thinking)):
+            if value:
+                encoded_size = len(value.encode("utf-8"))
+                progress["generated_" + field + "_chars"] += len(value)
+                progress["generated_" + field + "_utf8_bytes"] += encoded_size
+                progress[field + "_events"] += 1
+                if progress["first_" + field + "_ms"] is None:
+                    progress["first_" + field + "_ms"] = elapsed
+        content_observed = content_observed or bool(content.strip())
+        if assessment_binding is not None and content:
+            assessment_chunks.append(content)
+        if event["done"]:
+            terminal = _latency_metrics(event, model, content_observed=content_observed)
+
+    try:
+        async with asyncio.timeout(_LATENCY_SECONDS):
+            async with client.stream("POST", "/api/chat", json={
+                "model": model, "messages": messages, "stream": True,
+                **({"format": response_schema} if response_schema is not None else {}),
+                "options": {"temperature": 0.0, "num_predict": _LATENCY_OUTPUT_TOKENS},
+            }) as response:
+                response.raise_for_status()
+                # Do not specify a chunk size: buffering would hide first-event timing.
+                async for chunk in response.aiter_bytes():
+                    received += len(chunk)
+                    if received > 1024 * 1024:
+                        raise LiveInferenceProofError("native_latency_response_too_large")
+                    pending.extend(chunk)
+                    while (end := pending.find(b"\n")) >= 0:
+                        observe(bytes(pending[:end]))
+                        del pending[:end + 1]
+                if pending:
+                    observe(bytes(pending))
+            if terminal is None:
+                raise LiveInferenceProofError("native_latency_terminal_unverified")
+        outcome = {"status": "observed", **terminal}
+        if assessment_binding is not None:
+            from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+            # Both arms must meet the same strict wire contract. Raw text is
+            # bounded by the existing stream byte ceiling and never published.
+            valid = False
+            matches_fixture = False
+            if terminal["finish_reason"] == "stop":
+                inspection = ResponseValidator.inspect_premise_assessment(
+                    "".join(assessment_chunks), assessment_binding, require_wire_schema=True,
+                )
+                valid = inspection.proposal is not None
+                matches_fixture = valid and inspection.proposal.label == "supported"
+            outcome.update(schema_conformance_proven=valid,
+                           synthetic_expected_label_matched=matches_fixture)
+    except (TimeoutError, httpx.TimeoutException):
+        outcome = {"status": "deadline_exceeded"}
+    except Exception:
+        outcome = {"status": "unavailable"}
+    return {
+        **outcome, **progress, "transport_mode": "native_ndjson_stream",
+        "wall_ms": round((time.perf_counter() - started) * 1000, 3),
+    }
+
+
+async def _latency_manifest(client: httpx.AsyncClient, model: str) -> str:
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        parse_ollama_revision_inventory,
+    )
+    payload = await _native_json(client, "GET", "/api/tags")
+    rows = parse_ollama_revision_inventory(payload)
+    records = [row for row in payload["models"]
+               if row.get("name") == model or row.get("model") == model]
+    matches = [row for row in rows if row.model_id == model]
+    if not (len(records) == len(matches) == 1
+            and matches[0].manifest_sha256 is not None):
+        raise LiveInferenceProofError("native_latency_revision_unverified")
+    return matches[0].manifest_sha256
+
+
+async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
+                           report_path: Path, expected_manifest: str,
+                           structured_cost_mode: str | None = None) -> dict:
+    if (os.environ.get("KAREN_CI_OLLAMA_LATENCY_PROOF") != "enabled"
+            or timeout_seconds != _LATENCY_SECONDS
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)):
+        raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
+    if structured_cost_mode is not None and (
+        structured_cost_mode not in {"schema", "unconstrained"}
+        or os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") != "enabled"
+        or os.environ.get("GITHUB_ACTIONS") != "true"
+        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+    ):
+        raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
+    endpoint = _get_local_endpoint(base_url, model, timeout_seconds)
+    report = {
+        "scope": "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance",
+        "model": model, "deadline_seconds": _LATENCY_SECONDS,
+        "max_output_tokens": _LATENCY_OUTPUT_TOKENS,
+        "manifest_sha256": None, "revision_consistent": False,
+        "cold": {"status": "not_run"}, "resident": {"status": "not_run"},
+        "representative_resident": {"status": "not_run"},
+        "structured_resident": {"status": "not_run"},
+        "queue_duration_proven": False, "executed_model_revision_proven": False,
+    }
+    if structured_cost_mode is not None:
+        report["structured_cost_mode"] = structured_cost_mode
+    async with httpx.AsyncClient(
+        base_url=endpoint.base_url.removesuffix("/v1").rstrip("/"),
+        timeout=httpx.Timeout(_LATENCY_SECONDS), trust_env=False,
+        follow_redirects=False,
+    ) as native:
+        try:
+            async with asyncio.timeout(_LATENCY_SECONDS):
+                before = await _latency_manifest(native, model)
+                if before != expected_manifest:
+                    raise LiveInferenceProofError("native_latency_revision_unverified")
+                await _unload(native, model, wait_seconds=_LATENCY_SECONDS)
+                if (await _is_loaded(native, model))[0]:
+                    raise LiveInferenceProofError("native_latency_cold_unverified")
+            report["manifest_sha256"] = before
+            report["cold"] = await _measure_native_latency(native, model)
+            # A cancelled or invalid request is not known to have retired.
+            # Do not dispatch another trial after such a result.
+            if report["cold"]["status"] == "observed":
+                async with asyncio.timeout(_LATENCY_SECONDS):
+                    resident, _ = await _is_loaded(native, model)
+                    if await _latency_manifest(native, model) != before:
+                        raise LiveInferenceProofError("native_latency_revision_unverified")
+                    if resident:
+                        report["resident"] = {"status": "eligible"}
+                if report["resident"]["status"] == "eligible":
+                    report["resident"] = await _measure_native_latency(native, model)
+            # Compare the completed small resident request with a synthetic
+            # assembled-shape request. Never dispatch after an uncertain
+            # terminal, lost residency, or changed installed manifest.
+            if structured_cost_mode is None and report["resident"]["status"] == "observed":
+                async with asyncio.timeout(_LATENCY_SECONDS):
+                    resident, _ = await _is_loaded(native, model)
+                    if await _latency_manifest(native, model) != before:
+                        raise LiveInferenceProofError("native_latency_revision_unverified")
+                if resident:
+                    messages = _representative_latency_messages()
+                    report["representative_resident"] = {
+                        "workload_scope": "synthetic_source_owned_prompt_shape",
+                        "messages": len(messages),
+                        "content_chars": sum(len(m["content"]) for m in messages),
+                        **await _measure_native_stream_latency(native, model, messages=messages),
+                    }
+            # Native schema-constrained generation is a separate diagnostic,
+            # never a governed assessment or a semantic verdict. The cost
+            # comparison inspects bounded synthetic output in memory only.
+            prerequisite = "resident" if structured_cost_mode else "representative_resident"
+            if report[prerequisite]["status"] == "observed":
+                async with asyncio.timeout(_LATENCY_SECONDS):
+                    resident, _ = await _is_loaded(native, model)
+                    if await _latency_manifest(native, model) != before:
+                        raise LiveInferenceProofError("native_latency_revision_unverified")
+                if resident:
+                    messages, schema = _structured_latency_request()
+                    schema_requested = structured_cost_mode != "unconstrained"
+                    report["structured_resident"] = {
+                        "workload_scope": "synthetic_native_schema_generation_not_assessment",
+                        "messages": len(messages),
+                        "content_chars": sum(len(m["content"]) for m in messages),
+                        "schema_requested": schema_requested,
+                        "schema_conformance_proven": False,
+                        "wire_footprint": _structured_latency_footprint(schema),
+                        **await _measure_native_stream_latency(
+                            native, model, messages=messages,
+                            response_schema=schema if schema_requested else None,
+                            assessment_binding=(
+                                _structured_latency_binding() if structured_cost_mode else None
+                            ),
+                        ),
+                    }
+            async with asyncio.timeout(_LATENCY_SECONDS):
+                report["revision_consistent"] = (
+                    await _latency_manifest(native, model) == before
+                )
+        except Exception:
+            # Keep already observed bounded evidence, but no qualification.
+            report["revision_consistent"] = False
+            report["diagnostic_status"] = "unavailable"
+    if report["resident"]["status"] == "eligible":
+        report["resident"] = {"status": "not_run"}
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n",
+                           encoding="utf-8")
+    return report
+
+
 async def run(
     *,
     base_url: str,
@@ -394,7 +799,26 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--timeout-seconds", type=float, default=120.0)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--diagnose-latency", action="store_true")
+    parser.add_argument("--expected-manifest", default="")
+    parser.add_argument("--structured-cost-mode", choices=("schema", "unconstrained"))
     args = parser.parse_args()
+
+    if args.structured_cost_mode and not args.diagnose_latency:
+        parser.error("--structured-cost-mode requires --diagnose-latency")
+    if args.diagnose_latency:
+        try:
+            report = asyncio.run(diagnose_latency(
+                base_url=args.base_url, model=args.model,
+                timeout_seconds=args.timeout_seconds, report_path=args.report,
+                expected_manifest=args.expected_manifest,
+                structured_cost_mode=args.structured_cost_mode,
+            ))
+        except Exception:
+            print(json.dumps({"diagnostic_status": "unavailable"}))
+            return 1
+        print(json.dumps(report, sort_keys=True))
+        return 0
 
     # Real host probes fail closed: no skipped checks or canned model output.
     try:
