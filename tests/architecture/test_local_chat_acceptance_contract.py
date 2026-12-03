@@ -27,14 +27,20 @@ def test_release_requires_https_and_reviewed_commit() -> None:
     source = SPEC.read_text(encoding="utf-8")
     assert 'target.protocol !== "https:" || target.port !== ""' in source
     assert '/^[0-9a-f]{40}$/i.test(expectedRevision)' in source
-    assert 'if (!releaseMode && !localSpecialistMode && !generatedDocumentAcceptance && !taskContinuityAcceptance) return;' in source
-    assert 'if (localSpecialistMode || generatedDocumentAcceptance || taskContinuityAcceptance) {' in source
+    assert 'if (!releaseMode && !localSpecialistMode && !generatedDocumentAcceptance && !taskContinuityAcceptance && !standaloneTaskAcceptance) return;' in source
+    assert 'if (localSpecialistMode || generatedDocumentAcceptance || taskContinuityAcceptance || standaloneTaskAcceptance) {' in source
     assert 'const localSpecialistMode = ordinarySpecialistAcceptance && localMode && !releaseMode &&' in source
     assert 'approvedUrl === "http://127.0.0.1:8010"' in source
     assert 'expect(body).toEqual({ status: "ok", revision: expectedRevision });' in source
     assert 'new URL("/api/deployment-revision", target)' in source
     assert "await requireReviewedRevision(page, target)" in source
-    assert source.count("await requireReviewedRevision(page, target)") == 9
+    assert source.count("await requireReviewedRevision(page, target)") == 11
+    standalone = source.split('test("KCON-490C3 local standalone task save survives reload without execution"', 1)[1].split(
+        "// KCON-490: real signed-in consumer first turn", 1
+    )[0]
+    assert standalone.count("await requireReviewedRevision(page, target)") == 2
+    assert standalone.index("await requireReviewedRevision(page, target)") < standalone.index("await signInApprovedKaren(")
+    assert standalone.index("await verifyDefinition();", standalone.index("const restored =")) < standalone.rindex("await requireReviewedRevision(page, target)")
     assert source.count("await requireReviewedRevision(active, target)") == 1
     isolation = source.index("await expectFreshSpecialistIsolation(page, target, id!")
     postflight = source.index("if (localSpecialistMode) {", isolation)
