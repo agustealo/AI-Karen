@@ -6912,6 +6912,7 @@ class ChatRuntime:
         token_sink: Optional[Callable[[str], Awaitable[None]]] = None,
         reasoning_preflight: Optional[Dict[str, Any]] = None,
         candidate_sink: Optional[Callable[[ExpressionResult], None]] = None,
+        capture_formalization_candidate: bool = False,
     ) -> Tuple[str, Dict[str, Any]]:
         """Simple conversational path: CORTEX -> ExpressionGateway."""
         if decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY:
@@ -7012,13 +7013,19 @@ class ChatRuntime:
         # Reuse the existing verification candidate capture, scoped to the
         # original issuer-bound request. No capture on unrelated chat paths.
         capture_source = None
+        original_candidate_snapshot = None
         if (
-            candidate_sink is not None and reasoning_preflight is not None
+            capture_formalization_candidate is True
+            and candidate_sink is not None and reasoning_preflight is not None
+            and token_sink is None
             and isinstance(ctx, ChatExecutionContext)
             and isinstance(plan, AuthorizedExecutionPlan)
             and isinstance(meter, ExecutionBudgetMeter)
             and isinstance(decision, ExecutionDecision)
             and self._requires_candidate_assessment(decision)
+            and not decision.requires_human_gate
+            and not plan.approval_requirements
+            and getattr(decision.risk_level, "value", decision.risk_level) in {"low", "medium"}
             and ctx.original_runtime_model_plan(meter) is plan
             and ctx.is_runtime_model_plan_authorized(plan, meter)
             and "_formalization_candidate_capture" not in vars(ctx)
@@ -7032,6 +7039,8 @@ class ChatRuntime:
         try:
             await task.require_private_evidence_authorization()
             result = await gateway.generate(task)
+            if type(capture_source) is str and capture_source.strip():
+                original_candidate_snapshot = _CapturedFormalizationCandidate.candidate_snapshot(result)
             await task.require_private_evidence_authorization()
         except PrivateEvidenceAuthorizationError:
             raise AttachmentAdmissionDenied("attachment_session_denied") from None
@@ -7142,7 +7151,10 @@ class ChatRuntime:
                     (msg.get("content") for msg in reversed(request.messages)
                      if msg.get("role") == "user"), None,
                 )
-                if snapshot is not None and capture_source == latest:
+                if (
+                    snapshot is not None and snapshot == original_candidate_snapshot
+                    and capture_source == latest
+                ):
                     try:
                         binding = PremiseAssessmentInput(result.text, (capture_source,))
                         if binding.supports_formalization():
