@@ -113,4 +113,89 @@ async def test_native_latency_diagnostic_requires_explicit_opt_in(monkeypatch, t
         await probe.diagnose_latency(
             base_url="http://127.0.0.1:11434/v1", model="fixture:latest",
             timeout_seconds=30, report_path=tmp_path / "report.json",
+            expected_manifest="c" * 64,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,expected_calls,revision_consistent", [
+    ("both_complete", 2, True),
+    ("cold_timeout", 1, True),
+    ("cold_invalid", 1, True),
+    ("resident_missing", 1, True),
+    ("revision_changed", 1, False),
+    ("wrong_initial_manifest", 0, False),
+])
+async def test_native_latency_runs_only_verified_sequential_trials(
+    monkeypatch, tmp_path, case, expected_calls, revision_consistent,
+):
+    import json
+    import httpx
+    from scripts.ci import ollama_live_cancellation_probe as probe
+
+    monkeypatch.setenv("KAREN_CI_OLLAMA_LATENCY_PROOF", "enabled")
+    manifest = "c" * 64
+    calls = []
+    resident = True
+    revision = "d" * 64 if case == "wrong_initial_manifest" else manifest
+    unloaded = False
+
+    def handler(request):
+        nonlocal resident, revision, unloaded
+        route = request.url.path
+        if route == "/api/tags":
+            return httpx.Response(200, json={"models": [
+                {"name": "fixture:latest", "model": "fixture:latest", "digest": revision},
+            ]})
+        if route == "/api/ps":
+            return httpx.Response(200, json={"models": [
+                {"name": "fixture:latest", "size": 123}
+            ] if resident else []})
+        if route == "/api/generate":
+            assert json.loads(request.content)["keep_alive"] == 0
+            resident = False
+            unloaded = True
+            return httpx.Response(200, json={})
+        assert route == "/api/chat" and unloaded
+        payload = json.loads(request.content)
+        calls.append(payload)
+        assert payload["model"] == "fixture:latest"
+        assert payload["stream"] is False
+        assert payload["options"]["num_predict"] == 512
+        assert payload["options"]["temperature"] == 0.0
+        if len(calls) == 1:
+            assert resident is False
+            if case == "cold_timeout":
+                raise httpx.ReadTimeout("private-error-marker")
+            if case == "cold_invalid":
+                return httpx.Response(200, json={"private": "unverified"})
+            resident = case != "resident_missing"
+            if case == "revision_changed":
+                revision = "d" * 64
+        else:
+            assert resident and payload == calls[0]
+        return httpx.Response(200, json=_native_latency_payload())
+
+    original_client = httpx.AsyncClient
+
+    def client(**kwargs):
+        assert kwargs["trust_env"] is False and kwargs["follow_redirects"] is False
+        return original_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(probe.httpx, "AsyncClient", client)
+    path = tmp_path / "report.json"
+    report = await probe.diagnose_latency(
+        base_url="http://127.0.0.1:11434/v1", model="fixture:latest",
+        timeout_seconds=30, report_path=path, expected_manifest=manifest,
+    )
+    assert len(calls) == expected_calls
+    assert report["revision_consistent"] is revision_consistent
+    assert report == json.loads(path.read_text())
+    assert report["queue_duration_proven"] is False
+    assert report["executed_model_revision_proven"] is False
+    assert "private-output-marker" not in str(report)
+    assert "private-error-marker" not in str(report)
+    if expected_calls == 2:
+        assert report["cold"]["status"] == report["resident"]["status"] == "observed"
+    else:
+        assert report["resident"]["status"] == "not_run"

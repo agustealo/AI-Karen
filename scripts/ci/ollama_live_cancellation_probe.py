@@ -25,6 +25,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -307,9 +308,10 @@ async def _latency_manifest(client: httpx.AsyncClient, model: str) -> str:
 
 
 async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
-                           report_path: Path) -> dict:
+                           report_path: Path, expected_manifest: str) -> dict:
     if (os.environ.get("KAREN_CI_OLLAMA_LATENCY_PROOF") != "enabled"
-            or timeout_seconds != _LATENCY_SECONDS):
+            or timeout_seconds != _LATENCY_SECONDS
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)):
         raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
     endpoint = _get_local_endpoint(base_url, model, timeout_seconds)
     report = {
@@ -328,6 +330,8 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
         try:
             async with asyncio.timeout(_LATENCY_SECONDS):
                 before = await _latency_manifest(native, model)
+                if before != expected_manifest:
+                    raise LiveInferenceProofError("native_latency_revision_unverified")
                 await _unload(native, model, wait_seconds=_LATENCY_SECONDS)
                 if (await _is_loaded(native, model))[0]:
                     raise LiveInferenceProofError("native_latency_cold_unverified")
@@ -338,7 +342,9 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             if report["cold"]["status"] == "observed":
                 async with asyncio.timeout(_LATENCY_SECONDS):
                     resident, _ = await _is_loaded(native, model)
-                    if resident and await _latency_manifest(native, model) == before:
+                    if await _latency_manifest(native, model) != before:
+                        raise LiveInferenceProofError("native_latency_revision_unverified")
+                    if resident:
                         report["resident"] = {"status": "eligible"}
                 if report["resident"]["status"] == "eligible":
                     report["resident"] = await _measure_native_latency(native, model)
@@ -534,6 +540,7 @@ def main() -> int:
     parser.add_argument("--timeout-seconds", type=float, default=120.0)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--diagnose-latency", action="store_true")
+    parser.add_argument("--expected-manifest", default="")
     args = parser.parse_args()
 
     if args.diagnose_latency:
@@ -541,6 +548,7 @@ def main() -> int:
             report = asyncio.run(diagnose_latency(
                 base_url=args.base_url, model=args.model,
                 timeout_seconds=args.timeout_seconds, report_path=args.report,
+                expected_manifest=args.expected_manifest,
             ))
         except Exception:
             print(json.dumps({"diagnostic_status": "unavailable"}))

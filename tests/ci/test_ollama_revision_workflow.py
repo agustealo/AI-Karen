@@ -97,6 +97,7 @@ assert os.environ["KAREN_CI_OLLAMA_LATENCY_PROOF"] == "enabled"
 assert "--diagnose-latency" in sys.argv
 assert sys.argv[sys.argv.index("--timeout-seconds") + 1] == "30"
 assert sys.argv[sys.argv.index("--model") + 1] == os.environ["OLLAMA_CI_MODEL"]
+assert sys.argv[sys.argv.index("--expected-manifest") + 1] == "c" * 64
 print("native-diagnostic-executed")
 sys.exit(int(os.environ["DIAGNOSTIC_STATUS"]))
 """,
