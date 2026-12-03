@@ -21,6 +21,7 @@ import {
   HardDrive,
   MessageSquareMore,
   MessagesSquare,
+  Send,
   Shield,
   Speaker,
   UserCog,
@@ -38,6 +39,7 @@ import CommsCenterPage from '@/components/comms/CommsCenterPage';
 
 import BehaviorSettings from './BehaviorSettings';
 import ChannelsSettings from './ChannelsSettings';
+import TelegramBotSettings from './TelegramBotSettings';
 import WhatsAppCloudSettings from './WhatsAppCloudSettings';
 import ModelDownloads from './ModelDownloads';
 import ModelSettings from './ModelSettings';
@@ -53,7 +55,7 @@ interface SettingsDialogProps {
   inSheet?: boolean;
   adminMode?: boolean;
   /** Optional consumer navigation target; the panel still owns its reads/writes. */
-  initialSection?: 'behavior' | 'model' | 'voice';
+  initialSection?: 'behavior' | 'model' | 'voice' | 'channels' | 'telegram-bot' | 'whatsapp-cloud';
 }
 
 type SettingsSectionId =
@@ -64,6 +66,7 @@ type SettingsSectionId =
   | 'notifications'
   | 'privacy'
   | 'channels'
+  | 'telegram-bot'
   | 'whatsapp-cloud'
   | 'model'
   | 'expression'
@@ -223,6 +226,13 @@ export default function SettingsDialog({
         label: 'Admin',
         sections: [
           {
+            id: 'telegram-bot',
+            label: 'Telegram Bot',
+            description: 'Governed Telegram Bot API provisioning and local lifecycle, with explicit verification status.',
+            icon: Send,
+            render: () => <TelegramBotSettings />,
+          },
+          {
             id: 'whatsapp-cloud',
             label: 'WhatsApp Cloud',
             description: 'Governed Meta WhatsApp Cloud account provisioning and local lifecycle, with explicit verification status.',
@@ -253,17 +263,46 @@ export default function SettingsDialog({
     [categories],
   );
 
+  const resolveInitialTarget = (
+    target: SettingsDialogProps['initialSection'],
+    isAdminMode: boolean,
+  ): { categoryId: SettingsCategoryId; sectionId: SettingsSectionId } => {
+    if (target === 'model') {
+      return { categoryId: 'runtime', sectionId: 'model' };
+    }
+    if (target === 'channels') {
+      return { categoryId: 'personal', sectionId: 'channels' };
+    }
+    if (target === 'telegram-bot') {
+      return isAdminMode
+        ? { categoryId: 'admin', sectionId: 'telegram-bot' }
+        : { categoryId: 'personal', sectionId: 'channels' };
+    }
+    if (target === 'whatsapp-cloud') {
+      return isAdminMode
+        ? { categoryId: 'admin', sectionId: 'whatsapp-cloud' }
+        : { categoryId: 'personal', sectionId: 'channels' };
+    }
+    if (target === 'voice') {
+      return { categoryId: 'assistant', sectionId: 'voice' };
+    }
+    return { categoryId: DEFAULT_CATEGORY_ID, sectionId: 'behavior' };
+  };
+
+  const initialTarget = resolveInitialTarget(initialSection, adminMode);
+
   const [activeCategoryId, setActiveCategoryId] =
-    useState<SettingsCategoryId>(initialSection === 'model' ? 'runtime' : DEFAULT_CATEGORY_ID);
+    useState<SettingsCategoryId>(initialTarget.categoryId);
   const [activeSectionId, setActiveSectionId] =
-    useState<SettingsSectionId>(initialSection);
+    useState<SettingsSectionId>(initialTarget.sectionId);
 
   useEffect(() => {
-    // Navigation handoff only. Provider configuration and persistence remain
-    // exclusively owned by the existing ModelSettings panel and backend.
-    setActiveCategoryId(initialSection === 'model' ? 'runtime' : DEFAULT_CATEGORY_ID);
-    setActiveSectionId(initialSection);
-  }, [initialSection]);
+    // Navigation handoff only. Provider and channel configuration remain
+    // exclusively owned by their respective panels and backend authorities.
+    const nextTarget = resolveInitialTarget(initialSection, adminMode);
+    setActiveCategoryId(nextTarget.categoryId);
+    setActiveSectionId(nextTarget.sectionId);
+  }, [initialSection, adminMode]);
 
   const activeCategory = useMemo(() => {
     return (

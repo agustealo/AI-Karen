@@ -930,25 +930,8 @@ class SqlChannelRepository:
             )).mappings().one_or_none()
         return self._connection_from_row(row) if row is not None else None
 
-    async def inspect_link_challenge_status(
-        self, *, tenant_id: str, user_id: str, connection_id: str,
-        challenge_id: str,
-    ) -> str | None:
-        """Inspect one caller-owned one-use proof, without exposing its secret.
-
-        A 'consumed' challenge is a historical acknowledgment of the existing
-        signed-ingress transaction, not a claim about today's active binding,
-        provider delivery, or consumer readiness. Database clock and persisted
-        revision are the exclusive authorities for other statuses.
-        """
-        tenant_id = _tenant_uuid(tenant_id)
-        principal = str(uuid.UUID(user_id))
-        challenge = str(uuid.UUID(challenge_id))
-        if not isinstance(connection_id, str) or not connection_id.strip():
-            raise ValueError("Link challenge connection is required")
-        async with async_transaction_scope(tenant_id) as session:
-            value = (await session.execute(
-                text("""
+    _LINK_CHALLENGE_STATUS_SQL = {
+        "whatsapp-cloud": """
                     SELECT CASE
                              WHEN p.consumed_at IS NOT NULL THEN 'consumed'
                              WHEN p.revoked_at IS NOT NULL THEN 'revoked'
@@ -967,7 +950,44 @@ class SqlChannelRepository:
                       AND p.user_id = CAST(:user AS uuid)
                       AND p.connection_id = :connection
                       AND p.challenge_id = CAST(:challenge AS uuid)
-                """),
+                """,
+        "telegram-bot": """
+                    SELECT CASE
+                             WHEN p.consumed_at IS NOT NULL THEN 'consumed'
+                             WHEN p.revoked_at IS NOT NULL THEN 'revoked'
+                             WHEN c.enabled = false
+                               OR c.revision <> p.connection_revision
+                               THEN 'invalidated'
+                             WHEN p.expires_at <= clock_timestamp() THEN 'expired'
+                             ELSE 'pending'
+                           END AS challenge_status
+                    FROM public.channel_link_challenges p
+                    JOIN public.channel_connections c
+                      ON c.tenant_id = p.tenant_id
+                     AND c.connection_id = p.connection_id
+                     AND c.installation_id = 'telegram-bot'
+                    WHERE p.tenant_id = CAST(:tenant AS uuid)
+                      AND p.user_id = CAST(:user AS uuid)
+                      AND p.connection_id = :connection
+                      AND p.challenge_id = CAST(:challenge AS uuid)
+                """,
+    }
+
+    async def _inspect_link_challenge_status_sql(
+        self, *, installation_id: str, tenant_id: str, user_id: str,
+        connection_id: str, challenge_id: str,
+    ) -> str | None:
+        query = self._LINK_CHALLENGE_STATUS_SQL.get(installation_id)
+        if query is None:
+            raise ValueError("Unsupported channel installation")
+        tenant_id = _tenant_uuid(tenant_id)
+        principal = str(uuid.UUID(user_id))
+        challenge = str(uuid.UUID(challenge_id))
+        if not isinstance(connection_id, str) or not connection_id.strip():
+            raise ValueError("Link challenge connection is required")
+        async with async_transaction_scope(tenant_id) as session:
+            value = (await session.execute(
+                text(query),
                 {"tenant": tenant_id, "user": principal,
                  "connection": connection_id, "challenge": challenge},
             )).scalar_one_or_none()
@@ -978,6 +998,34 @@ class SqlChannelRepository:
         }:
             raise RuntimeError("Invalid persisted link challenge status")
         return value
+
+    async def inspect_link_challenge_status(
+        self, *, tenant_id: str, user_id: str, connection_id: str,
+        challenge_id: str,
+    ) -> str | None:
+        """Inspect one caller-owned one-use proof, without exposing its secret.
+
+        A 'consumed' challenge is a historical acknowledgment of the existing
+        signed-ingress transaction, not a claim about today's active binding,
+        provider delivery, or consumer readiness. Database clock and persisted
+        revision are the exclusive authorities for other statuses.
+        """
+        return await self._inspect_link_challenge_status_sql(
+            installation_id="whatsapp-cloud",
+            tenant_id=tenant_id, user_id=user_id,
+            connection_id=connection_id, challenge_id=challenge_id,
+        )
+
+    async def inspect_telegram_link_challenge_status(
+        self, *, tenant_id: str, user_id: str, connection_id: str,
+        challenge_id: str,
+    ) -> str | None:
+        """Inspect one caller-owned Telegram one-use proof status."""
+        return await self._inspect_link_challenge_status_sql(
+            installation_id="telegram-bot",
+            tenant_id=tenant_id, user_id=user_id,
+            connection_id=connection_id, challenge_id=challenge_id,
+        )
 
     async def issue_link_challenge(
         self, *, tenant_id: str, connection_id: str, user_id: str,
@@ -1116,20 +1164,8 @@ class SqlChannelRepository:
             revision=int(row["revision"]),
         )
 
-    async def list_whatsapp_self_link_connections(
-        self, *, tenant_id: str, user_id: str,
-    ) -> list[dict[str, str | int]]:
-        """Bounded enabled-only tenant inventory for an authorized self-linker.
-
-        The host enforces the canonical channel.link policy. SQL additionally
-        checks the same active verified tenant user, enabled canonical provider
-        and RLS. No provider account IDs, phone numbers or secrets are read.
-        """
-        tenant_id = _tenant_uuid(tenant_id)
-        principal_id = str(uuid.UUID(user_id))
-        async with async_transaction_scope(tenant_id) as session:
-            rows = (await session.execute(
-                text("""
+    _SELF_LINK_CONNECTIONS_SQL = {
+        "whatsapp-cloud": """
                     SELECT c.connection_id, c.revision
                     FROM public.channel_connections c
                     JOIN public.auth_users u
@@ -1142,12 +1178,58 @@ class SqlChannelRepository:
                       AND u.is_verified = true
                     ORDER BY c.connection_id
                     LIMIT 51
-                """),
+                """,
+        "telegram-bot": """
+                    SELECT c.connection_id, c.revision
+                    FROM public.channel_connections c
+                    JOIN public.auth_users u
+                      ON u.tenant_id = c.tenant_id
+                     AND u.user_id = CAST(:user AS uuid)
+                    WHERE c.tenant_id = CAST(:tenant AS uuid)
+                      AND c.installation_id = 'telegram-bot'
+                      AND c.enabled = true
+                      AND u.is_active = true
+                      AND u.is_verified = true
+                    ORDER BY c.connection_id
+                    LIMIT 51
+                """,
+    }
+
+    _OPERATOR_CONNECTIONS_SQL = {
+        "whatsapp-cloud": """
+                    SELECT connection_id, revision, enabled
+                    FROM public.channel_connections
+                    WHERE tenant_id = CAST(:tenant AS uuid)
+                      AND installation_id = 'whatsapp-cloud'
+                    ORDER BY connection_id
+                    LIMIT 51
+                """,
+        "telegram-bot": """
+                    SELECT connection_id, revision, enabled
+                    FROM public.channel_connections
+                    WHERE tenant_id = CAST(:tenant AS uuid)
+                      AND installation_id = 'telegram-bot'
+                    ORDER BY connection_id
+                    LIMIT 51
+                """,
+    }
+
+    async def _list_self_link_connections_sql(
+        self, *, installation_id: str, tenant_id: str, user_id: str,
+    ) -> list[dict[str, str | int]]:
+        query = self._SELF_LINK_CONNECTIONS_SQL.get(installation_id)
+        if query is None:
+            raise ValueError("Unsupported channel installation")
+        tenant_id = _tenant_uuid(tenant_id)
+        principal_id = str(uuid.UUID(user_id))
+        async with async_transaction_scope(tenant_id) as session:
+            rows = (await session.execute(
+                text(query),
                 {"tenant": tenant_id, "user": principal_id},
             )).mappings().all()
         if len(rows) > 50:
             raise ChannelAdmissionDenied(
-                "WhatsApp self-link connection inventory exceeds safe limit"
+                "Self-link connection inventory exceeds safe limit"
             )
         result: list[dict[str, str | int]] = []
         for row in rows:
@@ -1160,6 +1242,56 @@ class SqlChannelRepository:
             })
         return result
 
+    async def _list_operator_connections_sql(
+        self, *, installation_id: str, tenant_id: str,
+    ) -> list[dict[str, str | int | bool]]:
+        query = self._OPERATOR_CONNECTIONS_SQL.get(installation_id)
+        if query is None:
+            raise ValueError("Unsupported channel installation")
+        tenant_id = _tenant_uuid(tenant_id)
+        async with async_transaction_scope(tenant_id) as session:
+            rows = (await session.execute(
+                text(query),
+                {"tenant": tenant_id},
+            )).mappings().all()
+        if len(rows) > 50:
+            raise ChannelAdmissionDenied("Operator channel inventory exceeds safe limit")
+        result: list[dict[str, str | int | bool]] = []
+        for row in rows:
+            revision = row["revision"]
+            enabled = row["enabled"]
+            if type(revision) is not int or revision < 1 or type(enabled) is not bool:
+                raise ChannelAdmissionDenied("Operator channel inventory invalid")
+            result.append({
+                "connection_id": str(uuid.UUID(str(row["connection_id"]))),
+                "connection_revision": revision,
+                "enabled": enabled,
+            })
+        return result
+
+    async def list_whatsapp_self_link_connections(
+        self, *, tenant_id: str, user_id: str,
+    ) -> list[dict[str, str | int]]:
+        """Bounded enabled-only tenant inventory for an authorized self-linker.
+
+        The host enforces the canonical channel.link policy. SQL additionally
+        checks the same active verified tenant user, enabled canonical provider
+        and RLS. No provider account IDs, phone numbers or secrets are read.
+        """
+        return await self._list_self_link_connections_sql(
+            installation_id="whatsapp-cloud",
+            tenant_id=tenant_id, user_id=user_id,
+        )
+
+    async def list_telegram_self_link_connections(
+        self, *, tenant_id: str, user_id: str,
+    ) -> list[dict[str, str | int]]:
+        """Bounded enabled-only Telegram inventory for an authorized self-linker."""
+        return await self._list_self_link_connections_sql(
+            installation_id="telegram-bot",
+            tenant_id=tenant_id, user_id=user_id,
+        )
+
     async def list_whatsapp_operator_connections(
         self, *, tenant_id: str,
     ) -> list[dict[str, str | int | bool]]:
@@ -1170,33 +1302,19 @@ class SqlChannelRepository:
         canonical WhatsApp installation; credential handles, phone numbers
         and Vault contents are never fetched or serialized for the UI.
         """
-        tenant_id = _tenant_uuid(tenant_id)
-        async with async_transaction_scope(tenant_id) as session:
-            rows = (await session.execute(
-                text("""
-                    SELECT connection_id, revision, enabled
-                    FROM public.channel_connections
-                    WHERE tenant_id = CAST(:tenant AS uuid)
-                      AND installation_id = 'whatsapp-cloud'
-                    ORDER BY connection_id
-                    LIMIT 51
-                """),
-                {"tenant": tenant_id},
-            )).mappings().all()
-        if len(rows) > 50:
-            raise ChannelAdmissionDenied("WhatsApp operator inventory exceeds safe limit")
-        result: list[dict[str, str | int | bool]] = []
-        for row in rows:
-            revision = row["revision"]
-            enabled = row["enabled"]
-            if type(revision) is not int or revision < 1 or type(enabled) is not bool:
-                raise ChannelAdmissionDenied("WhatsApp operator inventory invalid")
-            result.append({
-                "connection_id": str(uuid.UUID(str(row["connection_id"]))),
-                "connection_revision": revision,
-                "enabled": enabled,
-            })
-        return result
+        return await self._list_operator_connections_sql(
+            installation_id="whatsapp-cloud",
+            tenant_id=tenant_id,
+        )
+
+    async def list_telegram_operator_connections(
+        self, *, tenant_id: str,
+    ) -> list[dict[str, str | int | bool]]:
+        """Bounded, tenant-RLS Telegram operator inventory with zero secrets."""
+        return await self._list_operator_connections_sql(
+            installation_id="telegram-bot",
+            tenant_id=tenant_id,
+        )
 
     async def get_connection(
         self, *, tenant_id: str, connection_id: str,
