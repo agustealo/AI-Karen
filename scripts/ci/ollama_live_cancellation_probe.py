@@ -316,6 +316,59 @@ def _structured_latency_request() -> tuple[list[dict[str, str]], dict]:
     )
 
 
+def _compact_latency_request() -> tuple[list[dict[str, str]], dict]:
+    """CI-only single-fixture projection. Never a production response contract."""
+    messages, canonical = _structured_latency_request()
+    # Retain identical semantic instructions and exact user payload. Change
+    # only the output contract; refuse to guess if the canonical boundary moves.
+    boundary = "Return only JSON: exactly schema_version, input_sha256, label and evidence_refs."
+    instruction = messages[0]["content"]
+    if instruction.count(boundary) != 1:
+        raise LiveInferenceProofError("native_compact_instruction_boundary_unverified")
+    prefix = instruction.split(boundary, 1)[0]
+    schema = {
+        "type": "object",
+        "properties": {
+            "label": canonical["properties"]["label"],
+            "evidence_ordinals": {
+                "type": "array", "items": {"type": "integer", "const": 0},
+                "minItems": 1, "maxItems": 1, "uniqueItems": True,
+            },
+        },
+        "required": ["label", "evidence_ordinals"],
+        "additionalProperties": False,
+    }
+    return [
+        {"role": "system", "content": prefix +
+         "Return only JSON with exactly label and evidence_ordinals. "
+         "Return the sole premise ordinal in evidence_ordinals for every label, including insufficient_evidence. "
+         "This identifies assessed scope, not proof that it entails the candidate. "
+         "No confidence, authority, or truth claims."},
+        messages[1],
+    ], schema
+
+
+def _inspect_compact_latency_projection(raw: str) -> tuple[bool, bool]:
+    """Validate synthetic projection only; never reconstruct a bound proposal."""
+    from jsonschema import Draft202012Validator
+    from ai_karen_engine.services.response.response_validator import _unique_json_object
+
+    if type(raw) is not str or not raw or len(raw) > 65536:
+        return False, False
+    try:
+        payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+        if type(payload) is not dict or set(payload) != {"label", "evidence_ordinals"}:
+            return False, False
+        ordinals = payload["evidence_ordinals"]
+        if type(ordinals) is not list or len(ordinals) != 1 or type(ordinals[0]) is not int:
+            return False, False
+        _, schema = _compact_latency_request()
+        valid = Draft202012Validator(schema).is_valid(payload)
+        return valid, valid and payload["label"] == "supported"
+    except (ValueError, TypeError, RecursionError):
+        return False, False
+
+
 def _structured_latency_footprint(schema: dict) -> dict:
     """Static size of the single-premise fixture, not a new wire contract.
 
@@ -396,12 +449,18 @@ async def _measure_native_stream_latency(
     client: httpx.AsyncClient, model: str, *, messages: list[dict[str, str]],
     response_schema: dict | None = None,
     assessment_binding: PremiseAssessmentInput | None = None,
+    compact_projection: bool = False,
 ) -> dict:
     """Observe a bounded native NDJSON prefix even if no terminal arrives.
 
     Event arrival is client-observed, not daemon queue or tokenizer timing.
     Keep only counts, elapsed times and verified terminal metrics in the report.
     """
+    if compact_projection:
+        expected_messages, expected_schema = _compact_latency_request()
+        if (assessment_binding != _structured_latency_binding()
+                or messages != expected_messages or response_schema != expected_schema):
+            raise LiveInferenceProofError("native_compact_fixture_unverified")
     started = time.perf_counter()
     progress = {
         "first_content_ms": None, "first_thinking_ms": None,
@@ -480,13 +539,23 @@ async def _measure_native_stream_latency(
             valid = False
             matches_fixture = False
             if terminal["finish_reason"] == "stop":
-                inspection = ResponseValidator.inspect_premise_assessment(
-                    "".join(assessment_chunks), assessment_binding, require_wire_schema=True,
-                )
-                valid = inspection.proposal is not None
-                matches_fixture = valid and inspection.proposal.label == "supported"
-            outcome.update(schema_conformance_proven=valid,
-                           synthetic_expected_label_matched=matches_fixture)
+                if compact_projection:
+                    valid, matches_fixture = _inspect_compact_latency_projection(
+                        "".join(assessment_chunks),
+                    )
+                else:
+                    inspection = ResponseValidator.inspect_premise_assessment(
+                        "".join(assessment_chunks), assessment_binding, require_wire_schema=True,
+                    )
+                    valid = inspection.proposal is not None
+                    matches_fixture = valid and inspection.proposal.label == "supported"
+            if compact_projection:
+                outcome.update(schema_conformance_proven=False,
+                               diagnostic_projection_valid=valid,
+                               synthetic_expected_label_matched=matches_fixture)
+            else:
+                outcome.update(schema_conformance_proven=valid,
+                               synthetic_expected_label_matched=matches_fixture)
     except (TimeoutError, httpx.TimeoutException):
         outcome = {"status": "deadline_exceeded"}
     except Exception:
@@ -520,7 +589,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)):
         raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
     if structured_cost_mode is not None and (
-        structured_cost_mode not in {"schema", "unconstrained"}
+        structured_cost_mode not in {"schema", "unconstrained", "compact"}
         or os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") != "enabled"
         or os.environ.get("GITHUB_ACTIONS") != "true"
         or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
@@ -592,6 +661,10 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         raise LiveInferenceProofError("native_latency_revision_unverified")
                 if resident:
                     messages, schema = _structured_latency_request()
+                    canonical_schema = schema
+                    compact = structured_cost_mode == "compact"
+                    if compact:
+                        messages, schema = _compact_latency_request()
                     schema_requested = structured_cost_mode != "unconstrained"
                     report["structured_resident"] = {
                         "workload_scope": "synthetic_native_schema_generation_not_assessment",
@@ -599,13 +672,18 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         "content_chars": sum(len(m["content"]) for m in messages),
                         "schema_requested": schema_requested,
                         "schema_conformance_proven": False,
-                        "wire_footprint": _structured_latency_footprint(schema),
+                        "wire_footprint": _structured_latency_footprint(canonical_schema),
+                        "response_contract_scope": (
+                            "synthetic_compact_projection_not_admissible" if compact else "canonical_v1"
+                        ),
+                        **({"diagnostic_projection_valid": False} if compact else {}),
                         **await _measure_native_stream_latency(
                             native, model, messages=messages,
                             response_schema=schema if schema_requested else None,
                             assessment_binding=(
                                 _structured_latency_binding() if structured_cost_mode else None
                             ),
+                            compact_projection=compact,
                         ),
                     }
             async with asyncio.timeout(_LATENCY_SECONDS):
@@ -801,7 +879,7 @@ def main() -> int:
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--diagnose-latency", action="store_true")
     parser.add_argument("--expected-manifest", default="")
-    parser.add_argument("--structured-cost-mode", choices=("schema", "unconstrained"))
+    parser.add_argument("--structured-cost-mode", choices=("schema", "unconstrained", "compact"))
     args = parser.parse_args()
 
     if args.structured_cost_mode and not args.diagnose_latency:

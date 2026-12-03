@@ -271,8 +271,11 @@ exit "$SMOKE_STATUS"
         self.assertIn('docker create --name', source)
         self.assertIn('docker start "$trial_id"', source)
         self.assertIn('report["structured_cost_mode"] == sys.argv[4]', source)
-        self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh combined',
+        self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"',
                       WORKFLOW.read_text())
+        self.assertIn("options: [combined, envelope-cost]", WORKFLOW.read_text())
+        self.assertIn("|| 'envelope-cost'", WORKFLOW.read_text())
+        self.assertIn('cost_arm=compact', source)
         self.assertIn('run_phase scheduling', source)
         self.assertIn('run_phase structured-cost', source)
         self.assertIn('--pull never', source)
@@ -321,8 +324,8 @@ elif name == "python":
 elif name != "curl":
     sys.exit(99)
 """
-        for fail_cost in (False, True):
-            with self.subTest(fail_cost=fail_cost), tempfile.TemporaryDirectory() as directory:
+        for mode, fail_cost in (("combined", False), ("combined", True), ("envelope-cost", False)):
+            with self.subTest(mode=mode, fail_cost=fail_cost), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 bindir = root / "bin"
                 bindir.mkdir()
@@ -339,7 +342,7 @@ elif name != "curl":
                            GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
                            GITHUB_SHA="d" * 40, OLLAMA_CI_MODEL=MODEL,
                            OLLAMA_CI_IMAGE="ollama/ollama@" + IMAGE)
-                result = subprocess.run(["bash", str(script), "combined"], cwd=root,
+                result = subprocess.run(["bash", str(script), mode], cwd=root,
                                         env=env, text=True, capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 7 if fail_cost else 0, result.stderr)
                 calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
@@ -349,15 +352,17 @@ elif name != "curl":
                 self.assertEqual(sum(c[:3] == ["docker", "volume", "rm"] for c in calls), 1)
                 creates = [c for c in calls if c[:2] == ["docker", "create"]]
                 probes = [c for c in calls if c[:2] == ["python", "scripts/ci/ollama_live_cancellation_probe.py"]]
-                self.assertEqual(len(creates), 5 if fail_cost else 8)
+                self.assertEqual(len(creates), 4 if mode == "envelope-cost" else 5 if fail_cost else 8)
                 self.assertEqual(len(probes), len(creates))
                 self.assertEqual(len({c[c.index("--name") + 1] for c in creates}), len(creates))
                 self.assertTrue(all(c[c.index("--pull") + 1] == "never" and c[-1] == IMAGE for c in creates))
                 self.assertEqual([c[c.index("-e") + 1] for c in creates],
                                  ["OLLAMA_NUM_PARALLEL=" + str(x) for x in
-                                  ([1, 2, 2, 1, 2] if fail_cost else [1, 2, 2, 1, 2, 2, 2, 2])])
+                                  ([2, 2, 2, 2] if mode == "envelope-cost" else
+                                   [1, 2, 2, 1, 2] if fail_cost else [1, 2, 2, 1, 2, 2, 2, 2])])
                 self.assertEqual([c[c.index("--structured-cost-mode") + 1]
                                   for c in probes if "--structured-cost-mode" in c],
+                                 ["schema", "compact", "compact", "schema"] if mode == "envelope-cost" else
                                  ["schema"] if fail_cost else ["schema", "unconstrained", "unconstrained", "schema"])
                 self.assertTrue(all(c[c.index("--expected-manifest") + 1] == DIGEST for c in probes))
                 self.assertEqual(sum(c[:3] == ["docker", "rm", "-f"] for c in calls), len(creates))

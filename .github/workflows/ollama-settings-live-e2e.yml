@@ -7,6 +7,11 @@ on:
         description: Run isolated scheduling and structured-cost native diagnostics
         type: boolean
         default: false
+      native_diagnostic_mode:
+        description: Select isolated native diagnostic comparison
+        type: choice
+        options: [combined, envelope-cost]
+        default: combined
   pull_request:
     branches:
       - main
@@ -310,12 +315,13 @@ jobs:
         shell: bash
         env:
           KAREN_CI_OLLAMA_SCHEDULING_PROOF: enabled
+          NATIVE_DIAGNOSTIC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_mode || 'envelope-cost' }}
           PYTHONPATH: src
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           bash -n scripts/ci/ollama_native_scheduling_comparison.sh
-          bash scripts/ci/ollama_native_scheduling_comparison.sh combined
+          bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"
 
       - name: Preserve isolated scheduling observations
         if: always()

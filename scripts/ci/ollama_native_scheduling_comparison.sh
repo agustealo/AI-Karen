@@ -15,7 +15,7 @@ fi
 [[ -n "${OLLAMA_CI_MODEL:-}" ]]
 export PYTHONPATH=src
 mode="${1:-scheduling}"
-[[ "$#" -le 1 && ( "$mode" == scheduling || "$mode" == structured-cost || "$mode" == combined ) ]]
+[[ "$#" -le 1 && ( "$mode" == scheduling || "$mode" == structured-cost || "$mode" == combined || "$mode" == envelope-cost ) ]]
 volume="karen-native-scheduling-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 trial_id=""
 volume_created=false
@@ -97,8 +97,8 @@ run_phase() {
   local out=build/ollama-native-scheduling
   local ordinal=0 slots arm cost_arm ready attempt actual_parallel
   local -a cost_args=()
-  if [[ "$mode" == structured-cost ]]; then
-    out="$out/structured-cost"
+  if [[ "$mode" != scheduling ]]; then
+    out="$out/$mode"
   fi
   mkdir -p "$out"
   echo "Native diagnostic phase: $mode"
@@ -120,16 +120,21 @@ workloads = {
     "deadline_seconds": probe._LATENCY_SECONDS,
     "max_output_tokens": probe._LATENCY_OUTPUT_TOKENS,
 }
+if sys.argv[3] == "envelope-cost":
+    compact_messages, compact_schema = probe._compact_latency_request()
+    workloads["compact_projection"] = {"messages": compact_messages, "schema": compact_schema}
 report = {
     "scope": "same_host_native_scheduling_diagnostic_not_runtime_acceptance",
     "checkout_sha": os.environ["GITHUB_SHA"],
     "model": os.environ["OLLAMA_CI_MODEL"],
     "image_pin": os.environ["OLLAMA_CI_IMAGE"],
     "image_id": sys.argv[2],
-    "parallel_order": [2, 2, 2, 2] if sys.argv[3] == "structured-cost" else [1, 2, 2, 1],
+    "parallel_order": [2, 2, 2, 2] if sys.argv[3] != "scheduling" else [1, 2, 2, 1],
     "experiment_mode": sys.argv[3],
     "schema_order": (["schema", "unconstrained", "unconstrained", "schema"]
-                     if sys.argv[3] == "structured-cost" else None),
+                     if sys.argv[3] == "structured-cost" else
+                     ["schema", "compact", "compact", "schema"]
+                     if sys.argv[3] == "envelope-cost" else None),
     "workload_sha256": hashlib.sha256(json.dumps(
         workloads, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode("utf-8")).hexdigest(),
@@ -146,9 +151,15 @@ PY
 for slots in 1 2 2 1; do
   ordinal=$((ordinal + 1))
   cost_args=()
-  if [[ "$mode" == structured-cost ]]; then
+  if [[ "$mode" != scheduling ]]; then
     cost_arm=schema
-    [[ "$slots" == 1 ]] || cost_arm=unconstrained
+    if [[ "$slots" != 1 ]]; then
+      if [[ "$mode" == envelope-cost ]]; then
+        cost_arm=compact
+      else
+        cost_arm=unconstrained
+      fi
+    fi
     slots=2
     cost_args=(--structured-cost-mode "$cost_arm")
     arm="$out/trial-$ordinal-$cost_arm"
@@ -220,7 +231,10 @@ if len(sys.argv) > 3:
     assert report["representative_resident"]["status"] == "not_run"
     observation = report["structured_resident"]
     if observation["status"] != "not_run":
-        assert observation["schema_requested"] == (sys.argv[4] == "schema")
+        assert observation["schema_requested"] == (sys.argv[4] != "unconstrained")
+        if sys.argv[4] == "compact":
+            assert observation["response_contract_scope"] == "synthetic_compact_projection_not_admissible"
+            assert observation["schema_conformance_proven"] is False
 # Deadline-exceeded / not-run arms are diagnostic outcomes, not a pass.
 PY
   [[ "$(capture_manifest)" == "$expected_manifest" ]]

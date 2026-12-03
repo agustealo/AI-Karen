@@ -434,3 +434,73 @@ async def test_representative_stream_observes_redacted_bounded_progress(case, ex
         assert result["stream_events"] == 3
     for private in ("private-output-marker", "private-thinking-marker", "private-error-marker"):
         assert private not in str(result)
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ('{"label":"supported","evidence_ordinals":[0]}', (True, True)),
+    ('{"label":"contradicted","evidence_ordinals":[0]}', (True, False)),
+    ('{"label":"insufficient_evidence","evidence_ordinals":[0]}', (True, False)),
+    ('{"label":"supported","evidence_ordinals":[false]}', (False, False)),
+    ('{"label":"supported","evidence_ordinals":[0.0]}', (False, False)),
+    ('{"label":"supported","evidence_ordinals":[1]}', (False, False)),
+    ('{"label":"supported","evidence_ordinals":[0,0]}', (False, False)),
+    ('{"label":"supported","evidence_ordinals":[]}', (False, False)),
+    ('{"label":"supported","evidence_ordinals":[0],"private":"marker"}', (False, False)),
+    ('{"label":"contradicted","label":"supported","evidence_ordinals":[0]}', (False, False)),
+    ('{"label":"supported","evidence_ordinals":[0]', (False, False)),
+    ('{"label":"truth","evidence_ordinals":[0]}', (False, False)),
+])
+def test_compact_diagnostic_projection_is_strict_and_not_canonical(raw, expected):
+    from scripts.ci import ollama_live_cancellation_probe as probe
+    from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+    assert probe._inspect_compact_latency_projection(raw) == expected
+    assert ResponseValidator.inspect_premise_assessment(
+        raw, probe._structured_latency_binding(),
+    ).proposal is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_reason", ["stop", "length", None])
+async def test_compact_diagnostic_never_claims_canonical_conformance(terminal_reason):
+    import json
+    import httpx
+    from scripts.ci import ollama_live_cancellation_probe as probe
+
+    canonical, _ = probe._structured_latency_request()
+    messages, schema = probe._compact_latency_request()
+    assert canonical[1] == messages[1]
+    assert messages[0]["content"].startswith(canonical[0]["content"].split("Return only JSON")[0])
+    raw = '{"label":"supported","evidence_ordinals":[0]}'
+    terminal = _native_latency_payload()
+    terminal["message"]["content"] = ""
+    terminal["done_reason"] = terminal_reason
+    events = [{"model": "fixture:latest", "done": False,
+               "message": {"role": "assistant", "content": raw}}]
+    if terminal_reason is not None:
+        events.append(terminal)
+
+    def handler(request):
+        payload = json.loads(request.content)
+        assert payload["messages"] == messages
+        assert payload["format"] == schema
+        assert payload["options"]["num_predict"] == 512
+        return httpx.Response(200, content="\n".join(json.dumps(event) for event in events).encode())
+
+    async with httpx.AsyncClient(base_url="http://127.0.0.1:11434",
+                                 transport=httpx.MockTransport(handler)) as client:
+        result = await probe._measure_native_stream_latency(
+            client, "fixture:latest", messages=messages, response_schema=schema,
+            assessment_binding=probe._structured_latency_binding(), compact_projection=True,
+        )
+        with pytest.raises(probe.LiveInferenceProofError, match="native_compact_fixture_unverified"):
+            await probe._measure_native_stream_latency(
+                client, "fixture:latest", messages=canonical, response_schema=schema,
+                assessment_binding=probe._structured_latency_binding(), compact_projection=True,
+            )
+    assert result["status"] == ("unavailable" if terminal_reason is None else "observed")
+    assert result.get("schema_conformance_proven", False) is False
+    assert result.get("diagnostic_projection_valid", False) is (terminal_reason == "stop")
+    assert result.get("synthetic_expected_label_matched", False) is (terminal_reason == "stop")
+    assert result["generated_content_utf8_bytes"] == len(raw.encode())
+    assert raw not in str(result)
