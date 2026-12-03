@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -270,8 +271,97 @@ exit "$SMOKE_STATUS"
         self.assertIn('docker create --name', source)
         self.assertIn('docker start "$trial_id"', source)
         self.assertIn('report["structured_cost_mode"] == sys.argv[4]', source)
-        self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh structured-cost',
+        self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh combined',
                       WORKFLOW.read_text())
+        self.assertIn('run_phase scheduling', source)
+        self.assertIn('run_phase structured-cost', source)
+        self.assertIn('--pull never', source)
+
+    def test_combined_native_comparison_reuses_image_and_model_with_fresh_daemons(self):
+        # Exercise actual shell orchestration; command doubles are not native proof.
+        script = ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh"
+        fake = r"""
+import json
+import os
+from pathlib import Path
+import sys
+
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+root = Path(os.environ["FIXTURE_ROOT"])
+with (root / "calls.jsonl").open("a") as stream:
+    stream.write(json.dumps([name, *args]) + "\n")
+if name == "git":
+    print(os.environ["GITHUB_SHA"])
+elif name == "timeout":
+    os.execvp(args[1], args[1:])
+elif name == "docker":
+    if args[:2] == ["volume", "inspect"]:
+        sys.exit(1)
+    if args[:2] == ["image", "inspect"]:
+        print(os.environ["FIXTURE_IMAGE"])
+    elif args[0] == "create":
+        slots = next(arg for arg in args if arg.startswith("OLLAMA_NUM_PARALLEL="))
+        (root / "slots").write_text(slots)
+        print(os.environ["FIXTURE_CONTAINER"])
+    elif args[0] == "inspect":
+        if "{{.Image}}" in args:
+            print(os.environ["FIXTURE_IMAGE"])
+        else:
+            print((root / "slots").read_text())
+elif name == "python":
+    if args == ["-"]:
+        sys.stdin.read()
+        print(os.environ["FIXTURE_DIGEST"])
+    elif args[0] == "-":
+        sys.stdin.read()
+    elif args[0].endswith("ollama_live_cancellation_probe.py"):
+        if os.environ.get("FIXTURE_FAIL_COST") == "yes" and "--structured-cost-mode" in args:
+            sys.exit(7)
+elif name != "curl":
+    sys.exit(99)
+"""
+        for fail_cost in (False, True):
+            with self.subTest(fail_cost=fail_cost), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                bindir = root / "bin"
+                bindir.mkdir()
+                for name in ("git", "timeout", "docker", "python", "curl"):
+                    executable = bindir / name
+                    executable.write_text("#!" + sys.executable + "\n" + fake)
+                    executable.chmod(0o700)
+                env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"],
+                           FIXTURE_ROOT=str(root), FIXTURE_IMAGE=IMAGE,
+                           FIXTURE_CONTAINER=CONTAINER, FIXTURE_DIGEST=DIGEST,
+                           FIXTURE_FAIL_COST="yes" if fail_cost else "no",
+                           KAREN_CI_OLLAMA_SCHEDULING_PROOF="enabled",
+                           GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
+                           GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
+                           GITHUB_SHA="d" * 40, OLLAMA_CI_MODEL=MODEL,
+                           OLLAMA_CI_IMAGE="ollama/ollama@" + IMAGE)
+                result = subprocess.run(["bash", str(script), "combined"], cwd=root,
+                                        env=env, text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 7 if fail_cost else 0, result.stderr)
+                calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+                self.assertEqual(sum(c[:2] == ["docker", "pull"] for c in calls), 1)
+                self.assertEqual(sum(c[:2] == ["docker", "exec"] for c in calls), 1)
+                self.assertEqual(sum(c[:3] == ["docker", "volume", "create"] for c in calls), 1)
+                self.assertEqual(sum(c[:3] == ["docker", "volume", "rm"] for c in calls), 1)
+                creates = [c for c in calls if c[:2] == ["docker", "create"]]
+                probes = [c for c in calls if c[:2] == ["python", "scripts/ci/ollama_live_cancellation_probe.py"]]
+                self.assertEqual(len(creates), 5 if fail_cost else 8)
+                self.assertEqual(len(probes), len(creates))
+                self.assertEqual(len({c[c.index("--name") + 1] for c in creates}), len(creates))
+                self.assertTrue(all(c[c.index("--pull") + 1] == "never" and c[-1] == IMAGE for c in creates))
+                self.assertEqual([c[c.index("-e") + 1] for c in creates],
+                                 ["OLLAMA_NUM_PARALLEL=" + str(x) for x in
+                                  ([1, 2, 2, 1, 2] if fail_cost else [1, 2, 2, 1, 2, 2, 2, 2])])
+                self.assertEqual([c[c.index("--structured-cost-mode") + 1]
+                                  for c in probes if "--structured-cost-mode" in c],
+                                 ["schema"] if fail_cost else ["schema", "unconstrained", "unconstrained", "schema"])
+                self.assertTrue(all(c[c.index("--expected-manifest") + 1] == DIGEST for c in probes))
+                self.assertEqual(sum(c[:3] == ["docker", "rm", "-f"] for c in calls), len(creates))
+                self.assertEqual(calls[-1][:3], ["docker", "volume", "rm"])
 
     def test_native_structured_cost_checks_both_arms_without_output_leak(self):
         import asyncio

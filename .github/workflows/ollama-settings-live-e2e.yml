@@ -315,8 +315,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           bash -n scripts/ci/ollama_native_scheduling_comparison.sh
-          bash scripts/ci/ollama_native_scheduling_comparison.sh
-          bash scripts/ci/ollama_native_scheduling_comparison.sh structured-cost
+          bash scripts/ci/ollama_native_scheduling_comparison.sh combined
 
       - name: Preserve isolated scheduling observations
         if: always()
