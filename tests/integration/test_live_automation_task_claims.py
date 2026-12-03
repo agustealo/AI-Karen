@@ -1051,6 +1051,30 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
         assert saved["created_by"] == str(owner_id)
         assert saved["tenant_id"] == str(tenant_id)
         assert saved["acceptanceCriteria"] == standalone["acceptance_criteria"]
+        # Both replies must attest the original DB receipt, not task.updated_at
+        # or the wall clock at replay. The receipt never claims a run or cron.
+        persisted_at = await connection.fetchval(
+            "SELECT persisted_at FROM public.automation_standalone_commitment_receipts "
+            "WHERE task_id = $1", saved["id"],
+        )
+        for result in (first, second):
+            assert result["save_receipt"] == {
+                "task_id": saved["id"],
+                "task_name": saved["name"],
+                "agent": saved["primaryAgent"],
+                "persisted_at": persisted_at.astimezone(timezone.utc).isoformat(),
+                "status": "saved",
+                "replayed": result["replayed"],
+            }
+        await connection.execute(
+            "UPDATE public.automation_tasks SET updated_at = $1 WHERE task_id = $2",
+            persisted_at + timedelta(seconds=1), saved["id"],
+        )
+        replay_after_update = await service.create_chat_task_definition(**standalone)
+        assert replay_after_update["replayed"] is True
+        assert replay_after_update["save_receipt"] == {
+            **first["save_receipt"], "replayed": True,
+        }
         assert (await service.get_task(saved["id"], user=owner))["id"] == saved["id"]
         assert saved["id"] in {row["id"] for row in await service.list_tasks(user=owner)}
 

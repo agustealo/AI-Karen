@@ -18,6 +18,7 @@ from croniter import croniter
 from ai_karen_engine.agents import get_agent_integration_service
 from ai_karen_engine.core.runtime.task_output_verification import validate_contract
 from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.core.runtime.automation_receipt_contract import StandaloneTaskSaveResult
 from ai_karen_engine.persistence.repositories.automation_repository import (
     SqlAutomationRepository,
     get_automation_repository,
@@ -185,7 +186,7 @@ class AutomationDefinitionService:
         conversation_id: str,
         commitment_id: str,
         acceptance_criteria: str = "",
-    ) -> Dict[str, Any]:
+    ) -> StandaloneTaskSaveResult:
         """Save an authorized standalone task using the existing definition authority.
 
         The runtime caller must establish user authorization, conversation

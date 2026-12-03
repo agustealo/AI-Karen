@@ -16,6 +16,10 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
 
+from ai_karen_engine.core.runtime.automation_receipt_contract import (
+    StandaloneTaskSaveResult,
+    validate_standalone_task_save_receipt,
+)
 from ai_karen_engine.core.runtime.outcome.contracts import UserFeedbackType, UserOutcome
 from ai_karen_engine.core.runtime.outcome.store import PostgresOutcomeStore
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
@@ -989,7 +993,7 @@ class SqlAutomationRepository:
         tenant_id: str,
         created_by: str,
         task_record: Dict[str, Any],
-    ) -> Dict[str, Any]:
+    ) -> StandaloneTaskSaveResult:
         """Persist a standalone definition and its consumed identity atomically."""
         digest = hashlib.sha256(json.dumps(
             task_record, sort_keys=True, separators=(",", ":"), allow_nan=False,
@@ -1006,19 +1010,22 @@ class SqlAutomationRepository:
                     (task_id, tenant_id, created_by, definition_digest)
                 VALUES (:task_id, CAST(:tenant_id AS uuid),
                         CAST(:created_by AS uuid), :definition_digest)
-                ON CONFLICT DO NOTHING RETURNING task_id
+                ON CONFLICT DO NOTHING RETURNING persisted_at
             """), params)
-            fresh = marker.scalar_one_or_none() is not None
+            persisted_at = marker.scalar_one_or_none()
+            fresh = persisted_at is not None
             if not fresh:
                 existing = await session.execute(text("""
-                    SELECT definition_digest
+                    SELECT definition_digest, persisted_at
                     FROM public.automation_standalone_commitment_receipts
                     WHERE task_id = :task_id
                       AND tenant_id = CAST(:tenant_id AS uuid)
                       AND created_by = CAST(:created_by AS uuid)
                 """), {key: params[key] for key in ("task_id", "tenant_id", "created_by")})
-                if existing.scalar_one_or_none() != digest:
+                original = existing.mappings().one_or_none()
+                if original is None or original["definition_digest"] != digest:
                     raise ValueError("Task commitment ID conflicts with an existing definition")
+                persisted_at = original["persisted_at"]
             task, inserted = await self._insert_or_replay_task(
                 session, tenant_id=tenant_id, created_by=created_by,
                 task_record=task_record, allow_insert=fresh,
@@ -1026,7 +1033,23 @@ class SqlAutomationRepository:
             if fresh and not inserted:
                 # Never adopt a row without its original atomic commitment.
                 raise ValueError("Task commitment ID already exists without a receipt")
-            receipt = {"task": task, "replayed": not fresh}
+            if not isinstance(persisted_at, datetime) or persisted_at.utcoffset() is None:
+                raise ValueError("Standalone commitment persistence time is invalid")
+            save_receipt = validate_standalone_task_save_receipt({
+                "task_id": task["id"],
+                "task_name": task["name"],
+                "agent": task["primaryAgent"],
+                "persisted_at": persisted_at.isoformat(),
+                "status": "saved",
+                "replayed": not fresh,
+            })
+            if save_receipt is None:
+                # Invalid evidence cannot be published or consume a fresh
+                # identity. Roll back both writes inside the transaction.
+                raise ValueError("Standalone task save receipt is invalid")
+            receipt: StandaloneTaskSaveResult = {
+                "task": task, "replayed": not fresh, "save_receipt": save_receipt,
+            }
         # The caller observes a receipt only after the transaction exits.
         return receipt
 

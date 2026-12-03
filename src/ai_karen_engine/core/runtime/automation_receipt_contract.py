@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Literal, TypedDict
 
 _AGENT_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,96}\Z")
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
@@ -30,6 +31,33 @@ _RECEIPT_REQUIRED_KEYS = frozenset({
     "replayed",
 })
 _RECEIPT_ALLOWED_KEYS = _RECEIPT_REQUIRED_KEYS | frozenset({"web_search_available"})
+
+
+class StandaloneTaskSaveReceipt(TypedDict):
+    """Evidence of definition persistence, not current task or run status."""
+
+    task_id: str
+    task_name: str
+    agent: str
+    persisted_at: str
+    status: Literal["saved"]
+    replayed: bool
+
+
+class StandaloneTaskSaveResult(TypedDict):
+    """Internal committed definition plus independently validated save evidence."""
+
+    task: dict[str, Any]
+    replayed: bool
+    save_receipt: StandaloneTaskSaveReceipt
+
+
+_STANDALONE_RECEIPT_KEYS = frozenset(StandaloneTaskSaveReceipt.__required_keys__)
+_STANDALONE_TASK_ID_RE = re.compile(r"task_[0-9a-f]{32}\Z")
+_RECEIPT_TIMESTAMP_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z"
+)
 
 _PROPOSAL_REQUIRED_KEYS = frozenset({
     "proposal_id",
@@ -119,6 +147,46 @@ def validate_automation_receipt(raw: Any) -> dict[str, Any] | None:
     return cleaned
 
 
+def validate_standalone_task_save_receipt(raw: Any) -> StandaloneTaskSaveReceipt | None:
+    """Validate a save-only receipt from the trusted persistence boundary.
+
+    Shape validation alone does not prove persistence or grant permission.
+    A replay acknowledges the original save, never the task's current status.
+    No cron, execution, or pending-state assertions belong in this variant.
+    """
+    if not isinstance(raw, Mapping) or set(raw) != _STANDALONE_RECEIPT_KEYS:
+        return None
+    task_id = _nonempty_str(raw.get("task_id"), 37)
+    task_name = _nonempty_str(raw.get("task_name"), 120)
+    agent = _nonempty_str(raw.get("agent"), 96)
+    persisted_at = _nonempty_str(raw.get("persisted_at"), 40)
+    replayed = raw.get("replayed")
+    if (
+        not task_id or not _STANDALONE_TASK_ID_RE.fullmatch(task_id)
+        or not task_name
+        or not agent or not _AGENT_ID_RE.fullmatch(agent)
+        or not persisted_at or not _RECEIPT_TIMESTAMP_RE.fullmatch(persisted_at)
+        or raw.get("status") != "saved"
+        or type(replayed) is not bool
+    ):
+        return None
+    try:
+        stamp = datetime.fromisoformat(persisted_at.replace("Z", "+00:00"))
+        if stamp.utcoffset() is None:
+            return None
+        timestamp = stamp.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        return None
+    return {
+        "task_id": task_id,
+        "task_name": task_name,
+        "agent": agent,
+        "persisted_at": timestamp,
+        "status": "saved",
+        "replayed": replayed,
+    }
+
+
 def validate_automation_proposal(raw: Any) -> dict[str, Any] | None:
     """Return a clean copy of a staged unpersisted automation proposal or None."""
     if not isinstance(raw, Mapping) or set(raw) != _PROPOSAL_REQUIRED_KEYS:
@@ -177,6 +245,9 @@ def validate_automation_proposal(raw: Any) -> dict[str, Any] | None:
 
 
 __all__ = [
+    "StandaloneTaskSaveReceipt",
+    "StandaloneTaskSaveResult",
     "validate_automation_proposal",
     "validate_automation_receipt",
+    "validate_standalone_task_save_receipt",
 ]

@@ -985,3 +985,92 @@ def test_agui_projects_validated_automation_proposal_and_receipt_custom_events()
     ))
     assert [ev["type"] for ev in events3] == ["RUN_FINISHED"]
 
+
+
+@pytest.fixture
+def standalone_save_receipt():
+    return {
+        "task_id": "task_" + "a" * 32,
+        "task_name": "Inspect registered research tools",
+        "agent": "research",
+        "persisted_at": "2026-12-02T18:00:00-05:00",
+        "status": "saved",
+        "replayed": False,
+    }
+
+
+@pytest.mark.parametrize("replayed", [False, True])
+def test_standalone_save_receipt_preserves_original_persistence_evidence(
+    standalone_save_receipt, replayed,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_standalone_task_save_receipt,
+    )
+
+    raw = {**standalone_save_receipt, "replayed": replayed}
+    result = validate_standalone_task_save_receipt(raw)
+    assert result == {**raw, "persisted_at": "2026-12-02T23:00:00+00:00"}
+    assert result is not raw
+    assert "execution_id" not in result
+    assert "cron_id" not in result
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("task_id", "task_short"),
+    ("task_id", "task_" + "G" * 32),
+    ("task_name", "x" * 121),
+    ("task_name", ""),
+    ("agent", "research/foreign"),
+    ("agent", ["research"]),
+    ("persisted_at", "2026-12-02T23:00:00"),
+    ("persisted_at", "2026-02-30T23:00:00Z"),
+    ("persisted_at", "2026-12-02T23:00:00+00:60"),
+    ("persisted_at", "2026-12-02T23:00:00+24:00"),
+    ("persisted_at", "0001-01-01T00:00:00+01:00"),
+    ("persisted_at", 0),
+    ("status", "scheduled"),
+    ("status", "running"),
+    ("status", "Pending"),
+    ("replayed", 1),
+    ("replayed", "false"),
+    ("cron_id", "cron_forged"),
+    ("execution_id", "run_forged"),
+    ("next_run", "tomorrow"),
+    ("tenant_id", "foreign"),
+    ("persisted", True),
+])
+def test_standalone_save_receipt_rejects_invalid_or_unrelated_evidence(
+    standalone_save_receipt, key, value,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_standalone_task_save_receipt,
+    )
+
+    assert validate_standalone_task_save_receipt(
+        {**standalone_save_receipt, key: value}
+    ) is None
+
+
+def test_standalone_save_receipt_cannot_be_promoted_to_scheduled_event(
+    standalone_save_receipt,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_automation_receipt,
+        validate_standalone_task_save_receipt,
+    )
+
+    assert validate_automation_receipt(standalone_save_receipt) is None
+    for key in standalone_save_receipt:
+        assert validate_standalone_task_save_receipt({
+            k: v for k, v in standalone_save_receipt.items() if k != key
+        }) is None
+    projection = AGUIEventProjection(thread_id="thread", run_id="run")
+    projection.begin()
+    events = projection.project(chunk(
+        "complete",
+        response_source="postgresql_automation_schedule",
+        capability_executor="automation.create",
+        structured_content={"automation_receipt": standalone_save_receipt},
+        transcript_persistence_status="persisted",
+    ))
+    assert [event["type"] for event in events] == ["RUN_FINISHED"]
