@@ -37,7 +37,9 @@ class ClaimRepository:
 
     async def mark_task_running(
         self, task_id, tenant_id, *, claim_token, lease_seconds, created_by,
+        authorize_claim,
     ):
+        await authorize_claim(self)
         if await self.get_task(task_id, tenant_id) is None or self.running:
             return None
         self.owner = claim_token
@@ -84,7 +86,8 @@ def user(tenant="tenant-a"):
 
 @pytest.fixture(autouse=True)
 def fresh_claim_principal(monkeypatch):
-    async def resolve(*, user_id, tenant_id):
+    async def resolve(*, user_id, tenant_id, db_session):
+        assert db_session is not None
         return UserData(user_id=user_id, tenant_id=tenant_id, roles=["user"])
     monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
 

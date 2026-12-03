@@ -420,8 +420,9 @@ class SqlAutomationRepository:
         claim_token: str,
         lease_seconds: int,
         created_by: str,
+        authorize_claim: Callable[[AsyncSession], Awaitable[None]],
     ) -> Optional[Dict[str, Any]]:
-        """Atomically acquire the task; refuse a live or unfenced legacy owner.
+        """Atomically authorize and acquire the task; refuse an existing owner.
 
         Concurrent UPDATEs serialize on the PostgreSQL row. The later caller
         sees the committed Running claim and gets no row. Claim tokens are
@@ -429,8 +430,13 @@ class SqlAutomationRepository:
         """
         if lease_seconds <= 0:
             raise ValueError("Task lease_seconds must be positive")
+        if not callable(authorize_claim):
+            raise PermissionError("saved_task_claim_authorization_required")
         token = str(uuid.UUID(claim_token))
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            # Lock fresh account authority before the task row and hold it
+            # through the execution-start receipt and transaction commit.
+            await authorize_claim(session)
             result = await session.execute(
                 text(
                     """

@@ -27,6 +27,11 @@ pytestmark = [
 ]
 
 
+async def _fixture_authorize_claim(session):
+    """Isolated repository CAS proof; does not certify account authorization."""
+    assert session.in_transaction()
+
+
 async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
     import asyncpg
 
@@ -155,13 +160,29 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
             """,
             task_id, tenant, user,
         )
+        async def deny_claim(session):
+            assert session.in_transaction()
+            raise PermissionError("revoked before claim")
+
+        with pytest.raises(PermissionError, match="revoked before claim"):
+            await repo.mark_task_running(
+                task_id, str(tenant), claim_token=str(uuid.uuid4()),
+                lease_seconds=60, created_by=str(user), authorize_claim=deny_claim,
+            )
+        untouched = await repo.get_task(task_id, str(tenant), created_by=str(user))
+        assert untouched["status"] == "Pending"
+        assert untouched["runCount"] == 0
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.outcome_records"
+        ) == 0
+
         lease_1, lease_2, lease_3 = (str(uuid.uuid4()) for _ in range(3))
         outcomes = await asyncio.gather(
             repo.mark_task_running(
-                task_id, str(tenant), claim_token=lease_1, lease_seconds=60, created_by=str(user),
+                task_id, str(tenant), claim_token=lease_1, lease_seconds=60, created_by=str(user), authorize_claim=_fixture_authorize_claim,
             ),
             repo.mark_task_running(
-                task_id, str(tenant), claim_token=lease_2, lease_seconds=60, created_by=str(user),
+                task_id, str(tenant), claim_token=lease_2, lease_seconds=60, created_by=str(user), authorize_claim=_fixture_authorize_claim,
             ),
         )
         assert sum(result is not None for result in outcomes) == 1
@@ -174,7 +195,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         ) is None, "Same tenant does not authorize reading another creator's task"
         assert await repo.mark_task_running(
             task_id, str(tenant), claim_token=str(uuid.uuid4()),
-            lease_seconds=60, created_by=str(uuid.uuid4()),
+            lease_seconds=60, created_by=str(uuid.uuid4()), authorize_claim=_fixture_authorize_claim,
         ) is None, "A same-tenant nonowner must not steal execution"
         assert await repo.renew_task_claim(
             task_id, str(tenant), claim_token=loser, lease_seconds=60,
@@ -205,7 +226,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
             task_id, str(tenant), claim_token=winner, lease_seconds=60,
         ) is False
         recovered = await repo.mark_task_running(
-            task_id, str(tenant), claim_token=lease_3, lease_seconds=60, created_by=str(user),
+            task_id, str(tenant), claim_token=lease_3, lease_seconds=60, created_by=str(user), authorize_claim=_fixture_authorize_claim,
         )
         assert recovered is not None
         assert recovered["runCount"] == 2
@@ -232,7 +253,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         assert terminal["executionId"] == lease_3
         assert await repo.mark_task_running(
             task_id, str(tenant), claim_token=str(uuid.uuid4()),
-            lease_seconds=60, created_by=str(user),
+            lease_seconds=60, created_by=str(user), authorize_claim=_fixture_authorize_claim,
         ) is None, "A pending review cannot be overwritten by a new run"
         assert await repo.review_task(
             task_id, str(tenant), user_id=str(uuid.uuid4()),
@@ -362,7 +383,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         lease_4 = str(uuid.uuid4())
         repeated = await repo.mark_task_running(
             task_id, str(tenant), claim_token=lease_4,
-            lease_seconds=60, created_by=str(user),
+            lease_seconds=60, created_by=str(user), authorize_claim=_fixture_authorize_claim,
         )
         assert repeated is not None
         assert repeated["runCount"] == 3
@@ -427,7 +448,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         with pytest.raises(Exception):
             await repo.mark_task_running(
                 task_id, str(tenant), claim_token=str(uuid.uuid4()),
-                lease_seconds=60, created_by=str(user),
+                lease_seconds=60, created_by=str(user), authorize_claim=_fixture_authorize_claim,
             )
         rolled_back_claim = await repo.get_task(
             task_id, str(tenant), created_by=str(user),
@@ -460,7 +481,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         lease_5 = str(uuid.uuid4())
         assert await repo.mark_task_running(
             task_id, str(tenant), claim_token=lease_5,
-            lease_seconds=60, created_by=str(user),
+            lease_seconds=60, created_by=str(user), authorize_claim=_fixture_authorize_claim,
         )
         assert await repo.complete_task(
             task_id, str(tenant), claim_token=lease_5,
@@ -495,7 +516,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         lease_6 = str(uuid.uuid4())
         assert await repo.mark_task_running(
             task_id, str(tenant), claim_token=lease_6,
-            lease_seconds=60, created_by=str(user),
+            lease_seconds=60, created_by=str(user), authorize_claim=_fixture_authorize_claim,
         )
         assert await repo.complete_task(
             task_id, str(tenant), claim_token=lease_6,
@@ -601,7 +622,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         )
         assert await repo.mark_task_running(
             task_id, str(tenant), claim_token=str(uuid.uuid4()),
-            lease_seconds=60, created_by=str(user),
+            lease_seconds=60, created_by=str(user), authorize_claim=_fixture_authorize_claim,
         ) is None
     finally:
         await connection.execute("DROP TABLE IF EXISTS public.outcome_records")

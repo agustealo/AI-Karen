@@ -310,6 +310,27 @@ class AuthService(BaseService):
             status=status,
         )
 
+    async def lock_user_account_in_transaction(
+        self, *, user_id: str, tenant_id: str, db_session: AsyncSession,
+    ) -> Optional[UserAccount]:
+        """Read current account authority under a caller-owned PostgreSQL row lock.
+
+        This is an account fence, not a session witness or an execution grant.
+        The caller must check entitlement and retain the transaction through
+        admission. Match the account-first ordering of session revocation.
+        """
+        if not db_session.in_transaction() or db_session.get_bind().dialect.name != "postgresql":
+            raise RuntimeError("Account authorization requires an active PostgreSQL transaction")
+        actor = uuid.UUID(user_id)
+        tenant = uuid.UUID(tenant_id)
+        result = await db_session.execute(
+            select(AuthUser).where(
+                AuthUser.user_id == actor, AuthUser.tenant_id == tenant,
+            ).with_for_update().execution_options(populate_existing=True)
+        )
+        row = result.scalar_one_or_none()
+        return self._build_user_account(row) if row is not None else None
+
     async def _persist_auth_session(
         self,
         user_id: str,

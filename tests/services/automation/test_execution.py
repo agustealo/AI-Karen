@@ -17,7 +17,8 @@ from ai_karen_engine.services.auth.auth_service import UserStatus
 
 @pytest.fixture
 def fresh_execution_principal(monkeypatch):
-    async def fresh(*, user_id, tenant_id):
+    async def fresh(*, user_id, tenant_id, db_session):
+        assert db_session is not None
         return UserData(user_id=user_id, tenant_id=tenant_id, roles=["user"])
 
     monkeypatch.setattr(execution, "resolve_scheduled_principal", fresh)
@@ -30,7 +31,9 @@ class FakeRepository:
 
     async def mark_task_running(
         self, task_id, tenant_id, *, claim_token, lease_seconds, created_by,
+        authorize_claim,
     ):
+        await authorize_claim(self)
         self.claims.append((task_id, tenant_id, claim_token, lease_seconds))
         if task_id == "missing":
             return None
@@ -255,3 +258,34 @@ async def test_fresh_account_cannot_expand_original_execution_authority(monkeypa
     result = await execution.execute_saved_task("task-a", user=original, repository=repo)
     assert result.task["status"] == "ReviewRequired"
     assert len(repo.claims) == 1
+
+
+
+@pytest.mark.asyncio
+async def test_transactional_principal_lookup_uses_canonical_account_lock(monkeypatch):
+    transaction = object()
+    account = SimpleNamespace(
+        id="user-a", email="user@example.com", username="user-a",
+        roles=["user"], tenant_id="tenant-a", full_name="User A",
+        preferences={}, is_verified=True, status=UserStatus.ACTIVE,
+    )
+
+    class FakeAuth:
+        async def lock_user_account_in_transaction(self, *, user_id, tenant_id, db_session):
+            assert (user_id, tenant_id) == ("user-a", "tenant-a")
+            assert db_session is transaction
+            return account
+
+        async def list_users(self, **kwargs):
+            pytest.fail("Transactional admission must not use a separate read")
+
+    async def auth_service():
+        return FakeAuth()
+
+    monkeypatch.setattr(execution, "get_auth_service", auth_service)
+    principal = await execution.resolve_scheduled_principal(
+        user_id="user-a", tenant_id="tenant-a", db_session=transaction,
+    )
+    assert principal.user_id == "user-a"
+    assert principal.tenant_id == "tenant-a"
+    assert principal.roles == ["user"]

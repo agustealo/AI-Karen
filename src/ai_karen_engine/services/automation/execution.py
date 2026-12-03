@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from ai_karen_engine.auth.auth_service import get_auth_service
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
@@ -87,14 +89,18 @@ async def resolve_scheduled_principal(
     *,
     user_id: str,
     tenant_id: str,
+    db_session: Optional[AsyncSession] = None,
 ) -> UserData:
-    """Resolve an automation owner against fresh database-backed auth state."""
+    """Resolve fresh authority; lock the account for transactional admission."""
     auth = await get_auth_service()
-    account = await get_fresh_user_by_id(
-        auth,
-        user_id=user_id,
-        tenant_id=tenant_id,
-    )
+    if db_session is None:
+        account = await get_fresh_user_by_id(
+            auth, user_id=user_id, tenant_id=tenant_id,
+        )
+    else:
+        account = await auth.lock_user_account_in_transaction(
+            user_id=user_id, tenant_id=tenant_id, db_session=db_session,
+        )
     if account is None:
         raise AutomationPrincipalUnavailable("Schedule owner no longer exists in tenant")
     if account.status != UserStatus.ACTIVE:
@@ -341,17 +347,19 @@ def _require_saved_task_execution(user: UserData) -> None:
         raise AutomationTaskExecutionForbidden("saved_task_execution_not_authorized")
 
 
-async def _revalidate_saved_task_execution(user: UserData) -> None:
-    """Fail closed on revoked or changed privileges before durable admission.
+async def _revalidate_saved_task_execution(
+    user: UserData, *, db_session: AsyncSession,
+) -> None:
+    """Fence current account authority inside the execution claim transaction.
 
-    Reuse the automation principal resolver. Fresh privileges cannot augment
-    the original invocation: any loss of its roles or effective permissions
-    requires a fresh authenticated request. This is a preclaim account check,
-    not an atomic session/claim lock or an authorization for agent tools.
+    Fresh privileges cannot augment the original invocation. This account-row
+    fence does not certify an active session or authorize agent tools.
     """
+    _require_saved_task_execution(user)
     try:
         fresh = await resolve_scheduled_principal(
             user_id=str(user.user_id), tenant_id=str(user.tenant_id),
+            db_session=db_session,
         )
     except AutomationPrincipalUnavailable as exc:
         raise AutomationTaskExecutionForbidden("saved_task_principal_unavailable") from exc
@@ -400,12 +408,14 @@ async def execute_saved_task(
     owned = await repo.get_task(task_id, tenant_id, created_by=user_id)
     if owned is None:
         raise AutomationTargetNotFound("Task not found")
-    await _revalidate_saved_task_execution(user)
+    async def authorize_claim(db_session: AsyncSession) -> None:
+        await _revalidate_saved_task_execution(user, db_session=db_session)
+
     claim_token = str(uuid.uuid4())
     task = await repo.mark_task_running(
         task_id, tenant_id,
         claim_token=claim_token, lease_seconds=lease_seconds,
-        created_by=user_id,
+        created_by=user_id, authorize_claim=authorize_claim,
     )
     if task is None:
         if await repo.get_task(task_id, tenant_id, created_by=user_id) is None:
