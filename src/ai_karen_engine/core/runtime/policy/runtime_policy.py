@@ -24,6 +24,7 @@ from ai_karen_engine.core.runtime.contracts import (
     AuthorizedExecutionPlan,
     DegradationState,
     ExecutionBudget,
+    ExecutionContext,
     ExecutionTopology,
 )
 from ai_karen_engine.core.runtime.policy.reasoning_policy import (
@@ -377,6 +378,12 @@ class RuntimePolicyEnforcer:
         request role, detached task, or revoked permission cannot act as a grant.
         No model, endpoint, or credential selection occurs here.
         """
+        from ai_karen_engine.config.runtime import local_only_mode_enabled
+
+        # Recheck the deployment restriction for every external attempt,
+        # including governed callers outside the direct-chat constructor.
+        if local_only_mode_enabled():
+            return False
         if (
             not plan.policy_decision_id
             or not plan.matches_execution_scope(
@@ -922,17 +929,16 @@ class RuntimePolicyEnforcer:
                 raise PermissionError("runtime_model_policy_issuance_invalid")
 
     def bind_standalone_search_policy(
-        self, *, context: Any, decision: PolicyDecision,
+        self, *, owner: object, context: ExecutionContext, decision: PolicyDecision,
         plan: AuthorizedExecutionPlan, payload: Dict[str, Any],
-    ) -> None:
+    ) -> tuple[Any, ...]:
         """Bind one fresh issuer-approved standalone Search invocation."""
         from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
-        from ai_karen_engine.extensions.contracts import ExtensionExecutionContext
 
         with self._issued_model_lock:
             issued = decision.__dict__.get("_issued_standalone_search_plan")
             if (
-                not isinstance(context, ExtensionExecutionContext)
+                not isinstance(context, ExecutionContext)
                 or not isinstance(plan, AuthorizedExecutionPlan)
                 or not isinstance(issued, AuthorizedExecutionPlan)
                 or not self._matches_issued_model_claims(decision)
@@ -949,31 +955,30 @@ class RuntimePolicyEnforcer:
                 or context.allowed_capabilities != plan.allowed_capabilities
                 or context.resource_scope != plan.resource_scope
                 or decision.__dict__.get("_issued_model_context") is not None
-                or context.__dict__.get("_runtime_authority") is not None
-                or context.__dict__.get("_standalone_search_authority") is not None
             ):
                 raise PermissionError("extension_runtime_authority_invalid")
             meter = ExecutionBudgetMeter(plan.budget)
             meter.start()
             # Existing issuer decision identity prevents a second bind (even
             # with a copied plan). Keep the immutable scope and payload witness.
-            binding = (context, decision, plan, meter, deepcopy(context.to_audit_dict()),
-                       deepcopy(payload))
-            decision.__dict__["_issued_model_context"] = context
+            binding = (owner, decision, plan, meter, deepcopy(context), deepcopy(payload))
+            decision.__dict__["_issued_model_context"] = owner
             decision.__dict__["_standalone_search_binding"] = binding
             decision.__dict__["_standalone_search_phase"] = "bound"
-            object.__setattr__(context, "_standalone_search_authority", (self, binding))
+            return binding
 
     def verify_standalone_search_policy(
-        self, *, context: Any, binding: Any, payload: Optional[Dict[str, Any]] = None,
+        self, *, owner: object, context: ExecutionContext, binding: Any,
+        payload: Optional[Dict[str, Any]] = None,
         transition: Optional[str] = None,
     ) -> tuple[Any, Any]:
         """Verify the original grant and optionally claim one execution phase."""
         with self._issued_model_lock:
-            owner, decision, plan, meter, scope, committed_payload = binding
+            bound_owner, decision, plan, meter, scope, committed_payload = binding
             if (
-                owner is not context
-                or decision.__dict__.get("_issued_model_context") is not context
+                bound_owner is not owner
+                or not isinstance(context, ExecutionContext)
+                or decision.__dict__.get("_issued_model_context") is not owner
                 or decision.__dict__.get("_standalone_search_binding") is not binding
                 or not self._matches_issued_model_claims(decision)
                 or not decision.allowed or decision.requires_human_gate
@@ -981,7 +986,7 @@ class RuntimePolicyEnforcer:
                 or decision.to_authorized_plan() != plan
                 or meter.budget is not plan.budget
                 or not meter.retains_initial_budget_limits()
-                or context.to_audit_dict() != scope
+                or context != scope
                 or (payload is not None and payload != committed_payload)
             ):
                 raise PermissionError("extension_runtime_authority_invalid")

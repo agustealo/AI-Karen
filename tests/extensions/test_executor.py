@@ -995,14 +995,11 @@ async def test_standalone_search_issuer_grant_is_scoped_and_single_use(scenario)
     context = replace(_context(), policy_decision_id=plan.policy_decision_id)
     payload = {"message": "hello"}
     if scenario != "unbound":
-        issuer.bind_standalone_search_policy(
-            context=context, decision=decision, plan=plan, payload=payload,
-        )
+        context.bind_standalone_search_authority(issuer, decision, plan, payload)
     if scenario == "rebind":
         with pytest.raises(PermissionError):
-            issuer.bind_standalone_search_policy(
-                context=replace(context), decision=decision,
-                plan=decision.to_authorized_plan(), payload=payload,
+            replace(context).bind_standalone_search_authority(
+                issuer, decision, decision.to_authorized_plan(), payload,
             )
         return
     if scenario == "copied_context":

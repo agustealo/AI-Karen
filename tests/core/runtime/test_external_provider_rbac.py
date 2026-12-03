@@ -65,6 +65,39 @@ def _permitted(context: ChatExecutionContext, policies: ExpressionPolicyConfig |
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_local_only_setting(monkeypatch):
+    monkeypatch.delenv("KAREN_LOCAL_ONLY_MODE", raising=False)
+
+
+@pytest.mark.parametrize("value", ["1", "TRUE", "yes", "on", "", " ", "invalid"])
+def test_strict_deployment_restriction_denies_external_even_with_opt_in(monkeypatch, value):
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", value)
+    assert _permitted(_context(principal_roles=["admin"])) is False
+    assert _permitted(
+        _context(),
+        policies=ExpressionPolicyConfig(
+            allow_external_engines=True, require_admin_for_external=False,
+        ),
+    ) is False
+
+
+@pytest.mark.parametrize("value", ["0", "FALSE", "no", "off"])
+def test_explicit_false_preserves_existing_external_authorization(monkeypatch, value):
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", value)
+    assert _permitted(_context(principal_roles=["admin"])) is True
+    assert _permitted(_context()) is False
+
+
+def test_rechecks_strict_restriction_on_each_external_attempt(monkeypatch):
+    context, plan = _context(principal_roles=["admin"]), _plan()
+    assert _permitted(context, plan=plan) is True
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", "true")
+    assert _permitted(context, plan=plan) is False
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", "false")
+    assert _permitted(context, plan=plan) is True
+
+
 def test_authenticated_administrator_can_use_enabled_cloud() -> None:
     assert _permitted(_context(principal_roles=["admin"])) is True
     assert _permitted(_context(principal_roles=["super_admin"])) is True

@@ -1840,9 +1840,9 @@ class PluginService:
                 return failure("extension_runtime_authority_invalid", "Original runtime authority does not match plugin execution")
         elif standalone_search_decision is not None:
             try:
-                self._policy_enforcer.bind_standalone_search_policy(
-                    context=context, decision=standalone_search_decision,
-                    plan=authorized_plan, payload=validated_parameters,
+                context.bind_standalone_search_authority(
+                    self._policy_enforcer, standalone_search_decision,
+                    authorized_plan, validated_parameters,
                 )
             except (PermissionError, ValueError, TypeError):
                 return failure("extension_runtime_authority_invalid", "Standalone search authority is invalid")
