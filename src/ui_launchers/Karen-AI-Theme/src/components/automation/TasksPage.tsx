@@ -160,9 +160,10 @@ export default function TasksPage({
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const [verificationSchemaJson, setVerificationSchemaJson] = useState("");
 
-  const fetchLiveData = useCallback(async () => {
+  const fetchLiveData = useCallback(async (scope?: ApiPrincipalScope) => {
     const owner = principal;
-    if (principalRef.current !== owner) return;
+    const current = () => principalRef.current === owner && (!scope || isCurrentApiPrincipalScope(scope));
+    if (!current()) return;
     const revision = ++dataRevision.current;
     if (!owner) {
       setTasks([]); setAgents([]); setTasksOwner(null); setAgentsOwner(null);
@@ -180,14 +181,14 @@ export default function TasksPage({
 
     try {
       const { apiClient } = await import("@/lib/api");
-      if (principalRef.current !== owner || dataRevision.current !== revision) return;
+      if (!current() || dataRevision.current !== revision) return;
       const [taskResult, agentResult] = await Promise.allSettled([
-        apiClient.get<Task[]>("/api/tasks/"),
+        apiClient.get<Task[]>("/api/tasks/", scope),
         apiClient.get<{ agents?: Array<Omit<AgentOption, "capabilities"> & { capabilities?: string[] }> }>(
-          "/api/agent-runtime/catalog",
+          "/api/agent-runtime/catalog", scope,
         ),
       ]);
-      if (principalRef.current !== owner || dataRevision.current !== revision) return;
+      if (!current() || dataRevision.current !== revision) return;
       if (taskResult.status === "fulfilled" && Array.isArray(taskResult.value)) {
         setTasks(taskResult.value);
         setTasksFetchError(false);
@@ -209,13 +210,13 @@ export default function TasksPage({
         setErrorMsg(current => current || "Failed to verify available agents.");
       }
     } catch (error) {
-      if (principalRef.current !== owner || dataRevision.current !== revision) return;
+      if (!current() || dataRevision.current !== revision) return;
       setTasks([]); setAgents([]);
       setTasksOwner(owner); setAgentsOwner(null);
       setTasksFetchError(true);
       setErrorMsg(error instanceof Error ? error.message : "Failed to fetch tasks.");
     } finally {
-      if (principalRef.current === owner && dataRevision.current === revision) {
+      if (current() && dataRevision.current === revision) {
         setIsLoading(false); setIsAgentsLoading(false);
       }
     }
@@ -327,14 +328,14 @@ export default function TasksPage({
       if (!current()) return;
       // Neither local submission nor a returned HTTP response is the durable
       // execution status; re-read the canonical owned inventory.
-      await fetchLiveData();
+      await fetchLiveData(scope);
     } catch {
       if (!current()) return;
       setExecutionNotice({
         scope, taskId: task.id,
         message: "The execution request outcome could not be verified. Check the saved task status before starting another attempt. Karen did not automatically retry.",
       });
-      await fetchLiveData();
+      await fetchLiveData(scope);
     } finally {
       executionRequests.current.delete(key);
       setPendingExecutionKeys(new Set(executionRequests.current));
@@ -540,7 +541,7 @@ export default function TasksPage({
         <div className="min-w-0 space-y-4 xl:col-span-2">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold">Defined Tasks</h3>
-            <Button variant="outline" size="sm" onClick={fetchLiveData} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
+            <Button variant="outline" size="sm" onClick={() => void fetchLiveData()} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
           </div>
           
           {isAuthLoading ? (

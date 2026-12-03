@@ -92,10 +92,11 @@ describe("KARI OS task and job principal isolation", () => {
     expect(mocks.post).toHaveBeenCalledWith("/api/tasks/task-a/execute", {}, {},
       { tenant_id: "tenant-A", user_id: "user-A", revision: 1 });
     expect((run as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByRole("status").textContent).toContain("Waiting for the backend response");
+    expect(screen.getByText("Execution request in progress. Waiting for the backend response.")).toBeTruthy();
     status = "ReviewRequired";
     await act(async () => { response.resolve({ status: "ReviewRequired" }); });
     expect(await screen.findByText("Awaiting verification")).toBeTruthy();
+    expect(mocks.get).toHaveBeenCalledWith("/api/tasks/", { tenant_id: "tenant-A", user_id: "user-A", revision: 1 });
     expect((screen.getByRole("button", { name: "Run task Task A" }) as HTMLButtonElement).disabled).toBe(true);
     expect(mocks.post).toHaveBeenCalledTimes(1);
   });
