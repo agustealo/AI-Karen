@@ -231,7 +231,16 @@ exit "$SMOKE_STATUS"
         required, diagnostic = workflow.split("\n  native-scheduling-comparison:\n", 1)
         self.assertIn("native_scheduling_comparison:\n", required)
         self.assertIn("type: boolean\n        default: false", required)
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.native_scheduling_comparison == true", diagnostic)
+        expected_gate = (
+            "    if: >-\n"
+            "      (github.event_name == 'workflow_dispatch' && inputs.native_scheduling_comparison == true)\n"
+            "      || (github.event_name == 'pull_request' && github.event.action == 'synchronize'\n"
+            "          && github.event.pull_request.head.repo.full_name == github.repository\n"
+            "          && contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-comparison'))\n"
+        )
+        self.assertIn(expected_gate, diagnostic)
+        self.assertEqual(diagnostic.count("if: >-"), 1)
+        self.assertNotIn("ci:native-scheduling-comparison", required)
         self.assertIn("OLLAMA_NUM_PARALLEL=2", required)
         self.assertIn("exit \"$smoke_status\"", required)
         self.assertNotIn("continue-on-error:", diagnostic)

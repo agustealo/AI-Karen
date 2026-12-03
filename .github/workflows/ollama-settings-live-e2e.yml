@@ -293,7 +293,11 @@ jobs:
 
   native-scheduling-comparison:
     # Diagnostic only. Never replace the ordinary acceptance or cancellation job.
-    if: github.event_name == 'workflow_dispatch' && inputs.native_scheduling_comparison == true
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.native_scheduling_comparison == true)
+      || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-comparison'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
