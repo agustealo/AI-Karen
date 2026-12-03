@@ -166,7 +166,7 @@ async def test_native_latency_runs_only_verified_sequential_trials(
         payload = json.loads(request.content)
         calls.append(payload)
         assert payload["model"] == "fixture:latest"
-        assert payload["stream"] is False
+        assert payload["stream"] is (len(calls) == 3)
         assert payload["options"]["num_predict"] == 512
         assert payload["options"]["temperature"] == 0.0
         if len(calls) == 1:
@@ -196,6 +196,8 @@ async def test_native_latency_runs_only_verified_sequential_trials(
                 raise httpx.ReadTimeout("private-error-marker")
             if case == "representative_invalid":
                 return httpx.Response(200, json={"private": "unverified"})
+        if len(calls) == 3:
+            return httpx.Response(200, content=(json.dumps(_native_latency_payload()) + "\n").encode())
         return httpx.Response(200, json=_native_latency_payload())
 
     original_client = httpx.AsyncClient
@@ -233,6 +235,10 @@ async def test_native_latency_runs_only_verified_sequential_trials(
         }.get(case, "observed")
         assert representative["workload_scope"] == "synthetic_source_owned_prompt_shape"
         assert representative["messages"] == 3
+        assert representative["transport_mode"] == "native_ndjson_stream"
+        if case == "both_complete":
+            assert representative["content_events"] == 1
+            assert representative["first_content_ms"] is not None
         assert representative["content_chars"] == sum(
             len(m["content"]) for m in calls[2]["messages"]
         )
@@ -256,3 +262,91 @@ def test_representative_latency_shape_reuses_canonical_source_and_user_turn():
     }
     assert messages[2] == {"role": "user", "content": probe._LATENCY_PROMPT}
     assert all(set(m) == {"role", "content"} for m in messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,expected", [
+    ("complete", "observed"),
+    ("timeout_after_content", "deadline_exceeded"),
+    ("timeout_after_thinking", "deadline_exceeded"),
+    ("missing_terminal", "unavailable"),
+    ("foreign_model", "unavailable"),
+    ("duplicate_terminal", "unavailable"),
+    ("trailing_event", "unavailable"),
+    ("oversize", "unavailable"),
+    ("malformed", "unavailable"),
+    ("empty_content", "unavailable"),
+    ("invalid_metrics", "unavailable"),
+])
+async def test_representative_stream_observes_redacted_bounded_progress(case, expected):
+    import json
+    import httpx
+    from scripts.ci import ollama_live_cancellation_probe as probe
+
+    model = "fixture:latest"
+    content = {"model": model, "done": False,
+               "message": {"role": "assistant", "content": "private-output-marker"}}
+    thinking = {"model": model, "done": False,
+                "message": {"role": "assistant", "content": "",
+                            "thinking": "private-thinking-marker"}}
+    terminal = _native_latency_payload()
+    terminal["message"]["content"] = ""
+    if case == "foreign_model":
+        terminal["model"] = "foreign"
+    if case == "invalid_metrics":
+        terminal["eval_count"] = 513
+
+    def line(value):
+        return (json.dumps(value) + "\n").encode()
+
+    class Wire(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield line(thinking)
+            if case == "timeout_after_thinking":
+                raise httpx.ReadTimeout("private-error-marker")
+            if case != "empty_content":
+                raw = line(content)
+                yield raw[:17]
+                yield raw[17:]
+            if case == "timeout_after_content":
+                raise httpx.ReadTimeout("private-error-marker")
+            if case == "missing_terminal":
+                return
+            if case == "oversize":
+                yield b"x" * (1024 * 1024 + 1)
+                return
+            if case == "malformed":
+                yield b"not-json\n"
+                return
+            yield line(terminal)
+            if case == "duplicate_terminal":
+                yield line(terminal)
+            if case == "trailing_event":
+                yield line(content)
+
+    def handler(request):
+        payload = json.loads(request.content)
+        assert payload["stream"] is True
+        assert payload["options"]["num_predict"] == 512
+        return httpx.Response(200, stream=Wire())
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:11434", transport=httpx.MockTransport(handler),
+    ) as client:
+        result = await probe._measure_native_stream_latency(
+            client, model, messages=[{"role": "user", "content": "synthetic"}],
+        )
+    assert result["status"] == expected
+    assert result["thinking_events"] == 1
+    assert result["first_thinking_ms"] is not None
+    assert result["content_events"] == (0 if case in {"timeout_after_thinking", "empty_content"} else 1)
+    if result["content_events"]:
+        assert result["first_content_ms"] >= result["first_thinking_ms"]
+    else:
+        assert result["first_content_ms"] is None
+    assert ("generated_tokens" in result) is (expected == "observed")
+    if expected == "observed":
+        assert result["generated_tokens"] == 40
+        assert result["stream_events"] == 3
+    for private in ("private-output-marker", "private-thinking-marker", "private-error-marker"):
+        assert private not in str(result)

@@ -228,13 +228,16 @@ _LATENCY_OUTPUT_TOKENS = 512
 _LATENCY_PROMPT = "In one sentence, explain what a lighthouse does for ships at night."
 
 
-def _latency_metrics(payload: dict, model: str) -> dict:
+def _latency_metrics(
+    payload: dict, model: str, *, content_observed: bool = False,
+) -> dict:
     message = payload.get("message")
     if not (
         payload.get("model") == model and payload.get("done") is True
         and payload.get("done_reason") in ("stop", "length")
         and isinstance(message, dict) and message.get("role") == "assistant"
-        and isinstance(message.get("content"), str) and message["content"].strip()
+        and isinstance(message.get("content"), str)
+        and (content_observed or message["content"].strip())
     ):
         raise LiveInferenceProofError("native_latency_terminal_unverified")
     keys = ("total_duration", "load_duration", "prompt_eval_duration",
@@ -323,6 +326,86 @@ async def _measure_native_latency(
     return outcome
 
 
+
+async def _measure_native_stream_latency(
+    client: httpx.AsyncClient, model: str, *, messages: list[dict[str, str]],
+) -> dict:
+    """Observe a bounded native NDJSON prefix even if no terminal arrives.
+
+    Event arrival is client-observed, not daemon queue or tokenizer timing.
+    Keep only counts, elapsed times and verified terminal metrics in the report.
+    """
+    started = time.perf_counter()
+    progress = {
+        "first_content_ms": None, "first_thinking_ms": None,
+        "content_events": 0, "thinking_events": 0, "stream_events": 0,
+    }
+    terminal = None
+    content_observed = False
+    pending = bytearray()
+    received = 0
+
+    def observe(raw: bytes) -> None:
+        nonlocal terminal, content_observed
+        if not raw.strip():
+            return
+        if terminal is not None or progress["stream_events"] >= 4096:
+            raise LiveInferenceProofError("native_latency_stream_unverified")
+        event = json.loads(raw)
+        if not isinstance(event, dict) or (
+            event.get("model") != model or type(event.get("done")) is not bool
+            or "error" in event
+        ):
+            raise LiveInferenceProofError("native_latency_stream_unverified")
+        message = event.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            raise LiveInferenceProofError("native_latency_stream_unverified")
+        content = message.get("content")
+        thinking = message.get("thinking", "")
+        if not isinstance(content, str) or not isinstance(thinking, str):
+            raise LiveInferenceProofError("native_latency_stream_unverified")
+        progress["stream_events"] += 1
+        elapsed = round((time.perf_counter() - started) * 1000, 3)
+        for field, value in (("content", content), ("thinking", thinking)):
+            if value:
+                progress[field + "_events"] += 1
+                if progress["first_" + field + "_ms"] is None:
+                    progress["first_" + field + "_ms"] = elapsed
+        content_observed = content_observed or bool(content.strip())
+        if event["done"]:
+            terminal = _latency_metrics(event, model, content_observed=content_observed)
+
+    try:
+        async with asyncio.timeout(_LATENCY_SECONDS):
+            async with client.stream("POST", "/api/chat", json={
+                "model": model, "messages": messages, "stream": True,
+                "options": {"temperature": 0.0, "num_predict": _LATENCY_OUTPUT_TOKENS},
+            }) as response:
+                response.raise_for_status()
+                # Do not specify a chunk size: buffering would hide first-event timing.
+                async for chunk in response.aiter_bytes():
+                    received += len(chunk)
+                    if received > 1024 * 1024:
+                        raise LiveInferenceProofError("native_latency_response_too_large")
+                    pending.extend(chunk)
+                    while (end := pending.find(b"\n")) >= 0:
+                        observe(bytes(pending[:end]))
+                        del pending[:end + 1]
+                if pending:
+                    observe(bytes(pending))
+            if terminal is None:
+                raise LiveInferenceProofError("native_latency_terminal_unverified")
+        outcome = {"status": "observed", **terminal}
+    except (TimeoutError, httpx.TimeoutException):
+        outcome = {"status": "deadline_exceeded"}
+    except Exception:
+        outcome = {"status": "unavailable"}
+    return {
+        **outcome, **progress, "transport_mode": "native_ndjson_stream",
+        "wall_ms": round((time.perf_counter() - started) * 1000, 3),
+    }
+
+
 async def _latency_manifest(client: httpx.AsyncClient, model: str) -> str:
     from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
         parse_ollama_revision_inventory,
@@ -394,7 +477,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         "workload_scope": "synthetic_source_owned_prompt_shape",
                         "messages": len(messages),
                         "content_chars": sum(len(m["content"]) for m in messages),
-                        **await _measure_native_latency(native, model, messages=messages),
+                        **await _measure_native_stream_latency(native, model, messages=messages),
                     }
             async with asyncio.timeout(_LATENCY_SECONDS):
                 report["revision_consistent"] = (
