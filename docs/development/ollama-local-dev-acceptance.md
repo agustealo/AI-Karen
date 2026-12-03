@@ -57,3 +57,118 @@ Report exact source/API/daemon/model revisions, local hardware, cold/warm result
 ## D. Standalone save acceptance (separate from Ollama)
 
 After the ordinary-chat proposal producer is wired, exercise signed-in HTTP and SSE against the isolated local DB: stage an explicit save-only proposal, verify canonical completed-run attestation, affirm, confirm the one owner-scoped task row and original receipt, zero cron rows added and zero agent executions. Retry same commitment, revoke session, lose lease, expire proposal, change digest, switch tenant or persona, disable target agent, and deny a read-only principal. Validate refusal without mutation or generated success. A fixture-injected proposal is component evidence only, not consumer acceptance. Use the existing live automation claim suite with KAREN_TEST_POSTGRES_MEMORY=1 only on a disposable database; follow its existing workflow configuration.
+
+---
+
+## E. Consolidated local sprint handoff — 2026-12-03
+
+**Development checkpoint, not a release.** This section supersedes the older head/status references in A–D; their harness and security constraints remain applicable. Use branch `handoff/local-db-sprint-20261203`, not main, for integrated local testing. The final branch head includes this document and duplicate-test reconciliation; record the exact checkout with git rev-parse HEAD before every run. Main was `f5fe58e0aece19069cd551f5a36b233c6642d22d` at handoff. No protected/required gate was overridden and no production deployment was attempted.
+
+### E1. Integration inventory
+
+| Workstream | Exact incorporated parent | Earlier completed workflows |
+|---|---|---|
+| #1473 ARM native specialist contracts | be9cc047a81b527fc8208c7e354d3387f85d12e4 | 16/17 |
+| #1474 Karen Search controls, extraction, evidence and authorization | 9e56ceb6e0655efd329e32aeca39abbacdabe7bf | 22/23 |
+| #1475 Automation | 66123eaf1a38bc9a85490cda2653e13e6c5861c4 | predecessor 3c0a7ff713ee43af273c8d09c1edc05178820706: 26/27 |
+| #1476 Canonical local model runtime/prompt recovery | 7ed76065b277b6e3e72f23fc4b1feb7bbe549bb0 | 19/20 |
+| #1478 Typed formal reasoning | ba04ff03435b5e612edbf3dee1a51ed79b6a7365 | 14/17; Main Quality and First-Boot cancelled |
+
+The five prior revisions all failed Ollama Settings Live E2E. No inherited test run qualifies the combined branch. Actual merge commits: ARM 6f50379b2c3983a6e882c6e5fef413aacb75a9ce; runtime recovery 92475d15fab6f2d918317319d9e88f09c31a66f7; search 8fa8835fafecc2fb37781a089eaddc8a688aeaa0; formal reasoning f7056ca5e090ccd43eeb11b792103e94249f477f. All five exact parents were independently checked as ancestors of the integration head. Merge resolution used matching blob identities and exact-context hunks. Explicit exceptions preserved both opt-in diagnostic flags, standalone proof, latest compact premise assessment and separate formalization builder. Do not replace shared runtime/policy files with another PR's entire copy. The integration branch is not a native git merge execution result from this container: the GitHub Git objects were constructed and verified via the connector. Local checkout, syntax and integrated execution are still required.
+
+New #1475 candidate's Automation Authority run [47210806047](https://github.com/agustealo/AI-Karen/actions/runs/47210806047/job/144627369747) failed one of 43 task/job lifecycle tests: older unit fixture entered actual replay-recovery transaction and tried unavailable localhost PostgreSQL. Integration commit 734f08e15de96a51003bbfd8a1bef67b42c2cac3 repairs the unit fixture with scoped transaction/evidence assertions for both missing and matching terminal receipt; verifies no redispatch. No production weakening. This revision has NOT_RUN acceptance; preserve the original failed log. This handoff commit also removes two equivalent shadowed reasoning test definitions, retaining stricter 1820/1680 character ceilings and all assertions. Full integrated gates NOT_RUN. GitHub DNS is unavailable to the remote execution container.
+
+### E2. Checkout and protect your database
+
+Use a clean existing clone; commit or stash your own changes deliberately before switching. Do not reset or force-push.
+
+```bash
+git fetch origin
+git switch --track origin/handoff/local-db-sprint-20261203
+git rev-parse HEAD
+git status --short
+git diff --check origin/main...HEAD
+```
+
+If you already created a local tracking branch, switch to it and use git merge --ff-only origin/handoff/local-db-sprint-20261203. If you need to preserve another checkout, use git worktree add with a distinct local branch, but avoid starting duplicate Compose projects with the same container names or Supabase project/ports.
+
+1. Preserve existing .env and .env.local (copy example files only when missing). Back up retained local PostgreSQL data, review migrations and verify the backup before applying changes. Keep all credentials private. Supabase CLI project and `supabase/migrations/` own schema; use the local migration list/up workflow after checking installed CLI help and database identity. Never run supabase db reset against retained data. Migration 80 (standalone commitment receipts), 81 (task execution requests), 82 (job claims), 83 (shared requests), 84 (job abandonment) are new relative to pinned main; review them in order. Do not run legacy root SQL scripts as an alternate schema owner.
+2. Local Supabase database is port 54342. Host-side Python uses reachable loopback; Compose API uses host.docker.internal:54342. DATABASE_URL, POSTGRES_URL, AUTH_DATABASE_URL and DB_* must identify the same database. Redis is Compose-owned, SearXNG external web search only. Do not add a competing PostgreSQL service, auth owner, vector index or migration runner.
+3. Ensure .env points Ollama at an API-reachable /v1 base (normally http://host.docker.internal:11434/v1 for host-installed Ollama). Confirm the actual host listening/binding and firewall; do not expose the unauthenticated daemon publicly. Use strict local-only policy for local-only acceptance, never add a cloud fallback to conceal failure.
+4. Start Supabase, validate config and build the exact checkout's API/Web before using the established startup script.
+
+```bash
+supabase start
+supabase migration list --local
+# After verified backup and local migration review only:
+# supabase migration up --local
+docker compose config --quiet
+docker compose config --format json | python3 scripts/dev/verify_local_db_config.py
+docker compose build api web
+bash scripts/dev/start_docker_services.sh
+bash scripts/dev/status.sh
+curl --fail http://127.0.0.1:8000/health/live
+curl --fail http://127.0.0.1:8000/api/auth/health
+curl --fail http://127.0.0.1:8000/api/auth/first-run
+```
+
+Web http://127.0.0.1:8010; API http://127.0.0.1:8000. Bootstrap first owner only when required. Use a dedicated non-admin sanitized account for mutation/consumer acceptance, and a second account for isolation. Keep existing data and personal account out of tests.
+
+### E3. First executable gate: source and isolated database
+
+Use Python 3.11 (CI version), a dedicated venv, and exact workflow requirements. Keep raw output private. Re-read actual workflows at HEAD; the commands below mirror inspected test owners, not a new test system.
+
+```bash
+python -m venv .venv-handoff
+source .venv-handoff/bin/activate
+python -m pip install -r requirements/ci/quality.txt
+export PYTHONPATH=src
+bash -n scripts/ci/production-first-boot-smoke.sh
+bash -n scripts/ci/ollama_native_scheduling_comparison.sh
+python -m compileall -q src/ai_karen_engine/api_routes/automation src/ai_karen_engine/services/automation src/ai_karen_engine/services/job_service.py src/ai_karen_engine/persistence/repositories
+python -m unittest discover -s tests/ci -p test_ollama_revision_workflow.py
+python -m pytest -q tests/architecture/test_automation_authority.py
+python -m pytest -q tests/services/automation/test_execution.py tests/services/automation/test_job_execution.py tests/core/runtime/test_task_execution.py
+python -m pytest -q tests/services/automation/test_task_claim_ownership.py tests/services/automation/test_task_verification.py tests/services/automation/test_task_output_verification.py tests/services/automation/test_task_review_history.py tests/services/automation/test_task_tool_receipts.py tests/agent_medusa/test_governed_tool_receipts.py tests/services/test_governed_tool_cache_contract.py tests/api/test_task_definition_routes.py tests/api/test_job_execution_routes.py
+python -m pytest -q tests/services/automation/test_queue_lease.py tests/services/automation/test_cron_lease.py
+python -m pytest -q tests/services/automation/test_automation_repository_mapping.py tests/core/runtime/test_planner_direct_capability_route.py tests/services/automation/test_legacy_job_migration.py
+python -m pytest -q tests/core/reasoning/belief/test_belief.py tests/core/runtime/test_reasoning_provider_synthesis.py tests/core/runtime/test_persona_execution_snapshot.py tests/core/runtime/test_verification_strategy_pair_live_proof.py
+python -m pytest -q tests/agent_medusa/test_native_specialist_truth.py tests/agent_medusa/test_governed_tool_receipts.py
+```
+
+Reproduce the disposable `profile-memory-postgres` job in `.github/workflows/live-postgres-memory-proof.yml` with its own empty isolated pgvector DB, Redis, ledger setup and profile RLS fixture, Python `requirements/ci/chat.txt`. The helper `scripts/ci/start-postgres-container.sh` removes a generated CI-named container and uses fixed loopback port 5432; do not run it blindly on a workstation, or point tests at your retained Supabase DB. Set DATABASE_URL and REDIS_URL in a separate private test shell to the disposable fixture, then:
+
+```bash
+KAREN_TEST_POSTGRES_MEMORY=1 PYTHONPATH=src python -m pytest -q -rs tests/integration/test_live_automation_task_claims.py
+```
+
+Require actual executed tests, no skips. The fixture creates/drops tables and roles. A fully migrated retained app DB is not a substitute. Run live migration/least-privilege verification separately on an isolated fully migrated database. Re-run Main Quality, Chat System Burn, Context Authority, Plugin CI, Medusa, production first-boot and live PostgreSQL gates from the actual workflows. For the web workspace run dependency installation from its checked-in lockfile and npm run typecheck, npm run lint, npm run build; verify real browser interactions using e2e/README.md.
+
+### E4. Ollama blocker: reproduce before changing behavior
+
+Latest recovery #1476 [job 144598530685](https://github.com/agustealo/AI-Karen/actions/runs/47202738569/job/144598530685) passed real Ollama cancellation/survivor/cold reload, image build and revision capture; authenticated Settings-to-ordinary-chat failed HTTP 503, ExecutionDeadlineExceeded at gateway.py:139. Native diagnostic (qwen3:4b-instruct, manifest 0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0):
+- Cold short: 8108.724 ms wall, load 4307.773 ms, 34 output tokens, 12.959 tok/s.
+- Resident short: 2490.193 ms wall, load 0.741 ms, 31 output tokens, 12.957 tok/s.
+- Representative resident: 4065 characters, 2 messages, 512 output ceiling, 30031.365 ms wall; zero content/thinking/stream events; deadline_exceeded.
+- Structured resident not run in that trial. Native manifest consistency is not executed-weight attestation. Daemon queue time is not measured. Earlier recovery reached raw 10/12, effective 11/12 semantic calibration and failed strict qualification; transport success does not resolve semantic failure.
+
+Keep the original fixture, 30-second application deadline, 512 output ceiling and semantic gates. The 120-second outer probe timeout is not the application deadline. Record CPU/GPU/RAM, driver, actual model residency, Ollama version/digest, native manifest, runtime source/image SHA. Compare representative workload cold/resident, native and canonical governed transport separately. Measure first event, prompt/load/eval timing, output token count, queue evidence if available and end-to-end latency. Do not attribute unexplained wire wait to compute, or simply raise limits to pass. Do not warm the original cold acceptance trial with extra probes. Use sections A/B for authenticated Settings and disposable image smoke. Verify the local endpoint from API network, actual selected and actual executing provider, no forced override, fallback or canned response.
+
+For disposable daemon diagnostics, use the workflow's pinned image and model; avoid collision with your installed daemon. Cancellation explicitly unloads models. The separate native scheduling comparison harness uses fixed loopback 11434, creates/removes its own containers/volume, and requires free port plus explicit opt-in. Inspect it before running; do not stop another user's daemon. On a disposable host with the port available:
+```bash
+KAREN_CI_OLLAMA_SCHEDULING_PROOF=enabled PYTHONPATH=src bash scripts/ci/ollama_native_scheduling_comparison.sh combined
+```
+Run the mandatory smoke in section B first with unchanged flags. Optional formalization diagnostic: set KAREN_SMOKE_FORMALIZATION_COMPARISON=true only in the disposable Ollama Settings + dual strategy harness. It cannot replace baseline acceptance or run on unknown execution failure. Preserve raw and effective outcomes and held-out evaluation separately.
+
+### E5. Sprint backlog and stop conditions
+
+P0: fix observed CI/unit failures and exact-head integrated imports, compile/typecheck and migrated first boot. Reproduce Ollama ordinary chat on your actual local hardware, trace canonical model/prompt execution, isolate latency vs semantic defects. Re-run full fixed suite, governed strategy pair, durable lineage and stream/nonstream parity; require original acceptance exit status. Do not change defaults or gate budgets without evidence and explicit decision.
+
+P1: KCON-490D.3D4C/D.3D4D. Finish immutable task-attempt evidence, queue payload provenance, bounded failure/reconciliation and atomic evidence-aware ack. Current recovery recognizes only latest task attempt; job terminal journal persists. Consumed/active/abandoned/deleted/superseded attempts cannot be treated as success. Explicitly handle blocked schedules, queue dead letters, revocation, retry/backoff and stale workers; no automatic external side-effect replay. Revalidate auth/source within canonical transaction, no parallel store/scheduler. Test wrong identity/owner/tenant, source expiry, crash after enqueue/commit/ack, valid redelivery and unknown effect. Production least-privilege RLS and external idempotency remain open.
+P2: D.4 natural-language confirmation: trace existing standalone save-only proposal/admission producer and transport; prove explicit intent, exact confirmation binding, single owner-scoped row and receipt, no cron or agent execution, replay/refusal/reload. Use existing `RUN_STANDALONE_TASK_LOCAL` branch of `scripts/ci/kui-local-acceptance.sh` and its exact environment guards. The fixture proof is not natural-language consumer acceptance. The runner requires clean exact SHA, local loopback, dedicated authorized non-admin principal, mutation approval and private credentials; inspect source and e2e/README.md before execution.
+P3: D.5 verified progress/cancellation and D.6 live specialist acceptance. Use canonical ChatRuntime/Medusa execution ledger; distinguish queued/running/review-required/failed/cancelled/terminal/verified. Prove cancellation, reload, recovery, source citations, no fake progress. Exercise actual Analyst/Researcher with local model and governed tools; genuine empty evidence and tool denial remain distinguishable.
+P4: KIS signed-in search/filter/extraction and proof, KIQ formalization plus original-generation comparison, Telegram/Channels, consumer history/memory continuity and policy isolation; use each existing owner and tests. Never confuse source coverage with live acceptance.
+
+### E6. Operator return record
+
+Return exact SHA and dirty status; image SHA; daemon version/digest and manifest; hardware and cold/warm observations; migration ledger and DB identity (no DSN/password); test command, count, skipped, exit status, sanitized failure and evidence location; separate PASS/FAIL/NOT_RUN for component, live DB, ordinary chat, semantic calibration, durable strategy, signed-in browser, and deployment. Preserve original negative evidence. No production release until exact integrated gates and appropriate review pass; reconcile accepted main once, not five overlapping squash merges. Branch ancestry alone does not prove behavioral correctness.
