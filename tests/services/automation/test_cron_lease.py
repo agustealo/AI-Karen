@@ -196,6 +196,7 @@ async def test_claimed_cron_enqueue_returns_only_provider_receipt(monkeypatch):
 @pytest.mark.parametrize("outcome", [
     "cancelled", "failure", "success", "enqueue_failure", "terminal_failure",
     "terminal_rejection", "unproven_result", "missing_enqueue_receipt",
+    "failure_record_claim_lost",
 ])
 async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, outcome):
     """Cancellation leaves a fenced due claim for lease-expiry recovery."""
@@ -223,6 +224,11 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
             assert (cron_id, claim_token) == ("cron-a", "claim-a")
             return True
 
+        async def record_cron_dispatch_failure(self, cron_id, claim_token, *, due_at):
+            assert (cron_id, claim_token, due_at) == ("cron-a", "claim-a", due["next_run_at"])
+            calls.append("record_failure")
+            return outcome != "failure_record_claim_lost"
+
         async def complete_cron_claim(
             self, cron_id, claim_token, *, next_run_at, last_error=None,
         ):
@@ -234,7 +240,7 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
         calls.append("dispatch")
         if outcome == "cancelled":
             raise asyncio.CancelledError()
-        if outcome in ("failure", "enqueue_failure"):
+        if outcome in ("failure", "enqueue_failure", "failure_record_claim_lost"):
             raise RuntimeError("dispatch failed")
         return {
             "success": "ReviewRequired",
@@ -266,8 +272,11 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
         # The existing lease expires; the original due timestamp stays due.
         assert calls == ["claim", "dispatch"]
         assert completions == []
-    elif outcome in {"enqueue_failure", "failure", "unproven_result", "missing_enqueue_receipt"}:
-        assert calls == ["claim", "dispatch", "claim"]
+    elif outcome in {
+        "enqueue_failure", "failure", "unproven_result", "missing_enqueue_receipt",
+        "failure_record_claim_lost",
+    }:
+        assert calls == ["claim", "dispatch", "record_failure", "claim"]
         assert completions == []
     else:
         assert len(completions) == 1

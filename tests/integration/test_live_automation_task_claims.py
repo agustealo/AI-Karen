@@ -1007,6 +1007,59 @@ async def test_live_postgres_cron_lease_expiry_reclaims_and_fences_old_worker(mo
         assert row["last_error"] is None
         assert await repo.claim_due_cron_jobs("worker-c", limit=1) == []
 
+        # Owner toggles must fence previously admitted scheduler workers.
+        # This does not cancel a target already executing under its own lease.
+        await connection.execute("""
+            UPDATE public.automation_cron_jobs
+            SET next_run_at=clock_timestamp()-interval '1 minute'
+            WHERE cron_id=$1
+        """, cron_id)
+        pending = (await repo.claim_due_cron_jobs("toggle-a", limit=1))[0]
+        pending_token = pending["claim_token"]
+        pending_due = pending["next_run_at"]
+        assert not await repo.record_cron_dispatch_failure(
+            cron_id, old_token, due_at=pending_due,
+        )
+        assert not await repo.record_cron_dispatch_failure(
+            cron_id, pending_token, due_at=pending_due + timedelta(seconds=1),
+        )
+        before = await connection.fetchrow("""
+            SELECT next_run_at,last_run_at,claim_token,claim_expires_at,last_error
+            FROM public.automation_cron_jobs WHERE cron_id=$1
+        """, cron_id)
+        assert await repo.record_cron_dispatch_failure(
+            cron_id, pending_token, due_at=pending_due,
+        )
+        after = await connection.fetchrow("""
+            SELECT next_run_at,last_run_at,claim_token,claim_expires_at,last_error
+            FROM public.automation_cron_jobs WHERE cron_id=$1
+        """, cron_id)
+        assert tuple(after)[:4] == tuple(before)[:4]
+        assert after["last_error"] == "scheduled_dispatch_unconfirmed"
+        assert await repo.claim_due_cron_jobs("toggle-b", limit=1) == []
+
+        assert await repo.toggle_cron(
+            cron_id, str(tenant_id), created_by=str(uuid.uuid4()), next_run_at=next_due,
+        ) is None
+        disabled = await repo.toggle_cron(
+            cron_id, str(tenant_id), created_by=str(creator_id), next_run_at=next_due,
+        )
+        assert disabled["enabled"] is False and disabled["claim_token"] is None
+        assert disabled["next_run_at"] == pending_due
+        assert not await repo.renew_cron_claim(cron_id, pending_token)
+        assert not await repo.complete_cron_claim(cron_id, pending_token, next_run_at=next_due)
+        resumed = await repo.toggle_cron(
+            cron_id, str(tenant_id), created_by=str(creator_id), next_run_at=next_due,
+        )
+        assert resumed["enabled"] is True and resumed["next_run_at"] == next_due
+        assert resumed["claim_token"] is None
+        assert not await repo.record_cron_dispatch_failure(
+            cron_id, pending_token, due_at=pending_due,
+        )
+        assert not await repo.complete_cron_claim(cron_id, pending_token, next_run_at=pending_due)
+        assert not await repo.renew_cron_claim(cron_id, pending_token)
+        assert await repo.claim_due_cron_jobs("toggle-c", limit=1) == []
+
         # Isolated mirror of the migration-16 queue authority. The production
         # queue insert and cron lock are exercised against real PostgreSQL.
         await connection.execute("""
