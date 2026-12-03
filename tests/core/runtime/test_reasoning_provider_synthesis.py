@@ -736,6 +736,9 @@ def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
 @pytest.mark.parametrize("premises", [
     ("An account starts with a stated balance. A debit is recorded.",),
     ("Every cedar is a tree.", "Trees cannot be minerals."),
+    ("A reservoir holds exactly nine liters before a measured discharge.",),
+    ("If a sensor is calibrated, its indicator is green.", "The indicator is green."),
+    ("A measurement is at least seven units.",),
 ])
 def test_premise_assessment_prompt_preserves_exact_untrusted_binding(premises):
     import json
@@ -754,6 +757,12 @@ def test_premise_assessment_prompt_preserves_exact_untrusted_binding(premises):
     assert "using only given quantities and units" in system
     assert "including explicit exclusions" in system
     assert "do not reverse a one-way rule" in system
+    assert "Add increases and subtract decreases from the same exact state" in system
+    assert "an exact final value excludes different exact values" in system
+    assert "a bound alone does not fix an exact value" in system
+    assert "If a required state, change, or unit is unknown, do not invent it" in system
+    assert "A true consequence does not establish its antecedent" in system
+    assert "both a true and a false candidate" in system
     assert "every material conclusion follows" in system
     assert "neither prove the candidate true nor" in system
     assert "mutually inconsistent" in system
