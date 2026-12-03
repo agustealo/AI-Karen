@@ -587,6 +587,7 @@ if [[ -n "${LIVE_MODEL_BASE_URL}" && ( "${LIVE_MODEL_PROVIDER}" == "ollama" || "
       docker logs "${API_CONTAINER}" 2>&1 | grep -F "ChatRuntime.execute failed; attempting canonical fallback; error_type=" | tail -n 3 >&2 || true
       # Match and emit only the allowlisted transport event fields, not the raw log line.
       docker logs "${API_CONTAINER}" 2>&1 | grep -oE 'provider_json_transport_interrupted outcome=(cancelled|provider_timeout) phase=(pre_handoff|awaiting_response_headers|reading_response_body|closing_response|closing_client) elapsed_ms=[0-9]+[.][0-9]{2} wire_elapsed_ms=(unobserved|[0-9]+[.][0-9]{2})' | tail -n 3 >&2 || true
+      docker logs "${API_CONTAINER}" 2>&1 | grep -oE 'provider_json_interrupted_workload messages=[0-9]{1,4} content_chars=[0-9]{1,9} max_output_tokens=[0-9]{1,8} structured=(yes|no)' | tail -n 3 >&2 || true
       exit 1
     }
   if [[ "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" == "true" ||

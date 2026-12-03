@@ -68,6 +68,28 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
         self.assertEqual(result.stderr.splitlines(), events[-3:])
         self.assertNotIn("private", result.stderr)
 
+    def test_smoke_workload_diagnostic_is_bounded_and_redacted(self):
+        lines = [
+            line.strip() for line in SMOKE.read_text(encoding="utf-8").splitlines()
+            if "grep -oE 'provider_json_interrupted_workload" in line
+        ]
+        self.assertEqual(len(lines), 1)
+        prefix = 'docker logs "${API_CONTAINER}" 2>&1 | '
+        self.assertTrue(lines[0].startswith(prefix))
+        events = [
+            f"provider_json_interrupted_workload messages=2 content_chars={i} "
+            "max_output_tokens=512 structured=no"
+            for i in range(1, 5)
+        ]
+        result = subprocess.run(
+            ["bash", "-c", lines[0][len(prefix):]],
+            input="\n".join(["private-text", *("secret " + e for e in events)]),
+            text=True, capture_output=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(), events[-3:])
+
     def run_capture(self, before, after, *, smoke_status=0,
                     after_identity=None, before_identity=None, diagnostic_status=0):
         with tempfile.TemporaryDirectory() as directory:
