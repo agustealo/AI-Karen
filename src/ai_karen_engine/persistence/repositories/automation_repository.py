@@ -1034,6 +1034,102 @@ class SqlAutomationRepository:
             })
             return result.scalar_one_or_none() is not None
 
+    async def record_job_step(
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        claim_token: str, step_index: int, phase: str,
+        runtime_status: Optional[str] = None, runtime_completed: Optional[bool] = None,
+        authorize_start: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
+    ) -> bool:
+        """Append redacted, attempt-scoped step evidence under the live job fence.
+
+        Dispatch is not proof of execution. An absent result remains unknown.
+        No prompts, answers, tool payloads or inferred goal success are retained.
+        """
+        if type(step_index) is not int or step_index < 0:
+            raise ValueError("Invalid job step index")
+        if phase == "dispatch":
+            if not callable(authorize_start) or runtime_status is not None or runtime_completed is not None:
+                raise ValueError("Job step dispatch requires fresh authorization only")
+        elif phase == "observed":
+            if (
+                authorize_start is not None or type(runtime_completed) is not bool
+                or not isinstance(runtime_status, str) or not runtime_status
+                or len(runtime_status) > 64
+                or (runtime_completed and runtime_status != "ok")
+            ):
+                raise ValueError("Invalid observed job runtime result")
+        else:
+            raise ValueError("Invalid job step evidence phase")
+        token = str(uuid.UUID(claim_token))
+        prefix = f"out_job_step_{token.replace('-', '')}_{step_index}"
+        correlation_id = f"job:{token}:step:{step_index}"
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            # Same lock order as job admission and success publication.
+            if authorize_start is not None:
+                await authorize_start(session)
+            locked = (await session.execute(text("""
+                SELECT job_id FROM public.automation_jobs
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token = CAST(:claim_token AS uuid)
+                  AND claim_expires_at > clock_timestamp()
+                  AND :step_index < jsonb_array_length(tasks)
+                FOR UPDATE
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+                "claim_token": token, "step_index": step_index,
+            })).scalar_one_or_none()
+            if locked is None:
+                return False
+
+            async def has_evidence(outcome_id: str, required_phase: str, *, completed: bool = False) -> bool:
+                return (await session.execute(text("""
+                    SELECT outcome_id FROM public.outcome_records
+                    WHERE outcome_id = :outcome_id
+                      AND tenant_id = CAST(:tenant_id AS uuid)
+                      AND user_id = CAST(:created_by AS uuid)
+                      AND trajectory_id = :trajectory_id
+                      AND source = 'runtime.execution'
+                      AND payload->>'execution_id' = :execution_id
+                      AND payload->'metadata'->>'receipt_version' = 'automation-job-step.v1'
+                      AND payload->'metadata'->>'event_type' = :event_type
+                      AND (NOT :completed OR payload->'metadata'->>'runtime_completed' = 'true')
+                """), {
+                    "outcome_id": outcome_id, "tenant_id": tenant_id,
+                    "created_by": created_by, "trajectory_id": f"job:{job_id}",
+                    "execution_id": token, "event_type": f"automation.job.step.{required_phase}",
+                    "completed": completed,
+                })).scalar_one_or_none() is not None
+
+            if phase == "observed":
+                if not await has_evidence(f"{prefix}_dispatch", "dispatch"):
+                    raise ValueError("Job step has no durable dispatch evidence")
+            elif step_index > 0:
+                previous = f"out_job_step_{token.replace('-', '')}_{step_index - 1}_observed"
+                if not await has_evidence(previous, "observed", completed=True):
+                    raise ValueError("Previous job step has no completed runtime evidence")
+
+            await PostgresOutcomeStore.append_in_transaction(session, {
+                "outcome_id": f"{prefix}_{phase}",
+                "source": "runtime.execution",
+                "trajectory_id": f"job:{job_id}",
+                "correlation_id": correlation_id,
+                "execution_id": token,
+                "tenant_id": tenant_id,
+                "user_id": created_by,
+                "metadata": {
+                    "event_type": f"automation.job.step.{phase}",
+                    "receipt_version": "automation-job-step.v1",
+                    "step_index": step_index,
+                    "runtime_status": runtime_status,
+                    "runtime_completed": runtime_completed,
+                    "independently_verified": False,
+                },
+            })
+            return True
+
     async def complete_job(
         self, job_id: str, tenant_id: str, *, created_by: str,
         claim_token: str, status: str,

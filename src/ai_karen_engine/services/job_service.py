@@ -172,6 +172,7 @@ class JobService:
             raise JobBusyError("Job has an active or unreconciled execution claim")
 
         results: List[Dict[str, Any]] = []
+        unresolved_step = False
 
         async def renew() -> bool:
             return await self._repository.renew_job_claim(
@@ -180,6 +181,7 @@ class JobService:
             )
 
         async def run_steps() -> None:
+            nonlocal unresolved_step
             steps = job.get("tasks") or []
             if not steps:
                 raise JobExecutionError("Job has no executable steps")
@@ -204,15 +206,42 @@ class JobService:
                     "created_by": owner_id,
                 }
                 correlation_id = f"job:{claim_token}:step:{index}"
+                # The dispatch marker commits before execution. If its
+                # commit is uncertain, do not invoke runtime or clear the claim.
+                try:
+                    dispatched = await self._repository.record_job_step(
+                        job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
+                        step_index=index, phase="dispatch", authorize_start=authorize,
+                    )
+                except AutomationTaskExecutionForbidden:
+                    raise
+                except Exception as exc:
+                    raise JobClaimLost("Job step dispatch evidence unavailable") from exc
+                if not dispatched:
+                    raise JobClaimLost("Job step dispatch lost its durable ownership")
+                unresolved_step = True
                 runtime_result = await execute_task_definition(
                     inline_task, user=user,
                     request_id=correlation_id, correlation_id=correlation_id,
                 )
+                if runtime_result.metadata.correlation_id != correlation_id:
+                    raise JobClaimLost("Job step runtime identity could not be established")
                 success = (
                     runtime_result.status == ChatExecutionStatus.OK
                     and not runtime_result.metadata.degraded_mode
                     and bool(runtime_result.answer and runtime_result.answer.strip())
                 )
+                try:
+                    observed = await self._repository.record_job_step(
+                        job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
+                        step_index=index, phase="observed",
+                        runtime_status=runtime_result.status.value, runtime_completed=success,
+                    )
+                except Exception as exc:
+                    raise JobClaimLost("Job step result evidence unavailable") from exc
+                if not observed:
+                    raise JobClaimLost("Job step result lost its durable ownership")
+                unresolved_step = False
                 results.append({
                     "step": step_name,
                     "success": success,
@@ -240,6 +269,10 @@ class JobService:
             if completed is None:
                 raise JobClaimLost("Job completion lost its durable ownership")
         except asyncio.CancelledError:
+            if unresolved_step:
+                # No terminal outcome is known. Preserve the non-reclaimable
+                # Running claim and its dispatch marker for reconciliation.
+                raise
             try:
                 await finish("Failed", "Job execution cancelled")
             except Exception:
@@ -250,6 +283,8 @@ class JobService:
             # A stale owner cannot publish even a failure over another run.
             raise
         except Exception as exc:
+            if unresolved_step:
+                raise JobClaimLost("Job step outcome requires reconciliation") from exc
             if await finish("Failed", type(exc).__name__) is None:
                 raise JobClaimLost("Job failed after ownership was lost") from exc
             raise

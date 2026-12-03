@@ -23,6 +23,8 @@ class Repository:
                       {"name": "Second", "agent": "assistant"}]
         self.lose = False
         self.consumed = {}
+        self.events = []
+        self.fail_observation = False
 
     async def get_job(self, job_id, tenant_id, *, created_by):
         return {"id": job_id}
@@ -45,6 +47,18 @@ class Repository:
         await authorize_claim(self)
         self.renewals += 1
         return self.claim == claim_token and not self.lose
+
+    async def record_job_step(self, job_id, tenant_id, *, created_by, claim_token,
+                              step_index, phase, runtime_status=None,
+                              runtime_completed=None, authorize_start=None):
+        if authorize_start is not None:
+            await authorize_start(self)
+        if self.claim != claim_token or self.lose:
+            return False
+        if phase == "observed" and self.fail_observation:
+            raise RuntimeError("journal unavailable")
+        self.events.append((step_index, phase, runtime_completed))
+        return True
 
     async def complete_job(self, job_id, tenant_id, *, created_by, claim_token,
                            status, results, last_error, authorize_success):
@@ -112,6 +126,8 @@ async def test_job_rechecks_same_session_and_excludes_parallel_admission(job, mo
     assert result["status"] == "Success" and result["independently_verified"] is False
     assert steps == ["job-a:step:0", "job-a:step:1"]
     assert repo.renewals == 2
+    assert repo.events == [(0, "dispatch", None), (0, "observed", True),
+                           (1, "dispatch", None), (1, "observed", True)]
     assert len(repo.finished) == 1
     assert contexts[0] is contexts[1] is contexts[-1]
 
@@ -177,7 +193,8 @@ async def test_scheduled_job_uses_current_account_authority(job, monkeypatch):
         source_id="queue-job", occurrence_key=key,
     )
     assert result["status"] == "Success"
-    assert seen == ["account", "account", "job-a:step:0", "account", "job-a:step:1", "account"]
+    assert seen == ["account", "account", "account", "job-a:step:0",
+                    "account", "account", "job-a:step:1", "account"]
     with pytest.raises(execution.TaskExecutionRequestConflict):
         await execution.execute_automation_target(
             job_type="Job", target_id="job-a", user=user,
@@ -214,3 +231,32 @@ async def test_job_consumed_key_cannot_restart_completed_chain(job, monkeypatch)
         await service.execute_job("job-a", user, idempotency_key=key)
     assert conflict.value.execution_id == repo.consumed[key]
     assert len(seen) == 2 and len(repo.finished) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["runtime_exception", "journal_failure", "identity_mismatch", "cancelled"])
+async def test_interrupted_step_never_fabricates_terminal_result(job, monkeypatch, failure):
+    service, repo, user = job
+    async def authorize(context, *, db_session):
+        assert context.authenticated_user is user
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        assert repo.events == [(0, "dispatch", None)]
+        if failure == "runtime_exception":
+            raise RuntimeError("connection lost")
+        if failure == "cancelled":
+            raise asyncio.CancelledError()
+        return ChatExecutionResult(answer="done", status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=(
+                "wrong" if failure == "identity_mismatch" else correlation_id
+            )))
+
+    repo.fail_observation = failure == "journal_failure"
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    with pytest.raises(asyncio.CancelledError if failure == "cancelled" else job_service.JobClaimLost):
+        await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
+    assert repo.events == [(0, "dispatch", None)]
+    assert repo.finished == [] and repo.claim is not None
+    with pytest.raises(job_service.JobBusyError):
+        await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())

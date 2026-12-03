@@ -1503,6 +1503,7 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
     try:
         if await connection.fetchval("""
             SELECT to_regclass('public.automation_jobs') IS NOT NULL
+                OR to_regclass('public.outcome_records') IS NOT NULL
                 OR to_regclass('public.tenants') IS NOT NULL
                 OR to_regclass('public.auth_users') IS NOT NULL
                 OR to_regclass('public.automation_task_execution_requests') IS NOT NULL
@@ -1521,6 +1522,16 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         await connection.execute((migrations / "20261203030000_83_automation_shared_execution_requests.sql").read_text(encoding="utf-8"))
         receipt_tables[-1] = "automation_execution_requests"
         await connection.execute("""
+            CREATE TABLE public.outcome_records (
+                outcome_id text PRIMARY KEY, trajectory_id text,
+                decision_observation_id text, request_id text, correlation_id text,
+                message_id text, conversation_id text, session_id text,
+                tenant_id uuid NOT NULL, user_id uuid, source text NOT NULL,
+                recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(), payload jsonb NOT NULL
+            )
+        """)
+        receipt_tables.append("outcome_records")
+        await connection.execute("""
             CREATE TABLE public.automation_jobs (
                 job_id text PRIMARY KEY, tenant_id uuid NOT NULL, created_by uuid NOT NULL,
                 name text NOT NULL, description text NOT NULL,
@@ -1536,8 +1547,8 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         migration = Path(__file__).resolve().parents[2] / "supabase/migrations/20261203020000_82_automation_job_fenced_claims.sql"
         await connection.execute(migration.read_text(encoding="utf-8"))
         await connection.execute("""
-            INSERT INTO public.automation_jobs (job_id, tenant_id, created_by, name, description)
-            VALUES ($1, $2, $3, 'Proof job', 'Proof')
+            INSERT INTO public.automation_jobs (job_id, tenant_id, created_by, name, description, tasks)
+            VALUES ($1, $2, $3, 'Proof job', 'Proof', '[{"name":"First"},{"name":"Second"}]'::jsonb)
         """, job_id, tenant, owner)
 
         async def denied(session):
@@ -1613,11 +1624,46 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
 
         expired = str(uuid.uuid4())
         assert await claim(expired)
+
+        async def step(token, index, phase, *, actor=owner, authorizer=_fixture_authorize_claim):
+            return await repo.record_job_step(
+                job_id, str(tenant), created_by=str(actor), claim_token=token,
+                step_index=index, phase=phase,
+                **({"authorize_start": authorizer} if phase == "dispatch" else {
+                    "runtime_status": "ok", "runtime_completed": True,
+                }),
+            )
+
+        assert await step(winner, 0, "dispatch") is False
+        assert await step(expired, 0, "dispatch", actor=other) is False
+        with pytest.raises(PermissionError):
+            await step(expired, 0, "dispatch", authorizer=denied)
+        with pytest.raises(ValueError, match="no durable dispatch"):
+            await step(expired, 0, "observed")
+        with pytest.raises(ValueError, match="Previous job step"):
+            await step(expired, 1, "dispatch")
+        assert await step(expired, 0, "dispatch")
+        with pytest.raises(Exception):
+            await step(expired, 0, "dispatch")
+        assert await step(expired, 0, "observed")
+        assert await step(expired, 1, "dispatch")
         await connection.execute("""
             UPDATE public.automation_jobs SET claim_expires_at=clock_timestamp()-interval '1 second'
             WHERE job_id=$1
         """, job_id)
         assert await finish(expired) is None
+        assert await step(expired, 1, "observed") is False
+        rows = await connection.fetch("""
+            SELECT payload->'metadata'->>'event_type' AS event,
+                   payload->'metadata'->>'step_index' AS step
+            FROM public.outcome_records WHERE trajectory_id=$1
+            ORDER BY step, event
+        """, f"job:{job_id}")
+        assert [(row["event"], row["step"]) for row in rows] == [
+            ("automation.job.step.dispatch", "0"),
+            ("automation.job.step.observed", "0"),
+            ("automation.job.step.dispatch", "1"),
+        ]
         assert await claim(str(uuid.uuid4())) is None
         assert await repo.renew_job_claim(
             job_id, str(tenant), created_by=str(owner), claim_token=expired,
