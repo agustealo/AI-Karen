@@ -104,6 +104,31 @@ class JobService:
             raise JobNotFoundError("Job not found")
         return result
 
+    async def abandon_interrupted_job(
+        self, job_id: str, *, user: UserData, expected_revision: str,
+        acknowledge_unknown_effects: bool,
+    ) -> Dict[str, Any]:
+        """One explicit owner decision; never call runtime or schedule execution."""
+        self._assert_legacy_cutover()
+        if not isinstance(user, UserData) or acknowledge_unknown_effects is not True:
+            raise AutomationTaskExecutionForbidden("job_reconciliation_not_authorized")
+        user = self._user(user)
+        owned = await self._repository.get_job(job_id, str(user.tenant_id), created_by=str(user.user_id))
+        if owned is None:
+            raise JobNotFoundError("Job not found")
+        request_id = f"job-reconciliation:{uuid.uuid4()}"
+        context = build_task_execution_context(
+            job_id, user=user, request_id=request_id, correlation_id=request_id,
+        )
+        authorize = owned_execution_authorizer(user, context=context)
+        result = await self._repository.abandon_interrupted_job(
+            job_id, str(user.tenant_id), created_by=str(user.user_id),
+            expected_revision=expected_revision, authorize_reconciliation=authorize,
+        )
+        if result is None:
+            raise JobBusyError("Interrupted claim changed or is not eligible for abandonment")
+        return result
+
     async def create_job(
         self,
         job_data: Dict[str, Any],

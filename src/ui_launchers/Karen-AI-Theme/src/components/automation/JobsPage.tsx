@@ -17,10 +17,11 @@ import { Badge } from "@/components/ui/badge";
 
 type JobEvidence = {
   job_id: string;
-  state: "not_running" | "legacy_unreconciled" | "expired_unreconciled" | "lease_active";
+  state: "not_running" | "legacy_unreconciled" | "expired_unreconciled" | "lease_active" | "abandoned";
   observed_at: string;
   claim_expires_at: string | null;
-  coverage: "current_claim_only" | "unavailable";
+  coverage: "current_claim_only" | "unavailable" | "abandoned_attempt";
+  reconciliation_revision?: string | null;
   steps: Array<{
     step_index: number;
     state: "runtime_completed" | "runtime_unsuccessful" | "dispatch_without_result" | "no_recorded_dispatch";
@@ -34,6 +35,7 @@ const evidenceStates: Record<JobEvidence["state"], string> = {
   legacy_unreconciled: "Legacy execution requires reconciliation",
   expired_unreconciled: "Execution lease expired; reconciliation required",
   lease_active: "Execution lease active",
+  abandoned: "Interrupted attempt abandoned; external effects unverified",
 };
 
 const stepEvidenceStates: Record<JobEvidence["steps"][number]["state"], string> = {
@@ -91,6 +93,8 @@ export default function SequencesPage() {
   const [pendingRuns, setPendingRuns] = React.useState<ReadonlySet<string>>(new Set());
   const [runNotice, setRunNotice] = React.useState<{ scope: ApiPrincipalScope; jobId: string; message: string; retryKey?: string } | null>(null);
   const runKey = (id: string) => JSON.stringify([principal, id]);
+  const abandoning = React.useRef(new Set<string>());
+  const [pendingAbandonments, setPendingAbandonments] = React.useState<ReadonlySet<string>>(new Set());
   const evidenceRevision = React.useRef(0);
   const [evidence, setEvidence] = React.useState<{
     scope: ApiPrincipalScope; jobId: string; loading: boolean;
@@ -238,6 +242,36 @@ export default function SequencesPage() {
     }
   };
 
+  const abandonInterruption = async (id: string) => {
+    if (!verifiedJobs || evidence?.jobId !== id || !isCurrentApiPrincipalScope(evidence.scope) ||
+        evidence.result?.state !== "expired_unreconciled" ||
+        !evidence.result.reconciliation_revision) return;
+    const { scope, result } = evidence;
+    const key = runKey(id);
+    if (abandoning.current.has(key)) return;
+    if (!confirm("Abandon this interrupted attempt? Prior external effects may already have occurred. This permanently blocks execution of this job definition and does not undo any effects.")) return;
+    abandoning.current.add(key);
+    setPendingAbandonments(new Set(abandoning.current));
+    const revision = ++evidenceRevision.current;
+    const current = () => isCurrentApiPrincipalScope(scope) && evidenceRevision.current === revision;
+    setEvidence({ scope, jobId: id, loading: true });
+    try {
+      const { apiClient } = await import("@/lib/api");
+      if (!current()) return;
+      await apiClient.post(`/api/automation/jobs/${encodeURIComponent(id)}/abandon-interruption`,
+        { expected_revision: result.reconciliation_revision, acknowledge_unknown_effects: true }, {}, scope);
+      if (!current()) return;
+      await fetchJobs(scope);
+      if (current()) await inspectExecution(id);
+    } catch {
+      if (current()) setEvidence({ scope, jobId: id, loading: false,
+        error: "Abandonment outcome is unverified. Refresh job status and inspect evidence before another decision." });
+    } finally {
+      abandoning.current.delete(key);
+      setPendingAbandonments(new Set(abandoning.current));
+    }
+  };
+
   const handleDeleteJob = async (id: string) => {
     if (!principal || !verifiedJobs) {
       setErrorMsg("Sign in to manage jobs.");
@@ -262,7 +296,7 @@ export default function SequencesPage() {
       setErrorMsg("Sign in to manage jobs.");
       return;
     }
-    if (!user?.tenant_id || !user.user_id || jobs.find(job => job.id === id)?.status === "Running") return;
+    if (!user?.tenant_id || !user.user_id || ["Running", "Abandoned"].includes(jobs.find(job => job.id === id)?.status ?? "")) return;
     const actionPrincipal = principal;
     const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
     if (!scope || !isCurrentApiPrincipalScope(scope)) return;
@@ -387,12 +421,12 @@ export default function SequencesPage() {
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
-                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running"}
+                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned"}
                           onClick={() => handleExecuteJob(job.id)}>
                           <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
                         <Button variant="ghost" size="icon" aria-label={`Delete job ${job.name}`}
-                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running"}
+                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned"}
                           onClick={() => handleDeleteJob(job.id)}>
                           <Trash2 className="h-4 w-4 text-muted-foreground hover:text-destructive" />
                         </Button>
@@ -401,7 +435,7 @@ export default function SequencesPage() {
                 </CardHeader>
                 <CardContent>
                   {pendingRuns.has(runKey(job.id)) && <p role="status" className="text-xs mb-2">Execution request in progress. Waiting for the backend response.</p>}
-                  {job.status === "Running" && (
+                  {(job.status === "Running" || job.status === "Abandoned") && (
                     <div className="mb-3 space-y-2">
                       <Button variant="outline" size="sm"
                         onClick={() => void inspectExecution(job.id)}>
@@ -420,6 +454,14 @@ export default function SequencesPage() {
                               {evidence.result.steps.map(step => (
                                 <p key={step.step_index}>Step {step.step_index + 1}: {stepEvidenceStates[step.state]}</p>
                               ))}
+                              {evidence.result.state === "expired_unreconciled" &&
+                                evidence.result.reconciliation_revision && (
+                                  <Button variant="outline" size="sm"
+                                    disabled={pendingAbandonments.has(runKey(job.id))}
+                                    onClick={() => void abandonInterruption(job.id)}>
+                                    Abandon interrupted attempt
+                                  </Button>
+                                )}
                               <p className="text-xs text-muted-foreground">
                                 Recorded runtime observations are not independent verification of effects.
                                 Missing evidence does not establish that a step never ran. Automatic restart is blocked.
@@ -585,7 +627,7 @@ export default function SequencesPage() {
                 <div className="mt-2 space-y-2">
                   <p role="alert">{runNotice.message}</p>
                   {runNotice.retryKey && verifiedJobs &&
-                    jobs.some(job => job.id === runNotice.jobId && job.status !== "Running") && (
+                    jobs.some(job => job.id === runNotice.jobId && !["Running", "Abandoned"].includes(job.status ?? "")) && (
                       <Button variant="outline" size="sm"
                         disabled={pendingRuns.has(runKey(runNotice.jobId))}
                         onClick={() => {

@@ -942,7 +942,7 @@ class SqlAutomationRepository:
                     WHERE job_id = :job_id
                       AND tenant_id = CAST(:tenant_id AS uuid)
                       AND created_by = CAST(:created_by AS uuid)
-                      AND status <> 'Running'
+                      AND status NOT IN ('Running', 'Abandoned')
                     RETURNING job_id
                     """
                 ),
@@ -984,7 +984,7 @@ class SqlAutomationRepository:
                 WHERE job_id = :job_id
                   AND tenant_id = CAST(:tenant_id AS uuid)
                   AND created_by = CAST(:created_by AS uuid)
-                  AND status <> 'Running'
+                  AND status IN ('Pending', 'Success', 'Failed')
                 RETURNING *
             """), {
                 "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
@@ -1034,13 +1034,86 @@ class SqlAutomationRepository:
             })
             return result.scalar_one_or_none() is not None
 
+    @staticmethod
+    def _job_reconciliation_revision(job_id: str, token: Any, updated_at: datetime) -> str:
+        """Opaque optimistic concurrency revision, not an authorization token."""
+        return hashlib.sha256(json.dumps(
+            [job_id, str(token), updated_at.isoformat()], separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+
+    async def abandon_interrupted_job(
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        expected_revision: str, authorize_reconciliation: Callable[[AsyncSession], Awaitable[None]],
+    ) -> Optional[Dict[str, Any]]:
+        """Explicitly abandon a known expired attempt without retrying its effects."""
+        if not callable(authorize_reconciliation):
+            raise PermissionError("job_reconciliation_authorization_required")
+        if not isinstance(expected_revision, str) or len(expected_revision) != 64:
+            raise ValueError("Invalid reconciliation revision")
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            await authorize_reconciliation(session)
+            params = {"job_id": job_id, "tenant_id": tenant_id, "created_by": created_by}
+            row = (await session.execute(text("""
+                SELECT claim_token, updated_at, claim_expires_at
+                FROM public.automation_jobs
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token IS NOT NULL
+                  AND claim_expires_at <= clock_timestamp()
+                FOR UPDATE
+            """), params)).mappings().one_or_none()
+            if row is None:
+                return None
+            token = str(row["claim_token"])
+            if self._job_reconciliation_revision(job_id, token, row["updated_at"]) != expected_revision:
+                return None
+            changed = (await session.execute(text("""
+                UPDATE public.automation_jobs
+                SET status = 'Abandoned', abandoned_execution_id = claim_token,
+                    claim_token = NULL, claim_expires_at = NULL,
+                    last_error = 'Owner abandoned interrupted attempt; effects unverified',
+                    updated_at = clock_timestamp()
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token = CAST(:token AS uuid)
+                  AND claim_expires_at <= clock_timestamp()
+                RETURNING *
+            """), {**params, "token": token})).mappings().one_or_none()
+            if changed is None:
+                return None
+            await PostgresOutcomeStore.append_in_transaction(session, {
+                "outcome_id": f"out_job_abandoned_{token.replace('-', '')}",
+                "source": "runtime.execution",
+                "trajectory_id": f"job:{job_id}",
+                "execution_id": token,
+                "tenant_id": tenant_id,
+                "user_id": created_by,
+                "recorded_at": changed["updated_at"],
+                "metadata": {
+                    "event_type": "automation.job.interruption_abandoned",
+                    "receipt_version": "automation-job-reconciliation.v1",
+                    "decision": "abandon",
+                    "actor_id": created_by,
+                    "prior_claim_expires_at": row["claim_expires_at"].isoformat(),
+                    "external_effects_verified": False,
+                    "restart_authorized": False,
+                    "independently_verified": False,
+                },
+            })
+            return _job_row(changed)
+
     async def get_job_interruption_evidence(
         self, job_id: str, tenant_id: str, *, created_by: str,
     ) -> Optional[Dict[str, Any]]:
         """Read only the current owned attempt; never infer missing history."""
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
             rows = (await session.execute(text("""
-                SELECT j.status, j.claim_token, j.claim_expires_at,
+                SELECT j.status, COALESCE(j.claim_token, j.abandoned_execution_id) AS claim_token,
+                       j.claim_expires_at, j.updated_at,
                        statement_timestamp() AS observed_at,
                        jsonb_array_length(j.tasks) AS step_count,
                        e.outcome_id, e.payload->'metadata' AS metadata
@@ -1049,7 +1122,7 @@ class SqlAutomationRepository:
                   ON e.tenant_id = j.tenant_id AND e.user_id = j.created_by
                  AND e.trajectory_id = 'job:' || j.job_id
                  AND e.source = 'runtime.execution'
-                 AND e.payload->>'execution_id' = CAST(j.claim_token AS text)
+                 AND e.payload->>'execution_id' = CAST(COALESCE(j.claim_token, j.abandoned_execution_id) AS text)
                  AND e.payload->'metadata'->>'receipt_version' = 'automation-job-step.v1'
                  AND e.payload->'metadata'->>'event_type' IN (
                      'automation.job.step.dispatch', 'automation.job.step.observed'
@@ -1066,7 +1139,9 @@ class SqlAutomationRepository:
         first = rows[0]
         status, token = first["status"], first["claim_token"]
         deadline, observed_at = first["claim_expires_at"], first["observed_at"]
-        if status != "Running":
+        if status == "Abandoned":
+            state = "abandoned"
+        elif status != "Running":
             state = "not_running"
         elif token is None or deadline is None:
             state = "legacy_unreconciled"
@@ -1129,7 +1204,14 @@ class SqlAutomationRepository:
         return {
             "job_id": job_id, "state": state,
             "observed_at": observed_at, "claim_expires_at": deadline,
-            "coverage": "current_claim_only" if token is not None else "unavailable",
+            "coverage": (
+                "abandoned_attempt" if state == "abandoned" and token is not None
+                else "current_claim_only" if token is not None else "unavailable"
+            ),
+            "reconciliation_revision": (
+                self._job_reconciliation_revision(job_id, token, first["updated_at"])
+                if state == "expired_unreconciled" else None
+            ),
             "steps": steps if token is not None else [],
             "independently_verified": False,
         }

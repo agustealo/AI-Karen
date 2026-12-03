@@ -64,10 +64,11 @@ class JobStepEvidenceResponse(BaseModel):
 
 class JobInterruptionEvidenceResponse(BaseModel):
     job_id: str
-    state: Literal["not_running", "legacy_unreconciled", "expired_unreconciled", "lease_active"]
+    state: Literal["not_running", "legacy_unreconciled", "expired_unreconciled", "lease_active", "abandoned"]
     observed_at: datetime
     claim_expires_at: Optional[datetime] = None
-    coverage: Literal["current_claim_only", "unavailable"]
+    coverage: Literal["current_claim_only", "unavailable", "abandoned_attempt"]
+    reconciliation_revision: Optional[str] = None
     steps: List[JobStepEvidenceResponse]
     independently_verified: Literal[False]
 
@@ -160,6 +161,38 @@ async def get_job_interruption_evidence(
         logger.exception("automation.jobs.evidence.unavailable",
                          extra={"job_id": job_id, "tenant_id": user.tenant_id})
         raise HTTPException(status_code=503, detail="Job execution evidence unavailable") from exc
+
+
+class JobAbandonmentRequest(BaseModel):
+    expected_revision: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    acknowledge_unknown_effects: Literal[True]
+
+
+@router.post("/{job_id}/abandon-interruption", response_model=JobDefinitionResponse)
+async def abandon_interrupted_job(
+    job_id: str,
+    request: JobAbandonmentRequest,
+    user: UserData = Depends(get_current_user_with_session_witness),
+    job_service: JobService = Depends(get_job_service),
+):
+    try:
+        record = await job_service.abandon_interrupted_job(
+            job_id, user=user, expected_revision=request.expected_revision,
+            acknowledge_unknown_effects=request.acknowledge_unknown_effects,
+        )
+        return JobDefinitionResponse(**record)
+    except LegacyAutomationMigrationRequired as exc:
+        raise _migration_required(exc) from exc
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    except AutomationTaskExecutionForbidden as exc:
+        raise HTTPException(status_code=403, detail="Job reconciliation not authorized") from exc
+    except JobBusyError as exc:
+        raise HTTPException(status_code=409, detail="Claim changed or is not eligible for abandonment") from exc
+    except Exception as exc:
+        logger.exception("automation.jobs.abandon.failed",
+                         extra={"job_id": job_id, "tenant_id": user.tenant_id})
+        raise HTTPException(status_code=503, detail="Job abandonment outcome unavailable; refresh evidence") from exc
 
 
 @router.delete("/{job_id}")

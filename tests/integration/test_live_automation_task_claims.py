@@ -1540,12 +1540,13 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
                 last_results jsonb NOT NULL DEFAULT '[]', last_run_at timestamptz,
                 last_error text, created_at timestamptz NOT NULL DEFAULT now(),
                 updated_at timestamptz NOT NULL DEFAULT now(),
-                CHECK (status IN ('Pending', 'Running', 'Success', 'Failed'))
+                CONSTRAINT automation_jobs_status_check CHECK (status IN ('Pending', 'Running', 'Success', 'Failed'))
             )
         """)
         created = True
         migration = Path(__file__).resolve().parents[2] / "supabase/migrations/20261203020000_82_automation_job_fenced_claims.sql"
         await connection.execute(migration.read_text(encoding="utf-8"))
+        await connection.execute((migrations / "20261203040000_84_automation_job_abandonment.sql").read_text(encoding="utf-8"))
         await connection.execute("""
             INSERT INTO public.automation_jobs (job_id, tenant_id, created_by, name, description, tasks)
             VALUES ($1, $2, $3, 'Proof job', 'Proof', '[{"name":"First"},{"name":"Second"}]'::jsonb)
@@ -1688,6 +1689,48 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         legacy = await repo.get_job_interruption_evidence(job_id, str(tenant), created_by=str(owner))
         assert legacy["state"] == "legacy_unreconciled"
         assert legacy["coverage"] == "unavailable" and legacy["steps"] == []
+        # Legacy Running cannot be abandoned using a previous claim revision.
+        async def abandon(revision, *, actor=owner, authorizer=_fixture_authorize_claim):
+            return await repo.abandon_interrupted_job(
+                job_id, str(tenant), created_by=str(actor), expected_revision=revision,
+                authorize_reconciliation=authorizer,
+            )
+        revision = evidence["reconciliation_revision"]
+        assert await abandon(revision) is None
+        # Restore the known expired claim for the isolated reconciliation proof.
+        await connection.execute("""
+            UPDATE public.automation_jobs
+            SET claim_token=$2, claim_expires_at=clock_timestamp()-interval '1 second'
+            WHERE job_id=$1
+        """, job_id, uuid.UUID(expired))
+        snapshot = await repo.get_job_interruption_evidence(job_id, str(tenant), created_by=str(owner))
+        revision = snapshot["reconciliation_revision"]
+        assert await abandon("0" * 64) is None
+        assert await abandon(revision, actor=other) is None
+        with pytest.raises(PermissionError):
+            await abandon(revision, authorizer=denied)
+        await connection.execute("""
+            ALTER TABLE public.outcome_records ADD CONSTRAINT reject_abandonment
+            CHECK (payload->'metadata'->>'event_type' <> 'automation.job.interruption_abandoned') NOT VALID
+        """)
+        with pytest.raises(Exception):
+            await abandon(revision)
+        assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Running"
+        await connection.execute("ALTER TABLE public.outcome_records DROP CONSTRAINT reject_abandonment")
+        decisions = await asyncio.gather(abandon(revision), abandon(revision))
+        assert sum(isinstance(value, dict) for value in decisions) == 1
+        assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Abandoned"
+        archived = await repo.get_job_interruption_evidence(job_id, str(tenant), created_by=str(owner))
+        assert archived["state"] == "abandoned" and archived["coverage"] == "abandoned_attempt"
+        assert archived["steps"] == evidence["steps"]
+        assert archived["reconciliation_revision"] is None
+        assert await claim(str(uuid.uuid4())) is None
+        assert await finish(expired) is None
+        assert await repo.delete_job(job_id, str(tenant), created_by=str(owner)) is False
+        assert await connection.fetchval("""
+            SELECT count(*) FROM public.outcome_records
+            WHERE payload->'metadata'->>'event_type' = 'automation.job.interruption_abandoned'
+        """) == 1
     finally:
         try:
             if created:
