@@ -67,11 +67,11 @@ def test_compact_contract_retains_translation_and_complaint_obligations():
     for requirement in (
         "jamaican patwa, haitian creole, nigerian pidgin, aave, scots",
         "immediately preceding assistant message",
-        "without blaming the user or inventing meanings",
-        "accept the user's language identification or correction immediately",
-        "never lecture, correct or advise speakers on their own language",
-        "not an unsafe request or language lesson",
+        "without blaming the user or inventing fake word meanings",
+        "accept their authority immediately without question",
+        "never lecture, correct, or advise a speaker on how to speak their own language",
+        "not unsafe and not a request for a language lesson",
         "apologize sincerely",
-        "de-escalate respectfully without refusing or lecturing on tone",
+        "never refuse to assist or lecture on tone; de-escalate respectfully",
     ):
         assert requirement in prompt
