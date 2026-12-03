@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 async function loadBrowserConfig(
   mode: "local" | "terminal" | "ci",
   captureVideo = false,
-  privateMode: "none" | "inbox" | "participation" = "none",
+  privateMode: "none" | "inbox" | "participation" | "standalone" = "none",
 ) {
   vi.stubEnv("KAREN_LOCAL_LATENCY_BENCHMARK", mode === "local" ? "1" : "0");
   vi.stubEnv("CI", mode === "ci" ? "true" : "");
@@ -17,6 +17,7 @@ async function loadBrowserConfig(
   vi.stubEnv("KAREN_E2E_CAPTURE_VIDEO", captureVideo ? "true" : "false");
   vi.stubEnv("KAREN_COMMS_INBOX_ACCEPTANCE", privateMode === "inbox" ? "true" : "false");
   vi.stubEnv("KAREN_SPECIALIST_PARTICIPATION_ACCEPTANCE", privateMode === "participation" ? "true" : "false");
+  vi.stubEnv("KAREN_STANDALONE_TASK_ACCEPTANCE", privateMode === "standalone" ? "1" : "0");
   vi.stubEnv("PLAYWRIGHT_NO_COPY_PROMPT", "");
 
   // Import *after* selecting the environment to test evaluation-time
@@ -74,7 +75,7 @@ describe("KCON-776 real local latency Playwright configuration", () => {
 });
 
 describe("private lifecycle acceptance configuration", () => {
-  it.each(["inbox", "participation"] as const)("protects %s even if recording was requested", async (mode) => {
+  it.each(["inbox", "participation", "standalone"] as const)("protects %s even if recording was requested", async (mode) => {
     const config = await loadBrowserConfig("ci", true, mode);
     expect(config.retries).toBe(0);
     expect(config.preserveOutput).toBe("never");

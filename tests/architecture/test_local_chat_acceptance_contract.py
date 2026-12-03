@@ -520,3 +520,18 @@ def test_standalone_local_runner_and_private_report_contract():
             verify(invalid)
     with pytest.raises(ValueError):
         verify(evidence(), list_only=True)
+
+
+def test_standalone_browser_discovery_uses_canonical_report_validator():
+    workflow = (ROOT / ".github/workflows/main-quality-gate.yml").read_text(encoding="utf-8")
+    step = workflow.split("      - name: Discover exact standalone save scenario without authenticating", 1)[1].split("      - name: Build production frontend", 1)[0]
+    for item in ("KAREN_STANDALONE_TASK_ACCEPTANCE", "KAREN_STANDALONE_TASK_MUTATION_APPROVED",
+                 "kcon490-list@example.invalid", "not-a-real-credential",
+                 'export KAREN_CHAT_BOOT_REVISION="$(git rev-parse HEAD)"',
+                 "npx playwright test e2e/copilotkit-consumer-boot.spec.ts",
+                 "--workers=1 --retries=0 --forbid-only --reporter=json --list",
+                 "--standalone-task --list-only", "verify_local_browser_report.py"):
+        assert item in step
+    assert "secrets." not in step
+    assert "playwright install" not in step
+    assert "signInApprovedKaren" not in step
