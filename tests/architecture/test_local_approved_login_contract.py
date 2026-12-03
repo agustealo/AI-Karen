@@ -46,7 +46,21 @@ def test_credential_entry_requires_verified_origin_before_and_after_login() -> N
 def test_local_http_permission_is_not_given_to_other_consumer_suites() -> None:
     source = CHAT.read_text(encoding="utf-8")
     optin = "signInApprovedKaren(page, approvedEmail!, approvedPassword!, { allowLocalLoopback: localMode })"
-    assert source.count(optin) == 5
+    assert source.count(optin) == 6
+    # The sixth login belongs only to the explicitly approved standalone trial.
+    guard = source.split("if (standaloneTaskAcceptance && (", 1)[1].split(")) throw", 1)[0]
+    for required in (
+        "!localMode", "releaseMode", "authState",
+        'process.env.KAREN_STANDALONE_TASK_MUTATION_APPROVED !== "true"',
+        'process.env.KAREN_SANITIZED_ACCOUNT !== "true"',
+        'approvedUrl !== "http://127.0.0.1:8010"',
+    ):
+        assert required in guard
+    standalone = source.split('test("KCON-490C3 local standalone task save survives reload without execution"', 1)[1].split(
+        "// KCON-490: real signed-in consumer first turn", 1
+    )[0]
+    assert standalone.count(optin) == 1
+    assert standalone.index("await requireReviewedRevision(page, target)") < standalone.index("await requireLiveCanonicalBackend(page, target)") < standalone.index(optin)
     assert 'const localMode = process.env.KAREN_LOCAL_CHAT_ACCEPTANCE === "1"' in source
     assert 'if (releaseMode && localMode)' in source
     assert 'await requireLiveCanonicalBackend(page, target)' in source
