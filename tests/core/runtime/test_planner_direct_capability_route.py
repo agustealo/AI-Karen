@@ -1257,22 +1257,158 @@ async def test_standalone_save_entitlement_does_not_grant_scheduling_or_agent_ex
     policy = RuntimePolicyEnforcer()
     identity = dict(user_id=str(uuid4()), tenant_id=str(uuid4()))
     capability = "automation.task.save"
+    digest = "a" * 64
     denied = await policy.evaluate(PolicyEvaluationRequest(
         **identity, action=capability, requested_capabilities=[capability],
-        permissions=["scheduler:write"],
+        permissions=["scheduler:write"], standalone_task_proposal_digest=digest,
     ))
     assert denied.allowed is False
     assert capability in denied.denied_capabilities
     allowed = await policy.evaluate(PolicyEvaluationRequest(
         **identity, action=capability, requested_capabilities=[capability],
         permissions=["task_definition:create_own"],
-        execution_topology={"requested_agents": ["research"]},
+        standalone_task_proposal_digest=digest,
     ))
     assert allowed.allowed is True
     assert allowed.allowed_capabilities == [capability]
     assert allowed.runtime_constraints["allowed_agents"] == []
+    assert allowed.to_authorized_plan().resource_scope == {"standalone_task_proposal_digest": digest}
+    assert allowed.to_authorized_plan().budget.max_tool_calls == 1
+    for overrides in (
+        {"standalone_task_proposal_digest": None},
+        {"standalone_task_proposal_digest": "malformed"},
+        {"execution_topology": {"requested_agents": ["research"]}},
+        {"max_model_calls": 1},
+        {"requested_capabilities": [capability, "automation.create"]},
+    ):
+        candidate = dict(
+            **identity, action=capability, requested_capabilities=[capability],
+            permissions=["task_definition:create_own"],
+            standalone_task_proposal_digest=digest,
+        )
+        assert not (await policy.evaluate(PolicyEvaluationRequest(**{**candidate, **overrides}))).allowed
     schedule = await policy.evaluate(PolicyEvaluationRequest(
         **identity, action="automation.create", requested_capabilities=["automation.create"],
         permissions=["task_definition:create_own"],
     ))
     assert schedule.allowed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "saved", "replayed", "wrong_plan", "forged_history", "inactive_agent",
+    "revoked_session", "lost_lease", "invalid_receipt",
+])
+async def test_confirmed_standalone_save_requires_original_issued_scope_and_fresh_admission(
+    case, monkeypatch,
+):
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from ai_karen_engine.agent_medusa import registry
+    from ai_karen_engine.core.runtime import conversation_runtime_gateway
+    from ai_karen_engine.core.runtime import chat_runtime_contract
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+    from ai_karen_engine.core.runtime.decision_pipeline import RuntimeDecisionPipeline
+    from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
+    from ai_karen_engine.core.runtime.runtime_fallback import is_llm_fallback_forbidden
+    from ai_karen_engine.persistence.repositories import chat_run_repository
+    from ai_karen_engine.services.automation import definitions
+
+    initial, _, pending, binding = _standalone_confirmation_fixture()
+    request = _schedule_request(
+        "Proceed", context=initial.context, messages=[
+            *initial.messages,
+            {"role": "assistant", "content": "Save this task?",
+             "metadata": {"pending_clarification": pending}},
+            {"role": "user", "content": "Proceed"},
+        ],
+    )
+    ctx = request.context
+    ctx.permissions = ["task_definition:create_own"]
+    ctx.authenticated_user.permissions = list(ctx.permissions)
+    request.persona_snapshot = chat_runtime_contract.PersonaExecutionSnapshot(
+        user_id=ctx.user_id, tenant_id=ctx.tenant_id, status="none",
+    )
+    request.runtime_run_lease = chat_run_repository.ChatRunLease(
+        execution_id=str(uuid4()), lease_token=str(uuid4()), tenant_id=ctx.tenant_id,
+        user_id=ctx.user_id, conversation_id=ctx.require_conversation_id(),
+        transport_run_id=str(uuid4()), request_id=ctx.request_id,
+        correlation_id=ctx.correlation_id,
+    )
+    assert ChatRuntime._resolve_typed_pending_clarification(
+        request, canonical_history_verified=True,
+    )
+    cortex = CortexExecutionDecider.__new__(CortexExecutionDecider)
+    cortex._force_graph = False
+    preliminary = await cortex.decide(request)
+    assert preliminary.intent == "automation.task.save"
+    assert preliminary.max_model_calls == 0
+    assert is_llm_fallback_forbidden(preliminary)
+    policy = RuntimePolicyEnforcer()
+    pipeline = RuntimeDecisionPipeline(cortex=cortex, policy=policy)
+    issued = await policy.evaluate(pipeline._build_execution_policy_request(request, preliminary))
+    assert issued.allowed
+    policy.bind_chat_model_policy(context=ctx, decision=issued)
+    decision = pipeline._apply_execution_policy(preliminary, issued)
+    plan = ChatRuntime.__new__(ChatRuntime)._build_authorized_plan(request, decision)
+    meter = ExecutionBudgetMeter(plan.budget)
+    ctx.bind_runtime_model_authority(plan, meter)
+    meter.start()
+    assert plan.resource_scope == {"standalone_task_proposal_digest": binding["proposal_digest"]}
+    assert ctx.original_runtime_model_plan(meter) is plan
+
+    attest = AsyncMock(return_value=case != "forged_history")
+    monkeypatch.setattr(conversation_runtime_gateway, "verify_owned_standalone_proposal_turn", attest)
+    monkeypatch.setattr(conversation_runtime_gateway, "get_conversation_runtime_gateway", lambda: object())
+    agent_health = AsyncMock(return_value={
+        "healthy": case != "inactive_agent", "lifecycle_state": "active",
+    })
+    monkeypatch.setattr(registry, "get_medusa_registry", lambda: SimpleNamespace(
+        initialize=AsyncMock(), get_agent_health=agent_health,
+    ))
+    session_check = AsyncMock(
+        side_effect=PermissionError("revoked") if case == "revoked_session" else None,
+    )
+    monkeypatch.setattr(ctx, "revalidate_runtime_task_creation_session", session_check)
+    renew = AsyncMock(return_value=case != "lost_lease")
+    monkeypatch.setattr(chat_run_repository, "SqlChatRunRepository", lambda: SimpleNamespace(renew=renew))
+    task_id = "task_" + uuid4().hex
+    receipt = {
+        "task_id": task_id, "task_name": binding["purpose"][:120],
+        "agent": binding["primary_agent"],
+        "persisted_at": datetime.now(timezone.utc).isoformat(),
+        "status": "saved", "replayed": case == "replayed",
+    }
+    save = AsyncMock(return_value={
+        "task": {"id": task_id, "created_by": ctx.user_id, "tenant_id": ctx.tenant_id},
+        "replayed": receipt["replayed"],
+        "save_receipt": None if case == "invalid_receipt" else receipt,
+    })
+    monkeypatch.setattr(definitions, "get_automation_definition_service",
+                        lambda: SimpleNamespace(create_chat_task_definition=save))
+    if case == "wrong_plan":
+        plan = replace(plan, resource_scope={"standalone_task_proposal_digest": "b" * 64})
+    executor = DirectCapabilityExecutor()
+    assert executor.can_handle(decision)
+    result = await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
+    if case in {"saved", "replayed", "invalid_receipt"}:
+        save.assert_awaited_once_with(
+            user=ctx.authenticated_user, purpose=binding["purpose"],
+            primary_agent=binding["primary_agent"],
+            conversation_id=binding["owner_conversation_id"],
+            commitment_id=binding["commitment_id"],
+            acceptance_criteria=binding["acceptance_criteria"],
+        )
+    else:
+        save.assert_not_awaited()
+    assert meter.model_calls == 0
+    if case in {"saved", "replayed"}:
+        assert result.success
+        assert result.payload["standalone_task_save_receipt"] == receipt
+        assert "did not schedule or run" in result.text
+        assert "automation_receipt" not in result.payload
+    else:
+        assert not result.success
+        assert "standalone_task_save_receipt" not in result.payload
+        if case == "invalid_receipt":
+            assert result.payload["status"] == "unverified"

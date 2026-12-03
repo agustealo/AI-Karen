@@ -511,6 +511,8 @@ class DirectCapabilityExecutor:
                 return unavailable("standalone_task_budget_exhausted")
             if not await SqlChatRunRepository().renew(request.runtime_run_lease):
                 return unavailable("standalone_task_lease_lost")
+            if not await meter.check_duration():
+                return unavailable("standalone_task_budget_exhausted")
             if (
                 validated_standalone_confirmation(request) != binding
                 or context.original_runtime_model_plan(meter) is not plan

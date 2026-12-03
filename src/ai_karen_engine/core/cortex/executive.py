@@ -90,7 +90,7 @@ class CortexExecutionDecider:
             STANDALONE_TASK_SAVE_CAPABILITY, validated_standalone_confirmation,
         )
 
-        if request.standalone_task_confirmation is not None:
+        if getattr(request, "standalone_task_confirmation", None) is not None:
             # Internal continuation only; a keyword or metadata cannot select
             # this mutation. CORTEX recommends a route, never a grant.
             incompatible = self._force_graph or any(meta.get(key) for key in (

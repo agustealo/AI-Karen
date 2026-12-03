@@ -259,6 +259,8 @@ def validated_standalone_confirmation(request: Any) -> StandaloneTaskProposalBin
     pending = metadata.get("pending_clarification") if isinstance(metadata, dict) else None
     if (
         not isinstance(pending, dict)
+        or set(pending) != {"status", "slot", "original_request", "proposal_binding"}
+        or pending.get("status") != "awaiting_user"
         or pending.get("slot") != "standalone_task.confirm"
         or pending.get("proposal_binding") != binding
         or not isinstance(original.get("content"), str)

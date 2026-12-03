@@ -890,6 +890,24 @@ class ChatRuntime:
                     extra={"error_code": "SEARCH_RETRIEVAL_UNSUPPORTED"},
                 ),
             )
+        if decision.intent == "automation.task.save" and (
+            set(decision.required_capabilities) != {"automation.task.save"}
+            or decision.requires_human_gate
+        ):
+            self._emitter.emit(
+                RuntimeEventType.REQUEST_FAILED, status="denied",
+                intent=decision.intent,
+                metadata={"error_code": "STANDALONE_TASK_SAVE_DENIED"},
+            )
+            return ChatExecutionResult(
+                answer="The task save was not authorized. No save was attempted.",
+                status=ChatExecutionStatus.ERROR,
+                metadata=ChatRuntimeMetadata(
+                    correlation_id=ctx.correlation_id, degraded_mode=True,
+                    degradation_reason="standalone_task_save_denied",
+                    extra={"error_code": "STANDALONE_TASK_SAVE_DENIED"},
+                ),
+            )
         await self._record_user_behavior_observation(request, decision)
         self._emitter.emit(
             RuntimeEventType.CORTEX_DECISION,
@@ -1740,6 +1758,27 @@ class ChatRuntime:
                 ),
                 sequence, request_id, response_id, conversation_id,
             )
+            return
+        if decision.intent == "automation.task.save" and (
+            set(decision.required_capabilities) != {"automation.task.save"}
+            or decision.requires_human_gate
+        ):
+            denial = {"status": "error", "error_code": "STANDALONE_TASK_SAVE_DENIED",
+                      "response_source": "unavailable", "degraded_mode": True}
+            self._emitter.emit(
+                RuntimeEventType.REQUEST_FAILED, status="denied",
+                intent=decision.intent, metadata={"error_code": denial["error_code"]},
+            )
+            for event_type, body in (
+                (ChatStreamEventType.ERROR, "The task save was not authorized. No save was attempted."),
+                (ChatStreamEventType.COMPLETE, ""),
+            ):
+                yield self._enrich_chunk(
+                    ChatStreamChunk(type=event_type, content=body,
+                                    correlation_id=ctx.correlation_id, metadata=denial),
+                    sequence, request_id, response_id, conversation_id,
+                )
+                sequence += 1
             return
         await self._record_user_behavior_observation(request, decision)
         plan = self._build_authorized_plan(request, decision)
@@ -3446,7 +3485,7 @@ class ChatRuntime:
             parse_attached_document_command, parse_owner_generated_text_request,
         )
 
-        if request.standalone_task_confirmation is not None:
+        if getattr(request, "standalone_task_confirmation", None) is not None:
             return False
         user_text = self._extract_user_message(request.messages)
         return (

@@ -1,0 +1,59 @@
+# Ollama live inference — local development acceptance handoff
+
+**Status:** development may proceed. Hosted Ollama Live E2E remains FAILED; local acceptance NOT_RUN. Independent review is not a development blocker. This handoff does not change a required CI gate or qualify production deployment.
+
+## Evidence and objective
+
+- PR #1475 exact head `7565c469aef5b93c19f19df2653a96bc82b8b176`: 24/25 workflows successful; [Ollama live run 47102449185](https://github.com/agustealo/AI-Karen/actions/runs/47102449185) failed.
+- Earlier [run 47099397755](https://github.com/agustealo/AI-Karen/actions/runs/47099397755/job/144228856226) failed authenticated POST /api/chat HTTP 503, ExecutionDeadlineExceeded at gateway.py:139. Prior diagnosis recorded wire wait at response headers and a separate semantic calibration deadline. Do not conflate these failures or assume CPU speed is the root cause.
+- Shared recovery PR #1476, last observed `17ae5ac5ae21d96b04dad0315cbc24bf6c40fd27`. Reconcile exact deployed checkout and accepted main before attributing a result to either PR.
+
+## A. Isolated local DB dev-stack proof
+
+1. Record git rev-parse HEAD, dirty status, API image revision, CPU/GPU/RAM, Ollama version and native model manifest digest. Use a dedicated disposable local database/tenant and Redis namespace; back up any retained local data. Do not run destructive fixture tests against existing developer or production data.
+2. Start the existing local PostgreSQL/Supabase, Redis, API and Ollama services via the repository's established compose/development setup. Apply canonical migrations; authenticate using a dedicated local account. Verify /api/auth/me against the expected tenant. Do not disable authentication or use development bypass.
+3. Match hosted fixture qwen3:4b-instruct and, when comparing identical conditions, daemon image `ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4`. Capture `ollama list`, native `/api/tags` and `/api/ps` before/after; distinguish manifest inventory from inference attestation. Never expose cookies, keys, user IDs, prompt contents, or raw database records in shared evidence.
+4. Use the authenticated Settings proof against the isolated running stack. Define API_URL as host-reachable API base, OLLAMA_URL as host-reachable Ollama URL (same /v1 convention as hosted workflow), BACKEND_OLLAMA_URL as the actual API-container-reachable Ollama /v1 endpoint, COOKIE_FILE as a private authenticated cookie jar. These are environment-specific values, not fixed defaults. Use chmod 600 for the jar; delete it afterwards. The proof changes Settings, so only use the disposable test account.
+
+```bash
+set -euo pipefail
+git rev-parse HEAD
+python -m py_compile scripts/ci/ollama_settings_live_proof.py
+python scripts/ci/ollama_settings_live_proof.py \
+  --api-url "$API_URL" --ollama-url "$OLLAMA_URL" \
+  --backend-ollama-url "$BACKEND_OLLAMA_URL" \
+  --cookie-file "$COOKIE_FILE" --model qwen3:4b-instruct --timeout 120
+```
+
+5. Run cold and warm cases without changing the application deadline, token budget, model or semantic thresholds. Record HTTP status, response source, selected and actual provider/model, request duration, provider wait phase, and sanitized deadline diagnostics. Check native model residency and available host resources. A curl timeout is not a measured server compute duration.
+
+## B. Exact hosted-harness reproduction on the local machine
+
+The existing `scripts/ci/production-first-boot-smoke.sh` creates and removes its own uniquely named PostgreSQL/Redis/API containers and network; it is not an adapter to a pre-existing database. Use this separately, only with disposable fixtures. Do not copy the hosted runner disk-prune step onto a developer machine. Build the exact checkout's production runtime API image and ensure Ollama is reachable from the smoke network.
+
+```bash
+set -euo pipefail
+docker build --target app --build-arg PROFILE=runtime \
+  --build-arg KAREN_DEPLOYED_COMMIT_SHA="$(git rev-parse HEAD)" \
+  -t ai-karen-api:ollama-local-proof .
+export KAREN_SMOKE_API_IMAGE=ai-karen-api:ollama-local-proof
+export KAREN_SMOKE_LIVE_MODEL_BASE_URL="$OLLAMA_URL"
+export KAREN_SMOKE_LIVE_MODEL_PROVIDER=ollama-local
+export KAREN_SMOKE_LIVE_MODEL_NAME=qwen3:4b-instruct
+export KAREN_SMOKE_LIVE_MODEL_TIMEOUT_SECONDS=120
+export KAREN_SMOKE_ONLY_OLLAMA_SETTINGS=true
+export KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF=true
+export KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF=true
+export KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF=true
+bash scripts/ci/production-first-boot-smoke.sh
+```
+
+This executes the existing real-model Settings, independent strategy pair, durable lineage and verified durable strategy proofs; do not run the internal proof modules against retained databases. Separately run `scripts/ci/ollama_live_cancellation_probe.py` only against an isolated test daemon because it exercises cancellation and explicit model unload.
+
+## C. Return contract
+
+Report exact source/API/daemon/model revisions, local hardware, cold/warm results, native cancellation/recovery, unforced authenticated chat, raw and effective semantic verdicts (all required cases), durable lineage, exit status and sanitized failing phase. Preserve every failed observation. Local result labels: PASS, FAIL, NOT_RUN. Hosted CI and local proof remain separate evidence. Do not increase deadlines or relax thresholds to turn a failure green.
+
+## D. Standalone save acceptance (separate from Ollama)
+
+After the ordinary-chat proposal producer is wired, exercise signed-in HTTP and SSE against the isolated local DB: stage an explicit save-only proposal, verify canonical completed-run attestation, affirm, confirm the one owner-scoped task row and original receipt, zero cron rows added and zero agent executions. Retry same commitment, revoke session, lose lease, expire proposal, change digest, switch tenant or persona, disable target agent, and deny a read-only principal. Validate refusal without mutation or generated success. A fixture-injected proposal is component evidence only, not consumer acceptance. Use the existing live automation claim suite with KAREN_TEST_POSTGRES_MEMORY=1 only on a disposable database; follow its existing workflow configuration.
