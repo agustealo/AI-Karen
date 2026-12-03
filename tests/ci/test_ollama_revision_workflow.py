@@ -225,3 +225,31 @@ exit "$SMOKE_STATUS"
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(executed)
         self.assertEqual(reports, {})
+
+    def test_native_scheduling_comparison_is_opt_in(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        required, diagnostic = workflow.split("\n  native-scheduling-comparison:\n", 1)
+        self.assertIn("native_scheduling_comparison:\n", required)
+        self.assertIn("type: boolean\n        default: false", required)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.native_scheduling_comparison == true", diagnostic)
+        self.assertIn("OLLAMA_NUM_PARALLEL=2", required)
+        self.assertIn("exit \"$smoke_status\"", required)
+        self.assertNotIn("continue-on-error:", diagnostic)
+        self.assertEqual(workflow.count("OLLAMA_CI_IMAGE: ollama/ollama@sha256:"), 1)
+        self.assertEqual(workflow.count("OLLAMA_CI_MODEL: qwen3:4b-instruct"), 1)
+
+    def test_native_scheduling_script_is_bounded_and_requires_opt_in(self):
+        script = ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh"
+        subprocess.run(["bash", "-n", str(script)], check=True, timeout=5)
+        source = script.read_text(encoding="utf-8")
+        self.assertIn("for slots in 1 2 2 1; do", source)
+        self.assertIn("--timeout-seconds 30", source)
+        self.assertIn("docker rm -f \"$trial_id\"", source)
+        self.assertIn('report["revision_consistent"] is True', source)
+        self.assertIn("127.0.0.1:11434:11434", source)
+        self.assertIn("workload_sha256", source)
+        env = dict(os.environ, KAREN_CI_OLLAMA_SCHEDULING_PROOF="disabled")
+        result = subprocess.run(["bash", str(script)], env=env,
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("isolated scheduling diagnostic not authorized", result.stderr)
