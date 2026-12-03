@@ -931,3 +931,101 @@ def test_failure_targeted_formalization_rejects_changed_source_or_query(case_id,
     elif mutation == "flip_consequent":
         premises[0] = premises[0].replace("-warning_light_on", "+warning_light_on")
     assert not _reviewed_representation_matches(case, gold, (tuple(premises),), candidate)
+
+
+@pytest.mark.parametrize("calibration_id,comparison_id", [
+    ("quantity_conflict", "quantity_regression"),
+    ("conditional_conflict", "conditional_forward_conflict"),
+    ("conditional_unknown", "conditional_reverse"),
+])
+def test_failed_live_calibration_has_source_exact_reviewed_formal_gold(calibration_id, comparison_id):
+    """Replay reviewed gold through the existing solver; not a model observation."""
+    from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, SEMANTIC_CALIBRATION_CASES,
+    )
+
+    _, premise, candidate, expected = next(
+        row for row in SEMANTIC_CALIBRATION_CASES if row[0] == calibration_id
+    )
+    case = next(row for row in FORMALIZATION_COMPARISON_CASES if row.case_id == comparison_id)
+    assert case.premise == premise
+    gold = next(row for row in case.gold if row.candidate == candidate)
+    assert gold.expected_label == expected
+    assert gold.formal_candidate is not None
+    engine = BeliefEngine()
+    derivation = engine.assess_explicit_formal_source(case.formal_premises, gold.formal_candidate)
+    assert derivation is not None
+    assert {"entailed": "supported", "refuted": "contradicted",
+            "undetermined": "insufficient_evidence"}[derivation.kind.value] == expected
+    assert engine.verifies_explicit_formal_derivation(
+        case.formal_premises, gold.formal_candidate, derivation,
+    )
+
+
+@pytest.mark.parametrize("mutation,verdict_correct,fidelity", [
+    ("exact", True, True),
+    ("reviewed_aliases", True, True),
+    ("reordered", True, True),
+    ("invented_consequence", True, False),
+    ("unreviewed_symbols", True, False),
+    ("reverse_rule", False, False),
+    ("wrong_polarity", False, False),
+    ("candidate_sign", False, False),
+    ("omitted_rule", False, False),
+    ("duplicate_fact", True, False),
+])
+def test_forward_conditional_scores_fidelity_independently_of_correct_verdict(
+    mutation, verdict_correct, fidelity,
+):
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_validator import ResponseValidator
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, score_formalization_comparison,
+    )
+
+    case = next(row for row in FORMALIZATION_COMPARISON_CASES if row.case_id == "conditional_forward_conflict")
+    gold = case.gold[1]
+    binding = PremiseAssessmentInput(gold.candidate, (case.premise,))
+    statements = list(case.formal_premises)
+    candidate = gold.formal_candidate
+    if mutation == "reviewed_aliases":
+        def alias(value):
+            return value.replace("switch_on", "switch_is_on").replace("lamp_glows", "lamp_is_glowing")
+        statements = [alias(value) for value in statements]
+        candidate = alias(candidate)
+    elif mutation == "reordered":
+        statements.reverse()
+    elif mutation == "invented_consequence":
+        # The conclusion is correct, but the proposal invented a source fact
+        # instead of preserving the actual implication and antecedent.
+        statements = ["formal:v1 fact +lamp_glows"]
+    elif mutation == "unreviewed_symbols":
+        statements = [value.replace("switch_on", "other_a").replace("lamp_glows", "other_b")
+                      for value in statements]
+        candidate = candidate.replace("lamp_glows", "other_b")
+    elif mutation == "reverse_rule":
+        statements[0] = "formal:v1 implies +lamp_glows +switch_on"
+    elif mutation == "wrong_polarity":
+        statements[1] = "formal:v1 fact -switch_on"
+    elif mutation == "candidate_sign":
+        candidate = "formal:v1 fact +lamp_glows"
+    elif mutation == "omitted_rule":
+        statements.pop(0)
+    elif mutation == "duplicate_fact":
+        statements.append(statements[-1])
+    payload = binding.to_formalization_payload()
+    inspection = ResponseValidator.inspect_premise_formalization(json.dumps({
+        "schema_version": payload["schema_version"],
+        "input_sha256": payload["input_sha256"],
+        "premises": [{"ordinal": 0, "content_sha256": payload["premises"][0]["content_sha256"],
+                      "statements": statements}],
+        "candidate": candidate,
+    }), binding)
+    assert inspection.status == "proposed"
+    result = score_formalization_comparison(case, binding, inspection)
+    assert result["gold_matched"] is True
+    assert result["deduction_matches"] is verdict_correct
+    assert result["reviewed_interpretation_match"] is fidelity
+    assert result["qualified_deduction_match"] is (verdict_correct and fidelity)
+    assert result["false_support"] is (mutation == "candidate_sign")
