@@ -112,6 +112,9 @@ async def test_cron_consumer_sql_fences_tenant_and_creator(monkeypatch, operatio
     assert parameters["created_by"] == OWNER
     if operation != "list":
         assert parameters["cron_id"] == "cron-a"
+    if operation == "toggle":
+        for field in ("claim_token", "claimed_by", "claimed_at", "claim_expires_at"):
+            assert f"{field} = NULL" in sql
 
 
 class _OwnedCronDefinitions:

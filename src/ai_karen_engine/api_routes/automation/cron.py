@@ -214,6 +214,7 @@ async def _cron_executor_loop() -> None:
             job = claimed[0]
             claim_token = str(job.get("claim_token") or "")
             error: Optional[str] = None
+            receipt: Optional[str] = None
             try:
                 receipt = await run_with_cron_claim_heartbeat(
                     repository,
@@ -225,30 +226,41 @@ async def _cron_executor_loop() -> None:
                 # fenced lease so recovery can reclaim it after expiry.
                 raise
             except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"[:4000]
-                logger.exception(
+                error = "scheduled_dispatch_unconfirmed"
+                logger.warning(
                     "automation.cron.dispatch.failed",
                     extra={
                         "cron_id": job["id"],
                         "tenant_id": job["tenant_id"],
                         "worker_id": worker_id,
+                        "error_type": type(exc).__name__,
                     },
                 )
 
-            if error is not None:
-                # Unknown or failed admission is not a terminal receipt.
-                # Preserve the occurrence for lease-expiry recovery.
-                continue
-            if job["action"] == "enqueue":
-                if not isinstance(receipt, str) or not receipt:
-                    continue
-            else:
-                if not isinstance(receipt, str) or receipt not in {
+            if error is None:
+                if job["action"] == "enqueue":
+                    if not isinstance(receipt, str) or not receipt:
+                        error = "scheduled_dispatch_unconfirmed"
+                elif not isinstance(receipt, str) or receipt not in {
                     "ReviewRequired", "Success", "Rejected", "Failed",
                 }:
-                    continue
-                if receipt in {"Failed", "Rejected"}:
-                    error = f"scheduled_target_{receipt.lower()}"
+                    error = "scheduled_dispatch_unconfirmed"
+
+            if error is not None:
+                # Persist uncertainty under the exact live lease, but retain
+                # the due instant and existing retry spacing. A stale worker
+                # must not overwrite an owner's toggle or a newer claim.
+                recorded = await repository.record_cron_dispatch_failure(
+                    str(job["id"]), claim_token, due_at=job["next_run_at"],
+                )
+                if not recorded:
+                    logger.warning(
+                        "automation.cron.failure_record_claim_lost",
+                        extra={"cron_id": job["id"], "worker_id": worker_id},
+                    )
+                continue
+            if job["action"] != "enqueue" and receipt in {"Failed", "Rejected"}:
+                error = f"scheduled_target_{receipt.lower()}"
 
             # Durable enqueue or terminal execution evidence permits advancing
             # recurrence. Neither is independent proof of goal attainment.

@@ -1778,6 +1778,10 @@ class SqlAutomationRepository:
                             WHEN enabled THEN next_run_at
                             ELSE :next_run_at
                         END,
+                        claim_token = NULL,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        claim_expires_at = NULL,
                         updated_at = now()
                     WHERE cron_id = :cron_id
                       AND tenant_id = CAST(:tenant_id AS uuid)
@@ -1917,6 +1921,7 @@ class SqlAutomationRepository:
                     SET claim_expires_at = now() + make_interval(secs => :lease_seconds),
                         updated_at = now()
                     WHERE cron_id = :cron_id
+                      AND enabled
                       AND claim_token = CAST(:claim_token AS uuid)
                       AND claim_expires_at > clock_timestamp()
                     RETURNING cron_id
@@ -1928,6 +1933,32 @@ class SqlAutomationRepository:
                     "lease_seconds": _CRON_LEASE_SECONDS,
                 },
             )
+            return result.scalar_one_or_none() is not None
+
+    async def record_cron_dispatch_failure(
+        self, cron_id: str, claim_token: str, *, due_at: datetime,
+    ) -> bool:
+        """Persist uncertainty without advancing the occurrence or releasing its lease.
+
+        Only the current enabled, unexpired owner of this exact due instant
+        may write the diagnostic. The existing lease provides retry spacing.
+        Do not persist exception text, claim success, or authorize a replay.
+        """
+        if due_at.tzinfo is None or due_at.utcoffset() is None:
+            raise ValueError("Cron due instant must be timezone-aware")
+        async with async_transaction_scope() as session:
+            await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
+            result = await session.execute(text("""
+                UPDATE public.automation_cron_jobs
+                SET last_error = 'scheduled_dispatch_unconfirmed',
+                    updated_at = now()
+                WHERE cron_id = :cron_id
+                  AND enabled
+                  AND next_run_at = :due_at
+                  AND claim_token = CAST(:claim_token AS uuid)
+                  AND claim_expires_at > clock_timestamp()
+                RETURNING cron_id
+            """), {"cron_id": cron_id, "claim_token": claim_token, "due_at": due_at})
             return result.scalar_one_or_none() is not None
 
     async def complete_cron_claim(
@@ -1953,6 +1984,7 @@ class SqlAutomationRepository:
                         claim_expires_at = NULL,
                         updated_at = now()
                     WHERE cron_id = :cron_id
+                      AND enabled
                       AND claim_token = CAST(:claim_token AS uuid)
                       AND claim_expires_at > clock_timestamp()
                     RETURNING cron_id
