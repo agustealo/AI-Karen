@@ -174,9 +174,14 @@ async def test_job_stops_after_degradation_revocation_or_claim_loss(job, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_scheduled_job_uses_current_account_authority(job, monkeypatch):
+@pytest.mark.parametrize("terminal_evidence", [False, True])
+async def test_scheduled_job_uses_current_account_authority(job, monkeypatch, terminal_evidence):
+    from contextlib import asynccontextmanager
+    from ai_karen_engine.persistence.postgres import transactions
+
     service, repo, user = job
     seen = []
+    recovery_checks = []
     key = execution.legacy_queue_occurrence_key(
         tenant_id=str(user.tenant_id), owner_id=str(user.user_id), item_id="queue-job",
     )
@@ -199,8 +204,31 @@ async def test_scheduled_job_uses_current_account_authority(job, monkeypatch):
 
     async def lock(session, *, item_id, claim_token, tenant_id):
         assert session is repo
+        assert tenant_id == str(user.tenant_id)
+        recovery_checks.append("source")
         return {"tenant_id": tenant_id, "created_by": str(user.user_id),
                 "job_type": "Sequence", "target_id": "job-a"}
+
+    @asynccontextmanager
+    async def transaction(tenant_id, *, user_id):
+        assert (tenant_id, user_id) == (str(user.tenant_id), str(user.user_id))
+        recovery_checks.append("transaction")
+        yield repo
+
+    async def read_terminal(session, **kwargs):
+        assert session is repo
+        assert kwargs == {
+            "tenant_id": str(user.tenant_id), "created_by": str(user.user_id),
+            "occurrence_key": key, "target_type": "Job", "target_id": "job-a",
+            "execution_id": repo.consumed[key],
+        }
+        assert len(repo.finished) == 1 and repo.finished[0][0] == "Success"
+        recovery_checks.append("terminal")
+        return repo.finished[0][0] if terminal_evidence else None
+
+    monkeypatch.setattr(transactions, "async_transaction_scope", transaction)
+    monkeypatch.setattr(execution, "get_automation_repository", lambda: repo)
+    monkeypatch.setattr(repo, "read_scheduled_terminal_status", read_terminal, raising=False)
 
     monkeypatch.setattr(PostgresQueueClient, "lock_automation_dispatch_claim", staticmethod(lock))
     result = await execution.execute_automation_target(
@@ -211,13 +239,25 @@ async def test_scheduled_job_uses_current_account_authority(job, monkeypatch):
     assert result["status"] == "Success"
     assert seen == ["account", "account", "account", "job-a:step:0",
                     "account", "account", "job-a:step:1", "account"]
-    with pytest.raises(execution.TaskExecutionRequestConflict):
-        await execution.execute_automation_target(
-            job_type="Job", target_id="job-a", user=user,
-            source_id="queue-job", occurrence_key=key,
-            source_claim=execution.ScheduledSourceClaim("queue", "queue-job", str(uuid.uuid4())),
-        )
-    assert seen.count("job-a:step:0") == 1
+    recovery_checks.clear()
+    replay = dict(
+        job_type="Job", target_id="job-a", user=user,
+        source_id="queue-job", occurrence_key=key,
+        source_claim=execution.ScheduledSourceClaim("queue", "queue-job", str(uuid.uuid4())),
+    )
+    if terminal_evidence:
+        recovered = await execution.execute_automation_target(**replay)
+        assert recovered == {
+            "target_type": "Job", "target_id": "job-a",
+            "execution_id": repo.consumed[key], "status": "Success",
+            "recovered_terminal": True, "independently_verified": False,
+        }
+    else:
+        with pytest.raises(execution.TaskExecutionRequestConflict) as conflict:
+            await execution.execute_automation_target(**replay)
+        assert conflict.value.execution_id == repo.consumed[key]
+    assert recovery_checks == ["source", "source", "transaction", "source", "terminal", "source"]
+    assert seen.count("job-a:step:0") == seen.count("job-a:step:1") == 1
     assert len(repo.finished) == 1
     next_key = execution.legacy_queue_occurrence_key(
         tenant_id=str(user.tenant_id), owner_id=str(user.user_id), item_id="next-queue-job",
