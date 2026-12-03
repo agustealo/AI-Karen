@@ -161,3 +161,58 @@ async def test_create_task_denies_unentitled_principal_before_registry_or_databa
             user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["readonly"]),
         )
     assert exc_info.value.status_code == 403
+
+
+
+@pytest.mark.asyncio
+async def test_manual_execute_http_requires_issued_session_principal(monkeypatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from ai_karen_engine.auth import auth_middleware
+    from ai_karen_engine.core.security.auth_config import auth_config
+
+    principal = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+    principal._runtime_session_witness = (principal, object())
+    authenticated = []
+    executions = []
+    bypass = False
+    payload = principal
+
+    async def authenticate(request, *, issue_witness=False):
+        assert issue_witness is True
+        authenticated.append(request)
+        return payload
+
+    async def execute(task_id, *, user, request_id, correlation_id):
+        assert user is principal
+        executions.append(task_id)
+        record = _record(task_id)
+        record["status"] = "ReviewRequired"
+        return SavedTaskExecution(
+            task=record,
+            result=ChatExecutionResult(
+                answer="done", status=ChatExecutionStatus.OK,
+                metadata=ChatRuntimeMetadata(correlation_id=correlation_id),
+            ),
+        )
+
+    monkeypatch.setattr(auth_config, "should_bypass_auth", lambda: bypass)
+    monkeypatch.setattr(auth_middleware, "get_current_user", authenticate)
+    monkeypatch.setattr(tasks, "execute_saved_task", execute)
+    app = FastAPI()
+    app.include_router(tasks.router)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        url = tasks.router.prefix + "/task-a/execute"
+        response = await client.post(url)
+        assert response.status_code == 200, response.text
+        assert executions == ["task-a"]
+        payload = dict(principal)
+        response = await client.post(url)
+        assert response.status_code == 401
+        bypass = True
+        response = await client.post(url)
+        assert response.status_code == 403
+    assert len(authenticated) == 2
+    assert executions == ["task-a"]
