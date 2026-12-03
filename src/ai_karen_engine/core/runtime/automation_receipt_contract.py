@@ -459,6 +459,12 @@ def validate_standalone_task_proposal_presentation(raw: Any) -> dict[str, Any] |
     }
 
 
+STANDALONE_TASK_EVENT_VALIDATORS = {
+    "karen.standalone_task_proposal.v1": validate_standalone_task_proposal_presentation,
+    "karen.standalone_task_save_receipt.v1": validate_standalone_task_save_receipt,
+}
+
+
 def standalone_task_display_event(metadata: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
     """Shared live and attested replay shape admission; grants no authority."""
     structured = metadata.get("structured_content")

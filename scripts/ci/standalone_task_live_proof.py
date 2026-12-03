@@ -81,7 +81,7 @@ def main() -> None:
     ))["id"]))
     purpose = "Inspect registered tools " + uuid.uuid4().hex[:12]
     criteria = "Report actual registered tools"
-    _, proposal, proposal_events = send(thread, f"Create a standalone task to {purpose} using agent researcher; acceptance criteria: {criteria}")
+    proposal_submission, proposal, proposal_events = send(thread, f"Create a standalone task to {purpose} using agent researcher; acceptance criteria: {criteria}")
     assert "Save this definition?" in proposal
     assert "Nothing has been saved, scheduled or run." in proposal
     assert counts() == baseline, "Proposal created a task, cron or receipt"
@@ -122,12 +122,28 @@ def main() -> None:
     assert one_event(restored, save_name) == public_receipt
     assert counts() == (baseline[0] + 1, baseline[1], baseline[2] + 1)
 
+    def journal(submission, live_events):
+        run = submission["runId"]
+        observed = json.loads(http(f"/api/chat/ag-ui/runs/{thread}/{run}/events?after=0&limit=100"))
+        assert observed["threadId"] == thread and observed["runId"] == run
+        assert observed["owner_user_id"] == owner and observed["owner_tenant_id"] == tenant
+        assert observed["runStatus"] == "completed" and observed["terminalConfirmed"] is True
+        assert observed["journalTerminalObserved"] is True and observed["continuationAvailable"] is False
+        assert observed["hasMore"] is False
+        assert [entry["seq"] for entry in observed["events"]] == list(range(1, len(live_events) + 1))
+        assert [entry["event"] for entry in observed["events"]] == live_events
+        assert observed["nextCursor"] == len(live_events)
+
+    journal(proposal_submission, proposal_events)
+    journal(confirmation, saved_events)
+    assert counts() == (baseline[0] + 1, baseline[1], baseline[2] + 1)
+
     # Same durable submission cannot execute twice, even with a new run ID.
     retry = {**confirmation, "runId": uuid.uuid4().hex}
     http("/api/chat/ag-ui", retry, method="POST", expected=409)
     assert counts() == (baseline[0] + 1, baseline[1], baseline[2] + 1)
     print("Standalone task live proof: authenticated AG-UI proposal and confirmation, "
-          "durable completion, owner SQL receipt, no cron or execution, duplicate refused.")
+          "durable completion, exact journal readback, owner SQL receipt, no cron or execution, duplicate refused.")
 
 
 if __name__ == "__main__":

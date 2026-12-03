@@ -138,6 +138,18 @@ class PostgresConversationRepository(ConversationRepository):
         transaction lifetime, active-session authorization and any rating write.
         Never use this result outside the transaction that holds these locks.
         """
+        verified = await PostgresConversationRepository.lock_verified_completed_response(
+            session, tenant_id=tenant_id, user_id=user_id,
+            conversation_id=conversation_id, assistant_message_id=assistant_message_id,
+        )
+        return (verified[0], verified[1]) if verified is not None else None
+
+    @staticmethod
+    async def lock_verified_completed_response(
+        session: AsyncSession, *, tenant_id: str, user_id: str,
+        conversation_id: str, assistant_message_id: str,
+    ) -> tuple[str, str, Message] | None:
+        """Lock and verify one canonical completed response; no mutation grant."""
         from ai_karen_engine.persistence.repositories.chat_run_repository import (
             SqlChatRunRepository,
         )
@@ -193,14 +205,16 @@ class PostgresConversationRepository(ConversationRepository):
                     metadata = json.loads(metadata)
                 if not isinstance(metadata, dict) or metadata.get("request_id") != request_id:
                     return None
-                if role == "assistant" and canonical_message_digest(Message(
-                    id=identity, conversation_id=conversation_id, tenant_id=tenant_id,
-                    role=role, content=row["content"], metadata=metadata,
-                )) != digest:
-                    return None
+                if role == "assistant":
+                    assistant = Message(
+                        id=identity, conversation_id=conversation_id, tenant_id=tenant_id,
+                        role=role, content=row["content"], metadata=metadata,
+                    )
+                    if canonical_message_digest(assistant) != digest:
+                        return None
             except (ValueError, TypeError, OverflowError):
                 return None
-        return execution_id, digest
+        return execution_id, digest, assistant
 
     async def _session(self) -> AsyncSession:
         return self._session_factory()

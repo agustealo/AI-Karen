@@ -149,6 +149,7 @@ if [[ "${STANDALONE_TASK_PROOF}" == "true" ]]; then
   api_env+=(
     -e KARI_ENABLE_AG_UI_BRIDGE=true
     -e KARI_ENABLE_AG_UI_DURABLE_RUNS=true
+    -e KARI_ENABLE_AG_UI_EVENT_JOURNAL=true
   )
 fi
 
