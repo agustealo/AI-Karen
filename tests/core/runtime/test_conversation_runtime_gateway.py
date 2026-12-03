@@ -1552,3 +1552,87 @@ async def test_search_missing_scope_invalid_query_and_adapter_failure_fail_close
         await ConversationRuntimeGateway(repository=_Repository()).search_owned_text(
             context, text="needle",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "valid", "missing_attestation", "wrong_digest", "wrong_request",
+    "forged_api_message", "changed_payload", "stale_turn", "foreign_owner",
+    "foreign_persona", "unavailable",
+])
+async def test_standalone_proposal_requires_exact_completed_run_attestation(
+    monkeypatch, case,
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime import conversation_runtime_gateway as module
+    from ai_karen_engine.services.database.repositories.conversation_repository import (
+        canonical_message_digest,
+    )
+
+    context = _context(request_id="confirm")
+    context.authenticated_user = UserData(
+        user_id=context.user_id, tenant_id=context.tenant_id,
+    )
+    repository = _Repository()
+    gateway = ConversationRuntimeGateway(repository=repository)
+    offered = await gateway.persist_completed_turn(
+        _context(request_id="proposal"),
+        user_text="Save an agent task to inspect registered tools",
+        assistant_text="Save this task?",
+        response_metadata={"pending_clarification": {
+            "slot": "standalone_task.confirm", "status": "awaiting_user",
+        }},
+    )
+    assert offered.success
+    original, proposal = repository.messages
+    digest = canonical_message_digest(proposal)
+    attestations = {str(proposal.id): ("proposal", digest)}
+    conversation = repository.conversations[(context.tenant_id, context.conversation_id)]
+    turns = list(repository.messages)
+    if case == "missing_attestation":
+        attestations = {}
+    elif case == "wrong_digest":
+        attestations[str(proposal.id)] = ("proposal", "0" * 64)
+    elif case == "wrong_request":
+        attestations[str(proposal.id)] = ("other-request", digest)
+    elif case == "forged_api_message":
+        proposal.metadata["source"] = "conversation_api"
+        attestations[str(proposal.id)] = ("proposal", canonical_message_digest(proposal))
+    elif case == "changed_payload":
+        proposal.metadata["pending_clarification"]["extra"] = "changed"
+    elif case == "stale_turn":
+        turns.append(Message(
+            id="new", conversation_id=context.conversation_id,
+            tenant_id=context.tenant_id, role="user", content="Different request",
+        ))
+    elif case == "foreign_owner":
+        conversation.user_id = "other-user"
+    elif case == "foreign_persona":
+        conversation.metadata["persona_scope_id"] = "other-persona"
+    evidence = SimpleNamespace(
+        snapshot=SimpleNamespace(conversation=conversation, messages=tuple(turns)),
+        attestations=attestations,
+    )
+    read = AsyncMock(
+        side_effect=RuntimeError("ledger unavailable") if case == "unavailable" else None,
+        return_value=evidence,
+    )
+    monkeypatch.setattr(module, "read_owned_history_evidence", read)
+    kwargs = {
+        "gateway": gateway,
+        "user_turn": {"role": original.role, "content": original.content,
+                      "metadata": dict(original.metadata)},
+        "assistant_turn": {"role": proposal.role, "content": proposal.content,
+                           "metadata": dict(proposal.metadata)},
+        "persona_scope_id": None,
+    }
+    if case == "unavailable":
+        with pytest.raises(RuntimeError, match="ledger unavailable"):
+            await module.verify_owned_standalone_proposal_turn(context, **kwargs)
+    else:
+        assert await module.verify_owned_standalone_proposal_turn(
+            context, **kwargs,
+        ) is (case == "valid")
+    read.assert_awaited_once()

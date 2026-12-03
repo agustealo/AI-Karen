@@ -3880,7 +3880,23 @@ class ChatRuntime:
                 ]
                 if prior:
                     request.messages = [*prior, current]
-                    canonical_history_verified = True
+                    # Only the standalone mutation confirmation requires
+                    # an exact completed-run attestation. Owned rows alone
+                    # can include imported/caller-authored assistant messages.
+                    pending = (prior[-1].get("metadata") or {}).get("pending_clarification")
+                    if (
+                        len(prior) >= 2 and isinstance(pending, dict)
+                        and pending.get("slot") == "standalone_task.confirm"
+                    ):
+                        from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
+                            verify_owned_standalone_proposal_turn,
+                        )
+
+                        canonical_history_verified = await verify_owned_standalone_proposal_turn(
+                            request.context, gateway=gateway,
+                            user_turn=prior[-2], assistant_turn=prior[-1],
+                            persona_scope_id=persona_scope_id,
+                        )
                     request.metadata["conversation_history_source"] = "canonical_repository"
                     request.metadata["conversation_history_materialized"] = True
                     request.metadata["conversation_history_status"] = "materialized"
@@ -4346,9 +4362,9 @@ class ChatRuntime:
                 validate_standalone_task_proposal_binding,
             )
 
-            # The local history-load witness is supplied by ChatRuntime, never
-            # by metadata. Only the immediately preceding original user turn
-            # and assistant proposal may establish confirmation evidence.
+            # The local completed-run attestation witness is supplied by
+            # ChatRuntime, never by metadata. Only the immediately preceding
+            # attested original user/assistant pair may establish evidence.
             if (
                 canonical_history_verified is not True
                 or set(pending) != {

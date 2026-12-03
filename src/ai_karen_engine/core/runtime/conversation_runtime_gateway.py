@@ -1333,6 +1333,73 @@ async def read_owned_history_evidence(
     )
 
 
+async def verify_owned_standalone_proposal_turn(
+    context: ChatExecutionContext,
+    *,
+    gateway: ConversationRuntimeGateway,
+    user_turn: dict[str, Any],
+    assistant_turn: dict[str, Any],
+    persona_scope_id: str | None,
+) -> bool:
+    """Require a completed runtime attestation of the latest exact proposal.
+
+    Owned history is not itself trusted authorship: conversation-management
+    messages may contain caller-supplied roles and metadata. Reuse the existing
+    coherent history/run-ledger read and canonical assistant digest, never
+    accept a self-hashed client proposal or metadata provenance labels alone.
+    """
+    import hmac
+
+    context.require_authenticated_user()
+    evidence = await read_owned_history_evidence(
+        context, gateway=gateway, ledger_factory=SqlChatRunRepository,
+        text_mode=True, include_activity=False,
+    )
+    snapshot = evidence.snapshot
+    conversation_id = context.require_conversation_id()
+    if (
+        str(snapshot.conversation.id) != conversation_id
+        or str(snapshot.conversation.user_id) != str(context.user_id)
+        or str(snapshot.conversation.tenant_id) != str(context.tenant_id)
+        or (snapshot.conversation.metadata or {}).get("persona_scope_id") != persona_scope_id
+        or len(snapshot.messages) < 2
+    ):
+        return False
+    original, proposal = snapshot.messages[-2:]
+    for row, turn, role in (
+        (original, user_turn, "user"), (proposal, assistant_turn, "assistant"),
+    ):
+        metadata = row.metadata
+        if (
+            row.role != role or turn.get("role") != role
+            or row.content != turn.get("content")
+            or metadata != turn.get("metadata")
+            or str(row.conversation_id) != conversation_id
+            or str(row.tenant_id) != str(context.tenant_id)
+            or not isinstance(metadata, dict)
+            or metadata.get("source") != "chat_runtime"
+            or metadata.get("transcript_actor") != role
+            or metadata.get("authorized_user_id") != str(context.user_id)
+            or metadata.get("conversation_id") != conversation_id
+            or metadata.get("persona_scope_id") != persona_scope_id
+        ):
+            return False
+    request_id = proposal.metadata.get("request_id")
+    if (
+        not isinstance(request_id, str) or not request_id
+        or any(original.metadata.get(key) != proposal.metadata.get(key)
+               for key in ("request_id", "correlation_id", "session_id", "conversation_id"))
+    ):
+        return False
+    attestation = evidence.attestations.get(str(proposal.id))
+    if (
+        not isinstance(attestation, tuple) or len(attestation) != 2
+        or attestation[0] != request_id or not isinstance(attestation[1], str)
+    ):
+        return False
+    return hmac.compare_digest(canonical_message_digest(proposal), attestation[1])
+
+
 async def read_owned_historical_attachment_reference(
     context: ChatExecutionContext, *, assistant_message_id: str, ordinal: int,
 ) -> dict[str, str]:
