@@ -1097,11 +1097,14 @@ async def test_fenced_task_claim_atomically_records_one_real_start(
         automation_repository.PostgresOutcomeStore,
         "append_in_transaction", staticmethod(append_event),
     )
+    async def authorize(tx):
+        assert tx is session
+
     token = str(uuid4())
     repo = SqlAutomationRepository()
     result = await repo.mark_task_running(
         "task-owned", TENANT, claim_token=token,
-        lease_seconds=60, created_by=OWNER,
+        lease_seconds=60, created_by=OWNER, authorize_claim=authorize,
     )
     assert result["status"] == "Running"
     assert result["runCount"] == 0
@@ -1124,7 +1127,7 @@ async def test_fenced_task_claim_atomically_records_one_real_start(
     session.record = None
     result = await repo.mark_task_running(
         "task-owned", TENANT, claim_token=str(uuid4()),
-        lease_seconds=60, created_by=OWNER,
+        lease_seconds=60, created_by=OWNER, authorize_claim=authorize,
     )
     assert result is None
     assert len(events) == 1
@@ -1154,6 +1157,9 @@ async def test_task_claim_rolls_back_when_execution_start_evidence_fails(
         else:
             committed.append(True)
 
+    async def authorize(tx):
+        assert tx is session
+
     async def failed_append(*args, **kwargs):
         raise RuntimeError("outcome evidence unavailable")
 
@@ -1168,7 +1174,7 @@ async def test_task_claim_rolls_back_when_execution_start_evidence_fails(
         await SqlAutomationRepository().mark_task_running(
             "task-owned", TENANT,
             claim_token=str(uuid4()), lease_seconds=60,
-            created_by=OWNER,
+            created_by=OWNER, authorize_claim=authorize,
         )
     assert not committed and rollbacks == [True]
     assert len(session.executed) == 1

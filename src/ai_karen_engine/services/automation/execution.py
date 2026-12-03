@@ -27,7 +27,9 @@ from ai_karen_engine.core.runtime.chat_runtime_contract import (
 from ai_karen_engine.core.runtime.outcome.contracts import project_governed_tool_receipt
 from ai_karen_engine.core.runtime.outcome.store import get_outcome_store
 from ai_karen_engine.core.runtime.task_output_verification import assess_structured_output
-from ai_karen_engine.core.runtime.task_execution import execute_task_definition
+from ai_karen_engine.core.runtime.task_execution import (
+    build_task_execution_context, execute_task_definition,
+)
 from ai_karen_engine.persistence.repositories.automation_repository import (
     SqlAutomationRepository,
     get_automation_repository,
@@ -384,7 +386,34 @@ async def execute_saved_task(
     correlation_id: Optional[str] = None,
     repository: Optional[SqlAutomationRepository] = None,
 ) -> SavedTaskExecution:
-    """Execute a saved task with one durable, tenant-scoped fenced owner."""
+    """Manual admission requires the original session, not merely an account."""
+    return await _execute_saved_task(
+        task_id, user=user, request_id=request_id, correlation_id=correlation_id,
+        repository=repository, require_session=True,
+    )
+
+
+async def _execute_scheduled_saved_task(
+    task_id: str,
+    *,
+    user: UserData,
+    request_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    repository: Optional[SqlAutomationRepository] = None,
+) -> SavedTaskExecution:
+    """Internal scheduler adapter: fresh account authority, no synthetic session."""
+    return await _execute_saved_task(
+        task_id, user=user, request_id=request_id, correlation_id=correlation_id,
+        repository=repository, require_session=False,
+    )
+
+
+async def _execute_saved_task(
+    task_id: str, *, user: UserData, request_id: Optional[str],
+    correlation_id: Optional[str], repository: Optional[SqlAutomationRepository],
+    require_session: bool,
+) -> SavedTaskExecution:
+    """One durable execution lifecycle for manual and scheduled invocations."""
     repo = repository or get_automation_repository()
     tenant_id = str(user.tenant_id or "").strip()
     user_id = str(user.user_id or "").strip()
@@ -408,8 +437,23 @@ async def execute_saved_task(
     owned = await repo.get_task(task_id, tenant_id, created_by=user_id)
     if owned is None:
         raise AutomationTargetNotFound("Task not found")
+    resolved_request_id = request_id or f"task:{task_id}:{uuid.uuid4()}"
+    resolved_correlation_id = correlation_id or resolved_request_id
+    context = build_task_execution_context(
+        task_id, user=user, request_id=resolved_request_id,
+        correlation_id=resolved_correlation_id,
+    ) if require_session else None
+
     async def authorize_claim(db_session: AsyncSession) -> None:
-        await _revalidate_saved_task_execution(user, db_session=db_session)
+        if context is None:
+            await _revalidate_saved_task_execution(user, db_session=db_session)
+            return
+        try:
+            await context.revalidate_runtime_task_execution_session(db_session=db_session)
+        except PermissionError as exc:
+            raise AutomationTaskExecutionForbidden("saved_task_session_not_authorized") from exc
+        except Exception as exc:
+            raise AutomationExecutionError("Saved task session authorization unavailable") from exc
 
     claim_token = str(uuid.uuid4())
     task = await repo.mark_task_running(
@@ -421,9 +465,6 @@ async def execute_saved_task(
         if await repo.get_task(task_id, tenant_id, created_by=user_id) is None:
             raise AutomationTargetNotFound("Task not found")
         raise AutomationTaskBusy("Task has an active or unreconciled execution claim")
-
-    resolved_request_id = request_id or f"task:{task_id}:{uuid.uuid4()}"
-    resolved_correlation_id = correlation_id or resolved_request_id
 
     async def renew() -> bool:
         return await repo.renew_task_claim(
@@ -438,6 +479,7 @@ async def execute_saved_task(
                 user=user,
                 request_id=resolved_request_id,
                 correlation_id=resolved_correlation_id,
+                **({"context": context} if context is not None else {}),
             ),
             renew=renew,
             heartbeat_seconds=heartbeat_seconds,
@@ -528,7 +570,7 @@ async def execute_automation_target(
     """Execute one durable task or job through its canonical authority."""
     correlation_id = f"automation:{source_id}:{uuid.uuid4()}"
     if job_type == "Task":
-        outcome = await execute_saved_task(
+        outcome = await _execute_scheduled_saved_task(
             target_id,
             user=user,
             request_id=correlation_id,

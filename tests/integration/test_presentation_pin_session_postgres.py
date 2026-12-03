@@ -218,6 +218,7 @@ async def test_real_postgres_session_authority_blocks_revoked_and_drifted_http_m
         await task_context.revalidate_runtime_task_creation_session()
         async with maker.begin() as tx:
             await task_context.revalidate_runtime_task_creation_session(db_session=tx)
+            await task_context.revalidate_runtime_task_execution_session(db_session=tx)
 
         # Durable role removal must override the admitted principal's cached role.
         async with maker.begin() as session:
@@ -228,6 +229,9 @@ async def test_real_postgres_session_authority_blocks_revoked_and_drifted_http_m
         with pytest.raises(PermissionError, match="task_definition_create_permission_revoked"):
             async with maker.begin() as tx:
                 await task_context.revalidate_runtime_task_creation_session(db_session=tx)
+        with pytest.raises(PermissionError, match="task_definition_execute_permission_revoked"):
+            async with maker.begin() as tx:
+                await task_context.revalidate_runtime_task_execution_session(db_session=tx)
         async with maker.begin() as session:
             account = (await session.execute(
                 select(AuthUser).where(AuthUser.user_id == user_id)
@@ -247,7 +251,7 @@ async def test_real_postgres_session_authority_blocks_revoked_and_drifted_http_m
         logout = None
         try:
             async with maker.begin() as tx:
-                await task_context.revalidate_runtime_task_creation_session(db_session=tx)
+                await task_context.revalidate_runtime_task_execution_session(db_session=tx)
                 holder = (await tx.execute(text("SELECT pg_backend_pid()"))).scalar_one()
                 logout = asyncio.create_task(revoke())
                 for _ in range(100):
@@ -260,7 +264,7 @@ async def test_real_postgres_session_authority_blocks_revoked_and_drifted_http_m
                     await asyncio.sleep(0.05)
                 else:
                     pytest.fail("Logout did not block on the task authorization transaction")
-                await task_context.revalidate_runtime_task_creation_session(db_session=tx)
+                await task_context.revalidate_runtime_task_execution_session(db_session=tx)
                 assert not logout.done()
             await asyncio.wait_for(logout, timeout=10)
         finally:
@@ -270,6 +274,9 @@ async def test_real_postgres_session_authority_blocks_revoked_and_drifted_http_m
         with pytest.raises(PermissionError, match="runtime_attachment_session_revoked"):
             async with maker.begin() as tx:
                 await task_context.revalidate_runtime_task_creation_session(db_session=tx)
+        with pytest.raises(PermissionError, match="runtime_attachment_session_revoked"):
+            async with maker.begin() as tx:
+                await task_context.revalidate_runtime_task_execution_session(db_session=tx)
 
         async with maker.begin() as session:
             row = (await session.execute(

@@ -306,15 +306,24 @@ class ChatExecutionContext:
             db_session=db_session, require_task_creation=True,
         )
 
+    async def revalidate_runtime_task_execution_session(self, *, db_session: Any) -> None:
+        """Require the original active session and fresh grant at task admission."""
+        if db_session is None or not db_session.in_transaction():
+            raise PermissionError("task_execution_transaction_required")
+        await self._revalidate_runtime_data_session(
+            db_session=db_session, require_task_execution=True,
+        )
+
     async def _revalidate_runtime_data_session(
         self, *, db_session: Any = None, require_write: bool = False,
         require_feedback_write: bool = False, require_task_creation: bool = False,
+        require_task_execution: bool = False,
     ) -> None:
         """Shared original session-witness and durable permission boundary."""
         from ai_karen_engine.auth.models import UserData
         from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
 
-        if not require_task_creation:
+        if not (require_task_creation or require_task_execution):
             self.require_runtime_attachment_read_permission()
         principal = self.require_authenticated_user()
         manager = get_rbac_manager()
@@ -322,6 +331,10 @@ class ChatExecutionContext:
             principal, Permission.TASK_DEFINITION_CREATE_OWN,
         ):
             raise PermissionError("task_definition_create_not_authorized")
+        if require_task_execution and not manager.has_permission(
+            principal, Permission.TASK_DEFINITION_EXECUTE_OWN,
+        ):
+            raise PermissionError("task_definition_execute_not_authorized")
         if require_write and not manager.has_permission(principal, Permission.ARTIFACT_CREATE_OWN):
             raise PermissionError("generated_artifact_write_permission_denied")
         if require_feedback_write and not manager.has_permission(
@@ -362,7 +375,7 @@ class ChatExecutionContext:
             user_id=str(account.id), tenant_id=str(account.tenant_id),
             roles=list(account.roles or []), permissions=[],
         )
-        if not require_task_creation and not manager.has_permission(fresh, Permission.DATA_READ):
+        if not (require_task_creation or require_task_execution) and not manager.has_permission(fresh, Permission.DATA_READ):
             raise PermissionError("runtime_attachment_read_permission_revoked")
         if require_task_creation:
             # Only durable current account claims, never the original token's
@@ -370,6 +383,19 @@ class ChatExecutionContext:
             fresh.permissions = list(getattr(account, "permissions", None) or [])
             if not manager.has_permission(fresh, Permission.TASK_DEFINITION_CREATE_OWN):
                 raise PermissionError("task_definition_create_permission_revoked")
+        if require_task_execution:
+            fresh.permissions = list(getattr(account, "permissions", None) or [])
+            if not manager.has_permission(fresh, Permission.TASK_DEFINITION_EXECUTE_OWN):
+                raise PermissionError("task_definition_execute_permission_revoked")
+            original_roles = {str(getattr(role, "value", role)) for role in principal.roles or []}
+            current_roles = {str(getattr(role, "value", role)) for role in fresh.roles or []}
+            if (
+                not original_roles.issubset(current_roles)
+                or not manager.get_user_permissions(principal).issubset(
+                    manager.get_user_permissions(fresh)
+                )
+            ):
+                raise PermissionError("task_definition_execute_authority_changed")
         # An admitted document operation also relies on the plugin's original
         # role projection. A changed account role must not reuse that grant.
         runtime_binding = self.__dict__.get("_runtime_model_authority")

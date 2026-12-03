@@ -75,6 +75,32 @@ async def get_current_user(
     return user
 
 
+async def get_current_user_with_session_witness(request: Request) -> UserData:
+    """Require the original durable session principal for transactional mutations."""
+    from ai_karen_engine.auth.auth_middleware import AuthenticationError, get_current_user as authenticate
+
+    if auth_config.should_bypass_auth():
+        raise HTTPException(status_code=403, detail="Verified authentication is required")
+    try:
+        principal = await authenticate(request, issue_witness=True)
+    except AuthenticationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail="Active authenticated session required",
+        ) from exc
+    if not isinstance(principal, UserData):
+        raise HTTPException(status_code=401, detail="Verified authentication is required")
+    grant = vars(principal).get("_runtime_session_witness")
+    if (
+        not isinstance(grant, tuple) or len(grant) != 2
+        or grant[0] is not principal or grant[1] is None
+        or not principal.is_active or not principal.is_verified
+        or not str(principal.user_id or "").strip()
+        or str(principal.tenant_id or "").strip() in {"", "default"}
+    ):
+        raise HTTPException(status_code=401, detail="Verified authentication is required")
+    return principal
+
+
 async def _verified_high_risk_bearer_context(
     request: Request, *, purpose: str,
 ):
@@ -223,4 +249,4 @@ async def get_document_style_consent_context(request: Request):
     )
 
 
-__all__ = ["get_current_user", "get_plugin_lifecycle_context", "get_document_style_consent_context"]
+__all__ = ["get_current_user", "get_current_user_with_session_witness", "get_plugin_lifecycle_context", "get_document_style_consent_context"]

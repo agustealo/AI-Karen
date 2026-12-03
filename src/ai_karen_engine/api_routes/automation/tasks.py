@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from ai_karen_engine.core.runtime.task_output_verification import OutputVerificationContractError
 from ai_karen_engine.core.runtime.outcome.store import OutcomeStoreError
 from ai_karen_engine.auth.models import UserData
-from ai_karen_engine.auth.session import get_current_user
+from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
 from ai_karen_engine.middleware.correlation_middleware import get_request_correlation_id
 from ai_karen_engine.services.automation.definitions import (
     AutomationDefinitionError,
@@ -287,7 +287,7 @@ async def review_task(
 async def execute_task(
     task_id: str,
     request: Request,
-    user: UserData = Depends(get_current_user),
+    user: UserData = Depends(get_current_user_with_session_witness),
 ):
     correlation_id = get_request_correlation_id(request)
     request_id = str(getattr(request.state, "request_id", correlation_id))

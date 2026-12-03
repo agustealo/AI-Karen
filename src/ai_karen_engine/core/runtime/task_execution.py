@@ -80,14 +80,12 @@ def _requested_agents(task: Mapping[str, Any]) -> list[str]:
     return requested
 
 
-async def execute_task_definition(
-    task: Mapping[str, Any],
-    *,
-    user: UserData,
+def build_task_execution_context(
+    task_id: str, *, user: UserData,
     request_id: Optional[str] = None,
     correlation_id: Optional[str] = None,
-) -> ChatExecutionResult:
-    """Execute a saved task through the single authoritative ChatRuntime."""
+) -> ChatExecutionContext:
+    """Build the canonical identity once, before manual claim admission."""
     user_id = str(user.user_id or "").strip()
     tenant_id = str(user.tenant_id or "").strip()
     if not user_id:
@@ -95,12 +93,11 @@ async def execute_task_definition(
     if not tenant_id or tenant_id == "default":
         raise ValueError("Explicit tenant_id is required for task execution")
 
-    task_id = str(task.get("id") or "").strip()
+    task_id = str(task_id or "").strip()
     resolved_request_id = str(request_id or "").strip() or str(uuid.uuid4())
     resolved_correlation_id = (
         str(correlation_id or "").strip() or resolved_request_id
     )
-    requested_agents = _requested_agents(task)
     task_session_id = str(
         uuid.uuid5(
             uuid.NAMESPACE_URL,
@@ -112,7 +109,7 @@ async def execute_task_definition(
         )
     )
 
-    context = ChatExecutionContext(
+    return ChatExecutionContext(
         user_id=user_id,
         tenant_id=tenant_id,
         session_id=task_session_id,
@@ -122,6 +119,26 @@ async def execute_task_definition(
         permissions=list(user.permissions or []),
         authenticated_user=user,
     )
+
+
+async def execute_task_definition(
+    task: Mapping[str, Any],
+    *,
+    user: UserData,
+    request_id: Optional[str] = None,
+    correlation_id: Optional[str] = None,
+    context: Optional[ChatExecutionContext] = None,
+) -> ChatExecutionResult:
+    """Execute a saved task through the single authoritative ChatRuntime."""
+    task_id = str(task.get("id") or "").strip()
+    expected = build_task_execution_context(
+        task_id, user=user, request_id=request_id, correlation_id=correlation_id,
+    )
+    if context is None:
+        context = expected
+    elif context.authenticated_user is not user or context != expected:
+        raise PermissionError("task_execution_context_changed")
+    requested_agents = _requested_agents(task)
     request = ChatExecutionRequest(
         messages=[{"role": "user", "content": _task_message(task)}],
         context=context,
@@ -141,5 +158,6 @@ async def execute_task_definition(
 
 __all__ = [
     "TASK_EXECUTION_PROMPT_VERSION",
+    "build_task_execution_context",
     "execute_task_definition",
 ]

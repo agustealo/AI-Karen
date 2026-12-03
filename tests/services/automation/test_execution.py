@@ -93,7 +93,7 @@ async def test_saved_task_execution_persists_runtime_identity(monkeypatch, fresh
         )
 
     monkeypatch.setattr(execution, "execute_task_definition", runtime)
-    outcome = await execution.execute_saved_task(
+    outcome = await execution._execute_scheduled_saved_task(
         "task-a",
         user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
         request_id="request-a",
@@ -116,7 +116,7 @@ async def test_saved_task_cancellation_is_terminal(monkeypatch, fresh_execution_
     monkeypatch.setattr(execution, "execute_task_definition", runtime)
 
     with pytest.raises(asyncio.CancelledError):
-        await execution.execute_saved_task(
+        await execution._execute_scheduled_saved_task(
             "task-a",
             user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
             repository=repo,
@@ -213,7 +213,7 @@ async def test_saved_task_denies_original_or_revoked_authority_before_claim(monk
     monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
     monkeypatch.setattr(execution, "execute_task_definition", forbidden)
     with pytest.raises(execution.AutomationTaskExecutionForbidden):
-        await execution.execute_saved_task(
+        await execution._execute_scheduled_saved_task(
             "task-a", user=UserData(**{**identity, **original}), repository=repo,
         )
     assert repo.claims == []
@@ -231,7 +231,7 @@ async def test_saved_task_fresh_authority_failure_never_claims(monkeypatch, erro
         raise error
     monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
     with pytest.raises(expected):
-        await execution.execute_saved_task(
+        await execution._execute_scheduled_saved_task(
             "task-a", user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
             repository=repo,
         )
@@ -255,7 +255,7 @@ async def test_fresh_account_cannot_expand_original_execution_authority(monkeypa
         )
     monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
     monkeypatch.setattr(execution, "execute_task_definition", runtime)
-    result = await execution.execute_saved_task("task-a", user=original, repository=repo)
+    result = await execution._execute_scheduled_saved_task("task-a", user=original, repository=repo)
     assert result.task["status"] == "ReviewRequired"
     assert len(repo.claims) == 1
 
@@ -289,3 +289,50 @@ async def test_transactional_principal_lookup_uses_canonical_account_lock(monkey
     assert principal.user_id == "user-a"
     assert principal.tenant_id == "tenant-a"
     assert principal.roles == ["user"]
+
+
+
+@pytest.mark.asyncio
+async def test_manual_task_requires_session_before_claim(monkeypatch):
+    repo = FakeRepository()
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Sessionless manual task reached runtime")
+
+    monkeypatch.setattr(execution, "execute_task_definition", forbidden)
+    with pytest.raises(execution.AutomationTaskExecutionForbidden):
+        await execution.execute_saved_task(
+            "task-a", user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
+            repository=repo,
+        )
+    assert repo.claims == [] and repo.completed == []
+
+
+@pytest.mark.asyncio
+async def test_manual_claim_and_runtime_share_exact_context(monkeypatch):
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+
+    repo = FakeRepository()
+    original = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+    admitted = []
+
+    async def guard(context, *, db_session):
+        assert db_session is repo
+        assert context.authenticated_user is original
+        admitted.append(context)
+
+    async def runtime(task, *, user, request_id, correlation_id, context):
+        assert context is admitted[0]
+        assert user is original
+        assert context.request_id == request_id
+        assert context.correlation_id == correlation_id
+        return ChatExecutionResult(
+            answer="done", status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id),
+        )
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", guard)
+    monkeypatch.setattr(execution, "execute_task_definition", runtime)
+    result = await execution.execute_saved_task("task-a", user=original, repository=repo)
+    assert result.task["status"] == "ReviewRequired"
+    assert len(admitted) == len(repo.claims) == 1

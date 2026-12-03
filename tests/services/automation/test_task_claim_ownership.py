@@ -113,12 +113,12 @@ async def test_only_one_live_worker_can_execute_a_saved_task(monkeypatch):
 
     monkeypatch.setattr(execution, "execute_task_definition", fake_runtime)
     first = asyncio.create_task(
-        execution.execute_saved_task("task-a", user=user(), repository=repo)
+        execution._execute_scheduled_saved_task("task-a", user=user(), repository=repo)
     )
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         with pytest.raises(execution.AutomationTaskBusy):
-            await execution.execute_saved_task(
+            await execution._execute_scheduled_saved_task(
                 "task-a", user=user(), repository=repo
             )
         assert invocations == ["task-a"]
@@ -153,7 +153,7 @@ async def test_lost_lease_interrupts_execution_without_success(monkeypatch):
 
     monkeypatch.setattr(execution, "execute_task_definition", fake_runtime)
     attempt = asyncio.create_task(
-        execution.execute_saved_task("task-a", user=user(), repository=repo)
+        execution._execute_scheduled_saved_task("task-a", user=user(), repository=repo)
     )
     await asyncio.wait_for(started.wait(), timeout=10)
     repo.fail_renew = True
@@ -173,7 +173,7 @@ async def test_stale_completion_is_not_published_as_success(monkeypatch):
 
     monkeypatch.setattr(execution, "execute_task_definition", fake_runtime)
     with pytest.raises(execution.AutomationTaskClaimLost):
-        await execution.execute_saved_task("task-a", user=user(), repository=repo)
+        await execution._execute_scheduled_saved_task("task-a", user=user(), repository=repo)
     assert repo.completed == []
 
 
@@ -186,7 +186,7 @@ async def test_fenced_executor_hides_foreign_tenant_task(monkeypatch):
 
     monkeypatch.setattr(execution, "execute_task_definition", forbidden_runtime)
     with pytest.raises(execution.AutomationTargetNotFound):
-        await execution.execute_saved_task(
+        await execution._execute_scheduled_saved_task(
             "task-a", user=user("tenant-b"), repository=repo
         )
     assert repo.run_count == 0
@@ -271,7 +271,7 @@ async def test_same_tenant_other_creator_cannot_claim_or_execute(monkeypatch):
 
     monkeypatch.setattr(execution, "execute_task_definition", forbidden)
     with pytest.raises(execution.AutomationTargetNotFound):
-        await execution.execute_saved_task(
+        await execution._execute_scheduled_saved_task(
             "task-a",
             user=UserData(user_id="user-b", tenant_id="tenant-a", roles=["user"]),
             repository=repo,
