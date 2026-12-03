@@ -24,6 +24,7 @@ import {
 } from '@/components/ui/card';
 import { apiClient, ApiError } from '@/lib/api';
 import { useAuth } from '@/lib/useAuth';
+import TelegramSelfLink from './TelegramSelfLink';
 import WhatsAppCloudSelfLink from './WhatsAppCloudSelfLink';
 
 type PersonalChannel = {
@@ -1272,6 +1273,9 @@ export default function ChannelsSettings() {
       )}
       {isAuthenticated && !isAuthLoading && (
         <WhatsAppCloudSelfLink key={principalKey + ":whatsapp-cloud-link"} />
+      )}
+      {isAuthenticated && !isAuthLoading && (
+        <TelegramSelfLink key={principalKey + ':telegram-self-link'} />
       )}
       <RetiredPersonalConsentRecovery
         key={'consent:' + principalKey}
