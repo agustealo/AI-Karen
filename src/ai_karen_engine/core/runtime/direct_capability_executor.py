@@ -535,8 +535,8 @@ class DirectCapabilityExecutor:
         return DirectCapabilityResult(
             handled=True, success=True, source="standalone_task_proposal",
             source_id=capability,
-            text=(f"Proposed standalone task: {binding['purpose']}\\n"
-                  f"Agent: {binding['primary_agent']}\\nAcceptance criteria: {criteria}\\n"
+            text=(f"Proposed standalone task: {binding['purpose']}\n"
+                  f"Agent: {binding['primary_agent']}\nAcceptance criteria: {criteria}\n"
                   "Save this definition? Reply Confirm or Save it. "
                   "Nothing has been saved, scheduled or run."),
             payload={"status": "awaiting_confirmation", "required_capability": capability,

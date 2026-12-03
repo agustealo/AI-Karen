@@ -1412,3 +1412,128 @@ async def test_confirmed_standalone_save_requires_original_issued_scope_and_fres
         assert "standalone_task_save_receipt" not in result.payload
         if case == "invalid_receipt":
             assert result.payload["status"] == "unverified"
+
+
+@pytest.mark.parametrize("text,purpose,agent,criteria", [
+    ("Create a standalone task to inspect registered tools using agent researcher",
+     "inspect registered tools", "researcher", ""),
+    ("Please save an agent task for Analyze Quarterly Results with agent analyst; acceptance criteria: Return a table",
+     "Analyze Quarterly Results", "analyst", "Return a table"),
+    ("Could you create a standalone task to review the latest news using agent researcher",
+     "review the latest news", "researcher", ""),
+])
+def test_explicit_standalone_proposal_preserves_objective(text, purpose, agent, criteria):
+    from ai_karen_engine.core.cortex.routing_intents import parse_standalone_task_proposal_request
+
+    assert resolve_capability_decision(text).intent == "automation.task.propose"
+    assert parse_standalone_task_proposal_request(text) == {
+        "purpose": purpose, "primary_agent": agent, "acceptance_criteria": criteria,
+    }
+
+
+@pytest.mark.parametrize("text", [
+    "Create a standalone task",
+    "Save an agent task to inspect tools",
+    "Create a standalone task to inspect tools using agent researcher and run it",
+    "Create a standalone task to get daily news using agent researcher",
+    "Create a standalone task to inspect tools and schedule it using agent researcher",
+])
+def test_incomplete_or_mixed_standalone_request_does_not_grant_save(text):
+    from ai_karen_engine.core.cortex.routing_intents import parse_standalone_task_proposal_request
+
+    assert resolve_capability_decision(text).intent == "automation.task.propose"
+    assert parse_standalone_task_proposal_request(text) is None
+
+
+@pytest.mark.parametrize("text", [
+    '"Create a standalone task to inspect tools using agent researcher"',
+    "How do I create a standalone task to inspect tools using agent researcher?",
+    "Create a daily task to inspect tools every day",
+    "Create a personal task to buy groceries",
+])
+def test_other_task_or_educational_intents_do_not_stage_standalone(text):
+    assert resolve_capability_decision(text).intent != "automation.task.propose"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["proposal", "inactive", "revoked", "lost_lease", "missing_agent", "wrong_plan"])
+async def test_ordinary_standalone_request_stages_only_attestable_proposal(case, monkeypatch):
+    from dataclasses import replace
+    from ai_karen_engine.agent_medusa import registry
+    from ai_karen_engine.core.runtime import conversation_runtime_gateway, chat_runtime_contract
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+    from ai_karen_engine.core.runtime.decision_pipeline import RuntimeDecisionPipeline
+    from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
+    from ai_karen_engine.persistence.repositories import chat_run_repository
+    from ai_karen_engine.services.automation import definitions
+
+    text = "Create a standalone task to inspect registered tools"
+    if case != "missing_agent":
+        text += " using agent researcher"
+    request = _schedule_request(text)
+    ctx = request.context
+    ctx.permissions = ["task_definition:create_own"]
+    ctx.authenticated_user.permissions = list(ctx.permissions)
+    request.persona_snapshot = chat_runtime_contract.PersonaExecutionSnapshot(
+        user_id=ctx.user_id, tenant_id=ctx.tenant_id, status="none",
+    )
+    request.runtime_run_lease = chat_run_repository.ChatRunLease(
+        execution_id=str(uuid4()), lease_token=str(uuid4()), tenant_id=ctx.tenant_id,
+        user_id=ctx.user_id, conversation_id=ctx.require_conversation_id(),
+        transport_run_id=str(uuid4()), request_id=ctx.request_id,
+        correlation_id=ctx.correlation_id,
+    )
+    cortex = CortexExecutionDecider.__new__(CortexExecutionDecider)
+    cortex._force_graph = False
+    preliminary = await cortex.decide(request)
+    assert preliminary.intent == "automation.task.propose"
+    assert preliminary.max_model_calls == 0
+    policy = RuntimePolicyEnforcer()
+    pipeline = RuntimeDecisionPipeline(cortex=cortex, policy=policy)
+    issued = await policy.evaluate(pipeline._build_execution_policy_request(request, preliminary))
+    assert issued.allowed
+    policy.bind_chat_model_policy(context=ctx, decision=issued)
+    decision = pipeline._apply_execution_policy(preliminary, issued)
+    plan = ChatRuntime.__new__(ChatRuntime)._build_authorized_plan(request, decision)
+    meter = ExecutionBudgetMeter(plan.budget)
+    ctx.bind_runtime_model_authority(plan, meter)
+    meter.start()
+
+    forbidden_save = AsyncMock(side_effect=AssertionError("Proposal cannot save"))
+    monkeypatch.setattr(definitions, "get_automation_definition_service", lambda: SimpleNamespace(
+        create_chat_task_definition=forbidden_save, create_chat_recurring_task=forbidden_save,
+    ))
+    session_check = AsyncMock(side_effect=PermissionError("revoked") if case == "revoked" else None)
+    monkeypatch.setattr(ctx, "revalidate_runtime_task_creation_session", session_check)
+    monkeypatch.setattr(registry, "get_medusa_registry", lambda: SimpleNamespace(
+        initialize=AsyncMock(), get_agent_health=AsyncMock(return_value={
+            "healthy": case != "inactive", "lifecycle_state": "active",
+        }),
+    ))
+    monkeypatch.setattr(chat_run_repository, "SqlChatRunRepository", lambda: SimpleNamespace(
+        renew=AsyncMock(return_value=case != "lost_lease"),
+    ))
+    gateway = SimpleNamespace(
+        ensure_conversation=AsyncMock(return_value=ctx.require_conversation_id()),
+        require_owned_conversation=AsyncMock(),
+    )
+    monkeypatch.setattr(conversation_runtime_gateway, "get_conversation_runtime_gateway", lambda: gateway)
+    if case == "wrong_plan":
+        plan = replace(plan)
+    executor = DirectCapabilityExecutor()
+    result = await executor.execute(request=request, decision=decision, plan=plan, meter=meter)
+    forbidden_save.assert_not_awaited()
+    assert meter.model_calls == 0
+    pending = ChatRuntime._pending_clarification_from_result(request, result)
+    if case == "proposal":
+        assert result.success and result.source == "standalone_task_proposal"
+        assert pending is not None and pending["slot"] == "standalone_task.confirm"
+        assert pending["proposal_binding"]["authorization_granted"] is False
+        assert pending["proposal_binding"]["primary_agent"] == "researcher"
+        assert "Nothing has been saved, scheduled or run." in result.text
+        assert request.standalone_task_confirmation is None
+    else:
+        assert not result.success
+        assert pending is None
+        assert "proposal_binding" not in result.payload
+        gateway.ensure_conversation.assert_not_awaited()

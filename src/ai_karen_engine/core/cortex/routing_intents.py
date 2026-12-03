@@ -1147,14 +1147,14 @@ def _resolve_automation_creation_intent(
 # Standalone authoring is distinct from planner commitments and recurring
 # automation. Explicit scope is required; an objective is inert task data.
 _STANDALONE_TASK_PREFIX = re.compile(
-    r"^(?:(?:can|could|would)\\s+you\\s+(?:please\\s+)?)?"
-    r"(?:save|create|add)\\s+(?:(?:a|an)\\s+)?(?:standalone|agent)\\s+task\\b",
+    r"^(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?"
+    r"(?:save|create|add)\s+(?:(?:a|an)\s+)?(?:standalone|agent)\s+task\b",
     re.IGNORECASE,
 )
 _STANDALONE_TASK_FIELDS = re.compile(
-    r"^\\s+(?:to|for)\\s+(?P<purpose>.+?)\\s+(?:using|with)\\s+"
-    r"(?:the\\s+)?agent\\s+(?P<agent>[A-Za-z0-9_.-]{1,96})"
-    r"(?:\\s*;\\s*acceptance\\s+criteria\\s*:\\s*(?P<criteria>.+))?\\s*$",
+    r"^\s+(?:to|for)\s+(?P<purpose>.+?)\s+(?:using|with)\s+"
+    r"(?:the\s+)?agent\s+(?P<agent>[A-Za-z0-9_.-]{1,96})"
+    r"(?:\s*;\s*acceptance\s+criteria\s*:\s*(?P<criteria>.+))?\s*$",
     re.IGNORECASE,
 )
 
@@ -1169,8 +1169,12 @@ def parse_standalone_task_proposal_request(query: Any) -> Optional[Dict[str, str
     """Bounded explicit authoring syntax, not execution or scheduling consent."""
     if not is_standalone_task_proposal_request(query) or len(query.strip()) > 4000:
         return None
+    if any(ord(ch) < 32 and ch not in "\n\t\r" for ch in query):
+        return None
     normalized = " ".join(_strip_leading_courtesy(query).split())
     prefix = _STANDALONE_TASK_PREFIX.match(normalized)
+    if prefix is None:
+        return None
     fields = _STANDALONE_TASK_FIELDS.fullmatch(normalized[prefix.end():])
     if fields is None:
         return None
@@ -1179,8 +1183,8 @@ def parse_standalone_task_proposal_request(query: Any) -> Optional[Dict[str, str
     if (
         not 1 <= len(purpose) <= 500 or len(criteria) > 4000
         or any(ord(ch) < 32 for ch in purpose + criteria)
-        or re.search(r"\\b(?:daily|recurring|every\\s+day|weekly|monthly|cron)\\b", purpose, re.IGNORECASE)
-        or re.search(r"\\b(?:and|then)\\s+(?:run|execute|schedule|start)\\b", purpose + " " + criteria, re.IGNORECASE)
+        or re.search(r"\b(?:daily|recurring|every\s+day|weekly|monthly|cron)\b", purpose, re.IGNORECASE)
+        or re.search(r"\b(?:and|then)\s+(?:run|execute|schedule|start)\b", purpose + " " + criteria, re.IGNORECASE)
         or ";" in purpose
     ):
         return None
