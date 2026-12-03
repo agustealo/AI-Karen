@@ -5,6 +5,7 @@ Tests for COG-BELIEF-1 belief / uncertainty / contradiction engine.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 
 import pytest
 
@@ -27,6 +28,10 @@ from ai_karen_engine.core.reasoning.belief.contracts import (
     FormalEntailmentInput,
     FormalDerivationKind,
     FormalDerivation,
+    QuantityState,
+    QuantitySnapshot,
+    QuantityTransition,
+    QuantityEntailmentInput,
     RevisionAction,
     make_claim_id,
     make_evidence_id,
@@ -792,4 +797,170 @@ class TestExplicitFormalEntailment:
                     if result.premise_ordinals:
                         witness = tuple(premises[i] for i in result.premise_ordinals)
                         assert expected(witness, candidate) is result.kind
+
+class TestExactQuantityEntailment:
+    @staticmethod
+    def state(step, entity="reservoir", property="volume", unit="L"):
+        return QuantityState(entity, property, unit, step)
+
+    def test_fractional_chain_and_reverse_inference(self):
+        s = self.state
+        start = QuantitySnapshot(s(0), Fraction(1, 10))
+        change = QuantityTransition(s(0), Fraction(2, 10))
+        second = QuantityTransition(s(1), Fraction(-1, 20))
+        end = QuantitySnapshot(s(2), Fraction(1, 4))
+        engine = BeliefEngine()
+        for premises, candidate in (((start, change, second), end), ((end, second, change), start)):
+            binding = QuantityEntailmentInput(premises, candidate)
+            result = engine.assess_quantity_entailment(binding)
+            assert result.kind is FormalDerivationKind.ENTAILED
+            assert result.premise_ordinals == (0, 1, 2)
+            assert engine.verifies_formal_derivation(binding, result)
+        binding = QuantityEntailmentInput((start, change, second), QuantitySnapshot(s(2), Fraction(3, 10)))
+        assert engine.assess_quantity_entailment(binding).kind is FormalDerivationKind.REFUTED
+
+    @pytest.mark.parametrize("variant", ["gap", "unit", "entity", "property", "unanchored", "empty"])
+    def test_missing_or_different_state_is_not_refutation(self, variant):
+        s = self.state
+        start = QuantitySnapshot(s(0), Fraction(2))
+        change = QuantityTransition(s(0), Fraction(1))
+        premises = (start, change)
+        query = QuantitySnapshot(s(1), Fraction(3))
+        if variant == "gap":
+            query = QuantitySnapshot(s(2), Fraction(3))
+        elif variant == "unit":
+            query = QuantitySnapshot(s(1, unit="mL"), Fraction(3000))
+        elif variant == "entity":
+            query = QuantitySnapshot(s(1, entity="other"), Fraction(3))
+        elif variant == "property":
+            query = QuantitySnapshot(s(1, property="mass"), Fraction(3))
+        elif variant == "unanchored":
+            premises = (change,)
+        else:
+            premises = ()
+        result = BeliefEngine().assess_quantity_entailment(QuantityEntailmentInput(premises, query))
+        assert result.kind is FormalDerivationKind.UNDETERMINED
+        assert result.verdict is BeliefVerdict.INSUFFICIENT_EVIDENCE
+        assert result.premise_ordinals == ()
+
+    @pytest.mark.parametrize("variant", ["snapshots", "deltas", "connected", "unrelated"])
+    def test_global_inconsistency_requires_a_witness(self, variant):
+        s = self.state
+        start = QuantitySnapshot(s(0), Fraction(2))
+        change = QuantityTransition(s(0), Fraction(1))
+        end = QuantitySnapshot(s(1), Fraction(3))
+        if variant == "snapshots":
+            premises = (start, QuantitySnapshot(s(0), Fraction(5)))
+        elif variant == "deltas":
+            premises = (change, QuantityTransition(s(0), Fraction(4)))
+        elif variant == "connected":
+            premises = (start, change, QuantitySnapshot(s(1), Fraction(5)))
+        else:
+            premises = (start, change, QuantitySnapshot(s(0, entity="other"), Fraction(1)),
+                        QuantitySnapshot(s(0, entity="other"), Fraction(2)))
+        engine = BeliefEngine()
+        binding = QuantityEntailmentInput(premises, end)
+        result = engine.assess_quantity_entailment(binding)
+        assert result.kind is FormalDerivationKind.INCONSISTENT
+        assert result.verdict is BeliefVerdict.INSUFFICIENT_EVIDENCE
+        assert engine.verifies_formal_derivation(binding, result)
+        witness = tuple(premises[n] for n in result.premise_ordinals)
+        assert engine.assess_quantity_entailment(QuantityEntailmentInput(witness, end)).kind is result.kind
+
+    def test_explicit_zero_and_duplicate_constraints_are_consistent(self):
+        s = self.state
+        start = QuantitySnapshot(s(0), Fraction(-2))
+        change = QuantityTransition(s(0), Fraction(0))
+        query = QuantitySnapshot(s(1), Fraction(-2))
+        result = BeliefEngine().assess_quantity_entailment(
+            QuantityEntailmentInput((start, change, change), query),
+        )
+        assert result.kind is FormalDerivationKind.ENTAILED
+        assert result.premise_ordinals == (0, 1)
+
+    def test_versioned_binding_rejects_forgery_and_cross_fragment_replay(self):
+        s = self.state
+        start = QuantitySnapshot(s(0), Fraction(1))
+        change = QuantityTransition(s(0), Fraction(2))
+        query = QuantitySnapshot(s(1), Fraction(3))
+        engine = BeliefEngine()
+        binding = QuantityEntailmentInput((start, change), query)
+        result = engine.assess_quantity_entailment(binding)
+        assert binding.input_sha256 == QuantityEntailmentInput(
+            (QuantitySnapshot(s(0), Fraction(2, 2)), change), query,
+        ).input_sha256
+        for changed in (
+            QuantityEntailmentInput((change, start), query),
+            QuantityEntailmentInput((start, change), QuantitySnapshot(s(1), Fraction(4))),
+            QuantityEntailmentInput((start, change), QuantitySnapshot(s(1, unit="mL"), Fraction(3))),
+        ):
+            assert changed.input_sha256 != binding.input_sha256
+            assert not engine.verifies_formal_derivation(changed, result)
+        assert not engine.verifies_formal_derivation(
+            binding, FormalDerivation(binding.input_sha256, result.kind, (0,)),
+        )
+        assert not engine.verifies_formal_derivation(
+            FormalEntailmentInput((FormalLiteral("P"),), FormalLiteral("P")), result,
+        )
+
+    @pytest.mark.parametrize("value", [1, True, 0.1, "1", Fraction(10**12 + 1), Fraction(1, 10**12 + 1)])
+    def test_reject_noncanonical_or_unbounded_numbers(self, value):
+        with pytest.raises(ValueError):
+            QuantitySnapshot(self.state(0), value)
+        with pytest.raises(ValueError):
+            QuantityTransition(self.state(0), value)
+
+    def test_reject_invalid_state_and_mixed_fragments(self):
+        for step in (-1, 129, True, 1.0):
+            with pytest.raises(ValueError):
+                self.state(step)
+        with pytest.raises(ValueError):
+            self.state(0, unit=" ")
+        with pytest.raises(ValueError):
+            QuantityTransition(self.state(128), Fraction(0))
+        query = QuantitySnapshot(self.state(0), Fraction(0))
+        for premises in ([query], (query,) * 129, (FormalLiteral("P"),)):
+            with pytest.raises(ValueError):
+                QuantityEntailmentInput(premises, query)
+        with pytest.raises(ValueError):
+            QuantityEntailmentInput((), QuantityTransition(self.state(0), Fraction(0)))
+
+    def test_small_constraint_fragment_against_independent_assignment_oracle(self):
+        from itertools import combinations, product
+
+        # For these small anchors/deltas, [-3,3] contains every forced
+        # solution and alternatives for each queried unanchored value.
+        s = self.state
+        inventory = (
+            *(QuantitySnapshot(s(step), Fraction(value)) for step, value in product((0, 1), (-1, 0, 1))),
+            *(QuantityTransition(s(0), Fraction(delta)) for delta in (-1, 0, 1)),
+        )
+        assignments = tuple(product(range(-3, 4), repeat=2))
+        engine = BeliefEngine()
+
+        def matches(p, assignment):
+            if type(p) is QuantitySnapshot:
+                return assignment[p.state.step] == p.value
+            return assignment[1] - assignment[0] == p.delta
+
+        def oracle(premises, query):
+            models = [a for a in assignments if all(matches(p, a) for p in premises)]
+            if not models:
+                return FormalDerivationKind.INCONSISTENT
+            outcomes = {matches(query, a) for a in models}
+            return (
+                FormalDerivationKind.ENTAILED if outcomes == {True}
+                else FormalDerivationKind.REFUTED if outcomes == {False}
+                else FormalDerivationKind.UNDETERMINED
+            )
+
+        for size in range(4):
+            for premises in combinations(inventory, size):
+                for step, value in product((0, 1), (-1, 0, 1)):
+                    query = QuantitySnapshot(s(step), Fraction(value))
+                    result = engine.assess_quantity_entailment(QuantityEntailmentInput(premises, query))
+                    assert result.kind is oracle(premises, query)
+                    if result.premise_ordinals:
+                        witness = tuple(premises[n] for n in result.premise_ordinals)
+                        assert oracle(witness, query) is result.kind
 

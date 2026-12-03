@@ -9,7 +9,7 @@ import logging
 from typing import Literal, TypeVar
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, field_validator, model_validator
 
 from ai_karen_engine.auth.models import UserData
@@ -406,6 +406,64 @@ async def inspect_telegram_webhook(
     return _validate_personal_status_projection(
         TelegramWebhookInspectionResponse, observation,
     )
+
+
+class TelegramConnectionState(BaseModel):
+    """Persisted Telegram connection state only, never live bot health."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    connection_id: UUID
+    connection_revision: StrictInt = Field(ge=1)
+    enabled: StrictBool
+
+
+class TelegramInventoryResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    connections: list[TelegramConnectionState] = Field(max_length=50)
+
+
+@router.get(
+    "/operator/telegram/connections",
+    response_model=TelegramInventoryResponse,
+)
+async def list_telegram_connections(
+    request: Request,
+    response: Response,
+    user: UserData = Depends(get_current_user),
+) -> TelegramInventoryResponse:
+    """List this tenant's persisted Telegram connections with zero secrets."""
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    host, tenant_id, user_id = _host_and_actor(request, user)
+    session_id = str(uuid4())
+    try:
+        plan = await host.activation.issue_action_plan(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id="telegram-bot", action="channel.inspect",
+        )
+        connections = await host.list_telegram_operator_connections(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            authorized_plan=plan,
+        )
+        return TelegramInventoryResponse.model_validate({
+            "connections": connections,
+        })
+    except PermissionError:
+        raise HTTPException(403, "Telegram operator inventory denied") from None
+    except ValidationError as exc:
+        logger.error(
+            "channel.telegram.operator_inventory_invalid",
+            extra={"error_type": type(exc).__name__},
+        )
+        raise HTTPException(503, "Telegram operator inventory unavailable") from None
+    except Exception as exc:
+        logger.error(
+            "channel.telegram.operator_inventory_unavailable",
+            extra={"error_type": type(exc).__name__},
+        )
+        raise HTTPException(503, "Telegram operator inventory unavailable") from None
 
 
 class TelegramProvisionRequest(BaseModel):

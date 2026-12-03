@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 import PluginOverviewPage from '@/components/plugins/PluginOverviewPage';
 
@@ -83,5 +83,24 @@ describe('manifest-governed plugin UI health', () => {
     expect(screen.getByText('UI installed but not registered. Retry registration to fix.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Retry Registration' })).toBeTruthy();
     expect(screen.queryByText('not required (backend-only)')).toBeNull();
+  });
+
+  it('opens Telegram setup when onOpenChannels is provided without adding generic lifecycle controls', () => {
+    const openChannels = vi.fn();
+    registry.mockReturnValue({
+      plugins: [{ ...channel, id: 'telegram-bot', displayName: 'Telegram Bot Channel' }],
+      loading: false,
+      error: null,
+      refresh: vi.fn(),
+    });
+    render(<PluginOverviewPage onOpenChannels={openChannels} />);
+    const btn = screen.getByRole('button', { name: 'Open Telegram Setup' });
+    fireEvent.click(btn);
+    expect(openChannels).toHaveBeenCalledWith('telegram-bot');
+    expect(screen.queryByRole('button', { name: 'Enable' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Disable' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Install UI' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Remove UI only' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry Registration' })).toBeNull();
   });
 });

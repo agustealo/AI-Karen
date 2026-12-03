@@ -313,6 +313,101 @@ class ChannelHostServices:
             connection_id=connection_id, authorized_plan=authorized_plan,
         )
 
+    async def _telegram_operator_adapter(self):
+        """Resolve the only installed Telegram transport, never a caller adapter."""
+        if not self._initialized or self._closed or self.activation is None:
+            raise PermissionError("Telegram operator host unavailable")
+        installation_id = "telegram-bot"
+        adapter = self._installed.get(installation_id)
+        if (
+            adapter is None
+            or self.kernel.get_channel_activation_manifest(installation_id) is None
+            or not self.kernel.is_canonical_channel_adapter(installation_id, adapter)
+        ):
+            raise PermissionError("Canonical Telegram transport unavailable")
+        return adapter
+
+    async def list_telegram_operator_connections(
+        self, *, tenant_id: str, user_id: str, session_id: str,
+        authorized_plan: AuthorizedExecutionPlan,
+    ) -> list[dict[str, str | int | bool]]:
+        """Inspect only this tenant's persisted Telegram state after fresh policy."""
+        await self._telegram_operator_adapter()
+        await self.activation._authorize(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id="telegram-bot",
+            action="channel.inspect", plan=authorized_plan,
+        )
+        return await self.repository.list_telegram_operator_connections(
+            tenant_id=tenant_id,
+        )
+
+    async def list_telegram_self_link_connections(
+        self, *, tenant_id: str, user_id: str, session_id: str,
+        authorized_plan: AuthorizedExecutionPlan,
+    ) -> list[dict[str, str | int]]:
+        """Read enabled tenant Telegram connections after the existing channel.link gate."""
+        await self._telegram_operator_adapter()
+        await self.activation._authorize(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id="telegram-bot",
+            action="channel.link", plan=authorized_plan,
+        )
+        rows = await self.repository.list_telegram_self_link_connections(
+            tenant_id=tenant_id, user_id=user_id,
+        )
+        logger.info(
+            "channel.identity.telegram_self_link_connections_listed",
+            extra={
+                "tenant_id": tenant_id, "user_id": user_id,
+                "connection_count": len(rows),
+                "policy_decision_id": authorized_plan.policy_decision_id,
+            },
+        )
+        return rows
+
+    async def inspect_telegram_self_link_status(
+        self, *, tenant_id: str, user_id: str, session_id: str,
+        connection_id: str, challenge_id: str,
+        authorized_plan: AuthorizedExecutionPlan,
+    ) -> str | None:
+        """Read only the signed-in principal's durable Telegram link proof status."""
+        await self._telegram_operator_adapter()
+        await self.activation._authorize(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            installation_id="telegram-bot",
+            action="channel.link", plan=authorized_plan,
+        )
+        status = await self.repository.inspect_telegram_link_challenge_status(
+            tenant_id=tenant_id, user_id=user_id,
+            connection_id=connection_id, challenge_id=challenge_id,
+        )
+        if status is not None:
+            logger.info(
+                "channel.identity.telegram_challenge_status_inspected",
+                extra={
+                    "tenant_id": tenant_id, "user_id": user_id,
+                    "connection_id": connection_id,
+                    "challenge_id": challenge_id,
+                    "challenge_status": status,
+                    "policy_decision_id": authorized_plan.policy_decision_id,
+                },
+            )
+        return status
+
+    async def issue_telegram_self_link_challenge(
+        self, *, tenant_id: str, user_id: str, session_id: str,
+        connection_id: str, authorized_plan: AuthorizedExecutionPlan,
+    ) -> IssuedChannelLink:
+        """Issue the current principal's single-use Telegram identity proof."""
+        await self._telegram_operator_adapter()
+        if self.linking is None:
+            raise PermissionError("Channel identity linking is unavailable")
+        return await self.linking.issue_challenge(
+            tenant_id=tenant_id, user_id=user_id, session_id=session_id,
+            connection_id=connection_id, authorized_plan=authorized_plan,
+        )
+
     async def provision_whatsapp_connection(
         self, *, tenant_id: str, user_id: str, session_id: str,
         provider_account_id: str, credential_handle: str,

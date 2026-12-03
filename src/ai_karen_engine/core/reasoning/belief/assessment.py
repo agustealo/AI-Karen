@@ -9,6 +9,7 @@ import logging
 import re
 from collections import deque
 from datetime import datetime, timezone
+from fractions import Fraction
 
 from .contracts import (
     EVIDENCE_STRENGTH_WEIGHTS,
@@ -32,6 +33,9 @@ from .contracts import (
     FormalEntailmentInput,
     FormalDerivationKind,
     FormalDerivation,
+    QuantityState,
+    QuantitySnapshot,
+    QuantityEntailmentInput,
     UncertaintySource,
     make_contradiction_id,
 )
@@ -327,15 +331,91 @@ class BeliefEngine:
             return FormalDerivation(digest, FormalDerivationKind.REFUTED, refutation)
         return FormalDerivation(digest, FormalDerivationKind.UNDETERMINED, ())
 
+    def assess_quantity_entailment(self, binding: QuantityEntailmentInput) -> FormalDerivation:
+        """Check exact additive equalities with open-world missing intervals.
+
+        Relative potentials solve each connected component. Only an explicit
+        snapshot anchors an absolute value. Inconsistent constraints anywhere
+        in the assumption set prevent an arbitrary conclusion. Signed rational
+        quantities are unrestricted by physical domain assumptions.
+        """
+        if type(binding) is not QuantityEntailmentInput:
+            raise ValueError("invalid_quantity_entailment_input")
+
+        graph: dict[QuantityState, list[tuple[QuantityState, Fraction, int]]] = {}
+        anchors: dict[QuantityState, list[tuple[Fraction, int]]] = {}
+        for ordinal, premise in enumerate(binding.premises):
+            state = premise.state
+            graph.setdefault(state, [])
+            if type(premise) is QuantitySnapshot:
+                anchors.setdefault(state, []).append((premise.value, ordinal))
+            else:
+                target = state.successor()
+                graph[state].append((target, premise.delta, ordinal))
+                graph.setdefault(target, []).append((state, -premise.delta, ordinal))
+
+        query = binding.candidate
+        graph.setdefault(query.state, [])
+        digest = binding.input_sha256
+
+        def derive(kind: FormalDerivationKind, refs: set[int]) -> FormalDerivation:
+            return FormalDerivation(digest, kind, tuple(sorted(refs)))
+
+        visited: set[QuantityState] = set()
+        conclusion = derive(FormalDerivationKind.UNDETERMINED, set())
+        for root in graph:
+            if root in visited:
+                continue
+            offsets = {root: Fraction(0)}
+            paths: dict[QuantityState, set[int]] = {root: set()}
+            pending = deque([root])
+            visited.add(root)
+            while pending:
+                state = pending.popleft()
+                for target, delta, ordinal in graph[state]:
+                    offset = offsets[state] + delta
+                    refs = paths[state] | {ordinal}
+                    if target in offsets:
+                        if offsets[target] != offset:
+                            return derive(FormalDerivationKind.INCONSISTENT, refs | paths[target])
+                        continue
+                    offsets[target] = offset
+                    paths[target] = refs
+                    visited.add(target)
+                    pending.append(target)
+
+            root_value: Fraction | None = None
+            root_refs: set[int] = set()
+            for state, offset in offsets.items():
+                for value, ordinal in anchors.get(state, ()):
+                    proposed = value - offset
+                    refs = paths[state] | {ordinal}
+                    if root_value is None:
+                        root_value, root_refs = proposed, refs
+                    elif root_value != proposed:
+                        return derive(FormalDerivationKind.INCONSISTENT, refs | root_refs)
+
+            if query.state in offsets and root_value is not None:
+                actual = root_value + offsets[query.state]
+                conclusion = derive(
+                    FormalDerivationKind.ENTAILED if actual == query.value
+                    else FormalDerivationKind.REFUTED,
+                    root_refs | paths[query.state],
+                )
+        return conclusion
+
     def verifies_formal_derivation(
-        self, binding: FormalEntailmentInput, derivation: FormalDerivation,
+        self, binding: FormalEntailmentInput | QuantityEntailmentInput,
+        derivation: FormalDerivation,
     ) -> bool:
-        """Compare the canonical derivation; do not trust caller-built receipts."""
-        return (
-            type(binding) is FormalEntailmentInput
-            and type(derivation) is FormalDerivation
-            and self.assess_formal_entailment(binding) == derivation
-        )
+        """Replay the matching versioned input; never trust caller-built results."""
+        if type(derivation) is not FormalDerivation:
+            return False
+        if type(binding) is FormalEntailmentInput:
+            return self.assess_formal_entailment(binding) == derivation
+        if type(binding) is QuantityEntailmentInput:
+            return self.assess_quantity_entailment(binding) == derivation
+        return False
 
     @staticmethod
     def _parse_categorical_clauses(

@@ -11,6 +11,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from fractions import Fraction
 from hashlib import sha256
 from typing import Any, ClassVar
 
@@ -183,6 +184,113 @@ class FormalEntailmentInput:
             "schema_version": self.schema_version,
             "premises": premises,
             "candidate": literal(self.candidate),
+        }
+        return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+# Exact additive constraints over one explicitly identified quantity and
+# discrete state index. No natural-language normalization or unit conversion.
+_QUANTITY_MAX_STEP = 128
+_QUANTITY_MAX_COMPONENT = 10**12
+
+
+@dataclass(frozen=True, slots=True)
+class QuantityState:
+    entity: str = field(repr=False)
+    property: str = field(repr=False)
+    unit: str = field(repr=False)
+    step: int
+
+    def __post_init__(self) -> None:
+        if (
+            any(type(s) is not str or not _FORMAL_SYMBOL.fullmatch(s)
+                for s in (self.entity, self.property, self.unit))
+            or type(self.step) is not int or not 0 <= self.step <= _QUANTITY_MAX_STEP
+        ):
+            raise ValueError("invalid_quantity_state")
+
+    def successor(self) -> QuantityState:
+        return QuantityState(self.entity, self.property, self.unit, self.step + 1)
+
+
+def _validate_quantity_value(value: Fraction) -> None:
+    if (
+        type(value) is not Fraction
+        or abs(value.numerator) > _QUANTITY_MAX_COMPONENT
+        or value.denominator > _QUANTITY_MAX_COMPONENT
+    ):
+        raise ValueError("invalid_quantity_value")
+
+
+@dataclass(frozen=True, slots=True)
+class QuantitySnapshot:
+    """Exact equality at one state, not a verified physical observation."""
+
+    state: QuantityState = field(repr=False)
+    value: Fraction = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.state) is not QuantityState:
+            raise ValueError("invalid_quantity_snapshot")
+        _validate_quantity_value(self.value)
+
+
+@dataclass(frozen=True, slots=True)
+class QuantityTransition:
+    """Complete signed net change from state to its immediate successor.
+
+    This constraint is not a partial event. Missing intervals remain unknown.
+    The same entity, property and exact unit apply at both ends.
+    """
+
+    state: QuantityState = field(repr=False)
+    delta: Fraction = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.state) is not QuantityState or self.state.step >= _QUANTITY_MAX_STEP:
+            raise ValueError("invalid_quantity_transition")
+        _validate_quantity_value(self.delta)
+
+
+QuantityPremise = QuantitySnapshot | QuantityTransition
+
+
+@dataclass(frozen=True, slots=True)
+class QuantityEntailmentInput:
+    """Ordered exact assumptions and a candidate equality over rational states."""
+
+    schema_version: ClassVar[str] = "quantity_entailment_v1"
+    premises: tuple[QuantityPremise, ...] = field(repr=False)
+    candidate: QuantitySnapshot = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.premises) is not tuple
+            or len(self.premises) > _FORMAL_MAX_PREMISES
+            or any(type(p) not in (QuantitySnapshot, QuantityTransition) for p in self.premises)
+            or type(self.candidate) is not QuantitySnapshot
+        ):
+            raise ValueError("invalid_quantity_entailment_input")
+
+    @property
+    def input_sha256(self) -> str:
+        def encode(premise: QuantityPremise) -> dict[str, Any]:
+            state = premise.state
+            snapshot = type(premise) is QuantitySnapshot
+            value = premise.value if snapshot else premise.delta
+            return {
+                "kind": "snapshot" if snapshot else "complete_net_change",
+                "entity": state.entity,
+                "property": state.property,
+                "unit": state.unit,
+                "step": state.step,
+                "value": [value.numerator, value.denominator],
+            }
+
+        payload = {
+            "schema_version": self.schema_version,
+            "premises": [encode(p) for p in self.premises],
+            "candidate": encode(self.candidate),
         }
         return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -501,6 +609,11 @@ __all__ = [
     "FormalEntailmentInput",
     "FormalDerivationKind",
     "FormalDerivation",
+    "QuantityState",
+    "QuantitySnapshot",
+    "QuantityTransition",
+    "QuantityPremise",
+    "QuantityEntailmentInput",
     "RevisionAction",
     "UncertaintySource",
     "make_claim_id",

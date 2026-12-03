@@ -18,6 +18,7 @@ import {
   PenSquare,
   PlusCircle,
   Search,
+  Send,
   Shield,
   Trash2,
   UserCog,
@@ -99,6 +100,7 @@ import MaintenancePanel from "./MaintenancePanel";
 import SystemConfigPanel from "./SystemConfigPanel";
 import TrainingSettingsPanel from "./TrainingSettingsPanel";
 import CommsCenterPage from "@/components/comms/CommsCenterPage";
+import TelegramBotSettings from "@/components/settings/TelegramBotSettings";
 import WhatsAppCloudSettings from "@/components/settings/WhatsAppCloudSettings";
 
 type UserRole = "Admin" | "User" | "Editor";
@@ -808,6 +810,10 @@ export default function AdminSettingsPage() {
               <Bell className="mr-1.5 h-4 w-4" />
               Communications
             </TabsTrigger>
+            <TabsTrigger value="telegram-bot">
+              <Send className="mr-1.5 h-4 w-4" />
+              Telegram Bot
+            </TabsTrigger>
             <TabsTrigger value="whatsapp-cloud">
               <Bell className="mr-1.5 h-4 w-4" />
               WhatsApp Cloud
@@ -1282,6 +1288,10 @@ export default function AdminSettingsPage() {
 
           <TabsContent value="communications" className="mt-6">
             <CommsCenterPage />
+          </TabsContent>
+
+          <TabsContent value="telegram-bot" className="mt-6 space-y-6">
+            <TelegramBotSettings />
           </TabsContent>
 
           <TabsContent value="whatsapp-cloud" className="mt-6">
