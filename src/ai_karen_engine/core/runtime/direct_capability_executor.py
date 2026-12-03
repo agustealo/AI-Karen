@@ -30,6 +30,7 @@ from ai_karen_engine.core.runtime.automation_receipt_contract import (
     standalone_task_scope_valid,
     validated_standalone_confirmation,
     validate_standalone_task_save_receipt,
+    validate_standalone_task_proposal_presentation,
 )
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionRequest, SearchRetrievalOptions
 from ai_karen_engine.core.runtime.plugin_management_contract import (
@@ -96,6 +97,7 @@ class DirectCapabilityResult:
                 "timer_receipt",
                 "automation_receipt",
                 "standalone_task_save_receipt",
+                "standalone_task_proposal",
                 "automation_proposal",
                 "planner_receipt",
                 "missing_fields",
@@ -531,6 +533,12 @@ class DirectCapabilityExecutor:
         except Exception as exc:
             logger.warning("standalone_proposal_failed", extra={"error_type": type(exc).__name__})
             return unavailable("standalone_proposal_unverified", "Task proposal could not be verified. No task was saved.")
+        display = validate_standalone_task_proposal_presentation({
+            **{key: binding[key] for key in ("purpose", "primary_agent", "acceptance_criteria", "expires_at")},
+            "status": "awaiting_confirmation", "persisted": False,
+        })
+        if display is None:
+            return unavailable("standalone_proposal_unverified", "Task proposal could not be verified. No task was saved.")
         criteria = binding["acceptance_criteria"] or "Not specified"
         return DirectCapabilityResult(
             handled=True, success=True, source="standalone_task_proposal",
@@ -540,7 +548,8 @@ class DirectCapabilityExecutor:
                   "Save this definition? Reply Confirm or Save it. "
                   "Nothing has been saved, scheduled or run."),
             payload={"status": "awaiting_confirmation", "required_capability": capability,
-                     "missing_requirement": "standalone_task.confirm", "proposal_binding": binding},
+                     "missing_requirement": "standalone_task.confirm", "proposal_binding": binding,
+                     "standalone_task_proposal": display},
             attempts=[{"type": "capability", "id": capability, "status": "success"}],
             latency_ms=(time.perf_counter() - started) * 1000.0,
         )

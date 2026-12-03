@@ -72,7 +72,7 @@ def main() -> None:
         assert not any(e["type"] == "RUN_ERROR" for e in events), "AG-UI run error"
         assert status(thread, run)["status"] == "completed", "Run not durably completed"
         return payload, "".join(e.get("delta", "") for e in events
-                                if e["type"] == "TEXT_MESSAGE_CONTENT")
+                                if e["type"] == "TEXT_MESSAGE_CONTENT"), events
 
     baseline = counts()
     session = str(uuid.uuid4())
@@ -81,12 +81,12 @@ def main() -> None:
     ))["id"]))
     purpose = "Inspect registered tools " + uuid.uuid4().hex[:12]
     criteria = "Report actual registered tools"
-    _, proposal = send(thread, f"Create a standalone task to {purpose} using agent researcher; acceptance criteria: {criteria}")
+    _, proposal, proposal_events = send(thread, f"Create a standalone task to {purpose} using agent researcher; acceptance criteria: {criteria}")
     assert "Save this definition?" in proposal
     assert "Nothing has been saved, scheduled or run." in proposal
     assert counts() == baseline, "Proposal created a task, cron or receipt"
 
-    confirmation, saved = send(thread, "Confirm")
+    confirmation, saved, saved_events = send(thread, "Confirm")
     assert "Task saved:" in saved and "did not schedule or run" in saved
     matches = re.findall(r"\btask_[0-9a-f]{32}\b", saved)
     assert len(set(matches)) == 1, "Missing unique standalone task ID"
@@ -100,6 +100,27 @@ def main() -> None:
     row = sql(f"SELECT task_id FROM public.automation_standalone_commitment_receipts WHERE {scope} AND task_id='{task_id}'")
     assert row == task_id, "Missing owner-scoped SQL receipt"
     assert sql(f"SELECT count(*) FROM public.automation_tasks WHERE {scope} AND task_id='{task_id}' AND run_count=0 AND runtime_task_id IS NULL") == "1"
+
+    def one_event(events, name):
+        found = [e["value"] for e in events if e.get("name") == name]
+        assert len(found) == 1, f"Expected one {name} event"
+        return found[0]
+
+    proposal_name = "karen.standalone_task_proposal.v1"
+    save_name = "karen.standalone_task_save_receipt.v1"
+    public_proposal = one_event(proposal_events, proposal_name)
+    assert set(public_proposal) == {"purpose", "primary_agent", "acceptance_criteria", "expires_at", "status", "persisted"}
+    assert public_proposal["purpose"] == purpose and public_proposal["acceptance_criteria"] == criteria
+    assert public_proposal["primary_agent"] == "researcher" and public_proposal["persisted"] is False
+    public_receipt = one_event(saved_events, save_name)
+    assert set(public_receipt) == {"task_id", "task_name", "agent", "persisted_at", "status", "replayed"}
+    assert public_receipt["task_id"] == task_id and public_receipt["status"] == "saved"
+    assert public_receipt["task_name"] == purpose and public_receipt["agent"] == "researcher"
+    assert public_receipt["replayed"] is False
+    restored = json.loads(http(f"/api/chat/ag-ui/threads/{thread}/history"))["replayEvents"]
+    assert one_event(restored, proposal_name) == public_proposal
+    assert one_event(restored, save_name) == public_receipt
+    assert counts() == (baseline[0] + 1, baseline[1], baseline[2] + 1)
 
     # Same durable submission cannot execute twice, even with a new run ID.
     retry = {**confirmation, "runId": uuid.uuid4().hex}

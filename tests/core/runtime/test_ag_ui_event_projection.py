@@ -1200,3 +1200,37 @@ def test_standalone_proposal_rejects_invalid_creation(
     scope, payload, _ = standalone_proposal_fixture
     with pytest.raises(ValueError):
         build_standalone_task_proposal_binding(**{**scope, **payload, key: replacement})
+
+
+@pytest.mark.parametrize("save", [False, True])
+def test_standalone_display_event_is_bounded_and_source_specific(save):
+    key = "standalone_task_save_receipt" if save else "standalone_task_proposal"
+    source = "standalone_task_save" if save else key
+    capability = "automation.task.save" if save else "automation.task.propose"
+    status = "saved" if save else "awaiting_confirmation"
+    stamp = "2026-12-03T12:00:00+00:00"
+    value = (
+        {"task_id": "task_" + "a" * 32, "task_name": "Inspect tools",
+         "agent": "researcher", "persisted_at": stamp, "status": status, "replayed": False}
+        if save else {"purpose": "Inspect tools", "primary_agent": "researcher",
+                      "acceptance_criteria": "", "expires_at": stamp, "status": status, "persisted": False}
+    )
+    meta = dict(response_source=source, capability_executor=capability,
+                runtime_engine="direct_capability", transcript_persistence_status="persisted",
+                structured_content={"status": status, "required_capability": capability, key: value})
+
+    def events(**overrides):
+        p = AGUIEventProjection(thread_id="thread", run_id="run")
+        p.begin()
+        return p.project(chunk("complete", **{**meta, **overrides}))
+
+    assert events()[0]["name"] == f"karen.{key}.v1"
+    assert events()[0]["value"] == value
+    for overrides in (
+        {"response_source": "local_inference"}, {"capability_executor": "automation.create"},
+        {"degraded_mode": True}, {"actual_model": "fabricated"},
+        {"structured_content": {**meta["structured_content"], "proposal_binding": {"private": True}}},
+        {"structured_content": {**meta["structured_content"], key: {**value, "cron_id": "fake"}}},
+    ):
+        assert not any(e.get("name") == f"karen.{key}.v1" for e in events(**overrides))
+    assert events(transcript_persistence_status="unverified")[-1]["type"] == "RUN_ERROR"

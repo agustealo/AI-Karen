@@ -373,3 +373,79 @@ export function KarenAutomationReceiptCard({
     </section>
   );
 }
+
+
+// Save-only cards have no scheduling or execution controls.
+function exactRecord(value: unknown, fields: string[]): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).length === fields.length &&
+    fields.every(field => Object.hasOwn(record, field)) ? record : null;
+}
+
+function canonicalUtc(value: unknown): string | null {
+  if (typeof value !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?\+00:00$/.test(value)) return null;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 19) === value.slice(0, 19)
+    ? value : null;
+}
+
+export function parseStandaloneTaskProposal(data: unknown) {
+  const r = exactRecord(data, ["purpose", "primary_agent", "acceptance_criteria", "expires_at", "status", "persisted"]);
+  if (!r) return null;
+  const purpose = readBoundedString(r.purpose, 500);
+  const agent = readBoundedString(r.primary_agent, 96);
+  const expiry = canonicalUtc(r.expires_at);
+  const criteria = r.acceptance_criteria;
+  if (!purpose || !agent || !AGENT_ID_RE.test(agent) || !expiry ||
+      typeof criteria !== "string" || criteria.length > 4000 ||
+      Array.from(criteria).some(ch => ch.charCodeAt(0) < 32 && ch !== "\n" && ch !== "\t") ||
+      r.status !== "awaiting_confirmation" || r.persisted !== false) return null;
+  return { purpose, agent, expiry, criteria };
+}
+
+export function parseStandaloneTaskSaveReceipt(data: unknown) {
+  const r = exactRecord(data, ["task_id", "task_name", "agent", "persisted_at", "status", "replayed"]);
+  if (!r) return null;
+  const id = readBoundedString(r.task_id, 37);
+  const name = readBoundedString(r.task_name, 120);
+  const agent = readBoundedString(r.agent, 96);
+  const timestamp = canonicalUtc(r.persisted_at);
+  if (!id || !/^task_[0-9a-f]{32}$/.test(id) || !name || !agent || !AGENT_ID_RE.test(agent) ||
+      !timestamp || r.status !== "saved" || typeof r.replayed !== "boolean") return null;
+  return { id, name, agent, timestamp, replayed: r.replayed };
+}
+
+export function KarenStandaloneTaskProposalCard({ data }: { data: unknown }) {
+  const proposal = parseStandaloneTaskProposal(data);
+  if (!proposal) return null;
+  return <section aria-label="Standalone task proposal" data-testid="karen-standalone-task-proposal"
+    className="my-3 min-w-0 rounded-xl border border-border/70 p-4 text-sm">
+    <p className="text-xs text-muted-foreground">Standalone task proposal</p>
+    <h3 className="mt-1 break-words font-semibold">{proposal.purpose}</h3>
+    <dl className="mt-3 space-y-2">
+      <div><dt className="text-xs text-muted-foreground">Primary agent</dt><dd className="break-all">{proposal.agent}</dd></div>
+      <div><dt className="text-xs text-muted-foreground">Acceptance criteria</dt><dd className="whitespace-pre-wrap break-words">{proposal.criteria || "Not specified"}</dd></div>
+      <div><dt className="text-xs text-muted-foreground">Original confirmation deadline (UTC)</dt><dd><time dateTime={proposal.expiry}>{proposal.expiry}</time></dd></div>
+    </dl>
+    <p className="mt-3 text-xs">Confirmation was required when proposed. This proposal did not save, schedule or run a task.</p>
+    <p className="mt-1 text-xs text-muted-foreground">Only the current, unexpired proposal can be confirmed through chat. Historical cards do not grant permission.</p>
+  </section>;
+}
+
+export function KarenStandaloneTaskSaveReceiptCard({ data }: { data: unknown }) {
+  const receipt = parseStandaloneTaskSaveReceipt(data);
+  if (!receipt) return null;
+  return <section aria-label="Standalone task save receipt" data-testid="karen-standalone-task-save-receipt"
+    className="my-3 min-w-0 rounded-xl border border-border/70 p-4 text-sm">
+    <p className="text-xs text-muted-foreground">{receipt.replayed ? "Original save acknowledged" : "Task definition saved"}</p>
+    <h3 className="mt-1 break-words font-semibold">{receipt.name}</h3>
+    <dl className="mt-3 space-y-2">
+      <div><dt className="text-xs text-muted-foreground">Primary agent</dt><dd className="break-all">{receipt.agent}</dd></div>
+      <div><dt className="text-xs text-muted-foreground">Task ID</dt><dd className="break-all font-mono">{receipt.id}</dd></div>
+      <div><dt className="text-xs text-muted-foreground">Original save time (UTC)</dt><dd><time dateTime={receipt.timestamp}>{receipt.timestamp}</time></dd></div>
+    </dl>
+    <p className="mt-3 text-xs">This save did not schedule or run the task. This receipt records the original save, not current task availability or status.</p>
+  </section>;
+}

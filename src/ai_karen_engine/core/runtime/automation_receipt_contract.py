@@ -431,6 +431,65 @@ def validate_standalone_task_proposal_binding(
     }
 
 
+def validate_standalone_task_proposal_presentation(raw: Any) -> dict[str, Any] | None:
+    """Validate an inert public proposal, never the private confirmation binding."""
+    if not isinstance(raw, Mapping) or set(raw) != {
+        "purpose", "primary_agent", "acceptance_criteria", "expires_at", "status", "persisted",
+    }:
+        return None
+    purpose = _nonempty_str(raw.get("purpose"), 500)
+    agent = _nonempty_str(raw.get("primary_agent"), 96)
+    criteria = raw.get("acceptance_criteria")
+    expiry = raw.get("expires_at")
+    if (
+        not purpose or not agent or not _AGENT_ID_RE.fullmatch(agent)
+        or not isinstance(criteria, str) or len(criteria) > 4000
+        or any(ord(ch) < 32 and ch not in "\n\t" for ch in criteria)
+        or not isinstance(expiry, str) or not _RECEIPT_TIMESTAMP_RE.fullmatch(expiry)
+        or raw.get("status") != "awaiting_confirmation" or raw.get("persisted") is not False
+    ):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(expiry.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
+        return None
+    return {
+        "purpose": purpose, "primary_agent": agent, "acceptance_criteria": criteria,
+        "expires_at": timestamp, "status": "awaiting_confirmation", "persisted": False,
+    }
+
+
+def standalone_task_display_event(metadata: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Shared live and attested replay shape admission; grants no authority."""
+    structured = metadata.get("structured_content")
+    if (
+        metadata.get("runtime_engine") != "direct_capability"
+        or metadata.get("actual_provider") is not None
+        or metadata.get("actual_model") is not None
+        or metadata.get("verified_presentations_v1") is not None
+        or metadata.get("degraded_mode") is True
+        or not isinstance(structured, Mapping)
+    ):
+        return None
+    for source, capability, status, key, validator in (
+        ("standalone_task_proposal", STANDALONE_TASK_PROPOSE_CAPABILITY, "awaiting_confirmation",
+         "standalone_task_proposal", validate_standalone_task_proposal_presentation),
+        ("standalone_task_save", STANDALONE_TASK_SAVE_CAPABILITY, "saved",
+         "standalone_task_save_receipt", validate_standalone_task_save_receipt),
+    ):
+        if (
+            metadata.get("response_source") == source
+            and metadata.get("capability_executor") == capability
+            and set(structured) == {"status", "required_capability", key}
+            and structured.get("status") == status
+            and structured.get("required_capability") == capability
+        ):
+            value = validator(structured.get(key))
+            if value is not None:
+                return f"karen.{key}.v1", dict(value)
+    return None
+
+
 def validate_automation_proposal(raw: Any) -> dict[str, Any] | None:
     """Return a clean copy of a staged unpersisted automation proposal or None."""
     if not isinstance(raw, Mapping) or set(raw) != _PROPOSAL_REQUIRED_KEYS:
