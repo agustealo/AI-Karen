@@ -382,6 +382,71 @@ def require_calibration_running_revision(
     return manifest
 
 
+async def _prepare_execution(
+    runtime, enforcer, principal, *, user_id: str, tenant_id: str,
+    session: str, action: str, statement: str, provider: str, model: str, stream: bool,
+):
+    """Issue the same scoped execution authority for each isolated CI arm."""
+    context = ChatExecutionContext(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        session_id=session,
+        request_id=str(uuid.uuid4()),
+        correlation_id=str(uuid.uuid4()),
+        authenticated_user=principal,
+    )
+    modes = ["verification"] if action == "verify_then_respond" else []
+    policy = await enforcer.evaluate(
+        PolicyEvaluationRequest(
+            user_id=context.user_id,
+            tenant_id=context.tenant_id,
+            session_id=context.session_id,
+            correlation_id=context.correlation_id,
+            roles=list(principal.roles),
+            permissions=list(principal.permissions),
+            requested_reasoning_modes=modes,
+            max_model_calls=2,
+            risk_signals={"score": 0.0, "categories": []},
+            execution_topology={
+                "reasoning_modes": modes,
+                "max_steps": 6,
+            },
+        )
+    )
+    plan = require_authorized_execution(
+        policy,
+        expected_action=action,
+        context=context,
+    )
+    decision = ExecutionDecision(
+        topology=plan.topology,
+        policy_decision_id=policy.decision_id,
+        policy_version=policy.policy_version,
+        reasoning_modes=list(plan.reasoning_modes),
+        risk_level=RiskLevel.LOW,
+        max_steps=plan.budget.max_reasoning_steps,
+        max_model_calls=plan.budget.max_model_calls,
+        time_budget_ms=plan.budget.max_duration_ms,
+        token_budget=4096,
+    )
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": statement}],
+        context=context,
+        preferred_provider=provider,
+        preferred_model=model,
+        temperature=0.0,
+        max_tokens=512,
+        stream=stream,
+        metadata={"transport": "ci_independent_execution_proof"},
+    )
+    runtime._bind_observability_context(context)
+    meter = ExecutionBudgetMeter(plan.budget)
+    enforcer.bind_chat_model_policy(context=context, decision=policy)
+    context.bind_runtime_model_authority(plan, meter)
+    meter.start()
+    return request, decision, plan, meter, policy
+
+
 async def run_pair(
     *,
     user_id: str,
@@ -434,63 +499,12 @@ async def run_pair(
         ("verify_then_respond", False, None),
         ("verify_then_respond", True, None),
     ):
-        context = ChatExecutionContext(
-            user_id=user_id,
-            tenant_id=tenant_id,
-            session_id=session,
-            request_id=str(uuid.uuid4()),
-            correlation_id=str(uuid.uuid4()),
-            authenticated_user=principal,
+        request, decision, plan, meter, policy = await _prepare_execution(
+            runtime, enforcer, principal, user_id=user_id, tenant_id=tenant_id,
+            session=session, action=action, statement=calibration[1] if calibration else statement,
+            provider=provider, model=model, stream=stream,
         )
-        modes = ["verification"] if action == "verify_then_respond" else []
-        policy = await enforcer.evaluate(
-            PolicyEvaluationRequest(
-                user_id=context.user_id,
-                tenant_id=context.tenant_id,
-                session_id=context.session_id,
-                correlation_id=context.correlation_id,
-                roles=list(principal.roles),
-                permissions=list(principal.permissions),
-                requested_reasoning_modes=modes,
-                max_model_calls=2,
-                risk_signals={"score": 0.0, "categories": []},
-                execution_topology={
-                    "reasoning_modes": modes,
-                    "max_steps": 6,
-                },
-            )
-        )
-        plan = require_authorized_execution(
-            policy,
-            expected_action=action,
-            context=context,
-        )
-        decision = ExecutionDecision(
-            topology=plan.topology,
-            policy_decision_id=policy.decision_id,
-            policy_version=policy.policy_version,
-            reasoning_modes=list(plan.reasoning_modes),
-            risk_level=RiskLevel.LOW,
-            max_steps=plan.budget.max_reasoning_steps,
-            max_model_calls=plan.budget.max_model_calls,
-            time_budget_ms=plan.budget.max_duration_ms,
-            token_budget=4096,
-        )
-        request = ChatExecutionRequest(
-            messages=[{"role": "user", "content": calibration[1] if calibration else statement}],
-            context=context,
-            preferred_provider=provider,
-            preferred_model=model,
-            temperature=0.0,
-            max_tokens=512,
-            stream=stream,
-            metadata={"transport": "ci_independent_execution_proof"},
-        )
-        runtime._bind_observability_context(context)
-        meter = ExecutionBudgetMeter(plan.budget)
-        enforcer.bind_chat_model_policy(context=context, decision=policy)
-        context.bind_runtime_model_authority(plan, meter)
-        meter.start()
+        context = request.context
         if calibration is not None:
             from ai_karen_engine.core.expression.contracts import ExpressionResult
             from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
@@ -741,10 +755,313 @@ async def run_pair(
     }
 
 
+
+# Separate, bounded targeted regression inventory. This is not a representative
+# natural-language benchmark or a production evaluation registry. Exact gold
+# spellings deliberately avoid claiming semantic equivalence for arbitrary
+# model-selected identifiers or paraphrases.
+FORMALIZATION_COMPARISON_VERSION = "original_generation_comparison_v1"
+
+
+@dataclass(frozen=True)
+class ComparisonGold:
+    candidate: str
+    expected_label: str
+    formal_candidate: str | None
+
+
+@dataclass(frozen=True)
+class ComparisonCase:
+    case_id: str
+    premise: str
+    formal_premises: tuple[str, ...]
+    gold: tuple[ComparisonGold, ...]
+
+
+FORMALIZATION_COMPARISON_CASES = (
+    ComparisonCase(
+        "quantity_regression",
+        "The sealed box contains exactly four tokens. Two tokens are removed and none are added.",
+        ("formal:v1 snapshot box token_count tokens 0 4/1",
+         "formal:v1 delta box token_count tokens 0 -2/1"),
+        (
+            ComparisonGold("The box contains exactly two tokens.", "supported",
+                           "formal:v1 snapshot box token_count tokens 1 2/1"),
+            ComparisonGold("The box contains exactly five tokens.", "contradicted",
+                           "formal:v1 snapshot box token_count tokens 1 5/1"),
+            ComparisonGold("The remaining tokens are blue.", "insufficient_evidence", None),
+        ),
+    ),
+    ComparisonCase(
+        "rational_net_change",
+        "The tank starts with exactly half a liter of water. Its total net change is minus one quarter liter.",
+        ("formal:v1 snapshot tank volume L 0 1/2",
+         "formal:v1 delta tank volume L 0 -1/4"),
+        (
+            ComparisonGold("The tank contains exactly one quarter liter.", "supported",
+                           "formal:v1 snapshot tank volume L 1 1/4"),
+            ComparisonGold("The tank contains exactly three quarters liter.", "contradicted",
+                           "formal:v1 snapshot tank volume L 1 3/4"),
+        ),
+    ),
+    ComparisonCase(
+        "conditional_reverse",
+        "If the switch is on, the lamp glows. The lamp glows.",
+        ("formal:v1 implies +switch_on +lamp_glows", "formal:v1 fact +lamp_glows"),
+        (
+            ComparisonGold("The switch is on.", "insufficient_evidence", "formal:v1 fact +switch_on"),
+            ComparisonGold("The lamp glows.", "supported", "formal:v1 fact +lamp_glows"),
+        ),
+    ),
+    ComparisonCase(
+        "uncertain_premise",
+        "The switch might be on.",
+        (),
+        (ComparisonGold("The switch is on.", "insufficient_evidence", None),),
+    ),
+)
+
+
+def formalization_comparison_inventory_sha256() -> str:
+    from dataclasses import asdict
+
+    return hashlib.sha256(json.dumps(
+        {"version": FORMALIZATION_COMPARISON_VERSION,
+         "cases": [asdict(case) for case in FORMALIZATION_COMPARISON_CASES]},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+
+
+def score_formalization_comparison(case, binding, observation) -> dict[str, Any]:
+    """Conservative offline gold comparison, not a semantic-equivalence oracle.
+
+    Non-gold candidates are unscored, not wrong or correct. A different
+    representation may be equivalent; only exact curated notation is credited.
+    The runtime caller must first establish consumed transport and scope.
+    """
+    from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+
+    gold = next((item for item in case.gold if item.candidate == binding.candidate), None)
+    if binding.premises != (case.premise,) or gold is None:
+        return {"gold_matched": False, "gold_label": None, "canonical_match": None,
+                "deduction_matches": None, "expected_abstention": None,
+                "false_support": None, "false_refutation": None}
+    report = {"gold_matched": True, "gold_label": gold.expected_label,
+              "canonical_match": False, "deduction_matches": None,
+              "expected_abstention": gold.formal_candidate is None,
+              "false_support": None, "false_refutation": None}
+    if observation.status == "abstained":
+        report["canonical_match"] = gold.formal_candidate is None
+        return report
+    proposal = observation.proposal
+    if observation.status != "proposed" or proposal is None:
+        return report
+    groups = proposal.premise_statements
+    if proposal.input_sha256 != binding.input_sha256 or len(groups) != 1:
+        return report
+    if not BeliefEngine().verifies_explicit_formal_derivation(
+        groups[0], proposal.candidate_statement, proposal.conditional_derivation,
+    ):
+        return report
+    kind = proposal.conditional_derivation.kind.value
+    label = {"entailed": "supported", "refuted": "contradicted",
+             "undetermined": "insufficient_evidence"}.get(kind)
+    report.update(
+        canonical_match=(gold.formal_candidate is not None
+                         and sorted(groups[0]) == sorted(case.formal_premises)
+                         and proposal.candidate_statement == gold.formal_candidate),
+        deduction_matches=(label == gold.expected_label if gold.formal_candidate is not None else None),
+        false_support=(kind == "entailed" and gold.expected_label != "supported"),
+        false_refutation=(kind == "refuted" and gold.expected_label != "contradicted"),
+    )
+    return report
+
+
+async def run_formalization_comparison(
+    *, user_id: str, tenant_id: str, model: str, provider: str = "ollama",
+) -> dict[str, Any]:
+    """Explicit isolated diagnostic; never called by ordinary chat or run_pair.
+
+    Generate independently before each assessment. No retries, substituted
+    candidates, additional calls, widened budgets, persistence or gate changes.
+    """
+    if not (
+        user_id and tenant_id and model and provider in {"ollama", "ollama-local"}
+        and os.environ.get("KAREN_CI_DUAL_STRATEGY_PROOF") == "enabled"
+        and os.environ.get("KAREN_CI_FORMALIZATION_COMPARISON") == "enabled"
+    ):
+        raise LiveStrategyProofError("isolated_ci_approval_or_identity_missing")
+    from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    principal = UserData(user_id=user_id, tenant_id=tenant_id, roles=["admin", "user"],
+                         is_active=True, is_verified=True)
+    runtime = get_chat_runtime()
+    enforcer = runtime._composition.runtime_policy
+    registry = get_provider_registry_service()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    if endpoint is None:
+        raise LiveStrategyProofError("calibration_revision_unverified")
+    session = f"kiq-comparison-{uuid.uuid4().hex}"
+    rows = []
+    suite_manifest = None
+    suite_registration = None
+    scopes = set()
+    for index, case in enumerate(FORMALIZATION_COMPARISON_CASES):
+        # Counterbalance order; this is not randomized selection.
+        arms = ("ordinary", "formalization") if index % 2 == 0 else ("formalization", "ordinary")
+        candidates = {}
+        pair_rows = []
+        for arm in arms:
+            request, decision, plan, meter, policy = await _prepare_execution(
+                runtime, enforcer, principal, user_id=user_id, tenant_id=tenant_id,
+                session=session, action="verify_then_respond", statement=case.premise,
+                provider=provider, model=model, stream=False,
+            )
+            scope = (policy.decision_id, request.context.correlation_id)
+            if any(scope[0] == old[0] or scope[1] == old[1] for old in scopes):
+                raise LiveStrategyProofError("independent_strategy_execution_not_equivalent")
+            scopes.add(scope)
+            before = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
+            row = {"case_id": case.case_id, "arm": arm, "status": "unverified_generation",
+                   "generation_ms": None, "assessment_ms": None, "charged_model_calls": None,
+                   "gold_matched": False, "gold_label": None, "canonical_match": None,
+                   "deduction_matches": None, "expected_abstention": None,
+                   "false_support": None, "false_refutation": None}
+            started = time.perf_counter()
+            stage = "generation"
+            phase_started = started
+            try:
+                captured = []
+                text, metadata = await runtime._run_simple(
+                    request, decision, plan, meter,
+                    reasoning_preflight={"verification_incomplete": True},
+                    candidate_sink=captured.append,
+                    capture_formalization_candidate=arm == "formalization",
+                )
+                row["generation_ms"] = round((time.perf_counter() - started) * 1000, 2)
+                require_gateway_receipt(
+                    metadata=metadata, text=text, decision=decision, request=request,
+                    meter=meter, expected_model=model, verification=False,
+                )
+                if len(captured) != 1 or captured[0].text != text:
+                    raise LiveStrategyProofError("gateway_provenance_unverified")
+                candidate = captured[0]
+                if (
+                    candidate.task_id != f"expr_{request.context.correlation_id}"
+                    or candidate.provider != metadata["actual_provider"]
+                    or candidate.model != model or candidate.degraded is not False
+                    or candidate.metadata.get("output_truncated") is True
+                ):
+                    raise LiveStrategyProofError("gateway_provenance_unverified")
+                generated = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
+                manifest = require_calibration_revision(
+                    registry, before, generated, endpoint=endpoint, model=model,
+                )
+                if suite_manifest is None:
+                    suite_manifest, suite_registration = manifest, before.fence.registration
+                elif manifest != suite_manifest or before.fence.registration is not suite_registration:
+                    raise LiveStrategyProofError("calibration_revision_unverified")
+                candidates[arm] = text
+                binding = PremiseAssessmentInput(candidate.text, (case.premise,))
+                stage = "assessment"
+                phase_started = time.perf_counter()
+                if arm == "ordinary":
+                    evidence = []
+                    proposal = await runtime._assess_premise_candidate(
+                        request, decision, plan, meter, candidate, binding, execution_evidence=evidence,
+                    )
+                    receipt = evidence[0] if len(evidence) == 1 else None
+                    projection = receipt.to_transport_projection() if receipt is not None else None
+                    transport = receipt.transport if projection is not None else None
+                else:
+                    observation = await runtime._observe_premise_formalization(
+                        request, decision, plan, meter, candidate, binding,
+                    )
+                    transport = observation.transport
+                row["assessment_ms"] = round((time.perf_counter() - phase_started) * 1000, 2)
+                after = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
+                require_calibration_revision(registry, generated, after, endpoint=endpoint, model=model)
+                if (
+                    transport is None or transport.admission.meter is not meter
+                    or transport.admission.plan is not plan
+                    or transport.admission.authenticated_context is not request.context
+                    or meter.model_calls != 2 or meter.exhausted
+                    or not transport.admission.verifies_consumed_structured_completion(
+                        transport.completion, transport.result,
+                    )
+                ):
+                    row["status"] = (
+                        observation.status if arm == "formalization"
+                        and observation.status in {"not_dispatched", "invalid_input", "unverified"}
+                        else "unverified_assessment"
+                    )
+                else:
+                    running = await asyncio.to_thread(
+                        registry.observe_ollama_model_revisions, endpoint, source="running",
+                    )
+                    require_calibration_running_revision(
+                        registry, generated, after, running, endpoint=endpoint, model=model,
+                        completion=transport.completion,
+                    )
+                    if arm == "ordinary":
+                        gold = next((item for item in case.gold if item.candidate == text), None)
+                        label = proposal.label if proposal is not None else None
+                        row.update(status="observed" if label is not None else "rejected",
+                                   gold_matched=gold is not None,
+                                   gold_label=gold.expected_label if gold is not None else None,
+                                   ordinary_label=label,
+                                   raw_provider_label=projection["provider_assessment_status"],
+                                   deduction_matches=(label == gold.expected_label
+                                                      if gold is not None and label is not None else None),
+                                   false_support=(label == "supported" and gold.expected_label != "supported"
+                                                  if gold is not None and label is not None else None),
+                                   false_refutation=(label == "contradicted" and gold.expected_label != "contradicted"
+                                                     if gold is not None and label is not None else None))
+                    else:
+                        row.update(status=observation.status,
+                                   **score_formalization_comparison(case, binding, observation))
+            except ExecutionDeadlineExceeded:
+                row["status"] = f"{stage}_deadline"
+                row[f"{stage}_ms"] = round((time.perf_counter() - phase_started) * 1000, 2)
+            except LiveStrategyProofError as exc:
+                # Revision drift invalidates the whole comparison, not one row.
+                if str(exc) == "calibration_revision_unverified":
+                    raise
+                row["status"] = f"unverified_{stage}"
+            finally:
+                # An unused capture must not survive this ephemeral request.
+                vars(request.context).pop("_formalization_candidate_capture", None)
+            row.update(charged_model_calls=meter.model_calls, meter_exhausted=meter.exhausted,
+                       total_ms=round((time.perf_counter() - started) * 1000, 2))
+            pair_rows.append(row)
+        paired = len(candidates) == 2 and candidates["ordinary"] == candidates["formalization"]
+        for row in pair_rows:
+            row["exact_candidate_pair"] = paired
+            rows.append(row)
+    return {
+        "status": "diagnostic_only", "version": FORMALIZATION_COMPARISON_VERSION,
+        "inventory_sha256": formalization_comparison_inventory_sha256(),
+        "planned_arms": 2 * len(FORMALIZATION_COMPARISON_CASES), "observed_arms": len(rows),
+        "exact_candidate_pairs": sum(row["exact_candidate_pair"] for row in rows) // 2,
+        "gold_matched_arms": sum(row["gold_matched"] for row in rows),
+        "charged_model_calls": sum(row["charged_model_calls"] for row in rows),
+        "manifest_sha256": suite_manifest,
+        "executed_model_revision_proven": False, "semantic_equivalence_proven": False,
+        "independent_verification_proven": False, "production_qualification": False,
+        "rows": rows,
+    }
+
+
 def main() -> int:
     try:
+        runner = (
+            run_formalization_comparison
+            if os.environ.get("KAREN_CI_FORMALIZATION_COMPARISON") == "enabled"
+            else run_pair
+        )
         result = asyncio.run(
-            run_pair(
+            runner(
                 user_id=os.environ.get("KAREN_CI_DUAL_USER_ID", ""),
                 tenant_id=os.environ.get("KAREN_CI_DUAL_TENANT_ID", ""),
                 model=os.environ.get("KAREN_CI_DUAL_MODEL", ""),

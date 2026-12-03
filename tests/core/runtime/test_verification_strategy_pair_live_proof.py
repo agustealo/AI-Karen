@@ -645,3 +645,83 @@ def test_inference_deadline_diagnostics_preserve_unrelated_failures(capsys):
         with _observe_inference_deadline("direct_response", meter):
             raise ValueError("unrelated")
     assert capsys.readouterr().err == ""
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dual,comparison", [("", ""), ("enabled", ""), ("", "enabled")])
+async def test_formalization_comparison_requires_both_isolated_switches(monkeypatch, dual, comparison):
+    from scripts.ci.verification_strategy_pair_live_proof import run_formalization_comparison
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", dual)
+    monkeypatch.setenv("KAREN_CI_FORMALIZATION_COMPARISON", comparison)
+    with pytest.raises(LiveStrategyProofError, match="isolated_ci_approval_or_identity_missing"):
+        await run_formalization_comparison(user_id="u", tenant_id="t", model="local")
+
+
+def test_comparison_gold_is_replayable_and_has_independent_expected_labels():
+    from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, formalization_comparison_inventory_sha256,
+    )
+    labels = {"entailed": "supported", "refuted": "contradicted",
+              "undetermined": "insufficient_evidence"}
+    assert len({case.case_id for case in FORMALIZATION_COMPARISON_CASES}) == 4
+    assert len(formalization_comparison_inventory_sha256()) == 64
+    for case in FORMALIZATION_COMPARISON_CASES:
+        assert len({gold.candidate for gold in case.gold}) == len(case.gold)
+        for gold in case.gold:
+            if gold.formal_candidate is not None:
+                result = BeliefEngine().assess_explicit_formal_source(
+                    case.formal_premises, gold.formal_candidate,
+                )
+                assert result is not None
+                assert labels[result.kind.value] == gold.expected_label
+
+
+@pytest.mark.parametrize("mode", [
+    "exact", "wrong_quantity", "other_symbols", "unmatched_candidate",
+    "foreign_source", "unverified", "abstained", "expected_abstention",
+])
+def test_comparison_scoring_separates_canonical_match_from_verdict(mode):
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_validator import ResponseValidator
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, score_formalization_comparison,
+    )
+    case = FORMALIZATION_COMPARISON_CASES[0]
+    gold = case.gold[2 if mode == "expected_abstention" else 0]
+    binding = PremiseAssessmentInput(
+        "Unreviewed paraphrase." if mode == "unmatched_candidate" else gold.candidate,
+        ("Foreign premise." if mode == "foreign_source" else case.premise,),
+    )
+    statements = list(case.formal_premises)
+    candidate = gold.formal_candidate
+    if mode == "wrong_quantity":
+        candidate = case.gold[1].formal_candidate
+    elif mode == "other_symbols":
+        statements = [item.replace("box", "other") for item in statements]
+        candidate = candidate.replace("box", "other")
+    elif mode in {"abstained", "expected_abstention"}:
+        statements, candidate = [], None
+    payload = binding.to_formalization_payload()
+    row = payload["premises"][0]
+    inspection = ResponseValidator.inspect_premise_formalization(json.dumps({
+        "schema_version": payload["schema_version"], "input_sha256": payload["input_sha256"],
+        "premises": [{"ordinal": 0, "content_sha256": row["content_sha256"],
+                      "statements": statements}], "candidate": candidate,
+    }), binding)
+    if mode == "unverified":
+        inspection = SimpleNamespace(status="unverified", proposal=None)
+    result = score_formalization_comparison(case, binding, inspection)
+    if mode in {"unmatched_candidate", "foreign_source"}:
+        assert result["gold_matched"] is False
+        assert result["canonical_match"] is None
+    else:
+        assert result["gold_matched"] is True
+        assert result["canonical_match"] is (mode in {"exact", "expected_abstention"})
+        if mode == "wrong_quantity":
+            assert result["deduction_matches"] is False
+            assert result["false_refutation"] is True
+        if mode == "other_symbols":
+            assert result["deduction_matches"] is True
+        if mode in {"unverified", "abstained", "expected_abstention"}:
+            assert result["deduction_matches"] is None
