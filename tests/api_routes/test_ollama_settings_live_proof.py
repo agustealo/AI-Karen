@@ -232,7 +232,12 @@ def test_successful_chat_workload_uses_only_bounded_observations():
             "usage": {"prompt_tokens": 1512, "completion_tokens": 27,
                       "total_tokens": 1539, "private": "private-credential"},
             "prompt_telemetry": {"estimated_input_tokens": 1550,
-                                 "assembly_duration_ms": 4.126},
+                                 "assembly_duration_ms": 4.126,
+                                 "source": "prompt_runtime_estimate",
+                                 "breakdown": {"system": 100, "memory": 0,
+                                               "tools": 0, "messages": 50,
+                                               "overhead": 1400,
+                                               "private": "private-source"}},
             "execution_spans": [
                 {"name": "provider_generation", "source": "expression_gateway",
                  "duration_ms": 8120.456, "private": "private-prompt"},
@@ -244,6 +249,8 @@ def test_successful_chat_workload_uses_only_bounded_observations():
         "scope": "authenticated_chat_response_metadata_not_native_daemon_timing",
         "http_elapsed_ms": 8271.12,
         "estimated_input_tokens": 1550,
+        "estimated_input_breakdown": {"system": 100, "memory": 0, "tools": 0,
+                                      "messages": 50, "overhead": 1400},
         "reported_prompt_tokens": 1512,
         "reported_completion_tokens": 27,
         "reported_total_tokens": 1539,
@@ -281,3 +288,42 @@ def test_successful_chat_workload_refuses_ambiguous_or_unattributed_generation_t
         assert result["expression_gateway_generation_ms"] is None
         assert result["reported_prompt_tokens"] is None
         assert result["http_elapsed_ms"] == 2
+
+
+@pytest.mark.parametrize("overrides", [
+    {"source": "unverified"},
+    {"source": None},
+    {"estimated_input_tokens": 99},
+    {"estimated_input_tokens": True},
+    {"breakdown": None},
+    {"breakdown": {"system": 100}},
+    {"breakdown": {"system": 100, "memory": False, "tools": 0, "messages": 0, "overhead": 0}},
+    {"breakdown": {"system": 101, "memory": -1, "tools": 0, "messages": 0, "overhead": 0}},
+    {"breakdown": {"system": 100, "memory": 0, "tools": 0, "messages": "private", "overhead": 0}},
+    {"breakdown": {"system": 100, "memory": 0, "tools": 0, "messages": 0, "overhead": 10**100}},
+])
+def test_chat_workload_rejects_unattributed_or_inconsistent_breakdown(overrides):
+    from scripts.ci.ollama_settings_live_proof import observed_chat_workload
+
+    prompt = {
+        "source": "prompt_runtime_estimate", "estimated_input_tokens": 100,
+        "breakdown": {"system": 100, "memory": 0, "tools": 0, "messages": 0, "overhead": 0},
+        **overrides,
+    }
+    result = observed_chat_workload({"metadata": {"prompt_telemetry": prompt}}, 2)
+    assert result["estimated_input_breakdown"] is None
+    assert result["http_elapsed_ms"] == 2
+    assert result["reported_prompt_tokens"] is None
+    assert "private" not in str(result)
+
+
+def test_chat_workload_preserves_observed_zero_estimate_breakdown():
+    from scripts.ci.ollama_settings_live_proof import observed_chat_workload
+
+    breakdown = dict.fromkeys(("system", "memory", "tools", "messages", "overhead"), 0)
+    result = observed_chat_workload({"metadata": {"prompt_telemetry": {
+        "source": "prompt_runtime_estimate", "estimated_input_tokens": 0,
+        "breakdown": breakdown,
+    }}}, 2)
+    assert result["estimated_input_breakdown"] == breakdown
+    assert result["reported_prompt_tokens"] is None

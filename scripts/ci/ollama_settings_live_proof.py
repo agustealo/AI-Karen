@@ -300,6 +300,14 @@ def observed_chat_workload(payload: dict[str, Any], http_elapsed_ms: float) -> d
     metadata = mapping(payload.get("metadata"))
     usage = mapping(metadata.get("usage"))
     prompt = mapping(metadata.get("prompt_telemetry"))
+    estimated = tokens(prompt.get("estimated_input_tokens"))
+    breakdown = None
+    if prompt.get("source") == "prompt_runtime_estimate" and estimated is not None:
+        supplied = mapping(prompt.get("breakdown"))
+        fields = ("system", "memory", "tools", "messages", "overhead")
+        candidate = {key: tokens(supplied.get(key)) for key in fields}
+        if all(value is not None for value in candidate.values()) and sum(candidate.values()) == estimated:
+            breakdown = candidate
     spans = metadata.get("execution_spans")
     generation_ms = None
     if isinstance(spans, list) and len(spans) <= 64:
@@ -314,7 +322,8 @@ def observed_chat_workload(payload: dict[str, Any], http_elapsed_ms: float) -> d
     return {
         "scope": "authenticated_chat_response_metadata_not_native_daemon_timing",
         "http_elapsed_ms": duration(http_elapsed_ms),
-        "estimated_input_tokens": tokens(prompt.get("estimated_input_tokens")),
+        "estimated_input_tokens": estimated,
+        "estimated_input_breakdown": breakdown,
         "reported_prompt_tokens": tokens(usage.get("prompt_tokens")),
         "reported_completion_tokens": tokens(usage.get("completion_tokens")),
         "reported_total_tokens": tokens(usage.get("total_tokens")),
