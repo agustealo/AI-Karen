@@ -731,3 +731,89 @@ def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
         assert combined["provenance"] is receipt
     else:
         assert "provenance" not in combined
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "supported", "fabricated", "uncharged", "replayed", "wrong_model",
+    "fallback", "substituted", "mutated", "foreign_source", "foreign_candidate",
+    "wrong_topology", "wrong_modes", "spent_budget", "abstained",
+])
+async def test_formalization_uses_existing_governed_transport_without_delivery_authority(
+    outcome, monkeypatch, assessment_transport_result,
+):
+    import json
+    from ai_karen_engine.core.expression.contracts import ExpressionResult
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+    runtime = _runtime()
+    request, decision, plan, meter = await _governed_delivery_inputs(
+        runtime, monkeypatch, assessment_transport_result,
+    )
+    candidate = ExpressionResult(
+        task_id="expr_corr-a", text="B follows.", provider="ollama", model="local-model",
+        engine_id="ollama", engine_mode="local", runtime_engine="ollama",
+        response_source="model", attempts=[], skipped=[], latency_ms=3.0,
+        metadata={"fallback_level": 0},
+    )
+    assert await meter.consume_model_call()
+    latest = request.messages[-1]["content"]
+    binding = PremiseAssessmentInput(
+        "Changed answer." if outcome == "foreign_candidate" else candidate.text,
+        ("Unrelated premise." if outcome == "foreign_source" else latest,),
+    )
+    if outcome == "wrong_topology":
+        decision.topology = ExecutionTopology.DIRECT
+    elif outcome == "wrong_modes":
+        decision.reasoning_modes = ["metacognition"]
+    elif outcome == "spent_budget":
+        assert await meter.consume_model_call()
+
+    async def generate(task):
+        assert task.task_id == "premise_formalization_corr-a"
+        assert task.execution_admission.plan is plan
+        assert task.execution_admission.meter is meter
+        assert task.execution_admission.authenticated_context is request.context
+        assert task.response_schema == binding.to_formalization_schema()
+        source = json.loads(task.messages[-1]["content"])
+        assert source["schema_version"] == "premise_formalization_v1"
+        assert source["input_sha256"] == binding.input_sha256
+        row = source["premises"][0]
+        payload = {
+            "schema_version": source["schema_version"],
+            "input_sha256": source["input_sha256"],
+            "premises": [{
+                "ordinal": row["ordinal"], "content_sha256": row["content_sha256"],
+                "statements": [] if outcome == "abstained" else [
+                    "formal:v1 fact +A", "formal:v1 implies +A +B",
+                ],
+            }],
+            "candidate": None if outcome == "abstained" else "formal:v1 fact +B",
+        }
+        raw = json.dumps(payload)
+        assert ResponseValidator.parse_premise_assessment(raw, binding) is None
+        return await assessment_transport_result(monkeypatch, task, candidate, outcome, raw)
+
+    runtime._composition.expression_gateway.generate = AsyncMock(side_effect=generate)
+    result = await runtime._propose_premise_formalization(
+        request, decision, plan, meter, candidate, binding,
+    )
+    if outcome == "supported":
+        assert result is not None
+        proposal, transport = result
+        assert proposal.conditional_derivation.kind.value == "entailed"
+        assert proposal.semantic_equivalence_proven is False
+        assert proposal.conditional_source_ordinals == (0,)
+        assert not hasattr(proposal, "label")
+        assert transport.admission.verifies_consumed_structured_completion(
+            transport.completion, transport.result,
+        )
+        assert meter.model_calls == 2
+    else:
+        assert result is None
+    if outcome in {"foreign_source", "foreign_candidate", "wrong_topology", "wrong_modes", "spent_budget"}:
+        runtime._composition.expression_gateway.generate.assert_not_awaited()
+    else:
+        runtime._composition.expression_gateway.generate.assert_awaited_once()
+    runtime._assess_premise_candidate.assert_not_awaited()
+

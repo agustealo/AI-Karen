@@ -6275,6 +6275,50 @@ class ChatRuntime:
             ))
         return proposal
 
+    async def _propose_premise_formalization(
+        self, request, decision, plan, meter, candidate, binding,
+    ):
+        """Internal conditional observation; never a delivery judgment.
+
+        No automatic caller is registered. A future caller must select this
+        purpose within the original policy-issued execution budget. Do not
+        publish proposal text, source hashes or transport as a truth receipt.
+        """
+        from ai_karen_engine.services.response.response_contracts import (
+            PremiseAssessmentInput, PremiseFormalizationInput,
+        )
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        if type(binding) is not PremiseAssessmentInput or not binding.supports_formalization():
+            return None
+        consumed: list[_ConsumedAssessmentTransport] = []
+        calls_before = meter.model_calls
+        result = await self._execute_bound_assessment(
+            request, decision, plan, meter, candidate,
+            binding=PremiseFormalizationInput(binding), consumed_evidence=consumed,
+        )
+        if result is None or len(consumed) != 1:
+            return None
+        transport = consumed[0]
+        if not (
+            transport.result is result
+            and transport.admission.plan is plan
+            and transport.admission.meter is meter
+            and transport.admission.authenticated_context is request.context
+            and transport.admission.verifies_consumed_structured_completion(
+                transport.completion, result,
+            )
+            and 0 < calls_before < meter.model_calls <= decision.max_model_calls
+            and await meter.check_duration()
+        ):
+            return None
+        proposal = ResponseValidator.parse_premise_formalization(result.text, binding)
+        if proposal is None or proposal.input_sha256 != binding.input_sha256:
+            return None
+        # Distinct ephemeral return shape; cannot be consumed as
+        # _PremiseAssessmentExecution or PremiseAssessmentProposal.
+        return proposal, transport
+
     async def _execute_bound_assessment(
         self, request, decision, plan, meter, candidate, *, binding,
         consumed_evidence: Optional[list[_ConsumedAssessmentTransport]] = None,
@@ -6289,7 +6333,7 @@ class ChatRuntime:
         from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
         from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
         from ai_karen_engine.services.response.response_contracts import (
-            PremiseAssessmentInput, ResearchAssessmentInput,
+            PremiseAssessmentInput, PremiseFormalizationInput, ResearchAssessmentInput,
         )
         from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
 
@@ -6306,7 +6350,25 @@ class ChatRuntime:
                 return None
             mode = "research_assessment"
             messages = ResponsePromptBuilder.build_research_assessment_messages(binding)
-        elif type(binding) is PremiseAssessmentInput:
+        elif type(binding) in (PremiseAssessmentInput, PremiseFormalizationInput):
+            formalizing = type(binding) is PremiseFormalizationInput
+            assessment = binding.assessment if formalizing else binding
+            if formalizing and not (
+                type(assessment) is PremiseAssessmentInput
+                and assessment.supports_formalization()
+                and type(candidate) is ExpressionResult
+                and candidate.task_id == f"expr_{context.correlation_id}"
+                and type(candidate.text) is str and candidate.text.strip()
+                and candidate.provider and candidate.model
+                and candidate.response_source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+                and candidate.degraded is False
+                and type(candidate.metadata.get("fallback_level")) is int
+                and candidate.metadata["fallback_level"] == 0
+                and candidate.metadata.get("output_truncated") is not True
+                and type(meter.model_calls) is int
+                and 0 < meter.model_calls < decision.max_model_calls
+            ):
+                return None
             # The complete latest user turn is a conditional premise, not
             # independent evidence. Never admit caller-invented premises.
             latest = next(
@@ -6316,8 +6378,8 @@ class ChatRuntime:
             )
             if not (
                 type(latest) is str
-                and binding.premises == (latest,)
-                and binding.candidate == candidate.text
+                and assessment.premises == (latest,)
+                and assessment.candidate == candidate.text
                 and decision.topology is ExecutionTopology.REASONING
                 and plan.topology is ExecutionTopology.REASONING
                 and not decision.graph_required
@@ -6333,8 +6395,12 @@ class ChatRuntime:
             ):
                 logger.warning("assessment_rejected:premise_scope", extra={"stage": "premise_scope", "assessment_kind": "premise"})
                 return None
-            mode = "premise_assessment"
-            messages = ResponsePromptBuilder.build_premise_assessment_messages(binding)
+            if formalizing:
+                mode = "premise_formalization"
+                messages = ResponsePromptBuilder.build_premise_formalization_messages(assessment)
+            else:
+                mode = "premise_assessment"
+                messages = ResponsePromptBuilder.build_premise_assessment_messages(assessment)
         else:
             return None
         # Preserve short-circuit authorization semantics and emit only fixed

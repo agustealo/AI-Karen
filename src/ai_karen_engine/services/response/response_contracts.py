@@ -319,6 +319,20 @@ class PremiseAssessmentProposal:
 
 
 @dataclass(frozen=True, slots=True)
+class PremiseFormalizationInput:
+    """Distinct internal execution purpose; not an authorization grant."""
+
+    assessment: PremiseAssessmentInput = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.assessment) is not PremiseAssessmentInput or not self.assessment.supports_formalization():
+            raise ValueError("invalid_formalization_execution_input")
+
+    def to_response_schema(self) -> dict[str, Any]:
+        return self.assessment.to_formalization_schema()
+
+
+@dataclass(frozen=True, slots=True)
 class PremiseFormalizationProposal:
     """A model interpretation, never a verified premise judgment.
 
