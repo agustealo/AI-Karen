@@ -69,3 +69,14 @@ def test_runtime_builds_interpretation_without_inventing_confidence():
     assert analysis.interpretation.ambiguity is TaskAmbiguity.UNKNOWN
     assert analysis.interpretation.subject is None
     assert analysis.interpretation.evidence_needs == ()
+
+    from ai_karen_engine.core.cortex.instruction_selection import (
+        InstructionSelectionReason,
+        recommend_instruction_selection,
+    )
+
+    recommendation = recommend_instruction_selection(analysis)
+    assert recommendation.reason is InstructionSelectionReason.DEGRADED
+    assert recommendation.focus == ()
+    assert recommendation.retain_full_contract is True
+    assert recommendation.omission_candidates == ()
