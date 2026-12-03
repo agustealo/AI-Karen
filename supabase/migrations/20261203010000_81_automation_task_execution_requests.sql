@@ -1,4 +1,4 @@
--- KCON-490D.3C: consumed manual execution requests, not result or policy authority.
+-- KCON-490D.3C: consumed task execution requests, not result or policy authority.
 BEGIN;
 
 CREATE TABLE public.automation_task_execution_requests (
@@ -42,6 +42,6 @@ END;
 $revoke_clients$;
 
 COMMENT ON TABLE public.automation_task_execution_requests IS
-    'Consumed owner-scoped manual execution requests, inserted with the accepted task claim and start evidence. Never an execution grant or result.';
+    'Consumed owner-scoped manual and scheduled execution requests, inserted with the accepted task claim and start evidence. Never an execution grant or result.';
 
 COMMIT;

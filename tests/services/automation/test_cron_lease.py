@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone, timedelta
+from ai_karen_engine.services.automation.execution import scheduled_occurrence_key
 
 import pytest
 
@@ -70,7 +72,7 @@ async def test_lost_cron_claim_cancels_dispatch():
     assert cancelled.is_set()
 
 
-def _claimed_task(*, action: str = "execute") -> dict[str, str]:
+def _claimed_task(*, action: str = "execute") -> dict:
     return {
         "id": "cron-a",
         "claim_token": "claim-a",
@@ -79,6 +81,7 @@ def _claimed_task(*, action: str = "execute") -> dict[str, str]:
         "type": "Task",
         "targetId": "task-a",
         "action": action,
+        "next_run_at": datetime(2026, 12, 3, 12, tzinfo=timezone.utc),
     }
 
 
@@ -93,8 +96,8 @@ async def test_claimed_cron_dispatch_uses_fresh_owner_principal(monkeypatch):
         calls.append(("principal", user_id, tenant_id))
         return {"user_id": user_id, "tenant_id": tenant_id}
 
-    async def execute(*, job_type, target_id, user, source_id):
-        calls.append(("execute", job_type, target_id, user, source_id))
+    async def execute(*, job_type, target_id, user, source_id, occurrence_key):
+        calls.append(("execute", job_type, target_id, user, source_id, occurrence_key))
 
     monkeypatch.setattr(cron, "resolve_scheduled_principal", resolve)
     monkeypatch.setattr(cron, "execute_automation_target", execute)
@@ -110,6 +113,8 @@ async def test_claimed_cron_dispatch_uses_fresh_owner_principal(monkeypatch):
             "task-a",
             {"user_id": "owner-a", "tenant_id": "tenant-a"},
             "cron-a",
+            scheduled_occurrence_key(tenant_id="tenant-a", owner_id="owner-a",
+                source_id="cron-a", due_at=_claimed_task()["next_run_at"]),
         ),
     ]
 
@@ -168,6 +173,11 @@ async def test_claimed_cron_enqueue_requires_durable_queue_receipt(monkeypatch):
                 "tenant_id": "tenant-a",
                 "created_by": "owner-a",
                 "trigger": "cron",
+                "due_at": "2026-12-03T12:00:00.000000+00:00",
+                "occurrence_key": str(scheduled_occurrence_key(
+                    tenant_id="tenant-a", owner_id="owner-a", source_id="cron-a",
+                    due_at=_claimed_task()["next_run_at"],
+                )),
             },
             "tenant-a",
         ),
@@ -265,3 +275,24 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
         else:
             assert receipt[4] is None
         assert calls[-1] == "claim"
+
+
+
+def test_occurrence_identity_ignores_lease_rotation_and_timezone_rendering():
+    job = _claimed_task()
+    def key(row):
+        return scheduled_occurrence_key(
+            tenant_id=row["tenant_id"], owner_id=row["created_by"],
+            source_id=row["id"], due_at=row["next_run_at"],
+        )
+    original = key(job)
+    assert original.version == 5
+    assert original == key({**job, "claim_token": "another-worker"})
+    assert original == key({**job, "next_run_at": job["next_run_at"].astimezone(
+        timezone(timedelta(hours=-5)),
+    )})
+    assert original != key({**job, "next_run_at": job["next_run_at"] + timedelta(days=1)})
+    assert original != key({**job, "created_by": "other-owner"})
+    assert original != key({**job, "tenant_id": "other-tenant"})
+    with pytest.raises(ValueError, match="timezone-aware"):
+        key({**job, "next_run_at": job["next_run_at"].replace(tzinfo=None)})

@@ -8,6 +8,8 @@ saved task content always reaches ChatRuntime through execute_task_definition.
 from __future__ import annotations
 
 import asyncio
+import json
+from datetime import datetime, timezone
 import logging
 import uuid
 from urllib.parse import urlsplit
@@ -397,25 +399,57 @@ async def execute_saved_task(
     )
 
 
+def scheduled_occurrence_key(
+    *, tenant_id: str, owner_id: str, source_id: str, due_at: datetime,
+) -> uuid.UUID:
+    """Stable identity for the same persisted cron due instant, not its lease."""
+    if not all(isinstance(value, str) and value.strip() for value in (
+        tenant_id, owner_id, source_id,
+    )) or tenant_id == "default":
+        raise ValueError("Explicit scheduled occurrence scope required")
+    if not isinstance(due_at, datetime) or due_at.utcoffset() is None:
+        raise ValueError("Scheduled occurrence requires a timezone-aware due instant")
+    return uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([
+        "ai-karen:scheduled-occurrence:v1", tenant_id, owner_id, source_id,
+        due_at.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+    ], separators=(",", ":")))
+
+
+def legacy_queue_occurrence_key(
+    *, tenant_id: str, owner_id: str, item_id: str,
+) -> uuid.UUID:
+    """Compatibility for already-persisted queue items without a due instant."""
+    if not all(isinstance(value, str) and value.strip() for value in (
+        tenant_id, owner_id, item_id,
+    )) or tenant_id == "default":
+        raise ValueError("Explicit legacy queue identity required")
+    return uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([
+        "ai-karen:legacy-queue-occurrence:v1", tenant_id, owner_id, item_id,
+    ], separators=(",", ":")))
+
+
 async def _execute_scheduled_saved_task(
     task_id: str,
     *,
     user: UserData,
+    occurrence_key: uuid.UUID,
     request_id: Optional[str] = None,
     correlation_id: Optional[str] = None,
     repository: Optional[SqlAutomationRepository] = None,
 ) -> SavedTaskExecution:
     """Internal scheduler adapter: fresh account authority, no synthetic session."""
+    if not isinstance(occurrence_key, uuid.UUID) or occurrence_key.version != 5:
+        raise ValueError("A stable scheduled occurrence key is required")
     return await _execute_saved_task(
         task_id, user=user, request_id=request_id, correlation_id=correlation_id,
-        repository=repository, require_session=False, idempotency_key=None,
+        repository=repository, require_session=False, idempotency_key=occurrence_key,
     )
 
 
 async def _execute_saved_task(
     task_id: str, *, user: UserData, request_id: Optional[str],
     correlation_id: Optional[str], repository: Optional[SqlAutomationRepository],
-    require_session: bool, idempotency_key: Optional[uuid.UUID],
+    require_session: bool, idempotency_key: uuid.UUID,
 ) -> SavedTaskExecution:
     """One durable execution lifecycle for manual and scheduled invocations."""
     repo = repository or get_automation_repository()
@@ -464,7 +498,7 @@ async def _execute_saved_task(
         task_id, tenant_id,
         claim_token=claim_token, lease_seconds=lease_seconds,
         created_by=user_id, authorize_claim=authorize_claim,
-        **({"idempotency_key": idempotency_key} if idempotency_key is not None else {}),
+        idempotency_key=idempotency_key,
     )
     if task is None:
         if await repo.get_task(task_id, tenant_id, created_by=user_id) is None:
@@ -571,13 +605,17 @@ async def execute_automation_target(
     target_id: str,
     user: UserData,
     source_id: str,
+    occurrence_key: uuid.UUID,
 ) -> Dict[str, Any]:
     """Execute one durable task or job through its canonical authority."""
-    correlation_id = f"automation:{source_id}:{uuid.uuid4()}"
+    if not isinstance(occurrence_key, uuid.UUID) or occurrence_key.version != 5:
+        raise ValueError("A stable scheduled occurrence key is required")
+    correlation_id = f"automation:{occurrence_key}"
     if job_type == "Task":
         outcome = await _execute_scheduled_saved_task(
             target_id,
             user=user,
+            occurrence_key=occurrence_key,
             request_id=correlation_id,
             correlation_id=correlation_id,
         )
@@ -619,4 +657,6 @@ __all__ = [
     "execute_automation_target",
     "execute_saved_task",
     "resolve_scheduled_principal",
+    "scheduled_occurrence_key",
+    "legacy_queue_occurrence_key",
 ]

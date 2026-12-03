@@ -714,6 +714,33 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
         with pytest.raises(TaskExecutionRequestConflict):
             await claim_manual(manual_task, key, str(uuid.uuid4()))
         assert (await repo.get_task(manual_task, str(tenant), created_by=str(user)))["runCount"] == 0
+        # Scheduled identities use the same durable receipt, not a second
+        # scheduler execution registry. A later occurrence may be admitted.
+        from ai_karen_engine.services.automation.execution import scheduled_occurrence_key
+        due = datetime.now(timezone.utc)
+        scheduled_key = scheduled_occurrence_key(
+            tenant_id=str(tenant), owner_id=str(user), source_id="cron-proof", due_at=due,
+        )
+        scheduled_token = str(uuid.uuid4())
+        assert await claim_manual(other_task, scheduled_key, scheduled_token)
+        assert await repo.complete_task(
+            other_task, str(tenant), claim_token=scheduled_token,
+            status="Failed", last_error="proof",
+        )
+        with pytest.raises(TaskExecutionRequestConflict):
+            await claim_manual(other_task, scheduled_key, str(uuid.uuid4()))
+        assert (await repo.get_task(other_task, str(tenant), created_by=str(user)))["runCount"] == 1
+        next_key = scheduled_occurrence_key(
+            tenant_id=str(tenant), owner_id=str(user), source_id="cron-proof",
+            due_at=due + timedelta(days=1),
+        )
+        next_token = str(uuid.uuid4())
+        assert await claim_manual(other_task, next_key, next_token)
+        assert await repo.complete_task(
+            other_task, str(tenant), claim_token=next_token, status="Failed", last_error="proof",
+        )
+        assert (await repo.get_task(other_task, str(tenant), created_by=str(user)))["runCount"] == 2
+
         # Prove the receipt policy under a non-bypass role, not just the
         # privileged isolated fixture connection.
         await connection.execute(f"CREATE ROLE {receipt_role} NOLOGIN NOSUPERUSER NOBYPASSRLS")
@@ -733,7 +760,7 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
                 ("", "", 0),
                 (str(tenant), str(uuid.uuid4()), 0),
                 (str(foreign_tenant), str(user), 0),
-                (str(tenant), str(user), 2),
+                (str(tenant), str(user), 4),
             ):
                 await connection.execute(
                     "SELECT set_config('app.current_tenant_id', $1, true), "
@@ -881,6 +908,14 @@ async def test_live_postgres_cron_lease_expiry_reclaims_and_fences_old_worker():
         assert new_token and new_token != old_token
         assert second[0]["created_by"] == str(creator_id)
         assert second[0]["tenant_id"] == str(tenant_id)
+        from ai_karen_engine.services.automation.execution import scheduled_occurrence_key
+
+        def occurrence(row):
+            return scheduled_occurrence_key(
+                tenant_id=row["tenant_id"], owner_id=row["created_by"],
+                source_id=row["id"], due_at=row["next_run_at"],
+            )
+        assert occurrence(first[0]) == occurrence(second[0])
 
         assert await repo.renew_cron_claim(cron_id, old_token) is False
         next_due = datetime.now(timezone.utc) + timedelta(days=1)

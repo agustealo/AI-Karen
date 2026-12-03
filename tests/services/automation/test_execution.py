@@ -29,6 +29,7 @@ class FakeRepository:
     def __init__(self):
         self.completed = []
         self.claims = []
+        self.request_keys = []
 
     def in_transaction(self):
         return True
@@ -39,6 +40,7 @@ class FakeRepository:
     ):
         await authorize_claim(self)
         self.claims.append((task_id, tenant_id, claim_token, lease_seconds))
+        self.request_keys.append(idempotency_key)
         if task_id == "missing":
             return None
         return {
@@ -97,8 +99,7 @@ async def test_saved_task_execution_persists_runtime_identity(monkeypatch, fresh
         )
 
     monkeypatch.setattr(execution, "execute_task_definition", runtime)
-    outcome = await execution._execute_scheduled_saved_task(
-        "task-a",
+    outcome = await execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"),
         user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
         request_id="request-a",
         correlation_id="corr-a",
@@ -120,8 +121,7 @@ async def test_saved_task_cancellation_is_terminal(monkeypatch, fresh_execution_
     monkeypatch.setattr(execution, "execute_task_definition", runtime)
 
     with pytest.raises(asyncio.CancelledError):
-        await execution._execute_scheduled_saved_task(
-            "task-a",
+        await execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"),
             user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
             repository=repo,
         )
@@ -217,8 +217,7 @@ async def test_saved_task_denies_original_or_revoked_authority_before_claim(monk
     monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
     monkeypatch.setattr(execution, "execute_task_definition", forbidden)
     with pytest.raises(execution.AutomationTaskExecutionForbidden):
-        await execution._execute_scheduled_saved_task(
-            "task-a", user=UserData(**{**identity, **original}), repository=repo,
+        await execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=UserData(**{**identity, **original}), repository=repo,
         )
     assert repo.claims == []
     assert repo.completed == []
@@ -235,8 +234,7 @@ async def test_saved_task_fresh_authority_failure_never_claims(monkeypatch, erro
         raise error
     monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
     with pytest.raises(expected):
-        await execution._execute_scheduled_saved_task(
-            "task-a", user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
+        await execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
             repository=repo,
         )
     assert repo.claims == []
@@ -259,7 +257,7 @@ async def test_fresh_account_cannot_expand_original_execution_authority(monkeypa
         )
     monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
     monkeypatch.setattr(execution, "execute_task_definition", runtime)
-    result = await execution._execute_scheduled_saved_task("task-a", user=original, repository=repo)
+    result = await execution._execute_scheduled_saved_task("task-a", occurrence_key=execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture"), user=original, repository=repo)
     assert result.task["status"] == "ReviewRequired"
     assert len(repo.claims) == 1
 
@@ -342,3 +340,28 @@ async def test_manual_claim_and_runtime_share_exact_context(monkeypatch):
     )
     assert result.task["status"] == "ReviewRequired"
     assert len(admitted) == len(repo.claims) == 1
+
+
+
+@pytest.mark.asyncio
+async def test_scheduled_request_reaches_shared_receipt_authority(monkeypatch, fresh_execution_principal):
+    repo = FakeRepository()
+    user = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+    key = execution.legacy_queue_occurrence_key(
+        tenant_id="tenant-a", owner_id="user-a", item_id="persisted-item",
+    )
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        return ChatExecutionResult(answer="done", status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id))
+
+    monkeypatch.setattr(execution, "execute_task_definition", runtime)
+    await execution._execute_scheduled_saved_task(
+        "task-a", user=user, repository=repo, occurrence_key=key,
+    )
+    assert repo.request_keys == [key]
+    with pytest.raises(ValueError, match="stable scheduled occurrence"):
+        await execution._execute_scheduled_saved_task(
+            "task-a", user=user, repository=repo, occurrence_key=uuid4(),
+        )
+    assert repo.request_keys == [key]

@@ -433,8 +433,9 @@ class SqlAutomationRepository:
     ) -> Optional[Dict[str, Any]]:
         """Atomically authorize and acquire the task; refuse an existing owner.
 
-        Manual requests consume their owner-scoped key only with an accepted
-        claim and start receipt. A replay never acquires a fresh lease.
+        Manual UUIDv4 and scheduled UUIDv5 requests consume their owner-scoped
+        key only with an accepted claim and start receipt. A replay never
+        acquires a fresh lease.
 
         Concurrent UPDATEs serialize on the PostgreSQL row. The later caller
         sees the committed Running claim and gets no row. Claim tokens are
@@ -446,9 +447,9 @@ class SqlAutomationRepository:
             raise PermissionError("saved_task_claim_authorization_required")
         token = str(uuid.UUID(claim_token))
         if idempotency_key is not None and (
-            not isinstance(idempotency_key, uuid.UUID) or idempotency_key.version != 4
+            not isinstance(idempotency_key, uuid.UUID) or idempotency_key.version not in (4, 5)
         ):
-            raise ValueError("A UUIDv4 execution request key is required")
+            raise ValueError("A UUIDv4 or UUIDv5 execution request key is required")
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
             # Lock fresh account authority before the task row and hold it
             # through the execution-start receipt and transaction commit.

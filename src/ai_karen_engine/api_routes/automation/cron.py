@@ -27,7 +27,9 @@ from ai_karen_engine.services.automation.definitions import (
 )
 from ai_karen_engine.services.automation.execution import (
     execute_automation_target,
+    legacy_queue_occurrence_key,
     resolve_scheduled_principal,
+    scheduled_occurrence_key,
 )
 from ai_karen_engine.services.automation.queue_lease import (
     run_with_queue_claim_heartbeat,
@@ -143,6 +145,10 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> Optional[str]:
     cron_id = str(job["id"])
     job_type = str(job["type"])
     target_id = str(job["targetId"])
+    due_at = job["next_run_at"]
+    occurrence_key = scheduled_occurrence_key(
+        tenant_id=tenant_id, owner_id=created_by, source_id=cron_id, due_at=due_at,
+    )
 
     if job["action"] == "enqueue":
         item_id = await enqueue(
@@ -154,6 +160,8 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> Optional[str]:
                 "tenant_id": tenant_id,
                 "created_by": created_by,
                 "trigger": "cron",
+                "due_at": due_at.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+                "occurrence_key": str(occurrence_key),
             },
             tenant_id=tenant_id,
         )
@@ -178,6 +186,7 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> Optional[str]:
         target_id=target_id,
         user=principal,
         source_id=cron_id,
+        occurrence_key=occurrence_key,
     )
     return None
 
@@ -252,8 +261,28 @@ async def _execute_claimed_queue_item(item: QueueItem) -> str:
     payload = dict(item.payload or {})
     tenant_id = str(payload["tenant_id"])
     created_by = str(payload["created_by"])
-    if item.tenant_id and str(item.tenant_id) != tenant_id:
+    if not item.tenant_id or str(item.tenant_id) != tenant_id:
         raise RuntimeError("Queue tenant metadata mismatch")
+    source_id = str(payload.get("cron_id") or item.id)
+    if "due_at" in payload or "occurrence_key" in payload:
+        # Both fields are required; never degrade malformed current work to
+        # the legacy identity. Queue claim tokens rotate on redelivery.
+        try:
+            due_at = datetime.fromisoformat(payload["due_at"])
+            occurrence_key = scheduled_occurrence_key(
+                tenant_id=tenant_id, owner_id=created_by, source_id=source_id,
+                due_at=due_at,
+            )
+            if str(occurrence_key) != payload["occurrence_key"]:
+                raise ValueError("mismatched occurrence")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("Invalid persisted queue occurrence identity") from exc
+    else:
+        # Historical queue rows predate the due-instant contract. Only their
+        # own persisted item identity can be recovered, not a guessed due time.
+        occurrence_key = legacy_queue_occurrence_key(
+            tenant_id=tenant_id, owner_id=created_by, item_id=item.id,
+        )
 
     principal = await resolve_scheduled_principal(
         user_id=created_by,
@@ -263,7 +292,8 @@ async def _execute_claimed_queue_item(item: QueueItem) -> str:
         job_type=str(payload["job_type"]),
         target_id=str(payload["target_id"]),
         user=principal,
-        source_id=str(payload.get("cron_id") or item.id),
+        source_id=source_id,
+        occurrence_key=occurrence_key,
     )
     return tenant_id
 
