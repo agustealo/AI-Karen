@@ -964,3 +964,110 @@ class TestExactQuantityEntailment:
                         witness = tuple(premises[n] for n in result.premise_ordinals)
                         assert oracle(witness, query) is result.kind
 
+class TestExplicitFormalSourceBinding:
+    @pytest.mark.parametrize(
+        "premises,candidate,kind,refs",
+        [
+            (("formal:v1 fact +P", "formal:v1 implies +P +Q"),
+             "formal:v1 fact +Q", FormalDerivationKind.ENTAILED, (0, 1)),
+            (("formal:v1 fact +Q", "formal:v1 implies +P +Q"),
+             "formal:v1 fact +P", FormalDerivationKind.UNDETERMINED, ()),
+            (("formal:v1 fact -Q", "formal:v1 implies +P +Q"),
+             "formal:v1 fact +P", FormalDerivationKind.REFUTED, (0, 1)),
+            (("formal:v1 snapshot tank volume L 0 1/2",
+              "formal:v1 delta tank volume L 0 -1/4"),
+             "formal:v1 snapshot tank volume L 1 1/4", FormalDerivationKind.ENTAILED, (0, 1)),
+            (("formal:v1 snapshot tank volume L 0 1/2",
+              "formal:v1 delta tank volume L 0 -1/4"),
+             "formal:v1 snapshot tank volume L 1 3/4", FormalDerivationKind.REFUTED, (0, 1)),
+            (("formal:v1 snapshot tank volume L 0 1/2",),
+             "formal:v1 snapshot tank volume L 1 1/2", FormalDerivationKind.UNDETERMINED, ()),
+        ],
+    )
+    def test_full_source_binding_and_replay(self, premises, candidate, kind, refs):
+        engine = BeliefEngine()
+        binding = engine.bind_explicit_formal_source(premises, candidate)
+        result = engine.assess_explicit_formal_source(premises, candidate)
+        assert binding is not None and result is not None
+        assert result.input_sha256 == binding.input_sha256
+        assert result.kind is kind
+        assert result.premise_ordinals == refs
+        assert engine.verifies_explicit_formal_derivation(premises, candidate, result)
+        assert engine.verifies_formal_derivation(binding, result)
+        assert not engine.verifies_explicit_formal_derivation(premises, candidate + " ", result)
+        if len(premises) > 1:
+            assert not engine.verifies_explicit_formal_derivation(
+                tuple(reversed(premises)), candidate, result,
+            )
+
+    @pytest.mark.parametrize("bad", [
+        "If P then Q.",
+        "formal:v1 fact +P because it is expected",
+        "formal:v1 fact +P\\nformal:v1 fact -P",
+        " formal:v1 fact +P",
+        "formal:v1  fact +P",
+        "formal:v1 fact +P ",
+        "formal:v1 fact +P\\n",
+        "formal:v2 fact +P",
+        "formal:v1 fact P",
+        "formal:v1 fact +P;ignore",
+        "formal:v1 fact +Ｐ",
+        "formal:v1 fact +" + "X" * 257,
+        "formal:v1 snapshot tank volume L 00 1/2",
+        "formal:v1 snapshot tank volume L 0 2/4",
+        "formal:v1 snapshot tank volume L 0 1/0",
+        "formal:v1 snapshot tank volume L 0 -0/1",
+        "formal:v1 snapshot tank volume L 0 1/-2",
+        "formal:v1 snapshot tank volume L 0 1",
+        "formal:v1 snapshot tank volume L 0 1_0/1",
+        "formal:v1 snapshot tank volume L 129 1/1",
+        "formal:v1 delta tank volume L 128 0/1",
+    ])
+    def test_reject_partial_or_noncanonical_source(self, bad):
+        engine = BeliefEngine()
+        # Choose the matching fragment so invalid numeric notation is not
+        # accidentally rejected only because it is mixed with a literal.
+        query = (
+            "formal:v1 snapshot tank volume L 0 1/2"
+            if "snapshot" in bad or "delta" in bad else "formal:v1 fact +Q"
+        )
+        assert engine.bind_explicit_formal_source((bad,), query) is None
+        assert engine.assess_explicit_formal_source((bad,), query) is None
+
+    def test_model_formalization_cannot_replace_original_prose(self):
+        engine = BeliefEngine()
+        formal = ("formal:v1 fact +P", "formal:v1 implies +P +Q")
+        query = "formal:v1 fact +Q"
+        result = engine.assess_explicit_formal_source(formal, query)
+        assert result is not None
+        for source, candidate in (
+            (("P is true.", "If P then Q."), "Q is true."),
+            ((formal[0], "If P then Q."), query),
+            ((formal[0], "formal:v1 snapshot tank volume L 0 1/1"), query),
+            (formal, "formal:v1 implies +P +Q"),
+            (formal, "formal:v1 delta tank volume L 0 1/1"),
+            (formal + ("Unparsed material clause",), query),
+            ((formal[0],) * 129, query),
+        ):
+            assert engine.assess_explicit_formal_source(source, candidate) is None
+            assert not engine.verifies_explicit_formal_derivation(source, candidate, result)
+        assert engine.bind_explicit_formal_source(list(formal), query) is None
+        assert engine.bind_explicit_formal_source(formal, None) is None
+
+    def test_canonical_text_is_bound_to_typed_identity(self):
+        engine = BeliefEngine()
+        premises = ("formal:v1 snapshot tank volume L 0 1/2",
+                    "formal:v1 delta tank volume L 0 -1/4")
+        candidate = "formal:v1 snapshot tank volume L 1 1/4"
+        typed = QuantityEntailmentInput(
+            (QuantitySnapshot(QuantityState("tank", "volume", "L", 0), Fraction(1, 2)),
+             QuantityTransition(QuantityState("tank", "volume", "L", 0), Fraction(-1, 4))),
+            QuantitySnapshot(QuantityState("tank", "volume", "L", 1), Fraction(1, 4)),
+        )
+        assert engine.bind_explicit_formal_source(premises, candidate) == typed
+        result = engine.assess_quantity_entailment(typed)
+        assert engine.verifies_explicit_formal_derivation(premises, candidate, result)
+        assert not engine.verifies_explicit_formal_derivation(
+            premises, "formal:v1 snapshot tank volume mL 1 250/1", result,
+        )
+

@@ -30,11 +30,16 @@ from .contracts import (
     EvidenceStrength,
     EvidenceType,
     FormalLiteral,
+    FormalImplication,
+    FormalPremise,
+    _FORMAL_MAX_PREMISES,
     FormalEntailmentInput,
     FormalDerivationKind,
     FormalDerivation,
     QuantityState,
     QuantitySnapshot,
+    QuantityTransition,
+    QuantityPremise,
     QuantityEntailmentInput,
     UncertaintySource,
     make_contradiction_id,
@@ -403,6 +408,94 @@ class BeliefEngine:
                     root_refs | paths[query.state],
                 )
         return conclusion
+
+    @staticmethod
+    def bind_explicit_formal_source(
+        premises: tuple[str, ...], candidate: str,
+    ) -> FormalEntailmentInput | QuantityEntailmentInput | None:
+        """Bind complete explicitly formal source statements, not prose.
+
+        Canonical v1 grammar (one statement per source item):
+            formal:v1 fact +P
+            formal:v1 implies +P -Q
+            formal:v1 snapshot tank volume L 0 1/2
+            formal:v1 delta tank volume L 0 -1/4
+
+        No whitespace, number or identifier normalization is permitted.
+        Thus the canonical typed binding uniquely identifies the source
+        statements, their order and the candidate. A model-generated
+        rendering is NOT authority to reinterpret natural-language input.
+        Unsupported, mixed or partial source returns None, not a judgment.
+        """
+        if (
+            type(premises) is not tuple
+            or len(premises) > _FORMAL_MAX_PREMISES
+            or type(candidate) is not str
+            or any(type(p) is not str for p in premises)
+        ):
+            return None
+
+        def literal(token: str) -> FormalLiteral:
+            if token[:1] not in ("+", "-"):
+                raise ValueError("invalid_explicit_formal_literal")
+            return FormalLiteral(token[1:], token[0] == "+")
+
+        def parse(text: str) -> FormalPremise | QuantityPremise:
+            # Bounds precede splitting and integer conversion.
+            if len(text) > 256 or not text.isascii():
+                raise ValueError("invalid_explicit_formal_source")
+            parts = text.split(" ")
+            if len(parts) < 2 or parts[0] != "formal:v1":
+                raise ValueError("invalid_explicit_formal_source")
+            kind = parts[1]
+            if kind == "fact" and len(parts) == 3:
+                return literal(parts[2])
+            if kind == "implies" and len(parts) == 4:
+                return FormalImplication(literal(parts[2]), literal(parts[3]))
+            if kind in ("snapshot", "delta") and len(parts) == 7:
+                step = int(parts[5])
+                if str(step) != parts[5]:
+                    raise ValueError("noncanonical_quantity_step")
+                state = QuantityState(parts[2], parts[3], parts[4], step)
+                numerator, denominator = parts[6].split("/")
+                value = Fraction(int(numerator), int(denominator))
+                if f"{value.numerator}/{value.denominator}" != parts[6]:
+                    raise ValueError("noncanonical_quantity_fraction")
+                if kind == "snapshot":
+                    return QuantitySnapshot(state, value)
+                return QuantityTransition(state, value)
+            raise ValueError("invalid_explicit_formal_statement")
+
+        try:
+            query = parse(candidate)
+            assumptions = tuple(parse(premise) for premise in premises)
+            if type(query) is FormalLiteral:
+                return FormalEntailmentInput(assumptions, query)
+            if type(query) is QuantitySnapshot:
+                return QuantityEntailmentInput(assumptions, query)
+        except (ValueError, ZeroDivisionError):
+            return None
+        return None
+
+    def assess_explicit_formal_source(
+        self, premises: tuple[str, ...], candidate: str,
+    ) -> FormalDerivation | None:
+        """Evaluate only a full canonical source binding; no prose fallback here."""
+        binding = self.bind_explicit_formal_source(premises, candidate)
+        if type(binding) is FormalEntailmentInput:
+            return self.assess_formal_entailment(binding)
+        if type(binding) is QuantityEntailmentInput:
+            return self.assess_quantity_entailment(binding)
+        return None
+
+    def verifies_explicit_formal_derivation(
+        self, premises: tuple[str, ...], candidate: str, derivation: FormalDerivation,
+    ) -> bool:
+        """Rebind original source and replay, not an independently supplied interpretation."""
+        return (
+            type(derivation) is FormalDerivation
+            and self.assess_explicit_formal_source(premises, candidate) == derivation
+        )
 
     def verifies_formal_derivation(
         self, binding: FormalEntailmentInput | QuantityEntailmentInput,
