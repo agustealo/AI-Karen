@@ -1349,6 +1349,7 @@ async def verify_owned_standalone_proposal_turn(
     accept a self-hashed client proposal or metadata provenance labels alone.
     """
     import hmac
+    from ai_karen_engine.persistence.repositories.chat_run_repository import SqlChatRunRepository
 
     context.require_authenticated_user()
     evidence = await read_owned_history_evidence(
