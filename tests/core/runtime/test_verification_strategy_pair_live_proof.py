@@ -728,6 +728,9 @@ def test_comparison_scoring_separates_canonical_match_from_verdict(mode):
             assert result["qualified_deduction_match"] is False
         if mode in {"unverified", "abstained", "expected_abstention"}:
             assert result["deduction_matches"] is None
+            assert result["reviewed_interpretation_match"] is None
+        if mode in {"abstained", "expected_abstention"}:
+            assert result["abstention_matches"] is (mode == "expected_abstention")
 
 def test_diagnostic_opt_in_cannot_replace_existing_acceptance_main(monkeypatch, capsys):
     from scripts.ci import verification_strategy_pair_live_proof as proof
@@ -754,7 +757,7 @@ def test_diagnostic_opt_in_cannot_replace_existing_acceptance_main(monkeypatch, 
     ("reviewed_aliases", True), ("reordered", True), ("unreviewed_entity", False),
     ("swapped_entities", False), ("wrong_unit", False), ("wrong_step", False),
     ("wrong_delta", False), ("missing_clause", False), ("duplicate_clause", False),
-    ("wrong_property", False), ("wrong_candidate", False),
+    ("wrong_property", False), ("wrong_candidate", False), ("split_alias", False),
 ])
 def test_reviewed_quantity_representation_preserves_source_and_query(mutation, expected):
     from scripts.ci.verification_strategy_pair_live_proof import (
@@ -790,12 +793,14 @@ def test_reviewed_quantity_representation_preserves_source_and_query(mutation, e
         candidate = candidate.replace(" volume ", " mass ")
     elif mutation == "wrong_candidate":
         candidate = case.gold[1].formal_candidate
+    elif mutation == "split_alias":
+        candidate = candidate.replace("red_tank", "tank_red")
     assert _reviewed_representation_matches(case, gold, (tuple(statements),), candidate) is expected
 
 
 @pytest.mark.parametrize("mutation,expected", [
     ("aliases", True), ("negation", False), ("reverse_rule", False),
-    ("wrong_entity", False), ("candidate_sign", False),
+    ("wrong_entity", False), ("candidate_sign", False), ("split_alias", False),
 ])
 def test_reviewed_literal_representation_preserves_polarity_and_direction(mutation, expected):
     from scripts.ci.verification_strategy_pair_live_proof import (
@@ -817,6 +822,8 @@ def test_reviewed_literal_representation_preserves_polarity_and_direction(mutati
         candidate = candidate.replace("east_", "west_")
     elif mutation == "candidate_sign":
         candidate = candidate.replace("-", "+")
+    elif mutation == "split_alias":
+        candidate = candidate.replace("east_gate_open", "east_gate_is_open")
     assert _reviewed_representation_matches(case, gold, (tuple(statements),), candidate) is expected
 
 
@@ -825,7 +832,8 @@ def test_comparison_coverage_counts_failed_assessment_and_unmatched_generation()
 
     base = dict(arm="formalization", verified_generation=True, verified_assessment=False,
                 gold_matched=True, deduction_matches=None, reviewed_interpretation_match=None,
-                qualified_deduction_match=None, false_support=None, false_refutation=None,
+                qualified_deduction_match=None, abstention_matches=None,
+                false_support=None, false_refutation=None,
                 status="unverified_assessment")
     rows = [base, dict(base, gold_matched=False, status="rejected", verified_assessment=True),
             dict(base, verified_assessment=True, status="proposed", deduction_matches=True,

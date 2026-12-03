@@ -895,9 +895,15 @@ def _reviewed_representation_matches(case, gold, groups, candidate) -> bool:
     if expected is None or actual is None or type(actual) is not type(expected):
         return False
     aliases = {(field, alias): canonical for field, alias, canonical in case.aliases}
+    # The solver sees distinct raw identifiers. Do not grant interpretation
+    # credit by collapsing multiple identifiers that the actual solver kept
+    # separate, even when both spellings are individually reviewed aliases.
+    seen_spellings: dict[tuple[str, str], set[str]] = {}
 
     def resolve(field, value):
-        return aliases.get((field, value), value)
+        canonical = aliases.get((field, value), value)
+        seen_spellings.setdefault((field, canonical), set()).add(value)
+        return canonical
 
     def key(statement):
         if type(statement) is FormalLiteral:
@@ -916,9 +922,15 @@ def _reviewed_representation_matches(case, gold, groups, candidate) -> bool:
 
     # Multisets preserve duplicate/additional/omitted material statements;
     # ordering alone is not interpretation drift for this single-source suite.
+    expected_premises = Counter(key(p) for p in expected.premises)
+    expected_candidate = key(expected.candidate)
+    seen_spellings.clear()
+    actual_premises = Counter(key(p) for p in actual.premises)
+    actual_candidate = key(actual.candidate)
     return (
-        Counter(key(p) for p in expected.premises) == Counter(key(p) for p in actual.premises)
-        and key(expected.candidate) == key(actual.candidate)
+        all(len(spellings) == 1 for spellings in seen_spellings.values())
+        and expected_premises == actual_premises
+        and expected_candidate == actual_candidate
     )
 
 
@@ -938,15 +950,17 @@ def score_formalization_comparison(case, binding, observation) -> dict[str, Any]
         return {"gold_matched": False, "gold_label": None, "canonical_match": None,
                 "deduction_matches": None, "expected_abstention": None,
                 "reviewed_interpretation_match": None, "qualified_deduction_match": None,
+                "abstention_matches": None,
                 "false_support": None, "false_refutation": None}
     report = {"gold_matched": True, "gold_label": gold.expected_label,
               "canonical_match": False, "deduction_matches": None,
-              "reviewed_interpretation_match": False, "qualified_deduction_match": None,
+              "reviewed_interpretation_match": None, "qualified_deduction_match": None,
+              "abstention_matches": None,
               "expected_abstention": gold.formal_candidate is None,
               "false_support": None, "false_refutation": None}
     if observation.status == "abstained" and observation.proposal is None:
         report["canonical_match"] = gold.formal_candidate is None
-        report["reviewed_interpretation_match"] = gold.formal_candidate is None
+        report["abstention_matches"] = gold.formal_candidate is None
         return report
     proposal = observation.proposal
     if observation.status != "proposed" or proposal is None:
@@ -963,6 +977,7 @@ def score_formalization_comparison(case, binding, observation) -> dict[str, Any]
              "undetermined": "insufficient_evidence"}.get(kind)
     reviewed_match = _reviewed_representation_matches(case, gold, groups, proposal.candidate_statement)
     report.update(
+        abstention_matches=False if gold.formal_candidate is None else None,
         reviewed_interpretation_match=reviewed_match,
         qualified_deduction_match=(reviewed_match and label == gold.expected_label
                                    if gold.formal_candidate is not None else None),
@@ -992,7 +1007,10 @@ def comparison_coverage(rows) -> dict[str, Any]:
                                            for row in selected),
             "deduction_scored": sum(row["deduction_matches"] is not None for row in selected),
             "deduction_correct": sum(row["deduction_matches"] is True for row in selected),
+            "reviewed_interpretation_scored": sum(row["reviewed_interpretation_match"] is not None for row in selected),
             "reviewed_interpretation_matches": sum(row["reviewed_interpretation_match"] is True for row in selected),
+            "abstention_scored": sum(row["abstention_matches"] is not None for row in selected),
+            "abstention_matches": sum(row["abstention_matches"] is True for row in selected),
             "qualified_deduction_matches": sum(row["qualified_deduction_match"] is True for row in selected),
             "false_support": sum(row["false_support"] is True for row in selected),
             "false_refutation": sum(row["false_refutation"] is True for row in selected),
@@ -1056,6 +1074,7 @@ async def run_formalization_comparison(
                    "gold_matched": False, "gold_label": None, "canonical_match": None,
                    "deduction_matches": None, "expected_abstention": None,
                    "reviewed_interpretation_match": None, "qualified_deduction_match": None,
+                   "abstention_matches": None,
                    "verified_generation": False, "verified_assessment": False,
                    "false_support": None, "false_refutation": None}
             started = time.perf_counter()
