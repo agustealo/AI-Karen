@@ -3,6 +3,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import useAuth from "@/lib/useAuth";
+import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
 import { AutomationListNotice } from "@/components/automation/AutomationListNotice";
 import { GovernedToolReceiptList } from "./GovernedToolReceipts";
 import type { GovernedToolReceipt } from "@/lib/governed-tool-receipts";
@@ -127,6 +128,14 @@ export default function TasksPage({
   const principalRef = useRef(principal);
   principalRef.current = principal;
   const dataRevision = useRef(0);
+  // Local request state is not execution state. The backend owns claims and
+  // outcomes. A synchronous lock prevents two clicks before React renders.
+  const executionRequests = useRef(new Set<string>());
+  const [pendingExecutionKeys, setPendingExecutionKeys] = useState<ReadonlySet<string>>(new Set());
+  const [executionNotice, setExecutionNotice] = useState<{
+    scope: ApiPrincipalScope; taskId: string; message: string;
+  } | null>(null);
+  const executionKey = (taskId: string) => JSON.stringify([principal, taskId]);
   const [tasksOwner, setTasksOwner] = useState<string | null>(null);
   const [agentsOwner, setAgentsOwner] = useState<string | null>(null);
   const [formOwner, setFormOwner] = useState(principal);
@@ -298,21 +307,37 @@ export default function TasksPage({
     }
   };
 
-  const handleExecuteTask = async (taskId: string) => {
-    if (!principal || !verifiedTasks) {
-      setErrorMsg("Sign in to manage tasks.");
-      return;
-    }
+  const handleExecuteTask = async (task: Task) => {
+    if (!principal || !verifiedTasks || !user?.tenant_id || !user.user_id ||
+        !tasks.some(row => row.id === task.id && row.status === task.status) ||
+        task.status === "ReviewRequired") return;
     const actionPrincipal = principal;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    const current = () => principalRef.current === actionPrincipal && isCurrentApiPrincipalScope(scope);
+    const key = executionKey(task.id);
+    if (executionRequests.current.has(key)) return;
+    executionRequests.current.add(key);
+    setPendingExecutionKeys(new Set(executionRequests.current));
+    setExecutionNotice(null);
     try {
-      const { apiClient } = await import('@/lib/api');
-      if (principalRef.current !== actionPrincipal) return;
-      await apiClient.post(`/api/tasks/${taskId}/execute`, {});
-      if (principalRef.current !== actionPrincipal) return;
-      void fetchLiveData();
-    } catch (err: unknown) {
-      if (principalRef.current !== actionPrincipal) return;
-      alert("Failed to execute task: " + (err instanceof Error ? err.message : String(err)));
+      // ApiClient already refuses mutation replay. Bind its dispatch and
+      // response to the original authentication revision as well.
+      await apiClient.post(`/api/tasks/${encodeURIComponent(task.id)}/execute`, {}, {}, scope);
+      if (!current()) return;
+      // Neither local submission nor a returned HTTP response is the durable
+      // execution status; re-read the canonical owned inventory.
+      await fetchLiveData();
+    } catch {
+      if (!current()) return;
+      setExecutionNotice({
+        scope, taskId: task.id,
+        message: "The execution request outcome could not be verified. Check the saved task status before starting another attempt. Karen did not automatically retry.",
+      });
+      await fetchLiveData();
+    } finally {
+      executionRequests.current.delete(key);
+      setPendingExecutionKeys(new Set(executionRequests.current));
     }
   };
 
@@ -537,7 +562,11 @@ export default function TasksPage({
                         <CardDescription className="text-xs">{task.description}</CardDescription>
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
-                        <Button variant="ghost" size="icon" onClick={() => handleExecuteTask(task.id)}>
+                        <Button variant="ghost" size="icon"
+                          aria-label={`Run task ${task.name}`}
+                          title={task.status === "ReviewRequired" ? "Review the current result before another run" : "Request execution"}
+                          disabled={pendingExecutionKeys.has(executionKey(task.id)) || task.status === "ReviewRequired"}
+                          onClick={() => handleExecuteTask(task)}>
                             <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
                         <Button variant="ghost" size="icon"
@@ -558,6 +587,13 @@ export default function TasksPage({
                 </div>
               </CardHeader>
               <CardContent className="space-y-3 text-xs text-muted-foreground">
+                {pendingExecutionKeys.has(executionKey(task.id)) && (
+                  <p role="status">Execution request in progress. Waiting for the backend response.</p>
+                )}
+                {executionNotice?.taskId === task.id && isCurrentApiPrincipalScope(executionNotice.scope) &&
+                    JSON.stringify([executionNotice.scope.tenant_id, executionNotice.scope.user_id]) === principal && (
+                  <p role="alert">{executionNotice.message}</p>
+                )}
                 <div className="flex flex-wrap items-start gap-x-6 gap-y-2">
                     <div className="flex items-center gap-2">
                         <Bot className="h-4 w-4" />

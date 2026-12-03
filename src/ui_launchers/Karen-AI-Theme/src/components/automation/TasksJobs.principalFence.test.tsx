@@ -1,11 +1,13 @@
 import React from "react";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   principal: { tenant_id: "tenant-A", user_id: "user-A" },
   authenticated: true,
   get: vi.fn(),
+  post: vi.fn(),
+  revision: 1,
 }));
 
 vi.mock("@/lib/useAuth", () => ({
@@ -19,10 +21,16 @@ vi.mock("@/lib/useAuth", () => ({
 vi.mock("@/lib/api", () => ({
   apiClient: {
     get: (...args: unknown[]) => mocks.get(...args),
-    post: vi.fn(),
+    post: (...args: unknown[]) => mocks.post(...args),
     delete: vi.fn(),
     put: vi.fn(),
   },
+  captureApiPrincipalScope: (tenant_id: string, user_id: string) =>
+    mocks.authenticated && mocks.principal.tenant_id === tenant_id && mocks.principal.user_id === user_id
+      ? { tenant_id, user_id, revision: mocks.revision } : null,
+  isCurrentApiPrincipalScope: (scope: { tenant_id: string; user_id: string; revision: number }) =>
+    mocks.authenticated && scope.revision === mocks.revision &&
+      scope.tenant_id === mocks.principal.tenant_id && scope.user_id === mocks.principal.user_id,
 }));
 
 import TasksPage from "./TasksPage";
@@ -37,6 +45,7 @@ function deferred<T>() {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.authenticated = true;
+  mocks.revision = 1;
   mocks.principal = { tenant_id: "tenant-A", user_id: "user-A" };
 });
 
@@ -67,6 +76,58 @@ describe("KARI OS task and job principal isolation", () => {
     await act(async () => { nextTasks.resolve([{ id: "new", name: "Account B task" }]); });
     expect(await screen.findByText("Account B task")).toBeTruthy();
     expect(screen.queryByText("Account A task")).toBeNull();
+  });
+
+  it("fences duplicate task execution submissions and reads canonical status after response", async () => {
+    const response = deferred<unknown>();
+    let status = "Pending";
+    mocks.get.mockImplementation((path: string) =>
+      path === "/api/tasks/" ? Promise.resolve([{ id: "task-a", name: "Task A", status }])
+        : Promise.resolve({ agents: [] }));
+    mocks.post.mockReturnValue(response.promise);
+    render(<TasksPage />);
+    const run = await screen.findByRole("button", { name: "Run task Task A" });
+    act(() => { fireEvent.click(run); fireEvent.click(run); });
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+    expect(mocks.post).toHaveBeenCalledWith("/api/tasks/task-a/execute", {}, {},
+      { tenant_id: "tenant-A", user_id: "user-A", revision: 1 });
+    expect((run as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("status").textContent).toContain("Waiting for the backend response");
+    status = "ReviewRequired";
+    await act(async () => { response.resolve({ status: "ReviewRequired" }); });
+    expect(await screen.findByText("Awaiting verification")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Run task Task A" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
+
+  it("reconciles an uncertain execution response without automatically retrying", async () => {
+    mocks.get.mockImplementation((path: string) =>
+      path === "/api/tasks/" ? Promise.resolve([{ id: "task-a", name: "Task A", status: "Pending" }])
+        : Promise.resolve({ agents: [] }));
+    mocks.post.mockRejectedValue(new Error("private transport detail"));
+    render(<TasksPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Run task Task A" }));
+    expect(await screen.findByText(/execution request outcome could not be verified/)).toBeTruthy();
+    expect(screen.queryByText(/private transport detail/)).toBeNull();
+    expect(mocks.get.mock.calls.filter(([path]) => path === "/api/tasks/")).toHaveLength(2);
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not publish an earlier session's task execution response after reauthentication", async () => {
+    const response = deferred<unknown>();
+    mocks.get.mockImplementation((path: string) =>
+      path === "/api/tasks/" ? Promise.resolve([{ id: "task-a", name: "Task A", status: "Pending" }])
+        : Promise.resolve({ agents: [] }));
+    mocks.post.mockReturnValue(response.promise);
+    const view = render(<TasksPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Run task Task A" }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+    mocks.revision += 1;
+    view.rerender(<TasksPage />);
+    await act(async () => { response.resolve({ status: "ReviewRequired" }); });
+    expect(mocks.get.mock.calls.filter(([path]) => path === "/api/tasks/")).toHaveLength(1);
+    expect(screen.queryByText("Awaiting verification")).toBeNull();
+    expect(screen.queryByText(/execution request outcome could not be verified/)).toBeNull();
   });
 
   it("rejects delayed previous-principal jobs and task-selector results", async () => {
