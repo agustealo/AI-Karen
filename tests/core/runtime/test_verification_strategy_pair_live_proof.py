@@ -664,7 +664,8 @@ def test_comparison_gold_is_replayable_and_has_independent_expected_labels():
     )
     labels = {"entailed": "supported", "refuted": "contradicted",
               "undetermined": "insufficient_evidence"}
-    assert len({case.case_id for case in FORMALIZATION_COMPARISON_CASES}) == 4
+    assert len({case.case_id for case in FORMALIZATION_COMPARISON_CASES}) == 7
+    assert sum(case.inventory_partition == "additional_curated" for case in FORMALIZATION_COMPARISON_CASES) == 3
     assert len(formalization_comparison_inventory_sha256()) == 64
     for case in FORMALIZATION_COMPARISON_CASES:
         assert len({gold.candidate for gold in case.gold}) == len(case.gold)
@@ -723,6 +724,8 @@ def test_comparison_scoring_separates_canonical_match_from_verdict(mode):
             assert result["false_refutation"] is True
         if mode == "other_symbols":
             assert result["deduction_matches"] is True
+            assert result["reviewed_interpretation_match"] is False
+            assert result["qualified_deduction_match"] is False
         if mode in {"unverified", "abstained", "expected_abstention"}:
             assert result["deduction_matches"] is None
 
@@ -746,3 +749,92 @@ def test_diagnostic_opt_in_cannot_replace_existing_acceptance_main(monkeypatch, 
     assert proof.main() == 1
     assert calls == ["baseline"]
     assert json.loads(capsys.readouterr().err)["error_code"] == "semantic_calibration_failed"
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("reviewed_aliases", True), ("reordered", True), ("unreviewed_entity", False),
+    ("swapped_entities", False), ("wrong_unit", False), ("wrong_step", False),
+    ("wrong_delta", False), ("missing_clause", False), ("duplicate_clause", False),
+    ("wrong_property", False), ("wrong_candidate", False),
+])
+def test_reviewed_quantity_representation_preserves_source_and_query(mutation, expected):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, _reviewed_representation_matches,
+    )
+    case = next(item for item in FORMALIZATION_COMPARISON_CASES if item.case_id == "distinct_entities")
+    gold = case.gold[0]
+    statements = list(case.formal_premises)
+    candidate = gold.formal_candidate
+    if mutation == "reviewed_aliases":
+        def alias(value):
+            return value.replace("red_tank", "tank_red").replace("blue_tank", "tank_blue").replace(" volume L ", " water_volume liter ")
+        statements = [alias(item) for item in statements]
+        candidate = alias(candidate)
+    elif mutation == "reordered":
+        statements.reverse()
+    elif mutation == "unreviewed_entity":
+        statements = [item.replace("red_tank", "other_tank") for item in statements]
+        candidate = candidate.replace("red_tank", "other_tank")
+    elif mutation == "swapped_entities":
+        statements = [item.replace("red_tank", "temp").replace("blue_tank", "red_tank").replace("temp", "blue_tank") for item in statements]
+    elif mutation == "wrong_unit":
+        candidate = candidate.replace(" L ", " mL ")
+    elif mutation == "wrong_step":
+        candidate = candidate.replace(" 1 4/1", " 0 4/1")
+    elif mutation == "wrong_delta":
+        statements[2] = statements[2].replace("-1/1", "1/1")
+    elif mutation == "missing_clause":
+        statements.pop()
+    elif mutation == "duplicate_clause":
+        statements.append(statements[-1])
+    elif mutation == "wrong_property":
+        candidate = candidate.replace(" volume ", " mass ")
+    elif mutation == "wrong_candidate":
+        candidate = case.gold[1].formal_candidate
+    assert _reviewed_representation_matches(case, gold, (tuple(statements),), candidate) is expected
+
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("aliases", True), ("negation", False), ("reverse_rule", False),
+    ("wrong_entity", False), ("candidate_sign", False),
+])
+def test_reviewed_literal_representation_preserves_polarity_and_direction(mutation, expected):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, _reviewed_representation_matches,
+    )
+    case = next(item for item in FORMALIZATION_COMPARISON_CASES if item.case_id == "negative_state")
+    gold = case.gold[0]
+    statements = list(case.formal_premises)
+    candidate = gold.formal_candidate
+    if mutation == "aliases":
+        statements = [item.replace("east_gate_open", "east_gate_is_open").replace("east_alarm_sounds", "east_alarm_is_sounding") for item in statements]
+        candidate = candidate.replace("east_gate_open", "east_gate_is_open")
+    elif mutation == "negation":
+        statements[0] = statements[0].replace("-", "+")
+    elif mutation == "reverse_rule":
+        statements[1] = "formal:v1 implies +east_alarm_sounds +east_gate_open"
+    elif mutation == "wrong_entity":
+        statements = [item.replace("east_", "west_") for item in statements]
+        candidate = candidate.replace("east_", "west_")
+    elif mutation == "candidate_sign":
+        candidate = candidate.replace("-", "+")
+    assert _reviewed_representation_matches(case, gold, (tuple(statements),), candidate) is expected
+
+
+def test_comparison_coverage_counts_failed_assessment_and_unmatched_generation():
+    from scripts.ci.verification_strategy_pair_live_proof import comparison_coverage
+
+    base = dict(arm="formalization", verified_generation=True, verified_assessment=False,
+                gold_matched=True, deduction_matches=None, reviewed_interpretation_match=None,
+                qualified_deduction_match=None, false_support=None, false_refutation=None,
+                status="unverified_assessment")
+    rows = [base, dict(base, gold_matched=False, status="rejected", verified_assessment=True),
+            dict(base, verified_assessment=True, status="proposed", deduction_matches=True,
+                 reviewed_interpretation_match=False, qualified_deduction_match=False)]
+    counts = comparison_coverage(rows)["formalization"]
+    assert counts["attempted"] == 3
+    assert counts["verified_generation"] == 3
+    assert counts["verified_assessment"] == 2
+    assert counts["gold_matched_generation"] == 2
+    assert counts["gold_matched_assessment"] == 1
+    assert counts["deduction_correct"] == 1
+    assert counts["qualified_deduction_matches"] == 0

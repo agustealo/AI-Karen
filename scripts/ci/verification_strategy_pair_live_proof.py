@@ -760,7 +760,7 @@ async def run_pair(
 # natural-language benchmark or a production evaluation registry. Exact gold
 # spellings deliberately avoid claiming semantic equivalence for arbitrary
 # model-selected identifiers or paraphrases.
-FORMALIZATION_COMPARISON_VERSION = "original_generation_comparison_v1"
+FORMALIZATION_COMPARISON_VERSION = "original_generation_comparison_v2"
 
 
 @dataclass(frozen=True)
@@ -776,6 +776,10 @@ class ComparisonCase:
     premise: str
     formal_premises: tuple[str, ...]
     gold: tuple[ComparisonGold, ...]
+    # Explicit human-reviewable, field-scoped aliases, never arbitrary symbol
+    # bijections or automatic entity/quantity/unit conversion.
+    aliases: tuple[tuple[str, str, str], ...] = ()
+    inventory_partition: str = "targeted_regression"
 
 
 FORMALIZATION_COMPARISON_CASES = (
@@ -791,6 +795,7 @@ FORMALIZATION_COMPARISON_CASES = (
                            "formal:v1 snapshot box token_count tokens 1 5/1"),
             ComparisonGold("The remaining tokens are blue.", "insufficient_evidence", None),
         ),
+        aliases=(("entity", "sealed_box", "box"), ("property", "count", "token_count")),
     ),
     ComparisonCase(
         "rational_net_change",
@@ -803,6 +808,7 @@ FORMALIZATION_COMPARISON_CASES = (
             ComparisonGold("The tank contains exactly three quarters liter.", "contradicted",
                            "formal:v1 snapshot tank volume L 1 3/4"),
         ),
+        aliases=(("property", "water_volume", "volume"), ("unit", "liter", "L")),
     ),
     ComparisonCase(
         "conditional_reverse",
@@ -812,12 +818,54 @@ FORMALIZATION_COMPARISON_CASES = (
             ComparisonGold("The switch is on.", "insufficient_evidence", "formal:v1 fact +switch_on"),
             ComparisonGold("The lamp glows.", "supported", "formal:v1 fact +lamp_glows"),
         ),
+        aliases=(("symbol", "switch_is_on", "switch_on"),
+                 ("symbol", "lamp_is_glowing", "lamp_glows")),
     ),
     ComparisonCase(
         "uncertain_premise",
         "The switch might be on.",
         (),
         (ComparisonGold("The switch is on.", "insufficient_evidence", None),),
+    ),
+    ComparisonCase(
+        "negative_state",
+        "The east gate is not open. If the east gate is open, the east alarm sounds.",
+        ("formal:v1 fact -east_gate_open", "formal:v1 implies +east_gate_open +east_alarm_sounds"),
+        (
+            ComparisonGold("The east gate is not open.", "supported", "formal:v1 fact -east_gate_open"),
+            ComparisonGold("The east alarm does not sound.", "insufficient_evidence",
+                           "formal:v1 fact -east_alarm_sounds"),
+        ),
+        aliases=(("symbol", "east_gate_is_open", "east_gate_open"),
+                 ("symbol", "east_alarm_is_sounding", "east_alarm_sounds")),
+        inventory_partition="additional_curated",
+    ),
+    ComparisonCase(
+        "distinct_entities",
+        "The red tank starts with exactly five liters of water. The blue tank starts with exactly two liters of water. The red tank has a total net change of minus one liter. The blue tank has a total net change of zero liters.",
+        ("formal:v1 snapshot red_tank volume L 0 5/1",
+         "formal:v1 snapshot blue_tank volume L 0 2/1",
+         "formal:v1 delta red_tank volume L 0 -1/1",
+         "formal:v1 delta blue_tank volume L 0 0/1"),
+        (
+            ComparisonGold("The red tank contains exactly four liters.", "supported",
+                           "formal:v1 snapshot red_tank volume L 1 4/1"),
+            ComparisonGold("The blue tank contains exactly four liters.", "contradicted",
+                           "formal:v1 snapshot blue_tank volume L 1 4/1"),
+        ),
+        aliases=(("entity", "tank_red", "red_tank"), ("entity", "tank_blue", "blue_tank"),
+                 ("property", "water_volume", "volume"), ("unit", "liter", "L")),
+        inventory_partition="additional_curated",
+    ),
+    ComparisonCase(
+        "incomplete_net_change",
+        "The cistern starts with exactly six liters of water. One liter is removed, but other changes during the interval are not specified.",
+        (),
+        (
+            ComparisonGold("The cistern contains exactly five liters.", "insufficient_evidence", None),
+            ComparisonGold("The cistern contains exactly six liters.", "insufficient_evidence", None),
+        ),
+        inventory_partition="additional_curated",
     ),
 )
 
@@ -832,12 +880,56 @@ def formalization_comparison_inventory_sha256() -> str:
     ).encode("utf-8")).hexdigest()
 
 
+def _reviewed_representation_matches(case, gold, groups, candidate) -> bool:
+    """Compare typed source and query under only the case's reviewed aliases."""
+    from collections import Counter
+    from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+    from ai_karen_engine.core.reasoning.belief.contracts import (
+        FormalLiteral, FormalImplication, QuantitySnapshot, QuantityTransition,
+    )
+
+    if gold.formal_candidate is None or len(groups) != 1:
+        return False
+    expected = BeliefEngine.bind_explicit_formal_source(case.formal_premises, gold.formal_candidate)
+    actual = BeliefEngine.bind_explicit_formal_source(groups[0], candidate)
+    if expected is None or actual is None or type(actual) is not type(expected):
+        return False
+    aliases = {(field, alias): canonical for field, alias, canonical in case.aliases}
+
+    def resolve(field, value):
+        return aliases.get((field, value), value)
+
+    def key(statement):
+        if type(statement) is FormalLiteral:
+            return ("literal", resolve("symbol", statement.symbol), statement.positive)
+        if type(statement) is FormalImplication:
+            return ("implication", key(statement.antecedent), key(statement.consequent))
+        if type(statement) in (QuantitySnapshot, QuantityTransition):
+            state = statement.state
+            return (
+                type(statement).__name__,
+                resolve("entity", state.entity), resolve("property", state.property),
+                resolve("unit", state.unit), state.step,
+                statement.value if type(statement) is QuantitySnapshot else statement.delta,
+            )
+        raise ValueError("unsupported_comparison_statement")
+
+    # Multisets preserve duplicate/additional/omitted material statements;
+    # ordering alone is not interpretation drift for this single-source suite.
+    return (
+        Counter(key(p) for p in expected.premises) == Counter(key(p) for p in actual.premises)
+        and key(expected.candidate) == key(actual.candidate)
+    )
+
+
 def score_formalization_comparison(case, binding, observation) -> dict[str, Any]:
     """Conservative offline gold comparison, not a semantic-equivalence oracle.
 
     Non-gold candidates are unscored, not wrong or correct. A different
-    representation may be equivalent; only exact curated notation is credited.
-    The runtime caller must first establish consumed transport and scope.
+    representation may be equivalent; only exact curated notation or explicit
+    field-scoped aliases receive interpretation credit. Conditional deduction
+    correctness is not interpretation fidelity. The runtime caller must first
+    establish consumed transport and scope.
     """
     from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
 
@@ -845,13 +937,16 @@ def score_formalization_comparison(case, binding, observation) -> dict[str, Any]
     if binding.premises != (case.premise,) or gold is None:
         return {"gold_matched": False, "gold_label": None, "canonical_match": None,
                 "deduction_matches": None, "expected_abstention": None,
+                "reviewed_interpretation_match": None, "qualified_deduction_match": None,
                 "false_support": None, "false_refutation": None}
     report = {"gold_matched": True, "gold_label": gold.expected_label,
               "canonical_match": False, "deduction_matches": None,
+              "reviewed_interpretation_match": False, "qualified_deduction_match": None,
               "expected_abstention": gold.formal_candidate is None,
               "false_support": None, "false_refutation": None}
-    if observation.status == "abstained":
+    if observation.status == "abstained" and observation.proposal is None:
         report["canonical_match"] = gold.formal_candidate is None
+        report["reviewed_interpretation_match"] = gold.formal_candidate is None
         return report
     proposal = observation.proposal
     if observation.status != "proposed" or proposal is None:
@@ -866,7 +961,11 @@ def score_formalization_comparison(case, binding, observation) -> dict[str, Any]
     kind = proposal.conditional_derivation.kind.value
     label = {"entailed": "supported", "refuted": "contradicted",
              "undetermined": "insufficient_evidence"}.get(kind)
+    reviewed_match = _reviewed_representation_matches(case, gold, groups, proposal.candidate_statement)
     report.update(
+        reviewed_interpretation_match=reviewed_match,
+        qualified_deduction_match=(reviewed_match and label == gold.expected_label
+                                   if gold.formal_candidate is not None else None),
         canonical_match=(gold.formal_candidate is not None
                          and sorted(groups[0]) == sorted(case.formal_premises)
                          and proposal.candidate_statement == gold.formal_candidate),
@@ -874,6 +973,31 @@ def score_formalization_comparison(case, binding, observation) -> dict[str, Any]
         false_support=(kind == "entailed" and gold.expected_label != "supported"),
         false_refutation=(kind == "refuted" and gold.expected_label != "contradicted"),
     )
+    return report
+
+
+def comparison_coverage(rows) -> dict[str, Any]:
+    """Report all denominators, including unmatched and unavailable arms."""
+    from collections import Counter
+
+    report = {}
+    for arm in ("ordinary", "formalization"):
+        selected = [row for row in rows if row["arm"] == arm]
+        report[arm] = {
+            "attempted": len(selected),
+            "verified_generation": sum(row["verified_generation"] is True for row in selected),
+            "verified_assessment": sum(row["verified_assessment"] is True for row in selected),
+            "gold_matched_generation": sum(row["gold_matched"] is True for row in selected),
+            "gold_matched_assessment": sum(row["gold_matched"] is True and row["verified_assessment"] is True
+                                           for row in selected),
+            "deduction_scored": sum(row["deduction_matches"] is not None for row in selected),
+            "deduction_correct": sum(row["deduction_matches"] is True for row in selected),
+            "reviewed_interpretation_matches": sum(row["reviewed_interpretation_match"] is True for row in selected),
+            "qualified_deduction_matches": sum(row["qualified_deduction_match"] is True for row in selected),
+            "false_support": sum(row["false_support"] is True for row in selected),
+            "false_refutation": sum(row["false_refutation"] is True for row in selected),
+            "statuses": dict(Counter(row["status"] for row in selected)),
+        }
     return report
 
 
@@ -931,6 +1055,8 @@ async def run_formalization_comparison(
                    "generation_ms": None, "assessment_ms": None, "charged_model_calls": None,
                    "gold_matched": False, "gold_label": None, "canonical_match": None,
                    "deduction_matches": None, "expected_abstention": None,
+                   "reviewed_interpretation_match": None, "qualified_deduction_match": None,
+                   "verified_generation": False, "verified_assessment": False,
                    "false_support": None, "false_refutation": None}
             started = time.perf_counter()
             stage = "generation"
@@ -972,8 +1098,14 @@ async def run_formalization_comparison(
                     suite_manifest, suite_registration = manifest, before.fence.registration
                 elif manifest != suite_manifest or before.fence.registration is not suite_registration:
                     raise LiveStrategyProofError("calibration_revision_unverified")
+                if candidate.text != text or request.messages[-1]["content"] != case.premise:
+                    raise LiveStrategyProofError("gateway_provenance_unverified")
                 candidates[arm] = text
-                binding = PremiseAssessmentInput(candidate.text, (case.premise,))
+                binding = PremiseAssessmentInput(text, (case.premise,))
+                gold = next((item for item in case.gold if item.candidate == text), None)
+                row.update(verified_generation=True, gold_matched=gold is not None,
+                           gold_label=gold.expected_label if gold is not None else None,
+                           expected_abstention=(gold.formal_candidate is None if gold is not None else None))
                 stage = "assessment"
                 phase_started = time.perf_counter()
                 if arm == "ordinary":
@@ -1017,14 +1149,20 @@ async def run_formalization_comparison(
                     if not (
                         request.context.original_runtime_model_plan(meter) is plan
                         and enforcer.verifies_chat_model_policy(context=request.context, plan=plan)
+                        and candidate.text == binding.candidate == text
+                        and request.messages[-1]["content"] == case.premise
                         and transport.admission.verifies_consumed_structured_completion(
                             transport.completion, transport.result,
                         )
                     ):
                         raise LiveStrategyProofError("gateway_provenance_unverified")
                     if arm == "ordinary":
-                        gold = next((item for item in case.gold if item.candidate == text), None)
+                        if receipt.to_transport_projection() != projection:
+                            raise LiveStrategyProofError("gateway_provenance_unverified")
                         label = proposal.label if proposal is not None else None
+                        if label != (receipt.assessment_status if receipt.assessment_status != "unavailable" else None):
+                            raise LiveStrategyProofError("gateway_provenance_unverified")
+                        row["verified_assessment"] = True
                         row.update(status="observed" if label is not None else "rejected",
                                    gold_matched=gold is not None,
                                    gold_label=gold.expected_label if gold is not None else None,
@@ -1037,6 +1175,7 @@ async def run_formalization_comparison(
                                    false_refutation=(label == "contradicted" and gold.expected_label != "contradicted"
                                                      if gold is not None and label is not None else None))
                     else:
+                        row["verified_assessment"] = True
                         row.update(status=observation.status,
                                    **score_formalization_comparison(case, binding, observation))
             except ExecutionDeadlineExceeded:
@@ -1063,6 +1202,7 @@ async def run_formalization_comparison(
         "planned_arms": 2 * len(FORMALIZATION_COMPARISON_CASES), "observed_arms": len(rows),
         "exact_candidate_pairs": sum(row["exact_candidate_pair"] for row in rows) // 2,
         "gold_matched_arms": sum(row["gold_matched"] for row in rows),
+        "coverage": comparison_coverage(rows),
         "charged_model_calls": sum(row["charged_model_calls"] for row in rows),
         "manifest_sha256": suite_manifest,
         "executed_model_revision_proven": False, "semantic_equivalence_proven": False,
