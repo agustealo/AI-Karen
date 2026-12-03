@@ -377,6 +377,12 @@ class RuntimePolicyEnforcer:
         request role, detached task, or revoked permission cannot act as a grant.
         No model, endpoint, or credential selection occurs here.
         """
+        from ai_karen_engine.config.runtime import local_only_mode_enabled
+
+        # Recheck the deployment restriction for every external attempt,
+        # including governed callers outside the direct-chat constructor.
+        if local_only_mode_enabled():
+            return False
         if (
             not plan.policy_decision_id
             or not plan.matches_execution_scope(
