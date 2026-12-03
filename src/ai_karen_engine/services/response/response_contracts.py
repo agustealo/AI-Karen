@@ -3,7 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
-from typing import Any, Literal
+from typing import Any, Literal, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ai_karen_engine.core.reasoning.belief.contracts import FormalDerivation
 
 ResponsePurpose = Literal[
     "chat",
@@ -248,6 +251,26 @@ class PremiseAssessmentProposal:
     input_sha256: str
     label: ResearchAssessmentLabel
     evidence_refs: tuple[tuple[int, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PremiseFormalizationProposal:
+    """A model interpretation, never a verified premise judgment.
+
+    Source hashes establish structural coverage only. The derivation is
+    conditional on the proposed representation, not on the original prose.
+    This is not a transport receipt, permission or semantic equivalence proof.
+    """
+
+    input_sha256: str
+    premise_statements: tuple[tuple[str, ...], ...] = field(repr=False)
+    candidate_statement: str = field(repr=False)
+    conditional_derivation: FormalDerivation
+    conditional_source_ordinals: tuple[int, ...]
+
+    @property
+    def semantic_equivalence_proven(self) -> Literal[False]:
+        return False
 
 
 @dataclass(slots=True)

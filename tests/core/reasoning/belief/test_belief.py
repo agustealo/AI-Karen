@@ -1071,3 +1071,131 @@ class TestExplicitFormalSourceBinding:
             premises, "formal:v1 snapshot tank volume mL 1 250/1", result,
         )
 
+class TestUnverifiedPremiseFormalization:
+    @staticmethod
+    def payload(binding, statements, candidate):
+        from hashlib import sha256
+
+        return {
+            "schema_version": "premise_formalization_v1",
+            "input_sha256": binding.input_sha256,
+            "premises": [
+                {"ordinal": i, "content_sha256": sha256(p.encode("utf-8")).hexdigest(),
+                 "statements": list(group)}
+                for i, (p, group) in enumerate(zip(binding.premises, statements))
+            ],
+            "candidate": candidate,
+        }
+
+    def test_multiple_statements_per_source_are_conditionally_derived(self):
+        import json
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        binding = PremiseAssessmentInput("The tank has one quarter liter.", (
+            "The tank starts at half a liter and loses a quarter liter in total.",
+        ))
+        payload = self.payload(binding, (
+            ("formal:v1 snapshot tank volume L 0 1/2", "formal:v1 delta tank volume L 0 -1/4"),
+        ), "formal:v1 snapshot tank volume L 1 1/4")
+        raw = json.dumps(payload)
+        proposal = ResponseValidator.parse_premise_formalization(raw, binding)
+        assert proposal is not None
+        assert proposal.input_sha256 == binding.input_sha256
+        assert proposal.conditional_derivation.kind is FormalDerivationKind.ENTAILED
+        assert proposal.conditional_derivation.premise_ordinals == (0, 1)
+        assert proposal.conditional_source_ordinals == (0,)
+        assert proposal.semantic_equivalence_proven is False
+        assert ResponseValidator.parse_premise_assessment(raw, binding) is None
+
+    def test_faithless_interpretation_is_not_promoted_to_source_truth(self):
+        import json
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        binding = PremiseAssessmentInput("The system is approved.", (
+            "The system is not approved.",
+        ))
+        payload = self.payload(binding, (("formal:v1 fact +approved",),), "formal:v1 fact +approved")
+        proposal = ResponseValidator.parse_premise_formalization(json.dumps(payload), binding)
+        assert proposal is not None
+        assert proposal.conditional_derivation.kind is FormalDerivationKind.ENTAILED
+        assert proposal.semantic_equivalence_proven is False
+        assert not hasattr(proposal, "label")
+        assert BeliefEngine().assess_explicit_formal_source(binding.premises, binding.candidate) is None
+
+    @pytest.mark.parametrize("mutation", [
+        "foreign_input", "candidate_changed", "source_changed", "missing_row", "extra_row",
+        "reordered_rows", "duplicate_ordinal", "boolean_ordinal", "foreign_hash", "empty_group",
+        "unparsed_statement", "mixed_fragment", "too_many_statements", "oversized_statement",
+        "extra_authority", "extra_row_field", "candidate_rule", "wrong_version", "duplicate_key",
+        "invalid_json",
+    ])
+    def test_reject_unbound_or_invalid_proposals(self, mutation):
+        import json
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        binding = PremiseAssessmentInput("The alarm sounds.", ("The switch is on.", "If on, alarm sounds."))
+        payload = self.payload(binding, (("formal:v1 fact +on",), ("formal:v1 implies +on +alarm",)),
+                               "formal:v1 fact +alarm")
+        if mutation == "foreign_input":
+            payload["input_sha256"] = "0" * 64
+        elif mutation == "candidate_changed":
+            binding = PremiseAssessmentInput("The alarm is silent.", binding.premises)
+        elif mutation == "source_changed":
+            binding = PremiseAssessmentInput(binding.candidate, ("The switch is off.", binding.premises[1]))
+        elif mutation == "missing_row":
+            payload["premises"].pop()
+        elif mutation == "extra_row":
+            payload["premises"].append(payload["premises"][0])
+        elif mutation == "reordered_rows":
+            payload["premises"].reverse()
+        elif mutation == "duplicate_ordinal":
+            payload["premises"][1]["ordinal"] = 0
+        elif mutation == "boolean_ordinal":
+            payload["premises"][0]["ordinal"] = False
+        elif mutation == "foreign_hash":
+            payload["premises"][0]["content_sha256"] = "f" * 64
+        elif mutation == "empty_group":
+            payload["premises"][0]["statements"] = []
+        elif mutation == "unparsed_statement":
+            payload["premises"][0]["statements"] = ["The switch is on."]
+        elif mutation == "mixed_fragment":
+            payload["premises"][0]["statements"].append("formal:v1 snapshot tank volume L 0 1/1")
+        elif mutation == "too_many_statements":
+            payload["premises"][0]["statements"] *= 128
+        elif mutation == "oversized_statement":
+            payload["premises"][0]["statements"] = ["X" * 257]
+        elif mutation == "extra_authority":
+            payload["semantic_equivalence_proven"] = True
+        elif mutation == "extra_row_field":
+            payload["premises"][0]["verified"] = True
+        elif mutation == "candidate_rule":
+            payload["candidate"] = "formal:v1 implies +on +alarm"
+        elif mutation == "wrong_version":
+            payload["schema_version"] = "premise_assessment_v1"
+        raw = json.dumps(payload)
+        if mutation == "duplicate_key":
+            raw = raw[:-1] + ', "candidate": "formal:v1 fact +alarm"}'
+        elif mutation == "invalid_json":
+            raw = raw[:-1]
+        assert ResponseValidator.parse_premise_formalization(raw, binding) is None
+
+    def test_conditional_inconsistency_and_unknown_do_not_claim_grounding(self):
+        import json
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        binding = PremiseAssessmentInput("Q.", ("A statement.", "Another statement."))
+        for statements, expected, refs in (
+            ((("formal:v1 fact +P",), ("formal:v1 fact -P",)), FormalDerivationKind.INCONSISTENT, (0, 1)),
+            ((("formal:v1 fact +P",), ("formal:v1 fact +R",)), FormalDerivationKind.UNDETERMINED, ()),
+        ):
+            payload = self.payload(binding, statements, "formal:v1 fact +Q")
+            proposal = ResponseValidator.parse_premise_formalization(json.dumps(payload), binding)
+            assert proposal is not None
+            assert proposal.conditional_derivation.kind is expected
+            assert proposal.conditional_source_ordinals == refs
+            assert not proposal.semantic_equivalence_proven
+
