@@ -14,9 +14,15 @@ fi
 [[ "${OLLAMA_CI_IMAGE:-}" =~ ^ollama/ollama@sha256:[0-9a-f]{64}$ ]]
 [[ -n "${OLLAMA_CI_MODEL:-}" ]]
 export PYTHONPATH=src
+mode="${1:-scheduling}"
+[[ "$#" -le 1 && ( "$mode" == scheduling || "$mode" == structured-cost ) ]]
 out=build/ollama-native-scheduling
-mkdir -p "$out"
 volume="karen-native-scheduling-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+if [[ "$mode" == structured-cost ]]; then
+  out="$out/structured-cost"
+  volume="$volume-cost"
+fi
+mkdir -p "$out"
 trial_id=""
 volume_created=false
 cleanup() {
@@ -31,6 +37,8 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if docker volume inspect "$volume" >/dev/null 2>&1; then
   echo "diagnostic volume already exists" >&2
   exit 1
@@ -43,7 +51,7 @@ image_id="$(docker image inspect --format '{{.Id}}' "$OLLAMA_CI_IMAGE")"
 
 # Hash only synthetic source-owned workloads. Never collect model outputs or
 # consumer prompt content. Same exact checkout and fixture across all arms.
-python - "$out/experiment.json" "$image_id" <<'PY'
+python - "$out/experiment.json" "$image_id" "$mode" <<'PY'
 import hashlib
 import json
 import os
@@ -65,7 +73,10 @@ report = {
     "model": os.environ["OLLAMA_CI_MODEL"],
     "image_pin": os.environ["OLLAMA_CI_IMAGE"],
     "image_id": sys.argv[2],
-    "parallel_order": [1, 2, 2, 1],
+    "parallel_order": [2, 2, 2, 2] if sys.argv[3] == "structured-cost" else [1, 2, 2, 1],
+    "experiment_mode": sys.argv[3],
+    "schema_order": (["schema", "unconstrained", "unconstrained", "schema"]
+                     if sys.argv[3] == "structured-cost" else None),
     "workload_sha256": hashlib.sha256(json.dumps(
         workloads, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode("utf-8")).hexdigest(),
@@ -129,9 +140,18 @@ ordinal=0
 # the same installed model volume and no concurrent sibling daemon.
 for slots in 1 2 2 1; do
   ordinal=$((ordinal + 1))
-  arm="$out/trial-$ordinal-parallel-$slots"
+  cost_args=()
+  if [[ "$mode" == structured-cost ]]; then
+    cost_arm=schema
+    [[ "$slots" == 1 ]] || cost_arm=unconstrained
+    slots=2
+    cost_args=(--structured-cost-mode "$cost_arm")
+    arm="$out/trial-$ordinal-$cost_arm"
+  else
+    arm="$out/trial-$ordinal-parallel-$slots"
+  fi
   mkdir -p "$arm"
-  trial_id="$(docker run -d --name "$volume-trial-$ordinal" \
+  trial_id="$(docker create --name "$volume-trial-$ordinal" \
     -e "OLLAMA_NUM_PARALLEL=$slots" \
     -v "$volume:/root/.ollama" \
     -p 127.0.0.1:11434:11434 "$image_id")"
@@ -140,6 +160,7 @@ for slots in 1 2 2 1; do
   actual_parallel="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' \
     "$trial_id" | grep '^OLLAMA_NUM_PARALLEL=')"
   [[ "$actual_parallel" == "OLLAMA_NUM_PARALLEL=$slots" ]]
+  docker start "$trial_id" >/dev/null
   ready=false
   for attempt in $(seq 1 30); do
     if curl --fail --silent --max-time 3 --max-filesize 4194304 \
@@ -173,9 +194,9 @@ PY
     python scripts/ci/ollama_live_cancellation_probe.py \
       --diagnose-latency --base-url http://127.0.0.1:11434/v1 \
       --model "$OLLAMA_CI_MODEL" --timeout-seconds 30 \
-      --expected-manifest "$expected_manifest" --report "$arm/latency.json"
+      --expected-manifest "$expected_manifest" --report "$arm/latency.json" "${cost_args[@]}"
   snapshot_host "$arm/host-after.json"
-  python - "$arm/latency.json" "$expected_manifest" <<'PY'
+  python - "$arm/latency.json" "$expected_manifest" "${cost_args[@]}" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -188,6 +209,13 @@ assert report["manifest_sha256"] == sys.argv[2]
 assert report["revision_consistent"] is True
 assert report["deadline_seconds"] == 30
 assert report["max_output_tokens"] == 512
+if len(sys.argv) > 3:
+    assert sys.argv[3] == "--structured-cost-mode"
+    assert report["structured_cost_mode"] == sys.argv[4]
+    assert report["representative_resident"]["status"] == "not_run"
+    observation = report["structured_resident"]
+    if observation["status"] != "not_run":
+        assert observation["schema_requested"] == (sys.argv[4] == "schema")
 # Deadline-exceeded / not-run arms are diagnostic outcomes, not a pass.
 PY
   [[ "$(capture_manifest)" == "$expected_manifest" ]]

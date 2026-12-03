@@ -262,3 +262,72 @@ exit "$SMOKE_STATUS"
                                 text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 1)
         self.assertIn("isolated scheduling diagnostic not authorized", result.stderr)
+
+    def test_structured_cost_reuses_isolated_orchestration(self):
+        source = (ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh").read_text()
+        self.assertIn('cost_args=(--structured-cost-mode "$cost_arm")', source)
+        self.assertIn('slots=2', source)
+        self.assertIn('docker create --name', source)
+        self.assertIn('docker start "$trial_id"', source)
+        self.assertIn('report["structured_cost_mode"] == sys.argv[4]', source)
+        self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh structured-cost',
+                      WORKFLOW.read_text())
+
+    def test_native_structured_cost_checks_both_arms_without_output_leak(self):
+        import asyncio
+        import httpx
+        from scripts.ci import ollama_live_cancellation_probe as probe
+
+        binding = probe._structured_latency_binding()
+        messages, schema = probe._structured_latency_request()
+        valid = {"schema_version": "premise_assessment_v1",
+                 "input_sha256": binding.input_sha256, "label": "supported",
+                 "evidence_refs": [{"ordinal": 0, "content_sha256":
+                     binding.to_assessor_payload()["premises"][0]["content_sha256"]}]}
+        for constrained in (True, False):
+            for variant in ("valid", "wrong_label", "private_invalid", "truncated", "no_terminal"):
+                with self.subTest(constrained=constrained, variant=variant):
+                    output = dict(valid)
+                    if variant == "wrong_label":
+                        output["label"] = "contradicted"
+                    if variant == "private_invalid":
+                        output["private-sentinel"] = "private-output"
+                    raw = json.dumps(output)
+                    events = [
+                        {"model": MODEL, "done": False,
+                         "message": {"role": "assistant", "content": raw}},
+                    ]
+                    if variant != "no_terminal":
+                        events.append({"model": MODEL, "done": True,
+                            "done_reason": "length" if variant == "truncated" else "stop",
+                            "message": {"role": "assistant", "content": ""},
+                            "total_duration": 10000000, "load_duration": 1000000,
+                            "prompt_eval_duration": 4000000, "eval_duration": 4000000,
+                            "prompt_eval_count": 10, "eval_count": 10})
+                    def respond(request):
+                        payload = json.loads(request.content)
+                        self.assertEqual(payload["messages"], messages)
+                        self.assertEqual(payload.get("format"), schema if constrained else None)
+                        self.assertEqual(payload["options"]["num_predict"], 512)
+                        return httpx.Response(200, content="\n".join(
+                            json.dumps(event) for event in events).encode())
+
+                    async def measure():
+                        async with httpx.AsyncClient(
+                            base_url="http://127.0.0.1:11434",
+                            transport=httpx.MockTransport(respond),
+                        ) as client:
+                            return await probe._measure_native_stream_latency(
+                                client, MODEL, messages=messages,
+                                response_schema=schema if constrained else None,
+                                assessment_binding=binding)
+
+                    report = asyncio.run(measure())
+                    self.assertEqual(report["status"],
+                                     "unavailable" if variant == "no_terminal" else "observed")
+                    self.assertEqual(report.get("schema_conformance_proven", False),
+                                     variant in ("valid", "wrong_label"))
+                    self.assertEqual(report.get("synthetic_expected_label_matched", False),
+                                     variant == "valid")
+                    self.assertNotIn("private-", json.dumps(report))
+                    self.assertNotIn(binding.input_sha256, json.dumps(report))

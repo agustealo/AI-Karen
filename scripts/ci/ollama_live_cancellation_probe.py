@@ -29,6 +29,10 @@ import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
 from urllib.parse import urlsplit
 
 import httpx
@@ -292,15 +296,20 @@ def _representative_latency_messages() -> list[dict[str, str]]:
             for message in result.messages]
 
 
-def _structured_latency_request() -> tuple[list[dict[str, str]], dict]:
+def _structured_latency_binding() -> PremiseAssessmentInput:
     """Source-owned synthetic assessment, separate from calibration inventory."""
     from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
-    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
 
-    binding = PremiseAssessmentInput(
+    return PremiseAssessmentInput(
         "The container holds three sealed packets.",
         ("The container initially holds four sealed packets. One is removed.",),
     )
+
+
+def _structured_latency_request() -> tuple[list[dict[str, str]], dict]:
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+    binding = _structured_latency_binding()
     return (
         ResponsePromptBuilder.build_premise_assessment_messages(binding),
         binding.to_response_schema(),
@@ -347,6 +356,7 @@ async def _measure_native_latency(
 async def _measure_native_stream_latency(
     client: httpx.AsyncClient, model: str, *, messages: list[dict[str, str]],
     response_schema: dict | None = None,
+    assessment_binding: PremiseAssessmentInput | None = None,
 ) -> dict:
     """Observe a bounded native NDJSON prefix even if no terminal arrives.
 
@@ -362,6 +372,7 @@ async def _measure_native_stream_latency(
     content_observed = False
     pending = bytearray()
     received = 0
+    assessment_chunks: list[str] = []
 
     def observe(raw: bytes) -> None:
         nonlocal terminal, content_observed
@@ -390,6 +401,8 @@ async def _measure_native_stream_latency(
                 if progress["first_" + field + "_ms"] is None:
                     progress["first_" + field + "_ms"] = elapsed
         content_observed = content_observed or bool(content.strip())
+        if assessment_binding is not None and content:
+            assessment_chunks.append(content)
         if event["done"]:
             terminal = _latency_metrics(event, model, content_observed=content_observed)
 
@@ -415,6 +428,21 @@ async def _measure_native_stream_latency(
             if terminal is None:
                 raise LiveInferenceProofError("native_latency_terminal_unverified")
         outcome = {"status": "observed", **terminal}
+        if assessment_binding is not None:
+            from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+            # Both arms must meet the same strict wire contract. Raw text is
+            # bounded by the existing stream byte ceiling and never published.
+            valid = False
+            matches_fixture = False
+            if terminal["finish_reason"] == "stop":
+                inspection = ResponseValidator.inspect_premise_assessment(
+                    "".join(assessment_chunks), assessment_binding, require_wire_schema=True,
+                )
+                valid = inspection.proposal is not None
+                matches_fixture = valid and inspection.proposal.label == "supported"
+            outcome.update(schema_conformance_proven=valid,
+                           synthetic_expected_label_matched=matches_fixture)
     except (TimeoutError, httpx.TimeoutException):
         outcome = {"status": "deadline_exceeded"}
     except Exception:
@@ -441,11 +469,19 @@ async def _latency_manifest(client: httpx.AsyncClient, model: str) -> str:
 
 
 async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
-                           report_path: Path, expected_manifest: str) -> dict:
+                           report_path: Path, expected_manifest: str,
+                           structured_cost_mode: str | None = None) -> dict:
     if (os.environ.get("KAREN_CI_OLLAMA_LATENCY_PROOF") != "enabled"
             or timeout_seconds != _LATENCY_SECONDS
             or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)):
         raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
+    if structured_cost_mode is not None and (
+        structured_cost_mode not in {"schema", "unconstrained"}
+        or os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") != "enabled"
+        or os.environ.get("GITHUB_ACTIONS") != "true"
+        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+    ):
+        raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
     endpoint = _get_local_endpoint(base_url, model, timeout_seconds)
     report = {
         "scope": "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance",
@@ -457,6 +493,8 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
         "structured_resident": {"status": "not_run"},
         "queue_duration_proven": False, "executed_model_revision_proven": False,
     }
+    if structured_cost_mode is not None:
+        report["structured_cost_mode"] = structured_cost_mode
     async with httpx.AsyncClient(
         base_url=endpoint.base_url.removesuffix("/v1").rstrip("/"),
         timeout=httpx.Timeout(_LATENCY_SECONDS), trust_env=False,
@@ -486,7 +524,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             # Compare the completed small resident request with a synthetic
             # assembled-shape request. Never dispatch after an uncertain
             # terminal, lost residency, or changed installed manifest.
-            if report["resident"]["status"] == "observed":
+            if structured_cost_mode is None and report["resident"]["status"] == "observed":
                 async with asyncio.timeout(_LATENCY_SECONDS):
                     resident, _ = await _is_loaded(native, model)
                     if await _latency_manifest(native, model) != before:
@@ -502,21 +540,27 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             # Native schema-constrained generation is a separate diagnostic,
             # never a governed assessment or a semantic verdict. Do not
             # collect output text or claim the schema was actually satisfied.
-            if report["representative_resident"]["status"] == "observed":
+            prerequisite = "resident" if structured_cost_mode else "representative_resident"
+            if report[prerequisite]["status"] == "observed":
                 async with asyncio.timeout(_LATENCY_SECONDS):
                     resident, _ = await _is_loaded(native, model)
                     if await _latency_manifest(native, model) != before:
                         raise LiveInferenceProofError("native_latency_revision_unverified")
                 if resident:
                     messages, schema = _structured_latency_request()
+                    schema_requested = structured_cost_mode != "unconstrained"
                     report["structured_resident"] = {
                         "workload_scope": "synthetic_native_schema_generation_not_assessment",
                         "messages": len(messages),
                         "content_chars": sum(len(m["content"]) for m in messages),
-                        "schema_requested": True,
+                        "schema_requested": schema_requested,
                         "schema_conformance_proven": False,
                         **await _measure_native_stream_latency(
-                            native, model, messages=messages, response_schema=schema,
+                            native, model, messages=messages,
+                            response_schema=schema if schema_requested else None,
+                            assessment_binding=(
+                                _structured_latency_binding() if structured_cost_mode else None
+                            ),
                         ),
                     }
             async with asyncio.timeout(_LATENCY_SECONDS):
@@ -712,14 +756,18 @@ def main() -> int:
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--diagnose-latency", action="store_true")
     parser.add_argument("--expected-manifest", default="")
+    parser.add_argument("--structured-cost-mode", choices=("schema", "unconstrained"))
     args = parser.parse_args()
 
+    if args.structured_cost_mode and not args.diagnose_latency:
+        parser.error("--structured-cost-mode requires --diagnose-latency")
     if args.diagnose_latency:
         try:
             report = asyncio.run(diagnose_latency(
                 base_url=args.base_url, model=args.model,
                 timeout_seconds=args.timeout_seconds, report_path=args.report,
                 expected_manifest=args.expected_manifest,
+                structured_cost_mode=args.structured_cost_mode,
             ))
         except Exception:
             print(json.dumps({"diagnostic_status": "unavailable"}))
