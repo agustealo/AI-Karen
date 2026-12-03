@@ -117,6 +117,7 @@ workloads = {
     "small": probe._LATENCY_PROMPT,
     "representative": probe._representative_latency_messages(),
     "structured": {"messages": messages, "schema": schema},
+    "structured_fixture_version": probe._STRUCTURED_LATENCY_FIXTURE_VERSION,
     "deadline_seconds": probe._LATENCY_SECONDS,
     "max_output_tokens": probe._LATENCY_OUTPUT_TOKENS,
 }
@@ -131,6 +132,7 @@ report = {
     "image_id": sys.argv[2],
     "parallel_order": [2, 2, 2, 2] if sys.argv[3] != "scheduling" else [1, 2, 2, 1],
     "experiment_mode": sys.argv[3],
+    "structured_fixture_version": probe._STRUCTURED_LATENCY_FIXTURE_VERSION,
     "schema_order": (["schema", "unconstrained", "unconstrained", "schema"]
                      if sys.argv[3] == "structured-cost" else
                      ["schema", "compact", "compact", "schema"]
@@ -225,6 +227,8 @@ assert report["manifest_sha256"] == sys.argv[2]
 assert report["revision_consistent"] is True
 assert report["deadline_seconds"] == 30
 assert report["max_output_tokens"] == 512
+experiment = json.loads((Path(sys.argv[1]).parent.parent / "experiment.json").read_text())
+assert report["structured_fixture_version"] == experiment["structured_fixture_version"]
 if len(sys.argv) > 3:
     assert sys.argv[3] == "--structured-cost-mode"
     assert report["structured_cost_mode"] == sys.argv[4]

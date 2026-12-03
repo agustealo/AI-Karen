@@ -236,6 +236,7 @@ async def test_native_latency_runs_only_verified_sequential_trials(
     assert report == json.loads(path.read_text())
     assert report["queue_duration_proven"] is False
     assert report["executed_model_revision_proven"] is False
+    assert report["structured_fixture_version"] == "closed_quantity_v2"
     assert "private-output-marker" not in str(report)
     assert "private-error-marker" not in str(report)
     if expected_calls >= 2:
@@ -289,11 +290,22 @@ def test_structured_latency_uses_canonical_bound_assessment_contract():
 
     messages, schema = probe._structured_latency_request()
     binding = PremiseAssessmentInput(
+        "At the end of the interval, the container holds exactly three sealed packets.",
+        ("At the start of the interval, the container holds exactly four sealed packets. "
+         "Exactly one is removed, none are added, and no other changes occur during the interval.",),
+    )
+    assert probe._STRUCTURED_LATENCY_FIXTURE_VERSION == "closed_quantity_v2"
+    assert messages == ResponsePromptBuilder.build_premise_assessment_messages(binding)
+    assert schema == binding.to_response_schema()
+    legacy = PremiseAssessmentInput(
         "The container holds three sealed packets.",
         ("The container initially holds four sealed packets. One is removed.",),
     )
-    assert messages == ResponsePromptBuilder.build_premise_assessment_messages(binding)
-    assert schema == binding.to_response_schema()
+    assert binding.input_sha256 != legacy.input_sha256
+    assert schema != legacy.to_response_schema()
+    compact_messages, _ = probe._compact_latency_request()
+    assert compact_messages[1] == messages[1]
+    assert compact_messages[0]["content"].split("Return only JSON")[0] == messages[0]["content"].split("Return only JSON")[0]
     assert all(set(message) == {"role", "content"} for message in messages)
 
 

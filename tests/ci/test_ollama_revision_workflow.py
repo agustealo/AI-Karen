@@ -258,6 +258,7 @@ exit "$SMOKE_STATUS"
         self.assertIn('report["revision_consistent"] is True', source)
         self.assertIn("127.0.0.1:11434:11434", source)
         self.assertIn("workload_sha256", source)
+        self.assertIn('report["structured_fixture_version"] == experiment["structured_fixture_version"]', source)
         env = dict(os.environ, KAREN_CI_OLLAMA_SCHEDULING_PROOF="disabled")
         result = subprocess.run(["bash", str(script)], env=env,
                                 text=True, capture_output=True, timeout=5)

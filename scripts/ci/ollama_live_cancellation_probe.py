@@ -229,6 +229,7 @@ async def _unload(
 # outcome is never replaced by this independent synthetic comparison.
 _LATENCY_SECONDS = 30
 _LATENCY_OUTPUT_TOKENS = 512
+_STRUCTURED_LATENCY_FIXTURE_VERSION = "closed_quantity_v2"
 _LATENCY_PROMPT = "In one sentence, explain what a lighthouse does for ships at night."
 
 
@@ -297,12 +298,17 @@ def _representative_latency_messages() -> list[dict[str, str]]:
 
 
 def _structured_latency_binding() -> PremiseAssessmentInput:
-    """Source-owned synthetic assessment, separate from calibration inventory."""
+    """Closed-interval synthetic control, separate from calibration inventory.
+
+    v1 did not explicitly exclude other changes. Do not compare semantic
+    match rates across fixture versions or reinterpret historical observations.
+    """
     from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
 
     return PremiseAssessmentInput(
-        "The container holds three sealed packets.",
-        ("The container initially holds four sealed packets. One is removed.",),
+        "At the end of the interval, the container holds exactly three sealed packets.",
+        ("At the start of the interval, the container holds exactly four sealed packets. "
+         "Exactly one is removed, none are added, and no other changes occur during the interval.",),
     )
 
 
@@ -534,8 +540,9 @@ async def _measure_native_stream_latency(
         if assessment_binding is not None:
             from ai_karen_engine.services.response.response_validator import ResponseValidator
 
-            # Both arms must meet the same strict wire contract. Raw text is
-            # bounded by the existing stream byte ceiling and never published.
+            # Canonical arms must meet the bound wire contract; compact arms
+            # meet only the synthetic projection contract. Raw text is bounded
+            # by the existing stream byte ceiling and never published.
             valid = False
             matches_fixture = False
             if terminal["finish_reason"] == "stop":
@@ -600,6 +607,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
         "scope": "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance",
         "model": model, "deadline_seconds": _LATENCY_SECONDS,
         "max_output_tokens": _LATENCY_OUTPUT_TOKENS,
+        "structured_fixture_version": _STRUCTURED_LATENCY_FIXTURE_VERSION,
         "manifest_sha256": None, "revision_consistent": False,
         "cold": {"status": "not_run"}, "resident": {"status": "not_run"},
         "representative_resident": {"status": "not_run"},
