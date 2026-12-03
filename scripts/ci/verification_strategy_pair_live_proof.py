@@ -999,7 +999,9 @@ def comparison_coverage(rows) -> dict[str, Any]:
     for arm in ("ordinary", "formalization"):
         selected = [row for row in rows if row["arm"] == arm]
         report[arm] = {
-            "attempted": len(selected),
+            "planned": len(selected),
+            "attempted": sum(row["status"] != "not_attempted" for row in selected),
+            "not_attempted": sum(row["status"] == "not_attempted" for row in selected),
             "verified_generation": sum(row["verified_generation"] is True for row in selected),
             "verified_assessment": sum(row["verified_assessment"] is True for row in selected),
             "gold_matched_generation": sum(row["gold_matched"] is True for row in selected),
@@ -1060,12 +1062,27 @@ async def run_formalization_comparison(
     suite_manifest = None
     suite_registration = None
     scopes = set()
+    stop_reason = None
     for index, case in enumerate(FORMALIZATION_COMPARISON_CASES):
         # Counterbalance order; this is not randomized selection.
         arms = ("ordinary", "formalization") if index % 2 == 0 else ("formalization", "ordinary")
         candidates = {}
         pair_rows = []
         for arm in arms:
+            if stop_reason is not None:
+                # Explicit denominator for every unattempted arm; no further
+                # model calls following unverified execution or deadline.
+                pair_rows.append({
+                    "case_id": case.case_id, "arm": arm, "status": "not_attempted",
+                    "generation_ms": None, "assessment_ms": None, "total_ms": None,
+                    "charged_model_calls": 0, "meter_exhausted": None,
+                    "gold_matched": False, "gold_label": None, "canonical_match": None,
+                    "deduction_matches": None, "expected_abstention": None,
+                    "reviewed_interpretation_match": None, "qualified_deduction_match": None,
+                    "abstention_matches": None, "verified_generation": False,
+                    "verified_assessment": False, "false_support": None, "false_refutation": None,
+                })
+                continue
             request, decision, plan, meter, policy = await _prepare_execution(
                 runtime, enforcer, principal, user_id=user_id, tenant_id=tenant_id,
                 session=session, action="verify_then_respond", statement=case.premise,
@@ -1218,6 +1235,10 @@ async def run_formalization_comparison(
             row.update(charged_model_calls=meter.model_calls, meter_exhausted=meter.exhausted,
                        total_ms=round((time.perf_counter() - started) * 1000, 2))
             pair_rows.append(row)
+            # A valid rejected/abstained structured completion is distinct
+            # from missing evidence. Only the former may proceed.
+            if not row["verified_generation"] or not row["verified_assessment"]:
+                stop_reason = row["status"]
         paired = len(candidates) == 2 and candidates["ordinary"] == candidates["formalization"]
         for row in pair_rows:
             row["exact_candidate_pair"] = paired
@@ -1225,7 +1246,10 @@ async def run_formalization_comparison(
     return {
         "status": "diagnostic_only", "version": FORMALIZATION_COMPARISON_VERSION,
         "inventory_sha256": formalization_comparison_inventory_sha256(),
-        "planned_arms": 2 * len(FORMALIZATION_COMPARISON_CASES), "observed_arms": len(rows),
+        "planned_arms": 2 * len(FORMALIZATION_COMPARISON_CASES),
+        "observed_arms": sum(row["status"] != "not_attempted" for row in rows),
+        "not_attempted_arms": sum(row["status"] == "not_attempted" for row in rows),
+        "stop_reason": stop_reason,
         "exact_candidate_pairs": sum(row["exact_candidate_pair"] for row in rows) // 2,
         "gold_matched_arms": sum(row["gold_matched"] for row in rows),
         "coverage": comparison_coverage(rows),
@@ -1263,7 +1287,9 @@ def comparison_main() -> int:
         }}, sort_keys=True), file=sys.stderr)
         return 1
     print(json.dumps({"formalization_comparison": result}, sort_keys=True))
-    return 0
+    # A partially observed run is evidence, not successful diagnostic
+    # completion. Mandatory acceptance remains independently authoritative.
+    return 1 if result.get("stop_reason") is not None else 0
 
 
 def main() -> int:

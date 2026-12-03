@@ -725,11 +725,57 @@ from pathlib import Path
 try:
     lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
     last = json.loads(lines[-1])
-    accepted = last == {
+    terminal = last == {
         "status": "failed", "error_type": "LiveStrategyProofError",
         "error_code": "semantic_calibration_failed", "execution_stage": "unclassified",
     }
-except (OSError, ValueError, IndexError):
+    # The baseline gate also fails for missing or malformed evidence.
+    # Require the existing sanitized exact-coverage summary and every
+    # consumed, revision-corroborated, valid calibration observation.
+    records = []
+    for line in lines[:-1]:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if type(record) is dict:
+            records.append(record)
+    summaries = [record["semantic_calibration_summary"] for record in records
+                 if "semantic_calibration_summary" in record]
+    rows = [record["semantic_calibration"] for record in records
+            if "semantic_calibration" in record]
+    summary = summaries[0] if len(summaries) == 1 else {}
+    count = summary.get("case_count")
+    labels = {"supported", "contradicted", "insufficient_evidence"}
+    accepted = (
+        terminal and type(count) is int and 0 < count <= 128
+        and len(rows) == count
+        and len({row["case_id"] for row in rows}) == count
+        and type(summary.get("inventory_sha256")) is str
+        and len(summary["inventory_sha256"]) == 64
+        and all(
+            row["suite_version"] == summary["version"]
+            and row["inventory_sha256"] == summary["inventory_sha256"]
+            and type(row["model_calls"]) is int and row["model_calls"] == 1
+            and row["revision_scope"] == "matching_installed_and_post_execution_loaded_manifest"
+            and row["provider_contract_status"] == "valid"
+            and row["expected"] in labels and row["actual"] in labels
+            and row["provider_actual"] in labels
+            and row["provider_reported_label"] == row["provider_actual"]
+            for row in rows
+        )
+        and all(
+            summary[arm]["exact_coverage"] is True
+            and summary[arm]["observed"] == count
+            and summary[arm]["missing_cases"] == 0
+            and summary[arm]["duplicate_observations"] == 0
+            and summary[arm]["unknown_observations"] == 0
+            and summary[arm]["correct"] == sum(row[field] == row["expected"] for row in rows)
+            for arm, field in (("effective", "actual"), ("provider", "provider_actual"))
+        )
+        and (summary["effective"]["correct"] < count or summary["provider"]["correct"] < count)
+    )
+except (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError):
     accepted = False
 raise SystemExit(0 if accepted else 1)
 PY

@@ -876,3 +876,28 @@ def test_comparison_entrypoint_does_not_expose_exception_text(monkeypatch, capsy
     captured = capsys.readouterr()
     assert "private-sentinel" not in captured.out + captured.err
     assert json.loads(captured.err)["formalization_comparison_failure"]["error_code"] == "unclassified"
+
+def test_comparison_reports_unattempted_arms_without_credit():
+    from scripts.ci.verification_strategy_pair_live_proof import comparison_coverage
+
+    row = dict(arm="formalization", status="not_attempted", verified_generation=False,
+               verified_assessment=False, gold_matched=False, deduction_matches=None,
+               reviewed_interpretation_match=None, qualified_deduction_match=None,
+               abstention_matches=None, false_support=None, false_refutation=None)
+    report = comparison_coverage([row])["formalization"]
+    assert report["planned"] == report["not_attempted"] == 1
+    assert report["attempted"] == report["verified_assessment"] == report["deduction_scored"] == 0
+
+
+def test_comparison_entrypoint_retains_partial_diagnostic_as_failure(monkeypatch, capsys):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    async def partial(**kwargs):
+        return {"status": "diagnostic_only", "stop_reason": "assessment_deadline",
+                "planned_arms": 14, "observed_arms": 1, "not_attempted_arms": 13}
+
+    monkeypatch.setattr(proof, "run_formalization_comparison", partial)
+    assert proof.comparison_main() == 1
+    report = json.loads(capsys.readouterr().out)["formalization_comparison"]
+    assert report["stop_reason"] == "assessment_deadline"
+    assert report["not_attempted_arms"] == 13

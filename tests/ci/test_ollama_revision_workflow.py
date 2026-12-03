@@ -185,14 +185,36 @@ run_formalization_diagnostic() {
 run_mandatory_pair_with_optional_diagnostic() {""" + helper + """
 run_mandatory_pair_with_optional_diagnostic
 """
-        semantic = json.dumps({"status": "failed", "error_type": "LiveStrategyProofError",
+        terminal = json.dumps({"status": "failed", "error_type": "LiveStrategyProofError",
                                "error_code": "semantic_calibration_failed", "execution_stage": "unclassified"})
+        row = {"case_id": "fixture", "suite_version": "fixture_v1", "inventory_sha256": "a" * 64,
+               "model_calls": 1, "revision_scope": "matching_installed_and_post_execution_loaded_manifest",
+               "provider_contract_status": "valid", "expected": "supported",
+               "actual": "insufficient_evidence", "provider_actual": "insufficient_evidence",
+               "provider_reported_label": "insufficient_evidence"}
+        counts = {"exact_coverage": True, "observed": 1, "missing_cases": 0,
+                  "duplicate_observations": 0, "unknown_observations": 0, "correct": 0}
+        summary = {"case_count": 1, "version": "fixture_v1", "inventory_sha256": "a" * 64,
+                   "effective": counts, "provider": counts}
+
+        def evidence(row_data=row, summary_data=summary):
+            return "\n".join((json.dumps({"semantic_calibration": row_data}),
+                              json.dumps({"semantic_calibration_summary": summary_data}), terminal))
+
+        semantic = evidence()
         for opt_in, status, message, diagnostic_status, expected in (
             ("false", 23, semantic, 0, False),
             ("true", 23, semantic, 0, True),
             ("true", 23, semantic, 1, True),
             ("true", 23, "ExecutionDeadlineExceeded", 0, False),
             ("true", 23, "private-unknown-error", 0, False),
+            ("true", 23, terminal, 0, False),
+            ("true", 23, evidence(dict(row, revision_scope="unverified")), 0, False),
+            ("true", 23, evidence(dict(row, provider_contract_status="rejected")), 0, False),
+            ("true", 23, evidence(dict(row, model_calls=0)), 0, False),
+            ("true", 23, evidence(dict(row, provider_actual="unavailable")), 0, False),
+            ("true", 23, evidence(summary_data=dict(summary, case_count=2)), 0, False),
+            ("true", 23, evidence(summary_data=dict(summary, provider=dict(counts, correct=1))), 0, False),
             ("true", 0, "", 0, False),
         ):
             with self.subTest(opt_in=opt_in, status=status, message=message, diagnostic_status=diagnostic_status):
