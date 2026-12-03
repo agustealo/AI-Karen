@@ -47,6 +47,10 @@ from .contracts import (
 
 logger = logging.getLogger(__name__)
 
+# Bound input work before scanning/splitting, independently of closure size.
+# Matches the existing formalization input character envelope, not a model limit.
+_CATEGORICAL_MAX_INPUT_CHARS = 65536
+
 
 class BeliefEngine:
     """Assess belief claims using evidence and confidence dimensions."""
@@ -522,23 +526,37 @@ class BeliefEngine:
         - ``"is"``: ``<left> is [a|an] <right>``
         - ``"is_not"``: ``<left> is not [a|an] <right>``
 
-        Returns ``None`` if any non-empty sentence falls outside unambiguous
-        categorical form (e.g. general natural-language prose).
+        This compatibility fragment admits single ASCII symbolic identifiers,
+        not arbitrary natural-language noun phrases, numerical values or
+        nested grammatical constructions. Unsupported prose remains the
+        governed model assessor's responsibility; no semantic equivalence
+        is inferred from a multiword phrase.
+
+        Returns ``None`` if any non-empty sentence falls outside the fragment.
         """
         # A question is not an asserted premise or a candidate proposition.
         # Reject the entire input rather than erase interrogative punctuation
         # and derive a conclusion from the resulting fabricated assertion.
-        if type(text) is not str or "?" in text:
+        if (
+            type(text) is not str
+            or len(text) > _CATEGORICAL_MAX_INPUT_CHARS
+            or not text.isascii()
+            or "?" in text
+        ):
             return None
         raw = text.strip()
         if not raw:
             return None
         sentences = [
-            s.strip() for s in re.split(r"[.!;]+", raw) if s.strip()
+            s.strip()
+            for s in re.split(r"[.!;]+", raw, maxsplit=_FORMAL_MAX_PREMISES + 1)
+            if s.strip()
         ]
-        if not sentences:
+        if not sentences or len(sentences) > _FORMAL_MAX_PREMISES:
             return None
-        term = r"([A-Za-z0-9][A-Za-z0-9 _-]{0,40})"
+        # Do not let greedy multiword matches consume quantifiers, copulas,
+        # modifiers, or embedded assertions as if they were atomic symbols.
+        term = r"([A-Za-z][A-Za-z0-9_-]{0,40})"
         all_re = re.compile(
             rf"^(?:all|every)\s+{term}\s+(?:are|is)\s+(?:a\s+|an\s+)?{term}$",
             re.IGNORECASE,
@@ -555,10 +573,12 @@ class BeliefEngine:
             rf"^{term}\s+is\s+(?:a\s+|an\s+)?{term}$",
             re.IGNORECASE,
         )
-        # Disallow conditional/modal/compound prose words inside atomic terms.
+        # Reserve grammar words even when they appear alone in a symbol
+        # position. This is a bounded symbolic fragment, not a prose classifier.
         prose_stop = re.compile(
-            r"\b(?:if|then|because|therefore|since|or|and|not|unless|might|may|could|should|would|can|cannot|will)\b",
-            re.IGNORECASE,
+            r"\b(?:if|then|because|therefore|since|or|and|not|unless|might|may|could|should|would|can|cannot|will"
+            r"|is|are|all|every|no|some|any|each|either|neither|only|most|many|few|several|exactly)\b",
+            re.IGNORECASE | re.ASCII,
         )
         parsed: list[tuple[str, str, str]] = []
         for sentence in sentences:
@@ -681,6 +701,15 @@ class BeliefEngine:
         model assessor handles it.
         """
         if type(premises) is not tuple or not premises or len(premises) > _FORMAL_MAX_PREMISES:
+            return None
+        # Reject oversized aggregate inputs before invoking the parser or
+        # constructing any closure. Exact strings avoid arbitrary coercion.
+        if (
+            type(candidate) is not str
+            or len(candidate) > _CATEGORICAL_MAX_INPUT_CHARS
+            or any(type(premise) is not str for premise in premises)
+            or sum(map(len, premises)) > _CATEGORICAL_MAX_INPUT_CHARS
+        ):
             return None
         cand_clauses = self._parse_categorical_clauses(candidate)
         if not cand_clauses or len(cand_clauses) > _FORMAL_MAX_PREMISES:

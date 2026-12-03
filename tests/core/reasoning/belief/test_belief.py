@@ -806,6 +806,69 @@ class TestCategoricalEntailmentReconciliation:
             (StringLike(),), "X is B.",
         ) is None
 
+
+    @pytest.mark.parametrize("ambiguous", [
+        "Some X is B.",
+        "At least one X is B.",
+        "Most X are B.",
+        "X is B is C.",
+        "All A are B are C.",
+        "X is likely B.",
+        "X is a red car.",
+        "The switch is on.",
+        "X is 4.",
+        "X is 4 tokens.",
+        "X is every.",
+        "Some is B.",
+        "X is B. Y is likely C.",
+        "X is \u212a.",
+        "X is \u0130.",
+    ])
+    def test_ambiguous_prose_does_not_acquire_categorical_authority(self, ambiguous):
+        engine = BeliefEngine()
+        assert engine.assess_categorical_entailment((ambiguous,), "X is B.") is None
+        assert engine.assess_categorical_entailment(("X is B.",), ambiguous) is None
+
+    @pytest.mark.parametrize("premises,candidate", [
+        (("All A are B.", "X is A."), "X is B."),
+        (("Every A is a B. X is an A.",), "X is a B."),
+        (("All class_a are class-b. entity_1 is class_a.",), "entity_1 is class-b."),
+        (("all A ARE B; X IS A!",), "x is b."),
+    ])
+    def test_symbolic_fragment_preserves_existing_entailment(self, premises, candidate):
+        result = BeliefEngine().assess_categorical_entailment(premises, candidate)
+        assert result is not None and result.verdict is BeliefVerdict.ACTIVE
+
+    @pytest.mark.parametrize("kind", ["candidate", "premise", "aggregate"])
+    def test_categorical_character_limits_apply_before_parsing(self, monkeypatch, kind):
+        from ai_karen_engine.core.reasoning.belief.assessment import _CATEGORICAL_MAX_INPUT_CHARS
+
+        limit = _CATEGORICAL_MAX_INPUT_CHARS
+        large = "X is B." + " " * limit
+        premises, candidate = ("X is B.",), "X is B."
+        if kind == "candidate":
+            candidate = large
+        elif kind == "premise":
+            premises = (large,)
+        else:
+            # Each individual source is below the cap, aggregate exceeds it.
+            part = "X is B." + " " * (limit // 2)
+            premises = (part, part)
+        def forbidden_parse(*args):
+            pytest.fail("Oversized source reached categorical parser")
+        monkeypatch.setattr(BeliefEngine, "_parse_categorical_clauses", staticmethod(forbidden_parse))
+        assert BeliefEngine().assess_categorical_entailment(premises, candidate) is None
+
+    def test_categorical_character_boundary_and_bounded_split(self):
+        from ai_karen_engine.core.reasoning.belief.assessment import _CATEGORICAL_MAX_INPUT_CHARS
+
+        engine = BeliefEngine()
+        text = "X is B.".ljust(_CATEGORICAL_MAX_INPUT_CHARS)
+        result = engine.assess_categorical_entailment((text,), text)
+        assert result is not None and result.verdict is BeliefVerdict.ACTIVE
+        assert engine._parse_categorical_clauses(text + " ") is None
+        assert engine._parse_categorical_clauses("X is B. " * 129) is None
+
     def test_natural_language_prose_returns_none_for_model_assessor(self):
         engine = BeliefEngine()
         assert engine.assess_categorical_entailment(
