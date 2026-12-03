@@ -1999,7 +1999,7 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
     const target = new URL(approvedUrl!);
     await requireReviewedRevision(page, target);
     await requireLiveCanonicalBackend(page, target);
-    await signInApprovedKaren(page, approvedEmail!, approvedPassword!, { allowLocalLoopback: true });
+    await signInApprovedKaren(page, approvedEmail!, approvedPassword!, { allowLocalLoopback: localMode });
     await page.goto(new URL("/dashboard", target).toString());
 
     async function requireOwner() {
@@ -2169,6 +2169,7 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
     expect(observedRuns).toHaveLength(2);
     await requireOwner();
     await requireReviewedRevision(page, target);
+    await requireLiveCanonicalBackend(page, target);
   });
 
   // KCON-490: real signed-in consumer first turn, not a mocked intent result.

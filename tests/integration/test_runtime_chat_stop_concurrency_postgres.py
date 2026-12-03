@@ -207,9 +207,35 @@ async def test_real_postgres_exact_run_stop_and_terminal_race(monkeypatch):
             **identity(run_id="tab-third"),
             request_id="third", correlation_id="third",
         ) is None
-        assert await worker_a.request_cancel(
-            **identity(run_id=winner.transport_run_id),
-        ) == "cancelling"
+        # A save transaction holding its exact lease serializes against Stop.
+        # Observe actual PostgreSQL blocking rather than assuming a sleep proves it.
+        stop = None
+        try:
+            async with real_scope(tenant_a, user_id=user_a) as tx:
+                assert await worker_a.lock_active_lease(winner, db_session=tx)
+                holder = (await tx.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                stop = asyncio.create_task(worker_b.request_cancel(
+                    **identity(run_id=winner.transport_run_id),
+                ))
+                for _ in range(100):
+                    if await raw.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a "
+                        "WHERE $1 = ANY(pg_blocking_pids(a.pid)))", holder,
+                    ):
+                        break
+                    assert not stop.done(), "Stop bypassed the held lease"
+                    await asyncio.sleep(0.05)
+                else:
+                    pytest.fail("Stop did not block on the save transaction")
+                assert not stop.done()
+                assert await worker_a.lock_active_lease(winner, db_session=tx)
+            assert await asyncio.wait_for(stop, timeout=10) == "cancelling"
+        finally:
+            if stop is not None and not stop.done():
+                stop.cancel()
+                await asyncio.gather(stop, return_exceptions=True)
+        async with real_scope(tenant_a, user_id=user_a) as tx:
+            assert not await worker_a.lock_active_lease(winner, db_session=tx)
         assert await worker_b.admit(
             **identity(run_id="tab-while-cancelling"),
             request_id="while-cancelling", correlation_id="while-cancelling",
@@ -860,6 +886,8 @@ async def test_real_postgres_exact_run_stop_and_terminal_race(monkeypatch):
             """,
             uuid.UUID(expired.execution_id),
         )
+        async with real_scope(tenant_a, user_id=user_a) as tx:
+            assert not await worker_a.lock_active_lease(expired, db_session=tx)
         # An expired lease must be an interruption, never a terminal
         # cancellation confirmation, even before an operator asks to stop.
         assert await worker_b.read_status(**identity(run_id="run-expired")) == {
