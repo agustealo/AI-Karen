@@ -2,6 +2,11 @@ name: Ollama Settings Live E2E
 
 on:
   workflow_dispatch:
+    inputs:
+      formalization_comparison:
+        description: "Run isolated original-generation formalization diagnostic in addition to mandatory acceptance"
+        type: boolean
+        default: false
   pull_request:
     branches:
       - main
@@ -204,6 +209,7 @@ jobs:
           KAREN_SMOKE_LIVE_MODEL_TIMEOUT_SECONDS: "120"
           KAREN_SMOKE_ONLY_OLLAMA_SETTINGS: "true"
           KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF: "true"
+          KAREN_SMOKE_FORMALIZATION_COMPARISON: ${{ inputs.formalization_comparison == true && 'true' || 'false' }}
           KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF: "true"
           KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF: "true"
         run: |

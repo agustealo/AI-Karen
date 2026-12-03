@@ -37,6 +37,16 @@ LIVE_MODEL_PROVIDER="${KAREN_SMOKE_LIVE_MODEL_PROVIDER:-lmstudio-desktop}"
 LIVE_MODEL_NAME="${KAREN_SMOKE_LIVE_MODEL_NAME:-}"
 LIVE_MODEL_TIMEOUT_SECONDS="${KAREN_SMOKE_LIVE_MODEL_TIMEOUT_SECONDS:-90}"
 OLLAMA_SETTINGS_ONLY="${KAREN_SMOKE_ONLY_OLLAMA_SETTINGS:-false}"
+FORMALIZATION_COMPARISON="${KAREN_SMOKE_FORMALIZATION_COMPARISON:-false}"
+if [[ "${FORMALIZATION_COMPARISON}" != "true" && "${FORMALIZATION_COMPARISON}" != "false" ]]; then
+  echo "Invalid formalization diagnostic opt-in" >&2
+  exit 1
+fi
+if [[ "${FORMALIZATION_COMPARISON}" == "true" && ( "${OLLAMA_SETTINGS_ONLY}" != "true" ||
+      "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" != "true" ) ]]; then
+  echo "Formalization diagnostic requires mandatory Ollama acceptance" >&2
+  exit 1
+fi
 COMMS_BROWSER_PROOF="${KAREN_SMOKE_COMMS_BROWSER_PROOF:-false}"
 if [[ "${COMMS_BROWSER_PROOF}" != "true" && "${COMMS_BROWSER_PROOF}" != "false" ]]; then
   echo "Invalid disposable Communications browser proof flag" >&2
@@ -604,38 +614,10 @@ if [[ -n "${LIVE_MODEL_BASE_URL}" && ( "${LIVE_MODEL_PROVIDER}" == "ollama" || "
       exit 1
     fi
   fi
-  if [[ "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then
-    echo "[smoke] proving both independently policy-authorized response paths on installed Ollama"
-    # The proof module is streamed in from the exact checked-out CI source.
-    # It is not installed as a production API route and never samples actions
-    # during consumer chat. No raw assistant text or authenticated IDs printed.
-    docker exec -i \
-      -e KAREN_CI_DUAL_STRATEGY_PROOF=enabled \
-      -e "KAREN_CI_DUAL_USER_ID=${dual_identity[0]}" \
-      -e "KAREN_CI_DUAL_TENANT_ID=${dual_identity[1]}" \
-      -e "KAREN_CI_DUAL_MODEL=${LIVE_MODEL_NAME}" \
-      "${API_CONTAINER}" python - \
-      < scripts/ci/verification_strategy_pair_live_proof.py
-    echo "INDEPENDENT RESPONSE STRATEGY REAL-MODEL PROOF PASSED"
-  fi
-  if [[ "${KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then
-    echo "[smoke] reading back the original authenticated Ollama transcript, strategy and outcome"
-    docker exec -i \
-      -e KAREN_CI_C3C_LINEAGE_PROOF=enabled \
-      -e "KAREN_CI_C3C_USER_ID=${dual_identity[0]}" \
-      -e "KAREN_CI_C3C_TENANT_ID=${dual_identity[1]}" \
-      -e "KAREN_CI_C3C_SESSION_ID=${c3c_session}" \
-      -e "KAREN_CI_C3C_MODEL=${LIVE_MODEL_NAME}" \
-      "${API_CONTAINER}" python - \
-      < scripts/ci/verification_strategy_durable_live_proof.py
-    echo "REAL AUTHENTICATED DURABLE STRATEGY LINEAGE PROOF PASSED"
-  fi
-  if [[ "${KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then
-    echo "[smoke] proving full authorized verification, stream and nonstream durable lineage"
-    # Read current privileges from the canonical, cookie-authenticated session,
-    # not from caller hints or the first-run role assumptions.
+  validated_live_principal() {
+    local c3d_session_json
     c3d_session_json="$(curl -fsS -b "${COOKIE_JAR}" "${BASE_URL}/api/auth/validate-session")"
-    c3d_principal_json="$("${PYTHON_BIN}" - "${me_after_restart}" "${c3d_session_json}" <<'PY'
+    "${PYTHON_BIN}" - "${me_after_restart}" "${c3d_session_json}" <<'PY'
 import json
 import sys
 
@@ -688,7 +670,67 @@ try:
 except (KeyError, TypeError, ValueError, IndexError):
     deny()
 PY
-)"
+
+  }
+
+  run_formalization_diagnostic() {
+    local principal_json
+    principal_json="$(validated_live_principal)" || return 1
+    # The exact production-image checkout includes these CI modules. Compare
+    # both source digests before importing; never execute a stale helper.
+    local path expected actual
+    for path in scripts/ci/verification_strategy_pair_live_proof.py scripts/ci/verification_strategy_durable_live_proof.py; do
+      expected="$(sha256sum "$path" | cut -d ' ' -f 1)" || return 1
+      actual="$(docker exec "${API_CONTAINER}" sha256sum "/app/$path" | cut -d ' ' -f 1)" || return 1
+      [[ -n "$expected" && "$expected" == "$actual" ]] || return 1
+    done
+    echo "[smoke] observing opt-in formalization comparison (not acceptance)"
+    docker exec -i -w /app \
+      -e KAREN_CI_DUAL_STRATEGY_PROOF=enabled \
+      -e KAREN_CI_FORMALIZATION_COMPARISON=enabled \
+      -e "KAREN_CI_DUAL_USER_ID=${dual_identity[0]}" \
+      -e "KAREN_CI_DUAL_TENANT_ID=${dual_identity[1]}" \
+      -e "KAREN_CI_DUAL_MODEL=${LIVE_MODEL_NAME}" \
+      -e "KAREN_CI_C3D_VALIDATED_PRINCIPAL=${principal_json}" \
+      "${API_CONTAINER}" python -c 'from scripts.ci.verification_strategy_pair_live_proof import comparison_main; raise SystemExit(comparison_main())'
+  }
+  if [[ "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then
+    echo "[smoke] proving both independently policy-authorized response paths on installed Ollama"
+    # The proof module is streamed in from the exact checked-out CI source.
+    # It is not installed as a production API route and never samples actions
+    # during consumer chat. No raw assistant text or authenticated IDs printed.
+    docker exec -i \
+      -e KAREN_CI_DUAL_STRATEGY_PROOF=enabled \
+      -e "KAREN_CI_DUAL_USER_ID=${dual_identity[0]}" \
+      -e "KAREN_CI_DUAL_TENANT_ID=${dual_identity[1]}" \
+      -e "KAREN_CI_DUAL_MODEL=${LIVE_MODEL_NAME}" \
+      "${API_CONTAINER}" python - \
+      < scripts/ci/verification_strategy_pair_live_proof.py || {
+        baseline_status=$?
+        if [[ "${FORMALIZATION_COMPARISON}" == "true" ]]; then
+          run_formalization_diagnostic || echo "[smoke] formalization diagnostic failed; baseline failure retained" >&2
+        fi
+        exit "$baseline_status"
+      }
+    echo "INDEPENDENT RESPONSE STRATEGY REAL-MODEL PROOF PASSED"
+  fi
+  if [[ "${KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then
+    echo "[smoke] reading back the original authenticated Ollama transcript, strategy and outcome"
+    docker exec -i \
+      -e KAREN_CI_C3C_LINEAGE_PROOF=enabled \
+      -e "KAREN_CI_C3C_USER_ID=${dual_identity[0]}" \
+      -e "KAREN_CI_C3C_TENANT_ID=${dual_identity[1]}" \
+      -e "KAREN_CI_C3C_SESSION_ID=${c3c_session}" \
+      -e "KAREN_CI_C3C_MODEL=${LIVE_MODEL_NAME}" \
+      "${API_CONTAINER}" python - \
+      < scripts/ci/verification_strategy_durable_live_proof.py
+    echo "REAL AUTHENTICATED DURABLE STRATEGY LINEAGE PROOF PASSED"
+  fi
+  if [[ "${KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then
+    echo "[smoke] proving full authorized verification, stream and nonstream durable lineage"
+    # Read current privileges from the canonical, cookie-authenticated session,
+    # not from caller hints or the first-run role assumptions.
+    c3d_principal_json="$(validated_live_principal)"
     # Exact checked-out source, isolated CI-only authenticated principal.
     # No new HTTP route, shadow selector, secondary store or synthetic receipt.
     docker exec -i \
@@ -700,6 +742,9 @@ PY
       "${API_CONTAINER}" python - \
       < scripts/ci/verification_strategy_durable_live_proof.py
     echo "REAL AUTHORIZED VERIFIED DURABLE STRATEGY PROOF PASSED"
+  fi
+  if [[ "${FORMALIZATION_COMPARISON}" == "true" ]]; then
+    run_formalization_diagnostic
   fi
   if [[ "${OLLAMA_SETTINGS_ONLY}" == "true" ]]; then
     echo "PRODUCTION OLLAMA SETTINGS-TO-RUNTIME LIVE PROOF PASSED"

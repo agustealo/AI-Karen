@@ -1021,6 +1021,7 @@ def comparison_coverage(rows) -> dict[str, Any]:
 
 async def run_formalization_comparison(
     *, user_id: str, tenant_id: str, model: str, provider: str = "ollama",
+    authenticated_context: Any = None,
 ) -> dict[str, Any]:
     """Explicit isolated diagnostic; never called by ordinary chat or run_pair.
 
@@ -1040,8 +1041,14 @@ async def run_formalization_comparison(
     from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
     from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
 
-    principal = UserData(user_id=user_id, tenant_id=tenant_id, roles=["admin", "user"],
-                         is_active=True, is_verified=True)
+    # Reuse C3D's canonical session-claim validation, not bootstrap role guesses.
+    from scripts.ci.verification_strategy_durable_live_proof import _principal_from_validated_session
+
+    uuid.UUID(user_id)
+    uuid.UUID(tenant_id)
+    principal = _principal_from_validated_session(
+        tenant_id=tenant_id, user_id=user_id, observed=authenticated_context,
+    )
     runtime = get_chat_runtime()
     enforcer = runtime._composition.runtime_policy
     registry = get_provider_registry_service()
@@ -1228,6 +1235,35 @@ async def run_formalization_comparison(
         "independent_verification_proven": False, "production_qualification": False,
         "rows": rows,
     }
+
+
+def comparison_main() -> int:
+    """Explicit diagnostic entry point; never selected by acceptance main."""
+    try:
+        result = asyncio.run(run_formalization_comparison(
+            user_id=os.environ.get("KAREN_CI_DUAL_USER_ID", ""),
+            tenant_id=os.environ.get("KAREN_CI_DUAL_TENANT_ID", ""),
+            model=os.environ.get("KAREN_CI_DUAL_MODEL", ""),
+            authenticated_context=json.loads(os.environ.get("KAREN_CI_C3D_VALIDATED_PRINCIPAL", "null")),
+        ))
+    except Exception as exc:
+        # Do not leak provider responses, identity, prompts or exception text.
+        known = {
+            "isolated_ci_approval_or_identity_missing",
+            "ci_authenticated_principal_unverified",
+            "calibration_revision_unverified",
+            "independent_strategy_execution_not_equivalent",
+            "canonical_execution_plan_not_equivalent",
+            "policy_scope_or_reasoning_authorization_denied",
+        }
+        code = str(exc)
+        print(json.dumps({"formalization_comparison_failure": {
+            "status": "failed", "error_code": code if code in known else "unclassified",
+            "error_type": type(exc).__name__,
+        }}, sort_keys=True), file=sys.stderr)
+        return 1
+    print(json.dumps({"formalization_comparison": result}, sort_keys=True))
+    return 0
 
 
 def main() -> int:

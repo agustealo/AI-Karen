@@ -152,3 +152,17 @@ exit "$SMOKE_STATUS"
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(executed)
         self.assertEqual(reports, {})
+
+    def test_formalization_comparison_is_explicit_and_cannot_replace_baseline(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")
+        self.assertIn("formalization_comparison:\n", workflow)
+        self.assertIn("type: boolean\n        default: false", workflow)
+        self.assertIn("KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF: \"true\"", workflow)
+        self.assertIn("inputs.formalization_comparison == true", workflow)
+        self.assertIn("Formalization diagnostic requires mandatory Ollama acceptance", smoke)
+        self.assertIn("baseline_status=$?", smoke)
+        self.assertIn('exit "$baseline_status"', smoke)
+        self.assertIn("comparison_main; raise SystemExit(comparison_main())", smoke)
+        self.assertIn('principal_json="$(validated_live_principal)" || return 1', smoke)
+        self.assertEqual(smoke.count("/api/auth/validate-session\")"), 1)

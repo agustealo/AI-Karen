@@ -846,3 +846,33 @@ def test_comparison_coverage_counts_failed_assessment_and_unmatched_generation()
     assert counts["gold_matched_assessment"] == 1
     assert counts["deduction_correct"] == 1
     assert counts["qualified_deduction_matches"] == 0
+
+@pytest.mark.asyncio
+async def test_comparison_rejects_unvalidated_principal_before_runtime(monkeypatch):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+    from scripts.ci.verification_strategy_durable_live_proof import DurableLineageProofError
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_FORMALIZATION_COMPARISON", "enabled")
+    def forbidden():
+        raise AssertionError("runtime must not be reached before principal validation")
+    monkeypatch.setattr(proof, "get_chat_runtime", forbidden)
+    with pytest.raises(DurableLineageProofError, match="ci_authenticated_principal_unverified"):
+        await proof.run_formalization_comparison(
+            user_id="11111111-1111-4111-8111-111111111111",
+            tenant_id="22222222-2222-4222-8222-222222222222",
+            model="fixture", authenticated_context=None,
+        )
+
+
+def test_comparison_entrypoint_does_not_expose_exception_text(monkeypatch, capsys):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    async def fail(**kwargs):
+        raise RuntimeError("private-sentinel")
+
+    monkeypatch.setattr(proof, "run_formalization_comparison", fail)
+    assert proof.comparison_main() == 1
+    captured = capsys.readouterr()
+    assert "private-sentinel" not in captured.out + captured.err
+    assert json.loads(captured.err)["formalization_comparison_failure"]["error_code"] == "unclassified"
