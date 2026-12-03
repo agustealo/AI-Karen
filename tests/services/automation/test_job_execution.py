@@ -34,8 +34,11 @@ class Repository:
         return {"id": job_id}
 
     async def mark_job_running(self, job_id, tenant_id, *, created_by, claim_token,
-                               lease_seconds, authorize_claim, idempotency_key):
+                               lease_seconds, authorize_claim, idempotency_key, authorize_source=None):
         await authorize_claim(self)
+        if authorize_source is not None:
+            await authorize_source(self)
+            await authorize_source(self)
         if idempotency_key in self.consumed:
             raise execution.TaskExecutionRequestConflict(
                 execution_id=self.consumed[idempotency_key],

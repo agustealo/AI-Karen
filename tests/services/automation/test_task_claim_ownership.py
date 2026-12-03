@@ -52,9 +52,12 @@ class ClaimRepository:
 
     async def mark_task_running(
         self, task_id, tenant_id, *, claim_token, lease_seconds, created_by,
-        authorize_claim, idempotency_key=None,
+        authorize_claim, idempotency_key=None, authorize_source=None,
     ):
         await authorize_claim(self)
+        if authorize_source is not None:
+            await authorize_source(self)
+            await authorize_source(self)
         if await self.get_task(task_id, tenant_id) is None or self.running:
             return None
         self.owner = claim_token

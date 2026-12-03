@@ -47,9 +47,12 @@ class FakeRepository:
 
     async def mark_task_running(
         self, task_id, tenant_id, *, claim_token, lease_seconds, created_by,
-        authorize_claim, idempotency_key=None,
+        authorize_claim, idempotency_key=None, authorize_source=None,
     ):
         await authorize_claim(self)
+        if authorize_source is not None:
+            await authorize_source(self)
+            await authorize_source(self)
         self.claims.append((task_id, tenant_id, claim_token, lease_seconds))
         self.request_keys.append(idempotency_key)
         if task_id == "missing":
@@ -378,3 +381,35 @@ async def test_scheduled_request_reaches_shared_receipt_authority(monkeypatch, f
             source_claim=execution.ScheduledSourceClaim("queue", "persisted-item", str(uuid4())),
         )
     assert repo.request_keys == [key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_source", ["expired", "wrong_owner", "wrong_target", "wrong_occurrence"])
+async def test_scheduled_source_rejection_never_reaches_runtime(monkeypatch, fresh_execution_principal, bad_source):
+    from ai_karen_engine.persistence.repositories.postgres_queue_client import PostgresQueueClient
+    repo = FakeRepository()
+    user = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+    key = execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="fixture")
+
+    async def lock(session, *, item_id, claim_token, tenant_id):
+        assert session is repo
+        if bad_source == "expired":
+            return None
+        return {"tenant_id": tenant_id,
+                "created_by": "other" if bad_source == "wrong_owner" else "user-a",
+                "job_type": "Task",
+                "target_id": "other" if bad_source == "wrong_target" else "task-a"}
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Invalid scheduler source reached runtime")
+
+    monkeypatch.setattr(PostgresQueueClient, "lock_automation_dispatch_claim", staticmethod(lock))
+    monkeypatch.setattr(execution, "execute_task_definition", forbidden)
+    if bad_source == "wrong_occurrence":
+        key = execution.legacy_queue_occurrence_key(tenant_id="tenant-a", owner_id="user-a", item_id="other")
+    with pytest.raises(execution.ScheduledSourceClaimLost):
+        await execution._execute_scheduled_saved_task(
+            "task-a", user=user, repository=repo, occurrence_key=key,
+            source_claim=execution.ScheduledSourceClaim("queue", "fixture", str(uuid4())),
+        )
+    assert repo.claims == [] and repo.request_keys == [] and repo.completed == []

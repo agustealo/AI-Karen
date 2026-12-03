@@ -677,6 +677,8 @@ async def test_sql_atomic_claim_recovery_and_old_owner_fencing():
                 target, str(tenant), claim_token=token, lease_seconds=60,
                 created_by=str(user), authorize_claim=_fixture_authorize_claim,
                 idempotency_key=request_key,
+                # This earlier receipt proof deliberately isolates target CAS.
+                authorize_source=_fixture_authorize_claim if request_key.version == 5 else None,
             )
 
         tokens = [str(uuid.uuid4()), str(uuid.uuid4())]
@@ -931,6 +933,35 @@ async def test_live_postgres_cron_lease_expiry_reclaims_and_fences_old_worker():
                 source_id=row["id"], due_at=row["next_run_at"],
             )
         assert occurrence(first[0]) == occurrence(second[0])
+
+        # Source lock uses the target's own authenticated transaction, not a
+        # scheduler-global scope. A stale token and another tenant cannot bind.
+        from ai_karen_engine.services.automation.execution import (
+            ScheduledSourceClaim, ScheduledSourceClaimLost, scheduled_source_authorizer,
+        )
+        from ai_karen_engine.auth.models import UserData
+
+        principal = UserData(user_id=str(creator_id), tenant_id=str(tenant_id), roles=["user"])
+        def guard(token, *, target="owned-task", key=None):
+            return scheduled_source_authorizer(
+                ScheduledSourceClaim("cron", cron_id, token), user=principal,
+                job_type="Task", target_id=target, occurrence_key=key or occurrence(second[0]),
+            )
+
+        async with async_transaction_scope(str(tenant_id), user_id=str(creator_id)) as session:
+            with pytest.raises(ScheduledSourceClaimLost):
+                await guard(old_token)(session)
+            with pytest.raises(ScheduledSourceClaimLost):
+                await guard(new_token, target="other-task")(session)
+            with pytest.raises(ScheduledSourceClaimLost):
+                await guard(new_token, key=uuid.uuid5(uuid.NAMESPACE_URL, "other-due"))(session)
+            await guard(new_token)(session)
+            await guard(new_token)(session)
+        await connection.execute("UPDATE public.automation_cron_jobs SET enabled=false WHERE cron_id=$1", cron_id)
+        async with async_transaction_scope(str(tenant_id), user_id=str(creator_id)) as session:
+            with pytest.raises(ScheduledSourceClaimLost):
+                await guard(new_token)(session)
+        await connection.execute("UPDATE public.automation_cron_jobs SET enabled=true WHERE cron_id=$1", cron_id)
 
         assert await repo.renew_cron_claim(cron_id, old_token) is False
         next_due = datetime.now(timezone.utc) + timedelta(days=1)

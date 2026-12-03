@@ -206,21 +206,16 @@ class JobService:
             job_id, user=user, request_id=request_id, correlation_id=request_id,
         ) if require_session else None
         authorize = owned_execution_authorizer(user, context=context)
-        authorize_claim = authorize
-        if not require_session:
-            authorize_source = scheduled_source_authorizer(
-                source_claim, user=user, job_type="Job", target_id=job_id,
-                occurrence_key=idempotency_key,
-            )
-
-            async def authorize_claim(session):
-                await authorize(session)
-                await authorize_source(session)
+        authorize_source = None if require_session else scheduled_source_authorizer(
+            source_claim, user=user, job_type="Job", target_id=job_id,
+            occurrence_key=idempotency_key,
+        )
 
         job = await self._repository.mark_job_running(
             job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
-            lease_seconds=lease_seconds, authorize_claim=authorize_claim,
+            lease_seconds=lease_seconds, authorize_claim=authorize,
             idempotency_key=idempotency_key,
+            **({"authorize_source": authorize_source} if authorize_source is not None else {}),
         )
         if job is None:
             raise JobBusyError("Job has an active or unreconciled execution claim")

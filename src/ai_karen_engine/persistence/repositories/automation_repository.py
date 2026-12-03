@@ -481,6 +481,7 @@ class SqlAutomationRepository:
         created_by: str,
         authorize_claim: Callable[[AsyncSession], Awaitable[None]],
         idempotency_key: Optional[uuid.UUID] = None,
+        authorize_source: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Atomically authorize and acquire the task; refuse an existing owner.
 
@@ -501,10 +502,14 @@ class SqlAutomationRepository:
             not isinstance(idempotency_key, uuid.UUID) or idempotency_key.version not in (4, 5)
         ):
             raise ValueError("A UUIDv4 or UUIDv5 execution request key is required")
+        if idempotency_key is not None and idempotency_key.version == 5 and not callable(authorize_source):
+            raise PermissionError("scheduled_source_authorization_required")
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
             # Lock fresh account authority before the task row and hold it
             # through the execution-start receipt and transaction commit.
             await authorize_claim(session)
+            if authorize_source is not None:
+                await authorize_source(session)
             if idempotency_key is not None:
                 await self._reject_consumed_execution_request(
                     session, tenant_id=tenant_id, created_by=created_by,
@@ -556,6 +561,10 @@ class SqlAutomationRepository:
                         idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
                     )
                 return None
+            # A target-row lock may have delayed the CAS past the source lease.
+            # Revalidate the already locked source before consuming the request.
+            if authorize_source is not None:
+                await authorize_source(session)
             if idempotency_key is not None:
                 await self._consume_execution_request(
                     session, tenant_id=tenant_id, created_by=created_by,
@@ -955,6 +964,7 @@ class SqlAutomationRepository:
         claim_token: str, lease_seconds: int,
         authorize_claim: Callable[[AsyncSession], Awaitable[None]],
         idempotency_key: uuid.UUID,
+        authorize_source: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Acquire an exclusive, freshly authorized job claim and consume its request.
 
@@ -967,9 +977,13 @@ class SqlAutomationRepository:
             raise PermissionError("job_claim_authorization_required")
         if not isinstance(idempotency_key, uuid.UUID) or idempotency_key.version not in (4, 5):
             raise ValueError("A UUIDv4 or UUIDv5 execution request key is required")
+        if idempotency_key.version == 5 and not callable(authorize_source):
+            raise PermissionError("scheduled_source_authorization_required")
         token = str(uuid.UUID(claim_token))
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
             await authorize_claim(session)
+            if authorize_source is not None:
+                await authorize_source(session)
             await self._reject_consumed_execution_request(
                 session, tenant_id=tenant_id, created_by=created_by,
                 idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
@@ -997,6 +1011,8 @@ class SqlAutomationRepository:
                     idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
                 )
                 return None
+            if authorize_source is not None:
+                await authorize_source(session)
             await self._consume_execution_request(
                 session, tenant_id=tenant_id, created_by=created_by,
                 idempotency_key=idempotency_key, target_type="Job", target_id=job_id,

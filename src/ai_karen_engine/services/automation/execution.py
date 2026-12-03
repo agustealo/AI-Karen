@@ -472,7 +472,7 @@ def legacy_queue_occurrence_key(
 
 
 def scheduled_source_authorizer(
-    source_claim: ScheduledSourceClaim, *, user: UserData, job_type: str,
+    source_claim: Optional[ScheduledSourceClaim], *, user: UserData, job_type: str,
     target_id: str, occurrence_key: uuid.UUID,
 ) -> Callable[[AsyncSession], Awaitable[None]]:
     """Validate and lock persisted source in the target's own transaction.
@@ -597,18 +597,11 @@ async def _execute_saved_task(
         correlation_id=resolved_correlation_id,
     ) if require_session else None
 
-    authorize_account = owned_execution_authorizer(user, context=context)
-    if require_session:
-        authorize_claim = authorize_account
-    else:
-        authorize_source = scheduled_source_authorizer(
-            source_claim, user=user, job_type="Task", target_id=task_id,
-            occurrence_key=idempotency_key,
-        )
-
-        async def authorize_claim(session: AsyncSession) -> None:
-            await authorize_account(session)
-            await authorize_source(session)
+    authorize_claim = owned_execution_authorizer(user, context=context)
+    authorize_source = None if require_session else scheduled_source_authorizer(
+        source_claim, user=user, job_type="Task", target_id=task_id,
+        occurrence_key=idempotency_key,
+    )
 
     claim_token = str(uuid.uuid4())
     task = await repo.mark_task_running(
@@ -616,6 +609,7 @@ async def _execute_saved_task(
         claim_token=claim_token, lease_seconds=lease_seconds,
         created_by=user_id, authorize_claim=authorize_claim,
         idempotency_key=idempotency_key,
+        **({"authorize_source": authorize_source} if authorize_source is not None else {}),
     )
     if task is None:
         if await repo.get_task(task_id, tenant_id, created_by=user_id) is None:
