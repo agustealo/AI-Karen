@@ -69,7 +69,7 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
         self.assertNotIn("private", result.stderr)
 
     def run_capture(self, before, after, *, smoke_status=0,
-                    after_identity=None, before_identity=None):
+                    after_identity=None, before_identity=None, diagnostic_status=0):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "src").symlink_to(ROOT / "src", target_is_directory=True)
@@ -92,6 +92,15 @@ else
   cat before.json
 fi
 """,
+                "scripts/ci/ollama_live_cancellation_probe.py": """import os, sys
+assert os.environ["KAREN_CI_OLLAMA_LATENCY_PROOF"] == "enabled"
+assert "--diagnose-latency" in sys.argv
+assert sys.argv[sys.argv.index("--timeout-seconds") + 1] == "30"
+assert sys.argv[sys.argv.index("--model") + 1] == os.environ["OLLAMA_CI_MODEL"]
+assert sys.argv[sys.argv.index("--expected-manifest") + 1] == "c" * 64
+print("native-diagnostic-executed")
+sys.exit(int(os.environ["DIAGNOSTIC_STATUS"]))
+""",
                 "scripts/ci/production-first-boot-smoke.sh": """#!/bin/bash
 touch smoke-executed
 exit "$SMOKE_STATUS"
@@ -105,7 +114,7 @@ exit "$SMOKE_STATUS"
                        OLLAMA_CI_MODEL=MODEL, GITHUB_SHA="d" * 40,
                        BEFORE_IDENTITY=before_identity or f"{CONTAINER} {IMAGE}",
                        AFTER_IDENTITY=after_identity or f"{CONTAINER} {IMAGE}",
-                       SMOKE_STATUS=str(smoke_status))
+                       SMOKE_STATUS=str(smoke_status), DIAGNOSTIC_STATUS=str(diagnostic_status))
             result = subprocess.run(["bash", "-c", workflow_shell()], cwd=root,
                                     env=env, text=True, capture_output=True, timeout=15)
             reports = {}
@@ -129,11 +138,22 @@ exit "$SMOKE_STATUS"
         }
         self.assertEqual(reports, {"before": expected, "after": expected})
         self.assertNotIn("private-sentinel", result.stdout + result.stderr)
+        self.assertNotIn("native-diagnostic-executed", result.stdout)
 
     def test_smoke_failure_is_preserved_with_both_reports(self):
         result, reports, executed = self.run_capture(inventory(), inventory(), smoke_status=23)
         self.assertEqual(result.returncode, 23, result.stderr)
         self.assertTrue(executed)
+        self.assertEqual(set(reports), {"before", "after"})
+        self.assertIn("native-diagnostic-executed", result.stdout)
+
+    def test_diagnostic_failure_cannot_replace_original_smoke_failure(self):
+        result, reports, executed = self.run_capture(
+            inventory(), inventory(), smoke_status=23, diagnostic_status=9,
+        )
+        self.assertTrue(executed)
+        self.assertEqual(result.returncode, 23)
+        self.assertIn("native-diagnostic-executed", result.stdout)
         self.assertEqual(set(reports), {"before", "after"})
 
     def test_detects_manifest_image_and_container_changes(self):

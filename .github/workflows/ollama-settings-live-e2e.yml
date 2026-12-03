@@ -259,6 +259,17 @@ jobs:
           after = json.loads(Path("build/ollama-revision-after.json").read_text())
           assert before == after, "Ollama image or native model revision changed across smoke execution"
           PY
+          # Run only after the original smoke and revision checks. This is
+          # a separate native diagnostic on the disposable CI daemon.
+          if [[ "$smoke_status" -ne 0 ]]; then
+            expected_manifest="$(python -c 'import json; from pathlib import Path; print(json.loads(Path("build/ollama-revision-after.json").read_text())["manifest_sha256"])')" && \
+            KAREN_CI_OLLAMA_LATENCY_PROOF=enabled PYTHONPATH=src \
+              python scripts/ci/ollama_live_cancellation_probe.py \
+                --diagnose-latency --base-url http://127.0.0.1:11434/v1 \
+                --model "$OLLAMA_CI_MODEL" --timeout-seconds 30 \
+                --expected-manifest "$expected_manifest" \
+                --report build/ollama-native-latency.json || echo "Native latency diagnostic unavailable"
+          fi
           exit "$smoke_status"
 
       - name: Preserve sanitized model revision observations
@@ -266,6 +277,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ollama-live-revision-observations
-          path: build/ollama-revision-*.json
+          path: |
+            build/ollama-revision-*.json
+            build/ollama-native-latency.json
           if-no-files-found: warn
           retention-days: 14
