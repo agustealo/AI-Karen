@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import deque
 from datetime import datetime, timezone
 
 from .contracts import (
@@ -27,6 +28,10 @@ from .contracts import (
     EvidenceRelation,
     EvidenceStrength,
     EvidenceType,
+    FormalLiteral,
+    FormalEntailmentInput,
+    FormalDerivationKind,
+    FormalDerivation,
     UncertaintySource,
     make_contradiction_id,
 )
@@ -249,6 +254,88 @@ class BeliefEngine:
         if claim.temporal.is_expired():
             return BeliefVerdict.STALE_EVIDENCE
         return BeliefVerdict.ACTIVE
+
+    def assess_formal_entailment(self, binding: FormalEntailmentInput) -> FormalDerivation:
+        """Decide a literal in the bounded, explicitly supplied 2-CNF fragment.
+
+        An implication A -> B supplies edges A -> B and not B -> not A.
+        A fact A supplies not A -> A. Inconsistent assumptions abstain.
+        The result is conditional on these exact formal inputs, not on any
+        asserted correspondence to natural language or the external world.
+        """
+        if type(binding) is not FormalEntailmentInput:
+            raise ValueError("invalid_formal_entailment_input")
+
+        graph: dict[FormalLiteral, list[tuple[FormalLiteral, int]]] = {}
+        symbols = {binding.candidate.symbol}
+
+        def edge(left: FormalLiteral, right: FormalLiteral, ordinal: int) -> None:
+            graph.setdefault(left, []).append((right, ordinal))
+            symbols.update((left.symbol, right.symbol))
+
+        for ordinal, premise in enumerate(binding.premises):
+            if type(premise) is FormalLiteral:
+                edge(premise.negated(), premise, ordinal)
+            else:
+                edge(premise.antecedent, premise.consequent, ordinal)
+                edge(premise.consequent.negated(), premise.antecedent.negated(), ordinal)
+
+        def path(start: FormalLiteral, end: FormalLiteral) -> tuple[int, ...] | None:
+            # Iterative traversal; bounded by the validated premise inventory.
+            seen = {start}
+            pending = deque([start])
+            parents: dict[FormalLiteral, tuple[FormalLiteral, int]] = {}
+            while pending:
+                current = pending.popleft()
+                for target, ordinal in graph.get(current, ()):
+                    if target in seen:
+                        continue
+                    seen.add(target)
+                    parents[target] = (current, ordinal)
+                    if target == end:
+                        refs: list[int] = []
+                        while target != start:
+                            target, used = parents[target]
+                            refs.append(used)
+                        return tuple(sorted(set(refs)))
+                    pending.append(target)
+            return None
+
+        digest = binding.input_sha256
+
+        # A 2-CNF conjunction is unsatisfiable exactly when a literal and
+        # its negation are mutually reachable. Test the entire assumption
+        # set, including contradictions unrelated to the query.
+        for symbol in sorted(symbols):
+            positive = FormalLiteral(symbol)
+            negative = positive.negated()
+            forward = path(positive, negative)
+            if forward is not None:
+                backward = path(negative, positive)
+                if backward is not None:
+                    return FormalDerivation(
+                        digest, FormalDerivationKind.INCONSISTENT,
+                        tuple(sorted(set(forward + backward))),
+                    )
+
+        query = binding.candidate
+        support = path(query.negated(), query)
+        if support is not None:
+            return FormalDerivation(digest, FormalDerivationKind.ENTAILED, support)
+        refutation = path(query, query.negated())
+        if refutation is not None:
+            return FormalDerivation(digest, FormalDerivationKind.REFUTED, refutation)
+        return FormalDerivation(digest, FormalDerivationKind.UNDETERMINED, ())
+
+    def verifies_formal_derivation(
+        self, binding: FormalEntailmentInput, derivation: FormalDerivation,
+    ) -> bool:
+        """Compare the canonical derivation; do not trust caller-built receipts."""
+        return (
+            type(binding) is FormalEntailmentInput
+            and type(derivation) is FormalDerivation
+            and self.assess_formal_entailment(binding) == derivation
+        )
 
     @staticmethod
     def _parse_categorical_clauses(

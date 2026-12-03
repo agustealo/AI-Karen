@@ -22,6 +22,11 @@ from ai_karen_engine.core.reasoning.belief.contracts import (
     EvidenceRelation,
     EvidenceStrength,
     EvidenceType,
+    FormalLiteral,
+    FormalImplication,
+    FormalEntailmentInput,
+    FormalDerivationKind,
+    FormalDerivation,
     RevisionAction,
     make_claim_id,
     make_evidence_id,
@@ -677,3 +682,114 @@ __all__ = [
     "TestConfidenceMetrics",
     "TestCategoricalEntailmentReconciliation",
 ]
+
+class TestExplicitFormalEntailment:
+    @pytest.mark.parametrize(
+        "premises,candidate,kind,refs",
+        [
+            ((FormalLiteral("P"), FormalImplication(FormalLiteral("P"), FormalLiteral("Q"))),
+             FormalLiteral("Q"), FormalDerivationKind.ENTAILED, (0, 1)),
+            ((FormalLiteral("Q"), FormalImplication(FormalLiteral("P"), FormalLiteral("Q"))),
+             FormalLiteral("P"), FormalDerivationKind.UNDETERMINED, ()),
+            ((FormalLiteral("Q", False), FormalImplication(FormalLiteral("P"), FormalLiteral("Q"))),
+             FormalLiteral("P"), FormalDerivationKind.REFUTED, (0, 1)),
+            ((FormalImplication(FormalLiteral("P"), FormalLiteral("P", False)),),
+             FormalLiteral("P", False), FormalDerivationKind.ENTAILED, (0,)),
+            ((FormalImplication(FormalLiteral("P"), FormalLiteral("P", False)),
+              FormalImplication(FormalLiteral("P", False), FormalLiteral("P"))),
+             FormalLiteral("Q"), FormalDerivationKind.INCONSISTENT, (0, 1)),
+            ((FormalLiteral("P"), FormalLiteral("P", False), FormalLiteral("Q")),
+             FormalLiteral("Q"), FormalDerivationKind.INCONSISTENT, (0, 1)),
+            ((), FormalLiteral("P"), FormalDerivationKind.UNDETERMINED, ()),
+            ((FormalLiteral("P"),), FormalLiteral("p"), FormalDerivationKind.UNDETERMINED, ()),
+        ],
+    )
+    def test_canonical_derivation(self, premises, candidate, kind, refs):
+        binding = FormalEntailmentInput(premises, candidate)
+        engine = BeliefEngine()
+        result = engine.assess_formal_entailment(binding)
+        assert result.kind is kind
+        assert result.premise_ordinals == refs
+        assert result.input_sha256 == binding.input_sha256
+        assert engine.verifies_formal_derivation(binding, result)
+        assert result.verdict is {
+            FormalDerivationKind.ENTAILED: BeliefVerdict.ACTIVE,
+            FormalDerivationKind.REFUTED: BeliefVerdict.CONFLICTING,
+            FormalDerivationKind.INCONSISTENT: BeliefVerdict.INSUFFICIENT_EVIDENCE,
+            FormalDerivationKind.UNDETERMINED: BeliefVerdict.INSUFFICIENT_EVIDENCE,
+        }[kind]
+
+    def test_binding_and_replay_reject_forged_results(self):
+        p, q = FormalLiteral("P"), FormalLiteral("Q")
+        binding = FormalEntailmentInput((p, FormalImplication(p, q)), q)
+        engine = BeliefEngine()
+        result = engine.assess_formal_entailment(binding)
+        changed = FormalEntailmentInput(tuple(reversed(binding.premises)), q)
+        assert changed.input_sha256 != binding.input_sha256
+        assert not engine.verifies_formal_derivation(changed, result)
+        assert not engine.verifies_formal_derivation(
+            binding, FormalDerivation(binding.input_sha256, FormalDerivationKind.ENTAILED, (0,)),
+        )
+        assert not engine.verifies_formal_derivation(
+            binding, FormalDerivation(binding.input_sha256, FormalDerivationKind.REFUTED, (0, 1)),
+        )
+        assert not engine.verifies_formal_derivation(binding, {"kind": "entailed"})
+
+    @pytest.mark.parametrize("symbol,positive", [("", True), ("P Q", True), ("é", True),
+                                                 ("X" * 65, True), ("P", 1), ("P", None)])
+    def test_reject_invalid_literals(self, symbol, positive):
+        with pytest.raises(ValueError):
+            FormalLiteral(symbol, positive)
+
+    def test_reject_untyped_and_oversized_formal_inputs(self):
+        p = FormalLiteral("P")
+        for premises in ([p], ("P",), (p,) * 129):
+            with pytest.raises(ValueError):
+                FormalEntailmentInput(premises, p)
+        with pytest.raises(ValueError):
+            FormalImplication(p, "Q")
+        with pytest.raises(ValueError):
+            FormalEntailmentInput((p,), "P")
+        with pytest.raises(ValueError):
+            BeliefEngine().assess_formal_entailment({"premises": [p], "candidate": p})
+        for refs in ((True,), (0, 0), (1, 0), (128,), ()):
+            with pytest.raises(ValueError):
+                FormalDerivation("a" * 64, FormalDerivationKind.ENTAILED, refs)
+
+    def test_small_fragment_exhaustive_truth_table_and_witness_soundness(self):
+        # Independent Boolean truth-table oracle; no model or calibration cases.
+        from itertools import combinations, product
+
+        literals = tuple(FormalLiteral(s, sign) for s, sign in product(("P", "Q"), (False, True)))
+        inventory = (*literals, *(FormalImplication(a, b) for a, b in product(literals, repeat=2)))
+        assignments = tuple(dict(zip(("P", "Q"), values)) for values in product((False, True), repeat=2))
+
+        def literal_true(literal, assignment):
+            return assignment[literal.symbol] == literal.positive
+
+        def holds(premise, assignment):
+            if type(premise) is FormalLiteral:
+                return literal_true(premise, assignment)
+            return not literal_true(premise.antecedent, assignment) or literal_true(premise.consequent, assignment)
+
+        def expected(premises, candidate):
+            models = [a for a in assignments if all(holds(p, a) for p in premises)]
+            if not models:
+                return FormalDerivationKind.INCONSISTENT
+            truth = {literal_true(candidate, a) for a in models}
+            if truth == {True}:
+                return FormalDerivationKind.ENTAILED
+            if truth == {False}:
+                return FormalDerivationKind.REFUTED
+            return FormalDerivationKind.UNDETERMINED
+
+        engine = BeliefEngine()
+        for size in range(3):
+            for premises in combinations(inventory, size):
+                for candidate in literals:
+                    result = engine.assess_formal_entailment(FormalEntailmentInput(premises, candidate))
+                    assert result.kind is expected(premises, candidate)
+                    if result.premise_ordinals:
+                        witness = tuple(premises[i] for i in result.premise_ordinals)
+                        assert expected(witness, candidate) is result.kind
+
