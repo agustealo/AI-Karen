@@ -739,6 +739,8 @@ def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
     "wrong_topology", "wrong_modes", "spent_budget", "abstained",
     "invalid_context", "invalid_metadata", "invalid_provider", "invalid_response_source",
     "foreign_task", "candidate_fallback", "candidate_truncated",
+    "uncaptured_candidate", "equal_copy", "changed_source", "changed_candidate",
+    "copied_request", "retry_after_failed_transport",
 ])
 async def test_formalization_uses_existing_governed_transport_without_delivery_authority(
     outcome, monkeypatch, assessment_transport_result,
@@ -758,7 +760,48 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         response_source="model", attempts=[], skipped=[], latency_ms=3.0,
         metadata={"fallback_level": 0},
     )
-    assert await meter.consume_model_call()
+    if outcome == "uncaptured_candidate":
+        assert await meter.consume_model_call()
+    else:
+        # Exercise the real ChatRuntime capture site. Initial gateway result
+        # is controlled, not independent wire/provider evidence.
+        request.metadata = {}
+        request.temperature = 0.0
+        monkeypatch.setattr(
+            "ai_karen_engine.core.runtime.chat_runtime.local_only_mode_enabled",
+            lambda: False,
+        )
+        runtime._assemble_prompt_with_telemetry = AsyncMock(
+            return_value=(list(request.messages), {}),
+        )
+        runtime._emitter = SimpleNamespace(emit=lambda *args, **kwargs: None)
+
+        async def generate_original(task):
+            assert task.task_id == candidate.task_id
+            assert task.request_id == request.context.request_id
+            assert meter.model_calls == 1
+            return candidate
+
+        runtime._composition.expression_gateway.generate = AsyncMock(side_effect=generate_original)
+        captured = []
+        original_text, _ = await ChatRuntime._run_simple(
+            runtime, request, decision, plan, meter,
+            reasoning_preflight={"verification_incomplete": True},
+            candidate_sink=captured.append,
+        )
+        assert original_text == candidate.text
+        assert len(captured) == 1 and captured[0] is candidate
+        runtime._composition.expression_gateway.generate.assert_awaited_once()
+    if outcome == "equal_copy":
+        from dataclasses import replace
+        candidate = replace(candidate)
+    elif outcome == "changed_source":
+        request.messages = [{"role": "user", "content": "Changed premise."}]
+    elif outcome == "changed_candidate":
+        candidate.text = "Changed generation."
+    elif outcome == "copied_request":
+        from copy import copy
+        request = copy(request)
     latest = request.messages[-1]["content"]
     binding = PremiseAssessmentInput(
         "Changed answer." if outcome == "foreign_candidate" else candidate.text,
@@ -808,7 +851,10 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         }
         raw = json.dumps(payload)
         assert ResponseValidator.parse_premise_assessment(raw, binding) is None
-        return await assessment_transport_result(monkeypatch, task, candidate, outcome, raw)
+        return await assessment_transport_result(
+            monkeypatch, task, candidate,
+            "uncharged" if outcome == "retry_after_failed_transport" else outcome, raw,
+        )
 
     runtime._composition.expression_gateway.generate = AsyncMock(side_effect=generate)
     result = await runtime._propose_premise_formalization(
@@ -831,9 +877,16 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         "foreign_source", "foreign_candidate", "wrong_topology", "wrong_modes",
         "spent_budget", "invalid_context", "invalid_metadata", "invalid_provider",
         "invalid_response_source", "foreign_task", "candidate_fallback", "candidate_truncated",
+        "uncaptured_candidate", "equal_copy", "changed_source", "changed_candidate",
+        "copied_request",
     }:
         runtime._composition.expression_gateway.generate.assert_not_awaited()
     else:
         runtime._composition.expression_gateway.generate.assert_awaited_once()
+    if outcome == "retry_after_failed_transport":
+        assert meter.model_calls == 1
+        assert await runtime._propose_premise_formalization(
+            request, decision, plan, meter, candidate, binding,
+        ) is None
+        runtime._composition.expression_gateway.generate.assert_awaited_once()
     runtime._assess_premise_candidate.assert_not_awaited()
-

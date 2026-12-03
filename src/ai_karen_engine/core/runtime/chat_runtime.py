@@ -202,6 +202,76 @@ def _resolve_premise_judgment(
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _CapturedFormalizationCandidate:
+    """Request-local observation of the actual gateway return, not wire proof.
+
+    Only the existing _run_simple capture site records this object. It is
+    never serialized, projected as a receipt, or a policy grant.
+    """
+
+    request: ChatExecutionRequest
+    context: ChatExecutionContext
+    decision: ExecutionDecision
+    plan: AuthorizedExecutionPlan
+    meter: ExecutionBudgetMeter
+    result: ExpressionResult
+    input_sha256: str
+    snapshot: tuple[Any, ...]
+    model_calls: int
+
+    @staticmethod
+    def candidate_snapshot(candidate: ExpressionResult) -> tuple[Any, ...] | None:
+        from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
+
+        if not (
+            type(candidate) is ExpressionResult
+            and type(candidate.task_id) is str
+            and type(candidate.text) is str and candidate.text.strip()
+            and type(candidate.provider) is str and bool(candidate.provider)
+            and type(candidate.model) is str and bool(candidate.model)
+            and type(candidate.response_source) is str
+            and candidate.response_source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+            and candidate.degraded is False
+            and type(candidate.metadata) is dict
+            and type(candidate.metadata.get("fallback_level")) is int
+            and candidate.metadata["fallback_level"] == 0
+            and (
+                candidate.metadata.get("output_truncated") is None
+                or candidate.metadata.get("output_truncated") is False
+            )
+        ):
+            return None
+        return (
+            candidate.task_id, candidate.text, candidate.provider, candidate.model,
+            candidate.response_source, candidate.degraded,
+            candidate.metadata["fallback_level"], candidate.metadata.get("output_truncated"),
+        )
+
+    def matches(self, request, decision, plan, meter, candidate, binding) -> bool:
+        if not (
+            request is self.request and request.context is self.context
+            and decision is self.decision and plan is self.plan and meter is self.meter
+            and candidate is self.result
+            and self.candidate_snapshot(candidate) == self.snapshot
+            and self.context.original_runtime_model_plan(meter) is plan
+            and self.context.is_runtime_model_plan_authorized(plan, meter)
+        ):
+            return False
+        latest = next(
+            (msg.get("content") for msg in reversed(request.messages)
+             if msg.get("role") == "user"), None,
+        )
+        try:
+            return (
+                binding.premises == (latest,)
+                and binding.candidate == candidate.text
+                and binding.input_sha256 == self.input_sha256
+            )
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            return False
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _ConsumedAssessmentTransport:
     """Private reference to the exact successfully consumed execution."""
 
@@ -6338,6 +6408,7 @@ class ChatRuntime:
         from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
 
         context = request.context
+        captured_candidate = None
         if type(binding) is ResearchAssessmentInput:
             if not (
                 binding.units
@@ -6437,8 +6508,24 @@ class ChatRuntime:
                 extra={"stage": "policy_scope", "assessment_kind": mode, "predicate": policy_rejection},
             )
             return None
+        if mode == "premise_formalization":
+            captured_candidate = vars(context).get("_formalization_candidate_capture")
+            if not (
+                type(captured_candidate) is _CapturedFormalizationCandidate
+                and captured_candidate.model_calls == meter.model_calls
+                and captured_candidate.matches(request, decision, plan, meter, candidate, assessment)
+            ):
+                return None
+            # Burn the request-local opportunity before the first await.
+            # Keep the key present so a subsequent generation cannot renew it.
+            vars(context)["_formalization_candidate_capture"] = None
         if not await meter.consume_reasoning_step():
             logger.warning("assessment_rejected:reasoning_budget", extra={"stage": "reasoning_budget", "assessment_kind": mode})
+            return None
+        if captured_candidate is not None and not (
+            captured_candidate.model_calls == meter.model_calls
+            and captured_candidate.matches(request, decision, plan, meter, candidate, assessment)
+        ):
             return None
         admission = GovernedToolModelAdmission(
             plan=plan, meter=meter, user_id=context.user_id,
@@ -6490,6 +6577,10 @@ class ChatRuntime:
                 "assessment_rejected:transport_completion",
                 extra={"stage": "transport_completion", "assessment_kind": mode},
             )
+            return None
+        if captured_candidate is not None and not captured_candidate.matches(
+            request, decision, plan, meter, candidate, assessment,
+        ):
             return None
         if consumed_evidence is not None:
             consumed_evidence.append(_ConsumedAssessmentTransport(
@@ -6918,6 +7009,26 @@ class ChatRuntime:
 
         from ai_karen_engine.core.expression.errors import PrivateEvidenceAuthorizationError
 
+        # Reuse the existing verification candidate capture, scoped to the
+        # original issuer-bound request. No capture on unrelated chat paths.
+        capture_source = None
+        if (
+            candidate_sink is not None and reasoning_preflight is not None
+            and isinstance(ctx, ChatExecutionContext)
+            and isinstance(plan, AuthorizedExecutionPlan)
+            and isinstance(meter, ExecutionBudgetMeter)
+            and isinstance(decision, ExecutionDecision)
+            and self._requires_candidate_assessment(decision)
+            and ctx.original_runtime_model_plan(meter) is plan
+            and ctx.is_runtime_model_plan_authorized(plan, meter)
+            and "_formalization_candidate_capture" not in vars(ctx)
+        ):
+            vars(ctx)["_formalization_candidate_capture"] = None
+            capture_source = next(
+                (msg.get("content") for msg in reversed(request.messages)
+                 if msg.get("role") == "user"), None,
+            )
+
         try:
             await task.require_private_evidence_authorization()
             result = await gateway.generate(task)
@@ -7016,6 +7127,33 @@ class ChatRuntime:
             normalized["artifacts"] = [receipt]
             normalized["structured_content"] = {"presentation": presentation}
         if candidate_sink is not None:
+            if (
+                type(capture_source) is str and capture_source.strip()
+                and request.context is ctx
+                and ctx.original_runtime_model_plan(meter) is plan
+                and ctx.is_runtime_model_plan_authorized(plan, meter)
+                and type(result) is ExpressionResult
+                and result.task_id == task.task_id
+            ):
+                from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+                snapshot = _CapturedFormalizationCandidate.candidate_snapshot(result)
+                latest = next(
+                    (msg.get("content") for msg in reversed(request.messages)
+                     if msg.get("role") == "user"), None,
+                )
+                if snapshot is not None and capture_source == latest:
+                    try:
+                        binding = PremiseAssessmentInput(result.text, (capture_source,))
+                        if binding.supports_formalization():
+                            vars(ctx)["_formalization_candidate_capture"] = _CapturedFormalizationCandidate(
+                                request, ctx, decision, plan, meter, result,
+                                binding.input_sha256, snapshot, meter.model_calls,
+                            )
+                    except (ValueError, TypeError, UnicodeError, RecursionError):
+                        # Candidate capture is optional and does not alter the
+                        # existing premise assessment or ordinary delivery.
+                        pass
             candidate_sink(result)
         return result.text, normalized
 
