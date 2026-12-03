@@ -151,6 +151,45 @@ describe("KARI OS task and job principal isolation", () => {
     expect(screen.queryByText(/execution request outcome could not be verified/)).toBeNull();
   });
 
+  it("fences duplicate job requests and reconciles the canonical terminal status", async () => {
+    const response = deferred<unknown>();
+    let status = "Pending";
+    mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"
+      ? Promise.resolve([{ id: "job-a", name: "Job A", description: "Owned", status }])
+      : Promise.resolve([]));
+    mocks.post.mockReturnValue(response.promise);
+    render(<JobsPage />);
+    const run = await screen.findByRole("button", { name: "Run job Job A" });
+    act(() => { fireEvent.click(run); fireEvent.click(run); });
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+    expect(mocks.post).toHaveBeenCalledWith("/api/automation/jobs/job-a/execute", {}, {},
+      { tenant_id: "tenant-A", user_id: "user-A", revision: 1 });
+    expect((run as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText("Execution request in progress. Waiting for the backend response.")).toBeTruthy();
+    status = "Success";
+    await act(async () => { response.resolve({ status: "Success" }); });
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledWith("/api/automation/jobs/",
+      { tenant_id: "tenant-A", user_id: "user-A", revision: 1 }));
+    await waitFor(() => expect((screen.getByRole("button", { name: "Run job Job A" }) as HTMLButtonElement).disabled).toBe(false));
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not refresh or publish a previous session's job result", async () => {
+    const response = deferred<unknown>();
+    mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"
+      ? Promise.resolve([{ id: "job-a", name: "Job A", description: "Owned", status: "Pending" }])
+      : Promise.resolve([]));
+    mocks.post.mockReturnValue(response.promise);
+    const view = render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Run job Job A" }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+    mocks.revision += 1;
+    view.rerender(<JobsPage />);
+    await act(async () => { response.resolve({ status: "Success" }); });
+    expect(mocks.get.mock.calls.filter(([path]) => path === "/api/automation/jobs/")).toHaveLength(1);
+    expect(screen.queryByText(/job execution outcome is unverified/i)).toBeNull();
+  });
+
   it("rejects delayed previous-principal jobs and task-selector results", async () => {
     const oldJobs = deferred<Array<{ id: string; name: string; description: string }>>();
     const nextJobs = deferred<Array<{ id: string; name: string; description: string }>>();

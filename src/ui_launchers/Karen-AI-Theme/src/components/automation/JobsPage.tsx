@@ -3,7 +3,7 @@
 
 import React, { useCallback } from "react";
 import useAuth from "@/lib/useAuth";
-import { captureApiPrincipalScope, isCurrentApiPrincipalScope } from "@/lib/api";
+import { captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
 import { AutomationListNotice } from "@/components/automation/AutomationListNotice";
 import { AutomationWorkflowHeader } from "@/components/automation/AutomationWorkflowHeader";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
@@ -80,9 +80,10 @@ export default function SequencesPage() {
   const [jobDescription, setJobDescription] = React.useState("");
   const [jobTrigger, setJobTrigger] = React.useState("Manual Run");
 
-  const fetchJobs = useCallback(async () => {
+  const fetchJobs = useCallback(async (scope?: ApiPrincipalScope) => {
     const owner = principal;
-    if (principalRef.current !== owner) return;
+    const current = () => principalRef.current === owner && (!scope || isCurrentApiPrincipalScope(scope));
+    if (!current()) return;
     const revision = ++jobsRevision.current;
     if (!owner) {
       setJobs([]); setJobsOwner(null); setJobsFetchError(false);
@@ -92,17 +93,17 @@ export default function SequencesPage() {
     setIsLoading(true); setJobsOwner(null); setJobsFetchError(false); setErrorMsg("");
     try {
       const { apiClient } = await import("@/lib/api");
-      if (principalRef.current !== owner || jobsRevision.current !== revision) return;
-      const data = await apiClient.get<Job[]>("/api/automation/jobs/");
-      if (principalRef.current !== owner || jobsRevision.current !== revision) return;
+      if (!current() || jobsRevision.current !== revision) return;
+      const data = await apiClient.get<Job[]>("/api/automation/jobs/", scope);
+      if (!current() || jobsRevision.current !== revision) return;
       if (!Array.isArray(data)) throw new Error("Invalid job list from backend.");
       setJobs(data); setJobsOwner(owner);
     } catch (error) {
-      if (principalRef.current !== owner || jobsRevision.current !== revision) return;
+      if (!current() || jobsRevision.current !== revision) return;
       setJobs([]); setJobsOwner(owner); setJobsFetchError(true);
       setErrorMsg(error instanceof Error ? error.message : "Failed to fetch jobs.");
     } finally {
-      if (principalRef.current === owner && jobsRevision.current === revision) setIsLoading(false);
+      if (current() && jobsRevision.current === revision) setIsLoading(false);
     }
   }, [principal]);
 
@@ -217,12 +218,12 @@ export default function SequencesPage() {
       if (!current()) return;
       await apiClient.post(`/api/automation/jobs/${encodeURIComponent(id)}/execute`, {}, {}, scope);
       if (!current()) return;
-      await fetchJobs();
+      await fetchJobs(scope);
     } catch {
       if (!current()) return;
       setRunNotice({ principal: actionPrincipal, revision: scope.revision,
         message: "Job execution outcome is unverified. Check the saved job status before requesting another execution." });
-      await fetchJobs();
+      await fetchJobs(scope);
     } finally {
       executionRequests.current.delete(key);
       setPendingRuns(new Set(executionRequests.current));
@@ -329,6 +330,7 @@ export default function SequencesPage() {
                   </div>
                 </CardHeader>
                 <CardContent>
+                  {pendingRuns.has(runKey(job.id)) && <p role="status" className="text-xs mb-2">Execution request in progress. Waiting for the backend response.</p>}
                   <Label className="text-xs font-semibold">Task & Agent Chain</Label>
                   <div className="relative flex flex-wrap items-start gap-x-2 gap-y-4 mt-3 text-sm">
                     {job.tasks && job.tasks.map((task: Task, i: number) => (

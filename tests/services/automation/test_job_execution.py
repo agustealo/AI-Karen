@@ -142,3 +142,33 @@ async def test_job_stops_after_degradation_revocation_or_claim_loss(job, monkeyp
     else:
         assert repo.finished[0][0] == "Failed"
         assert len(repo.finished[0][1]) == 1
+
+
+@pytest.mark.asyncio
+async def test_scheduled_job_uses_current_account_authority(job, monkeypatch):
+    service, repo, user = job
+    seen = []
+    key = execution.legacy_queue_occurrence_key(
+        tenant_id=str(user.tenant_id), owner_id=str(user.user_id), item_id="queue-job",
+    )
+
+    async def fresh(*, user_id, tenant_id, db_session):
+        assert db_session is repo
+        assert (user_id, tenant_id) == (str(user.user_id), str(user.tenant_id))
+        seen.append("account")
+        return user
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        seen.append(task["id"])
+        return ChatExecutionResult(answer="done", status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id))
+
+    monkeypatch.setattr(execution, "resolve_scheduled_principal", fresh)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    monkeypatch.setattr(job_service, "get_job_service", lambda: service)
+    result = await execution.execute_automation_target(
+        job_type="Sequence", target_id="job-a", user=user,
+        source_id="queue-job", occurrence_key=key,
+    )
+    assert result["status"] == "Success"
+    assert seen == ["account", "account", "job-a:step:0", "account", "job-a:step:1", "account"]
