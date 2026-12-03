@@ -119,7 +119,11 @@ async def test_native_latency_diagnostic_requires_explicit_opt_in(monkeypatch, t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case,expected_calls,revision_consistent", [
-    ("both_complete", 3, True),
+    ("both_complete", 4, True),
+    ("structured_timeout", 4, True),
+    ("structured_invalid", 4, True),
+    ("resident_lost_after_representative", 3, True),
+    ("revision_changed_after_representative", 3, False),
     ("cold_timeout", 1, True),
     ("cold_invalid", 1, True),
     ("resident_missing", 1, True),
@@ -166,7 +170,8 @@ async def test_native_latency_runs_only_verified_sequential_trials(
         payload = json.loads(request.content)
         calls.append(payload)
         assert payload["model"] == "fixture:latest"
-        assert payload["stream"] is (len(calls) == 3)
+        assert payload["stream"] is (len(calls) >= 3)
+        assert ("format" in payload) is (len(calls) == 4)
         assert payload["options"]["num_predict"] == 512
         assert payload["options"]["temperature"] == 0.0
         if len(calls) == 1:
@@ -188,15 +193,29 @@ async def test_native_latency_runs_only_verified_sequential_trials(
                 resident = False
             if case == "revision_changed_after_small":
                 revision = "d" * 64
-        else:
-            assert len(calls) == 3 and resident and revision == manifest
+        elif len(calls) == 3:
+            assert resident and revision == manifest
             assert payload["messages"] == probe._representative_latency_messages()
             assert payload["messages"] != calls[0]["messages"]
             if case == "representative_timeout":
                 raise httpx.ReadTimeout("private-error-marker")
             if case == "representative_invalid":
                 return httpx.Response(200, json={"private": "unverified"})
-        if len(calls) == 3:
+            if case == "resident_lost_after_representative":
+                resident = False
+            if case == "revision_changed_after_representative":
+                revision = "d" * 64
+        else:
+            assert len(calls) == 4 and resident and revision == manifest
+            messages, schema = probe._structured_latency_request()
+            assert payload["messages"] == messages
+            assert payload["format"] == schema
+            assert payload["messages"] != calls[2]["messages"]
+            if case == "structured_timeout":
+                raise httpx.ReadTimeout("private-error-marker")
+            if case == "structured_invalid":
+                return httpx.Response(200, json={"private": "unverified"})
+        if len(calls) >= 3:
             return httpx.Response(200, content=(json.dumps(_native_latency_payload()) + "\n").encode())
         return httpx.Response(200, json=_native_latency_payload())
 
@@ -227,7 +246,7 @@ async def test_native_latency_runs_only_verified_sequential_trials(
         }.get(case, "observed")
     else:
         assert report["resident"]["status"] == "not_run"
-    if expected_calls == 3:
+    if expected_calls >= 3:
         representative = report["representative_resident"]
         assert representative["status"] == {
             "representative_timeout": "deadline_exceeded",
@@ -242,10 +261,40 @@ async def test_native_latency_runs_only_verified_sequential_trials(
         assert representative["content_chars"] == sum(
             len(m["content"]) for m in calls[2]["messages"]
         )
-        if case != "both_complete":
+        if case in {"representative_timeout", "representative_invalid"}:
             assert "generated_tokens" not in representative
     else:
         assert report["representative_resident"] == {"status": "not_run"}
+    if expected_calls == 4:
+        structured = report["structured_resident"]
+        assert structured["status"] == {
+            "structured_timeout": "deadline_exceeded",
+            "structured_invalid": "unavailable",
+        }.get(case, "observed")
+        assert structured["workload_scope"] == "synthetic_native_schema_generation_not_assessment"
+        assert structured["schema_requested"] is True
+        assert structured["schema_conformance_proven"] is False
+        assert structured["messages"] == 2
+        assert structured["content_chars"] == sum(len(m["content"]) for m in calls[3]["messages"])
+        assert ("generated_tokens" in structured) is (case == "both_complete")
+    else:
+        assert report["structured_resident"] == {"status": "not_run"}
+
+
+def test_structured_latency_uses_canonical_bound_assessment_contract():
+    from scripts.ci import ollama_live_cancellation_probe as probe
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+    messages, schema = probe._structured_latency_request()
+    binding = PremiseAssessmentInput(
+        "The container holds three sealed packets.",
+        ("The container initially holds four sealed packets. One is removed.",),
+    )
+    assert messages == ResponsePromptBuilder.build_premise_assessment_messages(binding)
+    assert schema == binding.to_response_schema()
+    assert all(set(message) == {"role", "content"} for message in messages)
+
 
 def test_representative_latency_shape_reuses_canonical_source_and_user_turn():
     from scripts.ci import ollama_live_cancellation_probe as probe

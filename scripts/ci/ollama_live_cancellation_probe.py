@@ -289,6 +289,21 @@ def _representative_latency_messages() -> list[dict[str, str]]:
             for message in result.messages]
 
 
+def _structured_latency_request() -> tuple[list[dict[str, str]], dict]:
+    """Source-owned synthetic assessment, separate from calibration inventory."""
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+    binding = PremiseAssessmentInput(
+        "The container holds three sealed packets.",
+        ("The container initially holds four sealed packets. One is removed.",),
+    )
+    return (
+        ResponsePromptBuilder.build_premise_assessment_messages(binding),
+        binding.to_response_schema(),
+    )
+
+
 async def _measure_native_latency(
     client: httpx.AsyncClient, model: str,
     *, messages: list[dict[str, str]] | None = None,
@@ -328,6 +343,7 @@ async def _measure_native_latency(
 
 async def _measure_native_stream_latency(
     client: httpx.AsyncClient, model: str, *, messages: list[dict[str, str]],
+    response_schema: dict | None = None,
 ) -> dict:
     """Observe a bounded native NDJSON prefix even if no terminal arrives.
 
@@ -378,6 +394,7 @@ async def _measure_native_stream_latency(
         async with asyncio.timeout(_LATENCY_SECONDS):
             async with client.stream("POST", "/api/chat", json={
                 "model": model, "messages": messages, "stream": True,
+                **({"format": response_schema} if response_schema is not None else {}),
                 "options": {"temperature": 0.0, "num_predict": _LATENCY_OUTPUT_TOKENS},
             }) as response:
                 response.raise_for_status()
@@ -434,6 +451,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
         "manifest_sha256": None, "revision_consistent": False,
         "cold": {"status": "not_run"}, "resident": {"status": "not_run"},
         "representative_resident": {"status": "not_run"},
+        "structured_resident": {"status": "not_run"},
         "queue_duration_proven": False, "executed_model_revision_proven": False,
     }
     async with httpx.AsyncClient(
@@ -477,6 +495,26 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         "messages": len(messages),
                         "content_chars": sum(len(m["content"]) for m in messages),
                         **await _measure_native_stream_latency(native, model, messages=messages),
+                    }
+            # Native schema-constrained generation is a separate diagnostic,
+            # never a governed assessment or a semantic verdict. Do not
+            # collect output text or claim the schema was actually satisfied.
+            if report["representative_resident"]["status"] == "observed":
+                async with asyncio.timeout(_LATENCY_SECONDS):
+                    resident, _ = await _is_loaded(native, model)
+                    if await _latency_manifest(native, model) != before:
+                        raise LiveInferenceProofError("native_latency_revision_unverified")
+                if resident:
+                    messages, schema = _structured_latency_request()
+                    report["structured_resident"] = {
+                        "workload_scope": "synthetic_native_schema_generation_not_assessment",
+                        "messages": len(messages),
+                        "content_chars": sum(len(m["content"]) for m in messages),
+                        "schema_requested": True,
+                        "schema_conformance_proven": False,
+                        **await _measure_native_stream_latency(
+                            native, model, messages=messages, response_schema=schema,
+                        ),
                     }
             async with asyncio.timeout(_LATENCY_SECONDS):
                 report["revision_consistent"] = (
