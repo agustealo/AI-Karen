@@ -725,3 +725,24 @@ def test_comparison_scoring_separates_canonical_match_from_verdict(mode):
             assert result["deduction_matches"] is True
         if mode in {"unverified", "abstained", "expected_abstention"}:
             assert result["deduction_matches"] is None
+
+def test_diagnostic_opt_in_cannot_replace_existing_acceptance_main(monkeypatch, capsys):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    calls = []
+
+    async def baseline(**kwargs):
+        calls.append("baseline")
+        raise LiveStrategyProofError("semantic_calibration_failed")
+
+    async def diagnostic(**kwargs):
+        calls.append("diagnostic")
+        return {"status": "diagnostic_only"}
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_FORMALIZATION_COMPARISON", "enabled")
+    monkeypatch.setattr(proof, "run_pair", baseline)
+    monkeypatch.setattr(proof, "run_formalization_comparison", diagnostic)
+    assert proof.main() == 1
+    assert calls == ["baseline"]
+    assert json.loads(capsys.readouterr().err)["error_code"] == "semantic_calibration_failed"

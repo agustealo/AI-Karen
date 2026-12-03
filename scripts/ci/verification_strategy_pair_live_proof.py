@@ -882,6 +882,10 @@ async def run_formalization_comparison(
 ) -> dict[str, Any]:
     """Explicit isolated diagnostic; never called by ordinary chat or run_pair.
 
+    Invoke this coroutine explicitly from the authenticated ephemeral CI host.
+    The module's existing acceptance entry point always runs run_pair, even
+    when the diagnostic opt-in is set. No diagnostic can replace that gate.
+
     Generate independently before each assessment. No retries, substituted
     candidates, additional calls, widened budgets, persistence or gate changes.
     """
@@ -944,13 +948,19 @@ async def run_formalization_comparison(
                     metadata=metadata, text=text, decision=decision, request=request,
                     meter=meter, expected_model=model, verification=False,
                 )
-                if len(captured) != 1 or captured[0].text != text:
+                from ai_karen_engine.core.expression.contracts import ExpressionResult
+
+                if len(captured) != 1 or type(captured[0]) is not ExpressionResult or captured[0].text != text:
                     raise LiveStrategyProofError("gateway_provenance_unverified")
                 candidate = captured[0]
                 if (
                     candidate.task_id != f"expr_{request.context.correlation_id}"
                     or candidate.provider != metadata["actual_provider"]
                     or candidate.model != model or candidate.degraded is not False
+                    or candidate.response_source not in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+                    or type(candidate.metadata) is not dict
+                    or type(candidate.metadata.get("fallback_level")) is not int
+                    or candidate.metadata["fallback_level"] != 0
                     or candidate.metadata.get("output_truncated") is True
                 ):
                     raise LiveStrategyProofError("gateway_provenance_unverified")
@@ -1004,6 +1014,14 @@ async def run_formalization_comparison(
                         registry, generated, after, running, endpoint=endpoint, model=model,
                         completion=transport.completion,
                     )
+                    if not (
+                        request.context.original_runtime_model_plan(meter) is plan
+                        and enforcer.verifies_chat_model_policy(context=request.context, plan=plan)
+                        and transport.admission.verifies_consumed_structured_completion(
+                            transport.completion, transport.result,
+                        )
+                    ):
+                        raise LiveStrategyProofError("gateway_provenance_unverified")
                     if arm == "ordinary":
                         gold = next((item for item in case.gold if item.candidate == text), None)
                         label = proposal.label if proposal is not None else None
@@ -1055,13 +1073,8 @@ async def run_formalization_comparison(
 
 def main() -> int:
     try:
-        runner = (
-            run_formalization_comparison
-            if os.environ.get("KAREN_CI_FORMALIZATION_COMPARISON") == "enabled"
-            else run_pair
-        )
         result = asyncio.run(
-            runner(
+            run_pair(
                 user_id=os.environ.get("KAREN_CI_DUAL_USER_ID", ""),
                 tenant_id=os.environ.get("KAREN_CI_DUAL_TENANT_ID", ""),
                 model=os.environ.get("KAREN_CI_DUAL_MODEL", ""),
