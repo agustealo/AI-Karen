@@ -1074,3 +1074,129 @@ def test_standalone_save_receipt_cannot_be_promoted_to_scheduled_event(
         transcript_persistence_status="persisted",
     ))
     assert [event["type"] for event in events] == ["RUN_FINISHED"]
+
+
+@pytest.fixture
+def standalone_proposal_fixture():
+    from datetime import datetime, timezone
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        build_standalone_task_proposal_binding,
+    )
+
+    scope = {
+        "owner_user_id": "user-1",
+        "owner_tenant_id": "tenant-1",
+        "owner_conversation_id": "conversation-1",
+        "original_request": "Save an agent task to inspect available tools",
+        "now": datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc),
+    }
+    payload = {
+        "purpose": "Inspect available tools",
+        "primary_agent": "research",
+        "acceptance_criteria": "Return observed tools only",
+    }
+    return scope, payload, build_standalone_task_proposal_binding(**scope, **payload)
+
+
+def test_standalone_proposal_identity_is_new_per_offer_stable_on_readback(
+    standalone_proposal_fixture,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        build_standalone_task_proposal_binding,
+        validate_standalone_task_proposal_binding,
+        validate_automation_proposal,
+    )
+
+    scope, payload, binding = standalone_proposal_fixture
+    second = build_standalone_task_proposal_binding(**scope, **payload)
+    assert second["commitment_id"] != binding["commitment_id"]
+    for _ in range(2):
+        assert validate_standalone_task_proposal_binding(binding, **scope) == binding
+    assert binding["authorization_granted"] is False
+    assert validate_automation_proposal(binding) is None
+    assert scope["original_request"] not in binding.values()
+
+
+@pytest.mark.parametrize(("key", "replacement"), [
+    ("kind", "recurring_schedule.v1"),
+    ("commitment_id", "commit_" + "a" * 32),
+    ("owner_user_id", "user-2"),
+    ("owner_tenant_id", "tenant-2"),
+    ("owner_conversation_id", "conversation-2"),
+    ("original_request_digest", "a" * 64),
+    ("purpose", "Changed objective"),
+    ("primary_agent", "another-agent"),
+    ("acceptance_criteria", "Changed acceptance criteria"),
+    ("expires_at", "2026-12-03T09:20:00+00:00"),
+    ("authorization_granted", True),
+    ("proposal_digest", "0" * 64),
+    ("cron_id", "cron_forged"),
+    ("execution_id", "run_forged"),
+])
+def test_standalone_proposal_rejects_changed_bound_fields(
+    standalone_proposal_fixture, key, replacement,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_standalone_task_proposal_binding,
+    )
+
+    scope, _, binding = standalone_proposal_fixture
+    assert validate_standalone_task_proposal_binding(
+        {**binding, key: replacement}, **scope,
+    ) is None
+
+
+@pytest.mark.parametrize(("key", "replacement"), [
+    ("owner_user_id", "user-2"),
+    ("owner_tenant_id", "tenant-2"),
+    ("owner_conversation_id", "conversation-2"),
+    ("original_request", "A different task"),
+])
+def test_standalone_proposal_rejects_mismatched_trusted_scope(
+    standalone_proposal_fixture, key, replacement,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_standalone_task_proposal_binding,
+    )
+
+    scope, _, binding = standalone_proposal_fixture
+    assert validate_standalone_task_proposal_binding(
+        binding, **{**scope, key: replacement},
+    ) is None
+
+
+def test_standalone_proposal_expiry_and_required_fields(standalone_proposal_fixture):
+    from datetime import timedelta
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_standalone_task_proposal_binding,
+    )
+
+    scope, _, binding = standalone_proposal_fixture
+    for delta in (timedelta(minutes=30), timedelta(minutes=-1)):
+        assert validate_standalone_task_proposal_binding(
+            binding, **{**scope, "now": scope["now"] + delta},
+        ) is None
+    for key in binding:
+        assert validate_standalone_task_proposal_binding(
+            {k: v for k, v in binding.items() if k != key}, **scope,
+        ) is None
+
+
+@pytest.mark.parametrize(("key", "replacement"), [
+    ("purpose", ""),
+    ("purpose", "x" * 501),
+    ("primary_agent", "agent/foreign"),
+    ("acceptance_criteria", "x" * 4001),
+    ("owner_conversation_id", ""),
+    ("original_request", ""),
+])
+def test_standalone_proposal_rejects_invalid_creation(
+    standalone_proposal_fixture, key, replacement,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        build_standalone_task_proposal_binding,
+    )
+
+    scope, payload, _ = standalone_proposal_fixture
+    with pytest.raises(ValueError):
+        build_standalone_task_proposal_binding(**{**scope, **payload, key: replacement})
