@@ -36,6 +36,10 @@ vi.mock('@/components/settings/WhatsAppCloudSettings', () => ({
   default: () => <div data-testid="canonical-whatsapp-cloud-panel" />,
 }));
 
+vi.mock('@/components/settings/TelegramBotSettings', () => ({
+  default: () => <div data-testid="canonical-telegram-bot-panel" />,
+}));
+
 beforeEach(() => {
   vi.mocked(apiClient.get).mockResolvedValue([]);
 });
@@ -54,6 +58,13 @@ describe('canonical admin WhatsApp Cloud navigation', () => {
     fireEvent.mouseDown(tab, { button: 0, ctrlKey: false });
     expect(await screen.findByTestId('canonical-whatsapp-cloud-panel')).toBeTruthy();
     expect(tab.getAttribute('aria-selected')).toBe('true');
+    expect(apiClient.post).not.toHaveBeenCalled();
+
+    const telegramTab = await screen.findByRole('tab', { name: 'Telegram Bot' });
+    expect(telegramTab).toBeTruthy();
+    fireEvent.mouseDown(telegramTab, { button: 0, ctrlKey: false });
+    expect(await screen.findByTestId('canonical-telegram-bot-panel')).toBeTruthy();
+    expect(telegramTab.getAttribute('aria-selected')).toBe('true');
     expect(apiClient.post).not.toHaveBeenCalled();
   });
 });
