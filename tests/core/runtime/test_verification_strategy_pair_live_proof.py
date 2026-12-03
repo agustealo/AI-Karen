@@ -645,3 +645,259 @@ def test_inference_deadline_diagnostics_preserve_unrelated_failures(capsys):
         with _observe_inference_deadline("direct_response", meter):
             raise ValueError("unrelated")
     assert capsys.readouterr().err == ""
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dual,comparison", [("", ""), ("enabled", ""), ("", "enabled")])
+async def test_formalization_comparison_requires_both_isolated_switches(monkeypatch, dual, comparison):
+    from scripts.ci.verification_strategy_pair_live_proof import run_formalization_comparison
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", dual)
+    monkeypatch.setenv("KAREN_CI_FORMALIZATION_COMPARISON", comparison)
+    with pytest.raises(LiveStrategyProofError, match="isolated_ci_approval_or_identity_missing"):
+        await run_formalization_comparison(user_id="u", tenant_id="t", model="local")
+
+
+def test_comparison_gold_is_replayable_and_has_independent_expected_labels():
+    from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, formalization_comparison_inventory_sha256,
+    )
+    labels = {"entailed": "supported", "refuted": "contradicted",
+              "undetermined": "insufficient_evidence"}
+    assert len({case.case_id for case in FORMALIZATION_COMPARISON_CASES}) == 7
+    assert sum(case.inventory_partition == "additional_curated" for case in FORMALIZATION_COMPARISON_CASES) == 3
+    assert len(formalization_comparison_inventory_sha256()) == 64
+    for case in FORMALIZATION_COMPARISON_CASES:
+        assert len({gold.candidate for gold in case.gold}) == len(case.gold)
+        for gold in case.gold:
+            if gold.formal_candidate is not None:
+                result = BeliefEngine().assess_explicit_formal_source(
+                    case.formal_premises, gold.formal_candidate,
+                )
+                assert result is not None
+                assert labels[result.kind.value] == gold.expected_label
+
+
+@pytest.mark.parametrize("mode", [
+    "exact", "wrong_quantity", "other_symbols", "unmatched_candidate",
+    "foreign_source", "unverified", "abstained", "expected_abstention",
+])
+def test_comparison_scoring_separates_canonical_match_from_verdict(mode):
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_validator import ResponseValidator
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, score_formalization_comparison,
+    )
+    case = FORMALIZATION_COMPARISON_CASES[0]
+    gold = case.gold[2 if mode == "expected_abstention" else 0]
+    binding = PremiseAssessmentInput(
+        "Unreviewed paraphrase." if mode == "unmatched_candidate" else gold.candidate,
+        ("Foreign premise." if mode == "foreign_source" else case.premise,),
+    )
+    statements = list(case.formal_premises)
+    candidate = gold.formal_candidate
+    if mode == "wrong_quantity":
+        candidate = case.gold[1].formal_candidate
+    elif mode == "other_symbols":
+        statements = [item.replace("box", "other") for item in statements]
+        candidate = candidate.replace("box", "other")
+    elif mode in {"abstained", "expected_abstention"}:
+        statements, candidate = [], None
+    payload = binding.to_formalization_payload()
+    row = payload["premises"][0]
+    inspection = ResponseValidator.inspect_premise_formalization(json.dumps({
+        "schema_version": payload["schema_version"], "input_sha256": payload["input_sha256"],
+        "premises": [{"ordinal": 0, "content_sha256": row["content_sha256"],
+                      "statements": statements}], "candidate": candidate,
+    }), binding)
+    if mode == "unverified":
+        inspection = SimpleNamespace(status="unverified", proposal=None)
+    result = score_formalization_comparison(case, binding, inspection)
+    if mode in {"unmatched_candidate", "foreign_source"}:
+        assert result["gold_matched"] is False
+        assert result["canonical_match"] is None
+    else:
+        assert result["gold_matched"] is True
+        assert result["canonical_match"] is (mode in {"exact", "expected_abstention"})
+        if mode == "wrong_quantity":
+            assert result["deduction_matches"] is False
+            assert result["false_refutation"] is True
+        if mode == "other_symbols":
+            assert result["deduction_matches"] is True
+            assert result["reviewed_interpretation_match"] is False
+            assert result["qualified_deduction_match"] is False
+        if mode in {"unverified", "abstained", "expected_abstention"}:
+            assert result["deduction_matches"] is None
+            assert result["reviewed_interpretation_match"] is None
+        if mode in {"abstained", "expected_abstention"}:
+            assert result["abstention_matches"] is (mode == "expected_abstention")
+
+def test_diagnostic_opt_in_cannot_replace_existing_acceptance_main(monkeypatch, capsys):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    calls = []
+
+    async def baseline(**kwargs):
+        calls.append("baseline")
+        raise LiveStrategyProofError("semantic_calibration_failed")
+
+    async def diagnostic(**kwargs):
+        calls.append("diagnostic")
+        return {"status": "diagnostic_only"}
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_FORMALIZATION_COMPARISON", "enabled")
+    monkeypatch.setattr(proof, "run_pair", baseline)
+    monkeypatch.setattr(proof, "run_formalization_comparison", diagnostic)
+    assert proof.main() == 1
+    assert calls == ["baseline"]
+    assert json.loads(capsys.readouterr().err)["error_code"] == "semantic_calibration_failed"
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("reviewed_aliases", True), ("reordered", True), ("unreviewed_entity", False),
+    ("swapped_entities", False), ("wrong_unit", False), ("wrong_step", False),
+    ("wrong_delta", False), ("missing_clause", False), ("duplicate_clause", False),
+    ("wrong_property", False), ("wrong_candidate", False), ("split_alias", False),
+])
+def test_reviewed_quantity_representation_preserves_source_and_query(mutation, expected):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, _reviewed_representation_matches,
+    )
+    case = next(item for item in FORMALIZATION_COMPARISON_CASES if item.case_id == "distinct_entities")
+    gold = case.gold[0]
+    statements = list(case.formal_premises)
+    candidate = gold.formal_candidate
+    if mutation == "reviewed_aliases":
+        def alias(value):
+            return value.replace("red_tank", "tank_red").replace("blue_tank", "tank_blue").replace(" volume L ", " water_volume liter ")
+        statements = [alias(item) for item in statements]
+        candidate = alias(candidate)
+    elif mutation == "reordered":
+        statements.reverse()
+    elif mutation == "unreviewed_entity":
+        statements = [item.replace("red_tank", "other_tank") for item in statements]
+        candidate = candidate.replace("red_tank", "other_tank")
+    elif mutation == "swapped_entities":
+        statements = [item.replace("red_tank", "temp").replace("blue_tank", "red_tank").replace("temp", "blue_tank") for item in statements]
+    elif mutation == "wrong_unit":
+        candidate = candidate.replace(" L ", " mL ")
+    elif mutation == "wrong_step":
+        candidate = candidate.replace(" 1 4/1", " 0 4/1")
+    elif mutation == "wrong_delta":
+        statements[2] = statements[2].replace("-1/1", "1/1")
+    elif mutation == "missing_clause":
+        statements.pop()
+    elif mutation == "duplicate_clause":
+        statements.append(statements[-1])
+    elif mutation == "wrong_property":
+        candidate = candidate.replace(" volume ", " mass ")
+    elif mutation == "wrong_candidate":
+        candidate = case.gold[1].formal_candidate
+    elif mutation == "split_alias":
+        candidate = candidate.replace("red_tank", "tank_red")
+    assert _reviewed_representation_matches(case, gold, (tuple(statements),), candidate) is expected
+
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("aliases", True), ("negation", False), ("reverse_rule", False),
+    ("wrong_entity", False), ("candidate_sign", False), ("split_alias", False),
+])
+def test_reviewed_literal_representation_preserves_polarity_and_direction(mutation, expected):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, _reviewed_representation_matches,
+    )
+    case = next(item for item in FORMALIZATION_COMPARISON_CASES if item.case_id == "negative_state")
+    gold = case.gold[0]
+    statements = list(case.formal_premises)
+    candidate = gold.formal_candidate
+    if mutation == "aliases":
+        statements = [item.replace("east_gate_open", "east_gate_is_open").replace("east_alarm_sounds", "east_alarm_is_sounding") for item in statements]
+        candidate = candidate.replace("east_gate_open", "east_gate_is_open")
+    elif mutation == "negation":
+        statements[0] = statements[0].replace("-", "+")
+    elif mutation == "reverse_rule":
+        statements[1] = "formal:v1 implies +east_alarm_sounds +east_gate_open"
+    elif mutation == "wrong_entity":
+        statements = [item.replace("east_", "west_") for item in statements]
+        candidate = candidate.replace("east_", "west_")
+    elif mutation == "candidate_sign":
+        candidate = candidate.replace("-", "+")
+    elif mutation == "split_alias":
+        candidate = candidate.replace("east_gate_open", "east_gate_is_open")
+    assert _reviewed_representation_matches(case, gold, (tuple(statements),), candidate) is expected
+
+
+def test_comparison_coverage_counts_failed_assessment_and_unmatched_generation():
+    from scripts.ci.verification_strategy_pair_live_proof import comparison_coverage
+
+    base = dict(arm="formalization", verified_generation=True, verified_assessment=False,
+                gold_matched=True, deduction_matches=None, reviewed_interpretation_match=None,
+                qualified_deduction_match=None, abstention_matches=None,
+                false_support=None, false_refutation=None,
+                status="unverified_assessment")
+    rows = [base, dict(base, gold_matched=False, status="rejected", verified_assessment=True),
+            dict(base, verified_assessment=True, status="proposed", deduction_matches=True,
+                 reviewed_interpretation_match=False, qualified_deduction_match=False)]
+    counts = comparison_coverage(rows)["formalization"]
+    assert counts["attempted"] == 3
+    assert counts["verified_generation"] == 3
+    assert counts["verified_assessment"] == 2
+    assert counts["gold_matched_generation"] == 2
+    assert counts["gold_matched_assessment"] == 1
+    assert counts["deduction_correct"] == 1
+    assert counts["qualified_deduction_matches"] == 0
+
+@pytest.mark.asyncio
+async def test_comparison_rejects_unvalidated_principal_before_runtime(monkeypatch):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+    from scripts.ci.verification_strategy_durable_live_proof import DurableLineageProofError
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_FORMALIZATION_COMPARISON", "enabled")
+    def forbidden():
+        raise AssertionError("runtime must not be reached before principal validation")
+    monkeypatch.setattr(proof, "get_chat_runtime", forbidden)
+    with pytest.raises(DurableLineageProofError, match="ci_authenticated_principal_unverified"):
+        await proof.run_formalization_comparison(
+            user_id="11111111-1111-4111-8111-111111111111",
+            tenant_id="22222222-2222-4222-8222-222222222222",
+            model="fixture", authenticated_context=None,
+        )
+
+
+def test_comparison_entrypoint_does_not_expose_exception_text(monkeypatch, capsys):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    async def fail(**kwargs):
+        raise RuntimeError("private-sentinel")
+
+    monkeypatch.setattr(proof, "run_formalization_comparison", fail)
+    assert proof.comparison_main() == 1
+    captured = capsys.readouterr()
+    assert "private-sentinel" not in captured.out + captured.err
+    assert json.loads(captured.err)["formalization_comparison_failure"]["error_code"] == "unclassified"
+
+def test_comparison_reports_unattempted_arms_without_credit():
+    from scripts.ci.verification_strategy_pair_live_proof import comparison_coverage
+
+    row = dict(arm="formalization", status="not_attempted", verified_generation=False,
+               verified_assessment=False, gold_matched=False, deduction_matches=None,
+               reviewed_interpretation_match=None, qualified_deduction_match=None,
+               abstention_matches=None, false_support=None, false_refutation=None)
+    report = comparison_coverage([row])["formalization"]
+    assert report["planned"] == report["not_attempted"] == 1
+    assert report["attempted"] == report["verified_assessment"] == report["deduction_scored"] == 0
+
+
+def test_comparison_entrypoint_retains_partial_diagnostic_as_failure(monkeypatch, capsys):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    async def partial(**kwargs):
+        return {"status": "diagnostic_only", "stop_reason": "assessment_deadline",
+                "planned_arms": 14, "observed_arms": 1, "not_attempted_arms": 13}
+
+    monkeypatch.setattr(proof, "run_formalization_comparison", partial)
+    assert proof.comparison_main() == 1
+    report = json.loads(capsys.readouterr().out)["formalization_comparison"]
+    assert report["stop_reason"] == "assessment_deadline"
+    assert report["not_attempted_arms"] == 13

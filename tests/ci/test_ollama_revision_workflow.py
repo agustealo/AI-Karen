@@ -227,6 +227,87 @@ exit "$SMOKE_STATUS"
         self.assertFalse(executed)
         self.assertEqual(reports, {})
 
+    def test_formalization_comparison_is_explicit_and_cannot_replace_baseline(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")
+        self.assertIn("formalization_comparison:\n", workflow)
+        self.assertIn("type: boolean\n        default: false", workflow)
+        self.assertIn("KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF: \"true\"", workflow)
+        self.assertIn("inputs.formalization_comparison == true", workflow)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.formalization_comparison == true", workflow)
+        self.assertIn("github.event_name == 'pull_request' && github.event.action == 'synchronize'", workflow)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", workflow)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:formalization-comparison')", workflow)
+        self.assertNotIn("\n  pull_request_target:", workflow)
+        self.assertNotIn("\n      - labeled", workflow)
+        self.assertIn("&& 'true' || 'false'", workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertIn("Formalization diagnostic requires mandatory Ollama acceptance", smoke)
+        self.assertIn("baseline_status=$?", smoke)
+        self.assertIn('return "$baseline_status"', smoke)
+        self.assertIn("comparison_main; raise SystemExit(comparison_main())", smoke)
+        self.assertIn('principal_json="$(validated_live_principal)" || return 1', smoke)
+        self.assertEqual(smoke.count("/api/auth/validate-session\")"), 1)
+
+    def test_optional_diagnostic_preserves_baseline_exit_and_only_follows_semantic_failure(self):
+        smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")
+        helper = smoke.split("  run_mandatory_pair_with_optional_diagnostic() {", 1)[1].split(
+            '\n  if [[ "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then', 1,
+        )[0]
+        script = """set -euo pipefail
+run_baseline_pair() {
+  echo baseline
+  printf '%s\\n' "$BASELINE_ERROR" >&2
+  return "$BASELINE_STATUS"
+}
+run_formalization_diagnostic() {
+  echo diagnostic
+  return "$DIAGNOSTIC_STATUS"
+}
+run_mandatory_pair_with_optional_diagnostic() {""" + helper + """
+run_mandatory_pair_with_optional_diagnostic
+"""
+        terminal = json.dumps({"status": "failed", "error_type": "LiveStrategyProofError",
+                               "error_code": "semantic_calibration_failed", "execution_stage": "unclassified"})
+        row = {"case_id": "fixture", "suite_version": "fixture_v1", "inventory_sha256": "a" * 64,
+               "model_calls": 1, "revision_scope": "matching_installed_and_post_execution_loaded_manifest",
+               "provider_contract_status": "valid", "expected": "supported",
+               "actual": "insufficient_evidence", "provider_actual": "insufficient_evidence",
+               "provider_reported_label": "insufficient_evidence"}
+        counts = {"exact_coverage": True, "observed": 1, "missing_cases": 0,
+                  "duplicate_observations": 0, "unknown_observations": 0, "correct": 0}
+        summary = {"case_count": 1, "version": "fixture_v1", "inventory_sha256": "a" * 64,
+                   "effective": counts, "provider": counts}
+
+        def evidence(row_data=row, summary_data=summary):
+            return "\n".join((json.dumps({"semantic_calibration": row_data}),
+                              json.dumps({"semantic_calibration_summary": summary_data}), terminal))
+
+        semantic = evidence()
+        for opt_in, status, message, diagnostic_status, expected in (
+            ("false", 23, semantic, 0, False),
+            ("true", 23, semantic, 0, True),
+            ("true", 23, semantic, 1, True),
+            ("true", 23, "ExecutionDeadlineExceeded", 0, False),
+            ("true", 23, "private-unknown-error", 0, False),
+            ("true", 23, terminal, 0, False),
+            ("true", 23, evidence(dict(row, revision_scope="unverified")), 0, False),
+            ("true", 23, evidence(dict(row, provider_contract_status="rejected")), 0, False),
+            ("true", 23, evidence(dict(row, model_calls=0)), 0, False),
+            ("true", 23, evidence(dict(row, provider_actual="unavailable")), 0, False),
+            ("true", 23, evidence(summary_data=dict(summary, case_count=2)), 0, False),
+            ("true", 23, evidence(summary_data=dict(summary, provider=dict(counts, correct=1))), 0, False),
+            ("true", 0, "", 0, False),
+        ):
+            with self.subTest(opt_in=opt_in, status=status, message=message, diagnostic_status=diagnostic_status):
+                env = dict(os.environ, FORMALIZATION_COMPARISON=opt_in,
+                           BASELINE_STATUS=str(status), BASELINE_ERROR=message,
+                           DIAGNOSTIC_STATUS=str(diagnostic_status), PYTHON_BIN=os.sys.executable)
+                result = subprocess.run(["bash", "-c", script], env=env, text=True,
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["baseline", "diagnostic"] if expected else ["baseline"])
+
     def test_native_scheduling_comparison_is_opt_in(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         required, diagnostic = workflow.split("\n  native-scheduling-comparison:\n", 1)

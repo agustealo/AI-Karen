@@ -3,6 +3,10 @@ name: Ollama Settings Live E2E
 on:
   workflow_dispatch:
     inputs:
+      formalization_comparison:
+        description: "Run isolated original-generation formalization diagnostic in addition to mandatory acceptance"
+        type: boolean
+        default: false
       native_scheduling_comparison:
         description: Run isolated scheduling and structured-cost native diagnostics
         type: boolean
@@ -212,6 +216,14 @@ jobs:
           KAREN_SMOKE_LIVE_MODEL_TIMEOUT_SECONDS: "120"
           KAREN_SMOKE_ONLY_OLLAMA_SETTINGS: "true"
           KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF: "true"
+          # Explicit maintainer opt-in on same-repository PR synchronization.
+          # No new trigger, skipped required check or baseline substitution.
+          KAREN_SMOKE_FORMALIZATION_COMPARISON: >-
+            ${{ ((github.event_name == 'workflow_dispatch' && inputs.formalization_comparison == true)
+              || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.labels.*.name, 'ci:formalization-comparison')))
+              && 'true' || 'false' }}
           KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF: "true"
           KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF: "true"
         run: |

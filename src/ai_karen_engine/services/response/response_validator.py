@@ -9,7 +9,8 @@ from typing import Optional, List, Any, cast
 from hashlib import sha256
 
 from .response_contracts import (
-    PremiseAssessmentInput, PremiseAssessmentProposal,
+    PremiseAssessmentInput, PremiseAssessmentProposal, PremiseFormalizationProposal,
+    PremiseFormalizationInspection,
     ResearchAssessmentInput, ResearchAssessmentLabel, ResearchAssessmentProposal,
     ResearchPassage, ResearchProseUnit, ResearchUnitJudgment,
 )
@@ -158,6 +159,102 @@ class PremiseAssessmentInspection:
 
 class ResponseValidator:
     """Validates LLM responses against generic quality and format contracts."""
+
+    @staticmethod
+    def parse_premise_formalization(
+        raw: str, binding: PremiseAssessmentInput,
+    ) -> PremiseFormalizationProposal | None:
+        """Compatibility projection: only admitted conditional proposals."""
+        return ResponseValidator.inspect_premise_formalization(raw, binding).proposal
+
+    @staticmethod
+    def inspect_premise_formalization(
+        raw: str, binding: PremiseAssessmentInput,
+    ) -> PremiseFormalizationInspection:
+        """Validate a proposed formalization without admitting a judgment.
+
+        Every original source item must have a matching ordinal and hash.
+        The model may split one source into several formal statements, but
+        may not add source rows, omit them, or claim semantic verification.
+        Only the canonical BeliefEngine evaluates the formal representation.
+        No model execution, persistence, authorization or prose reconciliation
+        is performed by this method.
+        """
+        if (
+            type(raw) is not str or not raw or len(raw) > 65536
+            or type(binding) is not PremiseAssessmentInput
+            or not binding.supports_formalization()
+        ):
+            return PremiseFormalizationInspection("rejected")
+        try:
+            payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+            digest = binding.input_sha256
+            if (
+                type(payload) is not dict
+                or set(payload) != {"schema_version", "input_sha256", "premises", "candidate"}
+                or payload["schema_version"] != "premise_formalization_v1"
+                or payload["input_sha256"] != digest
+                or type(payload["premises"]) is not list
+                or len(payload["premises"]) != len(binding.premises)
+                or (
+                    payload["candidate"] is not None
+                    and (type(payload["candidate"]) is not str or len(payload["candidate"]) > 256)
+                )
+            ):
+                return PremiseFormalizationInspection("rejected")
+            # The portable schema is a wire constraint, never sufficient
+            # admission. Full ordered coverage and aggregate bounds follow.
+            from jsonschema import Draft202012Validator
+
+            if not Draft202012Validator(binding.to_formalization_schema()).is_valid(payload):
+                return PremiseFormalizationInspection("rejected")
+            abstaining = payload["candidate"] is None
+            groups: list[tuple[str, ...]] = []
+            flat: list[str] = []
+            source_ordinals: list[int] = []
+            for ordinal, row in enumerate(payload["premises"]):
+                if (
+                    type(row) is not dict
+                    or set(row) != {"ordinal", "content_sha256", "statements"}
+                    or type(row["ordinal"]) is not int
+                    or row["ordinal"] != ordinal
+                    or row["content_sha256"] != sha256(
+                        binding.premises[ordinal].encode("utf-8"),
+                    ).hexdigest()
+                    or type(row["statements"]) is not list
+                    or (not row["statements"]) != abstaining
+                    or len(flat) + len(row["statements"]) > 128
+                    or any(type(s) is not str or len(s) > 256 for s in row["statements"])
+                ):
+                    return PremiseFormalizationInspection("rejected")
+                group = tuple(row["statements"])
+                groups.append(group)
+                flat.extend(group)
+                source_ordinals.extend([ordinal] * len(group))
+        except (ValueError, TypeError, RecursionError, UnicodeError):
+            return PremiseFormalizationInspection("rejected")
+
+        if abstaining:
+            # Exact ordered source coverage and empty groups were verified above.
+            return PremiseFormalizationInspection("abstained")
+
+        from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+
+        derivation = BeliefEngine().assess_explicit_formal_source(
+            tuple(flat), payload["candidate"],
+        )
+        if derivation is None:
+            return PremiseFormalizationInspection("rejected")
+        proposal = PremiseFormalizationProposal(
+            input_sha256=digest,
+            premise_statements=tuple(groups),
+            candidate_statement=payload["candidate"],
+            conditional_derivation=derivation,
+            conditional_source_ordinals=tuple(sorted({
+                source_ordinals[i] for i in derivation.premise_ordinals
+            })),
+        )
+        return PremiseFormalizationInspection("proposed", proposal)
 
     @staticmethod
     def parse_premise_assessment(
