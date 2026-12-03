@@ -88,3 +88,50 @@ async def test_interruption_evidence_is_scoped_and_redacted(monkeypatch):
         assert response.json()["steps"][0]["state"] == "dispatch_without_result"
         assert "claim_token" not in response.json()
         assert (await client.get(jobs.router.prefix + "/foreign/interruption-evidence")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_abandonment_requires_acknowledgement_and_session(monkeypatch):
+    from datetime import datetime, timezone
+    from ai_karen_engine.auth import auth_middleware
+    from ai_karen_engine.core.security.auth_config import auth_config
+    from ai_karen_engine.services.job_service import JobBusyError
+
+    principal = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+    principal._runtime_session_witness = (principal, object())
+    payload = principal
+    decisions = []
+
+    async def authenticate(request, *, issue_witness=False):
+        assert issue_witness is True
+        return payload
+
+    class Service:
+        async def abandon_interrupted_job(self, job_id, *, user, expected_revision, acknowledge_unknown_effects):
+            assert user is principal and acknowledge_unknown_effects is True
+            assert expected_revision == "a" * 64
+            if decisions:
+                raise JobBusyError("changed")
+            decisions.append(job_id)
+            return {"id": job_id, "name": "Job", "description": "Owned",
+                    "created_at": datetime.now(timezone.utc), "status": "Abandoned"}
+
+    monkeypatch.setattr(auth_config, "should_bypass_auth", lambda: False)
+    monkeypatch.setattr(auth_middleware, "get_current_user", authenticate)
+    app = FastAPI()
+    app.include_router(jobs.router)
+    app.dependency_overrides[jobs.get_job_service] = Service
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        url = jobs.router.prefix + "/job-a/abandon-interruption"
+        body = {"expected_revision": "a" * 64, "acknowledge_unknown_effects": True}
+        assert (await client.post(url, json={**body, "acknowledge_unknown_effects": False})).status_code == 422
+        assert (await client.post(url, json={**body, "expected_revision": "wrong"})).status_code == 422
+        assert decisions == []
+        payload = dict(principal)
+        assert (await client.post(url, json=body)).status_code == 401
+        payload = principal
+        response = await client.post(url, json=body)
+        assert response.status_code == 200
+        assert response.json()["status"] == "Abandoned"
+        assert (await client.post(url, json=body)).status_code == 409
+    assert decisions == ["job-a"]

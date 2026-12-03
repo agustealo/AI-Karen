@@ -264,3 +264,40 @@ async def test_interrupted_step_never_fabricates_terminal_result(job, monkeypatc
     assert repo.finished == [] and repo.claim is not None
     with pytest.raises(job_service.JobBusyError):
         await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_abandonment_requires_original_session_and_never_invokes_runtime(job, monkeypatch):
+    service, repo, user = job
+    decisions = []
+
+    async def abandon(job_id, tenant_id, *, created_by, expected_revision, authorize_reconciliation):
+        await authorize_reconciliation(repo)
+        decisions.append((job_id, tenant_id, created_by, expected_revision))
+        return {"id": job_id, "status": "Abandoned"}
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("reconciliation invoked execution")
+
+    monkeypatch.setattr(repo, "abandon_interrupted_job", abandon, raising=False)
+    monkeypatch.setattr(job_service, "execute_task_definition", forbidden)
+    with pytest.raises(execution.AutomationTaskExecutionForbidden):
+        await service.abandon_interrupted_job(
+            "job-a", user=user, expected_revision="a" * 64, acknowledge_unknown_effects=False,
+        )
+    with pytest.raises(execution.AutomationTaskExecutionForbidden):
+        await service.abandon_interrupted_job(
+            "job-a", user=user, expected_revision="a" * 64, acknowledge_unknown_effects=True,
+        )
+    assert decisions == []
+
+    async def authorize(context, *, db_session):
+        assert context.authenticated_user is user and db_session is repo
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    result = await service.abandon_interrupted_job(
+        "job-a", user=user, expected_revision="a" * 64, acknowledge_unknown_effects=True,
+    )
+    assert result["status"] == "Abandoned"
+    assert decisions == [("job-a", str(user.tenant_id), str(user.user_id), "a" * 64)]
+    assert repo.claim is None and not repo.events

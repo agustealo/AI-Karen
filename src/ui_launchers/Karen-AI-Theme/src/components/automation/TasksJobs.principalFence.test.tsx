@@ -218,6 +218,48 @@ describe("KARI OS task and job principal isolation", () => {
     expect(mocks.post).not.toHaveBeenCalled();
   });
 
+  it("abandons only after explicit confirmation and keeps execution blocked", async () => {
+    let status = "Running";
+    const revision = "a".repeat(64);
+    mocks.get.mockImplementation((path: string) => {
+      if (path === "/api/automation/jobs/") return Promise.resolve([
+        { id: "job-a", name: "Job A", description: "Owned", status },
+      ]);
+      if (path.endsWith("/interruption-evidence")) return Promise.resolve({
+        job_id: "job-a", state: status === "Abandoned" ? "abandoned" : "expired_unreconciled",
+        coverage: status === "Abandoned" ? "abandoned_attempt" : "current_claim_only",
+        observed_at: "2026-12-03T17:00:00Z", independently_verified: false,
+        reconciliation_revision: status === "Abandoned" ? null : revision,
+        steps: [{ step_index: 0, state: "dispatch_without_result", runtime_status: null }],
+      });
+      return Promise.resolve([]);
+    });
+    mocks.post.mockImplementation(async (path: string) => {
+      expect(path).toBe("/api/automation/jobs/job-a/abandon-interruption");
+      status = "Abandoned";
+      return { status };
+    });
+    const confirmation = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      render(<JobsPage />);
+      fireEvent.click(await screen.findByRole("button", { name: "Inspect execution evidence" }));
+      const abandon = await screen.findByRole("button", { name: "Abandon interrupted attempt" });
+      fireEvent.click(abandon);
+      expect(mocks.post).not.toHaveBeenCalled();
+      confirmation.mockReturnValue(true);
+      fireEvent.click(abandon);
+      await screen.findByText("Interrupted attempt abandoned; external effects unverified");
+      expect(mocks.post).toHaveBeenCalledTimes(1);
+      expect(mocks.post).toHaveBeenCalledWith("/api/automation/jobs/job-a/abandon-interruption",
+        { expected_revision: revision, acknowledge_unknown_effects: true }, {},
+        { tenant_id: "tenant-A", user_id: "user-A", revision: 1 });
+      expect((screen.getByRole("button", { name: "Run job Job A" }) as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.queryByRole("button", { name: "Abandon interrupted attempt" })).toBeNull();
+    } finally {
+      confirmation.mockRestore();
+    }
+  });
+
   it("does not refresh or publish a previous session's job result", async () => {
     const response = deferred<unknown>();
     mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"
