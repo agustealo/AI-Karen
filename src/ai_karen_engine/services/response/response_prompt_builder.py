@@ -61,8 +61,9 @@ class ResponsePromptBuilder:
                 "Copy schema_version and input_sha256 from input. Each reference contains exactly ordinal "
                 "and content_sha256 copied from a supplied premise. Supported and contradicted require a reference. "
                 + (
-                    "Exactly one premise is supplied: return its ordinal and content_sha256 for every label "
-                    "in evidence_refs; this identifies assessed scope, not proof of entailment. "
+                    "Exactly one premise is supplied: return its ordinal and content_sha256 "
+                    "in evidence_refs for every label, including insufficient_evidence. "
+                    "This identifies assessed scope, not proof that it entails the candidate. "
                     if len(binding.premises) == 1 else
                     "For insufficient_evidence an empty evidence_refs list is permitted. "
                 )
