@@ -216,7 +216,7 @@ class PromptAssembler:
                 {k: v for k, v in request.workflow_context.items() if k != "discourse_guidance"}
                 if discourse_guidance else request.workflow_context
             )
-            if wf_payload:
+            if wf_payload and not self._is_empty_workflow_context(wf_payload):
                 messages.append(self._build_workflow_message(wf_payload))
             if isinstance(discourse_guidance, str) and discourse_guidance.strip():
                 messages.append({
@@ -442,6 +442,24 @@ class PromptAssembler:
                 }
             )
         return messages
+
+    @staticmethod
+    def _is_empty_workflow_context(context: Dict[str, Any]) -> bool:
+        """Omit only ChatRuntime's exact, inert ordinary-chat envelope.
+
+        Unknown fields, partial records and noncanonical values remain visible.
+        This is serialization only, not workflow admission or intent routing.
+        """
+        return (
+            set(context) == {
+                "workflow_id", "workflow_version", "requires_human_gate",
+                "requires_resumability",
+            }
+            and context["workflow_id"] is None
+            and context["workflow_version"] is None
+            and context["requires_human_gate"] is False
+            and context["requires_resumability"] is False
+        )
 
     @staticmethod
     def _build_workflow_message(

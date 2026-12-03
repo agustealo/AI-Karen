@@ -280,3 +280,49 @@ async def test_assembled_budget_pressure_trims_history_without_losing_protected_
     assert all(event.section == "history" for event in result.truncation_events)
     assert request.messages == messages
     assert result.messages[-len(protected):] == protected
+
+
+@pytest.mark.parametrize("overrides,expected_workflow", [
+    ({}, False),
+    ({"discourse_guidance": "Continue the established topic."}, False),
+    ({"workflow_id": "wf-1"}, True),
+    ({"workflow_version": "v1"}, True),
+    ({"requires_human_gate": True}, True),
+    ({"requires_resumability": True}, True),
+    ({"requires_human_gate": 0}, True),
+    ({"requires_resumability": None}, True),
+    ({"reasoning_preflight": {}}, True),
+    ({"verified_workspace_run": {"run_id": "run-1"}}, True),
+    ({"future_field": None}, True),
+])
+def test_only_exact_inert_workflow_envelope_is_omitted(overrides, expected_workflow):
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import _EVIDENCE_FIRST_INSTRUCTION
+
+    context = {
+        "workflow_id": None, "workflow_version": None,
+        "requires_human_gate": False, "requires_resumability": False,
+        **overrides,
+    }
+    active = {"role": "user", "content": "Continue."}
+    request = PromptAssemblyRequest(workflow_context=context, messages=[active])
+    result = PromptAssembler(registry=None).assemble_snapshot(request)
+    workflow = [m for m in result.messages if m.get("source") == "workflow_context"]
+    assert bool(workflow) is expected_workflow
+    if expected_workflow:
+        assert workflow[0]["metadata"]["workflow_context"] == context
+    if "discourse_guidance" in overrides:
+        assert any(m.get("source") == "discourse_guidance" and
+                   m["content"] == overrides["discourse_guidance"] for m in result.messages)
+    assert result.messages[-1] == active
+    assert [m["content"] for m in result.messages
+            if m.get("source") == "evidence_first_conversation_contract"] == [_EVIDENCE_FIRST_INSTRUCTION]
+    assert request.workflow_context == context
+
+
+def test_partial_workflow_envelope_remains_visible():
+    context = {"workflow_id": None}
+    result = PromptAssembler(registry=None).assemble_snapshot(
+        PromptAssemblyRequest(workflow_context=context)
+    )
+    assert any(m.get("source") == "workflow_context" and
+               m["metadata"]["workflow_context"] == context for m in result.messages)

@@ -234,7 +234,7 @@ async def test_native_latency_runs_only_verified_sequential_trials(
             "representative_invalid": "unavailable",
         }.get(case, "observed")
         assert representative["workload_scope"] == "synthetic_source_owned_prompt_shape"
-        assert representative["messages"] == 3
+        assert representative["messages"] == 2
         assert representative["transport_mode"] == "native_ndjson_stream"
         if case == "both_complete":
             assert representative["content_events"] == 1
@@ -252,16 +252,10 @@ def test_representative_latency_shape_reuses_canonical_source_and_user_turn():
     from ai_karen_engine.core.runtime.prompt.prompt_assembler import _EVIDENCE_FIRST_INSTRUCTION
 
     messages = probe._representative_latency_messages()
-    assert messages[0] == {"role": "system", "content": _EVIDENCE_FIRST_INSTRUCTION}
-    assert messages[1] == {
-        "role": "system",
-        "content": (
-            "Workflow Context: {'workflow_id': None, 'workflow_version': None, "
-            "'requires_human_gate': False, 'requires_resumability': False}"
-        ),
-    }
-    assert messages[2] == {"role": "user", "content": probe._LATENCY_PROMPT}
-    assert all(set(m) == {"role", "content"} for m in messages)
+    assert messages == [
+        {"role": "system", "content": _EVIDENCE_FIRST_INSTRUCTION},
+        {"role": "user", "content": probe._LATENCY_PROMPT},
+    ]
 
 
 @pytest.mark.asyncio

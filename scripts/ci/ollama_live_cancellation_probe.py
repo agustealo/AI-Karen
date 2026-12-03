@@ -269,25 +269,24 @@ def _latency_metrics(
 def _representative_latency_messages() -> list[dict[str, str]]:
     """Synthetic ordinary-chat shape; never capture a consumer prompt.
 
-    Reuse the source-owned fixed conversation contract and workflow serializer.
-    The fixture does not establish the actual authenticated wire message bytes,
-    provider tokenizer, queue residence, or runtime acceptance.
+    Reuse canonical assembly with an inert workflow envelope. This fixture
+    does not establish actual authenticated wire bytes or runtime acceptance.
     """
-    from ai_karen_engine.core.runtime.prompt.prompt_assembler import (
-        PromptAssembler, _EVIDENCE_FIRST_INSTRUCTION,
-    )
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import PromptAssembler
+    from ai_karen_engine.core.runtime.prompt.prompt_contract import PromptAssemblyRequest
 
-    workflow = PromptAssembler._build_workflow_message({
-        "workflow_id": None,
-        "workflow_version": None,
-        "requires_human_gate": False,
-        "requires_resumability": False,
-    })
-    return [
-        {"role": "system", "content": _EVIDENCE_FIRST_INSTRUCTION},
-        {"role": workflow["role"], "content": workflow["content"]},
-        {"role": "user", "content": _LATENCY_PROMPT},
-    ]
+    request = PromptAssemblyRequest(
+        workflow_context={
+            "workflow_id": None,
+            "workflow_version": None,
+            "requires_human_gate": False,
+            "requires_resumability": False,
+        },
+        messages=[{"role": "user", "content": _LATENCY_PROMPT}],
+    )
+    result = PromptAssembler(registry=None).assemble_snapshot(request)
+    return [{"role": message["role"], "content": message["content"]}
+            for message in result.messages]
 
 
 async def _measure_native_latency(
