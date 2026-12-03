@@ -622,7 +622,7 @@ export default function SequencesPage() {
           <Info className="h-4 w-4" />
           <AlertTitle>System Integrity</AlertTitle>
           <AlertDescription>
-            Job definitions and recorded outcomes are stored by the backend. Execution uses Karen's canonical runtime. An interrupted job may require reconciliation; restart does not establish that its steps completed.
+            Job definitions and recorded outcomes are stored by the backend. Execution uses Karen&apos;s canonical runtime. An interrupted job may require reconciliation; restart does not establish that its steps completed.
             {runNotice && isCurrentApiPrincipalScope(runNotice.scope) && (
                 <div className="mt-2 space-y-2">
                   <p role="alert">{runNotice.message}</p>

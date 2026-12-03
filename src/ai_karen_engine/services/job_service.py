@@ -307,7 +307,12 @@ class JobService:
                 lost_error=JobClaimLost, lost_message="Job execution lost its durable ownership",
             )
             # Authorization and the live claim fence share the final transaction.
-            completed = await finish("Success", None)
+            try:
+                completed = await finish("Success", None)
+            except AutomationTaskExecutionForbidden:
+                raise
+            except Exception as exc:
+                raise JobClaimLost("Job terminal evidence unavailable") from exc
             if completed is None:
                 raise JobClaimLost("Job completion lost its durable ownership")
         except asyncio.CancelledError:

@@ -1111,29 +1111,36 @@ class SqlAutomationRepository:
     ) -> Optional[Dict[str, Any]]:
         """Read only the current owned attempt; never infer missing history."""
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
-            rows = (await session.execute(text("""
-                SELECT j.status, COALESCE(j.claim_token, j.abandoned_execution_id) AS claim_token,
-                       j.claim_expires_at, j.updated_at,
-                       statement_timestamp() AS observed_at,
-                       jsonb_array_length(j.tasks) AS step_count,
-                       e.outcome_id, e.payload->'metadata' AS metadata
-                FROM public.automation_jobs AS j
-                LEFT JOIN public.outcome_records AS e
-                  ON e.tenant_id = j.tenant_id AND e.user_id = j.created_by
-                 AND e.trajectory_id = 'job:' || j.job_id
-                 AND e.source = 'runtime.execution'
-                 AND e.payload->>'execution_id' = CAST(COALESCE(j.claim_token, j.abandoned_execution_id) AS text)
-                 AND e.payload->'metadata'->>'receipt_version' = 'automation-job-step.v1'
-                 AND e.payload->'metadata'->>'event_type' IN (
-                     'automation.job.step.dispatch', 'automation.job.step.observed'
-                 )
-                WHERE j.job_id = :job_id
-                  AND j.tenant_id = CAST(:tenant_id AS uuid)
-                  AND j.created_by = CAST(:created_by AS uuid)
-                ORDER BY e.outcome_id
-            """), {
-                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
-            })).mappings().all()
+            return await self._read_job_step_evidence(
+                session, job_id, tenant_id, created_by=created_by,
+            )
+
+    async def _read_job_step_evidence(
+        self, session: AsyncSession, job_id: str, tenant_id: str, *, created_by: str,
+    ) -> Optional[Dict[str, Any]]:
+        rows = (await session.execute(text("""
+            SELECT j.status, COALESCE(j.claim_token, j.abandoned_execution_id) AS claim_token,
+                   j.claim_expires_at, j.updated_at,
+                   statement_timestamp() AS observed_at,
+                   jsonb_array_length(j.tasks) AS step_count,
+                   e.outcome_id, e.correlation_id, e.payload->'metadata' AS metadata
+            FROM public.automation_jobs AS j
+            LEFT JOIN public.outcome_records AS e
+              ON e.tenant_id = j.tenant_id AND e.user_id = j.created_by
+             AND e.trajectory_id = 'job:' || j.job_id
+             AND e.source = 'runtime.execution'
+             AND e.payload->>'execution_id' = CAST(COALESCE(j.claim_token, j.abandoned_execution_id) AS text)
+             AND e.payload->'metadata'->>'receipt_version' = 'automation-job-step.v1'
+             AND e.payload->'metadata'->>'event_type' IN (
+                 'automation.job.step.dispatch', 'automation.job.step.observed'
+             )
+            WHERE j.job_id = :job_id
+              AND j.tenant_id = CAST(:tenant_id AS uuid)
+              AND j.created_by = CAST(:created_by AS uuid)
+            ORDER BY e.outcome_id
+        """), {
+            "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+        })).mappings().all()
         if not rows:
             return None
         first = rows[0]
@@ -1162,7 +1169,11 @@ class SqlAutomationRepository:
                 raise ValueError("Invalid persisted job step index")
             suffix = "dispatch" if phase == "automation.job.step.dispatch" else "observed"
             expected = f"out_job_step_{str(token).replace('-', '')}_{index}_{suffix}"
-            if row["outcome_id"] != expected or metadata.get("independently_verified") is not False:
+            if (
+                row["outcome_id"] != expected
+                or row["correlation_id"] != f"job:{token}:step:{index}"
+                or metadata.get("independently_verified") is not False
+            ):
                 raise ValueError("Invalid persisted job step identity")
             item = evidence.setdefault(index, {})
             if suffix in item:
@@ -1327,6 +1338,49 @@ class SqlAutomationRepository:
             if status == "Success":
                 assert authorize_success is not None
                 await authorize_success(session)
+            # Lock the job before reading the canonical step journal.
+            locked = (await session.execute(text("""
+                SELECT job_id FROM public.automation_jobs
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token = CAST(:claim_token AS uuid)
+                  AND claim_expires_at > clock_timestamp()
+                FOR UPDATE
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+                "claim_token": token,
+            })).scalar_one_or_none()
+            if locked is None:
+                return None
+            evidence = await self._read_job_step_evidence(
+                session, job_id, tenant_id, created_by=created_by,
+            )
+            if evidence is None or evidence["state"] != "lease_active":
+                return None
+            steps = evidence["steps"]
+            if any(step["state"] == "dispatch_without_result" for step in steps):
+                return None
+            observed = [step for step in steps if step["state"] in {
+                "runtime_completed", "runtime_unsuccessful",
+            }]
+            if status == "Success" and (
+                not steps or len(observed) != len(steps)
+                or any(step["state"] != "runtime_completed" for step in steps)
+            ):
+                return None
+            # A caller's terminal projection must agree with observed evidence.
+            if len(results) != len(observed) or any(
+                not isinstance(result, dict)
+                or result.get("runtime_task_id") != f"job:{token}:step:{step['step_index']}"
+                or result.get("status") != step["runtime_status"]
+                or result.get("success") is not (step["state"] == "runtime_completed")
+                for result, step in zip(results, observed)
+            ):
+                return None
+            if status == "Success" and last_error is not None:
+                return None
             result = await session.execute(text("""
                 UPDATE public.automation_jobs
                 SET status = :status, last_results = CAST(:results AS jsonb),
@@ -1345,7 +1399,28 @@ class SqlAutomationRepository:
                 "results": json.dumps(results), "last_error": last_error,
             })
             row = result.mappings().one_or_none()
-            return _job_row(row) if row else None
+            if row is None:
+                return None
+            await PostgresOutcomeStore.append_in_transaction(session, {
+                "outcome_id": f"out_job_terminal_{token.replace('-', '')}",
+                "source": "runtime.execution",
+                "trajectory_id": f"job:{job_id}",
+                "execution_id": token,
+                "tenant_id": tenant_id,
+                "user_id": created_by,
+                "recorded_at": row["updated_at"],
+                "metadata": {
+                    "event_type": "automation.job.execution_terminal",
+                    "receipt_version": "automation-job-terminal.v1",
+                    "status": status,
+                    "step_count": len(steps),
+                    "observed_step_count": len(observed),
+                    "completed_step_count": sum(step["state"] == "runtime_completed" for step in steps),
+                    "independently_verified": False,
+                    "external_effects_verified": False,
+                },
+            })
+            return _job_row(row)
 
     async def create_cron(
         self,

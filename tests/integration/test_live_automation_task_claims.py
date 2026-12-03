@@ -1562,10 +1562,10 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
                 lease_seconds=60, authorize_claim=authorizer, idempotency_key=key or uuid.uuid4(),
             )
 
-        async def finish(token, status="Success", authorizer=_fixture_authorize_claim):
+        async def finish(token, status="Success", authorizer=_fixture_authorize_claim, results=None):
             return await repo.complete_job(
                 job_id, str(tenant), created_by=str(owner), claim_token=token,
-                status=status, results=[{"status": status}], last_error=None,
+                status=status, results=[] if results is None else results, last_error=None,
                 authorize_success=authorizer,
             )
 
@@ -1620,11 +1620,7 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         successor = str(uuid.uuid4())
         assert await claim(successor, key=failed_key)
         assert await finish(winner) is None
-        assert await finish(successor)
-        assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Success"
-
-        expired = str(uuid.uuid4())
-        assert await claim(expired)
+        assert await finish(successor) is None
 
         async def step(token, index, phase, *, actor=owner, authorizer=_fixture_authorize_claim):
             return await repo.record_job_step(
@@ -1634,6 +1630,36 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
                     "runtime_status": "ok", "runtime_completed": True,
                 }),
             )
+
+        assert await step(successor, 0, "dispatch")
+        assert await finish(successor, status="Failed") is None
+        assert await step(successor, 0, "observed")
+        assert await finish(successor) is None
+        assert await step(successor, 1, "dispatch")
+        assert await step(successor, 1, "observed")
+        results = [{"runtime_task_id": f"job:{successor}:step:{index}", "status": "ok", "success": True}
+                   for index in range(2)]
+        assert await finish(successor, results=list(reversed(results))) is None
+        assert await finish(successor, results=[{**results[0], "success": False}, results[1]]) is None
+        await connection.execute("""
+            ALTER TABLE public.outcome_records ADD CONSTRAINT reject_job_terminal
+            CHECK (payload->'metadata'->>'event_type' <> 'automation.job.execution_terminal') NOT VALID
+        """)
+        with pytest.raises(Exception):
+            await finish(successor, results=results)
+        assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Running"
+        await connection.execute("ALTER TABLE public.outcome_records DROP CONSTRAINT reject_job_terminal")
+        assert await finish(successor, results=results)
+        assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Success"
+        assert await connection.fetchval("""
+            SELECT count(*) FROM public.outcome_records
+            WHERE payload->>'execution_id'=$1
+              AND payload->'metadata'->>'event_type'='automation.job.execution_terminal'
+        """, successor) == 1
+
+        expired = str(uuid.uuid4())
+        assert await claim(expired)
+        assert await finish(expired) is None
 
         assert await step(winner, 0, "dispatch") is False
         assert await step(expired, 0, "dispatch", actor=other) is False
@@ -1668,8 +1694,9 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
             SELECT payload->'metadata'->>'event_type' AS event,
                    payload->'metadata'->>'step_index' AS step
             FROM public.outcome_records WHERE trajectory_id=$1
+              AND payload->>'execution_id'=$2
             ORDER BY step, event
-        """, f"job:{job_id}")
+        """, f"job:{job_id}", expired)
         assert [(row["event"], row["step"]) for row in rows] == [
             ("automation.job.step.dispatch", "0"),
             ("automation.job.step.observed", "0"),
