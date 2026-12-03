@@ -341,6 +341,9 @@ async def test_weather_prefers_authorized_web_tool_before_plugin() -> None:
     assert tool_input.parameters["mode"] == "weather"
     assert tool_input.user_context["authorized_plan"] is plan
     assert tool_input.user_context["correlation_id"] == "corr-1"
+    assert tool_input.user_context["runtime_search_context"] is request.context
+    assert tool_input.user_context["execution_meter"] is meter
+    assert tool_input.governed_execution is True
 
 
 @pytest.mark.asyncio

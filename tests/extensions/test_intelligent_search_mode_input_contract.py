@@ -35,10 +35,15 @@ class RecordingService:
 
 
 def dispatcher(mode):
-    value = object.__new__(WebSearchDispatcher)
+    # Exercise the real constructor so failure/replay paths have the same
+    # logger and lifecycle state as a loaded extension. No network init.
+    manifest = SimpleNamespace(
+        name="intelligent-search", settings={},
+        rbac=SimpleNamespace(default_enabled=True),
+    )
+    value = WebSearchDispatcher(manifest, SimpleNamespace())
     value._handlers = {mode: PreparedHandler()}
     value._internet_service = RecordingService()
-    value.manifest = SimpleNamespace(name="intelligent-search", settings={})
     return value
 
 
