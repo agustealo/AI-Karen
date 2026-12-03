@@ -179,6 +179,7 @@ class PromptAssembler:
             messages = self._build_system_messages_from_definition(
                 prompt_definition,
                 persona_result.data,
+                request,
             )
             included_tool_contracts = [
                 str(contract.get("id", ""))
@@ -265,8 +266,10 @@ class PromptAssembler:
         self,
         definition: PromptDefinition,
         persona: Dict[str, Any],
+        request: PromptAssemblyRequest,
     ) -> List[Dict[str, Any]]:
-        messages: List[Dict[str, Any]] = []
+        # Registered task instructions supplement, not replace, runtime policy.
+        messages = self._build_policy_messages(request)
         if definition.system_instructions:
             messages.append(
                 {
@@ -288,24 +291,30 @@ class PromptAssembler:
             )
         return messages
 
+    @staticmethod
+    def _build_policy_messages(request: PromptAssemblyRequest) -> List[Dict[str, Any]]:
+        """Serialize the same trusted policy prefix for every prompt definition."""
+        return [
+            {"role": "system", "content": f"{label}: {value}", "source": source}
+            for value, label, source in (
+                (request.system_policy, "System Policy", "system_policy"),
+                (request.tenant_policy, "Tenant Policy", "tenant_policy"),
+            )
+            if value
+        ]
+
     def _build_system_messages_from_request(
         self,
         request: PromptAssemblyRequest,
         persona: Dict[str, Any],
     ) -> List[Dict[str, Any]]:
-        messages: List[Dict[str, Any]] = []
-        components = (
-            (request.system_policy, "System Policy", "system_policy"),
-            (request.tenant_policy, "Tenant Policy", "tenant_policy"),
-            (request.system_instructions, "", "system_instructions"),
-        )
-        for value, label, source in components:
-            if not value:
-                continue
-            content = str(value) if not label else f"{label}: {value}"
-            messages.append(
-                {"role": "system", "content": content, "source": source}
-            )
+        messages = self._build_policy_messages(request)
+        if request.system_instructions:
+            messages.append({
+                "role": "system",
+                "content": str(request.system_instructions),
+                "source": "system_instructions",
+            })
 
         persona_message = self._build_persona_message(persona)
         if persona_message:
