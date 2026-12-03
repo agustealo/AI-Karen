@@ -50,6 +50,7 @@
         "file_explorer:organize_own",
         "planner:read",
         "planner:write",
+        "task_definition:create_own",
         "plugins:manage",
         "read",
         "scheduler:execute",
@@ -83,6 +84,7 @@
         "file_explorer:organize_own",
         "planner:read",
         "planner:write",
+        "task_definition:create_own",
         "profile:manage_own"
       ],
       "inherits_from": "readonly"

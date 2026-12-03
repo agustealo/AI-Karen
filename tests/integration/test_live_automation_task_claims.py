@@ -914,7 +914,10 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
             )
 
         service = definitions.AutomationDefinitionService(repository=repository)
-        owner = UserData(user_id=str(owner_id), tenant_id=str(tenant_id))
+        owner = UserData(
+            user_id=str(owner_id), tenant_id=str(tenant_id),
+            permissions=["task_definition:create_own"],
+        )
         commitment = dict(
             user=owner,
             purpose="get the latest news on Jamaica",
@@ -1037,6 +1040,12 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
             commitment_id=str(uuid.uuid4()),
             acceptance_criteria="Report actual registered tools",
         )
+        denied_owner = UserData(user_id=str(owner_id), tenant_id=str(tenant_id))
+        with pytest.raises(PermissionError, match="task_definition_create_not_authorized"):
+            await service.create_chat_task_definition(**{**standalone, "user": denied_owner})
+        assert await connection.fetchval(
+            "SELECT count(*) FROM public.automation_standalone_commitment_receipts"
+        ) == 0
         first, second = await asyncio.gather(
             service.create_chat_task_definition(**standalone),
             service.create_chat_task_definition(**standalone),
@@ -1217,7 +1226,10 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
         ) == 2
         # The new receipt contains no task content. Exercise both parent
         # cascades on the isolated fixture, not a production account erasure.
-        foreign = UserData(user_id=str(other_user), tenant_id=str(other_tenant))
+        foreign = UserData(
+            user_id=str(other_user), tenant_id=str(other_tenant),
+            permissions=["task_definition:create_own"],
+        )
         foreign_saved = await service.create_chat_task_definition(
             **{**standalone, "user": foreign},
         )

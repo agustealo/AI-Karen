@@ -138,3 +138,26 @@ async def test_execute_task_propagates_cancellation(monkeypatch):
             request=_request(),
             user=UserData(user_id="user-a", tenant_id="tenant-a"),
         )
+
+
+@pytest.mark.asyncio
+async def test_create_task_denies_unentitled_principal_before_registry_or_database(monkeypatch):
+    from ai_karen_engine.services.automation.definitions import AutomationDefinitionService
+
+    class ForbiddenRepository:
+        async def create_task(self, **kwargs):
+            pytest.fail("Denied creation must not write")
+
+    service = AutomationDefinitionService(repository=ForbiddenRepository())
+
+    async def forbidden_normalize(*args, **kwargs):
+        pytest.fail("Denied creation must not resolve an agent")
+
+    monkeypatch.setattr(service, "_normalize_task_record", forbidden_normalize)
+    monkeypatch.setattr(tasks, "get_automation_definition_service", lambda: service)
+    with pytest.raises(HTTPException) as exc_info:
+        await tasks.create_task(
+            tasks.TaskDefinitionRequest(name="Task", description="Work", primaryAgent="research"),
+            user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["readonly"]),
+        )
+    assert exc_info.value.status_code == 403

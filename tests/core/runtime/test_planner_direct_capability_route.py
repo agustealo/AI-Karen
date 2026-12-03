@@ -1245,3 +1245,34 @@ def test_standalone_staging_refuses_untrusted_result_source():
     result.source = "standalone_task_proposal"
     result.success = False
     assert ChatRuntime._pending_clarification_from_result(request, result) is None
+
+
+@pytest.mark.asyncio
+async def test_standalone_save_entitlement_does_not_grant_scheduling_or_agent_execution():
+    from ai_karen_engine.core.runtime.policy.runtime_policy import (
+        PolicyEvaluationRequest,
+        RuntimePolicyEnforcer,
+    )
+
+    policy = RuntimePolicyEnforcer()
+    identity = dict(user_id=str(uuid4()), tenant_id=str(uuid4()))
+    capability = "automation.task.save"
+    denied = await policy.evaluate(PolicyEvaluationRequest(
+        **identity, action=capability, requested_capabilities=[capability],
+        permissions=["scheduler:write"],
+    ))
+    assert denied.allowed is False
+    assert capability in denied.denied_capabilities
+    allowed = await policy.evaluate(PolicyEvaluationRequest(
+        **identity, action=capability, requested_capabilities=[capability],
+        permissions=["task_definition:create_own"],
+        execution_topology={"requested_agents": ["research"]},
+    ))
+    assert allowed.allowed is True
+    assert allowed.allowed_capabilities == [capability]
+    assert allowed.runtime_constraints["allowed_agents"] == []
+    schedule = await policy.evaluate(PolicyEvaluationRequest(
+        **identity, action="automation.create", requested_capabilities=["automation.create"],
+        permissions=["task_definition:create_own"],
+    ))
+    assert schedule.allowed is False

@@ -40,6 +40,17 @@ def _require_identity(user: UserData) -> None:
         raise AutomationDefinitionError("Explicit tenant_id is required")
 
 
+def _require_task_creation(user: UserData) -> None:
+    """Apply the same own-definition entitlement to HTTP and chat authors."""
+    from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
+
+    _require_identity(user)
+    if not get_rbac_manager().has_permission(
+        user, Permission.TASK_DEFINITION_CREATE_OWN,
+    ):
+        raise PermissionError("task_definition_create_not_authorized")
+
+
 def slugify_task_type(name: str) -> str:
     slug = "".join(ch.lower() if ch.isalnum() else "_" for ch in name).strip("_")
     while "__" in slug:
@@ -169,7 +180,7 @@ class AutomationDefinitionService:
         *,
         user: UserData,
     ) -> Dict[str, Any]:
-        _require_identity(user)
+        _require_task_creation(user)
         record = await self._normalize_task_record(payload)
         return await self._repository.create_task(
             tenant_id=str(user.tenant_id),
@@ -196,7 +207,7 @@ class AutomationDefinitionService:
         anew per transport attempt. A changed payload under the same identity
         is rejected by the shared repository fence.
         """
-        _require_identity(user)
+        _require_task_creation(user)
         if not isinstance(purpose, str):
             raise AutomationDefinitionError("Task purpose must be a string")
         purpose = " ".join(purpose.split())
