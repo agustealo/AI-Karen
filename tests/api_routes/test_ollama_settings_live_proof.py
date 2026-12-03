@@ -237,7 +237,11 @@ def test_successful_chat_workload_uses_only_bounded_observations():
                                  "breakdown": {"system": 100, "memory": 0,
                                                "tools": 0, "messages": 50,
                                                "overhead": 1400,
-                                               "private": "private-source"}},
+                                               "private": "private-source"},
+                                 "assembled_shape": {"messages": 2, "prefix_messages": 1,
+                                                     "request_messages": 1, "content_chars": 4667,
+                                                     "fixed_contract_chars": 4600, "other_prefix_chars": 0,
+                                                     "request_chars": 67, "private": "private-content"}},
             "execution_spans": [
                 {"name": "provider_generation", "source": "expression_gateway",
                  "duration_ms": 8120.456, "private": "private-prompt"},
@@ -251,6 +255,10 @@ def test_successful_chat_workload_uses_only_bounded_observations():
         "estimated_input_tokens": 1550,
         "estimated_input_breakdown": {"system": 100, "memory": 0, "tools": 0,
                                       "messages": 50, "overhead": 1400},
+        "assembled_prompt_shape": {"messages": 2, "prefix_messages": 1,
+                                   "request_messages": 1, "content_chars": 4667,
+                                   "fixed_contract_chars": 4600, "other_prefix_chars": 0,
+                                   "request_chars": 67},
         "reported_prompt_tokens": 1512,
         "reported_completion_tokens": 27,
         "reported_total_tokens": 1539,
@@ -327,3 +335,27 @@ def test_chat_workload_preserves_observed_zero_estimate_breakdown():
     }}}, 2)
     assert result["estimated_input_breakdown"] == breakdown
     assert result["reported_prompt_tokens"] is None
+
+
+@pytest.mark.parametrize("source,overrides", [
+    ("unverified", {}),
+    ("prompt_runtime_estimate", {"messages": 3}),
+    ("prompt_runtime_estimate", {"prefix_messages": 0}),
+    ("prompt_runtime_estimate", {"fixed_contract_chars": True}),
+    ("prompt_runtime_estimate", {"request_chars": -1}),
+    ("prompt_runtime_estimate", {"other_prefix_chars": "private"}),
+    ("prompt_runtime_estimate", {"content_chars": 10**100}),
+    ("prompt_runtime_estimate", {"content_chars": 4668}),
+    ("prompt_runtime_estimate", {"fixed_contract_chars": None}),
+])
+def test_live_proof_refuses_unverified_assembled_shape(source, overrides):
+    from scripts.ci.ollama_settings_live_proof import observed_chat_workload
+
+    shape = {"messages": 2, "prefix_messages": 1, "request_messages": 1,
+             "content_chars": 4667, "fixed_contract_chars": 4600,
+             "other_prefix_chars": 0, "request_chars": 67, **overrides}
+    result = observed_chat_workload({"metadata": {"prompt_telemetry": {
+        "source": source, "assembled_shape": shape,
+    }}}, 2)
+    assert result["assembled_prompt_shape"] is None
+    assert "private" not in str(result)

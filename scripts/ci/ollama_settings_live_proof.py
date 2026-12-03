@@ -308,6 +308,23 @@ def observed_chat_workload(payload: dict[str, Any], http_elapsed_ms: float) -> d
         candidate = {key: tokens(supplied.get(key)) for key in fields}
         if all(value is not None for value in candidate.values()) and sum(candidate.values()) == estimated:
             breakdown = candidate
+    assembled_shape = None
+    if prompt.get("source") == "prompt_runtime_estimate":
+        supplied_shape = mapping(prompt.get("assembled_shape"))
+        shape_fields = ("messages", "prefix_messages", "request_messages",
+                        "content_chars", "fixed_contract_chars", "other_prefix_chars",
+                        "request_chars")
+        shape = {key: supplied_shape.get(key) for key in shape_fields}
+        if (
+            all(type(value) is int and 0 <= value <= 100_000_000
+                for value in shape.values())
+            and 1 <= shape["prefix_messages"] <= shape["messages"] <= 4096
+            and shape["prefix_messages"] + shape["request_messages"] == shape["messages"]
+            and shape["fixed_contract_chars"] > 0
+            and shape["fixed_contract_chars"] + shape["other_prefix_chars"]
+                + shape["request_chars"] == shape["content_chars"]
+        ):
+            assembled_shape = shape
     spans = metadata.get("execution_spans")
     generation_ms = None
     if isinstance(spans, list) and len(spans) <= 64:
@@ -324,6 +341,7 @@ def observed_chat_workload(payload: dict[str, Any], http_elapsed_ms: float) -> d
         "http_elapsed_ms": duration(http_elapsed_ms),
         "estimated_input_tokens": estimated,
         "estimated_input_breakdown": breakdown,
+        "assembled_prompt_shape": assembled_shape,
         "reported_prompt_tokens": tokens(usage.get("prompt_tokens")),
         "reported_completion_tokens": tokens(usage.get("completion_tokens")),
         "reported_total_tokens": tokens(usage.get("total_tokens")),

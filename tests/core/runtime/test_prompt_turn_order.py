@@ -276,6 +276,9 @@ async def test_assembled_budget_pressure_trims_history_without_losing_protected_
     assert result.token_estimate <= request.token_budget
     assert result.metadata["context_policy"]["over_budget"] is False
     assert result.messages == baseline.messages
+    assert result.metadata["consumer_token_telemetry"]["assembled_shape"] == (
+        baseline.metadata["consumer_token_telemetry"]["assembled_shape"]
+    )
     assert result.truncation_events
     assert all(event.section == "history" for event in result.truncation_events)
     assert request.messages == messages
@@ -326,3 +329,45 @@ def test_partial_workflow_envelope_remains_visible():
     )
     assert any(m.get("source") == "workflow_context" and
                m["metadata"]["workflow_context"] == context for m in result.messages)
+
+
+@pytest.mark.asyncio
+async def test_assembled_shape_is_attributed_after_final_assembly(tmp_path):
+    from ai_karen_engine.core.runtime.prompt.prompt_registry import PromptRegistry
+    from ai_karen_engine.core.runtime.prompt.prompt_service import PromptRuntimeService
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import _EVIDENCE_FIRST_INSTRUCTION
+
+    service = PromptRuntimeService(registry=PromptRegistry(tmp_path))
+    # A request's source label cannot move its content into the fixed prefix.
+    active = {"role": "user", "content": "private-user-\u00e9",
+              "source": "evidence_first_conversation_contract"}
+    request = PromptAssemblyRequest(
+        messages=[active], workflow_context={"workflow_id": "private-workflow"},
+    )
+    result = await service.assemble_prompt(request)
+    shape = result.metadata["consumer_token_telemetry"]["assembled_shape"]
+    assert shape == {
+        "messages": len(result.messages),
+        "prefix_messages": len(result.messages) - 1,
+        "request_messages": 1,
+        "content_chars": sum(len(m["content"]) for m in result.messages),
+        "fixed_contract_chars": len(_EVIDENCE_FIRST_INSTRUCTION),
+        "other_prefix_chars": sum(len(m["content"]) for m in result.messages[:-1])
+                              - len(_EVIDENCE_FIRST_INSTRUCTION),
+        "request_chars": len(active["content"]),
+    }
+    assert shape["other_prefix_chars"] > 0
+    assert "private" not in str(shape)
+    assert result.messages[-1] == active
+
+
+def test_assembled_shape_refuses_unattributed_or_nontext_content():
+    from ai_karen_engine.core.runtime.prompt.prompt_service import PromptRuntimeService
+
+    fixed = {"role": "system", "content": "fixed",
+             "source": "evidence_first_conversation_contract"}
+    observe = PromptRuntimeService._observed_assembly_shape
+    assert observe([fixed], 1) is None
+    assert observe([fixed, fixed], 0) is None
+    assert observe([fixed], 2) is None
+    assert observe([fixed, {"role": "user", "content": ["private"]}], 1) is None

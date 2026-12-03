@@ -134,6 +134,9 @@ class PromptRuntimeService:
             },
             "context_policy": dict(assembly_result.metadata["context_policy"]),
             "source": "prompt_runtime_estimate",
+            "assembled_shape": self._observed_assembly_shape(
+                assembly_result.messages, len(working_request.messages),
+            ),
         }
 
         if validate_schema and prompt_definition and prompt_definition.output_schema:
@@ -150,6 +153,42 @@ class PromptRuntimeService:
                 )
 
         return assembly_result
+
+    @staticmethod
+    def _observed_assembly_shape(
+        messages: List[Dict[str, Any]], request_count: int,
+    ) -> Optional[Dict[str, int]]:
+        """Count final assembly content, not provider tokens or wire bytes.
+
+        The assembler appends the (possibly truncated) request sequence last.
+        Only its generated prefix can identify the fixed conversation contract.
+        Never derive authority from a request-supplied source label.
+        """
+        if not 0 <= request_count <= len(messages) <= 4096:
+            return None
+        if any(not isinstance(m, dict) or type(m.get("content")) is not str
+               for m in messages):
+            return None
+        prefix_count = len(messages) - request_count
+        prefix = messages[:prefix_count]
+        fixed = [m for m in prefix if
+                 m.get("source") == "evidence_first_conversation_contract"]
+        if len(fixed) != 1:
+            return None
+        total = sum(len(m["content"]) for m in messages)
+        if total > 100_000_000:
+            return None
+        fixed_chars = len(fixed[0]["content"])
+        request_chars = sum(len(m["content"]) for m in messages[prefix_count:])
+        return {
+            "messages": len(messages),
+            "prefix_messages": prefix_count,
+            "request_messages": request_count,
+            "content_chars": total,
+            "fixed_contract_chars": fixed_chars,
+            "other_prefix_chars": total - fixed_chars - request_chars,
+            "request_chars": request_chars,
+        }
 
     def _account_for_assembled_messages(
         self,
