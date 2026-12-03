@@ -1653,6 +1653,16 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         """, job_id)
         assert await finish(expired) is None
         assert await step(expired, 1, "observed") is False
+        evidence = await repo.get_job_interruption_evidence(job_id, str(tenant), created_by=str(owner))
+        assert evidence["state"] == "expired_unreconciled"
+        assert evidence["coverage"] == "current_claim_only"
+        assert evidence["independently_verified"] is False
+        assert [item["state"] for item in evidence["steps"]] == [
+            "runtime_completed", "dispatch_without_result",
+        ]
+        assert "claim_token" not in evidence
+        assert await repo.get_job_interruption_evidence(job_id, str(tenant), created_by=str(other)) is None
+        assert await repo.get_job_interruption_evidence(job_id, str(uuid.uuid4()), created_by=str(owner)) is None
         rows = await connection.fetch("""
             SELECT payload->'metadata'->>'event_type' AS event,
                    payload->'metadata'->>'step_index' AS step
@@ -1675,6 +1685,9 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         """, job_id)
         assert await claim(str(uuid.uuid4())) is None
         assert await repo.delete_job(job_id, str(tenant), created_by=str(owner)) is False
+        legacy = await repo.get_job_interruption_evidence(job_id, str(tenant), created_by=str(owner))
+        assert legacy["state"] == "legacy_unreconciled"
+        assert legacy["coverage"] == "unavailable" and legacy["steps"] == []
     finally:
         try:
             if created:

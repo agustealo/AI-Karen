@@ -195,6 +195,29 @@ describe("KARI OS task and job principal isolation", () => {
     expect(screen.queryByRole("button", { name: retryName })).toBeNull();
   });
 
+  it("shows recorded interrupted step evidence and blocks restart", async () => {
+    mocks.get.mockImplementation((path: string) => {
+      if (path === "/api/automation/jobs/") return Promise.resolve([
+        { id: "job-a", name: "Job A", description: "Owned", status: "Running" },
+      ]);
+      if (path.endsWith("/interruption-evidence")) return Promise.resolve({
+        job_id: "job-a", state: "expired_unreconciled", coverage: "current_claim_only",
+        observed_at: "2026-12-03T17:00:00Z", independently_verified: false,
+        steps: [{ step_index: 0, state: "runtime_completed", runtime_status: "ok" },
+          { step_index: 1, state: "dispatch_without_result", runtime_status: null }],
+      });
+      return Promise.resolve([]);
+    });
+    render(<JobsPage />);
+    expect((await screen.findByRole("button", { name: "Run job Job A" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect execution evidence" }));
+    expect(await screen.findByText("Execution lease expired; reconciliation required")).toBeTruthy();
+    expect(screen.getByText("Step 2: Dispatch recorded; outcome unknown")).toBeTruthy();
+    expect(mocks.get).toHaveBeenCalledWith("/api/automation/jobs/job-a/interruption-evidence",
+      { tenant_id: "tenant-A", user_id: "user-A", revision: 1 });
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
   it("does not refresh or publish a previous session's job result", async () => {
     const response = deferred<unknown>();
     mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"

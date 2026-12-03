@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, UUID4
@@ -54,6 +54,22 @@ class JobDefinitionResponse(JobDefinitionRequest):
     id: str
     created_at: datetime
     status: str = "Pending"
+
+
+class JobStepEvidenceResponse(BaseModel):
+    step_index: int
+    state: Literal["runtime_completed", "runtime_unsuccessful", "dispatch_without_result", "no_recorded_dispatch"]
+    runtime_status: Optional[Literal["ok", "degraded", "error", "gate"]] = None
+
+
+class JobInterruptionEvidenceResponse(BaseModel):
+    job_id: str
+    state: Literal["not_running", "legacy_unreconciled", "expired_unreconciled", "lease_active"]
+    observed_at: datetime
+    claim_expires_at: Optional[datetime] = None
+    coverage: Literal["current_claim_only", "unavailable"]
+    steps: List[JobStepEvidenceResponse]
+    independently_verified: Literal[False]
 
 
 def _migration_required(exc: LegacyAutomationMigrationRequired) -> HTTPException:
@@ -124,6 +140,26 @@ async def get_job(
             },
         )
         raise HTTPException(status_code=500, detail="Failed to get job") from exc
+
+
+@router.get("/{job_id}/interruption-evidence", response_model=JobInterruptionEvidenceResponse)
+async def get_job_interruption_evidence(
+    job_id: str,
+    user: UserData = Depends(get_current_user),
+    job_service: JobService = Depends(get_job_service),
+):
+    try:
+        return await job_service.get_job_interruption_evidence(job_id, user=user)
+    except LegacyAutomationMigrationRequired as exc:
+        raise _migration_required(exc) from exc
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    except AutomationTaskExecutionForbidden as exc:
+        raise HTTPException(status_code=403, detail="Job evidence not authorized") from exc
+    except Exception as exc:
+        logger.exception("automation.jobs.evidence.unavailable",
+                         extra={"job_id": job_id, "tenant_id": user.tenant_id})
+        raise HTTPException(status_code=503, detail="Job execution evidence unavailable") from exc
 
 
 @router.delete("/{job_id}")

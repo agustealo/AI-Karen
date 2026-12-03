@@ -1034,6 +1034,106 @@ class SqlAutomationRepository:
             })
             return result.scalar_one_or_none() is not None
 
+    async def get_job_interruption_evidence(
+        self, job_id: str, tenant_id: str, *, created_by: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Read only the current owned attempt; never infer missing history."""
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            rows = (await session.execute(text("""
+                SELECT j.status, j.claim_token, j.claim_expires_at,
+                       statement_timestamp() AS observed_at,
+                       jsonb_array_length(j.tasks) AS step_count,
+                       e.outcome_id, e.payload->'metadata' AS metadata
+                FROM public.automation_jobs AS j
+                LEFT JOIN public.outcome_records AS e
+                  ON e.tenant_id = j.tenant_id AND e.user_id = j.created_by
+                 AND e.trajectory_id = 'job:' || j.job_id
+                 AND e.source = 'runtime.execution'
+                 AND e.payload->>'execution_id' = CAST(j.claim_token AS text)
+                 AND e.payload->'metadata'->>'receipt_version' = 'automation-job-step.v1'
+                 AND e.payload->'metadata'->>'event_type' IN (
+                     'automation.job.step.dispatch', 'automation.job.step.observed'
+                 )
+                WHERE j.job_id = :job_id
+                  AND j.tenant_id = CAST(:tenant_id AS uuid)
+                  AND j.created_by = CAST(:created_by AS uuid)
+                ORDER BY e.outcome_id
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+            })).mappings().all()
+        if not rows:
+            return None
+        first = rows[0]
+        status, token = first["status"], first["claim_token"]
+        deadline, observed_at = first["claim_expires_at"], first["observed_at"]
+        if status != "Running":
+            state = "not_running"
+        elif token is None or deadline is None:
+            state = "legacy_unreconciled"
+        elif deadline <= observed_at:
+            state = "expired_unreconciled"
+        else:
+            state = "lease_active"
+        evidence: Dict[int, Dict[str, Any]] = {}
+        for row in rows:
+            if row["outcome_id"] is None:
+                continue
+            metadata = row["metadata"]
+            if not isinstance(metadata, dict):
+                raise ValueError("Invalid persisted job step evidence")
+            index = metadata.get("step_index")
+            phase = metadata.get("event_type")
+            if type(index) is not int or not 0 <= index < first["step_count"]:
+                raise ValueError("Invalid persisted job step index")
+            suffix = "dispatch" if phase == "automation.job.step.dispatch" else "observed"
+            expected = f"out_job_step_{str(token).replace('-', '')}_{index}_{suffix}"
+            if row["outcome_id"] != expected or metadata.get("independently_verified") is not False:
+                raise ValueError("Invalid persisted job step identity")
+            item = evidence.setdefault(index, {})
+            if suffix in item:
+                raise ValueError("Duplicate persisted job step phase")
+            if suffix == "observed":
+                completed, runtime_status = metadata.get("runtime_completed"), metadata.get("runtime_status")
+                if (
+                    type(completed) is not bool
+                    or runtime_status not in ("ok", "degraded", "error", "gate")
+                    or (completed and runtime_status != "ok")
+                ):
+                    raise ValueError("Invalid persisted job step observation")
+                item[suffix] = {"runtime_completed": completed, "runtime_status": runtime_status}
+            else:
+                if metadata.get("runtime_completed") is not None or metadata.get("runtime_status") is not None:
+                    raise ValueError("Invalid persisted job step dispatch")
+                item[suffix] = True
+
+        steps = []
+        for index in range(first["step_count"]):
+            item = evidence.get(index, {})
+            observation = item.get("observed")
+            if observation is not None and not item.get("dispatch"):
+                raise ValueError("Observed job step lacks dispatch evidence")
+            if item and index > 0 and not (
+                evidence.get(index - 1, {}).get("observed", {}).get("runtime_completed") is True
+            ):
+                raise ValueError("Persisted job step chain is incomplete")
+            step_state = (
+                "runtime_completed" if observation and observation["runtime_completed"]
+                else "runtime_unsuccessful" if observation
+                else "dispatch_without_result" if item.get("dispatch")
+                else "no_recorded_dispatch"
+            )
+            steps.append({
+                "step_index": index, "state": step_state,
+                "runtime_status": observation["runtime_status"] if observation else None,
+            })
+        return {
+            "job_id": job_id, "state": state,
+            "observed_at": observed_at, "claim_expires_at": deadline,
+            "coverage": "current_claim_only" if token is not None else "unavailable",
+            "steps": steps if token is not None else [],
+            "independently_verified": False,
+        }
+
     async def record_job_step(
         self, job_id: str, tenant_id: str, *, created_by: str,
         claim_token: str, step_index: int, phase: str,

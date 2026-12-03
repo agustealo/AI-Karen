@@ -57,3 +57,34 @@ async def test_job_route_requires_original_witness_and_uuid4(monkeypatch):
         payload = dict(principal)
         assert (await client.post(url, json={"idempotency_key": str(key)})).status_code == 401
     assert accepted == ["job-a"]
+
+
+@pytest.mark.asyncio
+async def test_interruption_evidence_is_scoped_and_redacted(monkeypatch):
+    from datetime import datetime, timezone
+    from ai_karen_engine.services.job_service import JobNotFoundError
+
+    principal = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+    class Service:
+        async def get_job_interruption_evidence(self, job_id, *, user):
+            assert user is principal
+            if job_id != "owned":
+                raise JobNotFoundError("Job not found")
+            return {
+                "job_id": job_id, "state": "expired_unreconciled",
+                "observed_at": datetime.now(timezone.utc),
+                "claim_expires_at": None, "coverage": "current_claim_only",
+                "steps": [{"step_index": 0, "state": "dispatch_without_result", "runtime_status": None}],
+                "independently_verified": False, "claim_token": "not-public",
+            }
+
+    app = FastAPI()
+    app.include_router(jobs.router)
+    app.dependency_overrides[jobs.get_current_user] = lambda: principal
+    app.dependency_overrides[jobs.get_job_service] = Service
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(jobs.router.prefix + "/owned/interruption-evidence")
+        assert response.status_code == 200
+        assert response.json()["steps"][0]["state"] == "dispatch_without_result"
+        assert "claim_token" not in response.json()
+        assert (await client.get(jobs.router.prefix + "/foreign/interruption-evidence")).status_code == 404

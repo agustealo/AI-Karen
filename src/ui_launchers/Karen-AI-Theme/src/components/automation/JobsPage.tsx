@@ -15,6 +15,34 @@ import { Workflow, PlusCircle, Trash2, Info, Play, GripVertical, FilePlus2, Bot,
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 
+type JobEvidence = {
+  job_id: string;
+  state: "not_running" | "legacy_unreconciled" | "expired_unreconciled" | "lease_active";
+  observed_at: string;
+  claim_expires_at: string | null;
+  coverage: "current_claim_only" | "unavailable";
+  steps: Array<{
+    step_index: number;
+    state: "runtime_completed" | "runtime_unsuccessful" | "dispatch_without_result" | "no_recorded_dispatch";
+    runtime_status: string | null;
+  }>;
+  independently_verified: false;
+};
+
+const evidenceStates: Record<JobEvidence["state"], string> = {
+  not_running: "No current running claim",
+  legacy_unreconciled: "Legacy execution requires reconciliation",
+  expired_unreconciled: "Execution lease expired; reconciliation required",
+  lease_active: "Execution lease active",
+};
+
+const stepEvidenceStates: Record<JobEvidence["steps"][number]["state"], string> = {
+  runtime_completed: "Runtime completion observed",
+  runtime_unsuccessful: "Unsuccessful runtime result observed",
+  dispatch_without_result: "Dispatch recorded; outcome unknown",
+  no_recorded_dispatch: "No recorded dispatch",
+};
+
 interface Job {
   id: string;
   name: string;
@@ -63,6 +91,11 @@ export default function SequencesPage() {
   const [pendingRuns, setPendingRuns] = React.useState<ReadonlySet<string>>(new Set());
   const [runNotice, setRunNotice] = React.useState<{ scope: ApiPrincipalScope; jobId: string; message: string; retryKey?: string } | null>(null);
   const runKey = (id: string) => JSON.stringify([principal, id]);
+  const evidenceRevision = React.useRef(0);
+  const [evidence, setEvidence] = React.useState<{
+    scope: ApiPrincipalScope; jobId: string; loading: boolean;
+    result?: JobEvidence; error?: string;
+  } | null>(null);
   const jobsRevision = React.useRef(0);
   const tasksRevision = React.useRef(0);
   const [jobsOwner, setJobsOwner] = React.useState<string | null>(null);
@@ -176,6 +209,32 @@ export default function SequencesPage() {
     if (editingConfig) {
       editingConfig.onSave(tempInstructions);
       setEditingConfig(null);
+    }
+  };
+
+  const inspectExecution = async (id: string) => {
+    if (!verifiedJobs || !user?.tenant_id || !user.user_id) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    const revision = ++evidenceRevision.current;
+    const current = () => evidenceRevision.current === revision && isCurrentApiPrincipalScope(scope);
+    setEvidence({ scope, jobId: id, loading: true });
+    try {
+      const { apiClient } = await import("@/lib/api");
+      if (!current()) return;
+      const result = await apiClient.get<JobEvidence>(
+        `/api/automation/jobs/${encodeURIComponent(id)}/interruption-evidence`, scope,
+      );
+      if (!current()) return;
+      if (result.job_id !== id || !(result.state in evidenceStates) ||
+          !Array.isArray(result.steps) || result.independently_verified !== false ||
+          !result.steps.every(step => step.state in stepEvidenceStates)) {
+        throw new Error("Invalid execution evidence");
+      }
+      setEvidence({ scope, jobId: id, loading: false, result });
+    } catch {
+      if (current()) setEvidence({ scope, jobId: id, loading: false,
+        error: "Execution evidence is unavailable. No recovery decision has been made." });
     }
   };
 
@@ -342,6 +401,35 @@ export default function SequencesPage() {
                 </CardHeader>
                 <CardContent>
                   {pendingRuns.has(runKey(job.id)) && <p role="status" className="text-xs mb-2">Execution request in progress. Waiting for the backend response.</p>}
+                  {job.status === "Running" && (
+                    <div className="mb-3 space-y-2">
+                      <Button variant="outline" size="sm"
+                        onClick={() => void inspectExecution(job.id)}>
+                        Inspect execution evidence
+                      </Button>
+                      {evidence?.jobId === job.id && isCurrentApiPrincipalScope(evidence.scope) && (
+                        <div className="rounded-md border p-3 text-sm space-y-2">
+                          {evidence.loading && <p role="status">Reading execution evidence…</p>}
+                          {evidence.error && <p role="alert">{evidence.error}</p>}
+                          {evidence.result && (
+                            <>
+                              <p className="font-medium">{evidenceStates[evidence.result.state]}</p>
+                              <p className="text-xs text-muted-foreground">Snapshot: {new Date(evidence.result.observed_at).toLocaleString()}</p>
+                              {evidence.result.coverage === "unavailable" &&
+                                <p>No current claim evidence is available.</p>}
+                              {evidence.result.steps.map(step => (
+                                <p key={step.step_index}>Step {step.step_index + 1}: {stepEvidenceStates[step.state]}</p>
+                              ))}
+                              <p className="text-xs text-muted-foreground">
+                                Recorded runtime observations are not independent verification of effects.
+                                Missing evidence does not establish that a step never ran. Automatic restart is blocked.
+                              </p>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <Label className="text-xs font-semibold">Task & Agent Chain</Label>
                   <div className="relative flex flex-wrap items-start gap-x-2 gap-y-4 mt-3 text-sm">
                     {job.tasks && job.tasks.map((task: Task, i: number) => (

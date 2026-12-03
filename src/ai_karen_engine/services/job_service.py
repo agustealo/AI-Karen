@@ -89,6 +89,21 @@ class JobService:
             job_id, str(user.tenant_id), created_by=str(user.user_id)
         )
 
+    async def get_job_interruption_evidence(
+        self, job_id: str, *, user: UserData,
+    ) -> Dict[str, Any]:
+        """Owner-scoped current-claim evidence, not a recovery mutation."""
+        self._assert_legacy_cutover()
+        if not isinstance(user, UserData) or user.is_active is not True or user.is_verified is not True:
+            raise AutomationTaskExecutionForbidden("job_evidence_not_authorized")
+        user = self._user(user)
+        result = await self._repository.get_job_interruption_evidence(
+            job_id, str(user.tenant_id), created_by=str(user.user_id),
+        )
+        if result is None:
+            raise JobNotFoundError("Job not found")
+        return result
+
     async def create_job(
         self,
         job_data: Dict[str, Any],
