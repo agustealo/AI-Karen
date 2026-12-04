@@ -13,14 +13,22 @@ on:
       - "src/ai_karen_engine/agent_medusa/**"
       - "scripts/migrate_legacy_automation_jobs.py"
       - "src/ai_karen_engine/core/runtime/direct_capability_executor.py"
+      - "src/ai_karen_engine/core/runtime/task_execution.py"
+      - "src/ai_karen_engine/core/runtime/chat_runtime_contract.py"
+      - "src/ai_karen_engine/auth/session.py"
+      - "tests/core/runtime/test_task_execution.py"
       - "src/ai_karen_engine/core/cortex/routing_intents.py"
       - "src/ai_karen_engine/core/runtime/policy/runtime_policy.py"
       - "tests/core/runtime/test_planner_direct_capability_route.py"
       - "tests/services/automation/**"
+      - "supabase/migrations/*_automation_job_fenced_claims.sql"
+      - "supabase/migrations/*_automation_shared_execution_requests.sql"
+      - "supabase/migrations/*_automation_job_abandonment.sql"
       - "tests/architecture/test_automation_authority.py"
       - "tests/agent_medusa/test_governed_tool_receipts.py"
       - "tests/services/test_governed_tool_cache_contract.py"
       - "tests/api/test_task_definition_routes.py"
+      - "tests/api/test_job_execution_routes.py"
       - "requirements/ci/quality.txt"
       - ".github/workflows/automation-authority-gate.yml"
   push:
@@ -35,14 +43,22 @@ on:
       - "src/ai_karen_engine/agent_medusa/**"
       - "scripts/migrate_legacy_automation_jobs.py"
       - "src/ai_karen_engine/core/runtime/direct_capability_executor.py"
+      - "src/ai_karen_engine/core/runtime/task_execution.py"
+      - "src/ai_karen_engine/core/runtime/chat_runtime_contract.py"
+      - "src/ai_karen_engine/auth/session.py"
+      - "tests/core/runtime/test_task_execution.py"
       - "src/ai_karen_engine/core/cortex/routing_intents.py"
       - "src/ai_karen_engine/core/runtime/policy/runtime_policy.py"
       - "tests/core/runtime/test_planner_direct_capability_route.py"
       - "tests/services/automation/**"
+      - "supabase/migrations/*_automation_job_fenced_claims.sql"
+      - "supabase/migrations/*_automation_shared_execution_requests.sql"
+      - "supabase/migrations/*_automation_job_abandonment.sql"
       - "tests/architecture/test_automation_authority.py"
       - "tests/agent_medusa/test_governed_tool_receipts.py"
       - "tests/services/test_governed_tool_cache_contract.py"
       - "tests/api/test_task_definition_routes.py"
+      - "tests/api/test_job_execution_routes.py"
       - "requirements/ci/quality.txt"
       - ".github/workflows/automation-authority-gate.yml"
   workflow_dispatch:
@@ -89,10 +105,10 @@ jobs:
         run: pytest tests/architecture/test_automation_authority.py -q
 
       - name: Prove runtime task and fresh-principal lifecycle
-        run: pytest tests/services/automation/test_execution.py -q
+        run: pytest tests/services/automation/test_execution.py tests/services/automation/test_job_execution.py tests/core/runtime/test_task_execution.py -q
 
       - name: Prove atomic saved task checkout and fenced execution
-        run: pytest tests/services/automation/test_task_claim_ownership.py tests/services/automation/test_task_verification.py tests/services/automation/test_task_output_verification.py tests/services/automation/test_task_review_history.py tests/services/automation/test_task_tool_receipts.py tests/agent_medusa/test_governed_tool_receipts.py tests/services/test_governed_tool_cache_contract.py tests/api/test_task_definition_routes.py -q
+        run: pytest tests/services/automation/test_task_claim_ownership.py tests/services/automation/test_task_verification.py tests/services/automation/test_task_output_verification.py tests/services/automation/test_task_review_history.py tests/services/automation/test_task_tool_receipts.py tests/agent_medusa/test_governed_tool_receipts.py tests/services/test_governed_tool_cache_contract.py tests/api/test_task_definition_routes.py tests/api/test_job_execution_routes.py -q
 
       - name: Prove queue lease heartbeat
         run: pytest tests/services/automation/test_queue_lease.py -q

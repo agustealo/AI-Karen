@@ -985,3 +985,252 @@ def test_agui_projects_validated_automation_proposal_and_receipt_custom_events()
     ))
     assert [ev["type"] for ev in events3] == ["RUN_FINISHED"]
 
+
+
+@pytest.fixture
+def standalone_save_receipt():
+    return {
+        "task_id": "task_" + "a" * 32,
+        "task_name": "Inspect registered research tools",
+        "agent": "research",
+        "persisted_at": "2026-12-02T18:00:00-05:00",
+        "status": "saved",
+        "replayed": False,
+    }
+
+
+@pytest.mark.parametrize("replayed", [False, True])
+def test_standalone_save_receipt_preserves_original_persistence_evidence(
+    standalone_save_receipt, replayed,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_standalone_task_save_receipt,
+    )
+
+    raw = {**standalone_save_receipt, "replayed": replayed}
+    result = validate_standalone_task_save_receipt(raw)
+    assert result == {**raw, "persisted_at": "2026-12-02T23:00:00+00:00"}
+    assert result is not raw
+    assert "execution_id" not in result
+    assert "cron_id" not in result
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("task_id", "task_short"),
+    ("task_id", "task_" + "G" * 32),
+    ("task_name", "x" * 121),
+    ("task_name", ""),
+    ("agent", "research/foreign"),
+    ("agent", ["research"]),
+    ("persisted_at", "2026-12-02T23:00:00"),
+    ("persisted_at", "2026-02-30T23:00:00Z"),
+    ("persisted_at", "2026-12-02T23:00:00+00:60"),
+    ("persisted_at", "2026-12-02T23:00:00+24:00"),
+    ("persisted_at", "0001-01-01T00:00:00+01:00"),
+    ("persisted_at", 0),
+    ("status", "scheduled"),
+    ("status", "running"),
+    ("status", "Pending"),
+    ("replayed", 1),
+    ("replayed", "false"),
+    ("cron_id", "cron_forged"),
+    ("execution_id", "run_forged"),
+    ("next_run", "tomorrow"),
+    ("tenant_id", "foreign"),
+    ("persisted", True),
+])
+def test_standalone_save_receipt_rejects_invalid_or_unrelated_evidence(
+    standalone_save_receipt, key, value,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_standalone_task_save_receipt,
+    )
+
+    assert validate_standalone_task_save_receipt(
+        {**standalone_save_receipt, key: value}
+    ) is None
+
+
+def test_standalone_save_receipt_cannot_be_promoted_to_scheduled_event(
+    standalone_save_receipt,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_automation_receipt,
+        validate_standalone_task_save_receipt,
+    )
+
+    assert validate_automation_receipt(standalone_save_receipt) is None
+    for key in standalone_save_receipt:
+        assert validate_standalone_task_save_receipt({
+            k: v for k, v in standalone_save_receipt.items() if k != key
+        }) is None
+    projection = AGUIEventProjection(thread_id="thread", run_id="run")
+    projection.begin()
+    events = projection.project(chunk(
+        "complete",
+        response_source="postgresql_automation_schedule",
+        capability_executor="automation.create",
+        structured_content={"automation_receipt": standalone_save_receipt},
+        transcript_persistence_status="persisted",
+    ))
+    assert [event["type"] for event in events] == ["RUN_FINISHED"]
+
+
+@pytest.fixture
+def standalone_proposal_fixture():
+    from datetime import datetime, timezone
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        build_standalone_task_proposal_binding,
+    )
+
+    scope = {
+        "owner_user_id": "user-1",
+        "owner_tenant_id": "tenant-1",
+        "owner_conversation_id": "conversation-1",
+        "original_request": "Save an agent task to inspect available tools",
+        "now": datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc),
+    }
+    payload = {
+        "purpose": "Inspect available tools",
+        "primary_agent": "research",
+        "acceptance_criteria": "Return observed tools only",
+    }
+    return scope, payload, build_standalone_task_proposal_binding(**scope, **payload)
+
+
+def test_standalone_proposal_identity_is_new_per_offer_stable_on_readback(
+    standalone_proposal_fixture,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        build_standalone_task_proposal_binding,
+        validate_standalone_task_proposal_binding,
+        validate_automation_proposal,
+    )
+
+    scope, payload, binding = standalone_proposal_fixture
+    second = build_standalone_task_proposal_binding(**scope, **payload)
+    assert second["commitment_id"] != binding["commitment_id"]
+    for _ in range(2):
+        assert validate_standalone_task_proposal_binding(binding, **scope) == binding
+    assert binding["authorization_granted"] is False
+    assert validate_automation_proposal(binding) is None
+    assert scope["original_request"] not in binding.values()
+
+
+@pytest.mark.parametrize(("key", "replacement"), [
+    ("kind", "recurring_schedule.v1"),
+    ("commitment_id", "commit_" + "a" * 32),
+    ("owner_user_id", "user-2"),
+    ("owner_tenant_id", "tenant-2"),
+    ("owner_conversation_id", "conversation-2"),
+    ("original_request_digest", "a" * 64),
+    ("purpose", "Changed objective"),
+    ("primary_agent", "another-agent"),
+    ("acceptance_criteria", "Changed acceptance criteria"),
+    ("expires_at", "2026-12-03T09:20:00+00:00"),
+    ("authorization_granted", True),
+    ("proposal_digest", "0" * 64),
+    ("cron_id", "cron_forged"),
+    ("execution_id", "run_forged"),
+])
+def test_standalone_proposal_rejects_changed_bound_fields(
+    standalone_proposal_fixture, key, replacement,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_standalone_task_proposal_binding,
+    )
+
+    scope, _, binding = standalone_proposal_fixture
+    assert validate_standalone_task_proposal_binding(
+        {**binding, key: replacement}, **scope,
+    ) is None
+
+
+@pytest.mark.parametrize(("key", "replacement"), [
+    ("owner_user_id", "user-2"),
+    ("owner_tenant_id", "tenant-2"),
+    ("owner_conversation_id", "conversation-2"),
+    ("original_request", "A different task"),
+])
+def test_standalone_proposal_rejects_mismatched_trusted_scope(
+    standalone_proposal_fixture, key, replacement,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_standalone_task_proposal_binding,
+    )
+
+    scope, _, binding = standalone_proposal_fixture
+    assert validate_standalone_task_proposal_binding(
+        binding, **{**scope, key: replacement},
+    ) is None
+
+
+def test_standalone_proposal_expiry_and_required_fields(standalone_proposal_fixture):
+    from datetime import timedelta
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        validate_standalone_task_proposal_binding,
+    )
+
+    scope, _, binding = standalone_proposal_fixture
+    for delta in (timedelta(minutes=30), timedelta(minutes=-1)):
+        assert validate_standalone_task_proposal_binding(
+            binding, **{**scope, "now": scope["now"] + delta},
+        ) is None
+    for key in binding:
+        assert validate_standalone_task_proposal_binding(
+            {k: v for k, v in binding.items() if k != key}, **scope,
+        ) is None
+
+
+@pytest.mark.parametrize(("key", "replacement"), [
+    ("purpose", ""),
+    ("purpose", "x" * 501),
+    ("primary_agent", "agent/foreign"),
+    ("acceptance_criteria", "x" * 4001),
+    ("owner_conversation_id", ""),
+    ("original_request", ""),
+])
+def test_standalone_proposal_rejects_invalid_creation(
+    standalone_proposal_fixture, key, replacement,
+):
+    from ai_karen_engine.core.runtime.automation_receipt_contract import (
+        build_standalone_task_proposal_binding,
+    )
+
+    scope, payload, _ = standalone_proposal_fixture
+    with pytest.raises(ValueError):
+        build_standalone_task_proposal_binding(**{**scope, **payload, key: replacement})
+
+
+@pytest.mark.parametrize("save", [False, True])
+def test_standalone_display_event_is_bounded_and_source_specific(save):
+    key = "standalone_task_save_receipt" if save else "standalone_task_proposal"
+    source = "standalone_task_save" if save else key
+    capability = "automation.task.save" if save else "automation.task.propose"
+    status = "saved" if save else "awaiting_confirmation"
+    stamp = "2026-12-03T12:00:00+00:00"
+    value = (
+        {"task_id": "task_" + "a" * 32, "task_name": "Inspect tools",
+         "agent": "researcher", "persisted_at": stamp, "status": status, "replayed": False}
+        if save else {"purpose": "Inspect tools", "primary_agent": "researcher",
+                      "acceptance_criteria": "", "expires_at": stamp, "status": status, "persisted": False}
+    )
+    meta = dict(response_source=source, capability_executor=capability,
+                runtime_engine="direct_capability", transcript_persistence_status="persisted",
+                structured_content={"status": status, "required_capability": capability, key: value})
+
+    def events(**overrides):
+        p = AGUIEventProjection(thread_id="thread", run_id="run")
+        p.begin()
+        return p.project(chunk("complete", **{**meta, **overrides}))
+
+    assert events()[0]["name"] == f"karen.{key}.v1"
+    assert events()[0]["value"] == value
+    for overrides in (
+        {"response_source": "local_inference"}, {"capability_executor": "automation.create"},
+        {"degraded_mode": True}, {"actual_model": "fabricated"},
+        {"structured_content": {**meta["structured_content"], "proposal_binding": {"private": True}}},
+        {"structured_content": {**meta["structured_content"], key: {**value, "cron_id": "fake"}}},
+    ):
+        assert not any(e.get("name") == f"karen.{key}.v1" for e in events(**overrides))
+    assert events(transcript_persistence_status="unverified")[-1]["type"] == "RUN_ERROR"

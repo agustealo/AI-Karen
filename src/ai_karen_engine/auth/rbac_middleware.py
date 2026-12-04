@@ -110,6 +110,11 @@ class Permission(str, Enum):
     TIMER_READ = "timer:read"
     TIMER_WRITE = "timer:write"
 
+    # Owner-scoped task definition creation (no scheduling or execution).
+    TASK_DEFINITION_CREATE_OWN = "task_definition:create_own"
+    # Admit execution of an owned saved definition, not agent/tool permission.
+    TASK_DEFINITION_EXECUTE_OWN = "task_definition:execute_own"
+
     # Scheduler
     SCHEDULER_READ = "scheduler:read"
     SCHEDULER_WRITE = "scheduler:write"
@@ -266,6 +271,8 @@ def _default_role_entries() -> Dict[str, Dict[str, Any]]:
                 Permission.FILE_EXPLORER_DELETE_EMPTY.value,
                 Permission.PLANNER_READ.value,
                 Permission.PLANNER_WRITE.value,
+                Permission.TASK_DEFINITION_CREATE_OWN.value,
+                Permission.TASK_DEFINITION_EXECUTE_OWN.value,
                 Permission.CARD_STUDIO_READ.value,
                 Permission.CARD_STUDIO_WRITE.value,
                 Permission.TIMER_READ.value,

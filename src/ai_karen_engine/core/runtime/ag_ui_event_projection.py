@@ -16,6 +16,7 @@ from ai_karen_engine.core.runtime.plugin_management_contract import (
 )
 from ai_karen_engine.core.runtime.automation_receipt_contract import (
     validate_automation_proposal,
+    standalone_task_display_event,
     validate_automation_receipt,
 )
 from typing import Any
@@ -439,6 +440,9 @@ class AGUIEventProjection:
                     events.append(self._custom(
                         "karen.automation_proposal.v1", automation_proposal,
                     ))
+            standalone = standalone_task_display_event(meta)
+            if standalone is not None:
+                events.append(self._custom(*standalone))
             if execution_receipt.get("actual_provider") and execution_receipt.get("actual_model") and execution_receipt.get("response_source"):
                 events.append(self._custom("karen.execution_receipt.v1", execution_receipt))
             if receipt["output_truncated"] or "personal_recall_grounded" in receipt:

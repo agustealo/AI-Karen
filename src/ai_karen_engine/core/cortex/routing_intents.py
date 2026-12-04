@@ -1144,6 +1144,53 @@ def _resolve_automation_creation_intent(
     return None
 
 
+# Standalone authoring is distinct from planner commitments and recurring
+# automation. Explicit scope is required; an objective is inert task data.
+_STANDALONE_TASK_PREFIX = re.compile(
+    r"^(?:(?:can|could|would)\s+you\s+(?:please\s+)?)?"
+    r"(?:save|create|add)\s+(?:(?:a|an)\s+)?(?:standalone|agent)\s+task\b",
+    re.IGNORECASE,
+)
+_STANDALONE_TASK_FIELDS = re.compile(
+    r"^\s+(?:to|for)\s+(?P<purpose>.+?)\s+(?:using|with)\s+"
+    r"(?:the\s+)?agent\s+(?P<agent>[A-Za-z0-9_.-]{1,96})"
+    r"(?:\s*;\s*acceptance\s+criteria\s*:\s*(?P<criteria>.+))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_standalone_task_proposal_request(query: Any) -> bool:
+    if not isinstance(query, str) or _is_quoted_or_attributed_request(query):
+        return False
+    return _STANDALONE_TASK_PREFIX.match(_strip_leading_courtesy(query)) is not None
+
+
+def parse_standalone_task_proposal_request(query: Any) -> Optional[Dict[str, str]]:
+    """Bounded explicit authoring syntax, not execution or scheduling consent."""
+    if not is_standalone_task_proposal_request(query) or len(query.strip()) > 4000:
+        return None
+    if any(ord(ch) < 32 and ch not in "\n\t\r" for ch in query):
+        return None
+    normalized = " ".join(_strip_leading_courtesy(query).split())
+    prefix = _STANDALONE_TASK_PREFIX.match(normalized)
+    if prefix is None:
+        return None
+    fields = _STANDALONE_TASK_FIELDS.fullmatch(normalized[prefix.end():])
+    if fields is None:
+        return None
+    purpose = fields["purpose"].strip()
+    criteria = (fields["criteria"] or "").strip()
+    if (
+        not 1 <= len(purpose) <= 500 or len(criteria) > 4000
+        or any(ord(ch) < 32 for ch in purpose + criteria)
+        or re.search(r"\b(?:daily|recurring|every\s+day|weekly|monthly|cron)\b", purpose, re.IGNORECASE)
+        or re.search(r"\b(?:and|then)\s+(?:run|execute|schedule|start)\b", purpose + " " + criteria, re.IGNORECASE)
+        or ";" in purpose
+    ):
+        return None
+    return {"purpose": purpose, "primary_agent": fields["agent"], "acceptance_criteria": criteria}
+
+
 def resolve_capability_decision(
     query: str,
     *,
@@ -1158,6 +1205,13 @@ def resolve_capability_decision(
             requires_tool=False, requires_live_data=False,
             capability=GENERATED_TEXT_ARTIFACT_CAPABILITY,
             allow_llm_only=False, requires_chat_capable_model=True,
+        )
+    if is_standalone_task_proposal_request(query):
+        return CapabilityDecision(
+            intent="automation.task.propose", confidence=confidence,
+            requires_tool=True, requires_live_data=True,
+            capability="automation.task.propose", allow_llm_only=False,
+            requires_chat_capable_model=False,
         )
     research_continuation = research_continuation and is_research_paper_followup(query)
     handoff_question = parse_research_handoff_question(query)

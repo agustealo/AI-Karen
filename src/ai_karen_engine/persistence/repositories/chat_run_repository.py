@@ -18,6 +18,10 @@ from typing import Any, Optional
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_karen_engine.core.runtime.automation_receipt_contract import (
+    STANDALONE_TASK_EVENT_VALIDATORS,
+    standalone_task_display_event,
+)
 from ai_karen_engine.core.runtime.presentation_contract import (
     contains_revocable_code_artifact,
 )
@@ -356,6 +360,39 @@ class SqlChatRunRepository:
             )
             return result.scalar_one_or_none() is not None
 
+    async def lock_active_lease(self, lease: ChatRunLease, *, db_session: AsyncSession) -> bool:
+        """Hold the original active lease against Stop and reclaim until commit."""
+        if not db_session.in_transaction():
+            return False
+        scope = self._scope(
+            lease, run_id=lease.transport_run_id, request_id=lease.request_id,
+            correlation_id=lease.correlation_id, submission_id=lease.submission_id,
+        )
+        # Check again after acquisition: wall-clock expiry can occur while
+        # waiting for a conflicting writer, even without a row update.
+        predicate = """
+            WHERE execution_id = CAST(:execution AS uuid)
+              AND tenant_id = CAST(:tenant AS uuid)
+              AND user_id = CAST(:owner AS uuid)
+              AND conversation_id = CAST(:conversation AS uuid)
+              AND transport_run_id = :run_id
+              AND request_id = :request_id
+              AND correlation_id = :correlation_id
+              AND submission_id IS NOT DISTINCT FROM CAST(:submission_id AS text)
+              AND lease_token = CAST(:token AS uuid)
+              AND status = 'running' AND cancel_requested_at IS NULL
+              AND lease_expires_at > clock_timestamp()
+        """
+        locked = await db_session.execute(text(
+            "SELECT 1 FROM public.runtime_chat_runs " + predicate + " FOR UPDATE"
+        ), scope)
+        if locked.scalar_one_or_none() is None:
+            return False
+        fresh = await db_session.execute(text(
+            "SELECT 1 FROM public.runtime_chat_runs " + predicate
+        ), scope)
+        return fresh.scalar_one_or_none() is not None
+
     async def finish(
         self,
         lease: ChatRunLease,
@@ -525,9 +562,15 @@ class SqlChatRunRepository:
             "karen.agent_step", "karen.tool_activity", "karen.learning_decision",
             "karen.approval_required", "karen.status", "karen.warning",
             "karen.checkpoint",
+            *STANDALONE_TASK_EVENT_VALIDATORS,
             }
         ):
             raise ValueError("unsupported_chat_projection_custom_event")
+        standalone_event = event_type == "CUSTOM" and event.get("name") in STANDALONE_TASK_EVENT_VALIDATORS
+        if standalone_event:
+            validated = STANDALONE_TASK_EVENT_VALIDATORS[event["name"]](event.get("value"))
+            if set(event) != {"type", "name", "value"} or validated is None or validated != event.get("value"):
+                raise ValueError("invalid_chat_projection_standalone_event")
         if event_type == "CUSTOM" and event.get("name") == "karen.execution_receipt.v1":
             value = event.get("value")
             if not isinstance(value, Mapping) or (
@@ -591,7 +634,31 @@ class SqlChatRunRepository:
             if row is None:
                 raise ValueError("chat_projection_run_unavailable")
             status = str(row["status"])
-            if event_type == "RUN_FINISHED":
+            if standalone_event:
+                # No running/cancelled run may publish a save receipt or a
+                # confirmation proposal. Match the exact committed assistant
+                # payload, not merely a well-shaped event or a terminal label.
+                allowed = False
+                if status == "completed" and row["terminal_at"] is not None and row["assistant_message_id"] is not None:
+                    from ai_karen_engine.services.database.repositories.postgres_conversation_repository import (
+                        PostgresConversationRepository,
+                    )
+
+                    verified = await PostgresConversationRepository.lock_verified_completed_response(
+                        session, tenant_id=lease.tenant_id, user_id=lease.user_id,
+                        conversation_id=lease.conversation_id,
+                        assistant_message_id=str(row["assistant_message_id"]),
+                    )
+                    if verified is not None:
+                        execution_id, digest, assistant = verified
+                        allowed = (
+                            execution_id == lease.execution_id
+                            and digest == row["assistant_message_digest"]
+                            and assistant.metadata.get("source") == "chat_runtime"
+                            and assistant.metadata.get("request_id") == lease.request_id
+                            and standalone_task_display_event(assistant.metadata) == (event["name"], event["value"])
+                        )
+            elif event_type == "RUN_FINISHED":
                 allowed = (
                     status == "completed"
                     and row["terminal_at"] is not None
@@ -683,6 +750,19 @@ class SqlChatRunRepository:
                 if event_type in {"RUN_FINISHED", "RUN_ERROR"}:
                     raise ValueError("chat_projection_terminal_already_recorded")
                 raise ValueError("chat_projection_post_terminal_event")
+            if standalone_event:
+                duplicate = await session.execute(text("""
+                    SELECT 1 FROM public.runtime_chat_run_events
+                    WHERE execution_id = CAST(:execution AS uuid)
+                      AND tenant_id = CAST(:tenant AS uuid)
+                      AND user_id = CAST(:owner AS uuid)
+                      AND conversation_id = CAST(:conversation AS uuid)
+                      AND event_type = 'CUSTOM'
+                      AND event_payload::jsonb ->> 'name' = :name
+                    LIMIT 1
+                """), self._scope(lease, name=event["name"]))
+                if duplicate.scalar_one_or_none() is not None:
+                    raise ValueError("chat_projection_duplicate_standalone_event")
             written = await session.execute(
                 text("""
                     INSERT INTO public.runtime_chat_run_events (

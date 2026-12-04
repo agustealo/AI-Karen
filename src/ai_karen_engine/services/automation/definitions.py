@@ -7,17 +7,20 @@ here.
 
 from __future__ import annotations
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 import json
 import uuid
 from datetime import datetime, time as clock_time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Awaitable, Callable
 
 from croniter import croniter
 
 from ai_karen_engine.agents import get_agent_integration_service
 from ai_karen_engine.core.runtime.task_output_verification import validate_contract
 from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.core.runtime.automation_receipt_contract import StandaloneTaskSaveResult
 from ai_karen_engine.persistence.repositories.automation_repository import (
     SqlAutomationRepository,
     get_automation_repository,
@@ -37,6 +40,17 @@ def _require_identity(user: UserData) -> None:
         raise AutomationDefinitionError("Authenticated user_id is required")
     if not str(user.tenant_id or "").strip() or str(user.tenant_id) == "default":
         raise AutomationDefinitionError("Explicit tenant_id is required")
+
+
+def _require_task_creation(user: UserData) -> None:
+    """Apply the same own-definition entitlement to HTTP and chat authors."""
+    from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
+
+    _require_identity(user)
+    if not get_rbac_manager().has_permission(
+        user, Permission.TASK_DEFINITION_CREATE_OWN,
+    ):
+        raise PermissionError("task_definition_create_not_authorized")
 
 
 def slugify_task_type(name: str) -> str:
@@ -121,23 +135,38 @@ class AutomationDefinitionService:
 
     async def _normalize_task_record(
         self, payload: Dict[str, Any], *, record_id: Optional[str] = None,
+        require_medusa: bool = False,
     ) -> Dict[str, Any]:
         """One validation and agent registry path for UI and chat task authors."""
         primary_agent = str(payload.get("primaryAgent") or "").strip()
         if not primary_agent:
             raise AutomationDefinitionError("primaryAgent is required")
 
-        # Compatibility metadata lookup only. Execution authority remains ChatRuntime.
-        integration = get_agent_integration_service()
-        await integration.initialize()
-        if not await integration.get_agent_info(primary_agent):
-            raise AutomationNotFoundError(f"Primary agent {primary_agent} not found")
-
         sub_agents = list(payload.get("subAgents") or [])
-        for sub_agent in sub_agents:
-            agent_id = str(sub_agent.get("agentId") or "").strip()
-            if agent_id and not await integration.get_agent_info(agent_id):
-                raise AutomationNotFoundError(f"Sub-agent {agent_id} not found")
+        if require_medusa:
+            # Standalone chat authoring uses the same canonical target registry
+            # as proposal and save admission. Never reintroduce a legacy agent
+            # registry requirement after Medusa accepted the exact target.
+            from ai_karen_engine.agent_medusa.registry import get_medusa_registry
+
+            if sub_agents:
+                raise AutomationDefinitionError("Standalone chat tasks do not delegate sub-agents")
+            registry = get_medusa_registry()
+            await registry.initialize()
+            health = await registry.get_agent_health(primary_agent)
+            if health.get("healthy") is not True or health.get("lifecycle_state") != "active":
+                raise AutomationNotFoundError(f"Primary agent {primary_agent} not found or unavailable")
+        else:
+            # Existing UI and recurring definitions still accept compatibility
+            # metadata. This is not execution permission; migration is separate.
+            integration = get_agent_integration_service()
+            await integration.initialize()
+            if not await integration.get_agent_info(primary_agent):
+                raise AutomationNotFoundError(f"Primary agent {primary_agent} not found")
+            for sub_agent in sub_agents:
+                agent_id = str(sub_agent.get("agentId") or "").strip()
+                if agent_id and not await integration.get_agent_info(agent_id):
+                    raise AutomationNotFoundError(f"Sub-agent {agent_id} not found")
 
         record = {
             "id": record_id or f"task_{uuid.uuid4().hex[:12]}",
@@ -168,12 +197,77 @@ class AutomationDefinitionService:
         *,
         user: UserData,
     ) -> Dict[str, Any]:
-        _require_identity(user)
+        _require_task_creation(user)
         record = await self._normalize_task_record(payload)
         return await self._repository.create_task(
             tenant_id=str(user.tenant_id),
             created_by=str(user.user_id),
             record=record,
+        )
+
+    async def create_chat_task_definition(
+        self,
+        *,
+        user: UserData,
+        purpose: str,
+        primary_agent: str,
+        conversation_id: str,
+        commitment_id: str,
+        authorize_write: Callable[[AsyncSession], Awaitable[None]],
+        acceptance_criteria: str = "",
+    ) -> StandaloneTaskSaveResult:
+        """Save an authorized standalone task using the existing definition authority.
+
+        The runtime caller must establish user authorization, conversation
+        ownership and a stable server-owned commitment identity before calling.
+        The trusted runtime guard must revalidate those authorities inside the
+        actual storage transaction. This is not an HTTP entrypoint or a permission grant. The same
+        commitment ID must be reused after an uncertain response, not generated
+        anew per transport attempt. A changed payload under the same identity
+        is rejected by the shared repository fence.
+        """
+        _require_task_creation(user)
+        if not isinstance(purpose, str):
+            raise AutomationDefinitionError("Task purpose must be a string")
+        purpose = " ".join(purpose.split())
+        if not purpose or len(purpose) > 500:
+            raise AutomationDefinitionError("Task purpose must be 1-500 characters")
+        if not isinstance(primary_agent, str) or not primary_agent.strip():
+            raise AutomationDefinitionError("A registered primary agent is required")
+        if not isinstance(acceptance_criteria, str) or len(acceptance_criteria) > 4000:
+            raise AutomationDefinitionError("Acceptance criteria must be at most 4000 characters")
+        for label, value in (
+            ("conversation", conversation_id), ("commitment", commitment_id),
+        ):
+            if (
+                not isinstance(value, str)
+                or not 1 <= len(value) <= 128
+                or any(ch.isspace() or ord(ch) < 32 for ch in value)
+            ):
+                raise AutomationDefinitionError(f"A valid {label} identity is required")
+
+        identity = json.dumps(
+            ["karen-chat-standalone-v1", str(user.tenant_id), str(user.user_id),
+             conversation_id, commitment_id],
+            separators=(",", ":"),
+        )
+        record = await self._normalize_task_record(
+            {
+                "name": purpose[:120],
+                "description": purpose,
+                "primaryAgent": primary_agent,
+                "primaryAgentInstructions": purpose,
+                "taskType": slugify_task_type(purpose[:80]),
+                "acceptanceCriteria": acceptance_criteria,
+            },
+            record_id=f"task_{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}",
+            require_medusa=True,
+        )
+        return await self._repository.create_chat_task_definition(
+            tenant_id=str(user.tenant_id),
+            created_by=str(user.user_id),
+            task_record=record,
+            authorize_write=authorize_write,
         )
 
     async def create_chat_recurring_task(

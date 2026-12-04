@@ -974,3 +974,75 @@ async def test_journal_retains_exact_receipt_request_identity(monkeypatch):
     }
     assert await repository.SqlChatRunRepository().append_projected_event(owned, event=event) == 1
     assert tx.stored[0]["event_payload"] == event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save", [False, True])
+async def test_standalone_journal_requires_exact_completed_response(monkeypatch, save):
+    from ai_karen_engine.services.database.repositories.postgres_conversation_repository import (
+        PostgresConversationRepository,
+    )
+    from ai_karen_engine.services.database.repositories.conversation_repository import Message
+    owned = lease()
+    key = "standalone_task_save_receipt" if save else "standalone_task_proposal"
+    capability = "automation.task.save" if save else "automation.task.propose"
+    status = "saved" if save else "awaiting_confirmation"
+    stamp = "2026-12-03T12:00:00+00:00"
+    value = (
+        {"task_id": "task_" + "a" * 32, "task_name": "Inspect tools", "agent": "researcher",
+         "persisted_at": stamp, "status": status, "replayed": False}
+        if save else {"purpose": "Inspect tools", "primary_agent": "researcher",
+                      "acceptance_criteria": "", "expires_at": stamp, "status": status, "persisted": False}
+    )
+    event = {"type": "CUSTOM", "name": f"karen.{key}.v1", "value": value}
+    message = Message(id="assistant", conversation_id=THREAD, tenant_id=TENANT,
+        role="assistant", content="canonical response", metadata={
+            "source": "chat_runtime", "request_id": owned.request_id,
+            "runtime_engine": "direct_capability",
+            "response_source": "standalone_task_save" if save else key,
+            "capability_executor": capability,
+            "structured_content": {"status": status, "required_capability": capability, key: value},
+        })
+
+    class JournalTransaction(Transaction):
+        async def execute(self, statement, params):
+            if "event_payload::jsonb ->> 'name'" in str(statement):
+                return SimpleNamespace(scalar_one_or_none=lambda: next(
+                    (1 for item in self.stored if item["event_payload"].get("name") == params["name"]), None,
+                ))
+            return await super().execute(statement, params)
+
+    tx = JournalTransaction(status="completed")
+    scoped(monkeypatch, tx)
+    proof = (owned.execution_id, "a" * 64, message)
+
+    async def verify(session, **scope):
+        assert session is tx
+        assert scope["tenant_id"] == TENANT and scope["user_id"] == OWNER
+        assert scope["conversation_id"] == THREAD
+        return proof
+
+    monkeypatch.setattr(PostgresConversationRepository, "lock_verified_completed_response", staticmethod(verify))
+    repo = repository.SqlChatRunRepository()
+    for invalid in (
+        {**event, "private": "secret"},
+        {**event, "value": {**value, "cron_id": "fake"}},
+    ):
+        with pytest.raises(ValueError, match="invalid_chat_projection_standalone_event"):
+            await repo.append_projected_event(owned, event=invalid)
+    assert not tx.queries
+    for invalid_status in ("running", "cancelled", "failed"):
+        tx.status = invalid_status
+        with pytest.raises(ValueError, match="not_active"):
+            await repo.append_projected_event(owned, event=event)
+    tx.status = "completed"
+    forged = {**event, "value": {**value, "agent" if save else "primary_agent": "other"}}
+    with pytest.raises(ValueError, match="not_active"):
+        await repo.append_projected_event(owned, event=forged)
+    assert await repo.append_projected_event(owned, event=event) == 1
+    assert tx.stored[0]["event_payload"] == event
+    with pytest.raises(ValueError, match="duplicate_standalone_event"):
+        await repo.append_projected_event(owned, event=event)
+    await repo.append_projected_event(owned, event={"type": "RUN_FINISHED", "threadId": THREAD, "runId": RUN_ID})
+    with pytest.raises(ValueError, match="post_terminal_event"):
+        await repo.append_projected_event(owned, event=event)
