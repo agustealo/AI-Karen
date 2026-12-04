@@ -1062,6 +1062,7 @@ export function KarenCopilotControlledChat({
               pluginId={fileExplorerPluginId}
               onAttach={attachFiles}
               existingAttachments={attachments}
+              attachmentSubmissionSupported={revisionBoundSubmission && attachmentDraftSubmission}
               disabled={attachmentEditsDisabled} />}
             {onOpenAgents && <KarenComposerAgentDiscovery onOpenAgents={onOpenAgents}
               disabled={draftStatus !== "ready" || !draftSynced || agent.isRunning || failedSubmission !== null} />}

@@ -60,7 +60,8 @@ vi.mock("@copilotkit/react-core/v2", () => ({
 }));
 
 vi.mock("@/components/chat/KarenComposerFileExplorer", () => ({
-  KarenComposerFileExplorer: ({ pluginId }: { pluginId: string }) => <div data-testid="composer-file-browser">{pluginId}</div>,
+  KarenComposerFileExplorer: ({ pluginId, attachmentSubmissionSupported }: { pluginId: string; attachmentSubmissionSupported?: boolean }) =>
+    <div data-testid="composer-file-browser" data-submission-supported={String(attachmentSubmissionSupported === true)}>{pluginId}</div>,
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -1169,6 +1170,26 @@ describe("KIS-UX-02A: search to canonical persisted composer draft", () => {
 
 
 describe("KUI-004B2B composer file eligibility", () => {
+  it("uses the history gate capability pair for attachment submission guidance, including withdrawal", () => {
+    const view = render(<KarenCopilotControlledChat conversationId={THREAD} fileExplorerPluginId="file-explorer" />);
+    act(() => input().onChange("Keep this draft"));
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+    const browser = () => screen.getByTestId("composer-file-browser");
+    expect(browser().getAttribute("data-submission-supported")).toBe("false");
+    sdk.attachmentDraftSubmission = true;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} fileExplorerPluginId="file-explorer" />);
+    expect(browser().getAttribute("data-submission-supported")).toBe("false");
+    sdk.revisionBoundSubmission = true;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} fileExplorerPluginId="file-explorer" />);
+    expect(browser().getAttribute("data-submission-supported")).toBe("true");
+    sdk.attachmentDraftSubmission = false;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} fileExplorerPluginId="file-explorer" />);
+    expect(browser().getAttribute("data-submission-supported")).toBe("false");
+    expect(input().value).toBe("Keep this draft");
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+  });
+
   it("removes the file browser on eligibility revocation without changing the draft or sending", () => {
     const view = render(<KarenCopilotControlledChat conversationId={THREAD} />);
     expect(screen.queryByTestId("composer-file-browser")).toBeNull();
