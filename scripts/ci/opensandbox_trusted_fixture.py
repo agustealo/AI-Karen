@@ -13,6 +13,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import tomllib
 import uuid
 from datetime import timedelta
@@ -165,6 +166,22 @@ def verify_guest(row: dict, runtime: str, image_id: str, sandbox_id: str) -> str
     return sidecar
 
 
+def verify_timeout_result(result, state, elapsed: float) -> None:
+    # Pinned upstream foreground path classifies delivered deadline kills as
+    # CommandTimeout. The detached/background path does not classify them.
+    require(bool(result.id) and state.id == result.id, "timeout_identity_mismatch")
+    require(result.error is not None and result.error.name == "CommandTimeout" and
+            result.error.exit_code == -1 and result.complete is None,
+            "explicit_timeout_evidence_required")
+    require(state.running is False and state.exit_code == -1 and
+            isinstance(state.error, str) and state.error.startswith("command timed out after 5s: "),
+            "timeout_terminal_status_required")
+    require(4.5 <= elapsed <= 15, "timeout_elapsed_outside_bound")
+    require(state.started_at is not None and state.finished_at is not None and
+            4.5 <= (state.finished_at - state.started_at).total_seconds() <= 12,
+            "timeout_provider_duration_outside_bound")
+
+
 async def run_fixture(args, report: dict) -> None:
     config = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
     domain, runtime, execd_ref, egress_ref = validate_config(config)
@@ -311,10 +328,13 @@ async def run_fixture(args, report: dict) -> None:
                     require(connections == 1, "guest_reached_host_canary")
                 report["single_tcp_canary"] = "passed"
 
-                timed = await sandbox.commands.run(
-                    "sleep 30", opts=RunCommandOpts(background=True, timeout=timedelta(seconds=2)))
-                require(bool(timed.id), "timeout_command_id_missing")
-                await stopped(timed.id)
+                started = time.monotonic()
+                async with asyncio.timeout(15):
+                    timed = await command("sleep 30", seconds=5)
+                    elapsed = time.monotonic() - started
+                    require(bool(timed.id), "timeout_command_id_missing")
+                    timeout_state = await sandbox.commands.get_command_status(timed.id)
+                verify_timeout_result(timed, timeout_state, elapsed)
                 report["provider_timeout"] = "passed"
                 running = await sandbox.commands.run(
                     "sleep 30", opts=RunCommandOpts(background=True, timeout=timedelta(seconds=25)))

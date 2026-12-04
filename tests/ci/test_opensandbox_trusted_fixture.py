@@ -4,6 +4,8 @@ import importlib.util
 from pathlib import Path
 import unittest
 import tempfile
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/ci/opensandbox_trusted_fixture.py"
 spec = importlib.util.spec_from_file_location("opensandbox_trusted_fixture", SCRIPT)
@@ -61,6 +63,35 @@ class FixtureContractTests(unittest.TestCase):
             path.write_bytes(b"not the published wheel")
             with self.assertRaisesRegex(fixture.QualificationError, "sdk_wheel_hash_mismatch"):
                 fixture.verify_sdk_wheel(path)
+
+    def test_timeout_requires_explicit_classification_and_duration(self):
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        error = SimpleNamespace(name="CommandTimeout", exit_code=-1)
+        result = SimpleNamespace(id="command-1", error=error, complete=None)
+        status = SimpleNamespace(id="command-1", running=False, exit_code=-1,
+                                 error="command timed out after 5s: signal: killed",
+                                 started_at=start, finished_at=start + timedelta(seconds=5))
+        fixture.verify_timeout_result(result, status, 5.1)
+        for wrong in (
+            dict(error=SimpleNamespace(name="CommandExecError", exit_code=-1)),
+            dict(error=SimpleNamespace(name="CommandTimeout", exit_code=7)),
+            dict(error=None), dict(complete=object()), dict(id="other"),
+        ):
+            modified = SimpleNamespace(**(vars(result) | wrong))
+            with self.subTest(wrong=wrong), self.assertRaises(fixture.QualificationError):
+                fixture.verify_timeout_result(modified, status, 5.1)
+        for wrong in (
+            dict(error="signal: killed"), dict(error="command timed out after 2s: signal: killed"),
+            dict(running=True), dict(exit_code=7), dict(id="other"),
+            dict(finished_at=start + timedelta(milliseconds=100)),
+            dict(finished_at=None),
+        ):
+            modified = SimpleNamespace(**(vars(status) | wrong))
+            with self.subTest(wrong=wrong), self.assertRaises(fixture.QualificationError):
+                fixture.verify_timeout_result(result, modified, 5.1)
+        for elapsed in (0.1, 30):
+            with self.assertRaises(fixture.QualificationError):
+                fixture.verify_timeout_result(result, status, elapsed)
 
     def test_reject_mutable_and_malformed_images(self):
         for value in ("python:latest", "python@sha256:abc", "-evil@sha256:" + "a" * 64,
