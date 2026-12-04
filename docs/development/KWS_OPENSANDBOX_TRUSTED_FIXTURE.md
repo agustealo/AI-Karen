@@ -4,7 +4,7 @@ Status: SOURCE_CANDIDATE, live NOT_RUN. Related [workspace continuity PR #1484](
 
 ## Candidate and prerequisites
 
-- OpenSandbox 1.3.0 candidate, upstream source 8408f65fbee36f6ffc04f04569ecb8cb3164983f; annotated release tag and build-source discrepancy recorded in #1484. Obtain and verify precise artifact provenance, wheel/dependency hashes and platform-specific image digests before installation. No image digests were established here.
+- OpenSandbox 1.3.0 candidate, upstream source 8408f65fbee36f6ffc04f04569ecb8cb3164983f; annotated release tag and build-source discrepancy recorded in #1484. Published core image digests and SDK/server wheel checksums are recorded in [candidate inventory](../../scripts/ci/opensandbox_candidate.json). They establish expected identity only; artifact bytes, provenance, transitive locks and native platform manifests remain unverified.
 - Dedicated disposable Linux test host, local Docker Unix socket, installed Kata OCI runtime, no production workloads, no user data/credentials and no access to Karen services. Only use a dedicated sandbox server API key. The harness does not install or start the provider, pull images, modify firewall rules or run operator-provided code.
 - Upstream [configuration](https://github.com/opensandbox-group/OpenSandbox/blob/8408f65fbee36f6ffc04f04569ecb8cb3164983f/server/configuration.md) and [network security](https://github.com/opensandbox-group/OpenSandbox/blob/8408f65fbee36f6ffc04f04569ecb8cb3164983f/docs/guides/network-security.md) document gVisor incompatibility with integrated egress. Candidate: explicit Kata + bridge + dns+nft; no fallback to runc.
 - Loopback server and guest ports; digest-pinned workload, execd and egress images already present for the native architecture. No host binds, no privileged workload, NET_ADMIN and NET_RAW dropped, no-new-privileges, finite PID/CPU/memory limits. Supplied TOML must be actual server configuration; its validation is not proof of how server launched. Independently observe Docker workload configuration AFTER allocation and BEFORE fixed fixture commands; not an admission boundary for hostile images.
@@ -14,7 +14,7 @@ Status: SOURCE_CANDIDATE, live NOT_RUN. Related [workspace continuity PR #1484](
 ```bash
 python scripts/ci/opensandbox_trusted_fixture.py \
   --dedicated-lab --config "$LAB_CONFIG" --image "$VERIFIED_PYTHON_IMAGE" \
-  --arch amd64 --canary-ip "$LAB_PRIVATE_IP"
+  --arch amd64 --canary-ip "$LAB_PRIVATE_IP" --sdk-wheel "$VERIFIED_SDK_WHEEL"
 ```
 
 Repeat with arm64 on actual ARM64 hardware. Record host kernel/Kata versions, image provenance, actual runtime and exact repository revision alongside JSON report. Do not publish API keys, raw Docker inspect output, provider exception bodies or private config.
@@ -33,3 +33,11 @@ python -m unittest discover -s tests/ci -p test_opensandbox_trusted_fixture.py -
 ```
 
 Dedicated offline CI runs source-only checks on applicable PRs. No privileged host workflow is triggered. No mocks qualify a live provider. Real qualification remains blocked on verified images, compatible dedicated host and execution. Existing main and review gates remain intact.
+
+## KWS-01B.2 — release identity and supply-chain evidence (2026-12-04)
+
+- Published BOM pins server, execd and egress; the fixture now rejects unrelated digest-pinned execd/egress images. Server image is an inventory candidate, not proof of the running management process. The lab may use a separately reviewed server wheel instead; establish actual launch provenance separately. A matching local SDK wheel hash is required before SDK import; it does not attest the installed files or transitive dependencies.
+- [Build-to-tag comparison](https://github.com/opensandbox-group/OpenSandbox/compare/380db891f9aa135b237a4dcc77fb95cd75394e71...8408f65fbee36f6ffc04f04569ecb8cb3164983f) is three commits ahead, including finalized BOM and substantive execd cgroup QoS changes. Do not assume tag equals build source. Nine inspected fixture-facing Python/config/package files have identical Git blobs at both revisions; execd and isolated API differences remain relevant for later qualification. No binary reproduction performed.
+- [Upstream release verification](https://github.com/opensandbox-group/OpenSandbox/blob/8408f65fbee36f6ffc04f04569ecb8cb3164983f/docs/community/release-verification.md) explicitly reports umbrella signing/provenance gaps; [#2463](https://github.com/opensandbox-group/OpenSandbox/issues/2463) tracks the issue. No signature waiver. PyPI shows published SDK/server 1.3.0 wheels without provenance. The 1.3.0 interpreter SDK is declared in the BOM but its exact published artifact was not independently recovered; not needed for this low-level fixed fixture. No fallback or dependency installation.
+- [Server package metadata](https://github.com/opensandbox-group/OpenSandbox/blob/380db891f9aa135b237a4dcc77fb95cd75394e71/server/pyproject.toml) requires FastAPI >=0.137.0; Karen [requirements.txt](https://github.com/agustealo/AI-Karen/blob/ed02bc348f967cabfe9e8955572150696a61b9dd/requirements.txt) pins 0.136.1. Keep control plane separate; never install the server into Karen's runtime. SDK httpx constraints include Karen's 0.28.1, but full resolution is NOT_RUN. No changes to production requirements.
+- Required before distribution: obtain actual release asset and validate SHA-256; compare bytes to versioned BOM; resolve and validate OCI manifests and native platform child digests; verify signatures/attestations or qualify a reviewed independently built release from a pinned source with reproducible inputs and signed provenance. Obtain complete hash-locked transitive wheel sets per target; scan actual images and dependency closure, produce SBOM/license notices, qualify workload image and Kata host/runtime dependencies. No vulnerability or license clearance claimed. No production activation. Real host tests and KCON-520 remain NOT_RUN/unchecked.

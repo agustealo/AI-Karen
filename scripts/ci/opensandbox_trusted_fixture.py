@@ -19,7 +19,8 @@ from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-SDK_VERSION = "1.3.0"
+CANDIDATE = json.loads(Path(__file__).with_name("opensandbox_candidate.json").read_text(encoding="utf-8"))
+SDK_VERSION = CANDIDATE["release"]
 DIGEST = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9./:_-]*@sha256:[0-9a-f]{64}")
 RUN_LABEL = "karen.qual.run"
 ID_LABEL = "opensandbox.io/id"
@@ -41,6 +42,19 @@ def pinned_image(value: str) -> str:
     require(isinstance(value, str) and DIGEST.fullmatch(value) is not None,
             "image_digest_required")
     return value
+
+
+def verify_sdk_wheel(path: Path) -> None:
+    expected = CANDIDATE["wheels"]["sdk"]
+    require(path.name == expected["name"] and path.is_file(), "sdk_wheel_required")
+    require(path.stat().st_size <= 2 * 1024 * 1024, "sdk_wheel_size_limit")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    require(digest == expected["sha256"], "sdk_wheel_hash_mismatch")
+
+
+def canonical_image(ref: str) -> str:
+    return pinned_image(ref).removeprefix("docker.io/")
 
 
 def validate_config(config: dict) -> tuple[str, str, str, str]:
@@ -70,9 +84,13 @@ def validate_config(config: dict) -> tuple[str, str, str, str]:
     # DNS-only policy cannot establish direct-IP denial.
     require(egress.get("mode") == "dns+nft", "direct_ip_egress_fence_required")
     require(not egress.get("upstream_proxy"), "unexpected_upstream_proxy")
-    return (f"127.0.0.1:{port}", name,
-            pinned_image(runtime.get("execd_image", "")),
-            pinned_image(egress.get("image", "")))
+    execd = pinned_image(runtime.get("execd_image", ""))
+    egress_ref = pinned_image(egress.get("image", ""))
+    require(canonical_image(execd) == canonical_image(CANDIDATE["images"]["execd"]),
+            "execd_candidate_digest_mismatch")
+    require(canonical_image(egress_ref) == canonical_image(CANDIDATE["images"]["egress"]),
+            "egress_candidate_digest_mismatch")
+    return (f"127.0.0.1:{port}", name, execd, egress_ref)
 
 
 def docker_json(*args: str):
@@ -87,7 +105,8 @@ def docker_json(*args: str):
 
 def inspect_image(ref: str, arch: str) -> str:
     row, = docker_json("image", "inspect", pinned_image(ref))
-    require(ref in (row.get("RepoDigests") or []), "local_image_digest_mismatch")
+    require(canonical_image(ref) in {canonical_image(d) for d in (row.get("RepoDigests") or [])},
+            "local_image_digest_mismatch")
     require(row.get("Os") == "linux" and row.get("Architecture") == arch,
             "native_image_architecture_mismatch")
     return row["Id"]
@@ -151,6 +170,8 @@ async def run_fixture(args, report: dict) -> None:
     domain, runtime, execd_ref, egress_ref = validate_config(config)
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
     require(arch == args.arch, "native_host_architecture_required")
+    verify_sdk_wheel(Path(args.sdk_wheel))
+    report["sdk_wheel_hash"] = "matched_published_metadata"
     require(importlib.metadata.version("opensandbox") == SDK_VERSION, "sdk_version_mismatch")
     import httpx
     from opensandbox.config import ConnectionConfig
@@ -334,6 +355,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, help="Dedicated host's OpenSandbox TOML config")
     parser.add_argument("--image", required=True, help="Pre-pulled, reviewed Python image by digest")
+    parser.add_argument("--sdk-wheel", required=True, help="Local published SDK wheel used for lab installation")
     parser.add_argument("--arch", choices=("amd64", "arm64"), required=True)
     parser.add_argument("--canary-ip", required=True, help="Dedicated lab host's private IPv4 address")
     parser.add_argument("--dedicated-lab", action="store_true", required=True,

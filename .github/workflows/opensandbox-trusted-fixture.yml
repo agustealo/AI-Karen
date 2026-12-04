@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - scripts/ci/opensandbox_trusted_fixture.py
+      - scripts/ci/opensandbox_candidate.json
       - tests/ci/test_opensandbox_trusted_fixture.py
       - .github/workflows/opensandbox-trusted-fixture.yml
   workflow_dispatch:
