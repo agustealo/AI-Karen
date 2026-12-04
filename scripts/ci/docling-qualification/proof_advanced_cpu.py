@@ -14,6 +14,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import torch
+from docling_core.types.doc import DocItemLabel
 from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
 from docling.datamodel.base_models import ConversionStatus, InputFormat
 from docling.datamodel.object_detection_engine_options import TransformersObjectDetectionEngineOptions
@@ -24,6 +25,7 @@ from docling.datamodel.pipeline_options import (
 from docling.document_converter import DocumentConverter, PdfFormatOption
 
 from proof_native_pdf import pdf, require, stream
+from heron_label_compatibility import derive_assets
 
 ASSETS = Path("/assets")
 MANIFEST = Path(__file__).with_name("advanced-model-candidates.json")
@@ -81,12 +83,24 @@ def main() -> None:
     require(version("torch") == "2.8.0+cpu" and version("torchvision") == "0.23.0+cpu",
             "CPU baseline changed")
     require(not torch.cuda.is_available() and torch.version.cuda is None, "unexpected GPU runtime")
+    # Separate read-only-source-derived view for the upstream vocabulary defect.
+    with tempfile.TemporaryDirectory() as directory:
+        view = Path(directory) / "runtime-assets"
+        folder = models["layout"]["repo_id"].replace("/", "--")
+        compatibility = derive_assets(ASSETS, view, folder)
+        derived = json.loads((view / folder / "config.json").read_text())
+        require(all(label.upper() in DocItemLabel.__members__
+                    for label in derived["id2label"].values()), "unsupported Docling layout vocabulary")
+        execute(models, view, compatibility, start)
+
+
+def execute(models: dict, view: Path, compatibility: dict, start: float) -> None:
     layout = LayoutObjectDetectionOptions()
     require(layout.model_spec.repo_id == models["layout"]["repo_id"], "layout model changed")
     layout.model_spec.revision = models["layout"]["source_ref"]
     layout.engine_options = TransformersObjectDetectionEngineOptions(torch_dtype="float32", compile_model=False)
     options = ThreadedPdfPipelineOptions(
-        artifacts_path=ASSETS,
+        artifacts_path=view,
         accelerator_options=AcceleratorOptions(device=AcceleratorDevice.CPU, num_threads=2),
         layout_options=layout,
         table_structure_options=TableStructureOptions(mode=TableFormerMode.ACCURATE, do_cell_matching=True),
@@ -137,6 +151,7 @@ def main() -> None:
         "torchvision": version("torchvision"), "docling_ibm_models": version("docling-ibm-models"),
         "fixture_sha256": hashlib.sha256(raw).hexdigest(),
         "model_revisions": {role: model["source_ref"] for role, model in models.items()},
+        "layout_config_compatibility": compatibility,
         "pages": 1, "tables": 1, "table_cells": len(cells),
         "elapsed_seconds": round(time.monotonic() - start, 3),
         "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,

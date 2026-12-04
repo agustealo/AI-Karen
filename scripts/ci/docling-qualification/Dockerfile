@@ -32,7 +32,8 @@ USER root
 COPY requirements-advanced-cpu.txt .
 RUN python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu' 'torchvision==0.23.0+cpu' && \
     python -m pip install --no-cache-dir -r requirements-advanced-cpu.txt && python -m pip check
-COPY advanced-model-candidates.json proof_advanced_cpu.py ./
+COPY advanced-model-candidates.json proof_advanced_cpu.py heron_label_compatibility.py test_heron_label_compatibility.py ./
+RUN python -m unittest -v test_heron_label_compatibility
 ENV DOCLING_SECURITY_REFUSE_UNPINNED_REMOTE_CODE=1
 USER 65532:65532
 CMD ["python", "/proof/proof_advanced_cpu.py"]
