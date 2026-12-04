@@ -44,6 +44,7 @@ export interface KarenCopilotChatProps {
   modelControls?: ReactNode;
   fileExplorerPluginId?: string;
   onOpenAgents?: () => void;
+  onOpenPlugins?: () => void;
   /** Canonical SessionProvider creation, available only in the full consumer workspace. */
   onStartNewConversation?: () => Promise<void>;
   onOpenTasks?: () => void;
@@ -59,6 +60,7 @@ export function KarenCopilotChat({
   onBusyChange,
   modelControls,
   onOpenAgents,
+  onOpenPlugins,
   fileExplorerPluginId,
   onStartNewConversation,
   onOpenTasks,
@@ -134,7 +136,7 @@ export function KarenCopilotChat({
             <div data-testid="karen-copilot-conversation-column"
               className="flex min-h-0 min-w-0 flex-1 flex-col">
               <KarenCopilotControlledChat key={conversationId} conversationId={conversationId} onBusyChange={onBusyChange} onOpenAgents={onOpenAgents} fileExplorerPluginId={fileExplorerPluginId}
-                modelControls={modelControls}
+                modelControls={modelControls} onOpenPlugins={onOpenPlugins}
                 personaControls={<KarenPersonaSelector onStartNewConversation={onStartNewConversation} />} />
             </div>
             <KarenCopilotVerifiedRail />

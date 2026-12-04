@@ -68,12 +68,12 @@ vi.mock("@/components/chat/KarenComposerRuntimeCatalog", () => ({
 }));
 
 vi.mock("@/components/chat/copilotkit/KarenCopilotChat", () => ({
-  KarenCopilotChat: ({ conversationId, preferredProvider, preferredModel, workspaceRunId, onBusyChange, onStartNewConversation, modelControls }: { conversationId: string; preferredProvider: string | null; preferredModel: string | null; workspaceRunId: string | null; onBusyChange: (busy: boolean) => void; onStartNewConversation?: () => Promise<void>; modelControls?: React.ReactNode }) => {
+  KarenCopilotChat: ({ conversationId, preferredProvider, preferredModel, workspaceRunId, onBusyChange, onStartNewConversation, modelControls, onOpenPlugins }: { conversationId: string; preferredProvider: string | null; preferredModel: string | null; workspaceRunId: string | null; onBusyChange: (busy: boolean) => void; onStartNewConversation?: () => Promise<void>; modelControls?: React.ReactNode; onOpenPlugins?: () => void }) => {
     state.mounts.push(conversationId);
     state.modelProps.push({ preferredProvider, preferredModel, workspaceRunId });
     state.onBusyChange = onBusyChange;
     state.onStartNewConversation = onStartNewConversation;
-    return <>{modelControls}<div data-testid="owned-copilot-chat">{conversationId}</div></>;
+    return <>{modelControls}{onOpenPlugins && <button type="button" onClick={onOpenPlugins}>Open existing plugin workspace</button>}<div data-testid="owned-copilot-chat">{conversationId}</div></>;
   },
 }));
 
@@ -472,6 +472,18 @@ describe("CopilotKit consumer session adapter", () => {
     expect(state.modelProps.at(-1)).toEqual({
       preferredProvider: "local", preferredModel: "selected-model", workspaceRunId: null,
     });
+  });
+
+  it("forwards plugin workspace navigation only in the full consumer workspace", () => {
+    state.currentSession = { id: FIRST, title: "Project Alpha" };
+    state.sessions = [{ id: FIRST, title: "Project Alpha" }];
+    const navigate = vi.fn();
+    const view = render(<KarenCopilotConsumerChat onOpenPlugins={navigate} />);
+    fireEvent.click(screen.getByRole("button", { name: "Open existing plugin workspace" }));
+    expect(navigate).toHaveBeenCalledTimes(1);
+    state.strictInitialSession = true;
+    view.rerender(<KarenCopilotConsumerChat onOpenPlugins={navigate} />);
+    expect(screen.queryByRole("button", { name: "Open existing plugin workspace" })).toBeNull();
   });
 
   it("opens real provider configuration without changing the requested executor", () => {

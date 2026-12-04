@@ -360,6 +360,16 @@ describe("canonical CopilotKit chat ownership", () => {
     expect(rail).not.toContain("projectObservedAgentSteps");
   });
 
+  it("uses the existing plugin workspace for discovery without adding a composer execution route", () => {
+    expect(dashboard).toContain("onOpenPlugins={() => {");
+    expect(dashboard).toContain('setActiveMainView("pluginOverview")');
+    expect(consumer).toContain("onOpenPlugins={strictInitialSession ? undefined : onOpenPlugins}");
+    expect(shell).toContain("onOpenPlugins={onOpenPlugins}");
+    expect(controller).toContain("navigateCapabilityWorkspace(onOpenPlugins, dismiss)");
+    expect(controller).toContain("Explore plugins &amp; tools");
+    expect(controller).not.toContain('"/api/extensions/list"');
+  });
+
   it("retains canonical agent workspace handoff and model discovery", () => {
     expect(dashboard).toContain("function AgentWorkspaceView");
     expect(dashboard).toContain("setWorkspaceRunId(runId); openChat()");

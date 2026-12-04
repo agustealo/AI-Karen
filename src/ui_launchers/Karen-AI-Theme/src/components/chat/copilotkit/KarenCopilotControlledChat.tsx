@@ -25,24 +25,28 @@ import {
   KarenCopilotUserSlot,
 } from "./KarenCopilotVerifiedHistory";
 import { useKarenPersistedDraft, MAX_DRAFT_ATTACHMENTS, retryIdentity, type DraftAttachment, type RetainedRetryDraft } from "./useKarenPersistedDraft";
-import { FileText, Plus, X } from "lucide-react";
+import { FileText, PlugZap, Plus, X } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 // Native SDK add-menu slot, with a stable component identity across draft edits.
 // Do not pass toolsMenu to the SDK input: slash-command invocation clears the
 // controlled draft before running its action in the pinned SDK.
 const ComposerCapabilities = createContext<{
-  capabilities: ReactNode;
+  capabilities: ((dismiss: () => void) => ReactNode) | null;
   modelControls: ReactNode;
   accessories: ReactNode;
 }>({ capabilities: null, modelControls: null, accessories: null });
 
 function KarenComposerAddMenu({ disabled = false }: { disabled?: boolean }) {
   const { capabilities, modelControls } = useContext(ComposerCapabilities);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!capabilities || disabled) setOpen(false);
+  }, [Boolean(capabilities), disabled]);
   if (!capabilities && !modelControls) return null;
   return (
     <div data-testid="karen-composer-native-controls" className="flex min-w-0 items-center gap-1">
-      {capabilities && <Popover>
+      {capabilities && <Popover open={open && !disabled} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button type="button" aria-label="Add to message" data-testid="copilot-add-menu-button"
           disabled={disabled}
@@ -54,7 +58,7 @@ function KarenComposerAddMenu({ disabled = false }: { disabled?: boolean }) {
         aria-label="Message capabilities" data-testid="karen-composer-capability-menu"
         className="w-96 max-w-[calc(100vw-2rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-2"
         onClick={event => event.stopPropagation()}>
-        {capabilities}
+        {capabilities(() => setOpen(false))}
       </PopoverContent>
       </Popover>}
       {modelControls}
@@ -130,6 +134,7 @@ export function KarenCopilotControlledChat({
   personaControls,
   modelControls,
   onOpenAgents,
+  onOpenPlugins,
   fileExplorerPluginId,
 }: {
   conversationId: string;
@@ -137,6 +142,7 @@ export function KarenCopilotControlledChat({
   personaControls?: ReactNode;
   modelControls?: ReactNode;
   onOpenAgents?: () => void;
+  onOpenPlugins?: () => void;
   fileExplorerPluginId?: string;
 }) {
   const { agent, isReady, refreshVerifiedHistory, recoveryRun, revisionBoundSubmission, attachmentDraftSubmission } = useKarenScopedAgent();
@@ -248,6 +254,15 @@ export function KarenCopilotControlledChat({
   const submitting = submissionPhase !== null;
   const attachmentEditsDisabled = draftStatus !== "ready" || agent.isRunning ||
     submitting || failedSubmission !== null;
+  const capabilityNavigationDisabled = !isReady || attachmentEditsDisabled || !draftSynced ||
+    Boolean(recoveryRun) || finalityHold !== null;
+  const navigateCapabilityWorkspace = (navigate: () => void, dismiss: () => void) => {
+    if (capabilityNavigationDisabled || submitPending.current || agent.threadId !== conversationId) return;
+    // The persistent chat stays mounted when dashboard navigation hides it.
+    // Explicitly close the portal before switching to the existing workspace.
+    dismiss();
+    navigate();
+  };
   const attachFiles = useCallback((references: DraftAttachment[]) => {
     if (!isReady || attachmentEditsDisabled || submitPending.current ||
         agent.threadId !== conversationId) return;
@@ -1055,7 +1070,7 @@ export function KarenCopilotControlledChat({
       )}
       <div data-testid="karen-copilot-sdk-chat"
         className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <ComposerCapabilities.Provider value={{ modelControls, accessories: composerAccessories, capabilities: fileExplorerPluginId || onOpenAgents ? (
+        <ComposerCapabilities.Provider value={{ modelControls, accessories: composerAccessories, capabilities: fileExplorerPluginId || onOpenAgents || onOpenPlugins ? (dismiss) => (
           <div className="min-w-0 space-y-1">
             {fileExplorerPluginId && <KarenComposerFileExplorer
               key={conversationId + ":" + fileExplorerPluginId}
@@ -1064,8 +1079,21 @@ export function KarenCopilotControlledChat({
               existingAttachments={attachments}
               attachmentSubmissionSupported={revisionBoundSubmission && attachmentDraftSubmission}
               disabled={attachmentEditsDisabled} />}
-            {onOpenAgents && <KarenComposerAgentDiscovery onOpenAgents={onOpenAgents}
-              disabled={draftStatus !== "ready" || !draftSynced || agent.isRunning || failedSubmission !== null} />}
+            {onOpenAgents && <KarenComposerAgentDiscovery
+              onOpenAgents={() => navigateCapabilityWorkspace(onOpenAgents, dismiss)}
+              disabled={capabilityNavigationDisabled} />}
+            {onOpenPlugins && (
+              <div className="min-w-0 px-3 pt-2">
+                <button type="button" disabled={capabilityNavigationDisabled}
+                  onClick={() => navigateCapabilityWorkspace(onOpenPlugins, dismiss)}
+                  className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-input px-3 text-xs font-medium focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+                  <PlugZap aria-hidden="true" className="h-4 w-4" /> Explore plugins &amp; tools
+                </button>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Open the Plugins &amp; Tools workspace to inspect registered capabilities and setup. Karen verifies permission before executing actions.
+                </p>
+              </div>
+            )}
           </div>
         ) : null }}>
           <CopilotChatView

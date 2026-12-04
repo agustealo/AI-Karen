@@ -232,6 +232,7 @@ function ConversationDiscovery({
 
 export function KarenCopilotConsumerChat({
   onOpenAgents,
+  onOpenPlugins,
   fileExplorerPluginId,
   onOpenProviderSettings,
   onOpenTasks,
@@ -239,6 +240,7 @@ export function KarenCopilotConsumerChat({
   onAutomationCommitted,
 }: {
   onOpenAgents?: () => void;
+  onOpenPlugins?: () => void;
   fileExplorerPluginId?: string;
   onOpenProviderSettings?: () => void;
   onOpenTasks?: () => void;
@@ -534,6 +536,7 @@ export function KarenCopilotConsumerChat({
         preferredModel={modelRequest?.model ?? null}
         workspaceRunId={workspaceRunId}
         onOpenAgents={strictInitialSession ? undefined : onOpenAgents}
+        onOpenPlugins={strictInitialSession ? undefined : onOpenPlugins}
         fileExplorerPluginId={strictInitialSession ? undefined : fileExplorerPluginId}
         onBusyChange={handleBusyChange}
         onOpenTasks={strictInitialSession ? undefined : onOpenTasks}

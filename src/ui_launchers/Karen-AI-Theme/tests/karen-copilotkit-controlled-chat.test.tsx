@@ -304,6 +304,47 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     expect(sdk.agent.addMessage).not.toHaveBeenCalled();
   });
 
+  it("opens the existing Plugins & Tools workspace only on explicit navigation, dismissing the portal and retaining the draft", () => {
+    const navigate = vi.fn();
+    const view = render(<KarenCopilotControlledChat conversationId={THREAD} onOpenPlugins={navigate} />);
+    expect(screen.queryByRole("button", { name: "Explore plugins & tools" })).toBeNull();
+    act(() => input().onChange("Retain the unsent request"));
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+    expect(navigate).not.toHaveBeenCalled();
+    expect(sdk.get).not.toHaveBeenCalled();
+    const entry = () => screen.getByRole("button", { name: "Explore plugins & tools" });
+    sdk.agent.isRunning = true;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} onOpenPlugins={navigate} />);
+    expect((entry() as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(entry());
+    expect(navigate).not.toHaveBeenCalled();
+    sdk.agent.isRunning = false;
+    sdk.draftSynced = false;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} onOpenPlugins={navigate} />);
+    expect((entry() as HTMLButtonElement).disabled).toBe(true);
+    sdk.draftSynced = true;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} onOpenPlugins={navigate} />);
+    fireEvent.click(entry());
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("karen-composer-capability-menu")).toBeNull();
+    expect(input().value).toBe("Retain the unsent request");
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+  });
+
+  it("dismisses native discovery before navigating to the existing Agents workspace", async () => {
+    sdk.get.mockResolvedValue({ agents: [] });
+    const navigate = vi.fn();
+    render(<KarenCopilotControlledChat conversationId={THREAD} onOpenAgents={navigate} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discover agents" }));
+    await screen.findByText("No agents were returned.");
+    fireEvent.click(screen.getByRole("button", { name: "Open Agents workspace" }));
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("karen-composer-capability-menu")).toBeNull();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+  });
+
   it("rejects malformed agent evidence without displaying an executable option", async () => {
     sdk.get.mockResolvedValue({ agents: [{ agent_id: "agent-one", name: "Unverified agent", lifecycle_state: "active", healthy: "true" }] });
     render(<KarenCopilotControlledChat conversationId={THREAD} onOpenAgents={vi.fn()} />);
