@@ -732,10 +732,210 @@ def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
     else:
         assert "provenance" not in combined
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observe", [False, True])
+@pytest.mark.parametrize("outcome", [
+    "supported", "fabricated", "uncharged", "replayed", "wrong_model",
+    "fallback", "substituted", "mutated", "foreign_source", "foreign_candidate",
+    "wrong_topology", "wrong_modes", "spent_budget", "abstained",
+    "malformed_abstention", "fabricated_abstention", "invalid_binding",
+    "invalid_context", "invalid_metadata", "invalid_provider", "invalid_response_source",
+    "foreign_task", "candidate_fallback", "candidate_truncated",
+    "uncaptured_candidate", "equal_copy", "changed_source", "changed_candidate",
+    "copied_request", "retry_after_failed_transport",
+    "capture_not_requested", "changed_during_transport",
+])
+async def test_formalization_uses_existing_governed_transport_without_delivery_authority(
+    outcome, observe, monkeypatch, assessment_transport_result,
+):
+    import json
+    from ai_karen_engine.core.expression.contracts import ExpressionResult
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+    runtime = _runtime()
+    request, decision, plan, meter = await _governed_delivery_inputs(
+        runtime, monkeypatch, assessment_transport_result,
+    )
+    candidate = ExpressionResult(
+        task_id="expr_corr-a", text="B follows.", provider="ollama", model="local-model",
+        engine_id="ollama", engine_mode="local", runtime_engine="ollama",
+        response_source="model", attempts=[], skipped=[], latency_ms=3.0,
+        metadata={"fallback_level": 0},
+    )
+    if outcome == "uncaptured_candidate":
+        assert await meter.consume_model_call()
+    else:
+        # Exercise the real ChatRuntime capture site. Initial gateway result
+        # is controlled, not independent wire/provider evidence.
+        request.metadata = {}
+        request.temperature = 0.0
+        monkeypatch.setattr(
+            "ai_karen_engine.core.runtime.chat_runtime.local_only_mode_enabled",
+            lambda: False,
+        )
+        runtime._assemble_prompt_with_telemetry = AsyncMock(
+            return_value=(list(request.messages), {}),
+        )
+        runtime._emitter = SimpleNamespace(emit=lambda *args, **kwargs: None)
+
+        async def generate_original(task):
+            assert task.task_id == candidate.task_id
+            assert task.request_id == request.context.request_id
+            assert meter.model_calls == 1
+            return candidate
+
+        runtime._composition.expression_gateway.generate = AsyncMock(side_effect=generate_original)
+        captured = []
+        original_text, _ = await ChatRuntime._run_simple(
+            runtime, request, decision, plan, meter,
+            reasoning_preflight={"verification_incomplete": True},
+            candidate_sink=captured.append,
+            capture_formalization_candidate=outcome != "capture_not_requested",
+        )
+        if outcome == "capture_not_requested":
+            assert "_formalization_candidate_capture" not in vars(request.context)
+        assert original_text == candidate.text
+        assert len(captured) == 1 and captured[0] is candidate
+        runtime._composition.expression_gateway.generate.assert_awaited_once()
+    if outcome == "equal_copy":
+        from dataclasses import replace
+        candidate = replace(candidate)
+    elif outcome == "changed_source":
+        request.messages = [{"role": "user", "content": "Changed premise."}]
+    elif outcome == "changed_candidate":
+        candidate.text = "Changed generation."
+    elif outcome == "copied_request":
+        from copy import copy
+        request = copy(request)
+    latest = request.messages[-1]["content"]
+    binding = PremiseAssessmentInput(
+        "Changed answer." if outcome == "foreign_candidate" else candidate.text,
+        ("Unrelated premise." if outcome == "foreign_source" else latest,),
+    )
+    if outcome == "wrong_topology":
+        decision.topology = ExecutionTopology.DIRECT
+    elif outcome == "wrong_modes":
+        decision.reasoning_modes = ["metacognition"]
+    elif outcome == "spent_budget":
+        assert await meter.consume_model_call()
+    elif outcome == "invalid_context":
+        request.context = SimpleNamespace(correlation_id="corr-a")
+    elif outcome == "invalid_metadata":
+        candidate.metadata = None
+    elif outcome == "invalid_provider":
+        candidate.provider = 42
+    elif outcome == "invalid_response_source":
+        candidate.response_source = []
+    elif outcome == "foreign_task":
+        candidate.task_id = "expr_foreign"
+    elif outcome == "candidate_fallback":
+        candidate.metadata["fallback_level"] = 1
+    elif outcome == "candidate_truncated":
+        candidate.metadata["output_truncated"] = True
+
+    async def generate(task):
+        assert task.task_id == "premise_formalization_corr-a"
+        assert task.execution_admission.plan is plan
+        assert task.execution_admission.meter is meter
+        assert task.execution_admission.authenticated_context is request.context
+        assert task.response_schema == binding.to_formalization_schema()
+        source = json.loads(task.messages[-1]["content"])
+        assert source["schema_version"] == "premise_formalization_v1"
+        assert source["input_sha256"] == binding.input_sha256
+        row = source["premises"][0]
+        payload = {
+            "schema_version": source["schema_version"],
+            "input_sha256": source["input_sha256"],
+            "premises": [{
+                "ordinal": row["ordinal"], "content_sha256": row["content_sha256"],
+                "statements": [] if outcome in {"abstained", "fabricated_abstention"} else [
+                    "formal:v1 fact +A", "formal:v1 implies +A +B",
+                ],
+            }],
+            "candidate": None if outcome in {
+                "abstained", "malformed_abstention", "fabricated_abstention",
+            } else "formal:v1 fact +B",
+        }
+        raw = json.dumps(payload)
+        assert ResponseValidator.parse_premise_assessment(raw, binding) is None
+        result = await assessment_transport_result(
+            monkeypatch, task, candidate,
+            ("uncharged" if outcome == "retry_after_failed_transport" else
+             "fabricated" if outcome == "fabricated_abstention" else outcome), raw,
+        )
+        if outcome == "changed_during_transport":
+            candidate.text = "Mutated while the assessor was executing."
+        return result
+
+    runtime._composition.expression_gateway.generate = AsyncMock(side_effect=generate)
+    not_dispatched = {
+        "foreign_source", "foreign_candidate", "wrong_topology", "wrong_modes",
+        "spent_budget", "invalid_context", "invalid_metadata", "invalid_provider",
+        "invalid_response_source", "foreign_task", "candidate_fallback", "candidate_truncated",
+        "uncaptured_candidate", "equal_copy", "changed_source", "changed_candidate",
+        "copied_request", "capture_not_requested", "invalid_binding",
+    }
+    if outcome == "invalid_binding":
+        binding = None
+    if observe:
+        observation = await runtime._observe_premise_formalization(
+            request, decision, plan, meter, candidate, binding,
+        )
+        expected = {
+            "supported": "proposed", "abstained": "abstained",
+            "malformed_abstention": "rejected", "invalid_binding": "invalid_input",
+        }.get(outcome, "not_dispatched" if outcome in not_dispatched else "unverified")
+        assert observation.status == expected
+        if expected in {"proposed", "abstained", "rejected"}:
+            assert observation.transport is not None
+            assert observation.transport.admission.verifies_consumed_structured_completion(
+                observation.transport.completion, observation.transport.result,
+            )
+            assert meter.model_calls == 2
+        else:
+            assert observation.transport is None
+        if expected == "proposed":
+            result = (observation.proposal, observation.transport)
+        else:
+            assert observation.proposal is None
+            result = None
+    else:
+        result = await runtime._propose_premise_formalization(
+            request, decision, plan, meter, candidate, binding,
+        )
+    if outcome == "supported":
+        assert result is not None
+        proposal, transport = result
+        assert proposal.conditional_derivation.kind.value == "entailed"
+        assert proposal.semantic_equivalence_proven is False
+        assert proposal.conditional_source_ordinals == (0,)
+        assert not hasattr(proposal, "label")
+        assert transport.admission.verifies_consumed_structured_completion(
+            transport.completion, transport.result,
+        )
+        assert meter.model_calls == 2
+    else:
+        assert result is None
+    if outcome in not_dispatched:
+        runtime._composition.expression_gateway.generate.assert_not_awaited()
+    else:
+        runtime._composition.expression_gateway.generate.assert_awaited_once()
+    if outcome == "retry_after_failed_transport":
+        assert meter.model_calls == 1
+        assert await runtime._propose_premise_formalization(
+            request, decision, plan, meter, candidate, binding,
+        ) is None
+        runtime._composition.expression_gateway.generate.assert_awaited_once()
+    runtime._assess_premise_candidate.assert_not_awaited()
+
 
 @pytest.mark.parametrize("premises", [
     ("An account starts with a stated balance. A debit is recorded.",),
     ("Every cedar is a tree.", "Trees cannot be minerals."),
+    ("A reservoir holds exactly nine liters before a measured discharge.",),
+    ("If a sensor is calibrated, its indicator is green.", "The indicator is green."),
+    ("A measurement is at least seven units.",),
 ])
 def test_premise_assessment_prompt_preserves_exact_untrusted_binding(premises):
     import json
@@ -754,6 +954,12 @@ def test_premise_assessment_prompt_preserves_exact_untrusted_binding(premises):
     assert "using only given quantities and units" in system
     assert "including explicit exclusions" in system
     assert "do not reverse a one-way rule" in system
+    assert "Add increases and subtract decreases from the same exact state" in system
+    assert "an exact final value excludes different exact values" in system
+    assert "a bound alone does not fix an exact value" in system
+    assert "If a required state, change, or unit is unknown, do not invent it" in system
+    assert "A true consequence does not establish its antecedent" in system
+    assert "both a true and a false candidate" in system
     assert "every material conclusion follows" in system
     assert "neither prove the candidate true nor" in system
     assert "mutually inconsistent" in system
@@ -772,3 +978,80 @@ def test_premise_assessment_prompt_preserves_exact_untrusted_binding(premises):
         assert schema["properties"]["evidence_refs"]["minItems"] == 1
     else:
         assert "an empty evidence_refs list is permitted" in system
+
+
+@pytest.mark.parametrize("premises,cap", [
+    (("An account starts with an exact balance.",), 1820),
+    (("Every cedar is a tree.", "Trees cannot be minerals."), 1680),
+])
+def test_premise_assessment_fixed_instruction_footprint(premises, cap):
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+    binding = PremiseAssessmentInput("A candidate.", premises)
+    system = ResponsePromptBuilder.build_premise_assessment_messages(binding)[0]["content"]
+    # Character ceiling, not a token estimate or live latency guarantee.
+    assert len(system) <= cap
+    for obligation in (
+        "open-world logic",
+        "premises are assumptions, not verified facts",
+        "explicitly negate or logically exclude a material conclusion",
+        "are mutually inconsistent",
+        "unstated links are insufficient_evidence",
+        "Copy schema_version and input_sha256 from input",
+        "content_sha256 copied from a supplied premise",
+        "Supported and contradicted require a reference",
+        "No confidence, authority, or truth claims",
+    ):
+        assert obligation in system
+
+
+@pytest.mark.parametrize("premises,candidate", [
+    (("X is B?",), "X is B."),
+    (("All A are B? X is A.",), "X is B."),
+    (("X is B.",), "X is B?"),
+])
+@pytest.mark.parametrize("provider_label", ["insufficient_evidence", None])
+def test_interrogative_source_cannot_override_or_create_provider_judgment(
+    premises, candidate, provider_label,
+):
+    from ai_karen_engine.core.runtime.chat_runtime import _resolve_premise_judgment
+    from ai_karen_engine.services.response.response_contracts import (
+        PremiseAssessmentInput, PremiseAssessmentProposal,
+    )
+
+    binding = PremiseAssessmentInput(candidate, premises)
+    proposal = (
+        PremiseAssessmentProposal(
+            input_sha256=binding.input_sha256, label=provider_label, evidence_refs=(),
+        ) if provider_label is not None else None
+    )
+    resolved, authority = _resolve_premise_judgment(binding, proposal)
+    assert resolved is proposal
+    assert authority == "provider"
+
+@pytest.mark.parametrize("premises,candidate", [
+    (("Some X is B.",), "X is B."),
+    (("X is B is C.",), "X is B."),
+    (("X is B.",), "X is likely B."),
+    (("X is B.",), "X is 4."),
+    (("X is B." + " " * 65536,), "X is B."),
+])
+@pytest.mark.parametrize("provider_label", ["insufficient_evidence", None])
+def test_unsupported_categorical_prose_never_overrides_provider(
+    premises, candidate, provider_label,
+):
+    from ai_karen_engine.core.runtime.chat_runtime import _resolve_premise_judgment
+    from ai_karen_engine.services.response.response_contracts import (
+        PremiseAssessmentInput, PremiseAssessmentProposal,
+    )
+
+    binding = PremiseAssessmentInput(candidate, premises)
+    proposal = (
+        PremiseAssessmentProposal(
+            input_sha256=binding.input_sha256, label=provider_label, evidence_refs=(),
+        ) if provider_label is not None else None
+    )
+    resolved, authority = _resolve_premise_judgment(binding, proposal)
+    assert resolved is proposal
+    assert authority == "provider"

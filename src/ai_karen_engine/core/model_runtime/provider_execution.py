@@ -667,6 +667,24 @@ async def _post_chat_completions(
                 f"{(ended - wire_started) * 1000:.2f}"
                 if wire_started is not None else "unobserved",
             )
+            # Numeric workload shape only, not tokenization or observed
+            # generation. Bound work and output even for malformed inputs.
+            messages = payload.get("messages")
+            max_tokens = payload.get("max_tokens")
+            if (
+                type(messages) is list and len(messages) <= 4096
+                and all(type(item) is dict and type(item.get("content")) is str
+                        for item in messages)
+                and type(max_tokens) is int and 0 < max_tokens <= 10_000_000
+            ):
+                characters = sum(len(item["content"]) for item in messages)
+                if characters <= 100_000_000:
+                    logger.info(
+                        "provider_json_interrupted_workload messages=%d "
+                        "content_chars=%d max_output_tokens=%d structured=%s",
+                        len(messages), characters, max_tokens,
+                        "yes" if "response_format" in payload or "tools" in payload else "no",
+                    )
         except Exception:
             # Diagnostics cannot replace the original cancellation or timeout.
             pass
