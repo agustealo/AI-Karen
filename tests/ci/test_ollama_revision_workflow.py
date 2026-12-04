@@ -478,7 +478,7 @@ run_baseline_pair() {
   printf '%s\\n' "$BASELINE_ERROR" >&2
   return "$BASELINE_STATUS"
 }
-run_formalization_diagnostic() {
+run_assessment_diagnostic() {
   echo diagnostic
   return "$DIAGNOSTIC_STATUS"
 }
@@ -502,26 +502,62 @@ run_mandatory_pair_with_optional_diagnostic
                               json.dumps({"semantic_calibration_summary": summary_data}), terminal))
 
         semantic = evidence()
-        for opt_in, status, message, diagnostic_status, expected in (
-            ("false", 23, semantic, 0, False),
-            ("true", 23, semantic, 0, True),
-            ("true", 23, semantic, 1, True),
-            ("true", 23, "ExecutionDeadlineExceeded", 0, False),
-            ("true", 23, "private-unknown-error", 0, False),
-            ("true", 23, terminal, 0, False),
-            ("true", 23, evidence(dict(row, revision_scope="unverified")), 0, False),
-            ("true", 23, evidence(dict(row, provider_contract_status="rejected")), 0, False),
-            ("true", 23, evidence(dict(row, model_calls=0)), 0, False),
-            ("true", 23, evidence(dict(row, provider_actual="unavailable")), 0, False),
-            ("true", 23, evidence(summary_data=dict(summary, case_count=2)), 0, False),
-            ("true", 23, evidence(summary_data=dict(summary, provider=dict(counts, correct=1))), 0, False),
-            ("true", 0, "", 0, False),
+        for purpose in ("formalization", "compact"):
+            for opt_in, status, message, diagnostic_status, expected in (
+                ("false", 23, semantic, 0, False),
+                ("true", 23, semantic, 0, True),
+                ("true", 23, semantic, 1, True),
+                ("true", 23, "ExecutionDeadlineExceeded", 0, False),
+                ("true", 23, "private-unknown-error", 0, False),
+                ("true", 23, terminal, 0, False),
+                ("true", 23, evidence(dict(row, revision_scope="unverified")), 0, False),
+                ("true", 23, evidence(dict(row, provider_contract_status="rejected")), 0, False),
+                ("true", 23, evidence(dict(row, model_calls=0)), 0, False),
+                ("true", 23, evidence(dict(row, provider_actual="unavailable")), 0, False),
+                ("true", 23, evidence(summary_data=dict(summary, case_count=2)), 0, False),
+                ("true", 23, evidence(summary_data=dict(summary, provider=dict(counts, correct=1))), 0, False),
+                ("true", 0, "", 0, False),
+            ):
+                with self.subTest(purpose=purpose, opt_in=opt_in, status=status, message=message, diagnostic_status=diagnostic_status):
+                    env = dict(os.environ, FORMALIZATION_COMPARISON=opt_in if purpose == "formalization" else "false",
+                               COMPACT_COMPARISON=opt_in if purpose == "compact" else "false",
+                               BASELINE_STATUS=str(status), BASELINE_ERROR=message,
+                               DIAGNOSTIC_STATUS=str(diagnostic_status), PYTHON_BIN=os.sys.executable)
+                    result = subprocess.run(["bash", "-c", script], env=env, text=True,
+                                            capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), ["baseline", "diagnostic"] if expected else ["baseline"])
+
+
+    def test_compact_comparison_is_exclusive_and_explicit(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")
+        self.assertIn("compact_comparison:\n", workflow)
+        self.assertIn("inputs.compact_comparison == true", workflow)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:compact-comparison')", workflow)
+        self.assertIn("Compact diagnostic requires mandatory Ollama acceptance", smoke)
+        self.assertIn('Select only one isolated assessment diagnostic', smoke)
+        self.assertIn("compact_comparison_main; raise SystemExit(compact_comparison_main())", smoke)
+        self.assertIn('diagnostic_env=KAREN_CI_COMPACT_COMPARISON=enabled', smoke)
+        self.assertIn('diagnostic_env=KAREN_CI_FORMALIZATION_COMPARISON=enabled', smoke)
+        # Exercise the actual flag guards without starting Docker.
+        flags = smoke.split('OLLAMA_SETTINGS_ONLY="', 1)[1].split('\nCOMMS_BROWSER_PROOF=', 1)[0]
+        script = 'set -eu\nOLLAMA_SETTINGS_ONLY="' + flags + '\necho allowed'
+        for formal, compact, only, dual, allowed in (
+            ("false", "false", "false", "false", True),
+            ("true", "false", "true", "true", True),
+            ("false", "true", "true", "true", True),
+            ("true", "true", "true", "true", False),
+            ("false", "true", "false", "true", False),
+            ("false", "true", "true", "false", False),
+            ("false", "invalid", "true", "true", False),
         ):
-            with self.subTest(opt_in=opt_in, status=status, message=message, diagnostic_status=diagnostic_status):
-                env = dict(os.environ, FORMALIZATION_COMPARISON=opt_in,
-                           BASELINE_STATUS=str(status), BASELINE_ERROR=message,
-                           DIAGNOSTIC_STATUS=str(diagnostic_status), PYTHON_BIN=os.sys.executable)
+            with self.subTest(formal=formal, compact=compact, only=only, dual=dual):
+                env = dict(os.environ, KAREN_SMOKE_FORMALIZATION_COMPARISON=formal,
+                           KAREN_SMOKE_COMPACT_COMPARISON=compact,
+                           KAREN_SMOKE_ONLY_OLLAMA_SETTINGS=only,
+                           KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF=dual)
                 result = subprocess.run(["bash", "-c", script], env=env, text=True,
                                         capture_output=True, timeout=10)
-                self.assertEqual(result.returncode, status, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), ["baseline", "diagnostic"] if expected else ["baseline"])
+                self.assertEqual(result.returncode, 0 if allowed else 1, result.stderr)
+                self.assertEqual(result.stdout.strip(), "allowed" if allowed else "")

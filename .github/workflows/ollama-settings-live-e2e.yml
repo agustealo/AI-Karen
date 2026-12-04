@@ -3,6 +3,10 @@ name: Ollama Settings Live E2E
 on:
   workflow_dispatch:
     inputs:
+      compact_comparison:
+        description: "Run isolated compact assessment comparison in addition to mandatory acceptance"
+        type: boolean
+        default: false
       formalization_comparison:
         description: "Run isolated original-generation formalization diagnostic in addition to mandatory acceptance"
         type: boolean
@@ -234,6 +238,12 @@ jobs:
               || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
                 && github.event.pull_request.head.repo.full_name == github.repository
                 && contains(github.event.pull_request.labels.*.name, 'ci:formalization-comparison')))
+              && 'true' || 'false' }}
+          KAREN_SMOKE_COMPACT_COMPARISON: >-
+            ${{ ((github.event_name == 'workflow_dispatch' && inputs.compact_comparison == true)
+              || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.labels.*.name, 'ci:compact-comparison')))
               && 'true' || 'false' }}
           KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF: "true"
           KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF: "true"

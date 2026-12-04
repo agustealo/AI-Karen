@@ -47,6 +47,20 @@ if [[ "${FORMALIZATION_COMPARISON}" == "true" && ( "${OLLAMA_SETTINGS_ONLY}" != 
   echo "Formalization diagnostic requires mandatory Ollama acceptance" >&2
   exit 1
 fi
+COMPACT_COMPARISON="${KAREN_SMOKE_COMPACT_COMPARISON:-false}"
+if [[ "${COMPACT_COMPARISON}" != "true" && "${COMPACT_COMPARISON}" != "false" ]]; then
+  echo "Invalid compact diagnostic opt-in" >&2
+  exit 1
+fi
+if [[ "${COMPACT_COMPARISON}" == "true" && ( "${OLLAMA_SETTINGS_ONLY}" != "true" ||
+      "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" != "true" ) ]]; then
+  echo "Compact diagnostic requires mandatory Ollama acceptance" >&2
+  exit 1
+fi
+if [[ "${COMPACT_COMPARISON}" == "true" && "${FORMALIZATION_COMPARISON}" == "true" ]]; then
+  echo "Select only one isolated assessment diagnostic" >&2
+  exit 1
+fi
 COMMS_BROWSER_PROOF="${KAREN_SMOKE_COMMS_BROWSER_PROOF:-false}"
 STANDALONE_TASK_PROOF="${KAREN_SMOKE_STANDALONE_TASK_PROOF:-false}"
 if [[ "${STANDALONE_TASK_PROOF}" != "true" && "${STANDALONE_TASK_PROOF}" != "false" ]]; then
@@ -713,8 +727,8 @@ PY
 
   }
 
-  run_formalization_diagnostic() {
-    local principal_json
+  run_assessment_diagnostic() {
+    local principal_json diagnostic_env diagnostic_entry
     principal_json="$(validated_live_principal)" || return 1
     # The exact production-image checkout includes these CI modules. Compare
     # both source digests before importing; never execute a stale helper.
@@ -724,15 +738,24 @@ PY
       actual="$(docker exec "${API_CONTAINER}" sha256sum "/app/$path" | cut -d ' ' -f 1)" || return 1
       [[ -n "$expected" && "$expected" == "$actual" ]] || return 1
     done
-    echo "[smoke] observing opt-in formalization comparison (not acceptance)"
+    if [[ "${COMPACT_COMPARISON}" == "true" ]]; then
+      diagnostic_env=KAREN_CI_COMPACT_COMPARISON=enabled
+      diagnostic_entry='from scripts.ci.verification_strategy_pair_live_proof import compact_comparison_main; raise SystemExit(compact_comparison_main())'
+    elif [[ "${FORMALIZATION_COMPARISON}" == "true" ]]; then
+      diagnostic_env=KAREN_CI_FORMALIZATION_COMPARISON=enabled
+      diagnostic_entry='from scripts.ci.verification_strategy_pair_live_proof import comparison_main; raise SystemExit(comparison_main())'
+    else
+      return 1
+    fi
+    echo "[smoke] observing opt-in assessment comparison (not acceptance)"
     docker exec -i -w /app \
       -e KAREN_CI_DUAL_STRATEGY_PROOF=enabled \
-      -e KAREN_CI_FORMALIZATION_COMPARISON=enabled \
+      -e "$diagnostic_env" \
       -e "KAREN_CI_DUAL_USER_ID=${dual_identity[0]}" \
       -e "KAREN_CI_DUAL_TENANT_ID=${dual_identity[1]}" \
       -e "KAREN_CI_DUAL_MODEL=${LIVE_MODEL_NAME}" \
       -e "KAREN_CI_C3D_VALIDATED_PRINCIPAL=${principal_json}" \
-      "${API_CONTAINER}" python -c 'from scripts.ci.verification_strategy_pair_live_proof import comparison_main; raise SystemExit(comparison_main())'
+      "${API_CONTAINER}" python -c "$diagnostic_entry"
   }
   run_baseline_pair() {
     docker exec -i \
@@ -746,7 +769,7 @@ PY
 
   run_mandatory_pair_with_optional_diagnostic() {
     local baseline_status=0 baseline_log
-    if [[ "${FORMALIZATION_COMPARISON}" != "true" ]]; then
+    if [[ "${FORMALIZATION_COMPARISON}" != "true" && "${COMPACT_COMPARISON}" != "true" ]]; then
       run_baseline_pair
       return $?
     fi
@@ -820,7 +843,7 @@ except (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError):
 raise SystemExit(0 if accepted else 1)
 PY
       then
-        run_formalization_diagnostic || echo "[smoke] formalization diagnostic failed; baseline failure retained" >&2
+        run_assessment_diagnostic || echo "[smoke] assessment diagnostic failed; baseline failure retained" >&2
       fi
       rm -f "$baseline_log"
       return "$baseline_status"
@@ -864,8 +887,8 @@ PY
       < scripts/ci/verification_strategy_durable_live_proof.py
     echo "REAL AUTHORIZED VERIFIED DURABLE STRATEGY PROOF PASSED"
   fi
-  if [[ "${FORMALIZATION_COMPARISON}" == "true" ]]; then
-    run_formalization_diagnostic
+  if [[ "${FORMALIZATION_COMPARISON}" == "true" || "${COMPACT_COMPARISON}" == "true" ]]; then
+    run_assessment_diagnostic
   fi
   if [[ "${OLLAMA_SETTINGS_ONLY}" == "true" ]]; then
     echo "PRODUCTION OLLAMA SETTINGS-TO-RUNTIME LIVE PROOF PASSED"
