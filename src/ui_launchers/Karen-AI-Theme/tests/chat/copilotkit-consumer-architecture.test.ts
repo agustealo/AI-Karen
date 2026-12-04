@@ -33,11 +33,12 @@ describe("canonical CopilotKit chat ownership", () => {
     expect(consumer).toContain("Model preferences");
     expect(consumer).not.toContain("Karen runtime controls model execution and saved history");
     expect(catalog).toContain("Automatic lets Karen choose an available model.");
-    expect(catalog).toContain("Advanced provider details");
-    expect(catalog).toContain("{showAdvanced && (");
-    expect(catalog).toContain("Advanced provider details");
-    expect(catalog).toContain('aria-label="Requested model provider"');
-    expect(catalog).toContain('aria-label="Requested model"');
+    expect(catalog).not.toContain("Advanced provider details");
+    expect(catalog).not.toContain('aria-label="Requested model provider"');
+    expect(catalog).toContain('aria-label="Search available models"');
+    expect(catalog).toContain('aria-label="Choose a model"');
+    expect(catalog).toContain("Configure providers");
+    expect(catalog).toContain("model.chat_enabled !== false");
   });
 
 

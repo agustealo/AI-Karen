@@ -128,7 +128,7 @@ export function KarenComposerRuntimeCatalog({
           {isLoading ? "Checking…" : "Refresh models"}
         </button>
       </div>
-      <button type="button" aria-pressed={selection === null} onClick={() => onSelectionChange(null)}
+      <button type="button" aria-label="Automatic routing (Karen default)" aria-pressed={selection === null} onClick={() => onSelectionChange(null)}
         className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border border-border/60 px-3 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-muted">
         <span>Automatic routing (Karen default)</span>
         {selection === null && <span className="text-xs font-medium">Selected</span>}
