@@ -315,6 +315,10 @@ with (root / "calls.jsonl").open("a") as stream:
 if name == "git":
     print(os.environ["GITHUB_SHA"])
 elif name == "timeout":
+    if os.environ.get("FIXTURE_ACQUISITION_FAILURE") == "image" and args[1:3] == ["docker", "pull"]:
+        sys.exit(124)
+    if os.environ.get("FIXTURE_ACQUISITION_FAILURE") == "model" and args[1:3] == ["docker", "exec"]:
+        sys.exit(124)
     os.execvp(args[1], args[1:])
 elif name == "docker":
     if args[:2] == ["volume", "inspect"]:
@@ -342,8 +346,11 @@ elif name == "python":
 elif name != "curl":
     sys.exit(99)
 """
-        for mode, fail_cost in (("combined", False), ("combined", True), ("envelope-cost", False)):
-            with self.subTest(mode=mode, fail_cost=fail_cost), tempfile.TemporaryDirectory() as directory:
+        for mode, fail_cost, acquisition_failure in (
+            ("combined", False, ""), ("combined", True, ""), ("envelope-cost", False, ""),
+            ("envelope-cost", False, "image"), ("envelope-cost", False, "model"),
+        ):
+            with self.subTest(mode=mode, fail_cost=fail_cost, acquisition_failure=acquisition_failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 bindir = root / "bin"
                 bindir.mkdir()
@@ -355,6 +362,7 @@ elif name != "curl":
                            FIXTURE_ROOT=str(root), FIXTURE_IMAGE=IMAGE,
                            FIXTURE_CONTAINER=CONTAINER, FIXTURE_DIGEST=DIGEST,
                            FIXTURE_FAIL_COST="yes" if fail_cost else "no",
+                           FIXTURE_ACQUISITION_FAILURE=acquisition_failure,
                            KAREN_CI_OLLAMA_SCHEDULING_PROOF="enabled",
                            GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
                            GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
@@ -362,8 +370,20 @@ elif name != "curl":
                            OLLAMA_CI_IMAGE="ollama/ollama@" + IMAGE)
                 result = subprocess.run(["bash", str(script), mode], cwd=root,
                                         env=env, text=True, capture_output=True, timeout=30)
-                self.assertEqual(result.returncode, 7 if fail_cost else 0, result.stderr)
+                self.assertEqual(result.returncode, 124 if acquisition_failure else 7 if fail_cost else 0, result.stderr)
                 calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+                if acquisition_failure:
+                    failure = json.loads(result.stderr.splitlines()[-1])["native_acquisition_failure"]
+                    self.assertEqual(failure, {
+                        "stage": acquisition_failure + "_pull", "exit_code": 124,
+                        "inference_attempted": False,
+                    })
+                    self.assertFalse(any(c[:2] == ["python", "scripts/ci/ollama_live_cancellation_probe.py"] for c in calls))
+                    self.assertEqual(sum(c[:3] == ["docker", "rm", "-f"] for c in calls),
+                                     1 if acquisition_failure == "model" else 0)
+                    self.assertEqual(calls[-1][:3], ["docker", "volume", "rm"])
+                    continue
+                self.assertNotIn("native_acquisition_failure", result.stderr)
                 self.assertEqual(sum(c[:2] == ["docker", "pull"] for c in calls), 1)
                 self.assertEqual(sum(c[:2] == ["docker", "exec"] for c in calls), 1)
                 self.assertEqual(sum(c[:3] == ["docker", "volume", "create"] for c in calls), 1)

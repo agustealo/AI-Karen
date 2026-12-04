@@ -39,7 +39,21 @@ if docker volume inspect "$volume" >/dev/null 2>&1; then
 fi
 docker volume create "$volume" >/dev/null
 volume_created=true
-timeout 300s docker pull "$OLLAMA_CI_IMAGE" >/dev/null
+acquire_fixture() {
+  local phase="$1" status
+  shift
+  # Acquisition is outside the model execution deadline. Preserve the
+  # original bounded timeout and exit status; never retry or infer after
+  # incomplete acquisition.
+  if timeout 300s "$@" >/dev/null; then
+    return 0
+  else
+    status=$?
+    printf '{"native_acquisition_failure":{"stage":"%s","exit_code":%d,"inference_attempted":false}}\n' "$phase" "$status" >&2
+    return "$status"
+  fi
+}
+acquire_fixture image_pull docker pull "$OLLAMA_CI_IMAGE"
 image_id="$(docker image inspect --format '{{.Id}}' "$OLLAMA_CI_IMAGE")"
 [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
 
@@ -190,7 +204,7 @@ for slots in 1 2 2 1; do
   done
   [[ "$ready" == true ]]
   if [[ -z "$expected_manifest" ]]; then
-    timeout 300s docker exec "$trial_id" ollama pull "$OLLAMA_CI_MODEL" >/dev/null
+    acquire_fixture model_pull docker exec "$trial_id" ollama pull "$OLLAMA_CI_MODEL"
     expected_manifest="$(capture_manifest)"
     [[ "$expected_manifest" =~ ^[0-9a-f]{64}$ ]]
   fi
