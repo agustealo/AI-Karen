@@ -8,6 +8,8 @@ import (
  "net/http"
  "os"
  "strings"
+ "sync"
+ "sync/atomic"
  "time"
 )
 
@@ -18,6 +20,31 @@ func run(args []string) error {
   return http.ListenAndServe("0.0.0.0:18090", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
    fmt.Fprint(w, marker)
   }))
+ }
+ if len(args) == 3 && args[0] == "watch-deny" {
+  // Concurrent bounded TCP attempts to both controlled destinations. This is
+  // sampled observation, not a mathematical proof of zero packet leakage.
+  var attempts atomic.Uint64
+  var wg sync.WaitGroup
+  deadline := time.Now().Add(180*time.Second)
+  for _, target := range args[1:] {
+   if net.ParseIP(target).To4() == nil { return fmt.Errorf("invalid IPv4 canary") }
+   for worker := 0; worker < 4; worker++ {
+    wg.Add(1)
+    go func(target string) {
+     defer wg.Done()
+     for time.Now().Before(deadline) {
+      c, err := net.DialTimeout("tcp4", net.JoinHostPort(target, "18090"), 200*time.Millisecond)
+      if err == nil { c.Close(); fmt.Fprintln(os.Stderr, "watch_denied_connection_succeeded"); os.Exit(1) }
+      if e, ok := err.(net.Error); !ok || !e.Timeout() { fmt.Fprintln(os.Stderr, "watch_unexpected_dial_error"); os.Exit(1) }
+      n := attempts.Add(1)
+      if n == 8 || n % 40 == 0 { fmt.Printf("watch_attempts=%d\n", n) }
+     }
+    }(target)
+   }
+  }
+  wg.Wait()
+  return fmt.Errorf("watch deadline expired before controller completed")
  }
  if len(args) == 3 && args[0] == "probe" {
   c, err := net.DialTimeout("tcp4", net.JoinHostPort(args[2], "18090"), 2*time.Second)

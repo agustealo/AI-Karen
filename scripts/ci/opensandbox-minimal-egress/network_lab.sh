@@ -12,11 +12,16 @@ prefix="kws-$(python -c 'import secrets; print(secrets.token_hex(8))')"
 network=""
 anchor=""
 egress=""
+watcher=""
 endpoints=()
 cleanup() {
   local code=$? failed=0 id
   trap - EXIT
   set +e
+  if [[ -n "$watcher" ]]; then
+    docker logs "$watcher" > "$evidence/watch-aborted.log" 2>&1
+    docker rm -f "$watcher" >/dev/null || failed=1
+  fi
   if [[ -n "$egress" ]]; then
     docker logs "$egress" > "$evidence/network-egress.log" 2>&1
     docker rm -f "$egress" >/dev/null || failed=1
@@ -138,6 +143,61 @@ assert any(c.get("family") == "inet" and c.get("table") == "karen_lab_fence"
            for x in objects if (c := x.get("chain"))), "missing independent fence"
 PY
 }
+watch_count() {
+  docker logs "$watcher" 2>&1 | sed -n 's/^watch_attempts=//p' | sort -n | tail -1
+}
+watch_alive() {
+  test "$(docker inspect -f '{{.State.Running}}' "$watcher")" = true
+}
+watch_start() {
+  watcher="$(docker run -d --name "$prefix-watch" --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" watch-deny "$a" "$b")"
+  for attempt in {1..30}; do
+    watch_alive || return 1
+    if [[ "$(watch_count)" =~ ^[0-9]+$ ]]; then return 0; fi
+    sleep 0.2
+  done
+  return 1
+}
+watch_progress() {
+  local before="$1" count
+  for attempt in {1..30}; do
+    watch_alive || return 1
+    count="$(watch_count)"
+    if [[ "$count" =~ ^[0-9]+$ ]] && (( count > before )); then return 0; fi
+    sleep 0.2
+  done
+  return 1
+}
+watch_finish() {
+  local label="$1" before
+  watch_alive
+  before="$(watch_count)"
+  watch_progress "$before"
+  docker kill --signal KILL "$watcher" >/dev/null
+  test "$(docker inspect -f '{{.State.ExitCode}}' "$watcher")" = 137
+  docker logs "$watcher" > "$evidence/watch-$label.log" 2>&1
+  ! grep -q 'watch_denied_connection_succeeded\|watch_unexpected_dial_error' "$evidence/watch-$label.log"
+  docker rm "$watcher" >/dev/null
+  watcher=""
+  record "sampled_transition_$label"
+}
+# Test an unexpected SIGKILL under a restrictive policy with no independent
+# fence installed. Existing kernel enforcement must survive process death.
+watch_start
+before="$(watch_count)"
+docker kill "$egress" >/dev/null
+test "$(docker inspect -f '{{.State.Running}}' "$egress")" = false
+fence_nft -j list table inet opensandbox > "$evidence/nft-unexpected-kill.json"
+watch_progress "$before"
+# Install independent fence before restart; no claim about unfenced restart.
+fence_install
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$deny"
+rules unexpected_restarted
+fence_read unexpected_restarted
+fence_nft delete table inet karen_lab_fence
+watch_finish unexpected_kill
 # Demonstrate that the independent fence overrides an otherwise allowed path.
 api "$token" POST 200 '"status":"ok"' "$allow"
 probe allow "$a"
@@ -146,6 +206,7 @@ fence_read installed
 probe deny "$a"
 probe deny "$b"
 record independent_fence_overrides_allow
+watch_start
 # Graceful stop removes upstream enforcement. The independent fence must remain.
 docker stop -t 15 "$egress" >/dev/null
 test "$(docker inspect -f '{{.State.Running}}' "$egress")" = false
@@ -166,11 +227,13 @@ fence_nft delete table inet karen_lab_fence
 probe deny "$a"
 probe deny "$b"
 record restart_restrictive_release
+watch_finish graceful_restart
 # Repeat for abrupt process death; do not assume upstream cleanup ran.
 api "$token" POST 200 '"status":"ok"' "$allow"
 probe allow "$a"
 fence_install
 fence_read abrupt_pre
+watch_start
 docker kill "$egress" >/dev/null
 test "$(docker inspect -f '{{.State.Running}}' "$egress")" = false
 fence_read abrupt_stop
@@ -186,6 +249,7 @@ fence_nft delete table inet karen_lab_fence
 probe deny "$a"
 probe deny "$b"
 record abrupt_restart_restrictive_release
+watch_finish abrupt_restart
 # Trusted liveness control after all transient workload probes have exited.
 docker stop -t 15 "$egress" >/dev/null
 retry probe allow "$a"
