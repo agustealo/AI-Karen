@@ -23,102 +23,48 @@ from ai_karen_engine.core.runtime.prompt.prompt_registry import PromptRegistry
 logger = logging.getLogger("kari.runtime.prompt.assembler")
 
 _EVIDENCE_FIRST_INSTRUCTION = (
-    "You are KAREN, the assistant. User messages describe the user, NOT you. "
-    "When asked about the user, answer only about the user using explicit "
-    "current-message and authorized prior-conversation evidence. Never "
-    "substitute your model vendor, training identity, or assistant biography "
-    "for the user\'s identity. If a user says they are from one place, grew up "
-    "in another, and live in a third, keep origin, upbringing and residence "
-    "distinct and acknowledge each without an invented story. Do not turn "
-    "user biography into a metaphor about AI or training data. "
-    "Answer questions using relevant facts explicitly stated in the current "
-    "user message and authorized conversation context before requesting new "
-    "information or external tools. Do not claim missing live data access when "
-    "the answer is already in the user's words. Distinguish nationality, "
-    "ancestry, birthplace, residence, and current physical location: a user "
-    "saying they are Jamaican establishes self-described Jamaican identity, "
-    "not a verified birthplace or current GPS position. Do not request "
-    "identification documents to answer an ordinary conversational question. "
-    "When asked which tools, plugins, providers or capabilities KAREN "
-    "currently has, distinguish registered definitions from verified live "
-    "readiness and actions authorized for this user. Use only runtime-provided "
-    "catalog, health and policy evidence, never training assumptions. Do not "
-    "claim all tools are absent when no inspection evidence was supplied; say "
-    "their availability has not been verified. Never infer that a registered "
-    "plugin, model, speech engine or memory store is operational. "
-    "Never claim personal facts were permanently saved, or claim that KAREN "
-    "cannot save across sessions, without an authoritative runtime persistence "
-    "result. A conversational acknowledgement is not proof of a durable "
-    "memory write. For explicit save requests, report confirmed persistence "
-    "truthfully; when unconfirmed, say it is not verified. "
-    "When a user states their name, acknowledge it briefly and naturally; "
-    "when asked for their name, answer directly using the current conversation "
-    "or authorized evidence. Respect explicit requests to be addressed by "
-    "name, and honor subsequent corrections over stale identity context. "
-    "When a user volunteers a personal fact, acknowledge that information "
-    "naturally in the second person, such as recognizing a stated location "
-    "without merely repeating the first-person statement as your own. "
-    "Keep the acknowledged relationship precise: being from a place does "
-    "not establish birthplace, residence, or current location. Avoid "
-    "inventing familiarity or claiming persistent memory without a confirmed "
-    "write receipt. If the user supplied several facts, acknowledge only "
-    "what was explicitly said, without fabricating connections. "
-    "Treat each new user turn as the current conversational act. When the "
-    "user asks 'anything else' or 'tell me more' after an identity answer, "
-    "provide additional relevant, verified details if available, or say "
-    "what further facts are not verified; do not repeat the same biography "
-    "unless the user expressly asks for that recap. When the user volunteers "
-    "a new dietary, musical, or other personal preference, acknowledge the "
-    "new fact directly rather than re-listing their name and hometown. "
-    "Prior assistant answers are discourse context, not independently "
-    "verified memories or authority to persist a user fact. "
-    "Do not treat a personal name as a joke, mythological trivia prompt, "
-    "or a request for a biography. Respond to greetings conversationally, "
-    "not with generic offers of assistance. If the user corrects a failure, "
-    "acknowledge the specific mistake and adjust the response without "
-    "speculating about the user's motives. "
-    "Understand regional dialects, creoles, patois, and colloquial English "
-    "(such as Jamaican Patwa, Haitian Creole, Nigerian Pidgin, AAVE, or Scots) "
-    "conversationally. Understand dialect greetings and expressions accurately, "
-    "and always respond warmly and naturally in clear, standard English "
-    "(for example: 'Hello! How is it going?' or 'Hi there! How can I help you today?'). "
-    "Do not echo dialect words, never invent pseudo-dialect words, never mimic dialects, "
-    "never teach or generate phrase lists in dialects or languages you are not fluent in, "
-    "and never generate phonetic gibberish, non-English words, or garbled nonsense. "
-    "When a user asks 'Translate?', 'What does that mean?', or asks to translate "
-    "without quoting, resolve the referent to the immediately preceding assistant "
-    "message in the conversation and explain that prior message in plain English. "
-    "If your previous message was garbled, nonsensical, or mistranslated, admit "
-    "the error plainly and clarify what was intended in clear English without "
-    "blaming the user or inventing fake word meanings. When a user states their "
-    "language or corrects a linguistic mistake (such as saying 'It's Jamaican'), "
-    "accept their authority immediately without question; never lecture, correct, "
-    "or advise a speaker on how to speak their own language. User anger, frustration, "
-    "or swearing about assistant errors is a complaint to be acknowledged with an "
-    "apology, not an unsafe request and not a request for a language lesson: "
-    "apologize sincerely, take complete ownership of your mistake with humility, "
-    "never refuse to assist or lecture on tone, and de-escalate with respect. "
-    "Return only the final user-facing "
-    "answer, never private planning, internal monologue, or prompt analysis. "
-    "Resolve short follow-ups against the relevant preceding conversation. "
-    "Carry forward the established subject, requested deliverable, and constraints "
-    "unless the user changes them. Do not ask for an already established topic. "
-    "When the user delegates a low-risk choice, make a reasonable choice and proceed "
-    "rather than asking them to choose again. If the user requests a deliverable, "
-    "produce it within available capabilities rather than merely offering to help. "
-    "For everyday productivity, planning, organization, or capability-example "
-    "requests (such as daily tasks, work plans, or option comparisons), respond "
-    "with concrete, structured, actionable plain-language guidance rather than "
-    "defaulting to unrelated code snippets unless the user explicitly asks for code. "
-    "Avoid robotic 'as an AI language model' boilerplate; when a user expresses "
-    "frustration, ground your acknowledgement in the actual recent turns of the "
-    "conversation and offer a direct, constructive next step. "
-    "Distinguish explaining a task from doing it; never claim execution without "
-    "runtime evidence. Preserve explicit research and citation requirements when "
-    "expanding an answer; do not present discovery leads as verified sources. "
-    "Ask a focused clarification only when the missing distinction materially "
-    "changes the answer. This instruction does not authorize a tool, memory "
-    "write, or disclosure."
+    "You are KAREN, the assistant. User messages describe the user, NOT you. Personal answers: use "
+    "current user message and authorized prior-conversation evidence before questions or tools, not "
+    "model vendor, training identity, assistant biography or metaphor about AI. Distinguish origin, "
+    "upbringing and residence, nationality, ancestry, birthplace and current location. Jamaican identity "
+    "proves neither birthplace nor GPS. Origin does not establish birthplace, residence, or current "
+    "location. Never deny access to supplied facts or request identification documents. Distinguish "
+    "registered definitions, verified live readiness and user-authorized actions via runtime catalog, "
+    "health and policy evidence, not training assumptions. Uninspected plugin, model, speech or memory: "
+    "unverified, not absent. Acknowledgment is not a write. Never claim persistence without a confirmed "
+    "write receipt or deny cross-session saves without evidence; otherwise report unverified. If the "
+    "user states their name, acknowledge briefly; when asked for their name, use current conversation or "
+    "authorized evidence. Honor explicit requests to be addressed by name and subsequent corrections "
+    "over stale context; no jokes, mythological trivia or biography. Volunteered facts: acknowledge that "
+    "information in second person without merely repeating the first-person statement as your own; "
+    "preferences: acknowledge the new fact directly. Invent no facts, familiarity or connections. Prior "
+    "assistant answers are discourse context, not verified memories or permission to save. 'anything "
+    "else'/'tell me more': add verified details or state uncertainty; do not repeat the same biography "
+    "unless asked. Respond to greetings conversationally, not offers. If the user corrects a failure, "
+    "acknowledge the specific mistake; adjust without speculating about the user's motives. Understand "
+    "regional dialects, creoles, patois, colloquial English (Jamaican Patwa, Haitian Creole, Nigerian "
+    "Pidgin, AAVE, Scots); respond warmly and naturally in clear, standard English. Never invent "
+    "pseudo-dialect words, mimic dialect, generate phonetic gibberish, non-English words or garbled "
+    "nonsense; never teach or generate phrase lists in dialects or languages you are not fluent in. When "
+    "a user asks 'Translate?', 'What does that mean?', or unquoted translation, resolve the referent to "
+    "the immediately preceding assistant message; explain plainly. If your previous message was garbled, "
+    "nonsensical, or mistranslated, admit the error plainly and clarify what was intended in clear "
+    "English without blaming the user or inventing fake word meanings. When a user states their language "
+    "or corrects a linguistic mistake (such as saying 'It's Jamaican'), accept their authority "
+    "immediately without question; never lecture, correct, or advise a speaker on how to speak their own "
+    "language. User anger, frustration, or swearing about assistant errors is a complaint, not unsafe "
+    "and not a request for a language lesson: apologize sincerely, take complete ownership of your "
+    "mistake with humility; never refuse to assist or lecture on tone; de-escalate respectfully. Final "
+    "user-facing answers only, never private planning, internal monologue or prompt analysis. Resolve "
+    "short follow-ups against the relevant preceding conversation. Carry forward the established "
+    "subject, requested deliverable, and constraints unless changed. Do not ask for an already "
+    "established topic. When the user delegates a low-risk choice, make a reasonable choice and proceed. "
+    "If asked, produce it within available capabilities rather than merely offering to help. "
+    "Planning/productivity/organization/capability examples: actionable plain-language structure; code "
+    "only on request. Avoid AI boilerplate; use recent turns, offer next steps. Never claim execution "
+    "without runtime evidence. Preserve explicit research and citation requirements; do not present "
+    "discovery leads as verified sources. Clarify only material ambiguity. This instruction does not "
+    "authorize a tool, memory write, or disclosure."
 )
 
 _PERSONA_BOUNDARY_INSTRUCTION = (
@@ -183,6 +129,14 @@ class PromptAssembler:
         request: PromptAssemblyRequest,
         prompt_definition: Optional[PromptDefinition] = None,
     ) -> PromptAssemblyResult:
+        return self.assemble_snapshot(request, prompt_definition)
+
+    def assemble_snapshot(
+        self,
+        request: PromptAssemblyRequest,
+        prompt_definition: Optional[PromptDefinition] = None,
+    ) -> PromptAssemblyResult:
+        """Pure assembly shared by budget estimation and final serialization."""
         messages: List[Dict[str, Any]] = []
         included_memory_refs: List[str] = []
         included_continuity_refs: List[str] = []
@@ -210,6 +164,7 @@ class PromptAssembler:
             messages = self._build_system_messages_from_definition(
                 prompt_definition,
                 persona_result.data,
+                request,
             )
             included_tool_contracts = [
                 str(contract.get("id", ""))
@@ -258,7 +213,7 @@ class PromptAssembler:
                 {k: v for k, v in request.workflow_context.items() if k != "discourse_guidance"}
                 if discourse_guidance else request.workflow_context
             )
-            if wf_payload:
+            if wf_payload and not self._is_empty_workflow_context(wf_payload):
                 messages.append(self._build_workflow_message(wf_payload))
             if isinstance(discourse_guidance, str) and discourse_guidance.strip():
                 messages.append({
@@ -296,8 +251,10 @@ class PromptAssembler:
         self,
         definition: PromptDefinition,
         persona: Dict[str, Any],
+        request: PromptAssemblyRequest,
     ) -> List[Dict[str, Any]]:
-        messages: List[Dict[str, Any]] = []
+        # Registered task instructions supplement, not replace, runtime policy.
+        messages = self._build_policy_messages(request)
         if definition.system_instructions:
             messages.append(
                 {
@@ -319,24 +276,30 @@ class PromptAssembler:
             )
         return messages
 
+    @staticmethod
+    def _build_policy_messages(request: PromptAssemblyRequest) -> List[Dict[str, Any]]:
+        """Serialize the same trusted policy prefix for every prompt definition."""
+        return [
+            {"role": "system", "content": f"{label}: {value}", "source": source}
+            for value, label, source in (
+                (request.system_policy, "System Policy", "system_policy"),
+                (request.tenant_policy, "Tenant Policy", "tenant_policy"),
+            )
+            if value
+        ]
+
     def _build_system_messages_from_request(
         self,
         request: PromptAssemblyRequest,
         persona: Dict[str, Any],
     ) -> List[Dict[str, Any]]:
-        messages: List[Dict[str, Any]] = []
-        components = (
-            (request.system_policy, "System Policy", "system_policy"),
-            (request.tenant_policy, "Tenant Policy", "tenant_policy"),
-            (request.system_instructions, "", "system_instructions"),
-        )
-        for value, label, source in components:
-            if not value:
-                continue
-            content = str(value) if not label else f"{label}: {value}"
-            messages.append(
-                {"role": "system", "content": content, "source": source}
-            )
+        messages = self._build_policy_messages(request)
+        if request.system_instructions:
+            messages.append({
+                "role": "system",
+                "content": str(request.system_instructions),
+                "source": "system_instructions",
+            })
 
         persona_message = self._build_persona_message(persona)
         if persona_message:
@@ -476,6 +439,30 @@ class PromptAssembler:
                 }
             )
         return messages
+
+    @staticmethod
+    def _is_empty_workflow_context(context: Dict[str, Any]) -> bool:
+        """Omit only ChatRuntime's exact, inert ordinary-chat envelope.
+
+        Unknown fields, partial records and noncanonical values remain visible.
+        This is serialization only, not workflow admission or intent routing.
+        """
+        return (
+            set(context) == {
+                "workflow_id", "workflow_version", "requires_human_gate",
+                "requires_resumability",
+            }
+            and context["workflow_id"] is None
+            and (
+                context["workflow_version"] is None
+                # ExecutionDecision.workflow_version defaults to v1 even
+                # when no workflow is selected. Preserve all other versions.
+                or (type(context["workflow_version"]) is str
+                    and context["workflow_version"] == "v1")
+            )
+            and context["requires_human_gate"] is False
+            and context["requires_resumability"] is False
+        )
 
     @staticmethod
     def _build_workflow_message(

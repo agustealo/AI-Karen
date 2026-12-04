@@ -603,6 +603,20 @@ if [[ -n "${LIVE_MODEL_BASE_URL}" && ( "${LIVE_MODEL_PROVIDER}" == "ollama" || "
   echo "[smoke] proving real Ollama Settings discovery, save, reload and unforced ChatRuntime execution"
   c3c_session=""
   c3c_args=()
+  # Optional independent model switching proof on this disposable stack.
+  # Do not replace or warm the original semantic/durable qualification run.
+  if [[ -n "${KAREN_SMOKE_OLLAMA_SWITCH_MODEL:-}" ]]; then
+    if [[ "${KAREN_SMOKE_ONLY_OLLAMA_SETTINGS:-false}" != "true" ||
+          "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" != "false" ||
+          "${KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF:-false}" != "false" ||
+          "${KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF:-false}" != "false" ||
+          -z "${LIVE_MODEL_NAME}" ]]; then
+      echo "Model switching requires an isolated Settings-only smoke with explicit primary model" >&2
+      exit 1
+    fi
+    c3c_args=(--switch-model "${KAREN_SMOKE_OLLAMA_SWITCH_MODEL}")
+    export PYTHONPATH="src${PYTHONPATH:+:${PYTHONPATH}}"
+  fi
   if [[ "${KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then
     # Keep the original unforced HTTP inference; give its session a local,
     # unique readback locator. The session never appears in CI output.
@@ -620,6 +634,7 @@ if [[ -n "${LIVE_MODEL_BASE_URL}" && ( "${LIVE_MODEL_PROVIDER}" == "ollama" || "
       docker logs "${API_CONTAINER}" 2>&1 | grep -F "ChatRuntime.execute failed; attempting canonical fallback; error_type=" | tail -n 3 >&2 || true
       # Match and emit only the allowlisted transport event fields, not the raw log line.
       docker logs "${API_CONTAINER}" 2>&1 | grep -oE 'provider_json_transport_interrupted outcome=(cancelled|provider_timeout) phase=(pre_handoff|awaiting_response_headers|reading_response_body|closing_response|closing_client) elapsed_ms=[0-9]+[.][0-9]{2} wire_elapsed_ms=(unobserved|[0-9]+[.][0-9]{2})' | tail -n 3 >&2 || true
+      docker logs "${API_CONTAINER}" 2>&1 | grep -oE 'provider_json_interrupted_workload messages=[0-9]{1,4} content_chars=[0-9]{1,9} max_output_tokens=[0-9]{1,8} structured=(yes|no)' | tail -n 3 >&2 || true
       exit 1
     }
   if [[ "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" == "true" ||

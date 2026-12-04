@@ -7,12 +7,22 @@ on:
         description: "Run isolated original-generation formalization diagnostic in addition to mandatory acceptance"
         type: boolean
         default: false
+      native_scheduling_comparison:
+        description: Run isolated scheduling and structured-cost native diagnostics
+        type: boolean
+        default: false
+      native_diagnostic_mode:
+        description: Select isolated native diagnostic comparison
+        type: choice
+        options: [combined, envelope-cost]
+        default: combined
   pull_request:
     branches:
       - main
     paths:
       - "scripts/ci/ollama_settings_live_proof.py"
       - "scripts/ci/ollama_live_cancellation_probe.py"
+      - "scripts/ci/ollama_native_scheduling_comparison.sh"
       - "scripts/ci/verification_strategy_pair_live_proof.py"
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
@@ -36,6 +46,7 @@ on:
     paths:
       - "scripts/ci/ollama_settings_live_proof.py"
       - "scripts/ci/ollama_live_cancellation_probe.py"
+      - "scripts/ci/ollama_native_scheduling_comparison.sh"
       - "scripts/ci/verification_strategy_pair_live_proof.py"
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
@@ -61,22 +72,23 @@ concurrency:
   group: ollama-settings-live-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Instruction-following fixture for full verifier + synthesis; the former
+  # 135M model never terminated at 256, 512 or 1024 output tokens.
+  # Keep C3D truncation rejection strict instead of inflating budgets.
+  # KIQ: 1.5B completed all 12 v2 cases with valid wire contracts but
+  # raw 6/12, effective 9/12 (run 46575699386). Compare an Apache-2.0
+  # licensed 4B instruction fixture, not a production default change.
+  # Keep suite, daemon digest, call/time budgets and acceptance gates.
+  OLLAMA_CI_MODEL: qwen3:4b-instruct
+  # Resolved digest observed in exact-head live run 46572198759.
+  # Pin the daemon; model manifest consistency is checked separately.
+  OLLAMA_CI_IMAGE: ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
+
 jobs:
   ollama-settings-live-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      # Instruction-following fixture for full verifier + synthesis; the former
-      # 135M model never terminated at 256, 512 or 1024 output tokens.
-      # Keep C3D truncation rejection strict instead of inflating budgets.
-      # KIQ: 1.5B completed all 12 v2 cases with valid wire contracts but
-      # raw 6/12, effective 9/12 (run 46575699386). Compare an Apache-2.0
-      # licensed 4B instruction fixture, not a production default change.
-      # Keep suite, daemon digest, call/time budgets and acceptance gates.
-      OLLAMA_CI_MODEL: qwen3:4b-instruct
-      # Resolved digest observed in exact-head live run 46572198759.
-      # Pin the daemon; model manifest consistency is checked separately.
-      OLLAMA_CI_IMAGE: ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
 
     steps:
       - uses: actions/checkout@v4
@@ -112,6 +124,9 @@ jobs:
           docker system prune --all --force --volumes
           df -h /
 
+      - name: Install canonical stream probe transport dependency
+        run: python -m pip install 'httpx>=0.27,<1' 'jsonschema>=4,<5'
+
       - name: Exercise revision provenance capture and comparison without a daemon
         shell: bash
         run: |
@@ -146,9 +161,6 @@ jobs:
 
           curl --fail --silent http://127.0.0.1:11434/api/tags | \
             python -c 'import json,os,sys; models=json.load(sys.stdin)["models"]; wanted=os.environ["OLLAMA_CI_MODEL"]; assert wanted in {m.get("name") for m in models}, "Ollama model pull not visible in native inventory"'
-
-      - name: Install canonical stream probe transport dependency
-        run: python -m pip install 'httpx>=0.27,<1'
 
       - name: KCHAT-SEC-04 prove installed Ollama cancellation, survival and residency recovery
         shell: bash
@@ -272,6 +284,17 @@ jobs:
           after = json.loads(Path("build/ollama-revision-after.json").read_text())
           assert before == after, "Ollama image or native model revision changed across smoke execution"
           PY
+          # Run only after the original smoke and revision checks. This is
+          # a separate native diagnostic on the disposable CI daemon.
+          if [[ "$smoke_status" -ne 0 ]]; then
+            expected_manifest="$(python -c 'import json; from pathlib import Path; print(json.loads(Path("build/ollama-revision-after.json").read_text())["manifest_sha256"])')" && \
+            KAREN_CI_OLLAMA_LATENCY_PROOF=enabled PYTHONPATH=src \
+              python scripts/ci/ollama_live_cancellation_probe.py \
+                --diagnose-latency --base-url http://127.0.0.1:11434/v1 \
+                --model "$OLLAMA_CI_MODEL" --timeout-seconds 30 \
+                --expected-manifest "$expected_manifest" \
+                --report build/ollama-native-latency.json || echo "Native latency diagnostic unavailable"
+          fi
           exit "$smoke_status"
 
       - name: Preserve sanitized model revision observations
@@ -279,6 +302,44 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ollama-live-revision-observations
-          path: build/ollama-revision-*.json
+          path: |
+            build/ollama-revision-*.json
+            build/ollama-native-latency.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  native-scheduling-comparison:
+    # Diagnostic only. Never replace the ordinary acceptance or cancellation job.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.native_scheduling_comparison == true)
+      || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-comparison'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install canonical native diagnostic dependency
+        run: python -m pip install 'httpx>=0.27,<1' 'jsonschema>=4,<5'
+
+      - name: Compare isolated native scheduling configurations
+        shell: bash
+        env:
+          KAREN_CI_OLLAMA_SCHEDULING_PROOF: enabled
+          NATIVE_DIAGNOSTIC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_mode || 'envelope-cost' }}
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash -n scripts/ci/ollama_native_scheduling_comparison.sh
+          bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"
+
+      - name: Preserve isolated scheduling observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollama-native-scheduling-comparison
+          path: build/ollama-native-scheduling/
           if-no-files-found: warn
           retention-days: 14
