@@ -65,3 +65,71 @@ All below NOT_RUN unless explicit source audit noted. No dependencies, runtime c
 | KKNOW-07 | Production Compose first boot/restart, offline query, ARM/CPU resource benchmarks, security, restore/deletion and target-host acceptance |
 
 Acceptance requires real parser output with page/table/heading fidelity, source-backed retrieval across paraphrases and exact terms, model outage with honest lexical degradation, unauthorized collection/tenant/project denial, stale/revoked source rejection before publication, no memory pollution, index retry/restart continuity, source change/delete fences, isolated parser hostile-input tests, and real signed-in journeys. Record revision, commands, image/platform, fixture and metrics. Mocks cannot certify real parser/model/PG/browser. No production release until exact-head gates and deployment acceptance. No threshold or gate weakening.
+
+
+## KKNOW-01A.1: First-class Document Intelligence and commercial qualification (2026-12-04)
+Reverified main ed02bc348f967cabfe9e8955572150696a61b9dd. Open #1482 (plugin deadlines), #1483 (this plan), #1484 (OpenSandbox docs). No assumed merge or deployment. Source audit and upstream capability review only; all proposed integration acceptance NOT_RUN.
+
+### Consumer convergence
+| Inspected consumer (under src/ai_karen_engine) | Observed implementation | First-class integration |
+| --- | --- | --- |
+| extensions/plugins/content-intelligence/{handler.py,engine.py,plugin_manifest.json} | v0.2.0 stateless analyze/search/compare, bounded invocation text, persistent_index=false, llamaindex_enabled=false, no memory/user-data/network permissions; disabled by default | Reuse useful deterministic operations via host-authorized parsed evidence; add section/table/revision comparison; no direct file grants or independent index |
+| core/runtime/document_operation_contract.py | UUID + SHA-256 revision selection, max 12 references, bound operation digest | Extend typed operation/selection contracts after caller audit; preserve replay and deadline fences |
+| extensions/plugins/file-upload/handler.py | Admission-only, transfer_available=false, direct run/hook denies | Host remains upload/storage authority; prove binary admission, no plugin bypass |
+| File Explorer / ArtifactStore / folder migration 77 | Existing file organization and artifact references | Reuse source viewer/actions; collections reference files, folders are not ACLs |
+| core/runtime/chat_runtime.py; core/runtime/evidence_resolver.py | Attachment admission and attached-document intent; evidence resolver handles memory/user-model/conversation | Independent document evidence domain through existing runtime; no MemoryEntry coercion, no widening fallback |
+| core/langgraph_orchestrator/context/file_upload_service.py | Local filesystem, in-memory jobs, binary metadata-only extraction and text keyword lists labeled indexed | Transitional candidate; trace callers before migration/retirement; do not extend a second ingestion owner |
+| services/artifact_writing_style_source_authority.py; services/formatting/karisignature_sample_analysis.py; services/persona/persona_service.py | Artifact ownership/digest + separately issued consent and live rechecks, style proposal and persona authority | Supply authorized faithful sample text; indexing consent is NOT style analysis, imitation or use consent; no automatic persona mutation |
+| agent_medusa/specialists/{researcher_specialist,analyst_specialist}.py | Governed ToolBridge web_search and GenerationBridge, receipts required | Add scoped document/collection evidence via existing bridges/plan/meter; no agent-owned parser/index or direct actions |
+| Intelligent Search / article service | Crawled article and evidence references | Explicitly promote source revision; linked PDFs via governed acquisition; avoid duplicate parsing of HTML |
+| Channels/connectors/automation | Existing authorities; document path not proven here | Later authorized attachment import and document-triggered workflows; no silent ingestion/action |
+| OpenSandbox #1484 | Open proposal only | Evaluate shared isolation contract, no arbitrary code execution dependency for parsing |
+
+### Docling capability profiles
+Choose smallest released, pinned SDK/extras after dependency resolution. Upstream docling-slim packaging is a candidate; verify exact release extras/wheels/APIs. Keep versioned DoclingDocument internally where useful; expose Karen-owned stable structured document/evidence contract, safe Markdown and source locators.
+| Profile | Capabilities and admission |
+| --- | --- |
+| Basic/default | Embedded PDF text, headings/reading order, DOCX/PPTX/XLSX/HTML/MD/TXT, Markdown/JSON, hierarchical and tokenizer-aware hybrid chunks; test format-specific locator fidelity |
+| Advanced standard | OCR scanned PDFs/images, layout, table fast/accurate, cell/page coordinates and confidence where supported; select by quality/intent; preserve originals and uncertainty |
+| Selective enrichment | Code/formulas, figure classification/descriptions, VLM parsing, chart-to-table/summaries where released; bounded local model eligibility and provenance; remote services/external plugins off by default; generated chart code inert |
+| Specialized formats | Email EML/MSG, ICS, EPUB, LaTeX, JATS, USPTO, XBRL, iWork, media transcripts where supported; qualify separately; existing speech/media and connector authorities take precedence |
+| Structured extraction | Karen-owned versioned schemas for invoices, receipts, forms, contracts, statements; reviewable values with units, row/page citations, deterministic validation, no consequential action without separate authorization |
+| Graph candidates | Evaluate Docling Graph schema-directed extraction only; validated proposals feed existing PostgreSQL graph/evidence authority, no separate graph DB or automatic fact publication |
+| Optional ecosystem | docling-serve/MCP/agent/skills/pipelines/jobkit, docling-rs, LlamaIndex Core: no default installation. Consider narrow measured gap only, audit runtime/worker/retrieval duplication and licenses |
+
+### Proprietary product use cases (proposed)
+Private document analyst: exact citations, page/table reader, semantic and exact search, cross-document and revision comparisons. Enterprise knowledge packs: scoped SOPs, policy manuals, product docs and offline deployments; policy docs are evidence, not runtime permission. Business intake: validated invoices/receipts/estimates, draft records, explicit action approval, no automatic payment. Contract/compliance review: clauses, deadlines, conflicting revisions and missing terms, no automatic signature or legal certification. Engineering/research: code/formulas, technical specifications, figure/chart evidence and source-backed claim comparisons; no execution of extracted code. KariSignature: consented style samples and brand guide reference, with separate style-use grants. Agent work: source-bound draft reports and validated structured artifacts, receipts and cancellation. Confidential deployments: local processing, scoped data, revocation and air-gapped operation after provisioning; no unearned compliance certification. Content rights/privacy separate from parser license.
+
+### Commercial licensing and distribution gate
+Root LICENSE is MPL-2.0; LICENSE-commercial.txt offers separate paid commercial terms. File-level MPL obligations apply to covered distributed files unless valid alternative grant applies. Commercial template does not establish contributor relicensing rights or grant third-party rights. Verify contributor rights chain, executed agreements and contact placeholder with owner/counsel.
+| Component | Preliminary upstream license / decision |
+| --- | --- |
+| Docling, Core, Parse, docling-ibm-models code | MIT; commercially compatible in principle with notices; exact wheels/native/data licenses pending |
+| Docling Graph; LlamaIndex Core | MIT; optional only, individual integration licenses/dependencies reviewed |
+| docling-project/docling-models | Card lists CDLA-Permissive-2.0 and Apache-2.0; map each exact artifact and revision to applicable license, preserve required terms |
+| Granite-Docling 258M | Apache-2.0 model card; candidate only, pin and review actual weights/tokenizer |
+| Other OCR/VLM/layout/table/chart models, language packs | Unqualified; upstream includes models with modified OpenRAIL-M terms; deny unknown/restricted commercial eligibility until reviewed |
+| Existing PyMuPDF/MuPDF | AGPLv3 or commercial; requirements.txt declares pymupdf; proprietary release gate until actual bundled dependency/callers and commercial rights or compliant replacement reviewed. No assertion of existing infringement. Docker isolation is not a license exemption. |
+| Existing Crawl4AI | Upstream Apache-2.0 with attribution language; inspect exact 0.8.6 license/NOTICE and comply |
+| Existing chunkr_ai, docx2markdown, OCR/PDF/Office/media | Trace actual callers, resolved versions, service terms and dependencies; do not assume license or retire before proof |
+
+Require per-profile resolved Python + OS/browser/native dependency SBOM, model hashes/revisions/tokenizer/data license inventory, notices, required source offer, use/redistribution/hosted-use policy decisions, deny unknown license by default. Review actual CPU/ARM/GPU images and offline bundle; counsel review for commercial distribution; no blanket legal clearance. Preserve third-party ownership/notices and customer data rights.
+
+Upstream sources checked 2026-12-04:
+- https://github.com/docling-project/docling ; https://github.com/docling-project/docling-core/blob/main/LICENSE ; https://github.com/docling-project/docling-parse/blob/main/LICENSE ; https://github.com/docling-project/docling-ibm-models/blob/main/LICENSE
+- https://docling-project.github.io/docling/getting_started/installation/ ; https://docling-project.github.io/docling/usage/supported_formats/ ; https://docling-project.github.io/docling/usage/enrichments/ ; https://docling-project.github.io/docling/reference/pipeline_options/ ; https://docling-project.github.io/docling/usage/model_catalog/ ; https://docling-project.github.io/docling/concepts/chunking/ ; https://docling-project.github.io/docling/usage/advanced_options/
+- https://github.com/docling-project/docling-graph/blob/main/LICENSE ; https://github.com/run-llama/llama_index/tree/main/llama-index-core
+- https://huggingface.co/docling-project/docling-models ; https://cdla.dev/permissive-2-0/ ; https://huggingface.co/ibm-granite/granite-docling-258M
+- https://pymupdf.io/licensing ; https://www.mozilla.org/en-US/MPL/2.0/FAQ/ ; https://github.com/unclecode/crawl4ai/blob/main/LICENSE
+
+### Revised execution gates (supersede earlier ordering where different)
+1. KKNOW-01B.0: finish caller/registry and ownership trace, resolve exact SDK/profile dependency/asset inventory and license risks. Audit PyMuPDF, Chunkr, legacy file upload and actual extraction paths; reconcile #1482/#1484 without duplicating.
+2. KKNOW-01B.1: qualify smallest Docling CPU image and selected offline OCR/layout/table assets; independent ARM build/run. Reconcile existing torch==2.8.0+cpu and CUDA build profiles; no second torch stack or blanket upgrades. Isolated bounded parsing with no network or source mutation. Measure startup, latency/throughput, peak RSS, image and model storage.
+3. KKNOW-01B.2: compare native chunks and advanced enrichments to labeled fixture baseline: reading order, headings, table headers/cells, OCR, code/formula, locators, chart numbers, failure detection; hostile inputs, resource caps, actual cancel/termination. Prespecify thresholds before evaluation.
+4. KKNOW-02/03: canonical scoped source/collection revisions, one durable claim path, strict real embedding plus FTS/vector and cited runtime evidence. No false semantic fallback, memory pollution or duplicate stores.
+5. KKNOW-04: signed-in attachment-only analysis and explicit promotion, Knowledge/File Explorer/Content Intelligence integration; truthful stage receipts, accessible source viewer and compare.
+6. KKNOW-05/06: web, agents, project/shared/connector and separately consented persona/style use; live ACL and revocation at inference/publication; separate read/index/style/action eligibility.
+7. KKNOW-06B: advanced proprietary workflows and specialized formats as independently qualified vertical slices, validated outputs and explicit approval for consequential actions.
+8. KKNOW-07: exact-head Docker production CPU/ARM, offline restart/reindex/restore/delete, real browser and per-profile licensing/redistribution evidence; no release claim before gates.
+
+Evidence: pinned source inspection and upstream documentation/license review only. Caller completeness, resolved dependency lock, model manifest, container build, benchmarks, migration, actual inference, browser and legal sign-off remain NOT_RUN. No runtime/dependency modifications in this planning PR.
