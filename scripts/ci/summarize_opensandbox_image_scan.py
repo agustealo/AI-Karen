@@ -1,0 +1,89 @@
+"""Validate and summarize scan evidence; never authorize a deployment."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+
+
+def require(condition: bool, reason: str) -> None:
+    if not condition:
+        raise ValueError(reason)
+
+
+def read_json(path: Path) -> dict:
+    require(0 < path.stat().st_size <= 64 * 1024 * 1024, "invalid report size")
+    data = json.loads(path.read_bytes())
+    require(isinstance(data, dict), "invalid report object")
+    return data
+
+
+def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str) -> dict:
+    require(re.fullmatch(r"docker.io/opensandbox/(server|execd|egress)@sha256:[a-f0-9]{64}", ref)
+            is not None, "invalid candidate ref")
+    require(arch in ("amd64", "arm64"), "invalid architecture")
+    require(report.get("ArtifactType") == "container_image", "wrong artifact type")
+    metadata = report.get("Metadata") or {}
+    expected = ref.removeprefix("docker.io/")
+    require(report.get("ArtifactName", "").removeprefix("docker.io/") == expected,
+            "artifact name mismatch")
+    require(expected in {x.removeprefix("docker.io/") for x in metadata.get("RepoDigests", [])},
+            "image digest not observed")
+    cfg = metadata.get("ImageConfig") or {}
+    require(cfg.get("architecture") == arch and cfg.get("os") == "linux",
+            "image configuration platform mismatch")
+    require(report.get("Trivy", {}).get("Version") == "0.77.0", "scanner version mismatch")
+    require(bool(database.get("UpdatedAt")) and bool(database.get("Version")),
+            "database identity missing")
+    results = report.get("Results")
+    require(isinstance(results, list) and bool(results), "scan results missing")
+    require(bom.get("bomFormat") == "CycloneDX" and isinstance(bom.get("components"), list)
+            and bool(bom["components"]), "SBOM components missing")
+    counts = Counter()
+    watched = set()
+    findings = []
+    license_count = 0
+    package_count = 0
+    for row in results:
+        for pkg in row.get("Packages") or []:
+            package_count += 1
+            name = pkg.get("Name", "").lower()
+            if name in {"mitmproxy", "h2", "hyperframe"}:
+                watched.add((name, pkg.get("Version", "")))
+        for vuln in row.get("Vulnerabilities") or []:
+            severity = vuln.get("Severity", "UNKNOWN")
+            counts[severity] += 1
+            if vuln.get("PkgName", "").lower() in {"mitmproxy", "h2", "hyperframe"}:
+                findings.append({k: vuln.get(k) for k in
+                                 ("VulnerabilityID", "PkgName", "InstalledVersion",
+                                  "FixedVersion", "Severity")})
+        license_count += len(row.get("Licenses") or [])
+    require(package_count > 0, "no package inventory")
+    return {"schema": "kws.image-scan-evidence.v1", "status": "scan_completed",
+            "image": ref, "declared_architecture": arch, "scanner": "trivy 0.77.0",
+            "database": database, "package_records": package_count,
+            "sbom_components": len(bom["components"]), "license_records": license_count,
+            "vulnerability_records": dict(sorted(counts.items())),
+            "watched_packages": [{"name": n, "version": v} for n, v in sorted(watched)],
+            "watched_findings": findings, "production_acceptance": False,
+            "license_clearance": "not_run", "applicability_review": "required",
+            "native_execution": "not_run"}
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--ref", required=True)
+    p.add_argument("--arch", required=True)
+    p.add_argument("--report-dir", type=Path, required=True)
+    args = p.parse_args()
+    directory = args.report_dir
+    summary = summarize(read_json(directory / "scan.json"), read_json(directory / "sbom.json"),
+                        read_json(directory / "database.json"), args.ref, args.arch)
+    (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

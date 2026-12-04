@@ -1,0 +1,88 @@
+name: OpenSandbox image inventory and vulnerability evidence
+on:
+  pull_request:
+    paths:
+      - .github/workflows/opensandbox-image-evidence.yml
+      - scripts/ci/summarize_opensandbox_image_scan.py
+      - tests/ci/test_opensandbox_image_scan.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  report-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m unittest discover -s tests/ci -p test_opensandbox_image_scan.py -v
+  image-evidence:
+    needs: report-contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - role: server
+            arch: amd64
+            ref: docker.io/opensandbox/server@sha256:9ed70dca26d7872628683b650f614e5c44e927dcab5d242c2747d7848ff6608d
+          - role: server
+            arch: arm64
+            ref: docker.io/opensandbox/server@sha256:743f743d3f898f5bae6ca6df9c560d3f65e2e57332b99b59c33a904750d8f18b
+          - role: execd
+            arch: amd64
+            ref: docker.io/opensandbox/execd@sha256:5ae4d7e5e741a6bf6fa455e8d7d82e0ded7b05dfe73ec985d4a5d497eb382267
+          - role: execd
+            arch: arm64
+            ref: docker.io/opensandbox/execd@sha256:47d106545dd9181f140edb3c0ca82279a4ec1b39ee92befcf9d4e7412a89a926
+          - role: egress
+            arch: amd64
+            ref: docker.io/opensandbox/egress@sha256:811c1563e958471e7cf932b7479d232726de531870d9af56f7daacf5e66b9902
+          - role: egress
+            arch: arm64
+            ref: docker.io/opensandbox/egress@sha256:22d3a55c58773c2531b823b2c5a759c4c49777265512f812915d0dd39feda6d4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Obtain checksum-pinned scanner on disposable runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kws-scan"
+          cd "$RUNNER_TEMP/kws-scan"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 180 -o trivy.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tar.gz' | sha256sum --check
+          tar -xOzf trivy.tar.gz trivy > trivy
+          chmod 0700 trivy
+          ./trivy --version
+      - name: Inspect registry layers (never execute image)
+        shell: bash
+        env:
+          IMAGE_REF: ${{ matrix.ref }}
+          IMAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kws-evidence"
+          cd "$RUNNER_TEMP/kws-scan"
+          ./trivy --cache-dir "$PWD/cache" image --image-src remote --platform "linux/$IMAGE_ARCH" --scanners vuln,license --license-full --list-all-pkgs --ignorefile /dev/null --format json --output "$RUNNER_TEMP/kws-evidence/scan.json" --exit-code 0 --timeout 8m "$IMAGE_REF"
+          cp "$PWD/cache/db/metadata.json" "$RUNNER_TEMP/kws-evidence/database.json"
+          sha256sum "$PWD/cache/db/trivy.db" | cut -d' ' -f1 > "$RUNNER_TEMP/kws-evidence/database-sha256.txt"
+          ./trivy convert --format cyclonedx --output "$RUNNER_TEMP/kws-evidence/sbom.json" "$RUNNER_TEMP/kws-evidence/scan.json"
+          python "$GITHUB_WORKSPACE/scripts/ci/summarize_opensandbox_image_scan.py" --ref "$IMAGE_REF" --arch "$IMAGE_ARCH" --report-dir "$RUNNER_TEMP/kws-evidence"
+      - name: Preserve evidence even when scan fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensandbox-image-${{ matrix.role }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/kws-evidence/
+          if-no-files-found: error
+          retention-days: 14
