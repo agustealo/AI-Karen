@@ -214,3 +214,198 @@ def test_attachment_only_user_records_do_not_define_active_turn() -> None:
 
     assert HierarchicalTruncationPolicy().enforce(request, _budget_estimate) == []
     assert request.messages == messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_registered", [False, True])
+@pytest.mark.parametrize("enforce_budget", [False, True])
+async def test_runtime_prompt_accounting_includes_protected_assembled_overhead(
+    tmp_path, require_registered, enforce_budget,
+):
+    from ai_karen_engine.core.runtime.prompt.prompt_registry import PromptRegistry
+    from ai_karen_engine.core.runtime.prompt.prompt_service import PromptRuntimeService
+
+    registry = PromptRegistry(tmp_path)
+    service = PromptRuntimeService(registry=registry)
+    active = {"role": "user", "content": "Write a short note."}
+    request = PromptAssemblyRequest(
+        messages=[active], token_budget=1,
+        prompt_id="karen.artifact.text.create" if require_registered else None,
+        prompt_version="v1.0.0" if require_registered else None,
+    )
+    result = await service.assemble_prompt(
+        request, enforce_budget=enforce_budget, require_registered=require_registered,
+    )
+    telemetry = result.metadata["consumer_token_telemetry"]
+    policy = result.metadata["context_policy"]
+    assert result.token_estimate >= registry.estimate_assembled_messages(result.messages)
+    assert result.token_estimate > registry.estimate_tokens(request).total_tokens
+    assert telemetry["estimated_input_tokens"] == result.token_estimate
+    assert sum(telemetry["breakdown"].values()) == result.token_estimate
+    assert policy["initial_tokens"] == policy["final_tokens"] == result.token_estimate
+    assert policy["over_budget"] is True
+    assert result.truncation_events == []
+    assert result.messages[-1] == active
+    assert any(m.get("source") == "evidence_first_conversation_contract" for m in result.messages)
+    assert request.messages == [active]
+    if require_registered:
+        assert any(m.get("source") == "prompt_definition" for m in result.messages)
+
+
+@pytest.mark.asyncio
+async def test_assembled_budget_pressure_trims_history_without_losing_protected_turn(tmp_path):
+    from ai_karen_engine.core.runtime.prompt.prompt_registry import PromptRegistry
+    from ai_karen_engine.core.runtime.prompt.prompt_service import PromptRuntimeService
+
+    registry = PromptRegistry(tmp_path)
+    service = PromptRuntimeService(registry=registry)
+    active = {"role": "user", "content": "Write the final note."}
+    protected = PromptAssembler.build_verified_attachment_messages(
+        [active], [{"source_id": "doc", "revision": "1", "text": "Verified evidence"}],
+    )
+    baseline = await service.assemble_prompt(PromptAssemblyRequest(messages=protected))
+    messages = [
+        {"role": "user", "content": "Old objective " * 100},
+        {"role": "assistant", "content": "Old answer " * 100},
+        *protected,
+    ]
+    request = PromptAssemblyRequest(messages=messages, token_budget=baseline.token_estimate + 20)
+    assert registry.estimate_tokens(request).total_tokens < request.token_budget
+    result = await service.assemble_prompt(request)
+    assert result.metadata["context_policy"]["initial_tokens"] > request.token_budget
+    assert result.token_estimate <= request.token_budget
+    assert result.metadata["context_policy"]["over_budget"] is False
+    assert result.messages == baseline.messages
+    assert result.metadata["consumer_token_telemetry"]["assembled_shape"] == (
+        baseline.metadata["consumer_token_telemetry"]["assembled_shape"]
+    )
+    assert result.truncation_events
+    assert all(event.section == "history" for event in result.truncation_events)
+    assert request.messages == messages
+    assert result.messages[-len(protected):] == protected
+
+
+@pytest.mark.parametrize("overrides,expected_workflow", [
+    ({}, False),
+    ({"discourse_guidance": "Continue the established topic."}, False),
+    ({"workflow_id": "wf-1"}, True),
+    ({"workflow_version": "v1"}, False),
+    ({"workflow_version": "v2"}, True),
+    ({"workflow_version": ""}, True),
+    ({"workflow_version": False}, True),
+    ({"workflow_id": "wf-1", "workflow_version": "v1"}, True),
+    ({"workflow_version": "v1", "requires_human_gate": True}, True),
+    ({"workflow_version": "v1", "requires_resumability": True}, True),
+    ({"workflow_version": "v1", "future_field": None}, True),
+    ({"requires_human_gate": True}, True),
+    ({"requires_resumability": True}, True),
+    ({"requires_human_gate": 0}, True),
+    ({"requires_resumability": None}, True),
+    ({"reasoning_preflight": {}}, True),
+    ({"verified_workspace_run": {"run_id": "run-1"}}, True),
+    ({"future_field": None}, True),
+])
+def test_only_exact_inert_workflow_envelope_is_omitted(overrides, expected_workflow):
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import _EVIDENCE_FIRST_INSTRUCTION
+
+    context = {
+        "workflow_id": None, "workflow_version": None,
+        "requires_human_gate": False, "requires_resumability": False,
+        **overrides,
+    }
+    active = {"role": "user", "content": "Continue."}
+    request = PromptAssemblyRequest(workflow_context=context, messages=[active])
+    result = PromptAssembler(registry=None).assemble_snapshot(request)
+    workflow = [m for m in result.messages if m.get("source") == "workflow_context"]
+    assert bool(workflow) is expected_workflow
+    if expected_workflow:
+        assert workflow[0]["metadata"]["workflow_context"] == context
+    if "discourse_guidance" in overrides:
+        assert any(m.get("source") == "discourse_guidance" and
+                   m["content"] == overrides["discourse_guidance"] for m in result.messages)
+    assert result.messages[-1] == active
+    assert [m["content"] for m in result.messages
+            if m.get("source") == "evidence_first_conversation_contract"] == [_EVIDENCE_FIRST_INSTRUCTION]
+    assert request.workflow_context == context
+
+
+def test_partial_workflow_envelope_remains_visible():
+    context = {"workflow_id": None}
+    result = PromptAssembler(registry=None).assemble_snapshot(
+        PromptAssemblyRequest(workflow_context=context)
+    )
+    assert any(m.get("source") == "workflow_context" and
+               m["metadata"]["workflow_context"] == context for m in result.messages)
+
+
+@pytest.mark.asyncio
+async def test_assembled_shape_is_attributed_after_final_assembly(tmp_path):
+    from ai_karen_engine.core.runtime.prompt.prompt_registry import PromptRegistry
+    from ai_karen_engine.core.runtime.prompt.prompt_service import PromptRuntimeService
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import _EVIDENCE_FIRST_INSTRUCTION
+
+    service = PromptRuntimeService(registry=PromptRegistry(tmp_path))
+    # A request's source label cannot move its content into the fixed prefix.
+    active = {"role": "user", "content": "private-user-\u00e9",
+              "source": "evidence_first_conversation_contract"}
+    request = PromptAssemblyRequest(
+        messages=[active], workflow_context={"workflow_id": "private-workflow"},
+    )
+    result = await service.assemble_prompt(request)
+    shape = result.metadata["consumer_token_telemetry"]["assembled_shape"]
+    assert shape == {
+        "messages": len(result.messages),
+        "prefix_messages": len(result.messages) - 1,
+        "request_messages": 1,
+        "content_chars": sum(len(m["content"]) for m in result.messages),
+        "fixed_contract_chars": len(_EVIDENCE_FIRST_INSTRUCTION),
+        "other_prefix_chars": sum(len(m["content"]) for m in result.messages[:-1])
+                              - len(_EVIDENCE_FIRST_INSTRUCTION),
+        "request_chars": len(active["content"]),
+    }
+    assert shape["other_prefix_chars"] > 0
+    assert "private" not in str(shape)
+    assert result.messages[-1] == active
+
+
+def test_assembled_shape_refuses_unattributed_or_nontext_content():
+    from ai_karen_engine.core.runtime.prompt.prompt_service import PromptRuntimeService
+
+    fixed = {"role": "system", "content": "fixed",
+             "source": "evidence_first_conversation_contract"}
+    observe = PromptRuntimeService._observed_assembly_shape
+    assert observe([fixed], 1) is None
+    assert observe([fixed, fixed], 0) is None
+    assert observe([fixed], 2) is None
+    assert observe([fixed, {"role": "user", "content": ["private"]}], 1) is None
+
+
+@pytest.mark.asyncio
+async def test_registered_default_chat_omits_inert_real_execution_decision(tmp_path):
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+    from ai_karen_engine.core.runtime.prompt.prompt_registry import PromptRegistry
+    from ai_karen_engine.core.runtime.prompt.prompt_service import PromptRuntimeService
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import _EVIDENCE_FIRST_INSTRUCTION
+
+    decision = ExecutionDecision()
+    context = {
+        "workflow_id": decision.workflow_id,
+        "workflow_version": decision.workflow_version,
+        "requires_human_gate": decision.requires_human_gate,
+        "requires_resumability": decision.requires_resumability,
+    }
+    active = {"role": "user", "content": "In one sentence, explain what a lighthouse does for ships at night."}
+    service = PromptRuntimeService(registry=PromptRegistry(tmp_path))
+    result = await service.assemble_prompt(PromptAssemblyRequest(
+        prompt_id="karen.chat.default", prompt_version="v1.0.0",
+        workflow_context=context, messages=[active],
+    ))
+    assert decision.workflow_id is None and decision.workflow_version == "v1"
+    assert result.messages == [
+        {"role": "system", "content": _EVIDENCE_FIRST_INSTRUCTION,
+         "source": "evidence_first_conversation_contract"},
+        active,
+    ]
+    shape = result.metadata["consumer_token_telemetry"]["assembled_shape"]
+    assert shape["messages"] == 2 and shape["other_prefix_chars"] == 0
+    assert shape["content_chars"] == len(_EVIDENCE_FIRST_INSTRUCTION) + len(active["content"])

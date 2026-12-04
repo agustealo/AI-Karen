@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -68,8 +69,30 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
         self.assertEqual(result.stderr.splitlines(), events[-3:])
         self.assertNotIn("private", result.stderr)
 
+    def test_smoke_workload_diagnostic_is_bounded_and_redacted(self):
+        lines = [
+            line.strip() for line in SMOKE.read_text(encoding="utf-8").splitlines()
+            if "grep -oE 'provider_json_interrupted_workload" in line
+        ]
+        self.assertEqual(len(lines), 1)
+        prefix = 'docker logs "${API_CONTAINER}" 2>&1 | '
+        self.assertTrue(lines[0].startswith(prefix))
+        events = [
+            f"provider_json_interrupted_workload messages=2 content_chars={i} "
+            "max_output_tokens=512 structured=no"
+            for i in range(1, 5)
+        ]
+        result = subprocess.run(
+            ["bash", "-c", lines[0][len(prefix):]],
+            input="\n".join(["private-text", *("secret " + e for e in events)]),
+            text=True, capture_output=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(), events[-3:])
+
     def run_capture(self, before, after, *, smoke_status=0,
-                    after_identity=None, before_identity=None):
+                    after_identity=None, before_identity=None, diagnostic_status=0):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "src").symlink_to(ROOT / "src", target_is_directory=True)
@@ -92,6 +115,15 @@ else
   cat before.json
 fi
 """,
+                "scripts/ci/ollama_live_cancellation_probe.py": """import os, sys
+assert os.environ["KAREN_CI_OLLAMA_LATENCY_PROOF"] == "enabled"
+assert "--diagnose-latency" in sys.argv
+assert sys.argv[sys.argv.index("--timeout-seconds") + 1] == "30"
+assert sys.argv[sys.argv.index("--model") + 1] == os.environ["OLLAMA_CI_MODEL"]
+assert sys.argv[sys.argv.index("--expected-manifest") + 1] == "c" * 64
+print("native-diagnostic-executed")
+sys.exit(int(os.environ["DIAGNOSTIC_STATUS"]))
+""",
                 "scripts/ci/production-first-boot-smoke.sh": """#!/bin/bash
 touch smoke-executed
 exit "$SMOKE_STATUS"
@@ -105,7 +137,7 @@ exit "$SMOKE_STATUS"
                        OLLAMA_CI_MODEL=MODEL, GITHUB_SHA="d" * 40,
                        BEFORE_IDENTITY=before_identity or f"{CONTAINER} {IMAGE}",
                        AFTER_IDENTITY=after_identity or f"{CONTAINER} {IMAGE}",
-                       SMOKE_STATUS=str(smoke_status))
+                       SMOKE_STATUS=str(smoke_status), DIAGNOSTIC_STATUS=str(diagnostic_status))
             result = subprocess.run(["bash", "-c", workflow_shell()], cwd=root,
                                     env=env, text=True, capture_output=True, timeout=15)
             reports = {}
@@ -129,11 +161,22 @@ exit "$SMOKE_STATUS"
         }
         self.assertEqual(reports, {"before": expected, "after": expected})
         self.assertNotIn("private-sentinel", result.stdout + result.stderr)
+        self.assertNotIn("native-diagnostic-executed", result.stdout)
 
     def test_smoke_failure_is_preserved_with_both_reports(self):
         result, reports, executed = self.run_capture(inventory(), inventory(), smoke_status=23)
         self.assertEqual(result.returncode, 23, result.stderr)
         self.assertTrue(executed)
+        self.assertEqual(set(reports), {"before", "after"})
+        self.assertIn("native-diagnostic-executed", result.stdout)
+
+    def test_diagnostic_failure_cannot_replace_original_smoke_failure(self):
+        result, reports, executed = self.run_capture(
+            inventory(), inventory(), smoke_status=23, diagnostic_status=9,
+        )
+        self.assertTrue(executed)
+        self.assertEqual(result.returncode, 23)
+        self.assertIn("native-diagnostic-executed", result.stdout)
         self.assertEqual(set(reports), {"before", "after"})
 
     def test_detects_manifest_image_and_container_changes(self):
@@ -183,3 +226,285 @@ exit "$SMOKE_STATUS"
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(executed)
         self.assertEqual(reports, {})
+
+    def test_native_scheduling_comparison_is_opt_in(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        required, diagnostic = workflow.split("\n  native-scheduling-comparison:\n", 1)
+        self.assertIn("native_scheduling_comparison:\n", required)
+        self.assertIn("type: boolean\n        default: false", required)
+        expected_gate = (
+            "    if: >-\n"
+            "      (github.event_name == 'workflow_dispatch' && inputs.native_scheduling_comparison == true)\n"
+            "      || (github.event_name == 'pull_request' && github.event.action == 'synchronize'\n"
+            "          && github.event.pull_request.head.repo.full_name == github.repository\n"
+            "          && contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-comparison'))\n"
+        )
+        self.assertIn(expected_gate, diagnostic)
+        self.assertEqual(diagnostic.count("if: >-"), 1)
+        self.assertNotIn("ci:native-scheduling-comparison", required)
+        self.assertIn("OLLAMA_NUM_PARALLEL=2", required)
+        self.assertIn("exit \"$smoke_status\"", required)
+        self.assertNotIn("continue-on-error:", diagnostic)
+        self.assertEqual(workflow.count("OLLAMA_CI_IMAGE: ollama/ollama@sha256:"), 1)
+        self.assertEqual(workflow.count("OLLAMA_CI_MODEL: qwen3:4b-instruct"), 1)
+
+    def test_native_scheduling_script_is_bounded_and_requires_opt_in(self):
+        script = ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh"
+        subprocess.run(["bash", "-n", str(script)], check=True, timeout=5)
+        source = script.read_text(encoding="utf-8")
+        self.assertIn("for slots in 1 2 2 1; do", source)
+        self.assertIn("--timeout-seconds 30", source)
+        self.assertIn("docker rm -f \"$trial_id\"", source)
+        self.assertIn('report["revision_consistent"] is True', source)
+        self.assertIn("127.0.0.1:11434:11434", source)
+        self.assertIn("workload_sha256", source)
+        self.assertIn('report["structured_fixture_version"] == experiment["structured_fixture_version"]', source)
+        env = dict(os.environ, KAREN_CI_OLLAMA_SCHEDULING_PROOF="disabled")
+        result = subprocess.run(["bash", str(script)], env=env,
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("isolated scheduling diagnostic not authorized", result.stderr)
+
+    def test_structured_cost_reuses_isolated_orchestration(self):
+        source = (ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh").read_text()
+        self.assertIn('cost_args=(--structured-cost-mode "$cost_arm")', source)
+        self.assertIn('slots=2', source)
+        self.assertIn('docker create --name', source)
+        self.assertIn('docker start "$trial_id"', source)
+        self.assertIn('report["structured_cost_mode"] == sys.argv[4]', source)
+        self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"',
+                      WORKFLOW.read_text())
+        self.assertIn("options: [combined, envelope-cost]", WORKFLOW.read_text())
+        self.assertIn("|| 'envelope-cost'", WORKFLOW.read_text())
+        self.assertIn('cost_arm=compact', source)
+        self.assertIn('run_phase scheduling', source)
+        self.assertIn('run_phase structured-cost', source)
+        self.assertIn('--pull never', source)
+
+    def test_combined_native_comparison_reuses_image_and_model_with_fresh_daemons(self):
+        # Exercise actual shell orchestration; command doubles are not native proof.
+        script = ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh"
+        fake = r"""
+import json
+import os
+from pathlib import Path
+import sys
+
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+root = Path(os.environ["FIXTURE_ROOT"])
+with (root / "calls.jsonl").open("a") as stream:
+    stream.write(json.dumps([name, *args]) + "\n")
+if name == "git":
+    print(os.environ["GITHUB_SHA"])
+elif name == "timeout":
+    os.execvp(args[1], args[1:])
+elif name == "docker":
+    if args[:2] == ["volume", "inspect"]:
+        sys.exit(1)
+    if args[:2] == ["image", "inspect"]:
+        print(os.environ["FIXTURE_IMAGE"])
+    elif args[0] == "create":
+        slots = next(arg for arg in args if arg.startswith("OLLAMA_NUM_PARALLEL="))
+        (root / "slots").write_text(slots)
+        print(os.environ["FIXTURE_CONTAINER"])
+    elif args[0] == "inspect":
+        if "{{.Image}}" in args:
+            print(os.environ["FIXTURE_IMAGE"])
+        else:
+            print((root / "slots").read_text())
+elif name == "python":
+    if args == ["-"]:
+        sys.stdin.read()
+        print(os.environ["FIXTURE_DIGEST"])
+    elif args[0] == "-":
+        sys.stdin.read()
+    elif args[0].endswith("ollama_live_cancellation_probe.py"):
+        if os.environ.get("FIXTURE_FAIL_COST") == "yes" and "--structured-cost-mode" in args:
+            sys.exit(7)
+elif name != "curl":
+    sys.exit(99)
+"""
+        for mode, fail_cost in (("combined", False), ("combined", True), ("envelope-cost", False)):
+            with self.subTest(mode=mode, fail_cost=fail_cost), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                bindir = root / "bin"
+                bindir.mkdir()
+                for name in ("git", "timeout", "docker", "python", "curl"):
+                    executable = bindir / name
+                    executable.write_text("#!" + sys.executable + "\n" + fake)
+                    executable.chmod(0o700)
+                env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"],
+                           FIXTURE_ROOT=str(root), FIXTURE_IMAGE=IMAGE,
+                           FIXTURE_CONTAINER=CONTAINER, FIXTURE_DIGEST=DIGEST,
+                           FIXTURE_FAIL_COST="yes" if fail_cost else "no",
+                           KAREN_CI_OLLAMA_SCHEDULING_PROOF="enabled",
+                           GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
+                           GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
+                           GITHUB_SHA="d" * 40, OLLAMA_CI_MODEL=MODEL,
+                           OLLAMA_CI_IMAGE="ollama/ollama@" + IMAGE)
+                result = subprocess.run(["bash", str(script), mode], cwd=root,
+                                        env=env, text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 7 if fail_cost else 0, result.stderr)
+                calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+                self.assertEqual(sum(c[:2] == ["docker", "pull"] for c in calls), 1)
+                self.assertEqual(sum(c[:2] == ["docker", "exec"] for c in calls), 1)
+                self.assertEqual(sum(c[:3] == ["docker", "volume", "create"] for c in calls), 1)
+                self.assertEqual(sum(c[:3] == ["docker", "volume", "rm"] for c in calls), 1)
+                creates = [c for c in calls if c[:2] == ["docker", "create"]]
+                probes = [c for c in calls if c[:2] == ["python", "scripts/ci/ollama_live_cancellation_probe.py"]]
+                self.assertEqual(len(creates), 4 if mode == "envelope-cost" else 5 if fail_cost else 8)
+                self.assertEqual(len(probes), len(creates))
+                self.assertEqual(len({c[c.index("--name") + 1] for c in creates}), len(creates))
+                self.assertTrue(all(c[c.index("--pull") + 1] == "never" and c[-1] == IMAGE for c in creates))
+                self.assertEqual([c[c.index("-e") + 1] for c in creates],
+                                 ["OLLAMA_NUM_PARALLEL=" + str(x) for x in
+                                  ([2, 2, 2, 2] if mode == "envelope-cost" else
+                                   [1, 2, 2, 1, 2] if fail_cost else [1, 2, 2, 1, 2, 2, 2, 2])])
+                self.assertEqual([c[c.index("--structured-cost-mode") + 1]
+                                  for c in probes if "--structured-cost-mode" in c],
+                                 ["schema", "compact", "compact", "schema"] if mode == "envelope-cost" else
+                                 ["schema"] if fail_cost else ["schema", "unconstrained", "unconstrained", "schema"])
+                self.assertTrue(all(c[c.index("--expected-manifest") + 1] == DIGEST for c in probes))
+                self.assertEqual(sum(c[:3] == ["docker", "rm", "-f"] for c in calls), len(creates))
+                self.assertEqual(calls[-1][:3], ["docker", "volume", "rm"])
+
+    def test_native_structured_cost_checks_both_arms_without_output_leak(self):
+        import asyncio
+        import httpx
+        from scripts.ci import ollama_live_cancellation_probe as probe
+
+        binding = probe._structured_latency_binding()
+        messages, schema = probe._structured_latency_request()
+        valid = {"schema_version": "premise_assessment_v1",
+                 "input_sha256": binding.input_sha256, "label": "supported",
+                 "evidence_refs": [{"ordinal": 0, "content_sha256":
+                     binding.to_assessor_payload()["premises"][0]["content_sha256"]}]}
+        for constrained in (True, False):
+            for variant in ("valid", "wrong_label", "private_invalid", "truncated", "no_terminal"):
+                with self.subTest(constrained=constrained, variant=variant):
+                    output = dict(valid)
+                    if variant == "wrong_label":
+                        output["label"] = "contradicted"
+                    if variant == "private_invalid":
+                        output["private-sentinel"] = "private-output"
+                    raw = json.dumps(output)
+                    events = [
+                        {"model": MODEL, "done": False,
+                         "message": {"role": "assistant", "content": raw}},
+                    ]
+                    if variant != "no_terminal":
+                        events.append({"model": MODEL, "done": True,
+                            "done_reason": "length" if variant == "truncated" else "stop",
+                            "message": {"role": "assistant", "content": ""},
+                            "total_duration": 10000000, "load_duration": 1000000,
+                            "prompt_eval_duration": 4000000, "eval_duration": 4000000,
+                            "prompt_eval_count": 10, "eval_count": 10})
+                    def respond(request):
+                        payload = json.loads(request.content)
+                        self.assertEqual(payload["messages"], messages)
+                        self.assertEqual(payload.get("format"), schema if constrained else None)
+                        self.assertEqual(payload["options"]["num_predict"], 512)
+                        return httpx.Response(200, content="\n".join(
+                            json.dumps(event) for event in events).encode())
+
+                    async def measure():
+                        async with httpx.AsyncClient(
+                            base_url="http://127.0.0.1:11434",
+                            transport=httpx.MockTransport(respond),
+                        ) as client:
+                            return await probe._measure_native_stream_latency(
+                                client, MODEL, messages=messages,
+                                response_schema=schema if constrained else None,
+                                assessment_binding=binding)
+
+                    report = asyncio.run(measure())
+                    self.assertEqual(report["status"],
+                                     "unavailable" if variant == "no_terminal" else "observed")
+                    self.assertEqual(report.get("schema_conformance_proven", False),
+                                     variant in ("valid", "wrong_label"))
+                    self.assertEqual(report.get("synthetic_expected_label_matched", False),
+                                     variant == "valid")
+                    self.assertNotIn("private-", json.dumps(report))
+                    self.assertNotIn(binding.input_sha256, json.dumps(report))
+
+    def test_formalization_comparison_is_explicit_and_cannot_replace_baseline(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")
+        self.assertIn("formalization_comparison:\n", workflow)
+        self.assertIn("type: boolean\n        default: false", workflow)
+        self.assertIn("KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF: \"true\"", workflow)
+        self.assertIn("inputs.formalization_comparison == true", workflow)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.formalization_comparison == true", workflow)
+        self.assertIn("github.event_name == 'pull_request' && github.event.action == 'synchronize'", workflow)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", workflow)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:formalization-comparison')", workflow)
+        self.assertNotIn("\n  pull_request_target:", workflow)
+        self.assertNotIn("\n      - labeled", workflow)
+        self.assertIn("&& 'true' || 'false'", workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertIn("Formalization diagnostic requires mandatory Ollama acceptance", smoke)
+        self.assertIn("baseline_status=$?", smoke)
+        self.assertIn('return "$baseline_status"', smoke)
+        self.assertIn("comparison_main; raise SystemExit(comparison_main())", smoke)
+        self.assertIn('principal_json="$(validated_live_principal)" || return 1', smoke)
+        self.assertEqual(smoke.count("/api/auth/validate-session\")"), 1)
+
+    def test_optional_diagnostic_preserves_baseline_exit_and_only_follows_semantic_failure(self):
+        smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")
+        helper = smoke.split("  run_mandatory_pair_with_optional_diagnostic() {", 1)[1].split(
+            '\n  if [[ "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" == "true" ]]; then', 1,
+        )[0]
+        script = """set -euo pipefail
+run_baseline_pair() {
+  echo baseline
+  printf '%s\\n' "$BASELINE_ERROR" >&2
+  return "$BASELINE_STATUS"
+}
+run_formalization_diagnostic() {
+  echo diagnostic
+  return "$DIAGNOSTIC_STATUS"
+}
+run_mandatory_pair_with_optional_diagnostic() {""" + helper + """
+run_mandatory_pair_with_optional_diagnostic
+"""
+        terminal = json.dumps({"status": "failed", "error_type": "LiveStrategyProofError",
+                               "error_code": "semantic_calibration_failed", "execution_stage": "unclassified"})
+        row = {"case_id": "fixture", "suite_version": "fixture_v1", "inventory_sha256": "a" * 64,
+               "model_calls": 1, "revision_scope": "matching_installed_and_post_execution_loaded_manifest",
+               "provider_contract_status": "valid", "expected": "supported",
+               "actual": "insufficient_evidence", "provider_actual": "insufficient_evidence",
+               "provider_reported_label": "insufficient_evidence"}
+        counts = {"exact_coverage": True, "observed": 1, "missing_cases": 0,
+                  "duplicate_observations": 0, "unknown_observations": 0, "correct": 0}
+        summary = {"case_count": 1, "version": "fixture_v1", "inventory_sha256": "a" * 64,
+                   "effective": counts, "provider": counts}
+
+        def evidence(row_data=row, summary_data=summary):
+            return "\n".join((json.dumps({"semantic_calibration": row_data}),
+                              json.dumps({"semantic_calibration_summary": summary_data}), terminal))
+
+        semantic = evidence()
+        for opt_in, status, message, diagnostic_status, expected in (
+            ("false", 23, semantic, 0, False),
+            ("true", 23, semantic, 0, True),
+            ("true", 23, semantic, 1, True),
+            ("true", 23, "ExecutionDeadlineExceeded", 0, False),
+            ("true", 23, "private-unknown-error", 0, False),
+            ("true", 23, terminal, 0, False),
+            ("true", 23, evidence(dict(row, revision_scope="unverified")), 0, False),
+            ("true", 23, evidence(dict(row, provider_contract_status="rejected")), 0, False),
+            ("true", 23, evidence(dict(row, model_calls=0)), 0, False),
+            ("true", 23, evidence(dict(row, provider_actual="unavailable")), 0, False),
+            ("true", 23, evidence(summary_data=dict(summary, case_count=2)), 0, False),
+            ("true", 23, evidence(summary_data=dict(summary, provider=dict(counts, correct=1))), 0, False),
+            ("true", 0, "", 0, False),
+        ):
+            with self.subTest(opt_in=opt_in, status=status, message=message, diagnostic_status=diagnostic_status):
+                env = dict(os.environ, FORMALIZATION_COMPARISON=opt_in,
+                           BASELINE_STATUS=str(status), BASELINE_ERROR=message,
+                           DIAGNOSTIC_STATUS=str(diagnostic_status), PYTHON_BIN=os.sys.executable)
+                result = subprocess.run(["bash", "-c", script], env=env, text=True,
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["baseline", "diagnostic"] if expected else ["baseline"])

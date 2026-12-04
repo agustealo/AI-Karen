@@ -11,6 +11,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 import uuid
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -70,7 +71,9 @@ def assert_inventory_matches(native: list[str], discovered: dict[str, Any]) -> N
         )
 
 
-def assert_saved_selection(payload: dict[str, Any], model: str) -> None:
+def assert_saved_selection(
+    payload: dict[str, Any], model: str, *, expected_base_url: str,
+) -> None:
     if payload.get("selected_provider") != "ollama" or payload.get("selected_model") != model:
         raise LiveProofError("Saved model settings were not returned by the backend")
     provider = next(
@@ -81,6 +84,10 @@ def assert_saved_selection(payload: dict[str, Any], model: str) -> None:
         raise LiveProofError("Per-provider Ollama selection did not persist")
     if provider.get("runtime_source") != "host":
         raise LiveProofError("Ollama runtime source was not retained")
+    # Settings persists the exact submitted endpoint. A matching model and
+    # source label alone cannot certify that the connection target survived.
+    if provider.get("base_url") != expected_base_url:
+        raise LiveProofError("Saved Ollama endpoint did not round-trip")
     if payload.get("chat_response_mode") != "non_streaming":
         raise LiveProofError("Chat response mode did not round-trip")
 
@@ -277,6 +284,79 @@ def assert_default_runtime_response(payload: dict[str, Any], model: str) -> dict
     return {"actual_provider": provider, "actual_model": actual_model}
 
 
+
+def observed_chat_workload(payload: dict[str, Any], http_elapsed_ms: float) -> dict[str, Any]:
+    """Allowlisted observations from the successful authenticated chat response.
+
+    Missing or malformed telemetry stays unavailable; no prompt, response text,
+    identifiers, arbitrary metadata, or inferred provider token counts are emitted.
+    Timings are reported by their respective owners, not daemon compute timings.
+    """
+    def mapping(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    def tokens(value: Any) -> int | None:
+        return value if type(value) is int and 0 <= value <= 10_000_000 else None
+
+    def duration(value: Any) -> float | None:
+        if type(value) not in (int, float) or not 0 <= value <= 3_600_000:
+            return None
+        return round(value, 2)
+
+    metadata = mapping(payload.get("metadata"))
+    usage = mapping(metadata.get("usage"))
+    prompt = mapping(metadata.get("prompt_telemetry"))
+    estimated = tokens(prompt.get("estimated_input_tokens"))
+    breakdown = None
+    if prompt.get("source") == "prompt_runtime_estimate" and estimated is not None:
+        supplied = mapping(prompt.get("breakdown"))
+        fields = ("system", "memory", "tools", "messages", "overhead")
+        candidate = {key: tokens(supplied.get(key)) for key in fields}
+        if all(value is not None for value in candidate.values()) and sum(candidate.values()) == estimated:
+            breakdown = candidate
+    assembled_shape = None
+    if prompt.get("source") == "prompt_runtime_estimate":
+        supplied_shape = mapping(prompt.get("assembled_shape"))
+        shape_fields = ("messages", "prefix_messages", "request_messages",
+                        "content_chars", "fixed_contract_chars", "other_prefix_chars",
+                        "request_chars")
+        shape = {key: supplied_shape.get(key) for key in shape_fields}
+        if (
+            all(type(value) is int and 0 <= value <= 100_000_000
+                for value in shape.values())
+            and 1 <= shape["prefix_messages"] <= shape["messages"] <= 4096
+            and shape["prefix_messages"] + shape["request_messages"] == shape["messages"]
+            and shape["fixed_contract_chars"] > 0
+            and shape["fixed_contract_chars"] + shape["other_prefix_chars"]
+                + shape["request_chars"] == shape["content_chars"]
+        ):
+            assembled_shape = shape
+    spans = metadata.get("execution_spans")
+    generation_ms = None
+    if isinstance(spans, list) and len(spans) <= 64:
+        matches = [
+            span for span in spans if isinstance(span, dict)
+            and span.get("name") == "provider_generation"
+            and span.get("source") == "expression_gateway"
+        ]
+        if len(matches) == 1:
+            generation_ms = duration(matches[0].get("duration_ms"))
+    finish = metadata.get("finish_reason")
+    return {
+        "scope": "authenticated_chat_response_metadata_not_native_daemon_timing",
+        "http_elapsed_ms": duration(http_elapsed_ms),
+        "estimated_input_tokens": estimated,
+        "estimated_input_breakdown": breakdown,
+        "assembled_prompt_shape": assembled_shape,
+        "reported_prompt_tokens": tokens(usage.get("prompt_tokens")),
+        "reported_completion_tokens": tokens(usage.get("completion_tokens")),
+        "reported_total_tokens": tokens(usage.get("total_tokens")),
+        "prompt_assembly_ms": duration(prompt.get("assembly_duration_ms")),
+        "expression_gateway_generation_ms": generation_ms,
+        "finish_reason": finish if isinstance(finish, str) and finish in {"stop", "length"} else None,
+    }
+
+
 def _request(
     url: str,
     *,
@@ -335,6 +415,7 @@ def run(
     configured_model: str,
     timeout: int,
     session_id: str | None = None,
+    require_switch_terminal: bool = False,
 ) -> dict[str, Any]:
     api = api_url.rstrip("/")
     native_root = native_ollama_root(ollama_url)
@@ -378,9 +459,9 @@ def run(
         f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file,
         method="PUT", body=update,
     )
-    assert_saved_selection(saved, selected)
+    assert_saved_selection(saved, selected, expected_base_url=backend_ollama_url)
     reloaded = _request(f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file)
-    assert_saved_selection(reloaded, selected)
+    assert_saved_selection(reloaded, selected, expected_base_url=backend_ollama_url)
 
     chat_catalog = _request(
         f"{api}/api/runtime/providers", timeout=timeout, cookies=cookie_file,
@@ -397,6 +478,7 @@ def run(
         and all(char in "0123456789abcdef" for char in session_id[9:])
     ):
         raise LiveProofError("Invalid governed durable proof session")
+    chat_started = time.perf_counter()
     response = _request(
         f"{api}/api/chat", timeout=timeout, cookies=cookie_file,
         method="POST",
@@ -408,14 +490,102 @@ def run(
             "stream": False,
         },
     )
+    chat_elapsed_ms = (time.perf_counter() - chat_started) * 1000.0
     provenance = assert_default_runtime_response(response, selected)
+    if require_switch_terminal:
+        metadata = response.get("metadata") or {}
+        if not (
+            metadata.get("actual_model") == selected
+            and metadata.get("response_source") in ("model", "model_stream", "provider_runtime")
+            and type(metadata.get("fallback_level")) is int
+            and metadata["fallback_level"] == 0
+            and metadata.get("degraded_mode") is False
+            and metadata.get("finish_reason") == "stop"
+            and metadata.get("output_truncated") in (None, False)
+        ):
+            raise LiveProofError("Model switch lacks normal nonfallback completion provenance")
     return {
         "status": "passed",
         "verification": "authenticated_ollama_settings_to_default_chat_runtime",
         "installed_model_count": len(native),
         "chat_catalog_model_count": len(native),
         "selected_model": selected,
+        "observed_chat_workload": observed_chat_workload(response, chat_elapsed_ms),
         **provenance,
+    }
+
+
+def _switch_inventory(
+    native_url: str, *, models: tuple[str, str], timeout: int,
+) -> dict[str, str]:
+    # Reuse the canonical native manifest parser. The optional switching mode
+    # needs the checkout's src on PYTHONPATH; the ordinary proof remains stdlib-only.
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        parse_ollama_revision_inventory,
+    )
+
+    payload = _request(f"{native_ollama_root(native_url)}/api/tags", timeout=timeout)
+    native = installed_models(payload)
+    if any(model not in native for model in models):
+        raise LiveProofError("Both switching models must be installed")
+    try:
+        observations = {
+            row.model_id: row.manifest_sha256
+            for row in parse_ollama_revision_inventory(payload)
+        }
+    except ValueError as exc:
+        raise LiveProofError("Switching inventory identity is invalid") from exc
+    first, second = (observations.get(model) for model in models)
+    if first is None or second is None or first == second:
+        raise LiveProofError("Switching requires two distinct installed manifest identities")
+    return {models[0]: first, models[1]: second}
+
+
+def run_switching(
+    *,
+    api_url: str,
+    ollama_url: str,
+    backend_ollama_url: str,
+    cookie_file: str,
+    configured_model: str,
+    switch_model: str,
+    timeout: int,
+) -> dict[str, Any]:
+    """Disposable authenticated A/B/A proof; not a production settings editor.
+
+    Each stage reuses the original discovery, PUT/GET, catalog and unforced
+    inference path. Stop at first failure; never retry to turn failure green.
+    The caller owns disposal of the temporary stack even on failure.
+    """
+    if not configured_model or not switch_model or configured_model == switch_model:
+        raise LiveProofError("Switching requires two explicit distinct model IDs")
+    if timeout <= 0:
+        raise LiveProofError("Timeout must be positive")
+    models = (configured_model, switch_model)
+    initial = _switch_inventory(ollama_url, models=models, timeout=timeout)
+    stages = []
+    for ordinal, model in enumerate((*models, configured_model), start=1):
+        result = run(
+            api_url=api_url, ollama_url=ollama_url,
+            backend_ollama_url=backend_ollama_url, cookie_file=cookie_file,
+            configured_model=model, timeout=timeout, require_switch_terminal=True,
+        )
+        if _switch_inventory(ollama_url, models=models, timeout=timeout) != initial:
+            raise LiveProofError("Installed model manifest changed during switching")
+        stages.append({
+            "stage": ordinal,
+            "selected_model": result["selected_model"],
+            "actual_model": result["actual_model"],
+            "actual_provider": result["actual_provider"],
+            "observed_chat_workload": result["observed_chat_workload"],
+        })
+    return {
+        "status": "passed",
+        "verification": "authenticated_ollama_settings_model_switch_aba",
+        "installed_manifest_identity_consistent": True,
+        "distinct_installed_manifests": True,
+        "executed_model_revision_proven": False,
+        "stages": stages,
     }
 
 
@@ -428,16 +598,28 @@ def main() -> int:
     parser.add_argument("--model", default="")
     parser.add_argument("--timeout", type=int, default=90)
     parser.add_argument("--session-id", default=None)
+    parser.add_argument("--switch-model", default=None,
+                        help="Second installed model; disposable authenticated A/B/A proof only")
     args = parser.parse_args()
     try:
         if args.timeout <= 0:
             raise LiveProofError("Timeout must be positive")
-        result = run(
-            api_url=args.api_url, ollama_url=args.ollama_url,
-            backend_ollama_url=args.backend_ollama_url,
-            cookie_file=args.cookie_file, configured_model=args.model.strip(),
-            timeout=args.timeout, session_id=args.session_id,
-        )
+        if args.switch_model is not None:
+            if args.session_id is not None:
+                raise LiveProofError("Switching cannot reuse a durable proof session")
+            result = run_switching(
+                api_url=args.api_url, ollama_url=args.ollama_url,
+                backend_ollama_url=args.backend_ollama_url,
+                cookie_file=args.cookie_file, configured_model=args.model.strip(),
+                switch_model=args.switch_model.strip(), timeout=args.timeout,
+            )
+        else:
+            result = run(
+                api_url=args.api_url, ollama_url=args.ollama_url,
+                backend_ollama_url=args.backend_ollama_url,
+                cookie_file=args.cookie_file, configured_model=args.model.strip(),
+                timeout=args.timeout, session_id=args.session_id,
+            )
     except (LiveProofError, ValueError) as exc:
         print(json.dumps({"status": "failed", "error_type": type(exc).__name__,
                           "message": str(exc)}, sort_keys=True), file=sys.stderr)

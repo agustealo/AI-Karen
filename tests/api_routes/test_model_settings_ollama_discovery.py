@@ -152,8 +152,120 @@ async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
     assert stored["provider"] == "ollama"
     assert stored["model"] == "qwen2.5:7b"
     assert stored["model_providers.ollama.runtime_source"] == "host"
+    assert stored["model_providers.ollama.base_url"] == "http://host.docker.internal:11434"
     assert stored["chat_response_mode"] == "non_streaming"
     assert saved == [True]
+
+
+@pytest.mark.asyncio
+async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
+    host = "http://host.docker.internal:11434/v1"
+    container = "http://ollama:11434/v1"
+    stored = {
+        "provider": "ollama",
+        "model": "qwen2.5:7b",
+        "model_providers.ollama.runtime_source": "host",
+        "model_providers.ollama.base_url": host,
+    }
+    saves = []
+    updates = []
+    endpoint = SimpleNamespace(base_url=host)
+    provider = SimpleNamespace(endpoint=endpoint)
+    monkeypatch.setattr(
+        settings_routes, "get_settings_manager",
+        lambda: SimpleNamespace(
+            set_setting=lambda key, value, save=False: stored.__setitem__(key, value),
+            _save_settings=lambda: saves.append(dict(stored)),
+        ),
+    )
+    monkeypatch.setattr(
+        settings_routes, "get_provider_config_manager",
+        lambda: SimpleNamespace(
+            get_provider=lambda name: provider if name == "ollama" else None,
+            update_provider=lambda name, fields: updates.append(
+                (name, fields["endpoint"].base_url)
+            ),
+        ),
+    )
+
+    async def options():
+        return [
+            settings_routes.RuntimeOptionPayload(
+                source=source, label=source, available=True, base_url=url,
+                status="Online", message="Available",
+            )
+            for source, url in (("host", host), ("container", container))
+        ]
+
+    async def response():
+        return dict(stored)
+
+    monkeypatch.setattr(settings_routes, "_get_ollama_runtime_options", options)
+    monkeypatch.setattr(settings_routes, "build_model_settings_payload", response)
+
+    for source, url, supplied in (
+        ("container", container, None),
+        ("host", host, None),
+        ("container", container.removesuffix("/v1"), container.removesuffix("/v1")),
+    ):
+        result = await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(
+                provider="ollama", runtime_source=source, base_url=supplied,
+            ),
+            current_user={"roles": ["admin"]},
+        )
+        assert result["model_providers.ollama.runtime_source"] == source
+        assert result["model_providers.ollama.base_url"] == url
+        assert endpoint.base_url == url
+        assert result["provider"] == "ollama"
+        assert result["model"] == "qwen2.5:7b"
+        assert saves[-1] == result
+    assert updates == [
+        ("ollama", container), ("ollama", host),
+        ("ollama", container.removesuffix("/v1")),
+    ]
+    assert len(saves) == 3
+
+
+@pytest.mark.parametrize("invalid_endpoint", [
+    "", " ", "http://host.docker.internal:11434/v1",
+    "http://ollama:11435/v1", "http://user:secret@ollama:11434/v1",
+    "http://ollama:11434/v1?redirect=other",
+])
+@pytest.mark.asyncio
+async def test_runtime_switch_rejects_invalid_endpoint_before_any_write(
+    monkeypatch, invalid_endpoint,
+):
+    monkeypatch.setattr(
+        settings_routes, "get_settings_manager",
+        lambda: SimpleNamespace(
+            set_setting=lambda *args, **kwargs: pytest.fail("Unexpected settings write"),
+            _save_settings=lambda: pytest.fail("Unexpected settings save"),
+        ),
+    )
+    monkeypatch.setattr(
+        settings_routes, "get_provider_config_manager",
+        lambda: SimpleNamespace(
+            get_provider=lambda *args: pytest.fail("Unexpected provider mutation"),
+        ),
+    )
+
+    async def options():
+        return [settings_routes.RuntimeOptionPayload(
+            source="container", label="Container", available=True,
+            base_url="http://ollama:11434/v1", status="Online", message="Available",
+        )]
+
+    monkeypatch.setattr(settings_routes, "_get_ollama_runtime_options", options)
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(
+                provider="ollama", runtime_source="container", base_url=invalid_endpoint,
+                model="other-model:latest", chat_response_mode="streaming_first",
+            ),
+            current_user={"roles": ["admin"]},
+        )
+    assert exc.value.status_code == 400
 
 
 @pytest.mark.asyncio
