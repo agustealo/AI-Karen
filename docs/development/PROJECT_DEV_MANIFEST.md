@@ -148,6 +148,10 @@ Active security building blocks include canonical AuthService/session flows, bac
 
 KARI supports governed extensions/actions and MCP-related dependencies. External integrations remain Connectors. Domain semantics remain Domain Packs. Reusable expert behavior remains Skill Packs. None of these may become alternate runtime, identity, memory, provider or policy authorities.
 
+### 0.11a Optional workspace execution infrastructure (TARGET)
+
+OpenSandbox is the preferred qualification candidate for governed, isolated computation and workspace-backed capabilities; it is not an active or required runtime dependency. See the [Karen Workspaces developer wiki](../wiki/workspaces/README.md) and [subsystem manifest](../wiki/workspaces/MANIFEST.md) for the source baseline, architecture boundaries, feature matrix, evidence and continuity. KCON-520 remains the canonical sandbox acceptance gate. No provider, plugin isolation, or production readiness claim is established by this plan.
+
 ### 0.12 Retired / prohibited-by-default technology inventory
 
 Unless a new benchmark-backed ADR explicitly changes the architecture, developers must treat these as retired from canonical memory/data authority:
