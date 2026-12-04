@@ -1,0 +1,28 @@
+{
+  "schema": "kws.opensandbox.candidate.v1",
+  "release": "1.3.0",
+  "tag_commit": "8408f65fbee36f6ffc04f04569ecb8cb3164983f",
+  "declared_build_commit": "380db891f9aa135b237a4dcc77fb95cd75394e71",
+  "bom_url": "https://github.com/opensandbox-group/OpenSandbox/blob/8408f65fbee36f6ffc04f04569ecb8cb3164983f/docs/releases/1.3.0.yaml",
+  "bom_git_blob": "e5b9259b5624321e7e7b6cce239997c596cd5310",
+  "release_asset_sha256": "19a6c77fca487bce283fbe74c944791e15058c3b9f783749081c89359d888d1c",
+  "images": {
+    "server": "docker.io/opensandbox/server@sha256:7b7b314cc7e5e9c04f315d7b159ea2fd23cf473b09e9a50079991062a422c160",
+    "execd": "docker.io/opensandbox/execd@sha256:98b148fd299dd1b806692a9fcedc489e6ce1eaf69bf6e55d41b79cf4f6a52167",
+    "egress": "docker.io/opensandbox/egress@sha256:754647d1dd87a177b53e724bfab15ca1d631251489b44283f3296e5423bcb67d"
+  },
+  "wheels": {
+    "sdk": {
+      "name": "opensandbox-1.3.0-py3-none-any.whl",
+      "sha256": "964b566084637dd6061bf027a35868a4fc2bf41262274ec3c2fe342ec6b3e5f6",
+      "source": "https://pypi.org/project/opensandbox/1.3.0/"
+    },
+    "server": {
+      "name": "opensandbox_server-1.3.0-py3-none-any.whl",
+      "sha256": "732a747413d1d9d6c4ccb4d6c3afbb5891eba5b9ac80ceb2544115f7fb42567d",
+      "source": "https://pypi.org/project/opensandbox-server/1.3.0/"
+    }
+  },
+  "status": "published_metadata_only",
+  "production_acceptance": false
+}
