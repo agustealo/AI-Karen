@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "scope": "qualification_only",
+  "models": [
+    {
+      "role": "layout",
+      "repo_id": "docling-project/docling-layout-heron",
+      "source_ref": "ba3d2ab1d8914adf82cbb435a2f126264673ccea",
+      "expected_license": "apache-2.0",
+      "files": [
+        "README.md",
+        "config.json",
+        "preprocessor_config.json",
+        "model.safetensors"
+      ],
+      "weight": "model.safetensors",
+      "weight_sha256": "00333a43451945aaf89db8ca9c0a17e75d1537c17db60fdb91aa95f4c7929e0c"
+    },
+    {
+      "role": "table_structure",
+      "repo_id": "docling-project/docling-models",
+      "source_ref": "v2.3.0",
+      "expected_license": "cdla-permissive-2.0",
+      "files": [
+        "README.md",
+        "model_artifacts/tableformer/accurate/tm_config.json",
+        "model_artifacts/tableformer/accurate/tableformer_accurate.safetensors"
+      ],
+      "weight": "model_artifacts/tableformer/accurate/tableformer_accurate.safetensors",
+      "weight_sha256": "2a7d6c924b3cd12fb99a09280ca9c33a89c5d60b93253617d2e088c1a40374d9"
+    }
+  ]
+}
