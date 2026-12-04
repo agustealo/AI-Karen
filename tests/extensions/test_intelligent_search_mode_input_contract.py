@@ -35,10 +35,15 @@ class RecordingService:
 
 
 def dispatcher(mode):
-    value = object.__new__(WebSearchDispatcher)
+    # Exercise the real constructor so failure/replay paths have the same
+    # logger and lifecycle state as a loaded extension. No network init.
+    manifest = SimpleNamespace(
+        name="intelligent-search", settings={},
+        rbac=SimpleNamespace(default_enabled=True),
+    )
+    value = WebSearchDispatcher(manifest, SimpleNamespace())
     value._handlers = {mode: PreparedHandler()}
     value._internet_service = RecordingService()
-    value.manifest = SimpleNamespace(name="intelligent-search", settings={})
     return value
 
 
@@ -116,3 +121,66 @@ def test_invalid_schema_does_not_silently_skip_extraction(schema):
         InternetSearchRequest.from_payload(
             "extract price", {"extraction": {"schema": schema}}
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,query,options,expected_query", [
+    ("general", "release notes", {}, "release notes"),
+    ("news", "recent releases", {}, "recent releases"),
+    ("docs", "FastAPI documentation", {}, "FastAPI documentation"),
+    ("deep_research", "public research", {}, "public research"),
+    ("structured_extract", "extract price", {}, "extract price"),
+    ("weather", "", {"location": "Detroit, MI"}, "weather in Detroit, MI"),
+    ("stock_market", "", {"ticker": "AAPL"}, "AAPL stock market news"),
+])
+async def test_standalone_modes_forward_original_issuer_grant(
+    mode, query, options, expected_query,
+):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.core.runtime.policy import PolicyEvaluationRequest, RuntimePolicyEnforcer
+    from ai_karen_engine.extensions.contracts import ExtensionExecutionContext
+
+    issuer = RuntimePolicyEnforcer()
+    decision = await issuer.evaluate(PolicyEvaluationRequest(
+        user_id="user-1", tenant_id="tenant-1", session_id="session-1",
+        correlation_id="corr-1", action="plugin_execution", plugin_id="intelligent-search",
+    ))
+    assert decision.allowed
+    plan = decision.to_authorized_plan()
+    ctx = ExtensionExecutionContext(
+        request_id="request-1", correlation_id="corr-1", user_id="user-1",
+        tenant_id="tenant-1", session_id="session-1",
+        policy_decision_id=plan.policy_decision_id,
+        allowed_capabilities=list(plan.allowed_capabilities),
+        resource_scope=dict(plan.resource_scope),
+    )
+    payload = {"mode": mode, "query": query, "context": options}
+    ctx.bind_standalone_search_authority(issuer, decision, plan, payload)
+    original, meter = ctx.standalone_search_authority(
+        "intelligent-search", payload=payload, transition="claimed",
+    )
+    assert original is plan
+    assert await meter.reserve_tool_call()
+    search = dispatcher(mode)
+    transport = AsyncMock(return_value={
+        "status": "ok", "sources": [{"url": "https://example.com/grounded"}], "results": [],
+    })
+    search._internet_service = SimpleNamespace(execute=transport)
+    result = await search.run(payload, ctx)
+    assert result["can_execute"] is True
+    transport.assert_awaited_once()
+    args, kwargs = transport.await_args
+    assert args == (expected_query,)
+    assert kwargs["config_override"]["mode"] == mode
+    assert kwargs["authorized_plan"] is plan
+    assert kwargs["execution_meter"] is meter
+    assert kwargs["context"].budget is plan.budget
+    assert kwargs["context"].policy_decision_id == plan.policy_decision_id
+    assert kwargs["context"].user_id == ctx.user_id
+    assert kwargs["context"].tenant_id == ctx.tenant_id
+    assert kwargs["context"].session_id == ctx.session_id
+    assert kwargs["context"].request_id == ctx.request_id
+    assert kwargs["context"].correlation_id == ctx.correlation_id
+    replay = await search.run(payload, ctx)
+    assert replay["can_execute"] is False
+    transport.assert_awaited_once()

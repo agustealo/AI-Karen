@@ -5,6 +5,7 @@ snippets. The caller is responsible for authorization and execution metadata.
 """
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
 from urllib.parse import urlsplit
@@ -12,6 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ai_karen_engine.config.config_manager import get_config_value
+from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
 
 
 def _location_from_weather_query(query: str) -> str:
@@ -45,7 +47,9 @@ def _endpoint(setting: str, default: str, expected_host: str) -> str:
     return value
 
 
-async def fetch_weather_observation(query: str) -> dict[str, Any]:
+async def fetch_weather_observation(
+    query: str, *, execution_meter: ExecutionBudgetMeter | None = None,
+) -> dict[str, Any]:
     """Return observed/forecast values with explicit source and valid time."""
     location = _location_from_weather_query(query)
     aliases = get_config_value("weather.open_meteo.location_aliases", {"nyc": "New York City"})
@@ -79,7 +83,26 @@ async def fetch_weather_observation(query: str) -> dict[str, Any]:
             state_code = state_codes[code]
     timeout = max(3.0, min(float(get_config_value("weather.open_meteo.timeout_seconds", 12)), 30.0))
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-        geo = await client.get(geocode_url, params={"name": lookup_name, "count": 10, "language": "en", "format": "json"})
+        async def get(url: str, *, params: dict[str, Any]) -> httpx.Response:
+            # Governed callers share the original meter; each transport hop
+            # consumes one reservation and cannot renew its deadline.
+            if execution_meter is None:
+                return await client.get(url, params=params)
+            if (
+                not isinstance(execution_meter, ExecutionBudgetMeter)
+                or not execution_meter.retains_initial_budget_limits()
+                or not await execution_meter.reserve_external_request()
+            ):
+                raise PermissionError("External weather request budget exhausted or invalid.")
+            remaining_ms = await execution_meter.remaining_admitted_duration_ms()
+            if remaining_ms <= 0:
+                raise PermissionError("External weather execution deadline exhausted.")
+            return await asyncio.wait_for(
+                client.get(url, params=params),
+                timeout=min(timeout, remaining_ms / 1000.0),
+            )
+
+        geo = await get(geocode_url, params={"name": lookup_name, "count": 10, "language": "en", "format": "json"})
         geo.raise_for_status()
         candidates = geo.json().get("results") or []
         if not candidates:
@@ -96,7 +119,7 @@ async def fetch_weather_observation(query: str) -> dict[str, Any]:
         latitude, longitude = first["latitude"], first["longitude"]
         if not (-90 <= float(latitude) <= 90 and -180 <= float(longitude) <= 180):
             raise ValueError("Invalid weather provider coordinates")
-        weather = await client.get(
+        weather = await get(
             forecast_url,
             params={
                 "latitude": latitude, "longitude": longitude,

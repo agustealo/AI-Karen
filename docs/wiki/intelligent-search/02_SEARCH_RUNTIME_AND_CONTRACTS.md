@@ -56,13 +56,13 @@ In canonical `_build_sources`, `article_complete`, `article_preview`, `article_c
 | Mode ID | Consumer intent | Advanced controls | Initial result lenses |
 | --- | --- | --- | --- |
 | `auto` | CORTEX/runtime-directed search | None | results, sources, extractedData, diagnostics |
-| `general` | Broad web search | maxUrls, freshnessBias, domain filters, crawl | results, sources, extractedData, diagnostics |
+| `general` | General Search (broad web search) | maxUrls, freshnessBias, domain filters, crawl | results, sources, extractedData, diagnostics |
 | `news` | Recent reports | timeRange, preferRecent, domain filters | results, sources, extractedData, diagnostics |
-| `docs` | Technical docs | product, version, officialOnly, docTypes | results, sources, extractedData, diagnostics |
-| `deep_research` | Multi-source investigation | maxSubqueries, maxHops, sourceDiversity, crawl | results, sources, extractedData, insights, diagnostics |
-| `structured_extract` | Structured information | schema, instruction, targetFields, targetSelectors | results, sources, extractedData, diagnostics |
-| `weather` | Current observation and forecast | location, units, current/hourly/daily/alerts | results, extractedData, diagnostics |
-| `stock_market` | Market context | ticker/company/exchange/news/earnings | results, sources, extractedData, diagnostics |
+| `docs` | Technical docs | product, version, document type hints, max URLs, domain filters | results, sources, extractedData, diagnostics |
+| `deep_research` | Multi-source investigation | maxSubqueries, max URLs, domain filters, crawl | results, sources, extractedData, insights, diagnostics |
+| `structured_extract` | Structured information | schema, extractive instruction, max URLs, domain filters | results, sources, extractedData, diagnostics |
+| `weather` | Current observation and forecast | location | results, extractedData, diagnostics |
+| `stock_market` | Market context | ticker/company | results, sources, extractedData, diagnostics |
 
 The seven executable handler classes are `GeneralHandler`, `NewsHandler`, `DocsHandler`, `DeepResearchHandler`, `StructuredExtractHandler`, `WeatherHandler` and `StockMarketHandler`. `auto` is UI/runtime routing behavior, not a distinct eighth handler.
 
@@ -120,3 +120,29 @@ Sources may be discovery snippets (`evidence_level: search_snippet`) or fully fe
 ## 6. Compatibility and versioning policy
 
 Add optional fields to existing response shapes before requiring them; validate versions in the consuming UI. For substantial new graph/session APIs, define a typed, versioned backend schema and a non-graph fallback. Schema changes require API contract tests, E2E, backend migration/release notes and plugin package audits. Keep the old envelope behavior only while referenced by active consumers; delete compatibility shims once reference audit establishes safety.
+
+## 7. KIS consumer integration handoff (PR #1474)
+
+**Status:** source candidate; local test and live deployment acceptance required. This does not close SR-01.
+
+- All eight displayed choices remain backed by their existing mode identities. General Search uses the canonical chat runtime only when its existing supported retrieval-option contract admits it; Automatic and specialized/advanced modes continue through the authorized plugin execution path. No retry through a less-restricted route after denial.
+- Search mode selection is always visible. A single submit control and a synchronous in-flight request fence prevent duplicate browser requests. Cancel aborts the client request and invalidates late responses; it does not claim server worker termination. Clear remains separate. Failed/ongoing refreshes preserve prior evidence with explicit status; observed mode controls the result lenses.
+- The runtime adapter retains source evidence level, readable article content, publication date, and article completeness when supplied by the backend. A grounded answer requires a matching usable source citation. Missing location/query and denied execution remain distinct.
+- Documentation hints (product, version, document types) affect discovery queries only in Docs mode and do not change the original question or constitute strict domain filters. Deep Research max_subqueries is bounded by both its validated request and the host cap; the existing planner still generates deterministic query variants, not model-generated decomposition. Separate max-hops/source-diversity switches and an unsupported official-only checkbox are no longer advertised. Explicit deep-crawl page/depth/domain controls remain available.
+- Crawl4AI SDK model strategies and the legacy hardcoded model fallback are fenced; deterministic extraction remains available. A missing structured result is degraded rather than represented as successful extraction. Future model extraction must use the existing authorized ChatRuntime/model-budget contract, not SDK credentials or a new model path.
+- Markdown/JSON research export preserves answer/evidence distinctions; source references are not represented as claim-level verification.
+
+### Local team execution
+
+Run from the repository root with the existing project environment and dependencies installed:
+
+```bash
+python -m compileall -q src/ai_karen_engine/services/tooling/internet_capability_service.py src/ai_karen_engine/integrations/web/crawl4ai_integration.py
+python -m pytest -q tests/services/test_search_plugin_option_contract.py tests/services/test_search_crawl_execution_contract.py tests/extensions/test_intelligent_search_mode_input_contract.py tests/extensions/test_intelligent_search_ui_source_authority.py tests/services/test_search_consumer_readiness_contract.py tests/services/test_search_ui_empty_evidence_contract.py
+cd src/ui_launchers/Karen-AI-Theme
+pnpm exec vitest run tests/intelligent-search-api-contract.test.ts tests/intelligent-search-payload-contract.test.ts tests/intelligent-search-consumer-ux.test.tsx
+pnpm run typecheck
+pnpm run build
+```
+
+Use the existing configured local Docker environment and signed-in Search UI for real SearXNG discovery, Crawl4AI fetched-source inspection, general grounded response, Docs restrictions, deep crawl limits, structured extraction and chat handoff. Preserve provider health, identity, receipt and cancellation evidence. Use existing protected acceptance when applicable; no external deployment is required for local development. Model synthesis for advanced modes, model-based extraction, complete semantic investigation/Timeline/Workflow lenses and background monitoring are not certified by this slice.

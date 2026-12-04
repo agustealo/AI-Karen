@@ -2691,7 +2691,7 @@ class DirectCapabilityExecutor:
                             **({
                                 "runtime_search_context": request.context,
                                 "execution_meter": meter,
-                            } if tool_name == "web_search" and decision.intent == "search.general" else {}),
+                            } if tool_name == "web_search" else {}),
                         },
                         user_id=request.context.user_id,
                         session_id=request.context.session_id,
@@ -2699,6 +2699,9 @@ class DirectCapabilityExecutor:
                             request.context.request_id
                             or request.context.correlation_id
                         ),
+                        # Search evidence is scoped to this original grant,
+                        # never a generic ToolService success-cache hit.
+                        governed_execution=tool_name == "web_search",
                     )
                 )
             except Exception as exc:

@@ -57,6 +57,9 @@ on:
       - 'tests/services/test_crawl4ai_browser_egress_policy.py'
       - 'tests/integration/test_crawl4ai_browser_egress_real.py'
       - 'tests/services/test_search_plugin_option_contract.py'
+      - 'src/ai_karen_engine/services/search/weather_observation_provider.py'
+      - 'tests/core/runtime/test_live_weather_observation_provider.py'
+      - 'src/ai_karen_engine/services/tooling/internet_capability_service.py'
       - 'tests/services/test_runtime_search_citation_validator.py'
       - 'tests/architecture/test_grounded_article_reference_boundary.py'
       - 'tests/architecture/test_extension_lifecycle_authority.py'
@@ -127,6 +130,9 @@ on:
       - 'tests/services/test_crawl4ai_browser_egress_policy.py'
       - 'tests/integration/test_crawl4ai_browser_egress_real.py'
       - 'tests/services/test_search_plugin_option_contract.py'
+      - 'src/ai_karen_engine/services/search/weather_observation_provider.py'
+      - 'tests/core/runtime/test_live_weather_observation_provider.py'
+      - 'src/ai_karen_engine/services/tooling/internet_capability_service.py'
       - 'tests/services/test_runtime_search_citation_validator.py'
       - 'tests/architecture/test_grounded_article_reference_boundary.py'
       - 'tests/architecture/test_extension_lifecycle_authority.py'
@@ -301,6 +307,7 @@ jobs:
             tests/services/test_search_article_chat_reference.py \
             tests/services/test_search_article_document_service.py \
             tests/services/test_search_plugin_option_contract.py \
+            tests/core/runtime/test_live_weather_observation_provider.py \
             tests/services/test_search_crawl_execution_contract.py \
             tests/services/test_search_readable_evidence_contract.py \
             tests/services/test_search_chat_injection_contract.py \

@@ -87,7 +87,7 @@ export function ResultsPanel({ response }: PanelProps) {
   const fetched = distinctSources.filter((source) => source.evidence_level === 'fetched_page').length;
 
   const askKaren = () => {
-    const query = String(response.query || '').trim().slice(0, 400);
+    const query = String(response.query || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 400);
     const leads = distinctSources.slice(0, 4)
       .filter((source) => /^https?:\/\//i.test(source.url))
       .map((source) => {
@@ -115,7 +115,7 @@ export function ResultsPanel({ response }: PanelProps) {
           <div className="space-y-1">
             <h2 className="text-xl font-semibold tracking-tight">Your research sources</h2>
             <p className="text-sm leading-6 text-muted-foreground">
-              {response.summary || 'Search evidence is available. Karen has not yet composed an answer.'}
+              {response.summary || (response.runtimeAnswer ? 'Sources supporting the answer above.' : 'Search evidence is available. Karen has not yet composed an answer.')}
             </p>
           </div>
           <button
@@ -143,6 +143,7 @@ export function ResultsPanel({ response }: PanelProps) {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1 space-y-1">
                   <p className="text-xs text-muted-foreground">{source.domain || domainFromUrl(source.url)}</p>
+                  {source.publishedDate && <p className="text-xs text-muted-foreground">Published: {source.publishedDate}</p>}
                   <h3 className="text-base font-semibold leading-6">{source.title || 'Untitled source'}</h3>
                 </div>
                 <span className="rounded-full bg-muted px-3 py-1 text-xs text-muted-foreground">
@@ -336,6 +337,8 @@ export function ExtractedDataPanel({ response }: PanelProps) {
 
   const copiedPayload = {
     summary: response.summary,
+    runtimeAnswer: response.runtimeAnswer,
+    citations: response.citations,
     query: response.query,
     mode: response.mode,
     provider: response.provider,
@@ -358,14 +361,21 @@ export function ExtractedDataPanel({ response }: PanelProps) {
 
   const downloadMarkdown = () => {
     let md = `# Intelligent Search Intelligence: ${response.query || 'Untitled'}\n\n`;
-    md += `## Synthesis\n${response.summary || 'No summary available.'}\n\n`;
+    if (response.runtimeAnswer) {
+      md += `## Grounded answer\n${response.runtimeAnswer.text}\n\n`;
+    }
+    md += `## Retrieved evidence summary\n${response.summary || 'No retrieval summary available.'}\n\n`;
+    if (response.extractedData && Object.keys(response.extractedData).length > 0) {
+      md += `## Structured data\n\`\`\`json\n${JSON.stringify(response.extractedData, null, 2)}\n\`\`\`\n\n`;
+    }
     
     if (response.sources && response.sources.length > 0) {
-      md += `## Verified Sources (${response.sources.length})\n\n`;
+      md += `## Retrieved sources (${response.sources.length})\n\n`;
       response.sources.forEach((s, i) => {
         md += `### ${i + 1}. ${s.title || s.url}\n`;
         md += `**Domain:** ${s.domain || domainFromUrl(s.url)}\n`;
-        md += `**URL:** ${s.url}\n\n`;
+        md += `**URL:** ${s.url}\n`;
+        md += `**Evidence:** ${s.evidence_level === 'fetched_page' ? 'Fetched page' : s.evidence_level === 'search_snippet' ? 'Search snippet' : 'Acquisition level unreported'}\n\n`;
         md += `#### Intelligence Units\n${s.markdown || s.full_content || s.content || s.snippet || 'No content captured.'}\n\n`;
         if (s.extracted_data) {
           md += `#### Extracted Data\n\`\`\`json\n${JSON.stringify(s.extracted_data, null, 2)}\n\`\`\`\n\n`;

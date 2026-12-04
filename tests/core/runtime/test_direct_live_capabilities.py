@@ -341,6 +341,9 @@ async def test_weather_prefers_authorized_web_tool_before_plugin() -> None:
     assert tool_input.parameters["mode"] == "weather"
     assert tool_input.user_context["authorized_plan"] is plan
     assert tool_input.user_context["correlation_id"] == "corr-1"
+    assert tool_input.user_context["runtime_search_context"] is request.context
+    assert tool_input.user_context["execution_meter"] is meter
+    assert tool_input.governed_execution is True
 
 
 @pytest.mark.asyncio
@@ -374,10 +377,22 @@ async def test_web_search_tool_forwards_runtime_scope_and_plan() -> None:
     service = SimpleNamespace(execute=AsyncMock(return_value={"status": "ok"}))
     tool._service = service
 
-    plan = _plan(
-        tools=["web_search"],
-        capabilities=["web.search"],
-    )
+    from ai_karen_engine.core.runtime.policy import PolicyEvaluationRequest, RuntimePolicyEnforcer
+
+    runtime = _authenticated_history_request("weather Detroit").context
+    issuer = RuntimePolicyEnforcer()
+    decision = await issuer.evaluate(PolicyEvaluationRequest(
+        user_id=runtime.user_id, tenant_id=runtime.tenant_id,
+        session_id=runtime.session_id, correlation_id=runtime.correlation_id,
+        action="web_search", tool_id="web_search",
+        requested_capabilities=["web.search"],
+    ))
+    assert decision.allowed
+    plan = decision.to_authorized_plan()
+    issuer.bind_chat_model_policy(context=runtime, decision=decision)
+    meter = ExecutionBudgetMeter(plan.budget)
+    runtime.bind_runtime_model_authority(plan, meter)
+    assert await meter.reserve_tool_call()
 
     result = await tool._execute(
         {
@@ -392,16 +407,21 @@ async def test_web_search_tool_forwards_runtime_scope_and_plan() -> None:
             "tenant_id": TENANT_ID,
             "session_id": "session-1",
             "conversation_id": CONVERSATION_ID,
-            "policy_decision_id": "policy-1",
+            "policy_decision_id": plan.policy_decision_id,
             "allowed_capabilities": ["web.search"],
             "authorized_plan": plan,
+            "runtime_search_context": runtime,
+            "execution_meter": meter,
         },
     )
 
     assert result == {"status": "ok"}
     call = service.execute.await_args
     assert call.kwargs["authorized_plan"] is plan
+    assert call.kwargs["execution_meter"] is meter
     context = call.kwargs["context"]
+    assert context.budget is plan.budget
+    assert context.policy_decision_id == plan.policy_decision_id
     assert context.request_id == "req-1"
     assert context.correlation_id == "corr-1"
     assert context.user_id == USER_ID

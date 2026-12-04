@@ -170,3 +170,89 @@ async def test_redirected_pages_outside_seed_domain_are_not_evidence_or_new_seed
     assert attempts == [origin]
     assert found == []
     assert len(crawler.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("duration_ms", "prior_seconds", "discovery_seconds", "expected_crawl_timeout"),
+    [(None, 0.0, 3.1, None), (30000, 0.0, 3.1, None),
+     (2000, 1.5, 0.6, None), (2000, 1.0, 0.25, 0.75),
+     (30000, 0.0, 1.0, 2.0), (0, 0.0, 0.0, None)],
+)
+async def test_discovery_and_crawl_share_original_deadline(
+    monkeypatch, duration_ms, prior_seconds, discovery_seconds, expected_crawl_timeout,
+):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ai_karen_engine.core.runtime import contracts
+    from ai_karen_engine.core.runtime.contracts import (
+        AuthorizedExecutionPlan, ExecutionBudget, ExecutionBudgetMeter, ExecutionContext,
+    )
+    from ai_karen_engine.services.tooling import internet_capability_service as module
+
+    now = [100.0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    monkeypatch.setattr(contracts, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    service = InternetCapabilityService()
+    url = "https://docs.example/start"
+    timeouts = []
+
+    async def wait_for(awaitable, *, timeout):
+        timeouts.append(timeout)
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(
+        wait_for=wait_for, TimeoutError=asyncio.TimeoutError,
+    ))
+    async def discover(*args, **kwargs):
+        now[0] += discovery_seconds
+        kwargs["discovery_sink"].append({
+            "url": url, "title": "Observed source", "snippet": "Observed source excerpt.",
+            "evidence_level": "search_snippet", "search_provider": "test-provider",
+        })
+        return [url], ["test-provider"]
+
+    service._get_relevant_urls = AsyncMock(side_effect=discover)
+    service._crawl_many = AsyncMock(return_value=[])
+    service._persist_article_documents = AsyncMock()
+    context = ExecutionContext(request_id="req", correlation_id="corr", user_id="user",
+                               tenant_id="tenant", session_id="session",
+                               allowed_capabilities=["web.search"])
+    authority = {}
+    if duration_ms is not None:
+        budget = ExecutionBudget(max_duration_ms=duration_ms, max_external_requests=5)
+        plan = AuthorizedExecutionPlan(
+            execution_id="exec", policy_decision_id="policy", authorized_user_id="user",
+            authorized_tenant_id="tenant", authorized_session_id="session",
+            allowed_capabilities=["web.search"], budget=budget,
+        )
+        meter = ExecutionBudgetMeter(budget)
+        meter.start()
+        now[0] += prior_seconds
+        context.policy_decision_id = plan.policy_decision_id
+        context.budget = budget
+        authority = {"authorized_plan": plan, "execution_meter": meter}
+
+    result = await service.execute(
+        "public information", config_override={"mode": "general", "timeout_seconds": 3},
+        context=context, **authority,
+    )
+    if expected_crawl_timeout is None:
+        service._crawl_many.assert_not_awaited()
+        service._persist_article_documents.assert_not_awaited()
+        assert result["metadata"]["degraded"] is True
+        if duration_ms == 0:
+            service._get_relevant_urls.assert_not_awaited()
+            assert not result["sources"]
+            assert not timeouts
+        else:
+            assert len(timeouts) == 1
+            assert result["sources"][0]["evidence_level"] == "search_snippet"
+            assert result["sources"][0]["url"] == url
+    else:
+        service._crawl_many.assert_awaited_once()
+        assert len(timeouts) == 2
+        assert timeouts[1] == pytest.approx(expected_crawl_timeout)
+        assert timeouts[1] < timeouts[0]

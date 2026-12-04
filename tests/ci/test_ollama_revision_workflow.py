@@ -39,6 +39,23 @@ def workflow_shell():
 
 
 class OllamaRevisionWorkflowTests(unittest.TestCase):
+    def test_reasoning_authority_changes_trigger_live_acceptance(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        pull_request, push = workflow.split("\n  pull_request:\n", 1)[1].split(
+            "\n  push:\n", 1,
+        )
+        push = push.split("\npermissions:\n", 1)[0]
+        required = (
+            "src/ai_karen_engine/core/reasoning/**",
+            "tests/core/reasoning/**",
+            "tests/core/runtime/test_reasoning_provider_synthesis.py",
+        )
+        for event, section in (("pull_request", pull_request), ("push", push)):
+            paths = section.split("    paths:\n", 1)[1].splitlines()
+            for path in required:
+                with self.subTest(event=event, path=path):
+                    self.assertEqual(paths.count(f'      - "{path}"'), 1)
+
     def test_smoke_transport_diagnostics_emit_only_allowlisted_fields(self):
         # Exercise the exact extraction pipeline used on ordinary chat failure.
         lines = [

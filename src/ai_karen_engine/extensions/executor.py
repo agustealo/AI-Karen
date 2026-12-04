@@ -224,6 +224,11 @@ class ExtensionExecutionService:
         admitted_content_payload: dict[str, Any] | None = None
         try:
             runtime_authority = context.runtime_authority(plugin_id)
+            standalone_search = context.standalone_search_authority(plugin_id)
+            if plugin_id == "intelligent-search" and not admission_only and runtime_authority is None:
+                raise PermissionError("extension_runtime_authority_invalid")
+            if standalone_search is not None and (admission_only or capability != "execute"):
+                raise PermissionError("extension_runtime_authority_invalid")
             runtime_content = plugin_id == "content-intelligence" and (
                 runtime_authority is not None or bool(plan.resource_scope)
                 or bool(context.resource_scope)
@@ -519,6 +524,22 @@ class ExtensionExecutionService:
                 )
 
         timeout_ms = self._get_timeout(request, manifest, capability_obj)
+        if standalone_search is not None:
+            try:
+                context.standalone_search_authority(
+                    plugin_id, payload=request.payload, transition="claimed",
+                )
+            except PermissionError:
+                return self._fail_with_provenance(
+                    request, start, execution_id, "extension_runtime_authority_invalid",
+                    "Standalone search grant is invalid or already used",
+                    trust_tier, result_trust, data_classification,
+                )
+            if not await standalone_search[1].reserve_tool_call():
+                return self._fail_with_provenance(
+                    request, start, execution_id, "budget_exhausted", "Execution budget exhausted",
+                    trust_tier, result_trust, data_classification,
+                )
         if runtime_authority is not None:
             try:
                 remaining_ms = await self._remaining_runtime_duration_ms(

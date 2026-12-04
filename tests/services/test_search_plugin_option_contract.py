@@ -129,6 +129,29 @@ async def test_web_search_tool_preserves_declared_retrieval_restrictions():
     from ai_karen_engine.services.tooling.tool_service import ToolInput
     from ai_karen_engine.tools.web_search_tool import WebSearchTool
 
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+    from ai_karen_engine.core.runtime.policy import PolicyEvaluationRequest, RuntimePolicyEnforcer
+
+    runtime = ChatExecutionContext(
+        user_id="user-1", tenant_id="tenant-1", session_id="session-1",
+        request_id="req-1", correlation_id="corr-1",
+        authenticated_user=UserData(user_id="user-1", tenant_id="tenant-1"),
+    )
+    issuer = RuntimePolicyEnforcer()
+    decision = await issuer.evaluate(PolicyEvaluationRequest(
+        user_id=runtime.user_id, tenant_id=runtime.tenant_id,
+        session_id=runtime.session_id, correlation_id=runtime.correlation_id,
+        action="web_search", tool_id="web_search",
+        requested_capabilities=["web.search"],
+    ))
+    assert decision.allowed
+    plan = decision.to_authorized_plan()
+    issuer.bind_chat_model_policy(context=runtime, decision=decision)
+    meter = ExecutionBudgetMeter(plan.budget)
+    runtime.bind_runtime_model_authority(plan, meter)
+    assert await meter.reserve_tool_call()
     tool = WebSearchTool()
     service = SimpleNamespace(execute=AsyncMock(return_value={"results": []}))
     tool._service = service
@@ -143,8 +166,19 @@ async def test_web_search_tool_preserves_declared_retrieval_restrictions():
             "time_range": "w",
             "prefer_recent": False,
         },
+        user_context={
+            **{key: getattr(runtime, key) for key in (
+                "user_id", "tenant_id", "session_id", "request_id",
+                "correlation_id", "conversation_id",
+            )},
+            "policy_decision_id": plan.policy_decision_id,
+            "authorized_plan": plan, "execution_meter": meter,
+            "runtime_search_context": runtime,
+        },
+        governed_execution=True,
     ))
     assert result.success
+    assert service.execute.await_args.kwargs["execution_meter"] is meter
     options = service.execute.await_args.kwargs["config_override"]
     request = InternetSearchRequest.from_payload("release notes", options)
     assert request.allowed_domains == ["example.org"]
@@ -277,3 +311,163 @@ async def test_search_tool_rejects_unbound_meter_before_service():
     ))
     assert not result.success
     service.execute.assert_not_awaited()
+
+
+def test_docs_hints_apply_to_discovery_not_original_question():
+    service = InternetCapabilityService(search_client=_SearchClient(), max_expanded_queries=2)
+    request = InternetSearchRequest.from_payload(
+        "release notes", {
+            "mode": "docs",
+            "docs_hints": {
+                "product": "PostgreSQL", "version": "17",
+                "target_doc_types": ["documentation", "documentation"],
+            },
+        },
+    )
+    assert service._plan_discovery_queries(request, "docs") == [
+        "release notes PostgreSQL 17 documentation",
+    ]
+    assert request.query == "release notes"
+    assert service._plan_discovery_queries(request, "general") == ["release notes"]
+
+
+@pytest.mark.asyncio
+async def test_deep_research_cap_reaches_actual_search_client():
+    client = _SearchClient()
+    service = InternetCapabilityService(search_client=client, max_expanded_queries=2)
+    request = InternetSearchRequest.from_payload(
+        "What is PostgreSQL", {"mode": "deep_research", "research_plan": {"max_subqueries": 1}},
+    )
+    queries = service._plan_discovery_queries(request, "deep_research")
+    assert queries == ["What is PostgreSQL"]
+    await service._get_relevant_urls(
+        [*queries, "PostgreSQL"], {}, request, 3,
+    )
+    assert client.calls == [("What is PostgreSQL", 3, None)]
+
+
+@pytest.mark.parametrize("limit", [True, 0, -1, 6, "2"])
+def test_invalid_research_limit_is_not_silently_ignored(limit):
+    with pytest.raises(ValueError, match="max_subqueries"):
+        InternetSearchRequest.from_payload("research", {"research_plan": {"max_subqueries": limit}})
+
+
+@pytest.mark.asyncio
+async def test_structured_extraction_cannot_trigger_legacy_model_fallback():
+    from unittest.mock import AsyncMock
+
+    service = object.__new__(InternetCapabilityService)
+    service._extract_llm_fallback = AsyncMock(side_effect=AssertionError("model call not authorized"))
+    request = InternetSearchRequest.from_payload(
+        "extract fields", {"extraction": {"type": "llm", "instruction": "extract price", "allow_llm_fallback": True}},
+    )
+    results = await service._apply_extraction([{"text": "Price USD 100", "extracted_content": {"unverified": "old"}}], request)
+    assert results == [{"text": "Price USD 100"}]
+    service._extract_llm_fallback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_deterministic_schema_extraction_still_works_without_model():
+    service = object.__new__(InternetCapabilityService)
+    request = InternetSearchRequest.from_payload(
+        "extract price", {"extraction": {"type": "schema", "schema": {"fields": {"price": r"USD ([0-9]+)"}}}},
+    )
+    results = await service._apply_extraction([{"text": "Price USD 100"}], request)
+    assert results[0]["extracted_content"] == {"price": "100"}
+
+
+@pytest.mark.parametrize("kind", ["llm", "schema", "instruction"])
+def test_browser_sdk_never_constructs_an_ungoverned_model_strategy(kind):
+    from ai_karen_engine.integrations.web.crawl4ai_integration import Crawl4AIIntegration
+
+    crawler = object.__new__(Crawl4AIIntegration)
+    crawler.available = True
+    assert crawler._build_extraction_strategy({
+        "type": kind, "instruction": "Extract price", "provider": "untrusted",
+    }) is None
+
+
+@pytest.mark.asyncio
+async def test_weather_service_preserves_original_meter_and_budget_denial(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from ai_karen_engine.core.runtime.contracts import (
+        AuthorizedExecutionPlan, ExecutionBudget, ExecutionBudgetMeter, ExecutionContext,
+    )
+    from ai_karen_engine.services.search import weather_observation_provider
+
+    budget = ExecutionBudget(max_external_requests=1)
+    plan = AuthorizedExecutionPlan(
+        execution_id="weather-execution", policy_decision_id="weather-policy",
+        authorized_user_id="user-a", authorized_tenant_id="tenant-a",
+        authorized_session_id="session-a", allowed_capabilities=["web.search"],
+        budget=budget,
+    )
+    meter = ExecutionBudgetMeter(budget)
+    context = ExecutionContext(
+        request_id="weather-request", correlation_id="weather-correlation",
+        user_id="user-a", tenant_id="tenant-a", session_id="session-a",
+        policy_decision_id=plan.policy_decision_id, allowed_capabilities=["web.search"],
+        budget=budget,
+    )
+    adapter = AsyncMock(side_effect=PermissionError("External weather request budget exhausted or invalid."))
+    monkeypatch.setattr(weather_observation_provider, "fetch_weather_observation", adapter)
+    service = InternetCapabilityService()
+    query = "Weather in Detroit"
+    result = await service.execute(
+        query, config_override={"mode": "weather"}, context=context,
+        authorized_plan=plan, execution_meter=meter,
+    )
+    adapter.assert_awaited_once_with(query, execution_meter=meter)
+    assert result["status"] == "permission_denied"
+    assert not result["sources"]
+    assert not result["results"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias", ["web_search", "search-alias"])
+@pytest.mark.parametrize("governed", [False, True])
+async def test_unbound_search_cannot_use_generic_tool_ingress_or_cache(monkeypatch, alias, governed):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.services.tooling.tool_service import ToolInput, ToolOutput, ToolRegistry, ToolService
+    from ai_karen_engine.tools.web_search_tool import WebSearchTool
+
+    monkeypatch.setattr(ToolService, "_bootstrap_builtin_tools", lambda self: None)
+    tool = WebSearchTool()
+    acquisition = AsyncMock()
+    tool._service = SimpleNamespace(execute=acquisition)
+    registry = ToolRegistry()
+    assert registry.register_tool(tool, aliases=["search-alias"])
+    service = ToolService(registry=registry)
+    request = ToolInput(
+        tool_name=alias, parameters={"query": "release notes"},
+        user_context={"user_id": "user-1", "tenant_id": "tenant-1"},
+        governed_execution=governed,
+    )
+    # Simulate a previously populated compatibility cache entry. Even its
+    # presence cannot bypass admission of the resolved registered tool.
+    service._cache_result(request, ToolOutput(
+        success=True, result={"sources": [{"url": "https://example.org"}]},
+        execution_time=0.0, request_id=request.request_id,
+    ))
+    assert service._get_cached_result(request) is not None
+    denied = await service.execute_tool(request)
+    assert denied.success is False
+    assert denied.result is None
+    acquisition.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_raw_search_tool_without_original_authority_never_acquires():
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.tools.web_search_tool import WebSearchTool
+
+    tool = WebSearchTool()
+    acquisition = AsyncMock()
+    tool._service = SimpleNamespace(execute=acquisition)
+    with pytest.raises(PermissionError, match="Original runtime search authority"):
+        await tool._execute({"query": "release notes"}, {
+            "user_id": "user-1", "tenant_id": "tenant-1",
+            "allowed_capabilities": ["web.search"],
+        })
+    acquisition.assert_not_awaited()
