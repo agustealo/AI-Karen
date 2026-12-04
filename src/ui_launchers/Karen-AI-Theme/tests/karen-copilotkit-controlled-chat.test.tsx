@@ -387,7 +387,25 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
       if (state === "recovery") sdk.recoveryRun = { runId: "previous-run", submissionId: "previous-turn", status: "interrupted" };
       if (state === "wrong-thread") sdk.agent.threadId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
       if (state === "not-ready") sdk.isReady = false;
-      render(<KarenCopilotControlledChat conversationId={THREAD} allowCapabilityInspection />);
+      const view = render(<KarenCopilotControlledChat conversationId={THREAD} allowCapabilityInspection />);
+      if (state === "not-ready") {
+        // The authenticated history gate withholds the entire SDK input.
+        expect(screen.getByRole("status").textContent).toContain("Loading verified conversation and saved draft");
+        expect(screen.queryByTestId("native-copilot-view")).toBeNull();
+        expect(screen.queryByRole("button", { name: "Add to message" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Inspect Karen's capabilities" })).toBeNull();
+        expect(sdk.draftWrites).toEqual([]);
+        expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+        expect(sdk.runAgent).not.toHaveBeenCalled();
+        sdk.isReady = true;
+        view.rerender(<KarenCopilotControlledChat conversationId={THREAD} allowCapabilityInspection />);
+        fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+        expect((screen.getByRole("button", { name: "Inspect Karen's capabilities" }) as HTMLButtonElement).disabled).toBe(false);
+        expect(input().value).toBe("");
+        expect(sdk.draftWrites).toEqual([]);
+        expect(sdk.runAgent).not.toHaveBeenCalled();
+        return;
+      }
       if (state === "text" || state === "whitespace") act(() => input().onChange(state === "text" ? "Private draft" : " "));
       const before = input().value;
       const writes = [...sdk.draftWrites];

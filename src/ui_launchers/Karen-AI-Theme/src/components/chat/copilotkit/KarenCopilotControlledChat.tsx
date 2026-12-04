@@ -262,11 +262,11 @@ export function KarenCopilotControlledChat({
   const capabilityNavigationDisabled = !isReady || attachmentEditsDisabled || !draftSynced ||
     Boolean(recoveryRun) || finalityHold !== null;
   const capabilityInspectionDisabled = capabilityNavigationDisabled ||
-    draft !== "" || attachments.length !== 0 || agent.threadId !== conversationId;
+    checkingFinality || draft !== "" || attachments.length !== 0 || agent.threadId !== conversationId;
   const prepareCapabilityInspection = (dismiss: () => void) => {
     if (!allowCapabilityInspection || capabilityInspectionDisabled || !mounted.current ||
-        submitPending.current || finalityHoldRef.current || sdkSubmitClearFence.current ||
-        agent.isRunning || agent.threadId !== conversationId) return;
+        submitPending.current || checkingFinalityRef.current || finalityHoldRef.current ||
+        sdkSubmitClearFence.current || agent.isRunning || agent.threadId !== conversationId) return;
     // The draft hook owns the synchronous empty/synced check and ordinary CAS.
     // No agent call, forwarded hint, or message insertion is made here.
     if (!prepareEmptyDraft(CAPABILITY_INSPECTION_PROMPT)) return;
