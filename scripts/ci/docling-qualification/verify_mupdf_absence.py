@@ -34,12 +34,12 @@ def main() -> None:
         def fail_scan(error: OSError) -> None:
             raise error
         for directory, dirs, filenames in os.walk(root, onerror=fail_scan):
-            # Search installed files; do not traverse user/model data or source audit fixtures.
+            # Scan installed image paths; do not follow directory symlinks.
             for name in filenames:
-                if "mupdf" in name.lower() and (
-                    ".so" in name.lower() or name.lower().endswith((".a", ".dll", ".dylib"))
-                    or name.lower() in {"mupdf", "mutool"}
-                ):
+                lower = name.lower()
+                if lower in {"mupdf", "mutool"} or ("mupdf" in lower and (
+                    ".so" in lower or lower.endswith((".a", ".dll", ".dylib"))
+                )):
                     native_files.append(os.path.join(directory, name))
     result = {"scope": "actual_api_image_named_mupdf_absence", "python_packages": packages,
               "python_modules": modules, "os_packages": os_packages,
