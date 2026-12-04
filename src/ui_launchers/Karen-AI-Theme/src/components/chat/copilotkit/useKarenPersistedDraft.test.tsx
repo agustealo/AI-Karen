@@ -99,6 +99,51 @@ describe("authenticated persisted composer draft synchronization", () => {
     expect(putDraft).not.toHaveBeenCalled();
   });
 
+  it("prepares an empty draft through the existing CAS and rejects duplicate or unsaved replacements", async () => {
+    const { result } = renderHook(() => useKarenPersistedDraft(conversationId));
+    const question = "What tools do you currently have available?";
+    expect(result.current.prepareEmptyDraft(question)).toBe(false);
+    await flush();
+    putDraft.mockImplementation(async (_endpoint, payload) => {
+      expect(payload).toMatchObject({ text: question, expected_revision: 0 });
+      return { text: question, revision: 1, attachment_references: [] } as never;
+    });
+    act(() => {
+      expect(result.current.prepareEmptyDraft(question)).toBe(true);
+      expect(result.current.prepareEmptyDraft("Replace the draft")).toBe(false);
+    });
+    expect(result.current.draft).toBe(question);
+    expect(result.current.synced).toBe(false);
+    expect(putDraft).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    await flush();
+    expect(putDraft).toHaveBeenCalledTimes(1);
+    expect(result.current.synced).toBe(true);
+    expect(result.current.prepareEmptyDraft("Replace the saved draft")).toBe(false);
+  });
+
+  it("rejects an attachment added in the same render epoch and rejects whitespace-only user text", async () => {
+    const first = renderHook(() => useKarenPersistedDraft(conversationId));
+    await flush();
+    act(() => {
+      first.result.current.updateAttachments([{ source_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: "a".repeat(64) }]);
+      expect(first.result.current.prepareEmptyDraft("Inspect")).toBe(false);
+    });
+    expect(first.result.current.draft).toBe("");
+    expect(first.result.current.attachments).toHaveLength(1);
+    first.unmount();
+    getDraft.mockResolvedValue({ text: " ", revision: 2, attachment_references: [] } as never);
+    const second = renderHook(() => useKarenPersistedDraft(conversationId));
+    await flush();
+    expect(second.result.current.synced).toBe(true);
+    expect(second.result.current.prepareEmptyDraft("Inspect")).toBe(false);
+    expect(second.result.current.draft).toBe(" ");
+    expect(putDraft).not.toHaveBeenCalled();
+    const retained = second.result.current.prepareEmptyDraft;
+    second.unmount();
+    expect(retained("Inspect")).toBe(false);
+  });
+
   it("coalesces focus and visibility resume into one authenticated reread", async () => {
     const { result } = renderHook(() => useKarenPersistedDraft(conversationId));
     await flush();

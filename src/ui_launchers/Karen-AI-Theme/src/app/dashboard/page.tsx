@@ -578,6 +578,10 @@ function DashboardWorkspace() {
                   >
                     <KarenCopilotConsumerChat
                        onOpenAgents={() => setActiveMainView("agents")}
+                       onOpenPlugins={() => {
+                         setKarenPanelOpen(false);
+                         setActiveMainView("pluginOverview");
+                       }}
                        fileExplorerPluginId={fileExplorerPluginId}
                        onOpenTasks={() => {
                          setKarenPanelOpen(false);

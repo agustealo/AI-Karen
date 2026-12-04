@@ -42,66 +42,62 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+const openModels = () => fireEvent.click(screen.getByRole("button", { name: /^Model settings:/ }));
+
 describe("consumer provider and model controls", () => {
-  it("shows the actual provider/model picker and only forwards an eligible pair", async () => {
+  it("searches verified models without changing the request and forwards only an explicit pair", async () => {
     const change = vi.fn();
     render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} />);
-    const provider = await screen.findByRole("combobox", { name: "Requested model provider" });
-    const model = screen.getByRole("combobox", { name: "Requested model" });
-    await waitFor(() => expect((provider as HTMLSelectElement).disabled).toBe(false));
-    expect((model as HTMLSelectElement).disabled).toBe(true);
-    expect(screen.getByText("Automatic routing (Karen default)")).not.toBeNull();
-    expect(screen.queryByRole("option", { name: /Restricted provider/ })).toBeNull();
-    fireEvent.change(provider, { target: { value: "local-provider" } });
-    expect(change).toHaveBeenCalledWith(null);
-    expect((model as HTMLSelectElement).disabled).toBe(false);
-    expect(screen.queryByRole("option", { name: "Retired" })).toBeNull();
-    fireEvent.change(model, { target: { value: "model-one" } });
+    openModels();
+    const model = await screen.findByRole("button", { name: "Model one (Local provider)" });
+    expect(screen.getByRole("button", { name: "Automatic routing (Karen default)" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByRole("button", { name: /Restricted|Retired|Unverified/ })).toBeNull();
+    const search = screen.getByRole("searchbox", { name: "Search available models" });
+    fireEvent.change(search, { target: { value: "not present" } });
+    expect(screen.getByText("No models match your search.")).not.toBeNull();
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.change(search, { target: { value: "local provider" } });
+    fireEvent.click(screen.getByRole("button", { name: "Model one (Local provider)" }));
     expect(change).toHaveBeenLastCalledWith({ provider: "local-provider", model: "model-one" });
+    expect(screen.queryByTestId("karen-composer-model-menu")).toBeNull();
+    openModels();
+    expect(api.getRuntimeProviderCatalog).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Automatic routing (Karen default)" }));
+    expect(change).toHaveBeenLastCalledWith(null);
     expect(api.get).not.toHaveBeenCalled();
+    expect(model).toBeTruthy();
   });
 
-  it("shows unconfigured providers only in diagnostics, never the chat picker", async () => {
+  it("keeps unconfigured and restricted providers out of chat and links to existing settings", async () => {
     const change = vi.fn();
     const setup = vi.fn();
     render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} onOpenProviders={setup} />);
-    const provider = await screen.findByRole("combobox", { name: "Requested model provider" });
-    await waitFor(() => expect((provider as HTMLSelectElement).disabled).toBe(false));
-    expect(screen.queryByRole("option", { name: /Unconfigured provider/ })).toBeNull();
-    expect(screen.queryByRole("option", { name: /Restricted provider/ })).toBeNull();
-    expect(screen.getByText(/provider hidden from chat selection/)).not.toBeNull();
-    const disclosure = screen.getByText("Advanced provider details");
-    const panel = disclosure.closest("details");
-    expect(panel).not.toBeNull();
-    fireEvent.click(disclosure);
-    // JSDOM changes <details>.open without reliably dispatching its toggle.
-    // Fire the native event so React can mount diagnostic-only content.
-    panel!.open = true;
-    fireEvent(panel!, new Event("toggle"));
-    expect(await screen.findByText("Unconfigured provider")).not.toBeNull();
-    expect(screen.getByText("Not configured")).not.toBeNull();
-    expect(api.get).not.toHaveBeenCalled();
+    openModels();
+    await screen.findByRole("button", { name: "Model one (Local provider)" });
+    expect(screen.queryByText("Unconfigured provider")).toBeNull();
+    expect(screen.queryByText("Restricted provider")).toBeNull();
+    expect(screen.queryByText("Advanced provider details")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Configure providers" }));
     expect(setup).toHaveBeenCalledTimes(1);
     expect(change).not.toHaveBeenCalled();
+    expect(api.get).not.toHaveBeenCalled();
   });
 
   it("hides unverified and degraded providers even if their catalog marks a model available", async () => {
     api.getRuntimeProviderCatalog.mockResolvedValueOnce({
       catalog_version: "live",
       providers: [{
-        id: "degraded-remote", label: "Degraded remote",
-        enabled: true, configured: true, healthy: false,
-        health: { status: "degraded" },
-        allowed_for_current_user: true,
+        id: "degraded-remote", label: "Degraded remote", enabled: true, configured: true,
+        healthy: false, health: { status: "degraded" }, allowed_for_current_user: true,
         models: [{ id: "model-claimed-ready", available: true }],
       }],
     });
     const change = vi.fn();
     render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} />);
+    openModels();
     await screen.findByText(/No selectable models are verified/);
-    expect(screen.queryByRole("option", { name: /Degraded remote/ })).toBeNull();
-    expect((screen.getByRole("combobox", { name: "Requested model" }) as HTMLSelectElement).disabled).toBe(true);
+    expect(screen.queryByText("Degraded remote")).toBeNull();
+    expect(screen.queryByRole("button", { name: /model-claimed-ready/ })).toBeNull();
     expect(change).not.toHaveBeenCalled();
   });
 
@@ -111,14 +107,13 @@ describe("consumer provider and model controls", () => {
       ...inventory, providers: inventory.providers.filter((item) => item.id !== "local-provider"),
     });
     render(<KarenComposerRuntimeCatalog
-      selection={{ provider: "local-provider", model: "model-one" }}
-      onSelectionChange={change}
-    />);
-    await waitFor(() => expect(api.getRuntimeProviderCatalog).toHaveBeenCalledTimes(1));
-    await screen.findByRole("button", { name: "Refresh models" });
+      selection={{ provider: "local-provider", model: "model-one" }} onSelectionChange={change} />);
+    openModels();
+    await screen.findByRole("button", { name: "Model one (Local provider)" });
     fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
     await waitFor(() => expect(api.getRuntimeProviderCatalog).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(change).toHaveBeenCalledWith(null));
+    expect(screen.queryByRole("button", { name: "Model one (Local provider)" })).toBeNull();
   });
 
   it("allows setup and retry without claiming availability when the backend catalog fails", async () => {
@@ -126,10 +121,11 @@ describe("consumer provider and model controls", () => {
     const change = vi.fn();
     const setup = vi.fn();
     render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} onOpenProviders={setup} />);
+    openModels();
     await screen.findByText(/Runtime provider catalog unavailable/);
-    expect((screen.getByRole("combobox", { name: "Requested model provider" }) as HTMLSelectElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Model one (Local provider)" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
-    await waitFor(() => expect((screen.getByRole("combobox", { name: "Requested model provider" }) as HTMLSelectElement).disabled).toBe(false));
+    await screen.findByRole("button", { name: "Model one (Local provider)" });
     fireEvent.click(screen.getByRole("button", { name: "Configure providers" }));
     expect(setup).toHaveBeenCalledTimes(1);
     expect(change).not.toHaveBeenCalled();
@@ -142,12 +138,13 @@ describe("consumer provider and model controls", () => {
     });
     const change = vi.fn();
     render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} />);
+    openModels();
     await screen.findByText(/No selectable models are verified/);
-    expect((screen.getByRole("combobox", { name: "Requested model" }) as HTMLSelectElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: /Unverified/ })).toBeNull();
     expect(change).not.toHaveBeenCalled();
   });
 
-  it("does not list provider or models excluded by administrator chat controls", async () => {
+  it("does not list provider or models excluded by administrator chat controls even with contradictory availability", async () => {
     api.getRuntimeProviderCatalog.mockResolvedValueOnce({
       catalog_version: "live",
       providers: [
@@ -162,7 +159,7 @@ describe("consumer provider and model controls", () => {
           chat_enabled: true, configured: true, healthy: true,
           health: { status: "healthy" }, allowed_for_current_user: true,
           models: [
-            { id: "admin-hidden", label: "Admin hidden", available: false, chat_enabled: false },
+            { id: "admin-hidden", label: "Admin hidden", available: true, chat_enabled: false },
             { id: "live-model", label: "Live", available: true, chat_enabled: true },
           ],
         },
@@ -170,15 +167,49 @@ describe("consumer provider and model controls", () => {
     });
     const changed = vi.fn();
     render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={changed} />);
-    const provider = await screen.findByRole("combobox", { name: "Requested model provider" });
-    await waitFor(() => expect((provider as HTMLSelectElement).disabled).toBe(false));
-    expect(screen.queryByRole("option", { name: /Hidden Cloud/ })).toBeNull();
-    fireEvent.change(provider, { target: { value: "visible-provider" } });
-    expect(screen.queryByRole("option", { name: "Admin hidden" })).toBeNull();
-    fireEvent.change(screen.getByRole("combobox", { name: "Requested model" }), {
-      target: { value: "live-model" },
-    });
+    openModels();
+    const live = await screen.findByRole("button", { name: "Live (Visible Cloud)" });
+    expect(screen.queryByRole("button", { name: /Hidden Cloud|Admin hidden/ })).toBeNull();
+    fireEvent.click(live);
     expect(changed).toHaveBeenLastCalledWith({ provider: "visible-provider", model: "live-model" });
   });
 
+  it("keeps identical model IDs distinct by provider and indicates the requested pair", async () => {
+    const other = { ...inventory.providers[0], id: "other-provider", label: "Other provider" };
+    api.getRuntimeProviderCatalog.mockResolvedValueOnce({ ...inventory, providers: [inventory.providers[0], other] });
+    const change = vi.fn();
+    render(<KarenComposerRuntimeCatalog selection={{ provider: "other-provider", model: "model-one" }} onSelectionChange={change} />);
+    openModels();
+    const first = await screen.findByRole("button", { name: "Model one (Local provider)" });
+    const second = screen.getByRole("button", { name: "Model one (Other provider)" });
+    expect(first.getAttribute("aria-pressed")).toBe("false");
+    expect(second.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(first);
+    expect(change).toHaveBeenLastCalledWith({ provider: "local-provider", model: "model-one" });
+  });
+
+  it("keeps catalog revalidation alive across closing the menu and defers request mutation while busy", async () => {
+    const change = vi.fn();
+    let resolveRefresh!: (value: typeof inventory) => void;
+    api.getRuntimeProviderCatalog.mockResolvedValueOnce(inventory).mockImplementationOnce(
+      () => new Promise<typeof inventory>(resolve => { resolveRefresh = resolve; }),
+    );
+    const selection = { provider: "local-provider", model: "model-one" };
+    const view = render(<KarenComposerRuntimeCatalog selection={selection} onSelectionChange={change} />);
+    openModels();
+    await screen.findByRole("button", { name: "Model one (Local provider)" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+    await waitFor(() => expect(api.getRuntimeProviderCatalog).toHaveBeenCalledTimes(2));
+    openModels(); // close the disclosure, but leave the catalog owner mounted
+    expect(screen.queryByTestId("karen-composer-model-menu")).toBeNull();
+    view.rerender(<KarenComposerRuntimeCatalog selection={selection} onSelectionChange={change} disabled />);
+    resolveRefresh({ ...inventory, providers: [] });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Model settings:/ })).toBeTruthy());
+    openModels();
+    await screen.findByText(/No selectable models are verified/);
+    expect((screen.getByRole("button", { name: "Automatic routing (Karen default)" }) as HTMLButtonElement).closest("fieldset")?.disabled).toBe(true);
+    expect(change).not.toHaveBeenCalled();
+    view.rerender(<KarenComposerRuntimeCatalog selection={selection} onSelectionChange={change} />);
+    await waitFor(() => expect(change).toHaveBeenCalledWith(null));
+  });
 });

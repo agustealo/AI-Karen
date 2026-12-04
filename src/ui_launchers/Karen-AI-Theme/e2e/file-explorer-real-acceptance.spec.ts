@@ -847,7 +847,24 @@ test("KFILE-ATTACHMENT-LOCAL: capacity, saved references and blocked submission"
   const candidate = workspace.getByTestId("karen-copilot-controlled-chat");
   const composer = candidate.getByTestId("karen-copilot-sdk-chat").locator("textarea").first();
   const attachments = candidate.getByRole("region", { name: "Draft attachments" });
-  const browse = candidate.getByRole("button", { name: "Browse files", exact: true });
+  const add = candidate.getByRole("button", { name: "Add to message", exact: true });
+  const capabilityMenu = page.getByTestId("karen-composer-capability-menu");
+  const browse = capabilityMenu.getByRole("button", { name: "Browse files", exact: true });
+  const browserRegion = capabilityMenu.getByRole("region", { name: "Conversation file browser" });
+  async function openFileBrowser() {
+    await expect(add).toBeVisible();
+    await expect(capabilityMenu).toHaveCount(0);
+    await add.click();
+    await expect(capabilityMenu).toBeVisible();
+    await expect(browse).toBeVisible();
+    await browse.click();
+    await expect(browserRegion).toBeVisible();
+  }
+  async function closeFileBrowser() {
+    await page.keyboard.press("Escape");
+    await expect(capabilityMenu).toBeHidden();
+    await expect(add).toBeFocused();
+  }
   async function openConversation() {
     await expect(workspace).toBeVisible({ timeout: 30_000 });
     if (await workspace.getAttribute("data-conversation-id") !== conversationId) {
@@ -892,8 +909,12 @@ test("KFILE-ATTACHMENT-LOCAL: capacity, saved references and blocked submission"
     }, { timeout: 20_000 }).toEqual({ text, refs, advanced: true });
     return readDraft();
   }
+  // Typing outside a non-modal popover dismisses it. Persist the text
+  // before opening the file inventory; selection must retain that draft.
+  await composer.fill(marker);
+  const typed = await saved(marker, [], initial.revision);
   const inventoryPromise = nextRealPage(page, origin);
-  await browse.click();
+  await openFileBrowser();
   const http = await inventoryPromise;
   expect(http.status()).toBe(200);
   const inventory = inventoryResponse(await http.json());
@@ -901,12 +922,11 @@ test("KFILE-ATTACHMENT-LOCAL: capacity, saved references and blocked submission"
   expect(files.length, "Seed at least 13 uniquely named real root artifacts").toBeGreaterThanOrEqual(13);
   const chosen = files.slice(0, 13);
   const references = chosen.slice(0, 12).map(({ source_id, revision }) => ({ source_id, revision }));
-  const browserRegion = candidate.getByRole("region", { name: "Conversation file browser" });
   const explorer = browserRegion.getByRole("region", { name: "Shared File Explorer" });
   const select = (file: Source) => explorer.getByRole("checkbox", { name: "Select " + file.name, exact: true });
   await expect(browserRegion.getByText("12 additional file references available.", { exact: true })).toBeVisible();
-  await composer.fill(marker);
-  const typed = await saved(marker, [], initial.revision);
+  await expect(browserRegion.getByText(/Sending attached files is not supported in this conversation/)).toBeVisible();
+  await expect(composer).toHaveValue(marker);
   await select(chosen[0]).check();
   await browserRegion.getByRole("button", { name: "Attach selected files (1)", exact: true }).click();
   const first = await saved(marker, references.slice(0, 1), typed.revision);
@@ -921,7 +941,7 @@ test("KFILE-ATTACHMENT-LOCAL: capacity, saved references and blocked submission"
   await expect(attachments.getByText("References saved", { exact: true })).toBeVisible();
   await expect(browserRegion.getByText("0 additional file references available.", { exact: true })).toBeVisible();
   await expect(select(chosen[12])).toBeDisabled();
-  await browse.click();
+  await closeFileBrowser();
   await expect(browserRegion).toHaveCount(0);
   observedDraftRequest = undefined;
   await page.reload();
@@ -945,7 +965,7 @@ test("KFILE-ATTACHMENT-LOCAL: capacity, saved references and blocked submission"
   const removed = await saved(marker, references.slice(1), full.revision);
   await expect(attachments.getByText("11 / 12 file references", { exact: true })).toBeVisible();
   const reopened = nextRealPage(page, origin);
-  await browse.click();
+  await openFileBrowser();
   expect((await reopened).status()).toBe(200);
   await expect(browserRegion.getByText("1 additional file references available.", { exact: true })).toBeVisible();
   await expect(select(chosen[0])).toBeEnabled();
@@ -955,6 +975,7 @@ test("KFILE-ATTACHMENT-LOCAL: capacity, saved references and blocked submission"
   const replaced = [...references.slice(1), { source_id: chosen[12].source_id, revision: chosen[12].revision }];
   await saved(marker, replaced, removed.revision);
   await expect(attachments.getByText("References saved", { exact: true })).toBeVisible();
+  await closeFileBrowser();
   expect(runs, "Draft operations must never execute inference").toBe(0);
   expect(organizationWrites, "Draft attachment selection must never mutate files").toBe(0);
   // Retain only this disposable draft for inspection. Never clear an uncertain
@@ -1523,7 +1544,24 @@ test("KEXP-A7-ATTACHED-CONTENT: real picker, revision-bound submission and model
   const candidate = workspace.getByTestId("karen-copilot-controlled-chat");
   const composer = candidate.getByTestId("karen-copilot-sdk-chat").locator("textarea");
   const attachments = candidate.getByRole("region", { name: "Draft attachments" });
-  const browse = candidate.getByRole("button", { name: "Browse files", exact: true });
+  const add = candidate.getByRole("button", { name: "Add to message", exact: true });
+  const capabilityMenu = page.getByTestId("karen-composer-capability-menu");
+  const browse = capabilityMenu.getByRole("button", { name: "Browse files", exact: true });
+  const browserRegion = capabilityMenu.getByRole("region", { name: "Conversation file browser" });
+  async function openFileBrowser() {
+    await expect(add).toBeVisible();
+    await expect(capabilityMenu).toHaveCount(0);
+    await add.click();
+    await expect(capabilityMenu).toBeVisible();
+    await expect(browse).toBeVisible();
+    await browse.click();
+    await expect(browserRegion).toBeVisible();
+  }
+  async function closeFileBrowser() {
+    await page.keyboard.press("Escape");
+    await expect(capabilityMenu).toBeHidden();
+    await expect(add).toBeFocused();
+  }
   async function openThread() {
     await expect(workspace).toBeVisible({ timeout: 30000 });
     if (await workspace.getAttribute("data-conversation-id") !== thread) {
@@ -1568,7 +1606,7 @@ test("KEXP-A7-ATTACHED-CONTENT: real picker, revision-bound submission and model
   expect(await read(historyPath)).toMatchObject({ threadId: thread, messages: [] });
   await expect(composer).toHaveValue("");
   const inventoryPending = nextRealPage(page, origin);
-  await browse.click();
+  await openFileBrowser();
   const response = await inventoryPending;
   expect(response.status()).toBe(200);
   const inventory = inventoryResponse(await response.json());
@@ -1578,9 +1616,11 @@ test("KEXP-A7-ATTACHED-CONTENT: real picker, revision-bound submission and model
     throw new Error("Approved uniquely named root text source absent or unsuitable");
   }
   const refs = [{ source_id: source.source_id, revision: source.revision }];
-  const browserRegion = candidate.getByRole("region", { name: "Conversation file browser" });
+  await expect(browserRegion.getByText(/Karen checks access, revision and supported content when you send/)).toBeVisible();
+  await expect(browserRegion.getByText(/Sending attached files is not supported/)).toHaveCount(0);
   await browserRegion.getByRole("checkbox", { name: "Select " + source.name, exact: true }).check();
   await browserRegion.getByRole("button", { name: "Attach selected files (1)", exact: true }).click();
+  await closeFileBrowser();
   const prompt = "Read the attached text file. Return only its 32-character lowercase hexadecimal challenge, without explanation or formatting.";
   await composer.fill(prompt);
   await expect.poll(async () => {

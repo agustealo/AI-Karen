@@ -204,10 +204,6 @@
   color: var(--kari-text-muted);
   font-size: 12px;
 }
-[data-kari-root][data-testid="karen-copilot-consumer-chat"] [data-testid="karen-copilot-model-discovery"] {
-  background: var(--kari-panel);
-  border-color: var(--kari-line);
-}
 [data-kari-root][data-testid="karen-copilot-consumer-chat"] button,
 [data-kari-root][data-testid="karen-copilot-consumer-chat"] input,
 [data-kari-root][data-testid="karen-copilot-consumer-chat"] textarea {
@@ -539,4 +535,28 @@
 }
 [data-collapsible="icon"] [data-kari-root].kari-nav-footer {
   padding: 10px 4px;
+}
+
+/* KUX-COMPOSER: the pinned SDK owns input measurement and keyboard
+ * positioning; align its native pill and persistent disclaimer-slot controls.
+ * Scope to the consumer workspace rather than modifying vendor CSS. */
+[data-kari-root] .karen-native-composer > div:has(> [data-testid="copilot-chat-input"]),
+[data-kari-root] .karen-native-composer-accessory-frame {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 48rem;
+  margin-inline: auto;
+  padding-inline: 1rem;
+}
+[data-kari-root] .karen-native-composer [data-testid="copilot-chat-input"] {
+  background: var(--kari-panel);
+  border: 1px solid var(--kari-line);
+  border-bottom: 0;
+  border-radius: var(--kari-radius-composer) var(--kari-radius-composer) 0 0;
+  box-shadow: none;
+}
+[data-kari-root] .karen-native-composer [data-testid="karen-copilot-composer-accessories"] {
+  background: var(--kari-panel);
+  border-color: var(--kari-line);
+  border-radius: 0 0 var(--kari-radius-composer) var(--kari-radius-composer);
 }
