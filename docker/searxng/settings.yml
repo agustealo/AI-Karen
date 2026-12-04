@@ -28,7 +28,11 @@ server:
   image_proxy: false
 
 outgoing:
-  request_timeout: 10.0
+  # Blocked upstream engines (captcha/403 from this network) hold the response
+  # open until their own timeout; 5.0s keeps healthy engines and fails the
+  # suspended ones quickly so Karen's bounded 8-15s search budget can use the
+  # partial result set.
+  request_timeout: 5.0
   max_request_timeout: 15.0
   pool_connections: 50
   pool_maxsize: 10
