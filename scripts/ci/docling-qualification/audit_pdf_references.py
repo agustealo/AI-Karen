@@ -30,8 +30,22 @@ def main() -> None:
             records.append({"path": fields[0].decode("utf-8", "surrogateescape"),
                             "line": int(fields[1])})
         results[name] = records
-    if not any(x["path"] == "requirements.txt" for x in results["mupdf"]):
-        raise RuntimeError("known direct PyMuPDF reference missing; audit needs reconciliation")
+    if not any(x["path"] == "scripts/ci/docling-qualification/proof_native_pdf.py"
+               for x in results["mupdf"]):
+        raise RuntimeError("known MuPDF qualification reference missing")
+    # Production and other executable/config references must be independently reviewed.
+    # Preserve historical documentation and the exact known non-executing lab dataset.
+    allowed = {
+        "labs/memory/neuro_recall/data/deepresearcher.jsonl",
+        "scripts/ci/docling-qualification/audit_pdf_references.py",
+        "scripts/ci/docling-qualification/proof_native_pdf.py",
+        ".github/workflows/production-first-boot-smoke.yml",
+        "scripts/ci/docling-qualification/verify_mupdf_absence.py",
+    }
+    unexpected = [x for x in results["mupdf"]
+                  if not x["path"].startswith("docs/") and x["path"] not in allowed]
+    if unexpected:
+        raise RuntimeError(f"unreviewed MuPDF reference locations: {unexpected}")
     if not any(x["path"].endswith("/tools/documents/documents_tool.py")
                for x in results["other_pdf"]):
         raise RuntimeError("known PyPDF2 reference missing; audit needs reconciliation")
