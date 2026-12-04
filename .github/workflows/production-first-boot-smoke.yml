@@ -25,6 +25,7 @@ on:
       - "src/ui_launchers/Karen-AI-Theme/next.config.*"
       - "supabase/migrations/**"
       - "scripts/ci/production-first-boot-smoke.sh"
+      - "scripts/ci/docling-qualification/verify_mupdf_absence.py"
       - "scripts/ci/standalone_task_live_proof.py"
       - "scripts/ci/communications_browser_smoke.py"
       - "scripts/ci/communications_browser_fixture.py"
@@ -49,6 +50,7 @@ on:
       - "src/ui_launchers/Karen-AI-Theme/next.config.*"
       - "supabase/migrations/**"
       - "scripts/ci/production-first-boot-smoke.sh"
+      - "scripts/ci/docling-qualification/verify_mupdf_absence.py"
       - "scripts/ci/standalone_task_live_proof.py"
       - "scripts/ci/communications_browser_smoke.py"
       - "scripts/ci/communications_browser_fixture.py"
@@ -112,6 +114,13 @@ jobs:
             --build-arg KAREN_PYTHON_BASE_IMAGE="$KAREN_CI_PYTHON_BASE_IMAGE" \
             --build-arg KAREN_DEPLOYED_COMMIT_SHA="$GITHUB_SHA" \
             -t ai-karen-api:beta .
+
+      - name: Verify retired MuPDF dependency absent from production API image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none ai-karen-api:beta python -m pip check
+          docker run --rm --network none -i ai-karen-api:beta python - < scripts/ci/docling-qualification/verify_mupdf_absence.py
 
       - name: Verify correlated logging sinks in production API image
         shell: bash
