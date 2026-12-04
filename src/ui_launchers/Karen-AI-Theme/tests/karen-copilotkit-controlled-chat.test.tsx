@@ -45,9 +45,15 @@ vi.mock("@copilotkit/react-core/v2", () => ({
     sdk.views.push(props);
     // Exercise the same native slot contract rather than hiding all input
     // presentation behind an empty mock. Real SDK layout is covered in e2e.
-    const AddMenu = (props.input as { addMenuButton?: React.ComponentType<{ disabled?: boolean }> })?.addMenuButton;
-    return <div data-testid="native-copilot-view">{AddMenu && <AddMenu disabled={false} />}</div>;
+    const slots = props.input as { addMenuButton?: React.ComponentType<{ disabled?: boolean }>; disclaimer?: React.ComponentType };
+    const AddMenu = slots?.addMenuButton;
+    const Accessories = slots?.disclaimer;
+    return <div data-testid="native-copilot-view">
+      {AddMenu && <AddMenu disabled={false} />}
+      {Accessories && <Accessories />}
+    </div>;
   },
+  CopilotChatInput: { Disclaimer: () => <div data-testid="native-copilot-disclaimer" /> },
   useCopilotKit: () => ({
     copilotkit: { runAgent: sdk.runAgent, stopAgent: sdk.stopAgent },
   }),
@@ -246,16 +252,26 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     expect(sdk.agent.addMessage).not.toHaveBeenCalled();
   });
 
-  it("keeps one native composer while persona and voice share its accessory bar", () => {
+  it("keeps one native composer with persistent voice, persona, attachment controls and the SDK disclaimer", () => {
+    const reference = { source_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: "a".repeat(64) };
+    sdk.initialAttachments = [reference];
     const view = render(<KarenCopilotControlledChat conversationId={THREAD}
       personaControls={<button type="button">Persona preference</button>} />);
     const accessories = screen.getByTestId("karen-copilot-composer-accessories");
+    const native = screen.getByTestId("native-copilot-view");
+    expect(native.contains(accessories)).toBe(true);
+    expect(native.contains(screen.getByTestId("native-copilot-disclaimer"))).toBe(true);
+    expect(accessories.contains(screen.getByRole("button", { name: "Remove file reference " + reference.source_id }))).toBe(true);
     expect(accessories.contains(screen.getByRole("button", { name: "Persona preference" }))).toBe(true);
-    expect(accessories.contains(screen.getByTestId("shared-local-dictation"))).toBe(true);
+    const capture = screen.getByTestId("shared-local-dictation");
+    expect(accessories.contains(capture)).toBe(true);
+    expect(accessories.contains(screen.getByTestId("shared-browser-dictation"))).toBe(true);
     expect(screen.getAllByTestId("native-copilot-view")).toHaveLength(1);
     act(() => input().onChange("Keep this draft"));
     view.rerender(<KarenCopilotControlledChat conversationId={THREAD}
       personaControls={<button type="button">Updated preference</button>} />);
+    expect(screen.getByTestId("shared-local-dictation")).toBe(capture);
+    expect(screen.getByText("1 / 12 file references")).toBeTruthy();
     expect(input().value).toBe("Keep this draft");
     expect(sdk.runAgent).not.toHaveBeenCalled();
     expect(sdk.agent.addMessage).not.toHaveBeenCalled();

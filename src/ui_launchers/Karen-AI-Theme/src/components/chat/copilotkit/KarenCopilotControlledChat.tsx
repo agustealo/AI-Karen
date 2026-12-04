@@ -9,7 +9,7 @@
  * Karen's authenticated runtime still owns policy, model selection and
  * persistence; there are no frontend tools or client-owned checkpoints.
  */
-import { CopilotChatView, useCopilotKit } from "@copilotkit/react-core/v2";
+import { CopilotChatInput, CopilotChatView, useCopilotKit } from "@copilotkit/react-core/v2";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { KarenCopilotVoiceDock } from "./KarenCopilotVoiceDock";
@@ -34,7 +34,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 const ComposerCapabilities = createContext<{
   capabilities: ReactNode;
   modelControls: ReactNode;
-}>({ capabilities: null, modelControls: null });
+  accessories: ReactNode;
+}>({ capabilities: null, modelControls: null, accessories: null });
 
 function KarenComposerAddMenu({ disabled = false }: { disabled?: boolean }) {
   const { capabilities, modelControls } = useContext(ComposerCapabilities);
@@ -58,6 +59,21 @@ function KarenComposerAddMenu({ disabled = false }: { disabled?: boolean }) {
       </Popover>}
       {modelControls}
     </div>
+  );
+}
+
+// The pinned SDK renders this slot after its native input pill, inside
+// the same measured input container (including on the welcome screen).
+// Keep recording, preferences and draft references outside temporary menus.
+function KarenComposerAccessorySlot() {
+  const { accessories } = useContext(ComposerCapabilities);
+  return (
+    <>
+      <div className="karen-native-composer-accessory-frame pointer-events-auto mx-auto w-full max-w-3xl px-4">
+        {accessories}
+      </div>
+      <CopilotChatInput.Disclaimer />
+    </>
   );
 }
 
@@ -911,6 +927,56 @@ export function KarenCopilotControlledChat({
     );
   })() : null;
 
+  const composerAccessories = (
+    <div data-testid="karen-copilot-composer-accessories" aria-label="Composer preferences"
+      className="shrink-0 min-w-0 rounded-b-2xl border border-border/60 bg-background">
+      {submissionPhase && !stopRequestPending && !stopStatus && <p role="status"
+        data-testid="karen-copilot-submission-phase" className="px-3 pt-1 text-xs text-muted-foreground">
+        {submissionPhase === "preparing" ? "Preparing message…"
+          : submissionPhase === "reconciling" ? "Checking saved draft…"
+          : agent.isRunning ? "Response stream active…" : "Waiting for response…"}
+      </p>}
+      {draftStatus === "ready" && !draftSynced && <p role="status" className="px-3 pt-1 text-xs text-muted-foreground">
+        Draft changes pending save…
+      </p>}
+      {attachments.length > 0 && (
+        <section aria-label="Draft attachments" className="space-y-2 px-3 pt-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-medium">{attachments.length} / {MAX_DRAFT_ATTACHMENTS} file references</p>
+            <p role="status" className="text-xs text-muted-foreground">
+              {draftStatus === "ready" && draftSynced ? "References saved" : "References not confirmed saved"}
+            </p>
+          </div>
+          <ul className="flex max-h-28 flex-wrap gap-2 overflow-y-auto">
+            {attachments.map((reference) => (
+              <li key={reference.source_id}
+                className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-border px-2">
+                <FileText aria-hidden="true" className="h-4 w-4 shrink-0" />
+                <span title={reference.source_id} className="truncate font-mono text-xs">
+                  File {reference.source_id.slice(0, 8)} · {reference.revision.slice(0, 8)}
+                </span>
+                <button type="button" disabled={attachmentEditsDisabled}
+                  aria-label={`Remove file reference ${reference.source_id}`}
+                  onClick={() => removeAttachment(reference.source_id)}
+                  className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+                  <X aria-hidden="true" className="h-4 w-4" />
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-muted-foreground">
+            {revisionBoundSubmission && attachmentDraftSubmission
+              ? "File references are saved with the draft. Karen checks access and supported content when you send."
+              : "File references are saved with the draft, not sent to a model. Remove them before sending."}
+          </p>
+        </section>
+      )}
+      <KarenCopilotVoiceDock port={draftPort}
+        disabled={draftStatus !== "ready" || agent.isRunning || failedSubmission !== null}
+        personaControls={personaControls} />
+    </div>
+  );
+
   return (
     <div data-testid="karen-copilot-controlled-chat"
       className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -989,7 +1055,7 @@ export function KarenCopilotControlledChat({
       )}
       <div data-testid="karen-copilot-sdk-chat"
         className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <ComposerCapabilities.Provider value={{ modelControls, capabilities: fileExplorerPluginId || onOpenAgents ? (
+        <ComposerCapabilities.Provider value={{ modelControls, accessories: composerAccessories, capabilities: fileExplorerPluginId || onOpenAgents ? (
           <div className="min-w-0 space-y-1">
             {fileExplorerPluginId && <KarenComposerFileExplorer
               key={conversationId + ":" + fileExplorerPluginId}
@@ -1009,61 +1075,11 @@ export function KarenCopilotControlledChat({
               assistantMessage: KarenCopilotAssistantSlot,
               userMessage: KarenCopilotUserSlot,
             }}
-            input={{ value: draft, onChange: onDraftChange, onSubmitMessage, onStop, addMenuButton: KarenComposerAddMenu }}
+            input={{ value: draft, onChange: onDraftChange, onSubmitMessage, onStop, addMenuButton: KarenComposerAddMenu, disclaimer: KarenComposerAccessorySlot, className: "karen-native-composer" }}
           />
         </ComposerCapabilities.Provider>
       </div>
-      <div data-testid="karen-copilot-composer-accessories" aria-label="Composer preferences"
-        className="shrink-0 min-w-0 border-t border-border/60 bg-background/95">
-        {submissionPhase && !stopRequestPending && !stopStatus && <p role="status"
-          data-testid="karen-copilot-submission-phase" className="px-3 pt-1 text-xs text-muted-foreground">
-          {submissionPhase === "preparing" ? "Preparing message…"
-            : submissionPhase === "reconciling" ? "Checking saved draft…"
-            : agent.isRunning ? "Response stream active…" : "Waiting for response…"}
-        </p>}
-        {draftStatus === "ready" && !draftSynced && <p role="status" className="px-3 pt-1 text-xs text-muted-foreground">
-          Draft changes pending save…
-        </p>}
-        {attachments.length > 0 && (
-          <section aria-label="Draft attachments" className="space-y-2 px-3 pt-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs font-medium">{attachments.length} / {MAX_DRAFT_ATTACHMENTS} file references</p>
-              <p role="status" className="text-xs text-muted-foreground">
-                {draftStatus === "ready" && draftSynced ? "References saved" : "References not confirmed saved"}
-              </p>
-            </div>
-            <ul className="flex flex-wrap gap-2">
-              {attachments.map((reference) => (
-                <li key={reference.source_id}
-                  className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-border px-2">
-                  <FileText aria-hidden="true" className="h-4 w-4 shrink-0" />
-                  <span title={reference.source_id} className="truncate font-mono text-xs">
-                    File {reference.source_id.slice(0, 8)} · {reference.revision.slice(0, 8)}
-                  </span>
-                  <button type="button" disabled={attachmentEditsDisabled}
-                    aria-label={`Remove file reference ${reference.source_id}`}
-                    onClick={() => removeAttachment(reference.source_id)}
-                    className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
-                    <X aria-hidden="true" className="h-4 w-4" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-            <p className="text-xs text-muted-foreground">
-              {revisionBoundSubmission && attachmentDraftSubmission
-                ? "File references are saved with the draft. Karen checks access and supported content when you send."
-                : "File references are saved with the draft, not sent to a model. Remove them before sending."}
-            </p>
-          </section>
-        )}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1">
-          <div className="w-full sm:w-auto sm:min-w-0 sm:flex-1">
-            <KarenCopilotVoiceDock port={draftPort}
-              disabled={draftStatus !== "ready" || agent.isRunning || failedSubmission !== null}
-              personaControls={personaControls} />
-          </div>
-        </div>
-      </div>
+
     </div>
   );
 }

@@ -50,18 +50,20 @@ vi.mock("@/components/chat/SessionProvider", () => ({
 
 vi.mock("@/components/chat/KarenComposerRuntimeCatalog", () => ({
   KarenComposerRuntimeCatalog: ({
-    onSelectionChange, onOpenProviders,
+    onSelectionChange, onOpenProviders, disabled = false,
   }: {
     onSelectionChange: (selection: { provider: string; model: string } | null) => void;
     onOpenProviders?: () => void;
+    disabled?: boolean;
   }) => (
-    <>
+    <fieldset disabled={disabled}>
       <button type="button" onClick={() => {
         state.onModelChange = onSelectionChange;
         onSelectionChange({ provider: "local", model: "selected-model" });
       }}>Choose available model</button>
       {onOpenProviders && <button type="button" onClick={onOpenProviders}>Configure providers</button>}
-    </>
+      {disabled && <p role="status">Model changes are unavailable while Karen is processing this message.</p>}
+    </fieldset>
   ),
 }));
 
@@ -494,11 +496,13 @@ describe("CopilotKit consumer session adapter", () => {
     if (!busy || !change) throw new Error("Missing canonical callbacks");
     act(() => busy(true));
     expect(screen.getByText(/Model changes are unavailable while Karen is processing this message/).textContent).toContain("Model changes are unavailable");
+    expect(screen.getByRole("button", { name: "Choose available model" }).closest("fieldset")?.disabled).toBe(true);
     act(() => change(null));
     expect(state.modelProps.at(-1)).toEqual({
       preferredProvider: "local", preferredModel: "selected-model", workspaceRunId: null,
     });
     act(() => busy(false));
+    expect(screen.getByRole("button", { name: "Choose available model" }).closest("fieldset")?.disabled).toBe(false);
     act(() => change(null));
     expect(state.modelProps.at(-1)).toEqual({
       preferredProvider: null, preferredModel: null, workspaceRunId: null,

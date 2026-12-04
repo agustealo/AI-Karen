@@ -44,7 +44,9 @@ describe("canonical CopilotKit chat ownership", () => {
 
   it("preserves unsent text and keeps destructive draft recovery secondary", () => {
     expect(controller).toContain('aria-label="Draft recovery"');
-    expect(controller).toContain('input={{ value: draft, onChange: onDraftChange, onSubmitMessage, onStop, addMenuButton: KarenComposerAddMenu }}');
+    expect(controller).toContain('input={{ value: draft, onChange: onDraftChange, onSubmitMessage, onStop, addMenuButton: KarenComposerAddMenu, disclaimer: KarenComposerAccessorySlot, className: "karen-native-composer" }}');
+    expect(controller).toContain("<CopilotChatInput.Disclaimer />");
+    expect(controller).toContain("accessories: composerAccessories");
     expect(controller).not.toContain('toolsMenu:');
     expect(controller).toContain('{recoveryPanel}');
     expect(controller).not.toContain('karen-unsynced-draft');
