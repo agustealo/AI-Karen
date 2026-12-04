@@ -113,11 +113,83 @@ rules revoked
 probe deny "$a"
 probe deny "$b"
 record new_connections_revoked
-# Positive/negative canary control after enforcement: remove egress only after
-# all transient workload probes have exited. Baseline restoration is not a
-# production lifecycle or restart-safety guarantee.
+# Independent trusted fixture owner: same namespace, separate from egress
+# process lifetime. Never grant this capability to workload probes.
+fence_nft() {
+  timeout 15s docker run --rm -i --network "container:$anchor" --cap-drop ALL \
+    --cap-add NET_ADMIN --security-opt no-new-privileges --entrypoint /usr/sbin/nft "$image" "$@"
+}
+fence_install() {
+  fence_nft -f - <<'NFT'
+add table inet karen_lab_fence
+add chain inet karen_lab_fence output { type filter hook output priority -10; policy drop; }
+add rule inet karen_lab_fence output oifname "lo" accept
+NFT
+}
+fence_read() {
+  fence_nft -j list table inet karen_lab_fence > "$evidence/fence-$1.json"
+  python - "$evidence/fence-$1.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    objects = json.load(f)["nftables"]
+assert any(c.get("family") == "inet" and c.get("table") == "karen_lab_fence"
+           and c.get("name") == "output" and c.get("hook") == "output"
+           and c.get("policy") == "drop"
+           for x in objects if (c := x.get("chain"))), "missing independent fence"
+PY
+}
+# Demonstrate that the independent fence overrides an otherwise allowed path.
+api "$token" POST 200 '"status":"ok"' "$allow"
+probe allow "$a"
+fence_install
+fence_read installed
+probe deny "$a"
+probe deny "$b"
+record independent_fence_overrides_allow
+# Graceful stop removes upstream enforcement. The independent fence must remain.
+docker stop -t 15 "$egress" >/dev/null
+test "$(docker inspect -f '{{.State.Running}}' "$egress")" = false
+fence_read graceful_stop
+probe deny "$a"
+probe deny "$b"
+record graceful_stop_fenced
+# Restart under the fence. Release only after authenticated readiness, kernel
+# readback and explicit restrictive policy replacement have succeeded.
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$deny"
+rules restarted
+fence_read restarted
+probe deny "$a"
+probe deny "$b"
+fence_nft delete table inet karen_lab_fence
+probe deny "$a"
+probe deny "$b"
+record restart_restrictive_release
+# Repeat for abrupt process death; do not assume upstream cleanup ran.
+api "$token" POST 200 '"status":"ok"' "$allow"
+probe allow "$a"
+fence_install
+fence_read abrupt_pre
+docker kill "$egress" >/dev/null
+test "$(docker inspect -f '{{.State.Running}}' "$egress")" = false
+fence_read abrupt_stop
+probe deny "$a"
+probe deny "$b"
+record abrupt_stop_fenced
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$deny"
+rules abrupt_restarted
+fence_read abrupt_restarted
+fence_nft delete table inet karen_lab_fence
+probe deny "$a"
+probe deny "$b"
+record abrupt_restart_restrictive_release
+# Trusted liveness control after all transient workload probes have exited.
 docker stop -t 15 "$egress" >/dev/null
 retry probe allow "$a"
 retry probe allow "$b"
 record endpoint_liveness_after_enforcement
 record ipv4_lab_complete
+record lifecycle_lab_complete
