@@ -1,0 +1,3 @@
+# Test-only model-free Office candidate; not a production dependency profile.
+-r requirements.txt
+docling-slim[format-office]==2.152.0
