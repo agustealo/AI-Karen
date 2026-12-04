@@ -960,7 +960,9 @@ def _reviewed_candidate_sha256(candidate: str) -> str:
     return hashlib.sha256(candidate.encode("utf-8")).hexdigest()
 
 
-def _reviewed_row_gold(case: ComparisonCase, row: dict) -> ComparisonGold | None:
+def _reviewed_row_gold(
+    case: ComparisonCase, row: dict, *, conditioned: bool = False,
+) -> ComparisonGold | None:
     """Bind a sanitized observation to one exact inventory entry, not just a label."""
     digest = row.get("reviewed_candidate_sha256")
     if (
@@ -968,6 +970,12 @@ def _reviewed_row_gold(case: ComparisonCase, row: dict) -> ComparisonGold | None
         or type(digest) is not str
         or type(row.get("gold_label")) is not str
         or type(row.get("expected_abstention")) is not bool
+    ):
+        return None
+    if conditioned and (
+        len(case.gold) != 1
+        or digest != _reviewed_candidate_sha256(case.gold[0].candidate)
+        or row.get("target_candidate_sha256") != digest
     ):
         return None
     matches = [
@@ -1091,13 +1099,28 @@ def score_formalization_comparison(case, binding, observation) -> dict[str, Any]
     return report
 
 
-def comparison_coverage(rows, *, experimental_arm: str = "formalization") -> dict[str, Any]:
+def comparison_coverage(
+    rows, *, experimental_arm: str = "formalization", conditioned: bool = False,
+) -> dict[str, Any]:
     """Report all denominators, including unmatched and unavailable arms."""
     from collections import Counter
 
+    inventory = _reviewed_elicitation_cases() if conditioned else FORMALIZATION_COMPARISON_CASES
+    cases = {case.case_id: case for case in inventory}
     report = {}
     for arm in ("ordinary", experimental_arm):
         selected = [row for row in rows if row["arm"] == arm]
+        if conditioned:
+            # Reject scored flags that cannot be bound to the selected target.
+            # Transport/generation observations remain intact.
+            selected = [
+                row if type(row.get("case_id")) is str and row["case_id"] in cases
+                and _reviewed_row_gold(cases[row["case_id"]], row, conditioned=True) is not None
+                else dict(row, gold_matched=False, deduction_matches=None,
+                          reviewed_interpretation_match=None, qualified_deduction_match=None,
+                          abstention_matches=None, false_support=None, false_refutation=None)
+                for row in selected
+            ]
         report[arm] = {
             "planned": len(selected),
             "attempted": sum(row["status"] != "not_attempted" for row in selected),
@@ -1122,7 +1145,6 @@ def comparison_coverage(rows, *, experimental_arm: str = "formalization") -> dic
             # The ordinary deduction is effective (possibly reconciled);
             # the compact deduction is a raw observation. Preserve that
             # distinction even when no identical candidate pair is available.
-            cases = {case.case_id: case for case in FORMALIZATION_COMPARISON_CASES}
             counts = Counter(row.get("case_id") for row in selected
                              if type(row.get("case_id")) is str)
             labels = {"supported", "contradicted", "insufficient_evidence"}
@@ -1141,7 +1163,7 @@ def comparison_coverage(rows, *, experimental_arm: str = "formalization") -> dic
                     and row.get("meter_exhausted") is False
                     and type(gold) is str and gold in labels
                     and type(label) is str and label in labels
-                    and _reviewed_row_gold(cases[case_id], row) is not None
+                    and _reviewed_row_gold(cases[case_id], row, conditioned=conditioned) is not None
                 ):
                     continue
                 scored.append((label, gold))
@@ -1162,7 +1184,9 @@ def comparison_coverage(rows, *, experimental_arm: str = "formalization") -> dic
     return report
 
 
-def comparison_paired_coverage(rows, *, experimental_arm: str = "formalization") -> dict[str, Any]:
+def comparison_paired_coverage(
+    rows, *, experimental_arm: str = "formalization", conditioned: bool = False,
+) -> dict[str, Any]:
     """Compare only independently generated, identical, reviewed candidates.
 
     This consumes internal sanitized diagnostic rows after runtime transport
@@ -1172,8 +1196,9 @@ def comparison_paired_coverage(rows, *, experimental_arm: str = "formalization")
     """
     from collections import Counter
 
+    inventory = _reviewed_elicitation_cases() if conditioned else FORMALIZATION_COMPARISON_CASES
     groups: dict[str, list[dict[str, Any]]] = {
-        case.case_id: [] for case in FORMALIZATION_COMPARISON_CASES
+        case.case_id: [] for case in inventory
     }
     unexpected_rows = 0
     for row in rows:
@@ -1183,7 +1208,7 @@ def comparison_paired_coverage(rows, *, experimental_arm: str = "formalization")
         groups[row["case_id"]].append(row)
 
     outcomes: Counter[str] = Counter()
-    cases = {case.case_id: case for case in FORMALIZATION_COMPARISON_CASES}
+    cases = {case.case_id: case for case in inventory}
     for case_id, group in groups.items():
         if len(group) != 2 or any(type(row.get("arm")) is not str for row in group):
             outcomes["missing_or_duplicate_arm"] += 1
@@ -1207,7 +1232,7 @@ def comparison_paired_coverage(rows, *, experimental_arm: str = "formalization")
             outcomes["different_candidates"] += 1
             continue
         if (
-            any(_reviewed_row_gold(cases[case_id], row) is None for row in group)
+            any(_reviewed_row_gold(cases[case_id], row, conditioned=conditioned) is None for row in group)
             or ordinary["reviewed_candidate_sha256"] != formal["reviewed_candidate_sha256"]
         ):
             outcomes["unreviewed_pair"] += 1
@@ -1610,8 +1635,8 @@ async def _run_assessment_comparison(
         "stop_reason": stop_reason,
         "exact_candidate_pairs": sum(row["exact_candidate_pair"] for row in rows) // 2,
         "gold_matched_arms": sum(row["gold_matched"] for row in rows),
-        "coverage": comparison_coverage(rows, experimental_arm=experimental_arm),
-        "paired_coverage": comparison_paired_coverage(rows, experimental_arm=experimental_arm),
+        "coverage": comparison_coverage(rows, experimental_arm=experimental_arm, conditioned=conditioned),
+        "paired_coverage": comparison_paired_coverage(rows, experimental_arm=experimental_arm, conditioned=conditioned),
         "charged_model_calls": sum(row["charged_model_calls"] for row in rows),
         "manifest_sha256": suite_manifest,
         "executed_model_revision_proven": False, "semantic_equivalence_proven": False,

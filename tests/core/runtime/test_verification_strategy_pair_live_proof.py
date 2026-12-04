@@ -1392,3 +1392,41 @@ async def test_reviewed_elicitation_does_not_grant_diagnostic_authority(monkeypa
     monkeypatch.delenv("KAREN_CI_COMPACT_COMPARISON", raising=False)
     with pytest.raises(LiveStrategyProofError, match="isolated_ci_approval_or_identity_missing"):
         await proof.run_compact_comparison(user_id="u", tenant_id="t", model="local")
+
+
+@pytest.mark.parametrize("mutation", ["none", "wrong_target", "missing_target", "other_reviewed"])
+def test_conditioned_report_credit_requires_selected_target(mutation):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    case = proof._reviewed_elicitation_cases()[0]
+    gold = case.gold[0]
+    digest = proof._reviewed_candidate_sha256(gold.candidate)
+    base = dict(case_id=case.case_id, status="observed", verified_generation=True,
+                verified_assessment=True, gold_matched=True,
+                gold_label=gold.expected_label, expected_abstention=False,
+                reviewed_candidate_sha256=digest, target_candidate_sha256=digest,
+                charged_model_calls=2, meter_exhausted=False,
+                exact_candidate_pair=True, deduction_matches=True,
+                reviewed_interpretation_match=None, qualified_deduction_match=None,
+                abstention_matches=None, false_support=False, false_refutation=False)
+    ordinary = dict(base, arm="ordinary", ordinary_label=gold.expected_label,
+                    raw_provider_label=gold.expected_label)
+    compact = dict(base, arm="compact", compact_label=gold.expected_label)
+    if mutation == "wrong_target":
+        compact["target_candidate_sha256"] = "0" * 64
+    elif mutation == "missing_target":
+        del compact["target_candidate_sha256"]
+    elif mutation == "other_reviewed":
+        other = proof.FORMALIZATION_COMPARISON_CASES[0].gold[0]
+        other_digest = proof._reviewed_candidate_sha256(other.candidate)
+        compact.update(gold_label=other.expected_label, compact_label=other.expected_label,
+                       reviewed_candidate_sha256=other_digest, target_candidate_sha256=other_digest)
+    rows = [ordinary, compact]
+    valid = mutation == "none"
+    paired = proof.comparison_paired_coverage(rows, experimental_arm="compact", conditioned=True)
+    coverage = proof.comparison_coverage(rows, experimental_arm="compact", conditioned=True)
+    assert paired["comparable_deduction_pairs"] == int(valid)
+    assert coverage["compact"]["verified_assessment"] == 1
+    assert coverage["compact"]["gold_matched_assessment"] == int(valid)
+    assert coverage["compact"]["raw_provider"]["scored"] == int(valid)
+    assert coverage["compact"]["raw_provider"]["correct"] == int(valid)
