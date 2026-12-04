@@ -413,6 +413,45 @@ elif name != "curl":
                 self.assertEqual(sum(c[:3] == ["docker", "rm", "-f"] for c in calls), len(creates))
                 self.assertEqual(calls[-1][:3], ["docker", "volume", "rm"])
 
+    def test_native_request_footprint_separates_output_control_from_governed_shape(self):
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from ai_karen_engine.services.response.response_contracts import CompactPremiseAssessmentInput
+        from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+        binding = probe._structured_latency_binding()
+        compact = CompactPremiseAssessmentInput(binding)
+        canonical = probe._structured_latency_request()
+        native = probe._compact_latency_request()
+        governed = (ResponsePromptBuilder.build_compact_premise_assessment_messages(compact),
+                    compact.to_response_schema())
+        report = probe._structured_request_footprint()
+        self.assertEqual(report["scope"], "static_source_built_fixture_not_transport_or_token_measurement")
+        self.assertIs(report["native_user_payload_identical"], True)
+        self.assertIs(report["compact_schema_identical"], True)
+        self.assertIs(report["governed_execution_proven"], False)
+        for key, (messages, schema) in (
+            ("canonical", canonical), ("native_output_envelope_control", native),
+            ("governed_compact_shape", governed),
+        ):
+            with self.subTest(shape=key):
+                self.assertEqual(report[key], {
+                    "system_content_utf8_bytes": len(messages[0]["content"].encode("utf-8")),
+                    "user_content_utf8_bytes": len(messages[1]["content"].encode("utf-8")),
+                    "messages_minified_utf8_bytes": len(json.dumps(
+                        messages, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+                    "schema_minified_utf8_bytes": len(json.dumps(
+                        schema, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+                })
+        self.assertEqual(report["canonical"]["user_content_utf8_bytes"],
+                         report["native_output_envelope_control"]["user_content_utf8_bytes"])
+        self.assertLess(report["governed_compact_shape"]["user_content_utf8_bytes"],
+                        report["canonical"]["user_content_utf8_bytes"])
+        self.assertEqual(report["governed_compact_shape"]["schema_minified_utf8_bytes"],
+                         report["native_output_envelope_control"]["schema_minified_utf8_bytes"])
+        serialized = json.dumps(report)
+        for private_value in (binding.input_sha256, binding.candidate, binding.premises[0]):
+            self.assertNotIn(private_value, serialized)
+
     def test_native_structured_cost_checks_both_arms_without_output_leak(self):
         import asyncio
         import httpx

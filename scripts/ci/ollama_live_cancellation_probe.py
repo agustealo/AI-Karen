@@ -375,6 +375,45 @@ def _inspect_compact_latency_projection(raw: str) -> tuple[bool, bool]:
         return False, False
 
 
+def _structured_request_footprint() -> dict:
+    """Compare source-built synthetic requests, not actual transport or tokens.
+
+    The native output-envelope control deliberately retains the canonical
+    user payload. The governed compact builder also removes input digests.
+    Keep those two experiments distinct; never expose content or claim that
+    the governed request was executed by this native diagnostic.
+    """
+    from ai_karen_engine.services.response.response_contracts import CompactPremiseAssessmentInput
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+    canonical_messages, canonical_schema = _structured_latency_request()
+    native_messages, native_schema = _compact_latency_request()
+    binding = CompactPremiseAssessmentInput(_structured_latency_binding())
+    compact_messages = ResponsePromptBuilder.build_compact_premise_assessment_messages(binding)
+    compact_schema = binding.to_response_schema()
+
+    def size(value) -> int:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    def measure(messages, schema) -> dict:
+        return {
+            "system_content_utf8_bytes": len(messages[0]["content"].encode("utf-8")),
+            "user_content_utf8_bytes": len(messages[1]["content"].encode("utf-8")),
+            "messages_minified_utf8_bytes": size(messages),
+            "schema_minified_utf8_bytes": size(schema),
+        }
+
+    return {
+        "scope": "static_source_built_fixture_not_transport_or_token_measurement",
+        "canonical": measure(canonical_messages, canonical_schema),
+        "native_output_envelope_control": measure(native_messages, native_schema),
+        "governed_compact_shape": measure(compact_messages, compact_schema),
+        "native_user_payload_identical": native_messages[1] == canonical_messages[1],
+        "compact_schema_identical": compact_schema == native_schema,
+        "governed_execution_proven": False,
+    }
+
+
 def _structured_latency_footprint(schema: dict) -> dict:
     """Static size of the single-premise fixture, not a new wire contract.
 
@@ -681,6 +720,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         "schema_requested": schema_requested,
                         "schema_conformance_proven": False,
                         "wire_footprint": _structured_latency_footprint(canonical_schema),
+                        "request_footprint": _structured_request_footprint(),
                         "response_contract_scope": (
                             "synthetic_compact_projection_not_admissible" if compact else "canonical_v1"
                         ),
