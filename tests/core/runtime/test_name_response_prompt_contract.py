@@ -81,7 +81,7 @@ def test_consolidated_contract_retains_identity_and_continuation_scope():
     prompt = _EVIDENCE_FIRST_INSTRUCTION.lower()
     for requirement in (
         "user messages describe the user, not you",
-        "origin alone establishes neither birthplace, residence nor location",
+        "origin does not establish birthplace, residence, or current location",
         "jamaican identity proves neither birthplace nor gps",
         "do not deny cross-session saves without evidence",
         "constraints unless changed",
