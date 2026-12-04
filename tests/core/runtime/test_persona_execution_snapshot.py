@@ -300,8 +300,14 @@ async def test_canonical_history_replaces_untrusted_transport_prior_turns():
     )))
     runtime = ChatRuntime.__new__(ChatRuntime)
     runtime._conversation_gateway = gateway
-    runtime._resolve_typed_pending_clarification = lambda req: True
+    def resolve_pending(req, *, canonical_history_verified: bool = False) -> bool:
+        assert req is request
+        assert canonical_history_verified is False
+        return True
+
+    runtime._resolve_typed_pending_clarification = resolve_pending
     await runtime._prepare_conversation_continuation(request)
+    assert request.standalone_task_confirmation is None
     assert [message["content"] for message in request.messages] == [
         "Authorized Troy context", "Design this brand",
     ]

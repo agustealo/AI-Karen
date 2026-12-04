@@ -986,6 +986,24 @@ class ChatRuntime:
                     extra={"error_code": "SEARCH_RETRIEVAL_UNSUPPORTED"},
                 ),
             )
+        if decision.intent in {"automation.task.save", "automation.task.propose"} and (
+            set(decision.required_capabilities) != {decision.intent}
+            or decision.requires_human_gate
+        ):
+            self._emitter.emit(
+                RuntimeEventType.REQUEST_FAILED, status="denied",
+                intent=decision.intent,
+                metadata={"error_code": "STANDALONE_TASK_SAVE_DENIED"},
+            )
+            return ChatExecutionResult(
+                answer="The task save was not authorized. No save was attempted.",
+                status=ChatExecutionStatus.ERROR,
+                metadata=ChatRuntimeMetadata(
+                    correlation_id=ctx.correlation_id, degraded_mode=True,
+                    degradation_reason="standalone_task_save_denied",
+                    extra={"error_code": "STANDALONE_TASK_SAVE_DENIED"},
+                ),
+            )
         await self._record_user_behavior_observation(request, decision)
         self._emitter.emit(
             RuntimeEventType.CORTEX_DECISION,
@@ -1836,6 +1854,27 @@ class ChatRuntime:
                 ),
                 sequence, request_id, response_id, conversation_id,
             )
+            return
+        if decision.intent in {"automation.task.save", "automation.task.propose"} and (
+            set(decision.required_capabilities) != {decision.intent}
+            or decision.requires_human_gate
+        ):
+            denial = {"status": "error", "error_code": "STANDALONE_TASK_SAVE_DENIED",
+                      "response_source": "unavailable", "degraded_mode": True}
+            self._emitter.emit(
+                RuntimeEventType.REQUEST_FAILED, status="denied",
+                intent=decision.intent, metadata={"error_code": denial["error_code"]},
+            )
+            for event_type, body in (
+                (ChatStreamEventType.ERROR, "The task save was not authorized. No save was attempted."),
+                (ChatStreamEventType.COMPLETE, ""),
+            ):
+                yield self._enrich_chunk(
+                    ChatStreamChunk(type=event_type, content=body,
+                                    correlation_id=ctx.correlation_id, metadata=denial),
+                    sequence, request_id, response_id, conversation_id,
+                )
+                sequence += 1
             return
         await self._record_user_behavior_observation(request, decision)
         plan = self._build_authorized_plan(request, decision)
@@ -3540,8 +3579,14 @@ class ChatRuntime:
         )
         from ai_karen_engine.core.cortex.routing_intents import (
             parse_attached_document_command, parse_owner_generated_text_request,
+            is_standalone_task_proposal_request,
         )
 
+        if (
+            getattr(request, "standalone_task_confirmation", None) is not None
+            or is_standalone_task_proposal_request(self._extract_user_message(request.messages))
+        ):
+            return False
         user_text = self._extract_user_message(request.messages)
         return (
             parse_owner_generated_text_request(user_text) is None
@@ -3916,6 +3961,8 @@ class ChatRuntime:
         they are reloaded from the tenant/user-owned canonical repository.
         """
         request.research_continuation_question = None
+        request.standalone_task_confirmation = None
+        canonical_history_verified = False
         # Scrub before any early exit, including an unavailable persona.
         self._discard_untrusted_clarification_metadata(request)
         if not request.messages:
@@ -3974,6 +4021,23 @@ class ChatRuntime:
                 ]
                 if prior:
                     request.messages = [*prior, current]
+                    # Only the standalone mutation confirmation requires
+                    # an exact completed-run attestation. Owned rows alone
+                    # can include imported/caller-authored assistant messages.
+                    pending = (prior[-1].get("metadata") or {}).get("pending_clarification")
+                    if (
+                        len(prior) >= 2 and isinstance(pending, dict)
+                        and pending.get("slot") == "standalone_task.confirm"
+                    ):
+                        from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
+                            verify_owned_standalone_proposal_turn,
+                        )
+
+                        canonical_history_verified = await verify_owned_standalone_proposal_turn(
+                            request.context, gateway=gateway,
+                            user_turn=prior[-2], assistant_turn=prior[-1],
+                            persona_scope_id=persona_scope_id,
+                        )
                     request.metadata["conversation_history_source"] = "canonical_repository"
                     request.metadata["conversation_history_materialized"] = True
                     request.metadata["conversation_history_status"] = "materialized"
@@ -4007,7 +4071,9 @@ class ChatRuntime:
             request.metadata["history_message_count"] = 0
         if request.research_continuation_question is not None:
             return
-        if not self._resolve_typed_pending_clarification(request):
+        if not self._resolve_typed_pending_clarification(
+            request, canonical_history_verified=canonical_history_verified,
+        ):
             self._resolve_pending_weather_followup(request)
 
     @staticmethod
@@ -4025,6 +4091,8 @@ class ChatRuntime:
             "clarification_inputs",
             "clarification_from_task_purpose",
             "clarification_confirmed_proposal_id",
+            "standalone_task_confirmation",
+            "clarification_standalone_binding",
             "weather_followup_location",
             "weather_followup_resolved",
         ):
@@ -4143,6 +4211,47 @@ class ChatRuntime:
         payload = getattr(result, "payload", None)
         if not isinstance(payload, dict):
             return None
+
+        # Standalone save proposals have a separate slot and never inherit
+        # recurring schedule authority. No current result producer emits this
+        # source until the governed proposal admission path is implemented.
+        if getattr(result, "source", None) == "standalone_task_proposal":
+            from datetime import datetime, timezone
+            from ai_karen_engine.core.runtime.automation_receipt_contract import (
+                validate_standalone_task_proposal_binding,
+            )
+
+            if (
+                getattr(result, "handled", None) is not True
+                or getattr(result, "success", None) is not True
+                or payload.get("status") != "awaiting_confirmation"
+                or payload.get("missing_requirement") != "standalone_task.confirm"
+                or not request.messages
+                or request.messages[-1].get("role") != "user"
+            ):
+                return None
+            original = request.messages[-1].get("content")
+            try:
+                principal = request.context.require_authenticated_user()
+                conversation = request.context.require_conversation_id()
+            except (PermissionError, ValueError):
+                return None
+            binding = validate_standalone_task_proposal_binding(
+                payload.get("proposal_binding"),
+                owner_user_id=str(principal.user_id),
+                owner_tenant_id=str(principal.tenant_id),
+                owner_conversation_id=conversation,
+                original_request=original,
+                now=datetime.now(timezone.utc),
+            )
+            if binding is None:
+                return None
+            return {
+                "status": "awaiting_user",
+                "slot": "standalone_task.confirm",
+                "original_request": original.strip(),
+                "proposal_binding": binding,
+            }
 
         # Governed recurring-task proposal staged after objective capture.
         # Bound by SHA-256 digest to actor, tenant, conversation and expiry;
@@ -4343,7 +4452,9 @@ class ChatRuntime:
         return pending
 
     @staticmethod
-    def _resolve_typed_pending_clarification(request: ChatExecutionRequest) -> bool:
+    def _resolve_typed_pending_clarification(
+        request: ChatExecutionRequest, *, canonical_history_verified: bool = False,
+    ) -> bool:
         """Resume any explicitly registered pending slot, never guess one.
 
         The assistant turn's metadata is part of the scoped canonical transcript.
@@ -4386,6 +4497,47 @@ class ChatRuntime:
             for item in messages[:-2]
         ):
             return False
+        if slot == "standalone_task.confirm":
+            from datetime import datetime, timezone
+            from ai_karen_engine.core.runtime.automation_receipt_contract import (
+                is_standalone_task_affirmation, validate_standalone_task_proposal_binding,
+            )
+
+            # The local completed-run attestation witness is supplied by
+            # ChatRuntime, never by metadata. Only the immediately preceding
+            # attested original user/assistant pair may establish evidence.
+            if (
+                canonical_history_verified is not True
+                or set(pending) != {
+                    "status", "slot", "original_request", "proposal_binding",
+                }
+                or request.attachment_references
+                or messages[-3].get("role") != "user"
+                or not isinstance(messages[-3].get("content"), str)
+                or messages[-3]["content"].strip() != original
+            ):
+                return False
+            if not is_standalone_task_affirmation(answer):
+                return False
+            try:
+                principal = request.context.require_authenticated_user()
+                conversation = request.context.require_conversation_id()
+            except (PermissionError, ValueError):
+                return False
+            binding = validate_standalone_task_proposal_binding(
+                pending.get("proposal_binding"),
+                owner_user_id=str(principal.user_id),
+                owner_tenant_id=str(principal.tenant_id),
+                owner_conversation_id=conversation,
+                original_request=messages[-3]["content"],
+                now=datetime.now(timezone.utc),
+            )
+            if binding is None:
+                return False
+            # This is evidence for later CORTEX/RuntimePolicy admission only.
+            # Do not manufacture an effective recurring command or grant.
+            request.standalone_task_confirmation = binding
+            return True
         if slot == "action_proposal.automation.create":
             from datetime import datetime, timezone
             from ai_karen_engine.core.cortex.routing_intents import (
@@ -4947,14 +5099,17 @@ class ChatRuntime:
             allowed_tools=allowed_tools,
             allowed_plugins=allowed_plugins,
             allowed_agents=allowed_agents,
-            resource_scope={
+            resource_scope=(
+                {"standalone_task_proposal_digest": policy_constraints["standalone_task_proposal_digest"]}
+                if policy_constraints.get("standalone_task_proposal_digest") is not None else {
                 "attachment_references": [
                     dict(item) for item in
                     (policy_constraints.get("attachment_references") or [])
                 ],
                 **({"document_operation_digest": policy_constraints["document_operation_digest"]}
                    if policy_constraints.get("document_operation_digest") is not None else {}),
-            } if policy_constraints.get("attachment_references") else {},
+            } if policy_constraints.get("attachment_references") else {}
+            ),
             budget=budget,
             memory_scope=decision.memory_scope,
             reasoning_modes=list(decision.reasoning_modes),

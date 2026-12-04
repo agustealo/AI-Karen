@@ -42,6 +42,10 @@ import {
   KarenAutomationReceiptCard,
   parseAutomationProposal,
   parseAutomationReceipt,
+  parseStandaloneTaskProposal,
+  parseStandaloneTaskSaveReceipt,
+  KarenStandaloneTaskProposalCard,
+  KarenStandaloneTaskSaveReceiptCard,
 } from "@/components/chat/KarenAutomationCards";
 
 type VerifiedPart =
@@ -53,6 +57,8 @@ type VerifiedPart =
   | { type: "plugin_management"; value: Record<string, unknown> }
   | { type: "automation_proposal"; value: Record<string, unknown> }
   | { type: "automation_receipt"; value: Record<string, unknown> }
+  | { type: "standalone_task_proposal"; value: Record<string, unknown> }
+  | { type: "standalone_task_save_receipt"; value: Record<string, unknown> }
   | { type: "agent_step"; value: AgentStepEvent; sequence: number };
 export type VerifiedHistoryParts = ReadonlyMap<string, readonly VerifiedPart[]>;
 
@@ -195,7 +201,7 @@ export function parseKarenVerifiedHistory(
   const attachedUsers = new Set<string>();
   const counters = new Map<string, {
     presentation: number; receipt: number; integrity: number; pluginManagement: number;
-    automationProposal: number; automationReceipt: number; citations: number;
+    automationProposal: number; automationReceipt: number; standaloneTask: number; citations: number;
     attachments: number; steps: number; lastStepSequence: number; stepRunId: string | null;
     presentationIds: Set<string>;
   }>();
@@ -210,7 +216,7 @@ export function parseKarenVerifiedHistory(
     const id = candidate.messageId;
     const seen = counters.get(id) || {
       presentation: 0, receipt: 0, integrity: 0, pluginManagement: 0,
-      automationProposal: 0, automationReceipt: 0, citations: 0,
+      automationProposal: 0, automationReceipt: 0, standaloneTask: 0, citations: 0,
       attachments: 0, steps: 0, lastStepSequence: 0, stepRunId: null,
       presentationIds: new Set<string>(),
     };
@@ -271,6 +277,16 @@ export function parseKarenVerifiedHistory(
         throw new Error("Unsupported verified automation receipt");
       }
       part = { type: "automation_receipt", value: candidate.value };
+    } else if (name === "karen.standalone_task_proposal.v1") {
+      if (!parseStandaloneTaskProposal(candidate.value) || ++seen.standaloneTask > 1) {
+        throw new Error("Unsupported verified standalone task proposal");
+      }
+      part = { type: "standalone_task_proposal", value: candidate.value };
+    } else if (name === "karen.standalone_task_save_receipt.v1") {
+      if (!parseStandaloneTaskSaveReceipt(candidate.value) || ++seen.standaloneTask > 1) {
+        throw new Error("Unsupported verified standalone task save receipt");
+      }
+      part = { type: "standalone_task_save_receipt", value: candidate.value };
     } else if (name === "karen.agent_step.v1") {
       const observed = parseSavedAgentStep(candidate.value);
       if (!observed || ++seen.steps > 100 ||
@@ -614,7 +630,9 @@ function KarenCopilotResponseContent(props: ComponentProps<typeof CopilotChatToo
       part.type === "attachment_history" ||
       part.type === "plugin_management" ||
       part.type === "automation_proposal" ||
-      part.type === "automation_receipt"),
+      part.type === "automation_receipt" ||
+      part.type === "standalone_task_proposal" ||
+      part.type === "standalone_task_save_receipt"),
     ...indexed.filter(({ part }) => part.type === "citations"),
     ...indexed.filter(({ part }) => part.type === "integrity"),
   ];
@@ -637,6 +655,10 @@ function KarenCopilotResponseContent(props: ComponentProps<typeof CopilotChatToo
             <KarenPluginManagementPreflight data={part.value} />}
           {part.type === "automation_proposal" &&
             <KarenAutomationProposalCard data={part.value} />}
+          {part.type === "standalone_task_proposal" &&
+            <KarenStandaloneTaskProposalCard data={part.value} />}
+          {part.type === "standalone_task_save_receipt" &&
+            <KarenStandaloneTaskSaveReceiptCard data={part.value} />}
           {part.type === "automation_receipt" &&
             <KarenAutomationReceiptCard
               data={part.value}

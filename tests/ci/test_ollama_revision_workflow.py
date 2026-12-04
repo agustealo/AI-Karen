@@ -16,6 +16,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/ollama-settings-live-e2e.yml"
+SMOKE = ROOT / "scripts/ci/production-first-boot-smoke.sh"
 MODEL = "fixture:latest"
 CONTAINER = "a" * 64
 IMAGE = "sha256:" + "b" * 64
@@ -37,6 +38,36 @@ def workflow_shell():
 
 
 class OllamaRevisionWorkflowTests(unittest.TestCase):
+    def test_smoke_transport_diagnostics_emit_only_allowlisted_fields(self):
+        # Exercise the exact extraction pipeline used on ordinary chat failure.
+        lines = [
+            line.strip() for line in SMOKE.read_text(encoding="utf-8").splitlines()
+            if "grep -oE 'provider_json_transport_interrupted" in line
+        ]
+        self.assertEqual(len(lines), 1)
+        prefix = 'docker logs "${API_CONTAINER}" 2>&1 | '
+        self.assertTrue(lines[0].startswith(prefix))
+        pipeline = lines[0][len(prefix):]
+        events = [
+            "provider_json_transport_interrupted outcome=cancelled "
+            f"phase=awaiting_response_headers elapsed_ms={i}.00 wire_elapsed_ms={i}.00"
+            for i in range(1, 5)
+        ]
+        payload = "\n".join([
+            "private unrelated message",
+            *("private-prefix " + event + " private-suffix" for event in events),
+            "provider_json_transport_interrupted outcome=cancelled "
+            "phase=private-marker elapsed_ms=1.00 wire_elapsed_ms=1.00",
+        ])
+        result = subprocess.run(
+            ["bash", "-c", pipeline], input=payload, text=True,
+            capture_output=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(), events[-3:])
+        self.assertNotIn("private", result.stderr)
+
     def run_capture(self, before, after, *, smoke_status=0,
                     after_identity=None, before_identity=None):
         with tempfile.TemporaryDirectory() as directory:

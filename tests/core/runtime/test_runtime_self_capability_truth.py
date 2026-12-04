@@ -487,6 +487,44 @@ async def test_default_core_capabilities_bootstrap_registers_all_contracts() -> 
     assert expected_ids.issubset({item.id for item in listed})
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, False),
+        ("0", False),
+        (" false ", False),
+        ("NO", False),
+        ("off", False),
+        ("1", True),
+        ("true", True),
+        (" YES ", True),
+        ("on", True),
+        ("", True),
+        ("typo", True),
+    ],
+)
+def test_local_only_mode_configuration_contract(monkeypatch, value, expected) -> None:
+    from ai_karen_engine.config.runtime import local_only_mode_enabled
+    from ai_karen_engine.core.runtime import chat_runtime
+
+    if value is None:
+        monkeypatch.delenv("KAREN_LOCAL_ONLY_MODE", raising=False)
+    else:
+        monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", value)
+
+    assert local_only_mode_enabled() is expected
+    assert chat_runtime.local_only_mode_enabled is local_only_mode_enabled
+
+
+def test_local_only_mode_reads_current_environment(monkeypatch) -> None:
+    from ai_karen_engine.config.runtime import local_only_mode_enabled
+
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", "true")
+    assert local_only_mode_enabled() is True
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", "false")
+    assert local_only_mode_enabled() is False
+
+
 @pytest.mark.asyncio
 async def test_runtime_inspect_reports_observed_agents_and_local_only_web_search(monkeypatch) -> None:
     monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", "true")

@@ -7,15 +7,21 @@ registries. Schema creation is migration-owned.
 
 from __future__ import annotations
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 import hashlib
 import json
 import uuid
 from datetime import datetime, time as clock_time, timezone
 from zoneinfo import ZoneInfo
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Awaitable, Callable
 
 from sqlalchemy import text
 
+from ai_karen_engine.core.runtime.automation_receipt_contract import (
+    StandaloneTaskSaveResult,
+    validate_standalone_task_save_receipt,
+)
 from ai_karen_engine.core.runtime.outcome.contracts import UserFeedbackType, UserOutcome
 from ai_karen_engine.core.runtime.outcome.store import PostgresOutcomeStore
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
@@ -171,6 +177,14 @@ def _cron_row(row: Any) -> Dict[str, Any]:
         "created_by": str(data["created_by"]),
         "tenant_id": str(data["tenant_id"]),
     }
+
+
+class TaskExecutionRequestConflict(RuntimeError):
+    """A consumed request cannot admit another execution."""
+
+    def __init__(self, *, execution_id: Optional[str] = None) -> None:
+        super().__init__("Execution request already consumed or conflicts")
+        self.execution_id = execution_id
 
 
 class SqlAutomationRepository:
@@ -406,6 +420,118 @@ class SqlAutomationRepository:
             )
             return result.scalar_one_or_none() is not None
 
+    @staticmethod
+    async def _reject_consumed_execution_request(
+        session: AsyncSession, *, tenant_id: str, created_by: str,
+        idempotency_key: uuid.UUID, target_type: str, target_id: str,
+    ) -> None:
+        consumed = (await session.execute(text("""
+            SELECT target_type, target_id, execution_id
+            FROM public.automation_execution_requests
+            WHERE tenant_id = CAST(:tenant_id AS uuid)
+              AND created_by = CAST(:created_by AS uuid)
+              AND idempotency_key = CAST(:idempotency_key AS uuid)
+        """), {
+            "tenant_id": tenant_id, "created_by": created_by,
+            "idempotency_key": str(idempotency_key),
+        })).mappings().one_or_none()
+        if consumed is not None:
+            raise TaskExecutionRequestConflict(
+                execution_id=str(consumed["execution_id"])
+                if (consumed["target_type"], consumed["target_id"]) == (target_type, target_id)
+                else None,
+            )
+
+    async def read_scheduled_terminal_status(
+        self, session: AsyncSession, *, tenant_id: str, created_by: str,
+        occurrence_key: uuid.UUID, target_type: str, target_id: str,
+        execution_id: str,
+    ) -> Optional[str]:
+        """Read terminal evidence for the exact consumed occurrence.
+
+        The caller holds fresh account and scheduler source authority in this
+        transaction. A consumed request alone is not terminal evidence.
+        """
+        if not session.in_transaction() or occurrence_key.version != 5:
+            raise ValueError("Scoped scheduled occurrence transaction required")
+        token = str(uuid.UUID(execution_id))
+        params = {
+            "tenant_id": tenant_id, "created_by": created_by,
+            "occurrence_key": str(occurrence_key), "target_type": target_type,
+            "target_id": target_id, "execution_id": token,
+            "request_id": f"automation:{occurrence_key}",
+            "terminal_id": f"out_job_terminal_{token.replace('-', '')}",
+        }
+        receipt = (await session.execute(text("""
+            SELECT execution_id FROM public.automation_execution_requests
+            WHERE tenant_id = CAST(:tenant_id AS uuid)
+              AND created_by = CAST(:created_by AS uuid)
+              AND idempotency_key = CAST(:occurrence_key AS uuid)
+              AND target_type = :target_type AND target_id = :target_id
+              AND execution_id = CAST(:execution_id AS uuid)
+        """), params)).scalar_one_or_none()
+        if receipt is None:
+            return None
+        if target_type == "Task":
+            # Only the matching current task attempt is recoverable.
+            return (await session.execute(text("""
+                SELECT status FROM public.automation_tasks
+                WHERE tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND task_id = :target_id
+                  AND execution_id = CAST(:execution_id AS uuid)
+                  AND claim_token IS NULL
+                  AND status IN ('ReviewRequired', 'Success', 'Rejected', 'Failed')
+                  AND result_receipt->>'execution_request_id' = :request_id
+            """), params)).scalar_one_or_none()
+        if target_type == "Job":
+            # The append-only terminal journal survives later attempts.
+            # Abandonment and partial step evidence are not terminal proof.
+            return (await session.execute(text("""
+                SELECT payload->'metadata'->>'status' FROM public.outcome_records
+                WHERE tenant_id = CAST(:tenant_id AS uuid)
+                  AND user_id = CAST(:created_by AS uuid)
+                  AND outcome_id = :terminal_id
+                  AND source = 'runtime.execution'
+                  AND trajectory_id = 'job:' || :target_id
+                  AND payload->>'execution_id' = :execution_id
+                  AND payload->'metadata'->>'event_type' = 'automation.job.execution_terminal'
+                  AND payload->'metadata'->>'receipt_version' = 'automation-job-terminal.v1'
+                  AND payload->'metadata'->>'status' IN ('Success', 'Failed')
+                  AND payload->'metadata'->'independently_verified' = 'false'::jsonb
+                  AND payload->'metadata'->'external_effects_verified' = 'false'::jsonb
+            """), params)).scalar_one_or_none()
+        raise ValueError("Unsupported scheduled target type")
+
+    async def _consume_execution_request(
+        self, session: AsyncSession, *, tenant_id: str, created_by: str,
+        idempotency_key: uuid.UUID, target_type: str, target_id: str,
+        execution_id: str,
+    ) -> None:
+        accepted = await session.execute(text("""
+            INSERT INTO public.automation_execution_requests (
+                tenant_id, created_by, idempotency_key, target_type, target_id, execution_id
+            ) VALUES (
+                CAST(:tenant_id AS uuid), CAST(:created_by AS uuid),
+                CAST(:idempotency_key AS uuid), :target_type, :target_id,
+                CAST(:execution_id AS uuid)
+            )
+            ON CONFLICT (tenant_id, created_by, idempotency_key)
+            DO NOTHING RETURNING execution_id
+        """), {
+            "tenant_id": tenant_id, "created_by": created_by,
+            "idempotency_key": str(idempotency_key), "target_type": target_type,
+            "target_id": target_id, "execution_id": execution_id,
+        })
+        if accepted.scalar_one_or_none() is None:
+            # A racing request may have won after the earlier lookup.
+            # Raising rolls back the target claim and its start evidence.
+            await self._reject_consumed_execution_request(
+                session, tenant_id=tenant_id, created_by=created_by,
+                idempotency_key=idempotency_key, target_type=target_type, target_id=target_id,
+            )
+            raise TaskExecutionRequestConflict()
+
     async def mark_task_running(
         self,
         task_id: str,
@@ -414,8 +540,15 @@ class SqlAutomationRepository:
         claim_token: str,
         lease_seconds: int,
         created_by: str,
+        authorize_claim: Callable[[AsyncSession], Awaitable[None]],
+        idempotency_key: Optional[uuid.UUID] = None,
+        authorize_source: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Atomically acquire the task; refuse a live or unfenced legacy owner.
+        """Atomically authorize and acquire the task; refuse an existing owner.
+
+        Manual UUIDv4 and scheduled UUIDv5 requests consume their owner-scoped
+        key only with an accepted claim and start receipt. A replay never
+        acquires a fresh lease.
 
         Concurrent UPDATEs serialize on the PostgreSQL row. The later caller
         sees the committed Running claim and gets no row. Claim tokens are
@@ -423,8 +556,26 @@ class SqlAutomationRepository:
         """
         if lease_seconds <= 0:
             raise ValueError("Task lease_seconds must be positive")
+        if not callable(authorize_claim):
+            raise PermissionError("saved_task_claim_authorization_required")
         token = str(uuid.UUID(claim_token))
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, uuid.UUID) or idempotency_key.version not in (4, 5)
+        ):
+            raise ValueError("A UUIDv4 or UUIDv5 execution request key is required")
+        if idempotency_key is not None and idempotency_key.version == 5 and not callable(authorize_source):
+            raise PermissionError("scheduled_source_authorization_required")
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            # Lock fresh account authority before the task row and hold it
+            # through the execution-start receipt and transaction commit.
+            await authorize_claim(session)
+            if authorize_source is not None:
+                await authorize_source(session)
+            if idempotency_key is not None:
+                await self._reject_consumed_execution_request(
+                    session, tenant_id=tenant_id, created_by=created_by,
+                    idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
+                )
             result = await session.execute(
                 text(
                     """
@@ -465,7 +616,22 @@ class SqlAutomationRepository:
             )
             row = result.mappings().one_or_none()
             if row is None:
+                if idempotency_key is not None:
+                    await self._reject_consumed_execution_request(
+                        session, tenant_id=tenant_id, created_by=created_by,
+                        idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
+                    )
                 return None
+            # A target-row lock may have delayed the CAS past the source lease.
+            # Revalidate the already locked source before consuming the request.
+            if authorize_source is not None:
+                await authorize_source(session)
+            if idempotency_key is not None:
+                await self._consume_execution_request(
+                    session, tenant_id=tenant_id, created_by=created_by,
+                    idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
+                    execution_id=token,
+                )
 
             # The accepted, fenced PostgreSQL claim is the only authority for
             # a task execution START. Record one append-only receipt in the
@@ -846,6 +1012,7 @@ class SqlAutomationRepository:
                     WHERE job_id = :job_id
                       AND tenant_id = CAST(:tenant_id AS uuid)
                       AND created_by = CAST(:created_by AS uuid)
+                      AND status NOT IN ('Running', 'Abandoned')
                     RETURNING job_id
                     """
                 ),
@@ -854,64 +1021,483 @@ class SqlAutomationRepository:
             return result.scalar_one_or_none() is not None
 
     async def mark_job_running(
-        self, job_id: str, tenant_id: str, *, created_by: str
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        claim_token: str, lease_seconds: int,
+        authorize_claim: Callable[[AsyncSession], Awaitable[None]],
+        idempotency_key: uuid.UUID,
+        authorize_source: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
     ) -> Optional[Dict[str, Any]]:
+        """Acquire an exclusive, freshly authorized job claim and consume its request.
+
+        Expired and legacy Running rows require explicit reconciliation: a
+        partially executed chain must not restart from step zero silently.
+        """
+        if lease_seconds <= 0:
+            raise ValueError("Job lease_seconds must be positive")
+        if not callable(authorize_claim):
+            raise PermissionError("job_claim_authorization_required")
+        if not isinstance(idempotency_key, uuid.UUID) or idempotency_key.version not in (4, 5):
+            raise ValueError("A UUIDv4 or UUIDv5 execution request key is required")
+        if idempotency_key.version == 5 and not callable(authorize_source):
+            raise PermissionError("scheduled_source_authorization_required")
+        token = str(uuid.UUID(claim_token))
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
-            result = await session.execute(
-                text(
-                    """
-                    UPDATE public.automation_jobs
-                    SET status = 'Running',
-                        last_run_at = now(),
-                        last_error = NULL,
-                        updated_at = now()
-                    WHERE job_id = :job_id
-                      AND tenant_id = CAST(:tenant_id AS uuid)
-                      AND created_by = CAST(:created_by AS uuid)
-                    RETURNING *
-                    """
-                ),
-                {"job_id": job_id, "tenant_id": tenant_id, "created_by": created_by},
+            await authorize_claim(session)
+            if authorize_source is not None:
+                await authorize_source(session)
+            await self._reject_consumed_execution_request(
+                session, tenant_id=tenant_id, created_by=created_by,
+                idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
             )
+            result = await session.execute(text("""
+                UPDATE public.automation_jobs
+                SET status = 'Running',
+                    claim_token = CAST(:claim_token AS uuid),
+                    claim_expires_at = clock_timestamp() + make_interval(secs => :lease_seconds),
+                    last_run_at = now(), last_error = NULL,
+                    last_results = '[]'::jsonb, updated_at = now()
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status IN ('Pending', 'Success', 'Failed')
+                RETURNING *
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+                "claim_token": token, "lease_seconds": lease_seconds,
+            })
             row = result.mappings().one_or_none()
-            return _job_row(row) if row else None
+            if row is None:
+                await self._reject_consumed_execution_request(
+                    session, tenant_id=tenant_id, created_by=created_by,
+                    idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
+                )
+                return None
+            if authorize_source is not None:
+                await authorize_source(session)
+            await self._consume_execution_request(
+                session, tenant_id=tenant_id, created_by=created_by,
+                idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
+                execution_id=token,
+            )
+            return _job_row(row)
+
+    async def renew_job_claim(
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        claim_token: str, lease_seconds: int,
+        authorize_claim: Callable[[AsyncSession], Awaitable[None]],
+    ) -> bool:
+        """Revalidate authority and renew only a still-live owned claim."""
+        if lease_seconds <= 0:
+            raise ValueError("Job lease_seconds must be positive")
+        if not callable(authorize_claim):
+            raise PermissionError("job_claim_authorization_required")
+        token = str(uuid.UUID(claim_token))
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            await authorize_claim(session)
+            result = await session.execute(text("""
+                UPDATE public.automation_jobs
+                SET claim_expires_at = clock_timestamp() + make_interval(secs => :lease_seconds),
+                    updated_at = now()
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token = CAST(:claim_token AS uuid)
+                  AND claim_expires_at > clock_timestamp()
+                RETURNING job_id
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+                "claim_token": token, "lease_seconds": lease_seconds,
+            })
+            return result.scalar_one_or_none() is not None
+
+    @staticmethod
+    def _job_reconciliation_revision(job_id: str, token: Any, updated_at: datetime) -> str:
+        """Opaque optimistic concurrency revision, not an authorization token."""
+        return hashlib.sha256(json.dumps(
+            [job_id, str(token), updated_at.isoformat()], separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+
+    async def abandon_interrupted_job(
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        expected_revision: str, authorize_reconciliation: Callable[[AsyncSession], Awaitable[None]],
+    ) -> Optional[Dict[str, Any]]:
+        """Explicitly abandon a known expired attempt without retrying its effects."""
+        if not callable(authorize_reconciliation):
+            raise PermissionError("job_reconciliation_authorization_required")
+        if not isinstance(expected_revision, str) or len(expected_revision) != 64:
+            raise ValueError("Invalid reconciliation revision")
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            await authorize_reconciliation(session)
+            params = {"job_id": job_id, "tenant_id": tenant_id, "created_by": created_by}
+            row = (await session.execute(text("""
+                SELECT claim_token, updated_at, claim_expires_at
+                FROM public.automation_jobs
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token IS NOT NULL
+                  AND claim_expires_at <= clock_timestamp()
+                FOR UPDATE
+            """), params)).mappings().one_or_none()
+            if row is None:
+                return None
+            token = str(row["claim_token"])
+            if self._job_reconciliation_revision(job_id, token, row["updated_at"]) != expected_revision:
+                return None
+            changed = (await session.execute(text("""
+                UPDATE public.automation_jobs
+                SET status = 'Abandoned', abandoned_execution_id = claim_token,
+                    claim_token = NULL, claim_expires_at = NULL,
+                    last_error = 'Owner abandoned interrupted attempt; effects unverified',
+                    updated_at = clock_timestamp()
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token = CAST(:token AS uuid)
+                  AND claim_expires_at <= clock_timestamp()
+                RETURNING *
+            """), {**params, "token": token})).mappings().one_or_none()
+            if changed is None:
+                return None
+            await PostgresOutcomeStore.append_in_transaction(session, {
+                "outcome_id": f"out_job_abandoned_{token.replace('-', '')}",
+                "source": "runtime.execution",
+                "trajectory_id": f"job:{job_id}",
+                "execution_id": token,
+                "tenant_id": tenant_id,
+                "user_id": created_by,
+                "recorded_at": changed["updated_at"],
+                "metadata": {
+                    "event_type": "automation.job.interruption_abandoned",
+                    "receipt_version": "automation-job-reconciliation.v1",
+                    "decision": "abandon",
+                    "actor_id": created_by,
+                    "prior_claim_expires_at": row["claim_expires_at"].isoformat(),
+                    "external_effects_verified": False,
+                    "restart_authorized": False,
+                    "independently_verified": False,
+                },
+            })
+            return _job_row(changed)
+
+    async def get_job_interruption_evidence(
+        self, job_id: str, tenant_id: str, *, created_by: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Read only the current owned attempt; never infer missing history."""
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            return await self._read_job_step_evidence(
+                session, job_id, tenant_id, created_by=created_by,
+            )
+
+    async def _read_job_step_evidence(
+        self, session: AsyncSession, job_id: str, tenant_id: str, *, created_by: str,
+    ) -> Optional[Dict[str, Any]]:
+        rows = (await session.execute(text("""
+            SELECT j.status, COALESCE(j.claim_token, j.abandoned_execution_id) AS claim_token,
+                   j.claim_expires_at, j.updated_at,
+                   statement_timestamp() AS observed_at,
+                   jsonb_array_length(j.tasks) AS step_count,
+                   e.outcome_id, e.correlation_id, e.payload->'metadata' AS metadata
+            FROM public.automation_jobs AS j
+            LEFT JOIN public.outcome_records AS e
+              ON e.tenant_id = j.tenant_id AND e.user_id = j.created_by
+             AND e.trajectory_id = 'job:' || j.job_id
+             AND e.source = 'runtime.execution'
+             AND e.payload->>'execution_id' = CAST(COALESCE(j.claim_token, j.abandoned_execution_id) AS text)
+             AND e.payload->'metadata'->>'receipt_version' = 'automation-job-step.v1'
+             AND e.payload->'metadata'->>'event_type' IN (
+                 'automation.job.step.dispatch', 'automation.job.step.observed'
+             )
+            WHERE j.job_id = :job_id
+              AND j.tenant_id = CAST(:tenant_id AS uuid)
+              AND j.created_by = CAST(:created_by AS uuid)
+            ORDER BY e.outcome_id
+        """), {
+            "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+        })).mappings().all()
+        if not rows:
+            return None
+        first = rows[0]
+        status, token = first["status"], first["claim_token"]
+        deadline, observed_at = first["claim_expires_at"], first["observed_at"]
+        if status == "Abandoned":
+            state = "abandoned"
+        elif status != "Running":
+            state = "not_running"
+        elif token is None or deadline is None:
+            state = "legacy_unreconciled"
+        elif deadline <= observed_at:
+            state = "expired_unreconciled"
+        else:
+            state = "lease_active"
+        evidence: Dict[int, Dict[str, Any]] = {}
+        for row in rows:
+            if row["outcome_id"] is None:
+                continue
+            metadata = row["metadata"]
+            if not isinstance(metadata, dict):
+                raise ValueError("Invalid persisted job step evidence")
+            index = metadata.get("step_index")
+            phase = metadata.get("event_type")
+            if type(index) is not int or not 0 <= index < first["step_count"]:
+                raise ValueError("Invalid persisted job step index")
+            suffix = "dispatch" if phase == "automation.job.step.dispatch" else "observed"
+            expected = f"out_job_step_{str(token).replace('-', '')}_{index}_{suffix}"
+            if (
+                row["outcome_id"] != expected
+                or row["correlation_id"] != f"job:{token}:step:{index}"
+                or metadata.get("independently_verified") is not False
+            ):
+                raise ValueError("Invalid persisted job step identity")
+            item = evidence.setdefault(index, {})
+            if suffix in item:
+                raise ValueError("Duplicate persisted job step phase")
+            if suffix == "observed":
+                completed, runtime_status = metadata.get("runtime_completed"), metadata.get("runtime_status")
+                if (
+                    type(completed) is not bool
+                    or runtime_status not in ("ok", "degraded", "error", "gate")
+                    or (completed and runtime_status != "ok")
+                ):
+                    raise ValueError("Invalid persisted job step observation")
+                item[suffix] = {"runtime_completed": completed, "runtime_status": runtime_status}
+            else:
+                if metadata.get("runtime_completed") is not None or metadata.get("runtime_status") is not None:
+                    raise ValueError("Invalid persisted job step dispatch")
+                item[suffix] = True
+
+        steps = []
+        for index in range(first["step_count"]):
+            item = evidence.get(index, {})
+            observation = item.get("observed")
+            if observation is not None and not item.get("dispatch"):
+                raise ValueError("Observed job step lacks dispatch evidence")
+            if item and index > 0 and not (
+                evidence.get(index - 1, {}).get("observed", {}).get("runtime_completed") is True
+            ):
+                raise ValueError("Persisted job step chain is incomplete")
+            step_state = (
+                "runtime_completed" if observation and observation["runtime_completed"]
+                else "runtime_unsuccessful" if observation
+                else "dispatch_without_result" if item.get("dispatch")
+                else "no_recorded_dispatch"
+            )
+            steps.append({
+                "step_index": index, "state": step_state,
+                "runtime_status": observation["runtime_status"] if observation else None,
+            })
+        return {
+            "job_id": job_id, "state": state,
+            "observed_at": observed_at, "claim_expires_at": deadline,
+            "coverage": (
+                "abandoned_attempt" if state == "abandoned" and token is not None
+                else "current_claim_only" if token is not None else "unavailable"
+            ),
+            "reconciliation_revision": (
+                self._job_reconciliation_revision(job_id, token, first["updated_at"])
+                if state == "expired_unreconciled" else None
+            ),
+            "steps": steps if token is not None else [],
+            "independently_verified": False,
+        }
+
+    async def record_job_step(
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        claim_token: str, step_index: int, phase: str,
+        runtime_status: Optional[str] = None, runtime_completed: Optional[bool] = None,
+        authorize_start: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
+    ) -> bool:
+        """Append redacted, attempt-scoped step evidence under the live job fence.
+
+        Dispatch is not proof of execution. An absent result remains unknown.
+        No prompts, answers, tool payloads or inferred goal success are retained.
+        """
+        if type(step_index) is not int or step_index < 0:
+            raise ValueError("Invalid job step index")
+        if phase == "dispatch":
+            if not callable(authorize_start) or runtime_status is not None or runtime_completed is not None:
+                raise ValueError("Job step dispatch requires fresh authorization only")
+        elif phase == "observed":
+            if (
+                authorize_start is not None or type(runtime_completed) is not bool
+                or runtime_status not in ("ok", "degraded", "error", "gate")
+                or (runtime_completed and runtime_status != "ok")
+            ):
+                raise ValueError("Invalid observed job runtime result")
+        else:
+            raise ValueError("Invalid job step evidence phase")
+        token = str(uuid.UUID(claim_token))
+        prefix = f"out_job_step_{token.replace('-', '')}_{step_index}"
+        correlation_id = f"job:{token}:step:{step_index}"
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            # Same lock order as job admission and success publication.
+            if authorize_start is not None:
+                await authorize_start(session)
+            locked = (await session.execute(text("""
+                SELECT job_id FROM public.automation_jobs
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token = CAST(:claim_token AS uuid)
+                  AND claim_expires_at > clock_timestamp()
+                  AND :step_index < jsonb_array_length(tasks)
+                FOR UPDATE
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+                "claim_token": token, "step_index": step_index,
+            })).scalar_one_or_none()
+            if locked is None:
+                return False
+
+            async def has_evidence(outcome_id: str, required_phase: str, *, completed: bool = False) -> bool:
+                return (await session.execute(text("""
+                    SELECT outcome_id FROM public.outcome_records
+                    WHERE outcome_id = :outcome_id
+                      AND tenant_id = CAST(:tenant_id AS uuid)
+                      AND user_id = CAST(:created_by AS uuid)
+                      AND trajectory_id = :trajectory_id
+                      AND source = 'runtime.execution'
+                      AND payload->>'execution_id' = :execution_id
+                      AND payload->'metadata'->>'receipt_version' = 'automation-job-step.v1'
+                      AND payload->'metadata'->>'event_type' = :event_type
+                      AND (NOT :completed OR payload->'metadata'->>'runtime_completed' = 'true')
+                """), {
+                    "outcome_id": outcome_id, "tenant_id": tenant_id,
+                    "created_by": created_by, "trajectory_id": f"job:{job_id}",
+                    "execution_id": token, "event_type": f"automation.job.step.{required_phase}",
+                    "completed": completed,
+                })).scalar_one_or_none() is not None
+
+            if phase == "observed":
+                if not await has_evidence(f"{prefix}_dispatch", "dispatch"):
+                    raise ValueError("Job step has no durable dispatch evidence")
+            elif step_index > 0:
+                previous = f"out_job_step_{token.replace('-', '')}_{step_index - 1}_observed"
+                if not await has_evidence(previous, "observed", completed=True):
+                    raise ValueError("Previous job step has no completed runtime evidence")
+
+            await PostgresOutcomeStore.append_in_transaction(session, {
+                "outcome_id": f"{prefix}_{phase}",
+                "source": "runtime.execution",
+                "trajectory_id": f"job:{job_id}",
+                "correlation_id": correlation_id,
+                "execution_id": token,
+                "tenant_id": tenant_id,
+                "user_id": created_by,
+                "metadata": {
+                    "event_type": f"automation.job.step.{phase}",
+                    "receipt_version": "automation-job-step.v1",
+                    "step_index": step_index,
+                    "runtime_status": runtime_status,
+                    "runtime_completed": runtime_completed,
+                    "independently_verified": False,
+                },
+            })
+            return True
 
     async def complete_job(
-        self,
-        job_id: str,
-        tenant_id: str,
-        *,
-        created_by: str,
-        status: str,
-        results: List[Dict[str, Any]],
-        last_error: Optional[str],
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        claim_token: str, status: str,
+        results: List[Dict[str, Any]], last_error: Optional[str],
+        authorize_success: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
     ) -> Optional[Dict[str, Any]]:
+        """Only the live claim may publish the observed job outcome."""
+        if status not in {"Success", "Failed"}:
+            raise ValueError("Invalid terminal job execution status")
+        if status == "Success" and not callable(authorize_success):
+            raise PermissionError("job_success_authorization_required")
+        token = str(uuid.UUID(claim_token))
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
-            result = await session.execute(
-                text(
-                    """
-                    UPDATE public.automation_jobs
-                    SET status = :status,
-                        last_results = CAST(:results AS jsonb),
-                        last_error = :last_error,
-                        updated_at = now()
-                    WHERE job_id = :job_id
-                      AND tenant_id = CAST(:tenant_id AS uuid)
-                      AND created_by = CAST(:created_by AS uuid)
-                    RETURNING *
-                    """
-                ),
-                {
-                    "job_id": job_id,
-                    "tenant_id": tenant_id,
-                    "created_by": created_by,
-                    "status": status,
-                    "results": json.dumps(results),
-                    "last_error": last_error,
-                },
+            if status == "Success":
+                assert authorize_success is not None
+                await authorize_success(session)
+            # Lock the job before reading the canonical step journal.
+            locked = (await session.execute(text("""
+                SELECT job_id FROM public.automation_jobs
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token = CAST(:claim_token AS uuid)
+                  AND claim_expires_at > clock_timestamp()
+                FOR UPDATE
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+                "claim_token": token,
+            })).scalar_one_or_none()
+            if locked is None:
+                return None
+            evidence = await self._read_job_step_evidence(
+                session, job_id, tenant_id, created_by=created_by,
             )
+            if evidence is None or evidence["state"] != "lease_active":
+                return None
+            steps = evidence["steps"]
+            if any(step["state"] == "dispatch_without_result" for step in steps):
+                return None
+            observed = [step for step in steps if step["state"] in {
+                "runtime_completed", "runtime_unsuccessful",
+            }]
+            if status == "Success" and (
+                not steps or len(observed) != len(steps)
+                or any(step["state"] != "runtime_completed" for step in steps)
+            ):
+                return None
+            # A caller's terminal projection must agree with observed evidence.
+            if len(results) != len(observed) or any(
+                not isinstance(result, dict)
+                or result.get("runtime_task_id") != f"job:{token}:step:{step['step_index']}"
+                or result.get("status") != step["runtime_status"]
+                or result.get("success") is not (step["state"] == "runtime_completed")
+                for result, step in zip(results, observed)
+            ):
+                return None
+            if status == "Success" and last_error is not None:
+                return None
+            result = await session.execute(text("""
+                UPDATE public.automation_jobs
+                SET status = :status, last_results = CAST(:results AS jsonb),
+                    last_error = :last_error, updated_at = now(),
+                    claim_token = NULL, claim_expires_at = NULL
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status = 'Running'
+                  AND claim_token = CAST(:claim_token AS uuid)
+                  AND claim_expires_at > clock_timestamp()
+                RETURNING *
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+                "claim_token": token, "status": status,
+                "results": json.dumps(results), "last_error": last_error,
+            })
             row = result.mappings().one_or_none()
-            return _job_row(row) if row else None
+            if row is None:
+                return None
+            await PostgresOutcomeStore.append_in_transaction(session, {
+                "outcome_id": f"out_job_terminal_{token.replace('-', '')}",
+                "source": "runtime.execution",
+                "trajectory_id": f"job:{job_id}",
+                "execution_id": token,
+                "tenant_id": tenant_id,
+                "user_id": created_by,
+                "recorded_at": row["updated_at"],
+                "metadata": {
+                    "event_type": "automation.job.execution_terminal",
+                    "receipt_version": "automation-job-terminal.v1",
+                    "status": status,
+                    "step_count": len(steps),
+                    "observed_step_count": len(observed),
+                    "completed_step_count": sum(step["state"] == "runtime_completed" for step in steps),
+                    "independently_verified": False,
+                    "external_effects_verified": False,
+                },
+            })
+            return _job_row(row)
 
     async def create_cron(
         self,
@@ -927,6 +1513,134 @@ class SqlAutomationRepository:
                 _cron_insert_values(tenant_id, created_by, record, next_run_at),
             )
             return _cron_row(result.mappings().one())
+
+    @staticmethod
+    async def _insert_or_replay_task(
+        session: Any,
+        *,
+        tenant_id: str,
+        created_by: str,
+        task_record: Dict[str, Any],
+        allow_insert: bool = True,
+    ) -> tuple[Dict[str, Any], bool]:
+        """Share definition validation; consumed commitments are read-only."""
+        raw_task = None
+        if allow_insert:
+            task_result = await session.execute(
+                text(_TASK_INSERT_SQL + " ON CONFLICT DO NOTHING RETURNING *"),
+                _task_insert_values(tenant_id, created_by, task_record),
+            )
+            raw_task = task_result.mappings().one_or_none()
+        task_inserted = raw_task is not None
+        if raw_task is None:
+            raw_task = (
+                await session.execute(
+                    text("""
+                        SELECT * FROM public.automation_tasks
+                        WHERE task_id = :task_id
+                          AND tenant_id = CAST(:tenant_id AS uuid)
+                          AND created_by = CAST(:created_by AS uuid)
+                    """),
+                    {
+                        "task_id": task_record["id"],
+                        "tenant_id": tenant_id,
+                        "created_by": created_by,
+                    },
+                )
+            ).mappings().one_or_none()
+        if raw_task is None:
+            if not allow_insert:
+                raise ValueError("Consumed task commitment is no longer available")
+            raise ValueError("Task commitment ID has conflicting ownership")
+        task = _task_row(raw_task)
+        for key in (
+            "name", "description", "primaryAgent",
+            "primaryAgentInstructions", "taskType",
+            "acceptanceCriteria", "verificationContract", "subAgents",
+        ):
+            expected = task_record.get(key)
+            if key == "acceptanceCriteria":
+                expected = expected or ""
+            if key == "verificationContract":
+                expected = expected or {}
+            if key == "subAgents":
+                expected = expected or []
+            if task[key] != expected:
+                raise ValueError("Task commitment ID conflicts with an existing definition")
+        return task, task_inserted
+
+    async def create_chat_task_definition(
+        self,
+        *,
+        tenant_id: str,
+        created_by: str,
+        task_record: Dict[str, Any],
+        authorize_write: Callable[[AsyncSession], Awaitable[None]],
+    ) -> StandaloneTaskSaveResult:
+        """Persist a standalone definition and its consumed identity atomically."""
+        if not callable(authorize_write):
+            raise PermissionError("standalone_task_write_guard_required")
+        digest = hashlib.sha256(json.dumps(
+            task_record, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")).hexdigest()
+        params = {
+            "task_id": task_record["id"], "tenant_id": tenant_id,
+            "created_by": created_by, "definition_digest": digest,
+        }
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            await authorize_write(session)
+            # The unique receipt serializes concurrent attempts. On conflict,
+            # only read the existing owned task; never recreate a deleted row.
+            marker = await session.execute(text("""
+                INSERT INTO public.automation_standalone_commitment_receipts
+                    (task_id, tenant_id, created_by, definition_digest)
+                VALUES (:task_id, CAST(:tenant_id AS uuid),
+                        CAST(:created_by AS uuid), :definition_digest)
+                ON CONFLICT DO NOTHING RETURNING persisted_at
+            """), params)
+            persisted_at = marker.scalar_one_or_none()
+            fresh = persisted_at is not None
+            if not fresh:
+                existing = await session.execute(text("""
+                    SELECT definition_digest, persisted_at
+                    FROM public.automation_standalone_commitment_receipts
+                    WHERE task_id = :task_id
+                      AND tenant_id = CAST(:tenant_id AS uuid)
+                      AND created_by = CAST(:created_by AS uuid)
+                """), {key: params[key] for key in ("task_id", "tenant_id", "created_by")})
+                original = existing.mappings().one_or_none()
+                if original is None or original["definition_digest"] != digest:
+                    raise ValueError("Task commitment ID conflicts with an existing definition")
+                persisted_at = original["persisted_at"]
+            task, inserted = await self._insert_or_replay_task(
+                session, tenant_id=tenant_id, created_by=created_by,
+                task_record=task_record, allow_insert=fresh,
+            )
+            if fresh and not inserted:
+                # Never adopt a row without its original atomic commitment.
+                raise ValueError("Task commitment ID already exists without a receipt")
+            if not isinstance(persisted_at, datetime) or persisted_at.utcoffset() is None:
+                raise ValueError("Standalone commitment persistence time is invalid")
+            save_receipt = validate_standalone_task_save_receipt({
+                "task_id": task["id"],
+                "task_name": task["name"],
+                "agent": task["primaryAgent"],
+                "persisted_at": persisted_at.isoformat(),
+                "status": "saved",
+                "replayed": not fresh,
+            })
+            if save_receipt is None:
+                # Invalid evidence cannot be published or consume a fresh
+                # identity. Roll back both writes inside the transaction.
+                raise ValueError("Standalone task save receipt is invalid")
+            # Recheck expiry, cancellation, proposal and the original grant
+            # after possible insert/conflict waits, before releasing locks.
+            await authorize_write(session)
+            receipt: StandaloneTaskSaveResult = {
+                "task": task, "replayed": not fresh, "save_receipt": save_receipt,
+            }
+        # The caller observes a receipt only after the transaction exits.
+        return receipt
 
     async def create_chat_scheduled_task(
         self,
@@ -950,45 +1664,10 @@ class SqlAutomationRepository:
         if cron_record.get("type") != "Task" or cron_record.get("action") != "execute":
             raise ValueError("Unsupported scheduled task target or action")
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
-            task_result = await session.execute(
-                text(_TASK_INSERT_SQL + " ON CONFLICT DO NOTHING RETURNING *"),
-                _task_insert_values(tenant_id, created_by, task_record),
+            task, task_inserted = await self._insert_or_replay_task(
+                session, tenant_id=tenant_id, created_by=created_by,
+                task_record=task_record,
             )
-            raw_task = task_result.mappings().one_or_none()
-            task_inserted = raw_task is not None
-            if raw_task is None:
-                raw_task = (
-                    await session.execute(
-                        text("""
-                            SELECT * FROM public.automation_tasks
-                            WHERE task_id = :task_id
-                              AND tenant_id = CAST(:tenant_id AS uuid)
-                              AND created_by = CAST(:created_by AS uuid)
-                        """),
-                        {
-                            "task_id": task_record["id"],
-                            "tenant_id": tenant_id,
-                            "created_by": created_by,
-                        },
-                    )
-                ).mappings().one_or_none()
-            if raw_task is None:
-                raise ValueError("Scheduled task ID has conflicting ownership")
-            task = _task_row(raw_task)
-            for key in (
-                "name", "description", "primaryAgent",
-                "primaryAgentInstructions", "taskType",
-                "acceptanceCriteria", "verificationContract", "subAgents",
-            ):
-                expected = task_record.get(key)
-                if key == "acceptanceCriteria":
-                    expected = expected or ""
-                if key == "verificationContract":
-                    expected = expected or {}
-                if key == "subAgents":
-                    expected = expected or []
-                if task[key] != expected:
-                    raise ValueError("Scheduled task ID conflicts with an existing definition")
 
             cron_result = await session.execute(
                 text(_CRON_INSERT_SQL + " ON CONFLICT DO NOTHING RETURNING *"),
@@ -1160,6 +1839,31 @@ class SqlAutomationRepository:
                 ),
             }
 
+    @staticmethod
+    async def lock_cron_dispatch_claim(
+        session: AsyncSession, *, cron_id: str, claim_token: str,
+        tenant_id: str, created_by: str, action: str = "execute",
+    ) -> Optional[Dict[str, Any]]:
+        """Lock a currently due source in its authorized dispatch transaction."""
+        if action not in ("execute", "enqueue"):
+            raise ValueError("Invalid cron dispatch action")
+        row = (await session.execute(text("""
+            SELECT job_type, target_id, next_run_at
+            FROM public.automation_cron_jobs
+            WHERE cron_id = :cron_id
+              AND tenant_id = CAST(:tenant_id AS uuid)
+              AND created_by = CAST(:created_by AS uuid)
+              AND enabled AND action = :action
+              AND next_run_at <= clock_timestamp()
+              AND claim_token = CAST(:claim_token AS uuid)
+              AND claim_expires_at > clock_timestamp()
+            FOR UPDATE
+        """), {
+            "cron_id": cron_id, "claim_token": claim_token,
+            "tenant_id": tenant_id, "created_by": created_by, "action": action,
+        })).mappings().one_or_none()
+        return dict(row) if row is not None else None
+
     async def claim_due_cron_jobs(
         self,
         worker_id: str,
@@ -1214,7 +1918,7 @@ class SqlAutomationRepository:
                         updated_at = now()
                     WHERE cron_id = :cron_id
                       AND claim_token = CAST(:claim_token AS uuid)
-                      AND claim_expires_at > now()
+                      AND claim_expires_at > clock_timestamp()
                     RETURNING cron_id
                     """
                 ),
@@ -1250,6 +1954,7 @@ class SqlAutomationRepository:
                         updated_at = now()
                     WHERE cron_id = :cron_id
                       AND claim_token = CAST(:claim_token AS uuid)
+                      AND claim_expires_at > clock_timestamp()
                     RETURNING cron_id
                     """
                 ),

@@ -201,16 +201,24 @@ async def test_job_consumer_sql_fences_authenticated_tenant_and_creator(
     elif operation == "delete":
         assert await repo.delete_job("job-a", TENANT, created_by=OWNER) is False
     elif operation == "mark":
-        assert await repo.mark_job_running("job-a", TENANT, created_by=OWNER) is None
+        async def authorize_claim(transaction):
+            assert transaction is session
+        assert await repo.mark_job_running(
+            "job-a", TENANT, created_by=OWNER, claim_token=str(uuid4()),
+            lease_seconds=60, authorize_claim=authorize_claim, idempotency_key=uuid4(),
+        ) is None
     else:
         assert await repo.complete_job(
             "job-a", TENANT, created_by=OWNER, status="Failed",
-            results=[], last_error="cancelled",
+            claim_token=str(uuid4()), results=[], last_error="cancelled",
         ) is None
 
     assert scopes == [(TENANT, OWNER)]
-    assert len(session.executed) == 1
-    sql, parameters = session.executed[0]
+    assert len(session.executed) == (3 if operation == "mark" else 1)
+    if operation == "mark":
+        assert "automation_execution_requests" in session.executed[0][0]
+        assert "automation_execution_requests" in session.executed[2][0]
+    sql, parameters = session.executed[1 if operation == "mark" else 0]
     assert "tenant_id = CAST(:tenant_id AS uuid)" in sql
     assert parameters["tenant_id"] == TENANT
     assert parameters["created_by"] == OWNER
@@ -267,7 +275,7 @@ class _OwnedJobDefinitions:
         self.calls.append(("delete", tenant_id, created_by))
         return job_id == "job-a" and self._authorized(tenant_id, created_by)
 
-    async def mark_job_running(self, job_id, tenant_id, *, created_by):
+    async def mark_job_running(self, job_id, tenant_id, *, created_by, **kwargs):
         self.calls.append(("mark", tenant_id, created_by))
         return None
 
@@ -300,10 +308,12 @@ async def test_job_service_and_execute_admission_reject_other_tenant_members(mon
 
     for forbidden in (other, foreign):
         with pytest.raises(JobNotFoundError, match="not found"):
-            await service.execute_job("job-a", user_context=forbidden)
+            await service.execute_job("job-a", user_context=forbidden, idempotency_key=uuid4())
 
-    assert ("mark", TENANT, OTHER) in repo.calls
-    assert ("mark", FOREIGN_TENANT, OWNER) in repo.calls
+    assert ("mark", TENANT, OTHER) not in repo.calls
+    assert ("mark", FOREIGN_TENANT, OWNER) not in repo.calls
+    assert ("get", TENANT, OTHER) in repo.calls
+    assert ("get", FOREIGN_TENANT, OWNER) in repo.calls
     assert all(
         call[1:] in {
             (TENANT, OWNER), (TENANT, OTHER), (FOREIGN_TENANT, OWNER),
@@ -1097,11 +1107,14 @@ async def test_fenced_task_claim_atomically_records_one_real_start(
         automation_repository.PostgresOutcomeStore,
         "append_in_transaction", staticmethod(append_event),
     )
+    async def authorize(tx):
+        assert tx is session
+
     token = str(uuid4())
     repo = SqlAutomationRepository()
     result = await repo.mark_task_running(
         "task-owned", TENANT, claim_token=token,
-        lease_seconds=60, created_by=OWNER,
+        lease_seconds=60, created_by=OWNER, authorize_claim=authorize,
     )
     assert result["status"] == "Running"
     assert result["runCount"] == 0
@@ -1124,7 +1137,7 @@ async def test_fenced_task_claim_atomically_records_one_real_start(
     session.record = None
     result = await repo.mark_task_running(
         "task-owned", TENANT, claim_token=str(uuid4()),
-        lease_seconds=60, created_by=OWNER,
+        lease_seconds=60, created_by=OWNER, authorize_claim=authorize,
     )
     assert result is None
     assert len(events) == 1
@@ -1154,6 +1167,9 @@ async def test_task_claim_rolls_back_when_execution_start_evidence_fails(
         else:
             committed.append(True)
 
+    async def authorize(tx):
+        assert tx is session
+
     async def failed_append(*args, **kwargs):
         raise RuntimeError("outcome evidence unavailable")
 
@@ -1168,7 +1184,7 @@ async def test_task_claim_rolls_back_when_execution_start_evidence_fails(
         await SqlAutomationRepository().mark_task_running(
             "task-owned", TENANT,
             claim_token=str(uuid4()), lease_seconds=60,
-            created_by=OWNER,
+            created_by=OWNER, authorize_claim=authorize,
         )
     assert not committed and rollbacks == [True]
     assert len(session.executed) == 1

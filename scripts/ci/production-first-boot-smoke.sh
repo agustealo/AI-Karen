@@ -48,6 +48,15 @@ if [[ "${FORMALIZATION_COMPARISON}" == "true" && ( "${OLLAMA_SETTINGS_ONLY}" != 
   exit 1
 fi
 COMMS_BROWSER_PROOF="${KAREN_SMOKE_COMMS_BROWSER_PROOF:-false}"
+STANDALONE_TASK_PROOF="${KAREN_SMOKE_STANDALONE_TASK_PROOF:-false}"
+if [[ "${STANDALONE_TASK_PROOF}" != "true" && "${STANDALONE_TASK_PROOF}" != "false" ]]; then
+  echo "Invalid standalone task proof flag" >&2
+  exit 1
+fi
+if [[ "${STANDALONE_TASK_PROOF}" == "true" && -n "${LIVE_MODEL_BASE_URL}" ]]; then
+  echo "Standalone save proof must not depend on live-model inference" >&2
+  exit 1
+fi
 if [[ "${COMMS_BROWSER_PROOF}" != "true" && "${COMMS_BROWSER_PROOF}" != "false" ]]; then
   echo "Invalid disposable Communications browser proof flag" >&2
   exit 1
@@ -145,6 +154,14 @@ api_env=(
   -e KAREN_MEDUSA_DISTRIBUTED_RUN_CONTROL_ENABLED=true
   -e KAREN_MEDUSA_RUN_REDIS_ADMISSION_RESERVE_BYTES=16777216
 )
+
+if [[ "${STANDALONE_TASK_PROOF}" == "true" ]]; then
+  api_env+=(
+    -e KARI_ENABLE_AG_UI_BRIDGE=true
+    -e KARI_ENABLE_AG_UI_DURABLE_RUNS=true
+    -e KARI_ENABLE_AG_UI_EVENT_JOURNAL=true
+  )
+fi
 
 if [[ "${COMMS_BROWSER_PROOF}" == "true" ]]; then
   api_env+=(
@@ -576,6 +593,12 @@ PY
 
 echo "[smoke] authenticated composer draft save-clear and stale-write refusal passed"
 
+if [[ "${STANDALONE_TASK_PROOF}" == "true" ]]; then
+  "${PYTHON_BIN}" scripts/ci/standalone_task_live_proof.py \
+    --api-url "${BASE_URL}" --cookie-file "${COOKIE_JAR}" \
+    --postgres-container "${POSTGRES_CONTAINER}" --db-user "${DB_USER}" --db-name "${DB_NAME}"
+fi
+
 if [[ -n "${LIVE_MODEL_BASE_URL}" && ( "${LIVE_MODEL_PROVIDER}" == "ollama" || "${LIVE_MODEL_PROVIDER}" == "ollama-local" ) ]]; then
   echo "[smoke] proving real Ollama Settings discovery, save, reload and unforced ChatRuntime execution"
   c3c_session=""
@@ -595,6 +618,8 @@ if [[ -n "${LIVE_MODEL_BASE_URL}" && ( "${LIVE_MODEL_PROVIDER}" == "ollama" || "
     --timeout "${LIVE_MODEL_TIMEOUT_SECONDS}" "${c3c_args[@]}" || {
       # Report only pre-redacted runtime callsite diagnostics, never full API logs.
       docker logs "${API_CONTAINER}" 2>&1 | grep -F "ChatRuntime.execute failed; attempting canonical fallback; error_type=" | tail -n 3 >&2 || true
+      # Match and emit only the allowlisted transport event fields, not the raw log line.
+      docker logs "${API_CONTAINER}" 2>&1 | grep -oE 'provider_json_transport_interrupted outcome=(cancelled|provider_timeout) phase=(pre_handoff|awaiting_response_headers|reading_response_body|closing_response|closing_client) elapsed_ms=[0-9]+[.][0-9]{2} wire_elapsed_ms=(unobserved|[0-9]+[.][0-9]{2})' | tail -n 3 >&2 || true
       exit 1
     }
   if [[ "${KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF:-false}" == "true" ||

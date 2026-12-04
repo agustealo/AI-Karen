@@ -199,6 +199,9 @@ class _DurableConversationRepository(ConversationRepository):
         tenant_id: str,
         limit: int = 100,
         offset: int = 0,
+        *,
+        newest_first: bool = False,
+        db_session: object = None,
     ) -> RepositoryResult[list[Message]]:
         conversation = self.conversations.get(conversation_id)
         if conversation is None or conversation.tenant_id != tenant_id:
@@ -210,7 +213,12 @@ class _DurableConversationRepository(ConversationRepository):
                 if message.conversation_id == conversation_id
                 and message.tenant_id == tenant_id
             ),
-            key=lambda message: message.created_at,
+            key=lambda message: (
+                message.created_at,
+                {"user": 0, "assistant": 1}.get(message.role, 2),
+                message.id,
+            ),
+            reverse=newest_first,
         )
         return RepositoryResult(success=True, data=rows[offset : offset + limit])
 

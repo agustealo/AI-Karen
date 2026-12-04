@@ -3,6 +3,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import useAuth from "@/lib/useAuth";
+import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
 import { AutomationListNotice } from "@/components/automation/AutomationListNotice";
 import { GovernedToolReceiptList } from "./GovernedToolReceipts";
 import type { GovernedToolReceipt } from "@/lib/governed-tool-receipts";
@@ -127,6 +128,14 @@ export default function TasksPage({
   const principalRef = useRef(principal);
   principalRef.current = principal;
   const dataRevision = useRef(0);
+  // Local request state is not execution state. The backend owns claims and
+  // outcomes. A synchronous lock prevents two clicks before React renders.
+  const executionRequests = useRef(new Set<string>());
+  const [pendingExecutionKeys, setPendingExecutionKeys] = useState<ReadonlySet<string>>(new Set());
+  const [executionNotice, setExecutionNotice] = useState<{
+    scope: ApiPrincipalScope; taskId: string; message: string; retryKey?: string;
+  } | null>(null);
+  const executionKey = (taskId: string) => JSON.stringify([principal, taskId]);
   const [tasksOwner, setTasksOwner] = useState<string | null>(null);
   const [agentsOwner, setAgentsOwner] = useState<string | null>(null);
   const [formOwner, setFormOwner] = useState(principal);
@@ -151,9 +160,10 @@ export default function TasksPage({
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const [verificationSchemaJson, setVerificationSchemaJson] = useState("");
 
-  const fetchLiveData = useCallback(async () => {
+  const fetchLiveData = useCallback(async (scope?: ApiPrincipalScope) => {
     const owner = principal;
-    if (principalRef.current !== owner) return;
+    const current = () => principalRef.current === owner && (!scope || isCurrentApiPrincipalScope(scope));
+    if (!current()) return;
     const revision = ++dataRevision.current;
     if (!owner) {
       setTasks([]); setAgents([]); setTasksOwner(null); setAgentsOwner(null);
@@ -171,14 +181,14 @@ export default function TasksPage({
 
     try {
       const { apiClient } = await import("@/lib/api");
-      if (principalRef.current !== owner || dataRevision.current !== revision) return;
+      if (!current() || dataRevision.current !== revision) return;
       const [taskResult, agentResult] = await Promise.allSettled([
-        apiClient.get<Task[]>("/api/tasks/"),
+        apiClient.get<Task[]>("/api/tasks/", scope),
         apiClient.get<{ agents?: Array<Omit<AgentOption, "capabilities"> & { capabilities?: string[] }> }>(
-          "/api/agent-runtime/catalog",
+          "/api/agent-runtime/catalog", scope,
         ),
       ]);
-      if (principalRef.current !== owner || dataRevision.current !== revision) return;
+      if (!current() || dataRevision.current !== revision) return;
       if (taskResult.status === "fulfilled" && Array.isArray(taskResult.value)) {
         setTasks(taskResult.value);
         setTasksFetchError(false);
@@ -200,13 +210,13 @@ export default function TasksPage({
         setErrorMsg(current => current || "Failed to verify available agents.");
       }
     } catch (error) {
-      if (principalRef.current !== owner || dataRevision.current !== revision) return;
+      if (!current() || dataRevision.current !== revision) return;
       setTasks([]); setAgents([]);
       setTasksOwner(owner); setAgentsOwner(null);
       setTasksFetchError(true);
       setErrorMsg(error instanceof Error ? error.message : "Failed to fetch tasks.");
     } finally {
-      if (principalRef.current === owner && dataRevision.current === revision) {
+      if (current() && dataRevision.current === revision) {
         setIsLoading(false); setIsAgentsLoading(false);
       }
     }
@@ -298,21 +308,50 @@ export default function TasksPage({
     }
   };
 
-  const handleExecuteTask = async (taskId: string) => {
-    if (!principal || !verifiedTasks) {
-      setErrorMsg("Sign in to manage tasks.");
-      return;
-    }
+  const handleExecuteTask = async (task: Task, retryKey?: string) => {
+    if (!principal || !verifiedTasks || !user?.tenant_id || !user.user_id ||
+        !tasks.some(row => row.id === task.id && row.status === task.status) ||
+        task.status === "ReviewRequired") return;
     const actionPrincipal = principal;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    const current = () => principalRef.current === actionPrincipal && isCurrentApiPrincipalScope(scope);
+    const key = executionKey(task.id);
+    if (executionRequests.current.has(key)) return;
+    executionRequests.current.add(key);
+    setPendingExecutionKeys(new Set(executionRequests.current));
+    setExecutionNotice(null);
+    let idempotencyKey = retryKey;
     try {
-      const { apiClient } = await import('@/lib/api');
-      if (principalRef.current !== actionPrincipal) return;
-      await apiClient.post(`/api/tasks/${taskId}/execute`, {});
-      if (principalRef.current !== actionPrincipal) return;
-      void fetchLiveData();
-    } catch (err: unknown) {
-      if (principalRef.current !== actionPrincipal) return;
-      alert("Failed to execute task: " + (err instanceof Error ? err.message : String(err)));
+      // A deliberate retry reuses the original key, while a new run must
+      // allocate a fresh identity. Never fall back to nonsecure randomness.
+      idempotencyKey ??= globalThis.crypto.randomUUID();
+      await apiClient.post(
+        `/api/tasks/${encodeURIComponent(task.id)}/execute`,
+        { idempotency_key: idempotencyKey }, {}, scope,
+      );
+      if (!current()) return;
+      // Neither local submission nor a returned HTTP response is the durable
+      // execution status; re-read the canonical owned inventory.
+      await fetchLiveData(scope);
+    } catch (error: unknown) {
+      if (!current()) return;
+      const response = error as { status?: number; details?: { detail?: { code?: string } } } | null;
+      const consumed = response?.status === 409 &&
+        response.details?.detail?.code === "execution_request_consumed";
+      setExecutionNotice({
+        scope, taskId: task.id,
+        retryKey: consumed ? undefined : idempotencyKey,
+        message: consumed
+          ? "The original execution request is already consumed. Karen did not start another execution. Check the saved task and its review history."
+          : idempotencyKey
+            ? "The execution request outcome could not be verified. Check the saved task status or retry the same request without starting a new attempt. Karen did not automatically retry."
+            : "A secure execution request identity could not be created. No execution request was sent.",
+      });
+      await fetchLiveData(scope);
+    } finally {
+      executionRequests.current.delete(key);
+      setPendingExecutionKeys(new Set(executionRequests.current));
     }
   };
 
@@ -515,7 +554,7 @@ export default function TasksPage({
         <div className="min-w-0 space-y-4 xl:col-span-2">
           <div className="flex items-center justify-between">
             <h3 className="text-lg font-semibold">Defined Tasks</h3>
-            <Button variant="outline" size="sm" onClick={fetchLiveData} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
+            <Button variant="outline" size="sm" onClick={() => void fetchLiveData()} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
           </div>
           
           {isAuthLoading ? (
@@ -537,7 +576,11 @@ export default function TasksPage({
                         <CardDescription className="text-xs">{task.description}</CardDescription>
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
-                        <Button variant="ghost" size="icon" onClick={() => handleExecuteTask(task.id)}>
+                        <Button variant="ghost" size="icon"
+                          aria-label={`Run task ${task.name}`}
+                          title={task.status === "ReviewRequired" ? "Review the current result before another run" : "Request execution"}
+                          disabled={pendingExecutionKeys.has(executionKey(task.id)) || task.status === "ReviewRequired"}
+                          onClick={() => handleExecuteTask(task)}>
                             <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
                         <Button variant="ghost" size="icon"
@@ -558,6 +601,26 @@ export default function TasksPage({
                 </div>
               </CardHeader>
               <CardContent className="space-y-3 text-xs text-muted-foreground">
+                {pendingExecutionKeys.has(executionKey(task.id)) && (
+                  <p role="status">Execution request in progress. Waiting for the backend response.</p>
+                )}
+                {executionNotice?.taskId === task.id && isCurrentApiPrincipalScope(executionNotice.scope) &&
+                    JSON.stringify([executionNotice.scope.tenant_id, executionNotice.scope.user_id]) === principal && (
+                  <div className="space-y-2">
+                    <p role="alert">{executionNotice.message}</p>
+                    {executionNotice.retryKey && task.status !== "ReviewRequired" && (
+                      <Button variant="outline" size="sm"
+                        disabled={pendingExecutionKeys.has(executionKey(task.id))}
+                        onClick={() => {
+                          if (isCurrentApiPrincipalScope(executionNotice.scope)) {
+                            void handleExecuteTask(task, executionNotice.retryKey);
+                          }
+                        }}>
+                        Retry same execution request
+                      </Button>
+                    )}
+                  </div>
+                )}
                 <div className="flex flex-wrap items-start gap-x-6 gap-y-2">
                     <div className="flex items-center gap-2">
                         <Bot className="h-4 w-4" />

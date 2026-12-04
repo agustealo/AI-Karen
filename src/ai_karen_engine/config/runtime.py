@@ -50,16 +50,16 @@ def production_environment_declared() -> bool:
 
 
 def local_only_mode_enabled() -> bool:
-    """Return whether strict local-only / offline mode is enabled."""
-    raw = os.getenv("KAREN_LOCAL_ONLY_MODE")
-    if raw is None or not raw.strip():
-        return False
-    normalized = raw.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off"}:
-        return False
-    raise ValueError("KAREN_LOCAL_ONLY_MODE must be a boolean")
+    """Read the strict local-only deployment flag at the point of use.
+
+    Unset preserves configured provider policy. Explicit false values disable
+    only this additional restriction; malformed values retain the restriction
+    rather than silently permitting external execution.
+    """
+    value = os.getenv("KAREN_LOCAL_ONLY_MODE")
+    return value is not None and value.strip().lower() not in {
+        "0", "false", "no", "off",
+    }
 
 
 class RuntimeEngine(str, Enum):
@@ -830,6 +830,7 @@ def validate_runtime_settings_startup(settings: Optional[RuntimeSettings] = None
 __all__ = [
     "Environment",
     "production_environment_declared",
+    "local_only_mode_enabled",
     "RuntimeEngine",
     "LLMSettings",
     "ProviderFlags",

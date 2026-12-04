@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import sys
 import time
@@ -1499,4 +1500,14 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Emit only the canonical transport logger at INFO in this disposable
+    # proof process. Do not enable global provider/HTTP debug logging.
+    transport_logger = logging.getLogger(
+        "ai_karen_engine.core.model_runtime.provider_execution"
+    )
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    transport_logger.addHandler(handler)
+    transport_logger.setLevel(logging.INFO)
+    transport_logger.propagate = False
     raise SystemExit(main())
