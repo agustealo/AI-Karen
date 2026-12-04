@@ -31,13 +31,17 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 // Native SDK add-menu slot, with a stable component identity across draft edits.
 // Do not pass toolsMenu to the SDK input: slash-command invocation clears the
 // controlled draft before running its action in the pinned SDK.
-const ComposerCapabilities = createContext<ReactNode>(null);
+const ComposerCapabilities = createContext<{
+  capabilities: ReactNode;
+  modelControls: ReactNode;
+}>({ capabilities: null, modelControls: null });
 
 function KarenComposerAddMenu({ disabled = false }: { disabled?: boolean }) {
-  const capabilities = useContext(ComposerCapabilities);
-  if (!capabilities) return null;
+  const { capabilities, modelControls } = useContext(ComposerCapabilities);
+  if (!capabilities && !modelControls) return null;
   return (
-    <Popover>
+    <div data-testid="karen-composer-native-controls" className="flex min-w-0 items-center gap-1">
+      {capabilities && <Popover>
       <PopoverTrigger asChild>
         <button type="button" aria-label="Add to message" data-testid="copilot-add-menu-button"
           disabled={disabled}
@@ -51,7 +55,9 @@ function KarenComposerAddMenu({ disabled = false }: { disabled?: boolean }) {
         onClick={event => event.stopPropagation()}>
         {capabilities}
       </PopoverContent>
-    </Popover>
+      </Popover>}
+      {modelControls}
+    </div>
   );
 }
 
@@ -106,12 +112,14 @@ export function KarenCopilotControlledChat({
   conversationId,
   onBusyChange,
   personaControls,
+  modelControls,
   onOpenAgents,
   fileExplorerPluginId,
 }: {
   conversationId: string;
   onBusyChange?: (busy: boolean) => void;
   personaControls?: ReactNode;
+  modelControls?: ReactNode;
   onOpenAgents?: () => void;
   fileExplorerPluginId?: string;
 }) {
@@ -981,7 +989,7 @@ export function KarenCopilotControlledChat({
       )}
       <div data-testid="karen-copilot-sdk-chat"
         className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <ComposerCapabilities.Provider value={fileExplorerPluginId || onOpenAgents ? (
+        <ComposerCapabilities.Provider value={{ modelControls, capabilities: fileExplorerPluginId || onOpenAgents ? (
           <div className="min-w-0 space-y-1">
             {fileExplorerPluginId && <KarenComposerFileExplorer
               key={conversationId + ":" + fileExplorerPluginId}
@@ -992,7 +1000,7 @@ export function KarenCopilotControlledChat({
             {onOpenAgents && <KarenComposerAgentDiscovery onOpenAgents={onOpenAgents}
               disabled={draftStatus !== "ready" || !draftSynced || agent.isRunning || failedSubmission !== null} />}
           </div>
-        ) : null}>
+        ) : null }}>
           <CopilotChatView
             messages={agent.messages}
             isRunning={agent.isRunning}

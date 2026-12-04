@@ -232,6 +232,20 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     expect(sdk.runAgent).not.toHaveBeenCalled();
   });
 
+  it("mounts consumer model controls inside the stable native input slot even without other capabilities", () => {
+    const view = render(<KarenCopilotControlledChat conversationId={THREAD}
+      modelControls={<button type="button">Model preference</button>} />);
+    expect(screen.getByTestId("native-copilot-view").contains(screen.getByRole("button", { name: "Model preference" }))).toBe(true);
+    expect(screen.queryByRole("button", { name: "Add to message" })).toBeNull();
+    act(() => input().onChange("Preserve current draft"));
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD}
+      modelControls={<button type="button">Updated model preference</button>} />);
+    expect(screen.getByTestId("native-copilot-view").contains(screen.getByRole("button", { name: "Updated model preference" }))).toBe(true);
+    expect(input().value).toBe("Preserve current draft");
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+  });
+
   it("keeps one native composer while persona and voice share its accessory bar", () => {
     const view = render(<KarenCopilotControlledChat conversationId={THREAD}
       personaControls={<button type="button">Persona preference</button>} />);

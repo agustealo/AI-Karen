@@ -30,14 +30,15 @@ describe("canonical CopilotKit chat ownership", () => {
   it("puts consumer language first and defers technical inventory", () => {
     expect(consumer).toContain("What would you like to work on?");
     expect(consumer).toContain("Your space to think, create, and get things done");
-    expect(consumer).toContain("Model preferences");
+    expect(catalog).toContain("Model preferences");
     expect(consumer).not.toContain("Karen runtime controls model execution and saved history");
     expect(catalog).toContain("Automatic lets Karen choose an available model.");
-    expect(catalog).toContain("Advanced provider details");
-    expect(catalog).toContain("{showAdvanced && (");
-    expect(catalog).toContain("Advanced provider details");
-    expect(catalog).toContain('aria-label="Requested model provider"');
-    expect(catalog).toContain('aria-label="Requested model"');
+    expect(catalog).not.toContain("Advanced provider details");
+    expect(catalog).not.toContain('aria-label="Requested model provider"');
+    expect(catalog).toContain('aria-label="Search available models"');
+    expect(catalog).toContain('aria-label="Choose a model"');
+    expect(catalog).toContain("Configure providers");
+    expect(catalog).toContain("model.chat_enabled !== false");
   });
 
 

@@ -1849,28 +1849,48 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
       await expect(textarea).toHaveValue(previousDraft);
     }
 
-    // KUI: the runtime preference toolbar and verified evidence rail must
-    // share a pixel-aligned desktop row, without hiding context on mobile.
+    // KUX-COMPOSER-01C.2: model preferences belong to the actual native
+    // input, not a top banner. Preserve the responsive evidence rail.
     const layoutShell = page.getByTestId("karen-copilot-consumer-chat");
-    const modelDiscovery = layoutShell.getByTestId("karen-copilot-model-discovery");
+    const nativeInput = layoutShell.getByTestId("copilot-chat-input");
+    const modelDiscovery = nativeInput.getByTestId("karen-copilot-model-discovery");
     const responseContext = layoutShell.getByTestId("karen-copilot-response-context");
     const mobileContext = layoutShell.getByTestId("karen-copilot-mobile-intelligence");
+    const conversationColumn = layoutShell.getByTestId("karen-copilot-conversation-column");
     for (const width of [390, 768, 1024, 1440, 1920]) {
       await page.setViewportSize({ width, height: 900 });
-      await expect(modelDiscovery.getByRole("heading", { name: "Provider / Model" })).toBeVisible();
-
+      await expect(layoutShell.getByTestId("karen-copilot-model-discovery")).toHaveCount(1);
+      const modelTrigger = modelDiscovery.getByRole("button", { name: /^Model settings:/ });
+      const textarea = nativeInput.getByTestId("copilot-chat-textarea");
+      const priorDraft = await textarea.inputValue();
+      await expect(modelTrigger).toBeVisible();
+      await expect(textarea).toBeVisible();
+      await expect(page.getByTestId("karen-composer-model-menu")).toHaveCount(0);
+      await modelTrigger.click();
+      const modelMenu = page.getByTestId("karen-composer-model-menu");
+      await expect(modelMenu.getByRole("heading", { name: "Provider / Model" })).toBeVisible();
+      await expect(modelMenu.getByRole("searchbox", { name: "Search available models" })).toBeVisible();
+      await expect(modelMenu.getByRole("button", { name: "Automatic routing (Karen default)" })).toBeVisible();
+      const bounds = await modelMenu.boundingBox();
+      expect(bounds).not.toBeNull();
+      expect(bounds!.x).toBeGreaterThanOrEqual(0);
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width + 1);
+      await page.keyboard.press("Escape");
+      await expect(modelMenu).toBeHidden();
+      await expect(modelTrigger).toBeFocused();
+      await expect(textarea).toHaveValue(priorDraft);
       if (width >= 1280) {
         await expect(responseContext).toBeVisible();
         await expect(mobileContext).toBeHidden();
-        const modelBounds = await modelDiscovery.boundingBox();
+        const columnBounds = await conversationColumn.boundingBox();
         const contextBounds = await responseContext.boundingBox();
-        expect(modelBounds).not.toBeNull();
+        expect(columnBounds).not.toBeNull();
         expect(contextBounds).not.toBeNull();
-        expect(Math.abs(modelBounds!.y - contextBounds!.y),
-          `Runtime and response context top edges differ at ${width}px`).toBeLessThanOrEqual(1);
+        expect(Math.abs(columnBounds!.y - contextBounds!.y),
+          `Conversation and evidence rail top edges differ at ${width}px`).toBeLessThanOrEqual(1);
         expect(contextBounds!.x,
-          `Response context must be immediately right of Provider / Model at ${width}px`)
-          .toBeGreaterThanOrEqual(modelBounds!.x + modelBounds!.width - 1);
+          `Response context must remain immediately right of the conversation at ${width}px`)
+          .toBeGreaterThanOrEqual(columnBounds!.x + columnBounds!.width - 1);
       } else {
         await expect(responseContext).toBeHidden();
         await expect(mobileContext).toBeVisible();

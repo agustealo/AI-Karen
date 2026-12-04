@@ -204,10 +204,6 @@
   color: var(--kari-text-muted);
   font-size: 12px;
 }
-[data-kari-root][data-testid="karen-copilot-consumer-chat"] [data-testid="karen-copilot-model-discovery"] {
-  background: var(--kari-panel);
-  border-color: var(--kari-line);
-}
 [data-kari-root][data-testid="karen-copilot-consumer-chat"] button,
 [data-kari-root][data-testid="karen-copilot-consumer-chat"] input,
 [data-kari-root][data-testid="karen-copilot-consumer-chat"] textarea {
