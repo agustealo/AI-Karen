@@ -809,8 +809,12 @@ class ChatRuntime:
                         declared_specialties=declared_specialties,
                     )
         except Exception as exc:
+            # The container's default log format drops structured extras, so
+            # the exception type must be part of the message itself to remain
+            # diagnosable. The exception detail stays out of the message.
             logger.warning(
-                "persona.execution_snapshot_unavailable",
+                "persona.execution_snapshot_unavailable error_type=%s",
+                type(exc).__name__,
                 extra={
                     "correlation_id": ctx.correlation_id,
                     "error_type": type(exc).__name__,
@@ -3018,6 +3022,17 @@ class ChatRuntime:
         gateway = self._conversation_gateway or get_conversation_runtime_gateway()
         snapshot = await self._freeze_persona_snapshot(request)
         if snapshot.status == "unavailable":
+            # A silent rejection here hid the actual cause of the downstream
+            # CHAT_TRANSCRIPT_NOT_PERSISTED terminal from operators.
+            logger.warning(
+                "transcript.persistence_rejected_persona_scope_unavailable",
+                extra={
+                    "conversation_id": conversation_id,
+                    "tenant_id": ctx.tenant_id,
+                    "user_id": ctx.user_id,
+                    "correlation_id": ctx.correlation_id,
+                },
+            )
             return TranscriptPersistenceResult(
                 status="rejected",
                 conversation_id=conversation_id,

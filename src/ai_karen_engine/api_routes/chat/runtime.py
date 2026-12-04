@@ -62,6 +62,7 @@ from ai_karen_engine.core.services.dependencies import (
     get_chat_execution_context,
 )
 from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.platform.observability.context import bind_correlation_context
 from ai_karen_engine.services.database.repositories.conversation_repository import (
     validate_draft_attachment_references,
 )
@@ -361,6 +362,19 @@ def _execution_context(
     correlation_id: str,
 ) -> ChatExecutionContext:
     user_id, tenant_id = _require_execution_identity(user)
+    # The verified execution identity must reach the observability context so
+    # scoped evidence (outcome receipts, operational learning) is owner-bound.
+    # The ingress middleware only binds correlation/request identifiers and
+    # never synthesizes identity; this merge preserves them and adds the
+    # authenticated scope. Nothing here grants authority beyond the request.
+    bind_correlation_context(
+        request_id=request_id,
+        correlation_id=correlation_id,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        session_id=session_id,
+        conversation_id=conversation_id,
+    )
     return ChatExecutionContext(
         user_id=user_id,
         tenant_id=tenant_id,
@@ -917,15 +931,20 @@ async def _ag_ui_sse(
         ):
             yield packet
     except Exception as exc:
+        failure_source = (
+            "event_journal" if isinstance(exc, _AGUIEventJournalWriteError)
+            else "runtime_or_projection"
+        )
+        # Keep the type in the message: the container's default log format
+        # drops structured extras, which previously hid the failure source.
         logger.error(
-            "AG-UI runtime projection or journal failed",
+            "AG-UI runtime projection or journal failed failure_source=%s error_type=%s",
+            failure_source,
+            type(exc.__cause__ or exc).__name__,
             extra={
                 "correlation_id": runtime_request.context.correlation_id,
                 "error_type": type(exc.__cause__ or exc).__name__,
-                "failure_source": (
-                    "event_journal" if isinstance(exc, _AGUIEventJournalWriteError)
-                    else "runtime_or_projection"
-                ),
+                "failure_source": failure_source,
             },
         )
         if (
