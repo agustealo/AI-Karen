@@ -403,8 +403,11 @@ class WebSearchClient:
             if deadline and time.monotonic() >= deadline:
                 break
             try:
-                remaining = max(0.5, (deadline - time.monotonic())) if deadline else 10.0
-                timeout_val = min(8.0, remaining)
+                remaining = max(0.5, (deadline - time.monotonic())) if deadline else 20.0
+                # SearXNG aggregates upstream engines and can legitimately take
+                # longer than a single direct scrape when degraded engines hit
+                # their own timeouts before it returns partial results.
+                timeout_val = min(15.0, remaining)
                 timeout = aiohttp.ClientTimeout(total=timeout_val)
                 url = f"{instance_url.rstrip('/')}/search"
                 params = {"q": query, "format": "json", "safesearch": 1, "categories": "general"}
