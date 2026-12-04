@@ -40,16 +40,23 @@ fi
 docker volume create "$volume" >/dev/null
 volume_created=true
 acquire_fixture() {
-  local phase="$1" status
+  local phase="$1" limit status
   shift
-  # Acquisition is outside the model execution deadline. Preserve the
-  # original bounded timeout and exit status; never retry or infer after
-  # incomplete acquisition.
-  if timeout 300s "$@" >/dev/null; then
+  # CI fixture provisioning is not inference. Two hosted jobs exhausted
+  # 300s while downloading the 2.5 GB model (58% and 78%). Keep a bounded
+  # phase-specific allowance, with the existing workflow cap still active.
+  case "$phase" in
+    image_pull) limit=300 ;;
+    model_pull) limit=900 ;;
+    *) return 1 ;;
+  esac
+  # Preserve the original exit status; never retry or infer after failed
+  # acquisition. All native inference deadlines remain unchanged.
+  if timeout "${limit}s" "$@" >/dev/null; then
     return 0
   else
     status=$?
-    printf '{"native_acquisition_failure":{"stage":"%s","exit_code":%d,"inference_attempted":false}}\n' "$phase" "$status" >&2
+    printf '{"native_acquisition_failure":{"stage":"%s","exit_code":%d,"timeout_seconds":%d,"inference_attempted":false}}\n' "$phase" "$status" "$limit" >&2
     return "$status"
   fi
 }

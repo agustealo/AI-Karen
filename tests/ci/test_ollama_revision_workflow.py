@@ -372,10 +372,16 @@ elif name != "curl":
                                         env=env, text=True, capture_output=True, timeout=30)
                 self.assertEqual(result.returncode, 124 if acquisition_failure else 7 if fail_cost else 0, result.stderr)
                 calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+                acquisition_calls = [c for c in calls if c[0] == "timeout"]
+                self.assertEqual(acquisition_calls[0][:4], ["timeout", "300s", "docker", "pull"])
+                self.assertEqual(len(acquisition_calls), 1 if acquisition_failure == "image" else 2)
+                if acquisition_failure != "image":
+                    self.assertEqual(acquisition_calls[1][:4], ["timeout", "900s", "docker", "exec"])
                 if acquisition_failure:
                     failure = json.loads(result.stderr.splitlines()[-1])["native_acquisition_failure"]
                     self.assertEqual(failure, {
                         "stage": acquisition_failure + "_pull", "exit_code": 124,
+                        "timeout_seconds": 300 if acquisition_failure == "image" else 900,
                         "inference_attempted": False,
                     })
                     self.assertFalse(any(c[:2] == ["python", "scripts/ci/ollama_live_cancellation_probe.py"] for c in calls))
@@ -392,6 +398,7 @@ elif name != "curl":
                 probes = [c for c in calls if c[:2] == ["python", "scripts/ci/ollama_live_cancellation_probe.py"]]
                 self.assertEqual(len(creates), 4 if mode == "envelope-cost" else 5 if fail_cost else 8)
                 self.assertEqual(len(probes), len(creates))
+                self.assertTrue(all(c[c.index("--timeout-seconds") + 1] == "30" for c in probes))
                 self.assertEqual(len({c[c.index("--name") + 1] for c in creates}), len(creates))
                 self.assertTrue(all(c[c.index("--pull") + 1] == "never" and c[-1] == IMAGE for c in creates))
                 self.assertEqual([c[c.index("-e") + 1] for c in creates],
