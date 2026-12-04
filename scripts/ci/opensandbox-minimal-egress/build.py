@@ -1,0 +1,83 @@
+"""Generate a minimal lab-only egress recipe from exact upstream source."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+
+SOURCE = "380db891f9aa135b237a4dcc77fb95cd75394e71"
+DOCKER_BLOB = "8b4b74c1f63741484004798a55ca1247f1d64477"
+MAIN_BLOB = "0458903fe2af1b4fc831fc630c42f8008e624d9a"
+HERE = Path(__file__).resolve().parent
+
+
+def verify_blob(path: Path, expected: str) -> str:
+    data = path.read_bytes()
+    blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+    if blob != expected:
+        raise ValueError("unexpected upstream blob")
+    return data.decode("utf-8")
+
+
+def replace_once(text: str, old: str, new: str) -> str:
+    if text.count(old) != 1:
+        raise ValueError("upstream source boundary changed")
+    return text.replace(old, new)
+
+
+def base(ref: str, repo: str) -> str:
+    if not re.fullmatch(r"(?:docker.io/(?:library/)?)?" + repo + r"@sha256:[a-f0-9]{64}", ref):
+        raise ValueError("invalid base image identity")
+    return ref
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--source", type=Path, required=True)
+    p.add_argument("--builder", required=True)
+    p.add_argument("--runtime", required=True)
+    a = p.parse_args()
+    actual = subprocess.check_output(["git", "-C", str(a.source), "rev-parse", "HEAD"], text=True).strip()
+    if actual != SOURCE:
+        raise ValueError("upstream revision mismatch")
+    egress = a.source / "components/egress"
+    original = verify_blob(egress / "Dockerfile", DOCKER_BLOB)
+    main_source = verify_blob(egress / "main.go", MAIN_BLOB)
+    main_source = replace_once(main_source, "func main() {\n",
+        'func main() {\n\tif err := validateKarenBasicProfile(os.Getenv); err != nil {\n'
+        '\t\tfmt.Fprintln(os.Stderr, "karen-basic-profile rejected:", err)\n\t\tos.Exit(78)\n\t}\n')
+    (egress / "main.go").write_text(main_source, encoding="utf-8")
+    for name in ("karen_basic_profile.go", "karen_basic_profile_test.go"):
+        (egress / name).write_bytes((HERE / name).read_bytes())
+    delimiter = "\nFROM debian:bookworm-slim\n"
+    if original.count(delimiter) != 1:
+        raise ValueError("upstream builder boundary changed")
+    stage = original.split(delimiter)[0]
+    stage = replace_once(stage, "FROM golang:1.26.11-bookworm AS builder",
+                         "FROM " + base(a.builder, "golang") + " AS builder")
+    stage = replace_once(stage, "COPY components/egress ./\n",
+                         "COPY components/egress ./\nRUN go test -run '^TestKarenBasicProfile$' -count=1 -v .\n")
+    runtime = """
+FROM """ + base(a.runtime, "debian") + """
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
+    iptables iproute2 nftables ca-certificates procps \\
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /out/egress /opt/opensandbox-egress/egress
+COPY --from=builder /out/opensandbox-supervisor /opt/opensandbox-egress/supervisor
+COPY --from=builder /out/egress-trace /opt/opensandbox-egress/egress-trace
+COPY components/egress/third_party /opt/opensandbox-egress/licenses
+COPY LICENSE /opt/opensandbox-egress/licenses/upstream-LICENSE
+COPY components/egress/scripts/cleanup.sh /opt/opensandbox-egress/cleanup.sh
+RUN chmod 0755 /opt/opensandbox-egress/cleanup.sh \\
+    && ln -s /opt/opensandbox-egress/egress /egress \\
+    && ln -s /opt/opensandbox-egress/egress-trace /usr/local/bin/egress-trace
+# Lab-only entrypoint: no restart supervisor until restart-fence proof exists.
+ENTRYPOINT ["/opt/opensandbox-egress/egress"]
+"""
+    (egress / "Dockerfile.karen-basic").write_text(stage + "\n" + runtime, encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

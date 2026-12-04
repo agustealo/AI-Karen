@@ -20,17 +20,26 @@ def read_json(path: Path) -> dict:
     return data
 
 
-def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str) -> dict:
-    require(re.fullmatch(r"docker.io/opensandbox/(server|execd|egress)@sha256:[a-f0-9]{64}", ref)
-            is not None, "invalid candidate ref")
+def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
+              local_image_id: str | None = None) -> dict:
+    if local_image_id is None:
+        require(re.fullmatch(r"docker.io/opensandbox/(server|execd|egress)@sha256:[a-f0-9]{64}", ref)
+                is not None, "invalid candidate ref")
+    else:
+        require(ref == "karen-egress-lab:qualification" and
+                re.fullmatch(r"sha256:[a-f0-9]{64}", local_image_id) is not None,
+                "invalid local lab identity")
     require(arch in ("amd64", "arm64"), "invalid architecture")
     require(report.get("ArtifactType") == "container_image", "wrong artifact type")
     metadata = report.get("Metadata") or {}
     expected = ref.removeprefix("docker.io/")
     require(report.get("ArtifactName", "").removeprefix("docker.io/") == expected,
             "artifact name mismatch")
-    require(expected in {x.removeprefix("docker.io/") for x in metadata.get("RepoDigests", [])},
-            "image digest not observed")
+    if local_image_id is None:
+        require(expected in {x.removeprefix("docker.io/") for x in metadata.get("RepoDigests", [])},
+                "image digest not observed")
+    else:
+        require(metadata.get("ImageID") == local_image_id, "local image identity mismatch")
     cfg = metadata.get("ImageConfig") or {}
     require(cfg.get("architecture") == arch and cfg.get("os") == "linux",
             "image configuration platform mismatch")
@@ -61,8 +70,12 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str) -> d
                                   "FixedVersion", "Severity")})
         license_count += len(row.get("Licenses") or [])
     require(package_count > 0, "no package inventory")
+    if local_image_id is not None:
+        require(not watched and not findings, "proxy dependencies remain")
+        require(not any(row.get("Type") == "python-pkg" and row.get("Packages") for row in results),
+                "Python package inventory remains")
     return {"schema": "kws.image-scan-evidence.v1", "status": "scan_completed",
-            "image": ref, "declared_architecture": arch, "scanner": "trivy 0.77.0",
+            "image": ref, "local_image_id": local_image_id, "declared_architecture": arch, "scanner": "trivy 0.77.0",
             "database": database, "package_records": package_count,
             "sbom_components": len(bom["components"]), "license_records": license_count,
             "vulnerability_records": dict(sorted(counts.items())),
@@ -76,11 +89,12 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ref", required=True)
     p.add_argument("--arch", required=True)
+    p.add_argument("--local-image-id")
     p.add_argument("--report-dir", type=Path, required=True)
     args = p.parse_args()
     directory = args.report_dir
     summary = summarize(read_json(directory / "scan.json"), read_json(directory / "sbom.json"),
-                        read_json(directory / "database.json"), args.ref, args.arch)
+                        read_json(directory / "database.json"), args.ref, args.arch, args.local_image_id)
     (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, sort_keys=True))
 

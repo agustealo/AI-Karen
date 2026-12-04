@@ -1,0 +1,79 @@
+name: OpenSandbox minimal egress lab candidate
+on:
+  pull_request:
+    paths:
+      - .github/workflows/opensandbox-minimal-egress.yml
+      - scripts/ci/opensandbox-minimal-egress/**
+      - scripts/ci/install_opensandbox_scan_tool.sh
+      - scripts/ci/summarize_opensandbox_image_scan.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lab-amd64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: opensandbox-group/OpenSandbox
+          ref: 380db891f9aa135b237a4dcc77fb95cd75394e71
+          path: upstream-opensandbox
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Resolve lab base identities and build source-derived candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kws-evidence"
+          docker pull --platform linux/amd64 golang:1.26.11-bookworm
+          docker pull --platform linux/amd64 debian:trixie-slim
+          builder="$(docker image inspect --format '{{index .RepoDigests 0}}' golang:1.26.11-bookworm)"
+          runtime="$(docker image inspect --format '{{index .RepoDigests 0}}' debian:trixie-slim)"
+          printf 'builder=%s\nruntime=%s\n' "$builder" "$runtime" > "$RUNNER_TEMP/kws-evidence/base-identities.txt"
+          python scripts/ci/opensandbox-minimal-egress/build.py --source upstream-opensandbox --builder "$builder" --runtime "$runtime"
+          docker build --platform linux/amd64 --build-arg GOFLAGS=-mod=readonly --build-arg GIT_COMMIT=380db891f9aa135b237a4dcc77fb95cd75394e71 --file upstream-opensandbox/components/egress/Dockerfile.karen-basic --tag karen-egress-lab:qualification upstream-opensandbox
+          docker image inspect --format '{{.Id}}' karen-egress-lab:qualification > "$RUNNER_TEMP/kws-evidence/image-id.txt"
+      - name: Verify forbidden startup configurations with no network or capabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          for mode in dns forward typo; do
+            set +e
+            output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e "OPENSANDBOX_EGRESS_MODE=$mode" karen-egress-lab:qualification 2>&1)"
+            code=$?
+            set -e
+            test "$code" -eq 78
+            grep -F 'karen-basic-profile rejected:' <<< "$output"
+          done
+          set +e
+          output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true karen-egress-lab:qualification 2>&1)"
+          code=$?
+          set -e
+          test "$code" -eq 78
+          grep -F 'karen-basic-profile rejected:' <<< "$output"
+      - name: Obtain checksum-pinned scanner
+        run: bash scripts/ci/install_opensandbox_scan_tool.sh
+      - name: Scan local candidate without running its network service
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/kws-scan"
+          ./trivy --cache-dir "$PWD/cache" image --image-src docker --platform linux/amd64 --scanners vuln,license --license-full --list-all-pkgs --ignorefile /dev/null --format json --output "$RUNNER_TEMP/kws-evidence/scan.json" --exit-code 0 --timeout 8m karen-egress-lab:qualification
+          cp "$PWD/cache/db/metadata.json" "$RUNNER_TEMP/kws-evidence/database.json"
+          sha256sum "$PWD/cache/db/trivy.db" | cut -d' ' -f1 > "$RUNNER_TEMP/kws-evidence/database-sha256.txt"
+          ./trivy convert --format cyclonedx --output "$RUNNER_TEMP/kws-evidence/sbom.json" "$RUNNER_TEMP/kws-evidence/scan.json"
+          python "$GITHUB_WORKSPACE/scripts/ci/summarize_opensandbox_image_scan.py" --ref karen-egress-lab:qualification --arch amd64 --local-image-id "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" --report-dir "$RUNNER_TEMP/kws-evidence"
+      - name: Preserve lab evidence (no published image)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensandbox-minimal-egress-amd64
+          path: ${{ runner.temp }}/kws-evidence/
+          if-no-files-found: error
+          retention-days: 14

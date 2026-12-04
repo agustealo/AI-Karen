@@ -34,6 +34,20 @@ class ScanEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.summarize(report, BOM, DB, REF, "arm64")
 
+    def test_local_identity_and_removed_proxy_dependencies(self):
+        ref = "karen-egress-lab:qualification"
+        image_id = "sha256:" + "b" * 64
+        report = copy.deepcopy(REPORT)
+        report["ArtifactName"] = ref
+        report["Metadata"]["ImageID"] = image_id
+        report["Results"] = [{"Packages": [{"Name": "nftables", "Version": "1"}]}]
+        self.assertFalse(m.summarize(report, BOM, DB, ref, "arm64", image_id)["production_acceptance"])
+        with self.assertRaises(ValueError):
+            m.summarize(report, BOM, DB, ref, "arm64", "sha256:" + "c" * 64)
+        report["Results"] = REPORT["Results"]
+        with self.assertRaises(ValueError):
+            m.summarize(report, BOM, DB, ref, "arm64", image_id)
+
     def test_empty_reports_fail(self):
         for report, bom, db in ((dict(REPORT, Results=[]), BOM, DB),
                                 (REPORT, dict(BOM, components=[]), DB),
