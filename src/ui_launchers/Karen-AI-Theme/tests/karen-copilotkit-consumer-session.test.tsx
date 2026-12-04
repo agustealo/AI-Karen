@@ -50,28 +50,30 @@ vi.mock("@/components/chat/SessionProvider", () => ({
 
 vi.mock("@/components/chat/KarenComposerRuntimeCatalog", () => ({
   KarenComposerRuntimeCatalog: ({
-    onSelectionChange, onOpenProviders,
+    onSelectionChange, onOpenProviders, disabled = false,
   }: {
     onSelectionChange: (selection: { provider: string; model: string } | null) => void;
     onOpenProviders?: () => void;
+    disabled?: boolean;
   }) => (
-    <>
+    <fieldset disabled={disabled}>
       <button type="button" onClick={() => {
         state.onModelChange = onSelectionChange;
         onSelectionChange({ provider: "local", model: "selected-model" });
       }}>Choose available model</button>
       {onOpenProviders && <button type="button" onClick={onOpenProviders}>Configure providers</button>}
-    </>
+      {disabled && <p role="status">Model changes are unavailable while Karen is processing this message.</p>}
+    </fieldset>
   ),
 }));
 
 vi.mock("@/components/chat/copilotkit/KarenCopilotChat", () => ({
-  KarenCopilotChat: ({ conversationId, preferredProvider, preferredModel, workspaceRunId, onBusyChange, onStartNewConversation, modelControls }: { conversationId: string; preferredProvider: string | null; preferredModel: string | null; workspaceRunId: string | null; onBusyChange: (busy: boolean) => void; onStartNewConversation?: () => Promise<void>; modelControls?: React.ReactNode }) => {
+  KarenCopilotChat: ({ conversationId, preferredProvider, preferredModel, workspaceRunId, onBusyChange, onStartNewConversation, modelControls, onOpenPlugins, allowCapabilityInspection }: { conversationId: string; preferredProvider: string | null; preferredModel: string | null; workspaceRunId: string | null; onBusyChange: (busy: boolean) => void; onStartNewConversation?: () => Promise<void>; modelControls?: React.ReactNode; onOpenPlugins?: () => void; allowCapabilityInspection?: boolean }) => {
     state.mounts.push(conversationId);
     state.modelProps.push({ preferredProvider, preferredModel, workspaceRunId });
     state.onBusyChange = onBusyChange;
     state.onStartNewConversation = onStartNewConversation;
-    return <>{modelControls}<div data-testid="owned-copilot-chat">{conversationId}</div></>;
+    return <>{modelControls}{onOpenPlugins && <button type="button" onClick={onOpenPlugins}>Open existing plugin workspace</button>}<div data-testid="owned-copilot-chat" data-capability-inspection={String(allowCapabilityInspection === true)}>{conversationId}</div></>;
   },
 }));
 
@@ -472,6 +474,20 @@ describe("CopilotKit consumer session adapter", () => {
     });
   });
 
+  it("forwards plugin workspace navigation only in the full consumer workspace", () => {
+    state.currentSession = { id: FIRST, title: "Project Alpha" };
+    state.sessions = [{ id: FIRST, title: "Project Alpha" }];
+    const navigate = vi.fn();
+    const view = render(<KarenCopilotConsumerChat onOpenPlugins={navigate} />);
+    fireEvent.click(screen.getByRole("button", { name: "Open existing plugin workspace" }));
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("owned-copilot-chat").getAttribute("data-capability-inspection")).toBe("true");
+    state.strictInitialSession = true;
+    view.rerender(<KarenCopilotConsumerChat onOpenPlugins={navigate} />);
+    expect(screen.queryByRole("button", { name: "Open existing plugin workspace" })).toBeNull();
+    expect(screen.getByTestId("owned-copilot-chat").getAttribute("data-capability-inspection")).toBe("false");
+  });
+
   it("opens real provider configuration without changing the requested executor", () => {
     state.currentSession = { id: FIRST, title: "Project Alpha" };
     state.sessions = [{ id: FIRST, title: "Project Alpha" }];
@@ -494,11 +510,13 @@ describe("CopilotKit consumer session adapter", () => {
     if (!busy || !change) throw new Error("Missing canonical callbacks");
     act(() => busy(true));
     expect(screen.getByText(/Model changes are unavailable while Karen is processing this message/).textContent).toContain("Model changes are unavailable");
+    expect(screen.getByRole("button", { name: "Choose available model" }).closest("fieldset")?.disabled).toBe(true);
     act(() => change(null));
     expect(state.modelProps.at(-1)).toEqual({
       preferredProvider: "local", preferredModel: "selected-model", workspaceRunId: null,
     });
     act(() => busy(false));
+    expect(screen.getByRole("button", { name: "Choose available model" }).closest("fieldset")?.disabled).toBe(false);
     act(() => change(null));
     expect(state.modelProps.at(-1)).toEqual({
       preferredProvider: null, preferredModel: null, workspaceRunId: null,

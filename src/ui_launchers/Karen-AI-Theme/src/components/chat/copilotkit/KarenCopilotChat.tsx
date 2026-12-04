@@ -40,10 +40,12 @@ export interface KarenCopilotChatProps {
   /** Authorized, session-scoped Agent Runtime handoff, not a routing command. */
   workspaceRunId?: string | null;
   onBusyChange?: (busy: boolean) => void;
-  /** Consumer-owned runtime preference controls, positioned alongside the response evidence rail. */
+  /** Consumer-owned runtime preference controls, rendered by the native composer slot. */
   modelControls?: ReactNode;
   fileExplorerPluginId?: string;
   onOpenAgents?: () => void;
+  onOpenPlugins?: () => void;
+  allowCapabilityInspection?: boolean;
   /** Canonical SessionProvider creation, available only in the full consumer workspace. */
   onStartNewConversation?: () => Promise<void>;
   onOpenTasks?: () => void;
@@ -59,6 +61,8 @@ export function KarenCopilotChat({
   onBusyChange,
   modelControls,
   onOpenAgents,
+  onOpenPlugins,
+  allowCapabilityInspection = false,
   fileExplorerPluginId,
   onStartNewConversation,
   onOpenTasks,
@@ -133,8 +137,9 @@ export function KarenCopilotChat({
           <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
             <div data-testid="karen-copilot-conversation-column"
               className="flex min-h-0 min-w-0 flex-1 flex-col">
-              {modelControls}
               <KarenCopilotControlledChat key={conversationId} conversationId={conversationId} onBusyChange={onBusyChange} onOpenAgents={onOpenAgents} fileExplorerPluginId={fileExplorerPluginId}
+                modelControls={modelControls} onOpenPlugins={onOpenPlugins}
+                allowCapabilityInspection={allowCapabilityInspection}
                 personaControls={<KarenPersonaSelector onStartNewConversation={onStartNewConversation} />} />
             </div>
             <KarenCopilotVerifiedRail />

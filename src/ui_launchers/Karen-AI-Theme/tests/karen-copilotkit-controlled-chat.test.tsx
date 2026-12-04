@@ -43,15 +43,25 @@ const sdk = vi.hoisted(() => ({
 vi.mock("@copilotkit/react-core/v2", () => ({
   CopilotChatView: (props: Record<string, unknown>) => {
     sdk.views.push(props);
-    return <div data-testid="native-copilot-view" />;
+    // Exercise the same native slot contract rather than hiding all input
+    // presentation behind an empty mock. Real SDK layout is covered in e2e.
+    const slots = props.input as { addMenuButton?: React.ComponentType<{ disabled?: boolean }>; disclaimer?: React.ComponentType };
+    const AddMenu = slots?.addMenuButton;
+    const Accessories = slots?.disclaimer;
+    return <div data-testid="native-copilot-view">
+      {AddMenu && <AddMenu disabled={false} />}
+      {Accessories && <Accessories />}
+    </div>;
   },
+  CopilotChatInput: { Disclaimer: () => <div data-testid="native-copilot-disclaimer" /> },
   useCopilotKit: () => ({
     copilotkit: { runAgent: sdk.runAgent, stopAgent: sdk.stopAgent },
   }),
 }));
 
 vi.mock("@/components/chat/KarenComposerFileExplorer", () => ({
-  KarenComposerFileExplorer: ({ pluginId }: { pluginId: string }) => <div data-testid="composer-file-browser">{pluginId}</div>,
+  KarenComposerFileExplorer: ({ pluginId, attachmentSubmissionSupported }: { pluginId: string; attachmentSubmissionSupported?: boolean }) =>
+    <div data-testid="composer-file-browser" data-submission-supported={String(attachmentSubmissionSupported === true)}>{pluginId}</div>,
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -80,6 +90,13 @@ vi.mock("@/components/chat/copilotkit/useKarenPersistedDraft", async (importOrig
         setDraft(value);
       },
       readText: () => text.current,
+      prepareEmptyDraft: (value: string) => {
+        if (sdk.draftStatus !== "ready" || !sdk.draftSynced || text.current !== "" || attachments.length) return false;
+        sdk.draftWrites.push(value);
+        text.current = value;
+        setDraft(value);
+        return true;
+      },
       status: sdk.draftStatus,
       synced: sdk.draftSynced,
       failureStatus: sdk.draftFailureStatus,
@@ -229,16 +246,40 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     expect(sdk.runAgent).not.toHaveBeenCalled();
   });
 
-  it("keeps one native composer while persona and voice share its accessory bar", () => {
+  it("mounts consumer model controls inside the stable native input slot even without other capabilities", () => {
+    const view = render(<KarenCopilotControlledChat conversationId={THREAD}
+      modelControls={<button type="button">Model preference</button>} />);
+    expect(screen.getByTestId("native-copilot-view").contains(screen.getByRole("button", { name: "Model preference" }))).toBe(true);
+    expect(screen.queryByRole("button", { name: "Add to message" })).toBeNull();
+    act(() => input().onChange("Preserve current draft"));
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD}
+      modelControls={<button type="button">Updated model preference</button>} />);
+    expect(screen.getByTestId("native-copilot-view").contains(screen.getByRole("button", { name: "Updated model preference" }))).toBe(true);
+    expect(input().value).toBe("Preserve current draft");
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps one native composer with persistent voice, persona, attachment controls and the SDK disclaimer", () => {
+    const reference = { source_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: "a".repeat(64) };
+    sdk.initialAttachments = [reference];
     const view = render(<KarenCopilotControlledChat conversationId={THREAD}
       personaControls={<button type="button">Persona preference</button>} />);
     const accessories = screen.getByTestId("karen-copilot-composer-accessories");
+    const native = screen.getByTestId("native-copilot-view");
+    expect(native.contains(accessories)).toBe(true);
+    expect(native.contains(screen.getByTestId("native-copilot-disclaimer"))).toBe(true);
+    expect(accessories.contains(screen.getByRole("button", { name: "Remove file reference " + reference.source_id }))).toBe(true);
     expect(accessories.contains(screen.getByRole("button", { name: "Persona preference" }))).toBe(true);
-    expect(accessories.contains(screen.getByTestId("shared-local-dictation"))).toBe(true);
+    const capture = screen.getByTestId("shared-local-dictation");
+    expect(accessories.contains(capture)).toBe(true);
+    expect(accessories.contains(screen.getByTestId("shared-browser-dictation"))).toBe(true);
     expect(screen.getAllByTestId("native-copilot-view")).toHaveLength(1);
     act(() => input().onChange("Keep this draft"));
     view.rerender(<KarenCopilotControlledChat conversationId={THREAD}
       personaControls={<button type="button">Updated preference</button>} />);
+    expect(screen.getByTestId("shared-local-dictation")).toBe(capture);
+    expect(screen.getByText("1 / 12 file references")).toBeTruthy();
     expect(input().value).toBe("Keep this draft");
     expect(sdk.runAgent).not.toHaveBeenCalled();
     expect(sdk.agent.addMessage).not.toHaveBeenCalled();
@@ -250,21 +291,139 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     render(<KarenCopilotControlledChat conversationId={THREAD} onOpenAgents={navigate} />);
     expect(sdk.get).not.toHaveBeenCalled();
     act(() => input().onChange("Keep this draft"));
+    expect(screen.queryByRole("button", { name: "Discover agents" })).toBeNull();
+    const add = screen.getByRole("button", { name: "Add to message" });
+    expect(screen.getByTestId("native-copilot-view").contains(add)).toBe(true);
+    fireEvent.click(add);
+    expect(input().value).toBe("Keep this draft");
+    expect(sdk.get).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Discover agents" }));
     expect(await screen.findByText("Research agent")).toBeTruthy();
     expect(screen.getByText("Registered and healthy; eligibility unverified")).toBeTruthy();
     expect(sdk.get).toHaveBeenCalledWith("/api/agent-runtime/catalog");
     fireEvent.click(screen.getByRole("button", { name: "Discover agents" }));
     expect(screen.queryByText("Research agent")).toBeNull();
+    fireEvent.click(add);
+    expect(screen.queryByRole("button", { name: "Discover agents" })).toBeNull();
     expect(input().value).toBe("Keep this draft");
     expect(navigate).not.toHaveBeenCalled();
     expect(sdk.runAgent).not.toHaveBeenCalled();
     expect(sdk.agent.addMessage).not.toHaveBeenCalled();
   });
 
+  it("opens the existing Plugins & Tools workspace only on explicit navigation, dismissing the portal and retaining the draft", () => {
+    const navigate = vi.fn();
+    const view = render(<KarenCopilotControlledChat conversationId={THREAD} onOpenPlugins={navigate} />);
+    expect(screen.queryByRole("button", { name: "Explore plugins & tools" })).toBeNull();
+    act(() => input().onChange("Retain the unsent request"));
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+    expect(navigate).not.toHaveBeenCalled();
+    expect(sdk.get).not.toHaveBeenCalled();
+    const entry = () => screen.getByRole("button", { name: "Explore plugins & tools" });
+    sdk.agent.isRunning = true;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} onOpenPlugins={navigate} />);
+    expect((entry() as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(entry());
+    expect(navigate).not.toHaveBeenCalled();
+    sdk.agent.isRunning = false;
+    sdk.draftSynced = false;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} onOpenPlugins={navigate} />);
+    expect((entry() as HTMLButtonElement).disabled).toBe(true);
+    sdk.draftSynced = true;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} onOpenPlugins={navigate} />);
+    fireEvent.click(entry());
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("karen-composer-capability-menu")).toBeNull();
+    expect(input().value).toBe("Retain the unsent request");
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+  });
+
+  it("dismisses native discovery before navigating to the existing Agents workspace", async () => {
+    sdk.get.mockResolvedValue({ agents: [] });
+    const navigate = vi.fn();
+    render(<KarenCopilotControlledChat conversationId={THREAD} onOpenAgents={navigate} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discover agents" }));
+    await screen.findByText("No agents were returned.");
+    fireEvent.click(screen.getByRole("button", { name: "Open Agents workspace" }));
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("karen-composer-capability-menu")).toBeNull();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+  });
+
+  it("prepares only the existing runtime inspection question and requires explicit send", async () => {
+    sdk.revisionBoundSubmission = true;
+    render(<KarenCopilotControlledChat conversationId={THREAD} allowCapabilityInspection />);
+    const question = "What tools do you currently have available?";
+    const add = screen.getByRole("button", { name: "Add to message" });
+    expect(screen.queryByRole("button", { name: "Inspect Karen's capabilities" })).toBeNull();
+    fireEvent.click(add);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect Karen's capabilities" }));
+    expect(screen.queryByTestId("karen-composer-capability-menu")).toBeNull();
+    expect(input().value).toBe(question);
+    expect(sdk.draftWrites).toEqual([question]);
+    expect(sdk.get).not.toHaveBeenCalled();
+    expect(sdk.post).not.toHaveBeenCalled();
+    expect(sdk.prepareRevision).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    fireEvent.click(add);
+    expect((screen.getByRole("button", { name: "Inspect Karen's capabilities" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(add);
+    act(() => input().onSubmitMessage(question));
+    await waitFor(() => expect(sdk.runAgent).toHaveBeenCalledTimes(1));
+    expect(sdk.agent.addMessage).toHaveBeenCalledWith({ id: "draft-v1-7", role: "user", content: question });
+    expect(sdk.runAgent).toHaveBeenCalledWith({ agent: sdk.agent });
+  });
+
+  it.each(["text", "whitespace", "attachment", "unsynced", "unavailable", "conflict", "busy", "recovery", "wrong-thread", "not-ready"] as const)(
+    "refuses capability draft preparation in %s state",
+    (state) => {
+      if (state === "attachment") sdk.initialAttachments = [{ source_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: "a".repeat(64) }];
+      if (state === "unsynced") sdk.draftSynced = false;
+      if (state === "unavailable" || state === "conflict") sdk.draftStatus = state;
+      if (state === "busy") sdk.agent.isRunning = true;
+      if (state === "recovery") sdk.recoveryRun = { runId: "previous-run", submissionId: "previous-turn", status: "interrupted" };
+      if (state === "wrong-thread") sdk.agent.threadId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      if (state === "not-ready") sdk.isReady = false;
+      const view = render(<KarenCopilotControlledChat conversationId={THREAD} allowCapabilityInspection />);
+      if (state === "not-ready") {
+        // The authenticated history gate withholds the entire SDK input.
+        expect(screen.getByRole("status").textContent).toContain("Loading verified conversation and saved draft");
+        expect(screen.queryByTestId("native-copilot-view")).toBeNull();
+        expect(screen.queryByRole("button", { name: "Add to message" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Inspect Karen's capabilities" })).toBeNull();
+        expect(sdk.draftWrites).toEqual([]);
+        expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+        expect(sdk.runAgent).not.toHaveBeenCalled();
+        sdk.isReady = true;
+        view.rerender(<KarenCopilotControlledChat conversationId={THREAD} allowCapabilityInspection />);
+        fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+        expect((screen.getByRole("button", { name: "Inspect Karen's capabilities" }) as HTMLButtonElement).disabled).toBe(false);
+        expect(input().value).toBe("");
+        expect(sdk.draftWrites).toEqual([]);
+        expect(sdk.runAgent).not.toHaveBeenCalled();
+        return;
+      }
+      if (state === "text" || state === "whitespace") act(() => input().onChange(state === "text" ? "Private draft" : " "));
+      const before = input().value;
+      const writes = [...sdk.draftWrites];
+      fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+      const inspect = screen.getByRole("button", { name: "Inspect Karen's capabilities" }) as HTMLButtonElement;
+      expect(inspect.disabled).toBe(true);
+      fireEvent.click(inspect);
+      expect(input().value).toBe(before);
+      expect(sdk.draftWrites).toEqual(writes);
+      expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+      expect(sdk.runAgent).not.toHaveBeenCalled();
+    },
+  );
+
   it("rejects malformed agent evidence without displaying an executable option", async () => {
     sdk.get.mockResolvedValue({ agents: [{ agent_id: "agent-one", name: "Unverified agent", lifecycle_state: "active", healthy: "true" }] });
     render(<KarenCopilotControlledChat conversationId={THREAD} onOpenAgents={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
     fireEvent.click(screen.getByRole("button", { name: "Discover agents" }));
     expect(await screen.findByText("Agent catalog unavailable.")).toBeTruthy();
     expect(screen.queryByText("Unverified agent")).toBeNull();
@@ -1127,15 +1286,39 @@ describe("KIS-UX-02A: search to canonical persisted composer draft", () => {
 
 
 describe("KUI-004B2B composer file eligibility", () => {
+  it("uses the history gate capability pair for attachment submission guidance, including withdrawal", () => {
+    const view = render(<KarenCopilotControlledChat conversationId={THREAD} fileExplorerPluginId="file-explorer" />);
+    act(() => input().onChange("Keep this draft"));
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+    const browser = () => screen.getByTestId("composer-file-browser");
+    expect(browser().getAttribute("data-submission-supported")).toBe("false");
+    sdk.attachmentDraftSubmission = true;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} fileExplorerPluginId="file-explorer" />);
+    expect(browser().getAttribute("data-submission-supported")).toBe("false");
+    sdk.revisionBoundSubmission = true;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} fileExplorerPluginId="file-explorer" />);
+    expect(browser().getAttribute("data-submission-supported")).toBe("true");
+    sdk.attachmentDraftSubmission = false;
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} fileExplorerPluginId="file-explorer" />);
+    expect(browser().getAttribute("data-submission-supported")).toBe("false");
+    expect(input().value).toBe("Keep this draft");
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+  });
+
   it("removes the file browser on eligibility revocation without changing the draft or sending", () => {
     const view = render(<KarenCopilotControlledChat conversationId={THREAD} />);
     expect(screen.queryByTestId("composer-file-browser")).toBeNull();
     act(() => input().onChange("Preserve this draft"));
+    expect(screen.queryByRole("button", { name: "Add to message" })).toBeNull();
     view.rerender(<KarenCopilotControlledChat conversationId={THREAD} fileExplorerPluginId="file-explorer" />);
+    expect(screen.queryByTestId("composer-file-browser")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
     expect(screen.getByTestId("composer-file-browser").textContent).toBe("file-explorer");
     expect(input().value).toBe("Preserve this draft");
     view.rerender(<KarenCopilotControlledChat conversationId={THREAD} />);
     expect(screen.queryByTestId("composer-file-browser")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add to message" })).toBeNull();
     expect(input().value).toBe("Preserve this draft");
     expect(sdk.runAgent).not.toHaveBeenCalled();
     expect(sdk.agent.addMessage).not.toHaveBeenCalled();

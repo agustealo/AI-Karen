@@ -30,20 +30,24 @@ describe("canonical CopilotKit chat ownership", () => {
   it("puts consumer language first and defers technical inventory", () => {
     expect(consumer).toContain("What would you like to work on?");
     expect(consumer).toContain("Your space to think, create, and get things done");
-    expect(consumer).toContain("Model preferences");
+    expect(catalog).toContain("Model preferences");
     expect(consumer).not.toContain("Karen runtime controls model execution and saved history");
     expect(catalog).toContain("Automatic lets Karen choose an available model.");
-    expect(catalog).toContain("Advanced provider details");
-    expect(catalog).toContain("{showAdvanced && (");
-    expect(catalog).toContain("Advanced provider details");
-    expect(catalog).toContain('aria-label="Requested model provider"');
-    expect(catalog).toContain('aria-label="Requested model"');
+    expect(catalog).not.toContain("Advanced provider details");
+    expect(catalog).not.toContain('aria-label="Requested model provider"');
+    expect(catalog).toContain('aria-label="Search available models"');
+    expect(catalog).toContain('aria-label="Choose a model"');
+    expect(catalog).toContain("Configure providers");
+    expect(catalog).toContain("model.chat_enabled !== false");
   });
 
 
   it("preserves unsent text and keeps destructive draft recovery secondary", () => {
     expect(controller).toContain('aria-label="Draft recovery"');
-    expect(controller).toContain('input={{ value: draft, onChange: onDraftChange, onSubmitMessage, onStop }}');
+    expect(controller).toContain('input={{ value: draft, onChange: onDraftChange, onSubmitMessage, onStop, addMenuButton: KarenComposerAddMenu, disclaimer: KarenComposerAccessorySlot, className: "karen-native-composer" }}');
+    expect(controller).toContain("<CopilotChatInput.Disclaimer />");
+    expect(controller).toContain("accessories: composerAccessories");
+    expect(controller).not.toContain('toolsMenu:');
     expect(controller).toContain('{recoveryPanel}');
     expect(controller).not.toContain('karen-unsynced-draft');
     expect(controller).toContain("Copy unsent text");
@@ -354,6 +358,20 @@ describe("canonical CopilotKit chat ownership", () => {
     expect(rail).not.toContain("agentSteps={[]}");
     expect(rail).toContain("No attested agent steps are available for the selected saved assistant turn.");
     expect(rail).not.toContain("projectObservedAgentSteps");
+  });
+
+  it("uses the existing plugin workspace for discovery without adding a composer execution route", () => {
+    expect(dashboard).toContain("onOpenPlugins={() => {");
+    expect(dashboard).toContain('setActiveMainView("pluginOverview")');
+    expect(consumer).toContain("onOpenPlugins={strictInitialSession ? undefined : onOpenPlugins}");
+    expect(shell).toContain("onOpenPlugins={onOpenPlugins}");
+    expect(controller).toContain("navigateCapabilityWorkspace(onOpenPlugins, dismiss)");
+    expect(controller).toContain("Explore plugins &amp; tools");
+    expect(controller).not.toContain('"/api/extensions/list"');
+    expect(consumer).toContain("allowCapabilityInspection={!strictInitialSession}");
+    expect(shell).toContain("allowCapabilityInspection={allowCapabilityInspection}");
+    expect(controller).toContain("prepareEmptyDraft(CAPABILITY_INSPECTION_PROMPT)");
+    expect(controller).toContain('const CAPABILITY_INSPECTION_PROMPT = "What tools do you currently have available?";');
   });
 
   it("retains canonical agent workspace handoff and model discovery", () => {

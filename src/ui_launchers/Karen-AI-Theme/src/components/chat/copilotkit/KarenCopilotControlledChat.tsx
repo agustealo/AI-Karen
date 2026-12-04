@@ -9,8 +9,8 @@
  * Karen's authenticated runtime still owns policy, model selection and
  * persistence; there are no frontend tools or client-owned checkpoints.
  */
-import { CopilotChatView, useCopilotKit } from "@copilotkit/react-core/v2";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { CopilotChatInput, CopilotChatView, useCopilotKit } from "@copilotkit/react-core/v2";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { KarenCopilotVoiceDock } from "./KarenCopilotVoiceDock";
 import { KarenComposerFileExplorer } from "../KarenComposerFileExplorer";
@@ -25,8 +25,64 @@ import {
   KarenCopilotUserSlot,
 } from "./KarenCopilotVerifiedHistory";
 import { useKarenPersistedDraft, MAX_DRAFT_ATTACHMENTS, retryIdentity, type DraftAttachment, type RetainedRetryDraft } from "./useKarenPersistedDraft";
-import { FileText, X } from "lucide-react";
+import { FileText, ListChecks, PlugZap, Plus, X } from "lucide-react";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
+// Native SDK add-menu slot, with a stable component identity across draft edits.
+// Do not pass toolsMenu to the SDK input: slash-command invocation clears the
+// controlled draft before running its action in the pinned SDK.
+const ComposerCapabilities = createContext<{
+  capabilities: ((dismiss: () => void) => ReactNode) | null;
+  modelControls: ReactNode;
+  accessories: ReactNode;
+}>({ capabilities: null, modelControls: null, accessories: null });
+
+function KarenComposerAddMenu({ disabled = false }: { disabled?: boolean }) {
+  const { capabilities, modelControls } = useContext(ComposerCapabilities);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!capabilities || disabled) setOpen(false);
+  }, [Boolean(capabilities), disabled]);
+  if (!capabilities && !modelControls) return null;
+  return (
+    <div data-testid="karen-composer-native-controls" className="flex min-w-0 items-center gap-1">
+      {capabilities && <Popover open={open && !disabled} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button type="button" aria-label="Add to message" data-testid="copilot-add-menu-button"
+          disabled={disabled}
+          className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+          <Plus aria-hidden="true" className="h-5 w-5" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent side="top" align="start" sideOffset={8}
+        aria-label="Message capabilities" data-testid="karen-composer-capability-menu"
+        className="w-96 max-w-[calc(100vw-2rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-2"
+        onClick={event => event.stopPropagation()}>
+        {capabilities(() => setOpen(false))}
+      </PopoverContent>
+      </Popover>}
+      {modelControls}
+    </div>
+  );
+}
+
+// The pinned SDK renders this slot after its native input pill, inside
+// the same measured input container (including on the welcome screen).
+// Keep recording, preferences and draft references outside temporary menus.
+function KarenComposerAccessorySlot() {
+  const { accessories } = useContext(ComposerCapabilities);
+  return (
+    <>
+      <div className="karen-native-composer-accessory-frame pointer-events-auto mx-auto w-full max-w-3xl px-4">
+        {accessories}
+      </div>
+      <CopilotChatInput.Disclaimer />
+    </>
+  );
+}
+
+// Existing CORTEX runtime.inspect regression covers this exact user question.
+const CAPABILITY_INSPECTION_PROMPT = "What tools do you currently have available?";
 const MAX_INPUT_CHARS = 65536;
 const RUN_ID = /^[A-Za-z0-9_-]{1,100}$/;
 type StopReceipt = {
@@ -78,13 +134,20 @@ export function KarenCopilotControlledChat({
   conversationId,
   onBusyChange,
   personaControls,
+  modelControls,
   onOpenAgents,
+  onOpenPlugins,
+  allowCapabilityInspection = false,
   fileExplorerPluginId,
 }: {
   conversationId: string;
   onBusyChange?: (busy: boolean) => void;
   personaControls?: ReactNode;
+  modelControls?: ReactNode;
   onOpenAgents?: () => void;
+  onOpenPlugins?: () => void;
+  /** Presentation affordance only; never a runtime permission grant. */
+  allowCapabilityInspection?: boolean;
   fileExplorerPluginId?: string;
 }) {
   const { agent, isReady, refreshVerifiedHistory, recoveryRun, revisionBoundSubmission, attachmentDraftSubmission } = useKarenScopedAgent();
@@ -148,7 +211,7 @@ export function KarenCopilotControlledChat({
   const [failedSubmission, setFailedSubmission] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const {
-    draft, setText: setDraftText, readText: readDraftText,
+    draft, setText: setDraftText, readText: readDraftText, prepareEmptyDraft,
     attachments, updateAttachments,
     status: draftStatus, synced: draftSynced, failureStatus: draftFailureStatus, prepareSubmission,
     prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft,
@@ -196,6 +259,27 @@ export function KarenCopilotControlledChat({
   const submitting = submissionPhase !== null;
   const attachmentEditsDisabled = draftStatus !== "ready" || agent.isRunning ||
     submitting || failedSubmission !== null;
+  const capabilityNavigationDisabled = !isReady || attachmentEditsDisabled || !draftSynced ||
+    Boolean(recoveryRun) || finalityHold !== null;
+  const capabilityInspectionDisabled = capabilityNavigationDisabled ||
+    checkingFinality || draft !== "" || attachments.length !== 0 || agent.threadId !== conversationId;
+  const prepareCapabilityInspection = (dismiss: () => void) => {
+    if (!allowCapabilityInspection || capabilityInspectionDisabled || !mounted.current ||
+        submitPending.current || checkingFinalityRef.current || finalityHoldRef.current ||
+        sdkSubmitClearFence.current || agent.isRunning || agent.threadId !== conversationId) return;
+    // The draft hook owns the synchronous empty/synced check and ordinary CAS.
+    // No agent call, forwarded hint, or message insertion is made here.
+    if (!prepareEmptyDraft(CAPABILITY_INSPECTION_PROMPT)) return;
+    setError(null);
+    dismiss();
+  };
+  const navigateCapabilityWorkspace = (navigate: () => void, dismiss: () => void) => {
+    if (capabilityNavigationDisabled || submitPending.current || agent.threadId !== conversationId) return;
+    // The persistent chat stays mounted when dashboard navigation hides it.
+    // Explicitly close the portal before switching to the existing workspace.
+    dismiss();
+    navigate();
+  };
   const attachFiles = useCallback((references: DraftAttachment[]) => {
     if (!isReady || attachmentEditsDisabled || submitPending.current ||
         agent.threadId !== conversationId) return;
@@ -875,6 +959,56 @@ export function KarenCopilotControlledChat({
     );
   })() : null;
 
+  const composerAccessories = (
+    <div data-testid="karen-copilot-composer-accessories" aria-label="Composer preferences"
+      className="shrink-0 min-w-0 rounded-b-2xl border border-border/60 bg-background">
+      {submissionPhase && !stopRequestPending && !stopStatus && <p role="status"
+        data-testid="karen-copilot-submission-phase" className="px-3 pt-1 text-xs text-muted-foreground">
+        {submissionPhase === "preparing" ? "Preparing message…"
+          : submissionPhase === "reconciling" ? "Checking saved draft…"
+          : agent.isRunning ? "Response stream active…" : "Waiting for response…"}
+      </p>}
+      {draftStatus === "ready" && !draftSynced && <p role="status" className="px-3 pt-1 text-xs text-muted-foreground">
+        Draft changes pending save…
+      </p>}
+      {attachments.length > 0 && (
+        <section aria-label="Draft attachments" className="space-y-2 px-3 pt-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-medium">{attachments.length} / {MAX_DRAFT_ATTACHMENTS} file references</p>
+            <p role="status" className="text-xs text-muted-foreground">
+              {draftStatus === "ready" && draftSynced ? "References saved" : "References not confirmed saved"}
+            </p>
+          </div>
+          <ul className="flex max-h-28 flex-wrap gap-2 overflow-y-auto">
+            {attachments.map((reference) => (
+              <li key={reference.source_id}
+                className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-border px-2">
+                <FileText aria-hidden="true" className="h-4 w-4 shrink-0" />
+                <span title={reference.source_id} className="truncate font-mono text-xs">
+                  File {reference.source_id.slice(0, 8)} · {reference.revision.slice(0, 8)}
+                </span>
+                <button type="button" disabled={attachmentEditsDisabled}
+                  aria-label={`Remove file reference ${reference.source_id}`}
+                  onClick={() => removeAttachment(reference.source_id)}
+                  className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+                  <X aria-hidden="true" className="h-4 w-4" />
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-muted-foreground">
+            {revisionBoundSubmission && attachmentDraftSubmission
+              ? "File references are saved with the draft. Karen checks access and supported content when you send."
+              : "File references are saved with the draft, not sent to a model. Remove them before sending."}
+          </p>
+        </section>
+      )}
+      <KarenCopilotVoiceDock port={draftPort}
+        disabled={draftStatus !== "ready" || agent.isRunning || failedSubmission !== null}
+        personaControls={personaControls} />
+    </div>
+  );
+
   return (
     <div data-testid="karen-copilot-controlled-chat"
       className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -953,78 +1087,60 @@ export function KarenCopilotControlledChat({
       )}
       <div data-testid="karen-copilot-sdk-chat"
         className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <CopilotChatView
-          messages={agent.messages}
-          isRunning={agent.isRunning}
-          autoScroll
-          messageView={{
-            assistantMessage: KarenCopilotAssistantSlot,
-            userMessage: KarenCopilotUserSlot,
-          }}
-          input={{ value: draft, onChange: onDraftChange, onSubmitMessage, onStop }}
-        />
-      </div>
-      <div data-testid="karen-copilot-composer-accessories" aria-label="Composer preferences"
-        className="shrink-0 min-w-0 border-t border-border/60 bg-background/95">
-        {submissionPhase && !stopRequestPending && !stopStatus && <p role="status"
-          data-testid="karen-copilot-submission-phase" className="px-3 pt-1 text-xs text-muted-foreground">
-          {submissionPhase === "preparing" ? "Preparing message…"
-            : submissionPhase === "reconciling" ? "Checking saved draft…"
-            : agent.isRunning ? "Response stream active…" : "Waiting for response…"}
-        </p>}
-        {draftStatus === "ready" && !draftSynced && <p role="status" className="px-3 pt-1 text-xs text-muted-foreground">
-          Draft changes pending save…
-        </p>}
-        {attachments.length > 0 && (
-          <section aria-label="Draft attachments" className="space-y-2 px-3 pt-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs font-medium">{attachments.length} / {MAX_DRAFT_ATTACHMENTS} file references</p>
-              <p role="status" className="text-xs text-muted-foreground">
-                {draftStatus === "ready" && draftSynced ? "References saved" : "References not confirmed saved"}
-              </p>
-            </div>
-            <ul className="flex flex-wrap gap-2">
-              {attachments.map((reference) => (
-                <li key={reference.source_id}
-                  className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-border px-2">
-                  <FileText aria-hidden="true" className="h-4 w-4 shrink-0" />
-                  <span title={reference.source_id} className="truncate font-mono text-xs">
-                    File {reference.source_id.slice(0, 8)} · {reference.revision.slice(0, 8)}
-                  </span>
-                  <button type="button" disabled={attachmentEditsDisabled}
-                    aria-label={`Remove file reference ${reference.source_id}`}
-                    onClick={() => removeAttachment(reference.source_id)}
-                    className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
-                    <X aria-hidden="true" className="h-4 w-4" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-            <p className="text-xs text-muted-foreground">
-              {revisionBoundSubmission && attachmentDraftSubmission
-                ? "File references are saved with the draft. Karen checks access and supported content when you send."
-                : "File references are saved with the draft, not sent to a model. Remove them before sending."}
-            </p>
-          </section>
-        )}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1">
-          <div className="flex flex-wrap items-center gap-1.5">
+        <ComposerCapabilities.Provider value={{ modelControls, accessories: composerAccessories, capabilities: fileExplorerPluginId || onOpenAgents || onOpenPlugins || allowCapabilityInspection ? (dismiss) => (
+          <div className="min-w-0 space-y-1">
             {fileExplorerPluginId && <KarenComposerFileExplorer
               key={conversationId + ":" + fileExplorerPluginId}
               pluginId={fileExplorerPluginId}
               onAttach={attachFiles}
               existingAttachments={attachments}
+              attachmentSubmissionSupported={revisionBoundSubmission && attachmentDraftSubmission}
               disabled={attachmentEditsDisabled} />}
-            {onOpenAgents && <KarenComposerAgentDiscovery onOpenAgents={onOpenAgents}
-              disabled={draftStatus !== "ready" || !draftSynced || agent.isRunning || failedSubmission !== null} />}
+            {onOpenAgents && <KarenComposerAgentDiscovery
+              onOpenAgents={() => navigateCapabilityWorkspace(onOpenAgents, dismiss)}
+              disabled={capabilityNavigationDisabled} />}
+            {allowCapabilityInspection && (
+              <div className="min-w-0 px-3 pt-2">
+                <button type="button" disabled={capabilityInspectionDisabled}
+                  onClick={() => prepareCapabilityInspection(dismiss)}
+                  className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-input px-3 text-xs font-medium focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
+                  aria-describedby="karen-capability-inspection-help">
+                  <ListChecks aria-hidden="true" className="h-4 w-4" /> Inspect Karen&apos;s capabilities
+                </button>
+                <p id="karen-capability-inspection-help" className="mt-1 text-xs text-muted-foreground">
+                  {capabilityInspectionDisabled
+                    ? "Requires a saved, empty draft without file references or an unresolved run."
+                    : "Prepare a question about current capabilities. Review and send it yourself."}
+                </p>
+              </div>
+            )}
+            {onOpenPlugins && (
+              <div className="min-w-0 px-3 pt-2">
+                <button type="button" disabled={capabilityNavigationDisabled}
+                  onClick={() => navigateCapabilityWorkspace(onOpenPlugins, dismiss)}
+                  className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-input px-3 text-xs font-medium focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+                  <PlugZap aria-hidden="true" className="h-4 w-4" /> Explore plugins &amp; tools
+                </button>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Open the Plugins &amp; Tools workspace to inspect registered capabilities and setup. Karen verifies permission before executing actions.
+                </p>
+              </div>
+            )}
           </div>
-          <div className="w-full sm:w-auto sm:min-w-0 sm:flex-1">
-            <KarenCopilotVoiceDock port={draftPort}
-              disabled={draftStatus !== "ready" || agent.isRunning || failedSubmission !== null}
-              personaControls={personaControls} />
-          </div>
-        </div>
+        ) : null }}>
+          <CopilotChatView
+            messages={agent.messages}
+            isRunning={agent.isRunning}
+            autoScroll
+            messageView={{
+              assistantMessage: KarenCopilotAssistantSlot,
+              userMessage: KarenCopilotUserSlot,
+            }}
+            input={{ value: draft, onChange: onDraftChange, onSubmitMessage, onStop, addMenuButton: KarenComposerAddMenu, disclaimer: KarenComposerAccessorySlot, className: "karen-native-composer" }}
+          />
+        </ComposerCapabilities.Provider>
       </div>
+
     </div>
   );
 }

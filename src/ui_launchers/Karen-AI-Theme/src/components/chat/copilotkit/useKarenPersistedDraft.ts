@@ -149,6 +149,20 @@ export function useKarenPersistedDraft(conversationId: string) {
     setVersion(v => v + 1);
   }, []);
 
+  // A suggested prompt must not replace any user text (including whitespace),
+  // selected references or pending CAS edits. Recheck the live draft owner,
+  // not just the render snapshot used to enable the menu button.
+  const prepareEmptyDraft = useCallback((value: string): boolean => {
+    if (!activeRef.current || statusRef.current !== "ready" ||
+        revisionRef.current === null || dirtyRef.current || busyRef.current ||
+        pendingSaveRef.current !== null || textRef.current !== "" ||
+        attachmentsRef.current.length !== 0 || typeof value !== "string" ||
+        !value.trim() || value.length > MAX_CHARS ||
+        new TextEncoder().encode(value).length > MAX_BYTES) return false;
+    setText(value);
+    return true;
+  }, [setText]);
+
   const refresh = useCallback(async (force = false) => {
     if (!activeRef.current || busyRef.current ||
         (dirtyRef.current && !force)) return;
@@ -664,7 +678,7 @@ export function useKarenPersistedDraft(conversationId: string) {
   }, [refresh, status, setStatus]);
 
   return {
-    draft, setText, readText, attachments, updateAttachments, status, synced, failureStatus,
+    draft, setText, readText, prepareEmptyDraft, attachments, updateAttachments, status, synced, failureStatus,
     clearBeforeSubmit, prepareSubmission, prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft,
     readRetainedRetryDraft, retry, discardAndReload,
   };

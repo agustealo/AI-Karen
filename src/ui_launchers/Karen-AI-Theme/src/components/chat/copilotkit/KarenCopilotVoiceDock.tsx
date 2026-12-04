@@ -197,7 +197,7 @@ export function KarenCopilotVoiceDock({
     <section
       data-testid="karen-copilot-voice-dock"
       aria-label="Copilot voice controls"
-      className="shrink-0 min-w-0 px-3 py-2 sm:px-4"
+      className="shrink-0 min-w-0 px-2 py-1.5 sm:px-3"
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         {personaControls && <div data-testid="karen-copilot-persona-footer" className="min-w-0 max-w-full">
@@ -265,7 +265,7 @@ export function KarenCopilotVoiceDock({
       {open && (
         <div id="karen-copilot-voice-options"
           data-testid="karen-copilot-voice-options"
-          className="mt-3 space-y-3 rounded-xl border border-border/60 bg-background/80 p-3">
+          className="mt-2 max-h-[min(40vh,22rem)] space-y-3 overflow-y-auto rounded-xl border border-border/60 bg-background/80 p-3">
           <p className="flex items-start gap-2 text-xs text-muted-foreground">
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             Local voices are shown only after Karen verifies plugin authorization

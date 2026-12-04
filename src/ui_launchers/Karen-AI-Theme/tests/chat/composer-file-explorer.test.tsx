@@ -28,7 +28,9 @@ describe("Composer file browser", () => {
     expect(calls.inventory).toHaveBeenCalledWith("selection");
     expect(calls.plugin).toHaveBeenCalledWith("file-explorer", { authorized: false, items: [] });
     expect(screen.getByText(/Attach selected files to save references in your draft/)).toBeTruthy();
-    expect(screen.getByText(/File contents are not read, and attached messages cannot be sent yet/)).toBeTruthy();
+    expect(screen.getByText(/File contents are not read during selection/)).toBeTruthy();
+    expect(screen.getByText(/Sending attached files is not supported in this conversation; remove references before sending/)).toBeTruthy();
+    expect(screen.queryByText(/Karen checks access, revision and supported content/)).toBeNull();
     fireEvent.click(button);
     expect(screen.queryByText("Shared file browser")).toBeNull();
     expect(button.getAttribute("aria-expanded")).toBe("false");
