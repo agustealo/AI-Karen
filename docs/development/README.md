@@ -16,6 +16,7 @@ This directory contains the current developer-facing architecture and engineerin
 
 ## Subsystem docs
 
+- [Karen Knowledge developer wiki and subsystem manifest](../wiki/knowledge/README.md) — proposed document intelligence, knowledge authority, Docker qualification and continuity.
 - [`KAREN_KNOWLEDGE_DEV_SHEET.md`](KAREN_KNOWLEDGE_DEV_SHEET.md) — proposed Docker-native knowledge authority, Docling qualification, ingestion, retrieval and consumer acceptance (implementation not yet certified).
 - [`CORTEX_RUNTIME.md`](CORTEX_RUNTIME.md) — CORTEX decision authority, ChatRuntime execution authority, cognitive contracts, assistant profile boundaries.
 - [`MEMORY.md`](MEMORY.md) — STM, episodic, LTM, NeuroRecall, NeuroVault, PostgreSQL/Supabase, Redis, scope/governance.

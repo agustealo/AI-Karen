@@ -133,3 +133,7 @@ Upstream sources checked 2026-12-04:
 8. KKNOW-07: exact-head Docker production CPU/ARM, offline restart/reindex/restore/delete, real browser and per-profile licensing/redistribution evidence; no release claim before gates.
 
 Evidence: pinned source inspection and upstream documentation/license review only. Caller completeness, resolved dependency lock, model manifest, container build, benchmarks, migration, actual inference, browser and legal sign-off remain NOT_RUN. No runtime/dependency modifications in this planning PR.
+
+## KKNOW-01B.0 / 01B.1a advancement (2026-12-04)
+
+[Wiki and manifest](../wiki/knowledge/README.md) established; [continuity](../wiki/knowledge/CONTINUITY.md) owns the active checkpoint. Current source confirms ContentSourceHost runtime attachment evidence is text/plain with original-byte digest verification, not arbitrary binary support. Existing plan and operation digest fences remain intact. Docling Slim 2.152.0 chosen as a published qualification candidate (not latest or production approved); upstream metadata and wheel digest recorded in continuity. Added isolated model-free Markdown/table/hierarchical-chunk Docker fixture and scoped proof workflow. Actual execution NOT_RUN at authoring; local Docker unavailable and GitHub clone DNS failure observed. No changes to production dependency profiles, runtime, migrations or global manifest (overlap with #1484). Next inspect exact-head CI and resolved dependency inventory before PDF/OCR, ARM and license qualification.
