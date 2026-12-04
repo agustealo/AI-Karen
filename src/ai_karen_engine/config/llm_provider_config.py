@@ -60,6 +60,7 @@ PROVIDER_CLASS_MODULES: Dict[str, str] = {
     "OpenAIProvider": "ai_karen_engine.integrations.providers.openai_provider",
     "OpenAICompatibleProvider": "ai_karen_engine.integrations.providers.openai_compatible_provider",
     "GeminiProvider": "ai_karen_engine.integrations.providers.gemini_provider",
+    "BedrockProvider": "ai_karen_engine.integrations.providers.bedrock_provider",
     "DeepseekProvider": "ai_karen_engine.integrations.providers.deepseek_provider",
     "HuggingFaceProvider": "ai_karen_engine.integrations.providers.huggingface_provider",
     "CopilotKitProvider": "ai_karen_engine.integrations.providers.copilotkit_provider",
@@ -900,7 +901,17 @@ class LLMProviderConfigManager:
         if not config or not config.authentication.api_key_env_var:
             return None
 
-        return self._read_secret_api_key(config.authentication.api_key_env_var)
+        value = self._read_secret_api_key(config.authentication.api_key_env_var)
+        if value:
+            return value
+
+        if provider_name == "amazon-nova":
+            access_key = os.getenv("AWS_ACCESS_KEY_ID", "").strip()
+            secret_key = os.getenv("AWS_SECRET_ACCESS_KEY", "").strip()
+            if access_key and secret_key:
+                return secret_key
+
+        return None
 
     def has_api_key(self, provider_name: str) -> bool:
         """Return ``True`` when a provider has a configured API key."""
@@ -1698,7 +1709,7 @@ class LLMProviderConfigManager:
             ProviderConfig(
                 name="amazon-nova",
                 display_name="Amazon Nova",
-                description="Amazon Nova family via Bedrock-compatible runtime",
+                description="Amazon Nova family on Amazon Bedrock via the native Converse API",
                 provider_type=ProviderType.EXTERNAL,
                 priority=71,
                 endpoint=ProviderEndpoint(
@@ -1714,28 +1725,50 @@ class LLMProviderConfigManager:
                 ),
                 models=[
                     ProviderModel(
-                        id="amazon.nova-pro-v1:0",
-                        name="Amazon Nova Pro",
+                        id="amazon.nova-2-lite-v1:0",
+                        name="Amazon Nova 2 Lite",
                         family="nova",
-                        capabilities={"text", "reasoning", "vision"},
+                        capabilities={"text", "reasoning", "vision", "tool_use"},
                         context_length=300000,
                         max_tokens=8192,
                         supports_streaming=True,
                         supports_vision=True,
+                        supports_functions=True,
+                    ),
+                    ProviderModel(
+                        id="amazon.nova-pro-v1:0",
+                        name="Amazon Nova Pro",
+                        family="nova",
+                        capabilities={"text", "reasoning", "vision", "tool_use"},
+                        context_length=300000,
+                        max_tokens=8192,
+                        supports_streaming=True,
+                        supports_vision=True,
+                        supports_functions=True,
                     ),
                     ProviderModel(
                         id="amazon.nova-lite-v1:0",
                         name="Amazon Nova Lite",
                         family="nova",
-                        capabilities={"text", "vision"},
+                        capabilities={"text", "vision", "tool_use"},
                         context_length=300000,
                         max_tokens=8192,
                         supports_streaming=True,
                         supports_vision=True,
+                        supports_functions=True,
+                    ),
+                    ProviderModel(
+                        id="amazon.nova-micro-v1:0",
+                        name="Amazon Nova Micro",
+                        family="nova",
+                        capabilities={"text"},
+                        context_length=128000,
+                        max_tokens=8192,
+                        supports_streaming=True,
                     ),
                 ],
                 default_model="amazon.nova-lite-v1:0",
-                capabilities={"streaming", "vision", "bedrock"},
+                capabilities={"streaming", "vision", "tool_use", "bedrock"},
                 limits=ProviderLimits(
                     concurrent_requests=5,
                     max_context_length=300000,

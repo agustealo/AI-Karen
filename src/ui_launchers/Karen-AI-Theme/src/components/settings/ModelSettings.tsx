@@ -1188,6 +1188,19 @@ export default function ModelSettings() {
                             <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-bold">Encrypted Backend Storage</p>
                           </div>
 
+                          {selectedProviderDetails.id === 'amazon-nova' && (
+                            <div className="rounded-lg border border-border/40 bg-background/40 p-3 text-xs text-muted-foreground space-y-1.5">
+                              <p className="font-semibold text-foreground/80">AWS credential options (Amazon Bedrock)</p>
+                              <p>
+                                Paste a JSON blob: <code className="font-mono">{'{"access_key_id": "...", "secret_access_key": "...", "session_token": "...", "region": "us-east-1"}'}</code>
+                              </p>
+                              <p>
+                                Or paste only your AWS secret access key while <code className="font-mono">AWS_ACCESS_KEY_ID</code> is set.
+                                An existing AWS profile or the standard <code className="font-mono">AWS_ACCESS_KEY_ID</code> / <code className="font-mono">AWS_SECRET_ACCESS_KEY</code> environment variables also work without a stored secret.
+                              </p>
+                            </div>
+                          )}
+
                           {canManageRuntime && selectedProviderDetails.api_key_configured && (
                             <div className="flex justify-end">
                               <Button variant="outline" size="sm" onClick={handleClearApiKey} disabled={!canManageRuntime || isClearingKey} className="h-7 text-[10px] font-bold border-destructive/40 bg-destructive/5 text-destructive hover:bg-destructive/10">

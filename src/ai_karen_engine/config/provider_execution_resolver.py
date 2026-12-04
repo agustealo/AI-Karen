@@ -92,6 +92,11 @@ FIRST_CLASS_PROVIDER_SPECS: Dict[str, Dict[str, str]] = {
         "adapter_class": "GeminiProvider",
         "execution_family": "first_class_adapter",
     },
+    "amazon-nova": {
+        "runtime_engine": "bedrock",
+        "adapter_class": "BedrockProvider",
+        "execution_family": "first_class_adapter",
+    },
     "deepseek": {
         "runtime_engine": "deepseek",
         "adapter_class": "DeepseekProvider",
@@ -119,7 +124,6 @@ OPENAI_COMPATIBLE_PROVIDER_IDS = {
     "anthropic",
     "meta",
     "azure",
-    "amazon-nova",
     "moonshot",
     "mistral",
     "xai",

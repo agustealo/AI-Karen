@@ -1211,7 +1211,29 @@ async def get_provider_models(
             live_discovery_failed = True
             logger.warning("Local model discovery unavailable for %s", normalized_id, exc_info=True)
 
-        if target_url and provider.provider_type in {ProviderType.REMOTE, ProviderType.HYBRID, ProviderType.CUSTOM}:
+        if normalized_id == "amazon-nova":
+            try:
+                from ai_karen_engine.integrations.providers.bedrock_provider import (
+                    discover_bedrock_model_ids,
+                    read_stored_bedrock_secret,
+                )
+
+                live_models = await asyncio.to_thread(
+                    discover_bedrock_model_ids,
+                    read_stored_bedrock_secret(),
+                )
+                for name in live_models:
+                    by_id[name] = ProviderModelPayload(
+                        id=name, name=name, family="nova",
+                        capabilities=[], is_installed=False, source="provider_live",
+                    )
+            except Exception as exc:
+                live_discovery_failed = True
+                logger.warning(
+                    "remote_model_discovery_unavailable",
+                    extra={"provider": normalized_id, "error_type": type(exc).__name__},
+                )
+        elif target_url and provider.provider_type in {ProviderType.REMOTE, ProviderType.HYBRID, ProviderType.CUSTOM}:
             from ai_karen_engine.core.model_runtime.provider_execution import (
                 discover_openai_compatible_model_ids,
             )
@@ -1330,6 +1352,8 @@ async def validate_provider_settings(
         provider = get_provider_config_manager().get_provider(provider_id)
         if provider is None or not provider.enabled:
             return {**unverified, "message": "Provider is unavailable"}
+        if provider_id == "amazon-nova":
+            return _validate_amazon_nova_credentials(request.api_key)
         if provider.authentication.type != AuthenticationType.API_KEY:
             return {
                 **unverified,
@@ -1555,7 +1579,10 @@ async def build_model_settings_payload() -> Dict[str, Any]:
 
         # Required config fields
         required_fields = []
-        if provider.authentication and provider.authentication.type == AuthenticationType.API_KEY:
+        if provider.authentication and provider.authentication.type in {
+            AuthenticationType.API_KEY,
+            AuthenticationType.CUSTOM,
+        }:
             required_fields.append("api_key")
         if _supports_base_url_override(provider):
             required_fields.append("base_url")
@@ -1579,7 +1606,10 @@ async def build_model_settings_payload() -> Dict[str, Any]:
             supports_model_discovery=bool(execution_spec.get("supports_model_discovery")),
             supports_base_url_override=_supports_base_url_override(provider),
             default_base_url=provider.endpoint.base_url if provider.endpoint else None,
-            requires_api_key=bool(provider.authentication and provider.authentication.type == AuthenticationType.API_KEY),
+            requires_api_key=bool(provider.authentication and provider.authentication.type in {
+                AuthenticationType.API_KEY,
+                AuthenticationType.CUSTOM,
+            }),
             api_key_status=api_key_status,
             api_key_configured=api_key_status == "configured",
             api_key_env_var=provider.authentication.api_key_env_var if provider.authentication else None,
@@ -1646,18 +1676,91 @@ def _get_provider_override(provider_name: str) -> Dict[str, Any]:
 def _get_api_key_status(provider_name: str, provider: ProviderConfig) -> str:
     if not provider.authentication or provider.authentication.type == AuthenticationType.NONE:
         return "not_required"
-    
+
     secret_manager = get_secret_manager()
     secret_name = SECRET_NAMES.get(provider_name)
     if secret_name and secret_manager.get_secret(secret_name):
         return "configured"
-    
+
     # Check env var
     env_var = provider.authentication.api_key_env_var
     if env_var and os.getenv(env_var):
         return "configured"
-        
+
+    # Amazon Bedrock also accepts the standard AWS credential sources.
+    if provider_name == "amazon-nova":
+        if os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY"):
+            return "configured"
+        try:
+            from ai_karen_engine.integrations.providers.bedrock_provider import (
+                default_chain_candidate_present,
+            )
+
+            if default_chain_candidate_present():
+                return "configured"
+        except Exception:
+            pass
+
     return "missing"
+
+
+def _validate_amazon_nova_credentials(api_key: Optional[str]) -> Dict[str, Any]:
+    """Verify AWS credentials against Bedrock with a live foundation-model listing.
+
+    A submitted candidate is verified directly. Without a candidate the stored
+    workspace credential (or ambient AWS credentials) is verified instead.
+    """
+    unverified = {
+        "valid": False,
+        "status": "unverified",
+        "message": "AWS credentials could not be verified",
+        "models_discovered": 0,
+    }
+
+    try:
+        from ai_karen_engine.integrations.providers.bedrock_provider import (
+            read_stored_bedrock_secret,
+            verify_bedrock_credentials,
+        )
+    except Exception:
+        logger.warning(
+            "provider_credential_validation_failed",
+            extra={"provider": "amazon-nova", "error_type": "import_error"},
+        )
+        return unverified
+
+    candidate = (api_key or "").strip()
+    try:
+        if candidate:
+            result = verify_bedrock_credentials(candidate)
+        else:
+            stored = read_stored_bedrock_secret()
+            if not stored:
+                return {
+                    **unverified,
+                    "message": "Enter AWS credentials to verify",
+                }
+            result = verify_bedrock_credentials(stored)
+    except Exception:
+        logger.warning(
+            "provider_credential_validation_failed",
+            extra={"provider": "amazon-nova", "error_type": "verification_error"},
+        )
+        return unverified
+
+    if result.get("valid"):
+        return {
+            "valid": True,
+            "status": "verified",
+            "message": str(result.get("message") or "AWS credentials verified with Bedrock"),
+            "models_discovered": int(result.get("models_discovered") or 0),
+        }
+
+    return {
+        **unverified,
+        "status": str(result.get("status") or "unverified"),
+        "message": str(result.get("message") or unverified["message"]),
+    }
 
 
 def _get_saved_api_key(provider_name: str, provider: ProviderConfig) -> Optional[str]:

@@ -37,6 +37,7 @@ sentence-transformers
 huggingface_hub
 google-generativeai
 openai==2.32.0
+boto3>=1.34.0
 requests
 scikit-learn
 -r requirements/spacy.txt
