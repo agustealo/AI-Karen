@@ -1156,3 +1156,54 @@ def test_paired_coverage_preserves_empty_inventory_denominator_and_rejects_forei
     assert report["planned_pairs"] == len(FORMALIZATION_COMPARISON_CASES)
     assert report["comparable_deduction_pairs"] == 0
     assert report["outcomes"] == {"missing_or_duplicate_arm": report["planned_pairs"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dual,compact,formal", [
+    ("", "", ""), ("enabled", "", ""), ("", "enabled", ""),
+    ("enabled", "", "enabled"),
+])
+async def test_compact_comparison_requires_its_own_explicit_opt_in(monkeypatch, dual, compact, formal):
+    from scripts.ci.verification_strategy_pair_live_proof import run_compact_comparison
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", dual)
+    monkeypatch.setenv("KAREN_CI_COMPACT_COMPARISON", compact)
+    monkeypatch.setenv("KAREN_CI_FORMALIZATION_COMPARISON", formal)
+    with pytest.raises(LiveStrategyProofError, match="isolated_ci_approval_or_identity_missing"):
+        await run_compact_comparison(user_id="u", tenant_id="t", model="local")
+
+
+@pytest.mark.parametrize("raw,compact,expected", [
+    ("supported", "supported", "both_correct"),
+    ("contradicted", "supported", "compact_improved"),
+    ("supported", "contradicted", "compact_regressed"),
+    ("contradicted", "insufficient_evidence", "both_incorrect"),
+    ("unavailable", "supported", "unscored_deduction"),
+])
+def test_compact_paired_coverage_compares_raw_not_reconciled(raw, compact, expected):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, comparison_paired_coverage,
+    )
+
+    case = FORMALIZATION_COMPARISON_CASES[0]
+    base = dict(case_id=case.case_id, verified_generation=True, verified_assessment=True,
+                charged_model_calls=2, meter_exhausted=False, exact_candidate_pair=True,
+                gold_matched=True, gold_label="supported", expected_abstention=False,
+                status="observed", deduction_matches=True)
+    rows = [dict(base, arm="ordinary", ordinary_label="supported", raw_provider_label=raw),
+            dict(base, arm="compact", compact_label=compact, deduction_matches=compact == "supported")]
+    report = comparison_paired_coverage(rows, experimental_arm="compact")
+    assert report["outcomes"][expected] == 1
+    assert report["planned_pairs"] == len(FORMALIZATION_COMPARISON_CASES)
+    assert report["production_qualification"] is False
+
+
+def test_compact_comparison_entrypoint_retains_partial_diagnostic(monkeypatch, capsys):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    async def partial(**kwargs):
+        return {"status": "diagnostic_only", "stop_reason": "assessment_deadline"}
+
+    monkeypatch.setattr(proof, "run_compact_comparison", partial)
+    assert proof.compact_comparison_main() == 1
+    assert json.loads(capsys.readouterr().out)["compact_comparison"]["stop_reason"] == "assessment_deadline"

@@ -1018,12 +1018,12 @@ def score_formalization_comparison(case, binding, observation) -> dict[str, Any]
     return report
 
 
-def comparison_coverage(rows) -> dict[str, Any]:
+def comparison_coverage(rows, *, experimental_arm: str = "formalization") -> dict[str, Any]:
     """Report all denominators, including unmatched and unavailable arms."""
     from collections import Counter
 
     report = {}
-    for arm in ("ordinary", "formalization"):
+    for arm in ("ordinary", experimental_arm):
         selected = [row for row in rows if row["arm"] == arm]
         report[arm] = {
             "planned": len(selected),
@@ -1048,7 +1048,7 @@ def comparison_coverage(rows) -> dict[str, Any]:
     return report
 
 
-def comparison_paired_coverage(rows) -> dict[str, Any]:
+def comparison_paired_coverage(rows, *, experimental_arm: str = "formalization") -> dict[str, Any]:
     """Compare only independently generated, identical, reviewed candidates.
 
     This consumes internal sanitized diagnostic rows after runtime transport
@@ -1075,10 +1075,10 @@ def comparison_paired_coverage(rows) -> dict[str, Any]:
             outcomes["missing_or_duplicate_arm"] += 1
             continue
         arms = {row["arm"]: row for row in group}
-        if set(arms) != {"ordinary", "formalization"}:
+        if set(arms) != {"ordinary", experimental_arm}:
             outcomes["missing_or_duplicate_arm"] += 1
             continue
-        ordinary, formal = arms["ordinary"], arms["formalization"]
+        ordinary, formal = arms["ordinary"], arms[experimental_arm]
         if any(
             row.get("verified_generation") is not True
             or row.get("verified_assessment") is not True
@@ -1116,6 +1116,28 @@ def comparison_paired_coverage(rows) -> dict[str, Any]:
         ):
             outcomes["unscored_deduction"] += 1
             continue
+        if experimental_arm == "compact":
+            # Compare raw provider judgments, not a compact proposal against
+            # a BeliefEngine-reconciled canonical verdict.
+            labels = {"supported", "contradicted", "insufficient_evidence"}
+            raw = ordinary.get("raw_provider_label")
+            compact = formal.get("compact_label")
+            if (
+                formal.get("status") != "observed"
+                or type(raw) is not str or raw not in labels
+                or type(compact) is not str or compact not in labels
+                or type(formal.get("deduction_matches")) is not bool
+                or formal["deduction_matches"] is not (compact == formal["gold_label"])
+            ):
+                outcomes["unscored_deduction"] += 1
+                continue
+            before, after = raw == ordinary["gold_label"], compact == formal["gold_label"]
+            outcomes[
+                "both_correct" if before and after else
+                "compact_improved" if after else
+                "compact_regressed" if before else "both_incorrect"
+            ] += 1
+            continue
         if formal["expected_abstention"] is True:
             # Abstention correctness is separate from deduction improvement.
             if (
@@ -1152,10 +1174,12 @@ def comparison_paired_coverage(rows) -> dict[str, Any]:
         ] += 1
 
     comparable = sum(outcomes[key] for key in (
-        "both_correct", "formalization_improved", "formalization_regressed", "both_incorrect",
+        "both_correct", "formalization_improved", "formalization_regressed",
+        "compact_improved", "compact_regressed", "both_incorrect",
     ))
     return {
-        "report_version": "paired_reviewed_deduction_v1",
+        "report_version": ("paired_reviewed_raw_compact_v1" if experimental_arm == "compact"
+                           else "paired_reviewed_deduction_v1"),
         "planned_pairs": len(groups),
         "comparable_deduction_pairs": comparable,
         "noncomparable_pairs": len(groups) - comparable,
@@ -1170,6 +1194,28 @@ async def run_formalization_comparison(
     *, user_id: str, tenant_id: str, model: str, provider: str = "ollama",
     authenticated_context: Any = None,
 ) -> dict[str, Any]:
+    """Compatibility entry point for the original two-arm diagnostic."""
+    return await _run_assessment_comparison(
+        user_id=user_id, tenant_id=tenant_id, model=model, provider=provider,
+        authenticated_context=authenticated_context, experimental_arm="formalization",
+    )
+
+
+async def run_compact_comparison(
+    *, user_id: str, tenant_id: str, model: str, provider: str = "ollama",
+    authenticated_context: Any = None,
+) -> dict[str, Any]:
+    """Explicit isolated compact comparison, never selected by acceptance main."""
+    return await _run_assessment_comparison(
+        user_id=user_id, tenant_id=tenant_id, model=model, provider=provider,
+        authenticated_context=authenticated_context, experimental_arm="compact",
+    )
+
+
+async def _run_assessment_comparison(
+    *, user_id: str, tenant_id: str, model: str, provider: str,
+    authenticated_context: Any, experimental_arm: str,
+) -> dict[str, Any]:
     """Explicit isolated diagnostic; never called by ordinary chat or run_pair.
 
     Invoke this coroutine explicitly from the authenticated ephemeral CI host.
@@ -1179,10 +1225,12 @@ async def run_formalization_comparison(
     Generate independently before each assessment. No retries, substituted
     candidates, additional calls, widened budgets, persistence or gate changes.
     """
+    opt_in = {"formalization": "KAREN_CI_FORMALIZATION_COMPARISON",
+              "compact": "KAREN_CI_COMPACT_COMPARISON"}.get(experimental_arm)
     if not (
-        user_id and tenant_id and model and provider in {"ollama", "ollama-local"}
+        opt_in and user_id and tenant_id and model and provider in {"ollama", "ollama-local"}
         and os.environ.get("KAREN_CI_DUAL_STRATEGY_PROOF") == "enabled"
-        and os.environ.get("KAREN_CI_FORMALIZATION_COMPARISON") == "enabled"
+        and os.environ.get(opt_in) == "enabled"
     ):
         raise LiveStrategyProofError("isolated_ci_approval_or_identity_missing")
     from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
@@ -1210,7 +1258,7 @@ async def run_formalization_comparison(
     stop_reason = None
     for index, case in enumerate(FORMALIZATION_COMPARISON_CASES):
         # Counterbalance order; this is not randomized selection.
-        arms = ("ordinary", "formalization") if index % 2 == 0 else ("formalization", "ordinary")
+        arms = ("ordinary", experimental_arm) if index % 2 == 0 else (experimental_arm, "ordinary")
         candidates = {}
         pair_rows = []
         for arm in arms:
@@ -1255,7 +1303,7 @@ async def run_formalization_comparison(
                     request, decision, plan, meter,
                     reasoning_preflight={"verification_incomplete": True},
                     candidate_sink=captured.append,
-                    capture_formalization_candidate=arm == "formalization",
+                    capture_formalization_candidate=arm == experimental_arm,
                 )
                 row["generation_ms"] = round((time.perf_counter() - started) * 1000, 2)
                 require_gateway_receipt(
@@ -1304,11 +1352,16 @@ async def run_formalization_comparison(
                     receipt = evidence[0] if len(evidence) == 1 else None
                     projection = receipt.to_transport_projection() if receipt is not None else None
                     transport = receipt.transport if projection is not None else None
-                else:
+                elif arm == "formalization":
                     observation = await runtime._observe_premise_formalization(
                         request, decision, plan, meter, candidate, binding,
                     )
                     transport = observation.transport
+                else:
+                    compact_result = await runtime._observe_compact_premise_assessment(
+                        request, decision, plan, meter, candidate, binding,
+                    )
+                    transport = compact_result[1] if compact_result is not None else None
                 row["assessment_ms"] = round((time.perf_counter() - phase_started) * 1000, 2)
                 after = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
                 require_calibration_revision(registry, generated, after, endpoint=endpoint, model=model)
@@ -1362,10 +1415,38 @@ async def run_formalization_comparison(
                                                   if gold is not None and label is not None else None),
                                    false_refutation=(label == "contradicted" and gold.expected_label != "contradicted"
                                                      if gold is not None and label is not None else None))
-                    else:
+                    elif arm == "formalization":
                         row["verified_assessment"] = True
                         row.update(status=observation.status,
                                    **score_formalization_comparison(case, binding, observation))
+                    else:
+                        from ai_karen_engine.services.response.response_contracts import CompactPremiseAssessmentInput
+                        from ai_karen_engine.services.response.response_validator import ResponseValidator
+                        checked = await ResponseValidator.inspect_compact_premise_assessment(
+                            CompactPremiseAssessmentInput(binding), transport.completion, transport.result,
+                            context=request.context, plan=plan, meter=meter,
+                        )
+                        if not (
+                            checked is not None and checked == compact_result[0]
+                            and request.context.original_runtime_model_plan(meter) is plan
+                            and enforcer.verifies_chat_model_policy(context=request.context, plan=plan)
+                            and candidate.text == binding.candidate == text
+                            and request.messages[-1]["content"] == case.premise
+                            and meter.model_calls == 2 and not meter.exhausted
+                            and transport.admission.verifies_consumed_structured_completion(
+                                transport.completion, transport.result,
+                            )
+                        ):
+                            raise LiveStrategyProofError("gateway_provenance_unverified")
+                        label = checked.label
+                        row.update(
+                            status="observed", verified_assessment=True, compact_label=label,
+                            deduction_matches=(label == gold.expected_label if gold is not None else None),
+                            false_support=(label == "supported" and gold.expected_label != "supported"
+                                           if gold is not None else None),
+                            false_refutation=(label == "contradicted" and gold.expected_label != "contradicted"
+                                              if gold is not None else None),
+                        )
             except ExecutionDeadlineExceeded:
                 row["status"] = f"{stage}_deadline"
                 row[f"{stage}_ms"] = round((time.perf_counter() - phase_started) * 1000, 2)
@@ -1384,12 +1465,14 @@ async def run_formalization_comparison(
             # from missing evidence. Only the former may proceed.
             if not row["verified_generation"] or not row["verified_assessment"]:
                 stop_reason = row["status"]
-        paired = len(candidates) == 2 and candidates["ordinary"] == candidates["formalization"]
+        paired = len(candidates) == 2 and candidates["ordinary"] == candidates[experimental_arm]
         for row in pair_rows:
             row["exact_candidate_pair"] = paired
             rows.append(row)
     return {
-        "status": "diagnostic_only", "version": FORMALIZATION_COMPARISON_VERSION,
+        "status": "diagnostic_only",
+        "version": ("original_generation_compact_comparison_v1" if experimental_arm == "compact"
+                    else FORMALIZATION_COMPARISON_VERSION),
         "inventory_sha256": formalization_comparison_inventory_sha256(),
         "planned_arms": 2 * len(FORMALIZATION_COMPARISON_CASES),
         "observed_arms": sum(row["status"] != "not_attempted" for row in rows),
@@ -1397,8 +1480,8 @@ async def run_formalization_comparison(
         "stop_reason": stop_reason,
         "exact_candidate_pairs": sum(row["exact_candidate_pair"] for row in rows) // 2,
         "gold_matched_arms": sum(row["gold_matched"] for row in rows),
-        "coverage": comparison_coverage(rows),
-        "paired_coverage": comparison_paired_coverage(rows),
+        "coverage": comparison_coverage(rows, experimental_arm=experimental_arm),
+        "paired_coverage": comparison_paired_coverage(rows, experimental_arm=experimental_arm),
         "charged_model_calls": sum(row["charged_model_calls"] for row in rows),
         "manifest_sha256": suite_manifest,
         "executed_model_revision_proven": False, "semantic_equivalence_proven": False,
@@ -1408,9 +1491,18 @@ async def run_formalization_comparison(
 
 
 def comparison_main() -> int:
-    """Explicit diagnostic entry point; never selected by acceptance main."""
+    """Original explicit diagnostic entry point."""
+    return _comparison_main(run_formalization_comparison, "formalization_comparison")
+
+
+def compact_comparison_main() -> int:
+    """Explicit compact diagnostic entry point; never selected by acceptance main."""
+    return _comparison_main(run_compact_comparison, "compact_comparison")
+
+
+def _comparison_main(runner, report_key: str) -> int:
     try:
-        result = asyncio.run(run_formalization_comparison(
+        result = asyncio.run(runner(
             user_id=os.environ.get("KAREN_CI_DUAL_USER_ID", ""),
             tenant_id=os.environ.get("KAREN_CI_DUAL_TENANT_ID", ""),
             model=os.environ.get("KAREN_CI_DUAL_MODEL", ""),
@@ -1427,12 +1519,12 @@ def comparison_main() -> int:
             "policy_scope_or_reasoning_authorization_denied",
         }
         code = str(exc)
-        print(json.dumps({"formalization_comparison_failure": {
+        print(json.dumps({f"{report_key}_failure": {
             "status": "failed", "error_code": code if code in known else "unclassified",
             "error_type": type(exc).__name__,
         }}, sort_keys=True), file=sys.stderr)
         return 1
-    print(json.dumps({"formalization_comparison": result}, sort_keys=True))
+    print(json.dumps({report_key: result}, sort_keys=True))
     # A partially observed run is evidence, not successful diagnostic
     # completion. Mandatory acceptance remains independently authoritative.
     return 1 if result.get("stop_reason") is not None else 0
