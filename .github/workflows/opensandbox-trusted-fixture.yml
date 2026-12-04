@@ -5,6 +5,8 @@ on:
     paths:
       - scripts/ci/opensandbox_trusted_fixture.py
       - scripts/ci/opensandbox_candidate.json
+      - scripts/ci/verify_opensandbox_artifacts.py
+      - tests/ci/test_opensandbox_artifacts.py
       - tests/ci/test_opensandbox_trusted_fixture.py
       - .github/workflows/opensandbox-trusted-fixture.yml
   workflow_dispatch:
@@ -22,6 +24,30 @@ jobs:
         with:
           python-version: "3.11"
       - name: Compile fixture source
-        run: python -m py_compile scripts/ci/opensandbox_trusted_fixture.py
+        run: python -m py_compile scripts/ci/opensandbox_trusted_fixture.py scripts/ci/verify_opensandbox_artifacts.py
       - name: Offline fixture contract (not live runtime evidence)
-        run: python -m unittest discover -s tests/ci -p test_opensandbox_trusted_fixture.py -v
+        run: python -m unittest discover -s tests/ci -p 'test_opensandbox_*.py' -v
+
+  download-only-identity:
+    needs: offline-contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify published bytes and manifests (not runtime or production acceptance)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci/verify_opensandbox_artifacts.py --report opensandbox-identity.json --provenance
+      - name: Publish bounded identity evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensandbox-identity-report
+          path: opensandbox-identity.json
+          if-no-files-found: error
+          retention-days: 14
