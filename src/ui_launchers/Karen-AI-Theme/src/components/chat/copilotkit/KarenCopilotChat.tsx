@@ -45,6 +45,7 @@ export interface KarenCopilotChatProps {
   fileExplorerPluginId?: string;
   onOpenAgents?: () => void;
   onOpenPlugins?: () => void;
+  allowCapabilityInspection?: boolean;
   /** Canonical SessionProvider creation, available only in the full consumer workspace. */
   onStartNewConversation?: () => Promise<void>;
   onOpenTasks?: () => void;
@@ -61,6 +62,7 @@ export function KarenCopilotChat({
   modelControls,
   onOpenAgents,
   onOpenPlugins,
+  allowCapabilityInspection = false,
   fileExplorerPluginId,
   onStartNewConversation,
   onOpenTasks,
@@ -137,6 +139,7 @@ export function KarenCopilotChat({
               className="flex min-h-0 min-w-0 flex-1 flex-col">
               <KarenCopilotControlledChat key={conversationId} conversationId={conversationId} onBusyChange={onBusyChange} onOpenAgents={onOpenAgents} fileExplorerPluginId={fileExplorerPluginId}
                 modelControls={modelControls} onOpenPlugins={onOpenPlugins}
+                allowCapabilityInspection={allowCapabilityInspection}
                 personaControls={<KarenPersonaSelector onStartNewConversation={onStartNewConversation} />} />
             </div>
             <KarenCopilotVerifiedRail />

@@ -25,7 +25,7 @@ import {
   KarenCopilotUserSlot,
 } from "./KarenCopilotVerifiedHistory";
 import { useKarenPersistedDraft, MAX_DRAFT_ATTACHMENTS, retryIdentity, type DraftAttachment, type RetainedRetryDraft } from "./useKarenPersistedDraft";
-import { FileText, PlugZap, Plus, X } from "lucide-react";
+import { FileText, ListChecks, PlugZap, Plus, X } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 // Native SDK add-menu slot, with a stable component identity across draft edits.
@@ -81,6 +81,8 @@ function KarenComposerAccessorySlot() {
   );
 }
 
+// Existing CORTEX runtime.inspect regression covers this exact user question.
+const CAPABILITY_INSPECTION_PROMPT = "What tools do you currently have available?";
 const MAX_INPUT_CHARS = 65536;
 const RUN_ID = /^[A-Za-z0-9_-]{1,100}$/;
 type StopReceipt = {
@@ -135,6 +137,7 @@ export function KarenCopilotControlledChat({
   modelControls,
   onOpenAgents,
   onOpenPlugins,
+  allowCapabilityInspection = false,
   fileExplorerPluginId,
 }: {
   conversationId: string;
@@ -143,6 +146,8 @@ export function KarenCopilotControlledChat({
   modelControls?: ReactNode;
   onOpenAgents?: () => void;
   onOpenPlugins?: () => void;
+  /** Presentation affordance only; never a runtime permission grant. */
+  allowCapabilityInspection?: boolean;
   fileExplorerPluginId?: string;
 }) {
   const { agent, isReady, refreshVerifiedHistory, recoveryRun, revisionBoundSubmission, attachmentDraftSubmission } = useKarenScopedAgent();
@@ -206,7 +211,7 @@ export function KarenCopilotControlledChat({
   const [failedSubmission, setFailedSubmission] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const {
-    draft, setText: setDraftText, readText: readDraftText,
+    draft, setText: setDraftText, readText: readDraftText, prepareEmptyDraft,
     attachments, updateAttachments,
     status: draftStatus, synced: draftSynced, failureStatus: draftFailureStatus, prepareSubmission,
     prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft,
@@ -256,6 +261,18 @@ export function KarenCopilotControlledChat({
     submitting || failedSubmission !== null;
   const capabilityNavigationDisabled = !isReady || attachmentEditsDisabled || !draftSynced ||
     Boolean(recoveryRun) || finalityHold !== null;
+  const capabilityInspectionDisabled = capabilityNavigationDisabled ||
+    draft !== "" || attachments.length !== 0 || agent.threadId !== conversationId;
+  const prepareCapabilityInspection = (dismiss: () => void) => {
+    if (!allowCapabilityInspection || capabilityInspectionDisabled || !mounted.current ||
+        submitPending.current || finalityHoldRef.current || sdkSubmitClearFence.current ||
+        agent.isRunning || agent.threadId !== conversationId) return;
+    // The draft hook owns the synchronous empty/synced check and ordinary CAS.
+    // No agent call, forwarded hint, or message insertion is made here.
+    if (!prepareEmptyDraft(CAPABILITY_INSPECTION_PROMPT)) return;
+    setError(null);
+    dismiss();
+  };
   const navigateCapabilityWorkspace = (navigate: () => void, dismiss: () => void) => {
     if (capabilityNavigationDisabled || submitPending.current || agent.threadId !== conversationId) return;
     // The persistent chat stays mounted when dashboard navigation hides it.
@@ -1070,7 +1087,7 @@ export function KarenCopilotControlledChat({
       )}
       <div data-testid="karen-copilot-sdk-chat"
         className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <ComposerCapabilities.Provider value={{ modelControls, accessories: composerAccessories, capabilities: fileExplorerPluginId || onOpenAgents || onOpenPlugins ? (dismiss) => (
+        <ComposerCapabilities.Provider value={{ modelControls, accessories: composerAccessories, capabilities: fileExplorerPluginId || onOpenAgents || onOpenPlugins || allowCapabilityInspection ? (dismiss) => (
           <div className="min-w-0 space-y-1">
             {fileExplorerPluginId && <KarenComposerFileExplorer
               key={conversationId + ":" + fileExplorerPluginId}
@@ -1082,6 +1099,21 @@ export function KarenCopilotControlledChat({
             {onOpenAgents && <KarenComposerAgentDiscovery
               onOpenAgents={() => navigateCapabilityWorkspace(onOpenAgents, dismiss)}
               disabled={capabilityNavigationDisabled} />}
+            {allowCapabilityInspection && (
+              <div className="min-w-0 px-3 pt-2">
+                <button type="button" disabled={capabilityInspectionDisabled}
+                  onClick={() => prepareCapabilityInspection(dismiss)}
+                  className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-input px-3 text-xs font-medium focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
+                  aria-describedby="karen-capability-inspection-help">
+                  <ListChecks aria-hidden="true" className="h-4 w-4" /> Inspect Karen&apos;s capabilities
+                </button>
+                <p id="karen-capability-inspection-help" className="mt-1 text-xs text-muted-foreground">
+                  {capabilityInspectionDisabled
+                    ? "Requires a saved, empty draft without file references or an unresolved run."
+                    : "Prepare a question about current capabilities. Review and send it yourself."}
+                </p>
+              </div>
+            )}
             {onOpenPlugins && (
               <div className="min-w-0 px-3 pt-2">
                 <button type="button" disabled={capabilityNavigationDisabled}

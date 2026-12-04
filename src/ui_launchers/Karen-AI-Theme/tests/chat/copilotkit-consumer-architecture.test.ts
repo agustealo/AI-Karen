@@ -368,6 +368,10 @@ describe("canonical CopilotKit chat ownership", () => {
     expect(controller).toContain("navigateCapabilityWorkspace(onOpenPlugins, dismiss)");
     expect(controller).toContain("Explore plugins &amp; tools");
     expect(controller).not.toContain('"/api/extensions/list"');
+    expect(consumer).toContain("allowCapabilityInspection={!strictInitialSession}");
+    expect(shell).toContain("allowCapabilityInspection={allowCapabilityInspection}");
+    expect(controller).toContain("prepareEmptyDraft(CAPABILITY_INSPECTION_PROMPT)");
+    expect(controller).toContain('const CAPABILITY_INSPECTION_PROMPT = "What tools do you currently have available?";');
   });
 
   it("retains canonical agent workspace handoff and model discovery", () => {

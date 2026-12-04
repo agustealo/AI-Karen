@@ -537,6 +537,7 @@ export function KarenCopilotConsumerChat({
         workspaceRunId={workspaceRunId}
         onOpenAgents={strictInitialSession ? undefined : onOpenAgents}
         onOpenPlugins={strictInitialSession ? undefined : onOpenPlugins}
+        allowCapabilityInspection={!strictInitialSession}
         fileExplorerPluginId={strictInitialSession ? undefined : fileExplorerPluginId}
         onBusyChange={handleBusyChange}
         onOpenTasks={strictInitialSession ? undefined : onOpenTasks}

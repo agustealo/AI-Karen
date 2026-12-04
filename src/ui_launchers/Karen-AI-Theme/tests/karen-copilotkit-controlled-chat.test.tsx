@@ -90,6 +90,13 @@ vi.mock("@/components/chat/copilotkit/useKarenPersistedDraft", async (importOrig
         setDraft(value);
       },
       readText: () => text.current,
+      prepareEmptyDraft: (value: string) => {
+        if (sdk.draftStatus !== "ready" || !sdk.draftSynced || text.current !== "" || attachments.length) return false;
+        sdk.draftWrites.push(value);
+        text.current = value;
+        setDraft(value);
+        return true;
+      },
       status: sdk.draftStatus,
       synced: sdk.draftSynced,
       failureStatus: sdk.draftFailureStatus,
@@ -344,6 +351,56 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     expect(screen.queryByTestId("karen-composer-capability-menu")).toBeNull();
     expect(sdk.runAgent).not.toHaveBeenCalled();
   });
+
+  it("prepares only the existing runtime inspection question and requires explicit send", async () => {
+    sdk.revisionBoundSubmission = true;
+    render(<KarenCopilotControlledChat conversationId={THREAD} allowCapabilityInspection />);
+    const question = "What tools do you currently have available?";
+    const add = screen.getByRole("button", { name: "Add to message" });
+    expect(screen.queryByRole("button", { name: "Inspect Karen's capabilities" })).toBeNull();
+    fireEvent.click(add);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect Karen's capabilities" }));
+    expect(screen.queryByTestId("karen-composer-capability-menu")).toBeNull();
+    expect(input().value).toBe(question);
+    expect(sdk.draftWrites).toEqual([question]);
+    expect(sdk.get).not.toHaveBeenCalled();
+    expect(sdk.post).not.toHaveBeenCalled();
+    expect(sdk.prepareRevision).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    fireEvent.click(add);
+    expect((screen.getByRole("button", { name: "Inspect Karen's capabilities" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(add);
+    act(() => input().onSubmitMessage(question));
+    await waitFor(() => expect(sdk.runAgent).toHaveBeenCalledTimes(1));
+    expect(sdk.agent.addMessage).toHaveBeenCalledWith({ id: "draft-v1-7", role: "user", content: question });
+    expect(sdk.runAgent).toHaveBeenCalledWith({ agent: sdk.agent });
+  });
+
+  it.each(["text", "whitespace", "attachment", "unsynced", "unavailable", "conflict", "busy", "recovery", "wrong-thread", "not-ready"] as const)(
+    "refuses capability draft preparation in %s state",
+    (state) => {
+      if (state === "attachment") sdk.initialAttachments = [{ source_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: "a".repeat(64) }];
+      if (state === "unsynced") sdk.draftSynced = false;
+      if (state === "unavailable" || state === "conflict") sdk.draftStatus = state;
+      if (state === "busy") sdk.agent.isRunning = true;
+      if (state === "recovery") sdk.recoveryRun = { runId: "previous-run", submissionId: "previous-turn", status: "interrupted" };
+      if (state === "wrong-thread") sdk.agent.threadId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      if (state === "not-ready") sdk.isReady = false;
+      render(<KarenCopilotControlledChat conversationId={THREAD} allowCapabilityInspection />);
+      if (state === "text" || state === "whitespace") act(() => input().onChange(state === "text" ? "Private draft" : " "));
+      const before = input().value;
+      const writes = [...sdk.draftWrites];
+      fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+      const inspect = screen.getByRole("button", { name: "Inspect Karen's capabilities" }) as HTMLButtonElement;
+      expect(inspect.disabled).toBe(true);
+      fireEvent.click(inspect);
+      expect(input().value).toBe(before);
+      expect(sdk.draftWrites).toEqual(writes);
+      expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+      expect(sdk.runAgent).not.toHaveBeenCalled();
+    },
+  );
 
   it("rejects malformed agent evidence without displaying an executable option", async () => {
     sdk.get.mockResolvedValue({ agents: [{ agent_id: "agent-one", name: "Unverified agent", lifecycle_state: "active", healthy: "true" }] });

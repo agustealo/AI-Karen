@@ -1838,6 +1838,10 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
       await add.click();
       const capabilities = page.getByTestId("karen-composer-capability-menu");
       await expect(capabilities.getByRole("button", { name: "Discover agents" })).toBeVisible();
+      const inspect = capabilities.getByRole("button", { name: "Inspect Karen's capabilities" });
+      await expect(inspect).toBeVisible();
+      // Cold-load acceptance must not alter an existing user's draft.
+      if (previousDraft !== "") await expect(inspect).toBeDisabled();
       await expect(textarea).toHaveValue(previousDraft);
       const bounds = await capabilities.boundingBox();
       expect(bounds).not.toBeNull();
