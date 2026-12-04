@@ -42,10 +42,14 @@ async def test_real_postgres_exact_run_stop_and_terminal_race(monkeypatch):
     url = os.getenv("CHAT_RUN_TEST_DATABASE_URL")
     if not url:
         pytest.skip("CHAT_RUN_TEST_DATABASE_URL not configured (real DB proof NOT run)")
-    if urlparse(url.replace("postgresql+asyncpg://", "postgresql://", 1)).path != (
-        "/karen_chat_run_test"
+    target = urlparse(url.replace("postgresql+asyncpg://", "postgresql://", 1))
+    if (
+        target.scheme != "postgresql" or target.hostname not in {"127.0.0.1", "localhost"}
+        or target.port != 5432 or target.path != "/karen_chat_run_test"
+        or target.query or target.fragment
+        or os.environ.get("KAREN_TEST_DISPOSABLE_DATABASE") != "1"
     ):
-        pytest.fail("Refusing to mutate a database other than karen_chat_run_test")
+        pytest.fail("Refusing proof outside explicitly disposable local karen_chat_run_test")
 
     dsn = url.replace("postgresql+asyncpg://", "postgresql://", 1)
     raw = await asyncpg.connect(dsn)
@@ -55,13 +59,11 @@ async def test_real_postgres_exact_run_stop_and_terminal_race(monkeypatch):
     )
 
     try:
+        assert not await raw.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname='public')"
+        ), "Refusing to modify an existing schema"
         await raw.execute(
             """
-            DROP TABLE IF EXISTS public.runtime_chat_runs CASCADE;
-            DROP TABLE IF EXISTS public.messages CASCADE;
-            DROP TABLE IF EXISTS public.conversations CASCADE;
-            DROP TABLE IF EXISTS public.auth_users CASCADE;
-            DROP TABLE IF EXISTS public.tenants CASCADE;
             CREATE TABLE public.tenants (id uuid PRIMARY KEY);
             CREATE TABLE public.auth_users (
                 user_id uuid PRIMARY KEY,
@@ -207,9 +209,35 @@ async def test_real_postgres_exact_run_stop_and_terminal_race(monkeypatch):
             **identity(run_id="tab-third"),
             request_id="third", correlation_id="third",
         ) is None
-        assert await worker_a.request_cancel(
-            **identity(run_id=winner.transport_run_id),
-        ) == "cancelling"
+        # A save transaction holding its exact lease serializes against Stop.
+        # Observe actual PostgreSQL blocking rather than assuming a sleep proves it.
+        stop = None
+        try:
+            async with real_scope(tenant_a, user_id=user_a) as tx:
+                assert await worker_a.lock_active_lease(winner, db_session=tx)
+                holder = (await tx.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+                stop = asyncio.create_task(worker_b.request_cancel(
+                    **identity(run_id=winner.transport_run_id),
+                ))
+                for _ in range(100):
+                    if await raw.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a "
+                        "WHERE $1 = ANY(pg_blocking_pids(a.pid)))", holder,
+                    ):
+                        break
+                    assert not stop.done(), "Stop bypassed the held lease"
+                    await asyncio.sleep(0.05)
+                else:
+                    pytest.fail("Stop did not block on the save transaction")
+                assert not stop.done()
+                assert await worker_a.lock_active_lease(winner, db_session=tx)
+            assert await asyncio.wait_for(stop, timeout=10) == "cancelling"
+        finally:
+            if stop is not None and not stop.done():
+                stop.cancel()
+                await asyncio.gather(stop, return_exceptions=True)
+        async with real_scope(tenant_a, user_id=user_a) as tx:
+            assert not await worker_a.lock_active_lease(winner, db_session=tx)
         assert await worker_b.admit(
             **identity(run_id="tab-while-cancelling"),
             request_id="while-cancelling", correlation_id="while-cancelling",
@@ -655,6 +683,45 @@ async def test_real_postgres_exact_run_stop_and_terminal_race(monkeypatch):
             draft_thread, tenant_a, user_id=user_a,
         )).data == {"text": "", "revision": 4}
 
+        # The standalone save's latest-proposal fence must use a completed
+        # attestation and exact latest pair, not a cached history snapshot.
+        turns = [{"role": row.role, "content": row.content, "metadata": row.metadata}
+                 for row in draft_messages]
+        proposal_scope = dict(
+            tenant_id=tenant_a, user_id=user_a, conversation_id=draft_thread,
+            user_turn=turns[0], assistant_turn=turns[1], persona_scope_id=None,
+        )
+        async with real_scope(tenant_a, user_id=user_a) as tx:
+            assert await conversations.lock_verified_latest_standalone_proposal(tx, **proposal_scope)
+            assert not await conversations.lock_verified_latest_standalone_proposal(
+                tx, **{**proposal_scope, "user_id": user_b},
+            )
+        await raw.execute(
+            "UPDATE public.messages SET content='Modified proposal' WHERE message_id=$1",
+            uuid.UUID(draft_messages[1].id),
+        )
+        try:
+            async with real_scope(tenant_a, user_id=user_a) as tx:
+                assert not await conversations.lock_verified_latest_standalone_proposal(tx, **proposal_scope)
+                # A fresh caller-supplied copy of the edited text still fails
+                # the original completed-run digest.
+                assert not await conversations.lock_verified_latest_standalone_proposal(
+                    tx, **{**proposal_scope, "assistant_turn": {**turns[1], "content": "Modified proposal"}},
+                )
+        finally:
+            await raw.execute("UPDATE public.messages SET content=$1 WHERE message_id=$2",
+                              draft_messages[1].content, uuid.UUID(draft_messages[1].id))
+        extra = uuid.uuid4()
+        await raw.execute(
+            "INSERT INTO public.messages(message_id,conversation_id,role,content,created_at) "
+            "VALUES($1,$2,'user','Superseding request',clock_timestamp() + interval '1 second')",
+            extra, uuid.UUID(draft_thread),
+        )
+        try:
+            async with real_scope(tenant_a, user_id=user_a) as tx:
+                assert not await conversations.lock_verified_latest_standalone_proposal(tx, **proposal_scope)
+        finally:
+            await raw.execute("DELETE FROM public.messages WHERE message_id=$1", extra)
         # A terminal label cannot substitute for its exact transcript.
         completed_identity = dict(draft_identity, transport_run_id="draft-complete")
         assert (await worker_b.read_status(**completed_identity))["status"] == "completed"
@@ -860,6 +927,8 @@ async def test_real_postgres_exact_run_stop_and_terminal_race(monkeypatch):
             """,
             uuid.UUID(expired.execution_id),
         )
+        async with real_scope(tenant_a, user_id=user_a) as tx:
+            assert not await worker_a.lock_active_lease(expired, db_session=tx)
         # An expired lease must be an interruption, never a terminal
         # cancellation confirmation, even before an operator asks to stop.
         assert await worker_b.read_status(**identity(run_id="run-expired")) == {

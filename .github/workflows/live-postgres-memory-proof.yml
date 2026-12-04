@@ -59,6 +59,7 @@ jobs:
     env:
       PYTHONPATH: src
       CHAT_RUN_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/karen_chat_run_test
+      KAREN_TEST_DISPOSABLE_DATABASE: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Start canonical isolated PostgreSQL service
@@ -100,7 +101,23 @@ jobs:
         run: |
           python -m compileall -q src/ai_karen_engine/core/runtime src/ai_karen_engine/persistence/repositories
           pytest tests/api_routes/test_chat_run_event_journal.py tests/api_routes/test_chat_run_atomic_transcript.py tests/api_routes/test_chat_run_repository.py tests/api_routes/test_composer_drafts.py -q -rs
-          pytest tests/integration/test_runtime_chat_stop_concurrency_postgres.py -q -rs
+          pytest tests/integration/test_runtime_chat_stop_concurrency_postgres.py -q -rs --junitxml=chat-run-fence-junit.xml
+          python - <<'PY'
+          from xml.etree import ElementTree as ET
+
+          cases = ET.parse("chat-run-fence-junit.xml").findall(".//testcase")
+          assert len(cases) == 1, "Expected exactly one real database proof"
+          assert cases[0].get("name") == "test_real_postgres_exact_run_stop_and_terminal_race"
+          assert not any(cases[0].find(tag) is not None for tag in ("failure", "error", "skipped"))
+          PY
+      - name: Preserve run-ledger PostgreSQL result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-run-fence-exact-head-proof
+          path: chat-run-fence-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
       - name: Record dedicated database proof
         if: always()
         shell: bash

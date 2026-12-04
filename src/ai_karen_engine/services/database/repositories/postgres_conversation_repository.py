@@ -138,6 +138,18 @@ class PostgresConversationRepository(ConversationRepository):
         transaction lifetime, active-session authorization and any rating write.
         Never use this result outside the transaction that holds these locks.
         """
+        verified = await PostgresConversationRepository.lock_verified_completed_response(
+            session, tenant_id=tenant_id, user_id=user_id,
+            conversation_id=conversation_id, assistant_message_id=assistant_message_id,
+        )
+        return (verified[0], verified[1]) if verified is not None else None
+
+    @staticmethod
+    async def lock_verified_completed_response(
+        session: AsyncSession, *, tenant_id: str, user_id: str,
+        conversation_id: str, assistant_message_id: str,
+    ) -> tuple[str, str, Message] | None:
+        """Lock and verify one canonical completed response; no mutation grant."""
         from ai_karen_engine.persistence.repositories.chat_run_repository import (
             SqlChatRunRepository,
         )
@@ -193,14 +205,85 @@ class PostgresConversationRepository(ConversationRepository):
                     metadata = json.loads(metadata)
                 if not isinstance(metadata, dict) or metadata.get("request_id") != request_id:
                     return None
-                if role == "assistant" and canonical_message_digest(Message(
-                    id=identity, conversation_id=conversation_id, tenant_id=tenant_id,
-                    role=role, content=row["content"], metadata=metadata,
-                )) != digest:
-                    return None
+                if role == "assistant":
+                    assistant = Message(
+                        id=identity, conversation_id=conversation_id, tenant_id=tenant_id,
+                        role=role, content=row["content"], metadata=metadata,
+                    )
+                    if canonical_message_digest(assistant) != digest:
+                        return None
             except (ValueError, TypeError, OverflowError):
                 return None
-        return execution_id, digest
+        return execution_id, digest, assistant
+
+    @staticmethod
+    async def lock_verified_latest_standalone_proposal(
+        session: AsyncSession, *, tenant_id: str, user_id: str, conversation_id: str,
+        user_turn: dict[str, Any], assistant_turn: dict[str, Any], persona_scope_id: str | None,
+    ) -> bool:
+        """Fence exact latest transcript pair and original run attestation."""
+        if not session.in_transaction():
+            return False
+        metadata = assistant_turn.get("metadata")
+        request_id = metadata.get("request_id") if isinstance(metadata, dict) else None
+        if not isinstance(request_id, str) or not request_id:
+            return False
+        scope = {"tenant": tenant_id, "owner": user_id, "conversation": conversation_id,
+                 "request_id": request_id, "persona": persona_scope_id}
+        # Run before conversation lock, matching completed-turn/feedback order.
+        run = await session.execute(text("""
+            SELECT execution_id::text AS execution_id, user_message_id::text AS user_message_id,
+                   assistant_message_id::text AS assistant_message_id
+            FROM public.runtime_chat_runs
+            WHERE tenant_id = CAST(:tenant AS uuid) AND user_id = CAST(:owner AS uuid)
+              AND conversation_id = CAST(:conversation AS uuid)
+              AND request_id = :request_id AND status = 'completed'
+              AND terminal_at IS NOT NULL
+            ORDER BY execution_id LIMIT 2 FOR UPDATE
+        """), scope)
+        candidates = run.mappings().all()
+        if len(candidates) != 1:
+            return False
+        prior = candidates[0]
+        if not prior["user_message_id"] or not prior["assistant_message_id"]:
+            return False
+        parent = await session.execute(text("""
+            SELECT 1 FROM public.conversations
+            WHERE conversation_id = CAST(:conversation AS uuid)
+              AND tenant_id = CAST(:tenant AS uuid) AND user_id = CAST(:owner AS uuid)
+              AND (conversation_metadata::jsonb ->> 'persona_scope_id')
+                  IS NOT DISTINCT FROM CAST(:persona AS text)
+            FOR UPDATE
+        """), scope)
+        if parent.scalar_one_or_none() is None:
+            return False
+        # Exact inverse of canonical chronological history ordering.
+        latest = await session.execute(text("""
+            SELECT message_id::text AS message_id, role, content, message_metadata
+            FROM public.messages
+            WHERE conversation_id = CAST(:conversation AS uuid)
+            ORDER BY created_at DESC,
+              CASE role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 ELSE 2 END DESC,
+              message_id DESC LIMIT 2 FOR SHARE
+        """), scope)
+        rows = latest.mappings().all()
+        if len(rows) != 2:
+            return False
+        for row, turn, role, identity in (
+            (rows[0], assistant_turn, "assistant", prior["assistant_message_id"]),
+            (rows[1], user_turn, "user", prior["user_message_id"]),
+        ):
+            saved = row["message_metadata"]
+            if isinstance(saved, str):
+                saved = json.loads(saved)
+            if (row["message_id"] != identity or row["role"] != role or turn.get("role") != role
+                    or row["content"] != turn.get("content") or saved != turn.get("metadata")):
+                return False
+        verified = await PostgresConversationRepository.lock_verified_completed_response(
+            session, tenant_id=tenant_id, user_id=user_id, conversation_id=conversation_id,
+            assistant_message_id=prior["assistant_message_id"],
+        )
+        return verified is not None and verified[0] == prior["execution_id"]
 
     async def _session(self) -> AsyncSession:
         return self._session_factory()

@@ -958,3 +958,34 @@ Failure diagnostics emit only fixed scenario identifiers, allowed stage and
 result tokens, numeric source positions and the runner phase. The private
 Playwright report, raw exception text, response bodies and credentials remain
 suppressed. A failed test remains a hard failure.
+
+
+### KCON-490C4 standalone task local browser acceptance
+
+Run only on an approved, isolated local stack at `http://127.0.0.1:8010`,
+with the exact checked-out/backend revision and a dedicated non-admin test
+account that can create its own task definitions. Load the private credentials
+(`KAREN_UX_EMAIL`, `KAREN_UX_PASSWORD`) and exact user/tenant UUIDs
+(`KAREN_STANDALONE_TASK_USER_ID`, `KAREN_STANDALONE_TASK_TENANT_ID`) into the
+operator's environment; do not paste them into the command or commit them.
+The trial intentionally leaves one saved definition and a conversation in the
+disposable account; it must never run on a hosted or shared production stack.
+
+```bash
+export KAREN_CHAT_BOOT_REVISION="$(git rev-parse HEAD)"
+RUN_STANDALONE_TASK_LOCAL=1 \\
+KAREN_STANDALONE_TASK_ACCEPTANCE=1 \\
+KAREN_STANDALONE_TASK_MUTATION_APPROVED=true \\
+KAREN_SANITIZED_ACCOUNT=true \\
+KAREN_LOCAL_CHAT_ACCEPTANCE=1 \\
+KAREN_CHAT_BOOT_ACCEPTANCE=0 \\
+KAREN_BASE_URL=http://127.0.0.1:8010 \\
+bash scripts/ci/kui-local-acceptance.sh "$KAREN_CHAT_BOOT_REVISION"
+```
+
+The shared runner requires one exact Chromium discovery and one passing live
+attempt, zero skips or retries, exact revision and clean checkout, with real
+owner/revision/health assertions in the existing consumer scenario. It removes
+private reports and browser artifacts on exit. A discovery result is NOT_RUN;
+local browser acceptance is not signed release evidence. No model provider is
+required for the save-only scenario. Do not enable other acceptance modes.

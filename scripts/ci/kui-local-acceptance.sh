@@ -16,6 +16,76 @@ if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]] || [[ -n "$(git status --porcelain)" ]
   exit 2
 fi
 
+# Standalone task save: reuse the exact authenticated consumer scenario and
+# shared report validator. Never combine with the broader mutation suites.
+if [[ "${RUN_STANDALONE_TASK_LOCAL:-0}" == '1' ]]; then
+  [[ "${GITHUB_ACTIONS:-false}" != 'true' && ! -v VERCEL_AUTOMATION_BYPASS_SECRET &&
+     ! -v KAREN_E2E_AUTH_STATE &&
+     "${RUN_BROWSER:-0}" != '1' && "${RUN_CARD_STUDIO_LOCAL:-0}" != '1' &&
+     "${RUN_FILE_EXPLORER_LOCAL:-0}" != '1' && "${RUN_CONTENT_INTELLIGENCE_LOCAL:-0}" != '1' &&
+     "${KAREN_BASE_URL:-}" == 'http://127.0.0.1:8010' &&
+     "${KAREN_LOCAL_CHAT_ACCEPTANCE:-0}" == '1' &&
+     "${KAREN_CHAT_BOOT_ACCEPTANCE:-0}" != '1' &&
+     "${KAREN_SANITIZED_ACCOUNT:-false}" == 'true' &&
+     "${KAREN_STANDALONE_TASK_ACCEPTANCE:-0}" == '1' &&
+     "${KAREN_STANDALONE_TASK_MUTATION_APPROVED:-false}" == 'true' ]] || {
+    echo 'Standalone acceptance requires isolated, explicitly approved local mode.' >&2; exit 2;
+  }
+  for flag in KAREN_SETTINGS_VERIFIED_DEPLOYMENT KAREN_SEARCH_ACCEPTANCE_REQUIRED \
+      KAREN_COPILOTKIT_ACCEPTANCE_REQUIRED KAREN_COPILOTKIT_NATIVE_ACCEPTANCE_REQUIRED \
+      KAREN_HISTORY_ACCEPTANCE_REQUIRED KAREN_SPECIALIST_ORDINARY_CHAT_ACCEPTANCE \
+      KAREN_GENERATED_DOCUMENT_ACCEPTANCE; do
+    [[ "${!flag:-false}" != 'true' ]] || { echo 'Conflicting browser mode.' >&2; exit 2; }
+  done
+  for flag in KAREN_TASK_CONTINUITY_ACCEPTANCE KAREN_RESEARCH_CONTINUITY_ACCEPTANCE \
+      KAREN_KCON770_FAULT_ACCEPTANCE KAREN_LOCAL_LATENCY_BENCHMARK; do
+    [[ "${!flag:-0}" != '1' ]] || { echo 'Conflicting local browser mode.' >&2; exit 2; }
+  done
+  : "${KAREN_UX_EMAIL:?Dedicated sanitized non-admin email required}"
+  : "${KAREN_UX_PASSWORD:?Dedicated sanitized non-admin password required}"
+  for key in KAREN_STANDALONE_TASK_USER_ID KAREN_STANDALONE_TASK_TENANT_ID; do
+    [[ "${!key:-}" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] || {
+      printf 'Invalid approved principal UUID: %s\n' "$key" >&2; exit 2;
+    }
+  done
+  [[ "${KAREN_CHAT_BOOT_REVISION:-}" == "$ACTUAL_SHA" ]] || {
+    echo 'Approved backend revision must equal exact checkout.' >&2; exit 2;
+  }
+  # Ephemeral private report only; no screenshot, trace, video, or raw report
+  # leaves the runner. Keep a fixed, content-free result for operator records.
+  PRIVATE_ROOT="$(python -c 'import pathlib,sys,tempfile; p=pathlib.Path(tempfile.gettempdir()).resolve(); r=pathlib.Path(sys.argv[1]).resolve(); sys.exit("Private temp must be outside checkout") if p.is_relative_to(r) else print(p)' "$ROOT")"
+  PRIVATE="$(mktemp -d "$PRIVATE_ROOT/standalone-task-acceptance.XXXXXXXX")"
+  trap 'rm -rf -- "$PRIVATE"' EXIT
+  cd "$ROOT/src/ui_launchers/Karen-AI-Theme"
+  if ! env -u KAREN_UX_EMAIL -u KAREN_UX_PASSWORD npm ci >"$PRIVATE/install.log" 2>&1 ||
+     ! env -u KAREN_UX_EMAIL -u KAREN_UX_PASSWORD npx playwright install chromium >"$PRIVATE/chromium.log" 2>&1; then
+    echo 'Standalone browser dependencies failed; private diagnostics suppressed.' >&2; exit 1
+  fi
+  BROWSER=(npx playwright test e2e/copilotkit-consumer-boot.spec.ts
+    --config=e2e/playwright.config.ts --project=chromium
+    --grep='KCON-490C3 local standalone task save survives reload without execution$'
+    --workers=1 --retries=0 --forbid-only --reporter=json
+    --output="$PRIVATE/artifacts")
+  if ! env -u PW_TEST_REPORTER -u PLAYWRIGHT_JSON_ONLY_FAILURES CI=1 \
+      PLAYWRIGHT_JSON_OUTPUT_FILE="$PRIVATE/list.json" "${BROWSER[@]}" --list >"$PRIVATE/list.log" 2>&1 ||
+     ! python "$ROOT/scripts/ci/verify_local_browser_report.py" --standalone-task --list-only "$PRIVATE/list.json"; then
+    echo 'Standalone scenario discovery failed.' >&2; exit 1
+  fi
+  [[ "$(git rev-parse HEAD)" == "$ACTUAL_SHA" && -z "$(git status --porcelain)" ]] || {
+    echo 'Checkout changed during acceptance preparation.' >&2; exit 2;
+  }
+  if ! env -u PW_TEST_REPORTER -u PLAYWRIGHT_JSON_ONLY_FAILURES CI=1 \
+      PLAYWRIGHT_JSON_OUTPUT_FILE="$PRIVATE/report.json" "${BROWSER[@]}" >"$PRIVATE/browser.log" 2>&1 ||
+     ! python "$ROOT/scripts/ci/verify_local_browser_report.py" --standalone-task "$PRIVATE/report.json"; then
+    echo 'Standalone live browser acceptance failed; private diagnostics suppressed.' >&2; exit 1
+  fi
+  [[ "$(git rev-parse HEAD)" == "$ACTUAL_SHA" && -z "$(git status --porcelain)" ]] || {
+    echo 'Checkout changed during acceptance.' >&2; exit 2;
+  }
+  printf 'PASS standalone_task_local_acceptance SHA=%s (not signed release evidence)\n' "$ACTUAL_SHA"
+  exit 0
+fi
+
 # Real browser acceptance is explicitly opted in, never inferred from CI.
 if [[ "${RUN_BROWSER:-0}" == '1' ]]; then
   : "${KAREN_UX_EMAIL:?Dedicated sanitized test email required}"

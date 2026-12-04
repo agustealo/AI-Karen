@@ -3,6 +3,7 @@
 
 import React, { useCallback } from "react";
 import useAuth from "@/lib/useAuth";
+import { captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
 import { AutomationListNotice } from "@/components/automation/AutomationListNotice";
 import { AutomationWorkflowHeader } from "@/components/automation/AutomationWorkflowHeader";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
@@ -13,6 +14,36 @@ import { Textarea } from "@/components/ui/textarea";
 import { Workflow, PlusCircle, Trash2, Info, Play, GripVertical, FilePlus2, Bot, Settings, ScrollText } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+
+type JobEvidence = {
+  job_id: string;
+  state: "not_running" | "legacy_unreconciled" | "expired_unreconciled" | "lease_active" | "abandoned";
+  observed_at: string;
+  claim_expires_at: string | null;
+  coverage: "current_claim_only" | "unavailable" | "abandoned_attempt";
+  reconciliation_revision?: string | null;
+  steps: Array<{
+    step_index: number;
+    state: "runtime_completed" | "runtime_unsuccessful" | "dispatch_without_result" | "no_recorded_dispatch";
+    runtime_status: string | null;
+  }>;
+  independently_verified: false;
+};
+
+const evidenceStates: Record<JobEvidence["state"], string> = {
+  not_running: "No current running claim",
+  legacy_unreconciled: "Legacy execution requires reconciliation",
+  expired_unreconciled: "Execution lease expired; reconciliation required",
+  lease_active: "Execution lease active",
+  abandoned: "Interrupted attempt abandoned; external effects unverified",
+};
+
+const stepEvidenceStates: Record<JobEvidence["steps"][number]["state"], string> = {
+  runtime_completed: "Runtime completion observed",
+  runtime_unsuccessful: "Unsuccessful runtime result observed",
+  dispatch_without_result: "Dispatch recorded; outcome unknown",
+  no_recorded_dispatch: "No recorded dispatch",
+};
 
 interface Job {
   id: string;
@@ -58,6 +89,17 @@ export default function SequencesPage() {
     ? JSON.stringify([user.tenant_id, user.user_id]) : "";
   const principalRef = React.useRef(principal);
   principalRef.current = principal;
+  const executionRequests = React.useRef(new Set<string>());
+  const [pendingRuns, setPendingRuns] = React.useState<ReadonlySet<string>>(new Set());
+  const [runNotice, setRunNotice] = React.useState<{ scope: ApiPrincipalScope; jobId: string; message: string; retryKey?: string } | null>(null);
+  const runKey = (id: string) => JSON.stringify([principal, id]);
+  const abandoning = React.useRef(new Set<string>());
+  const [pendingAbandonments, setPendingAbandonments] = React.useState<ReadonlySet<string>>(new Set());
+  const evidenceRevision = React.useRef(0);
+  const [evidence, setEvidence] = React.useState<{
+    scope: ApiPrincipalScope; jobId: string; loading: boolean;
+    result?: JobEvidence; error?: string;
+  } | null>(null);
   const jobsRevision = React.useRef(0);
   const tasksRevision = React.useRef(0);
   const [jobsOwner, setJobsOwner] = React.useState<string | null>(null);
@@ -75,9 +117,10 @@ export default function SequencesPage() {
   const [jobDescription, setJobDescription] = React.useState("");
   const [jobTrigger, setJobTrigger] = React.useState("Manual Run");
 
-  const fetchJobs = useCallback(async () => {
+  const fetchJobs = useCallback(async (scope?: ApiPrincipalScope) => {
     const owner = principal;
-    if (principalRef.current !== owner) return;
+    const current = () => principalRef.current === owner && (!scope || isCurrentApiPrincipalScope(scope));
+    if (!current()) return;
     const revision = ++jobsRevision.current;
     if (!owner) {
       setJobs([]); setJobsOwner(null); setJobsFetchError(false);
@@ -87,17 +130,17 @@ export default function SequencesPage() {
     setIsLoading(true); setJobsOwner(null); setJobsFetchError(false); setErrorMsg("");
     try {
       const { apiClient } = await import("@/lib/api");
-      if (principalRef.current !== owner || jobsRevision.current !== revision) return;
-      const data = await apiClient.get<Job[]>("/api/automation/jobs/");
-      if (principalRef.current !== owner || jobsRevision.current !== revision) return;
+      if (!current() || jobsRevision.current !== revision) return;
+      const data = await apiClient.get<Job[]>("/api/automation/jobs/", scope);
+      if (!current() || jobsRevision.current !== revision) return;
       if (!Array.isArray(data)) throw new Error("Invalid job list from backend.");
       setJobs(data); setJobsOwner(owner);
     } catch (error) {
-      if (principalRef.current !== owner || jobsRevision.current !== revision) return;
+      if (!current() || jobsRevision.current !== revision) return;
       setJobs([]); setJobsOwner(owner); setJobsFetchError(true);
       setErrorMsg(error instanceof Error ? error.message : "Failed to fetch jobs.");
     } finally {
-      if (principalRef.current === owner && jobsRevision.current === revision) setIsLoading(false);
+      if (current() && jobsRevision.current === revision) setIsLoading(false);
     }
   }, [principal]);
 
@@ -173,6 +216,62 @@ export default function SequencesPage() {
     }
   };
 
+  const inspectExecution = async (id: string) => {
+    if (!verifiedJobs || !user?.tenant_id || !user.user_id) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    const revision = ++evidenceRevision.current;
+    const current = () => evidenceRevision.current === revision && isCurrentApiPrincipalScope(scope);
+    setEvidence({ scope, jobId: id, loading: true });
+    try {
+      const { apiClient } = await import("@/lib/api");
+      if (!current()) return;
+      const result = await apiClient.get<JobEvidence>(
+        `/api/automation/jobs/${encodeURIComponent(id)}/interruption-evidence`, scope,
+      );
+      if (!current()) return;
+      if (result.job_id !== id || !(result.state in evidenceStates) ||
+          !Array.isArray(result.steps) || result.independently_verified !== false ||
+          !result.steps.every(step => step.state in stepEvidenceStates)) {
+        throw new Error("Invalid execution evidence");
+      }
+      setEvidence({ scope, jobId: id, loading: false, result });
+    } catch {
+      if (current()) setEvidence({ scope, jobId: id, loading: false,
+        error: "Execution evidence is unavailable. No recovery decision has been made." });
+    }
+  };
+
+  const abandonInterruption = async (id: string) => {
+    if (!verifiedJobs || evidence?.jobId !== id || !isCurrentApiPrincipalScope(evidence.scope) ||
+        evidence.result?.state !== "expired_unreconciled" ||
+        !evidence.result.reconciliation_revision) return;
+    const { scope, result } = evidence;
+    const key = runKey(id);
+    if (abandoning.current.has(key)) return;
+    if (!confirm("Abandon this interrupted attempt? Prior external effects may already have occurred. This permanently blocks execution of this job definition and does not undo any effects.")) return;
+    abandoning.current.add(key);
+    setPendingAbandonments(new Set(abandoning.current));
+    const revision = ++evidenceRevision.current;
+    const current = () => isCurrentApiPrincipalScope(scope) && evidenceRevision.current === revision;
+    setEvidence({ scope, jobId: id, loading: true });
+    try {
+      const { apiClient } = await import("@/lib/api");
+      if (!current()) return;
+      await apiClient.post(`/api/automation/jobs/${encodeURIComponent(id)}/abandon-interruption`,
+        { expected_revision: result.reconciliation_revision, acknowledge_unknown_effects: true }, {}, scope);
+      if (!current()) return;
+      await fetchJobs(scope);
+      if (current()) await inspectExecution(id);
+    } catch {
+      if (current()) setEvidence({ scope, jobId: id, loading: false,
+        error: "Abandonment outcome is unverified. Refresh job status and inspect evidence before another decision." });
+    } finally {
+      abandoning.current.delete(key);
+      setPendingAbandonments(new Set(abandoning.current));
+    }
+  };
+
   const handleDeleteJob = async (id: string) => {
     if (!principal || !verifiedJobs) {
       setErrorMsg("Sign in to manage jobs.");
@@ -192,22 +291,46 @@ export default function SequencesPage() {
     }
   };
 
-  const handleExecuteJob = async (id: string) => {
+  const handleExecuteJob = async (id: string, retryKey?: string) => {
     if (!principal || !verifiedJobs) {
       setErrorMsg("Sign in to manage jobs.");
       return;
     }
+    if (!user?.tenant_id || !user.user_id || ["Running", "Abandoned"].includes(jobs.find(job => job.id === id)?.status ?? "")) return;
     const actionPrincipal = principal;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    const current = () => principalRef.current === actionPrincipal && isCurrentApiPrincipalScope(scope);
+    const key = runKey(id);
+    if (executionRequests.current.has(key)) return;
+    executionRequests.current.add(key);
+    setPendingRuns(new Set(executionRequests.current));
+    setRunNotice(null);
+    let idempotencyKey = retryKey;
     try {
+      idempotencyKey ??= globalThis.crypto.randomUUID();
       const { apiClient } = await import('@/lib/api');
-      if (principalRef.current !== actionPrincipal) return;
-      await apiClient.post(`/api/automation/jobs/${id}/execute`, {});
-      if (principalRef.current !== actionPrincipal) return;
-      alert("Job execution started.");
-      fetchJobs();
-    } catch (err: unknown) {
-      if (principalRef.current !== actionPrincipal) return;
-      alert("Failed to execute job: " + (err as Error).message);
+      if (!current()) return;
+      await apiClient.post(`/api/automation/jobs/${encodeURIComponent(id)}/execute`,
+        { idempotency_key: idempotencyKey }, {}, scope);
+      if (!current()) return;
+      await fetchJobs(scope);
+    } catch (error: unknown) {
+      if (!current()) return;
+      const response = error as { status?: number; details?: { detail?: { code?: string } } } | null;
+      const consumed = response?.status === 409 &&
+        response.details?.detail?.code === "execution_request_consumed";
+      setRunNotice({ scope, jobId: id,
+        retryKey: consumed ? undefined : idempotencyKey,
+        message: consumed
+          ? "The original job request is already consumed. No additional execution was started."
+          : idempotencyKey
+            ? "Job execution outcome is unverified. Check the saved job status or retry the same request."
+            : "A secure execution request identity could not be created. No execution request was sent." });
+      await fetchJobs(scope);
+    } finally {
+      executionRequests.current.delete(key);
+      setPendingRuns(new Set(executionRequests.current));
     }
   };
 
@@ -272,7 +395,7 @@ export default function SequencesPage() {
           <div className="min-w-0 space-y-4 xl:col-span-2">
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-semibold">Active Job Definitions</h3>
-              <Button variant="outline" size="sm" onClick={fetchJobs} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
+              <Button variant="outline" size="sm" onClick={() => void fetchJobs()} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
             </div>
             
             {isAuthLoading ? (
@@ -297,16 +420,58 @@ export default function SequencesPage() {
                       <CardDescription className="text-xs">{job.description}</CardDescription>
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
-                        <Button variant="ghost" size="icon" onClick={() => handleExecuteJob(job.id)}>
+                        <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
+                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned"}
+                          onClick={() => handleExecuteJob(job.id)}>
                           <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
-                        <Button variant="ghost" size="icon" onClick={() => handleDeleteJob(job.id)}>
+                        <Button variant="ghost" size="icon" aria-label={`Delete job ${job.name}`}
+                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned"}
+                          onClick={() => handleDeleteJob(job.id)}>
                           <Trash2 className="h-4 w-4 text-muted-foreground hover:text-destructive" />
                         </Button>
                     </div>
                   </div>
                 </CardHeader>
                 <CardContent>
+                  {pendingRuns.has(runKey(job.id)) && <p role="status" className="text-xs mb-2">Execution request in progress. Waiting for the backend response.</p>}
+                  {(job.status === "Running" || job.status === "Abandoned") && (
+                    <div className="mb-3 space-y-2">
+                      <Button variant="outline" size="sm"
+                        onClick={() => void inspectExecution(job.id)}>
+                        Inspect execution evidence
+                      </Button>
+                      {evidence?.jobId === job.id && isCurrentApiPrincipalScope(evidence.scope) && (
+                        <div className="rounded-md border p-3 text-sm space-y-2">
+                          {evidence.loading && <p role="status">Reading execution evidence…</p>}
+                          {evidence.error && <p role="alert">{evidence.error}</p>}
+                          {evidence.result && (
+                            <>
+                              <p className="font-medium">{evidenceStates[evidence.result.state]}</p>
+                              <p className="text-xs text-muted-foreground">Snapshot: {new Date(evidence.result.observed_at).toLocaleString()}</p>
+                              {evidence.result.coverage === "unavailable" &&
+                                <p>No current claim evidence is available.</p>}
+                              {evidence.result.steps.map(step => (
+                                <p key={step.step_index}>Step {step.step_index + 1}: {stepEvidenceStates[step.state]}</p>
+                              ))}
+                              {evidence.result.state === "expired_unreconciled" &&
+                                evidence.result.reconciliation_revision && (
+                                  <Button variant="outline" size="sm"
+                                    disabled={pendingAbandonments.has(runKey(job.id))}
+                                    onClick={() => void abandonInterruption(job.id)}>
+                                    Abandon interrupted attempt
+                                  </Button>
+                                )}
+                              <p className="text-xs text-muted-foreground">
+                                Recorded runtime observations are not independent verification of effects.
+                                Missing evidence does not establish that a step never ran. Automatic restart is blocked.
+                              </p>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <Label className="text-xs font-semibold">Task & Agent Chain</Label>
                   <div className="relative flex flex-wrap items-start gap-x-2 gap-y-4 mt-3 text-sm">
                     {job.tasks && job.tasks.map((task: Task, i: number) => (
@@ -457,7 +622,24 @@ export default function SequencesPage() {
           <Info className="h-4 w-4" />
           <AlertTitle>System Integrity</AlertTitle>
           <AlertDescription>
-            This dashboard is synchronized with the AI Karen backend. Job sequences are executed through the live LangGraph runtime and persist across restarts.
+            Job definitions and recorded outcomes are stored by the backend. Execution uses Karen&apos;s canonical runtime. An interrupted job may require reconciliation; restart does not establish that its steps completed.
+            {runNotice && isCurrentApiPrincipalScope(runNotice.scope) && (
+                <div className="mt-2 space-y-2">
+                  <p role="alert">{runNotice.message}</p>
+                  {runNotice.retryKey && verifiedJobs &&
+                    jobs.some(job => job.id === runNotice.jobId && !["Running", "Abandoned"].includes(job.status ?? "")) && (
+                      <Button variant="outline" size="sm"
+                        disabled={pendingRuns.has(runKey(runNotice.jobId))}
+                        onClick={() => {
+                          if (isCurrentApiPrincipalScope(runNotice.scope)) {
+                            void handleExecuteJob(runNotice.jobId, runNotice.retryKey);
+                          }
+                        }}>
+                        Retry same job request
+                      </Button>
+                    )}
+                </div>
+            )}
           </AlertDescription>
         </Alert>
       </div>
