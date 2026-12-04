@@ -93,16 +93,19 @@ def inspect_image(ref: str, arch: str) -> str:
     return row["Id"]
 
 
-def containers_for(label: str) -> list[dict]:
-    # docker ps emits one JSON value per line, not a JSON array.
+def docker_lines(*args: str) -> list[str]:
+    # Read only fixed, local Docker observations.
     env = {k: v for k, v in os.environ.items() if not k.startswith("DOCKER_")}
     proc = subprocess.run(
-        ["docker", "--host", "unix:///var/run/docker.sock", "ps", "-aq",
-         "--no-trunc", "--filter", f"label={label}"],
+        ["docker", "--host", "unix:///var/run/docker.sock", *args],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, timeout=15, check=True,
     )
-    ids = proc.stdout.split()
+    return proc.stdout.splitlines()
+
+
+def containers_for(label: str) -> list[dict]:
+    ids = docker_lines("ps", "-aq", "--no-trunc", "--filter", f"label={label}")
     return docker_json("container", "inspect", *ids) if ids else []
 
 
@@ -118,7 +121,8 @@ def verify_guest(row: dict, runtime: str, image_id: str, sandbox_id: str) -> str
     require(row.get("State", {}).get("Running") is True, "guest_not_running")
     require(h.get("Runtime") == runtime, "runtime_downgrade")
     require(h.get("Privileged") is False, "privileged_guest")
-    require(not h.get("PidMode") and h.get("IpcMode") != "host", "shared_host_namespace")
+    require(not h.get("PidMode") and h.get("IpcMode") != "host" and
+            h.get("UTSMode") != "host", "shared_host_namespace")
     require(not h.get("Devices") and not h.get("DeviceRequests"), "guest_devices_forbidden")
     opts = h.get("SecurityOpt") or []
     require(any(x in ("no-new-privileges", "no-new-privileges=true", "no-new-privileges:true")
@@ -154,6 +158,10 @@ async def run_fixture(args, report: dict) -> None:
     from opensandbox.models.sandboxes import NetworkPolicy
     from opensandbox.sandbox import Sandbox
 
+    ip = str(ipaddress.IPv4Address(args.canary_ip))
+    require(any(ipaddress.IPv4Address(ip) in ipaddress.IPv4Network(n)
+                for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")),
+            "private_host_canary_required")
     key = os.environ.get("OPEN_SANDBOX_API_KEY", "")
     require(bool(key.strip()), "api_key_required")
     info = docker_json("info", "--format", "{{json .}}")
@@ -259,10 +267,6 @@ async def run_fixture(args, report: dict) -> None:
                 report["file_roundtrip"] = "passed"
 
                 # A host-owned TCP canary; positive host control then guest denial.
-                ip = str(ipaddress.IPv4Address(args.canary_ip))
-                require(any(ipaddress.IPv4Address(ip) in ipaddress.IPv4Network(n)
-                            for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")),
-                        "private_host_canary_required")
                 connections = 0
                 async def handle(_reader, writer):
                     nonlocal connections
@@ -309,10 +313,13 @@ async def run_fixture(args, report: dict) -> None:
                         while True:
                             response = await client.get(f"{url}/{sandbox.id}", headers={HEADER: key})
                             rows = containers_for(label)
-                            # This checks the provider and labeled workload only;
-                            # auxiliary container/volume cleanup is a separate gate.
-                            if response.status_code == 404 and not rows:
-                                report["cleanup"] = "workload_absent"
+                            sidecar_exists = bool(sidecar_id and sidecar_id in docker_lines(
+                                "ps", "-aq", "--no-trunc", "--filter", f"id={sidecar_id}"))
+                            volume_exists = f"opensandbox-runtime-{sandbox.id}" in docker_lines(
+                                "volume", "ls", "-q")
+                            if response.status_code == 404 and not rows and not sidecar_exists and not volume_exists:
+                                report["cleanup"] = ("observed_resources_absent" if sidecar_id
+                                                     else "auxiliary_identity_unconfirmed")
                                 break
                             require(response.status_code in (200, 404), "cleanup_readback_failed")
                             await asyncio.sleep(0.5)
@@ -320,7 +327,7 @@ async def run_fixture(args, report: dict) -> None:
                     report["cleanup"] = "allocation_uncertain_ttl_reconciliation_required"
             finally:
                 await transport.aclose()
-        require(created and report["cleanup"] == "workload_absent", "cleanup_unconfirmed")
+        require(created and report["cleanup"] == "observed_resources_absent", "cleanup_unconfirmed")
 
 
 def main() -> int:
