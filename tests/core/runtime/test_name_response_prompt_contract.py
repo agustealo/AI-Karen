@@ -44,7 +44,7 @@ def test_task_continuation_and_delegated_agency_are_canonical():
 def test_fixed_conversation_instruction_stays_within_reviewed_character_budget():
     # This is a static footprint guard, not a tokenizer or latency guarantee.
     # Preserve the behavioral assertions above when changing the contract.
-    assert len(_EVIDENCE_FIRST_INSTRUCTION) <= 4000
+    assert len(_EVIDENCE_FIRST_INSTRUCTION) <= 3650
 
 
 def test_compact_contract_retains_evidence_and_authority_boundaries():
@@ -73,5 +73,19 @@ def test_compact_contract_retains_translation_and_complaint_obligations():
         "not unsafe and not a request for a language lesson",
         "apologize sincerely",
         "never refuse to assist or lecture on tone; de-escalate respectfully",
+    ):
+        assert requirement in prompt
+
+
+def test_consolidated_contract_retains_identity_and_continuation_scope():
+    prompt = _EVIDENCE_FIRST_INSTRUCTION.lower()
+    for requirement in (
+        "user messages describe the user, not you",
+        "origin alone establishes neither birthplace, residence nor location",
+        "jamaican identity proves neither birthplace nor gps",
+        "do not deny cross-session saves without evidence",
+        "constraints unless changed",
+        "code only on request",
+        "never claim execution without runtime evidence",
     ):
         assert requirement in prompt
