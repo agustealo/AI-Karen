@@ -1,0 +1,18 @@
+# Delivery and proof gates
+
+All runtime acceptance NOT_RUN. Follow [manifest](MANIFEST.md) and [continuity](CONTINUITY.md).
+
+| Slice | Exit evidence |
+| --- | --- |
+| 01A | Live source/owner map; unresolved registry/caller gaps documented |
+| 01B.0 | Exact candidate release metadata, actual resolved dependencies and license inventory; audit current PyMuPDF/Chunkr/legacy callers |
+| 01B.1a | Model-free Docker candidate: real Markdown conversion, table structure, native chunks offline, dependency inventory |
+| 01B.1b | Existing CPU profile compatibility, PDF/OCR assets and real fixtures, separate ARM build/run; pin all accepted artifacts |
+| 01B.2 | Prespecified extraction/locator/quality and resource benchmarks; hostile inputs/cancellation |
+| 02/03 | Canonical knowledge contracts, real PostgreSQL publication/FTS/vector, strict embeddings, cited evidence |
+| 04 | Signed-in chat, library, explorer and content intelligence journeys |
+| 05/06 | Web ingestion, agents, project/shared scopes and separately consented persona use |
+| 06B | Advanced proprietary verticals with source-backed structured output |
+| 07 | Exact-head production Compose, ARM/CPU, restart/recovery/delete/offline and commercial release proof |
+
+The isolated fixture harness in scripts/ci/docling-qualification is a test-only dependency profile, not a production image, runtime, parser API or deployment owner. Its first gate does not qualify PDFs, OCR, embeddings, real user documents, ARM or legal compliance. The workflow runs on relevant pull-request changes. Inspect exact-head workflow logs, dependency inventory and actual process exit. Do not merge on infrastructure failures or infer real integration from a fixture pass.
