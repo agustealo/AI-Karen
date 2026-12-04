@@ -202,7 +202,8 @@ async function readKarenGovernedHistory(
           "karen.plugin_management_preflight.v1", "karen.verified_citations.v1",
           "karen.verified_attachment_history.v1",
           "karen.automation_receipt.v1",
-          "karen.automation_proposal.v1"].includes(String(e.name)) ||
+          "karen.automation_proposal.v1", "karen.standalone_task_proposal.v1",
+           "karen.standalone_task_save_receipt.v1"].includes(String(e.name)) ||
         typeof e.name !== "string" ||
         typeof e.messageId !== "string" || owners.get(e.messageId) !== "assistant" ||
         !e.value || typeof e.value !== "object" || Array.isArray(e.value)) {

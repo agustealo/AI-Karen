@@ -25,6 +25,7 @@ on:
       - "src/ui_launchers/Karen-AI-Theme/next.config.*"
       - "supabase/migrations/**"
       - "scripts/ci/production-first-boot-smoke.sh"
+      - "scripts/ci/standalone_task_live_proof.py"
       - "scripts/ci/communications_browser_smoke.py"
       - "scripts/ci/communications_browser_fixture.py"
       - "tests/architecture/test_first_run_system_contract.py"
@@ -48,6 +49,7 @@ on:
       - "src/ui_launchers/Karen-AI-Theme/next.config.*"
       - "supabase/migrations/**"
       - "scripts/ci/production-first-boot-smoke.sh"
+      - "scripts/ci/standalone_task_live_proof.py"
       - "scripts/ci/communications_browser_smoke.py"
       - "scripts/ci/communications_browser_fixture.py"
       - "tests/architecture/test_first_run_system_contract.py"
@@ -270,6 +272,7 @@ jobs:
       - name: Execute real production first boot
         env:
           KAREN_SMOKE_API_IMAGE: ai-karen-api:beta
+          KAREN_SMOKE_STANDALONE_TASK_PROOF: "true"
           KAREN_SMOKE_COMMS_BROWSER_PROOF: ${{ (((github.event_name == 'workflow_dispatch' && inputs.communications_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:communications-browser')))) && 'true' || 'false' }}
         run: bash scripts/ci/production-first-boot-smoke.sh
 

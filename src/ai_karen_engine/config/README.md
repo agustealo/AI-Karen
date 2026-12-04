@@ -126,6 +126,9 @@ Provider credentials belong in validated runtime configuration or secret/environ
 
 ### Provider & Runtime Management
 
+#### `runtime.py`
+**Strict local-only configuration:** `local_only_mode_enabled()` reads `KAREN_LOCAL_ONLY_MODE` at the point of use. Unset or explicit `0`, `false`, `no`, or `off` (case-insensitive) leaves normal provider policy in force. Explicit true values and malformed configured values retain the additional restriction. ChatRuntime consumes it for local-only expression requests, direct capability inspection consumes it when reporting live web-search availability, and RuntimePolicy rechecks it at the canonical external-model authorization boundary (including governed tool and assessment inference). This flag does not grant external execution permission when disabled, and is not a certification of all network egress paths.
+
 #### `llm_provider_config.py`
 **Purpose**: Configuration management for LLM providers.
 

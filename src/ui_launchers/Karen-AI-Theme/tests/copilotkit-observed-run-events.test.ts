@@ -245,3 +245,33 @@ describe("CK-07E1 owner-scoped observed run cursor", () => {
     expect(called).toEqual([AUTH, FLAGS, backend]);
   });
 });
+
+
+describe("standalone task observed evidence", () => {
+  it.each([false, true])("admits only bounded completed-run evidence (save=%s)", async (save) => {
+    const stamp = "2026-12-03T12:00:00+00:00";
+    const value = save ? { task_id: "task_" + "a".repeat(32), task_name: "Inspect tools",
+      agent: "researcher", persisted_at: stamp, status: "saved", replayed: false }
+      : { purpose: "Inspect tools", primary_agent: "researcher", acceptance_criteria: "",
+        expires_at: stamp, status: "awaiting_confirmation", persisted: false };
+    const event = { type: "CUSTOM", name: save ? "karen.standalone_task_save_receipt.v1" :
+      "karen.standalone_task_proposal.v1", value };
+    const complete = { runStatus: "completed", terminalConfirmed: true, journalTerminalObserved: true,
+      events: [{ seq: 1, event }, { seq: 2, event: { type: "RUN_FINISHED", threadId: thread, runId } }],
+      nextCursor: 2 };
+    setup(() => Response.json(observed(complete)));
+    const response = await GET(request());
+    expect(response.status).toBe(200);
+    expect((await response.json()).events[0].event).toEqual(event);
+    for (const forged of [
+      { ...event, private: "secret" },
+      { ...event, value: { ...value, proposal_binding: "secret" } },
+    ]) {
+      setup(() => Response.json(observed({ ...complete, events: [{ seq: 1, event: forged }],
+        nextCursor: 1, journalTerminalObserved: false })));
+      expect((await GET(request())).status).toBe(409);
+    }
+    setup(() => Response.json(observed({ events: [{ seq: 1, event }], nextCursor: 1 })));
+    expect((await GET(request())).status).toBe(409);
+  });
+});

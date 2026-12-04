@@ -12,6 +12,10 @@ import {
   KarenAutomationReceiptCard,
   parseAutomationProposal,
   parseAutomationReceipt,
+  parseStandaloneTaskProposal,
+  parseStandaloneTaskSaveReceipt,
+  KarenStandaloneTaskProposalCard,
+  KarenStandaloneTaskSaveReceiptCard,
 } from "./KarenAutomationCards";
 import { parseKarenVerifiedHistory } from "./copilotkit/KarenCopilotVerifiedHistory";
 
@@ -120,5 +124,34 @@ describe("KarenAutomationCards", () => {
     );
     expect(parsed.get("a1")?.some((part) => part.type === "automation_proposal")).toBe(true);
     expect(parsed.get("a2")?.some((part) => part.type === "automation_receipt")).toBe(true);
+  });
+});
+
+
+describe("Standalone task cards", () => {
+  const stamp = "2026-12-03T12:00:00+00:00";
+  const proposal = { purpose: "Inspect tools", primary_agent: "researcher", acceptance_criteria: "",
+    expires_at: stamp, status: "awaiting_confirmation", persisted: false };
+  const receipt = { task_id: "task_" + "a".repeat(32), task_name: "Inspect tools", agent: "researcher",
+    persisted_at: stamp, status: "saved", replayed: false };
+  it("renders inert evidence and rejects private or scheduling fields", () => {
+    expect(renderToStaticMarkup(<KarenStandaloneTaskProposalCard data={proposal} />)).toContain("Confirmation was required");
+    const html = renderToStaticMarkup(<KarenStandaloneTaskSaveReceiptCard data={receipt} />);
+    expect(html).toContain("Task definition saved");
+    expect(html).not.toContain("<button");
+    expect(parseStandaloneTaskProposal({ ...proposal, proposal_binding: {} })).toBeNull();
+    expect(parseStandaloneTaskSaveReceipt({ ...receipt, cron_id: "fake" })).toBeNull();
+    expect(parseStandaloneTaskSaveReceipt({ ...receipt, persisted_at: "2026-02-30T12:00:00+00:00" })).toBeNull();
+    expect(parseAutomationReceipt(receipt)).toBeNull();
+  });
+  it("binds events to assistant messages and rejects duplicate or mixed evidence", () => {
+    const messages = [{ id: "a1", role: "assistant" }, { id: "a2", role: "assistant" }];
+    const events = [
+      { type: "CUSTOM", name: "karen.standalone_task_proposal.v1", messageId: "a1", value: proposal },
+      { type: "CUSTOM", name: "karen.standalone_task_save_receipt.v1", messageId: "a2", value: receipt },
+    ];
+    expect(parseKarenVerifiedHistory(events, messages).get("a2")?.[0].type).toBe("standalone_task_save_receipt");
+    expect(() => parseKarenVerifiedHistory([...events, events[0]], messages)).toThrow();
+    expect(() => parseKarenVerifiedHistory([events[0], { ...events[1], messageId: "a1" }], messages)).toThrow();
   });
 });

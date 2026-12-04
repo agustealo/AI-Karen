@@ -8,12 +8,12 @@ from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, UUID4
 
 from ai_karen_engine.core.runtime.task_output_verification import OutputVerificationContractError
 from ai_karen_engine.core.runtime.outcome.store import OutcomeStoreError
 from ai_karen_engine.auth.models import UserData
-from ai_karen_engine.auth.session import get_current_user
+from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
 from ai_karen_engine.middleware.correlation_middleware import get_request_correlation_id
 from ai_karen_engine.services.automation.definitions import (
     AutomationDefinitionError,
@@ -23,6 +23,8 @@ from ai_karen_engine.services.automation.definitions import (
 from ai_karen_engine.services.automation.execution import (
     AutomationExecutionError,
     AutomationTaskBusy,
+    TaskExecutionRequestConflict,
+    AutomationTaskExecutionForbidden,
     AutomationTaskClaimLost,
     AutomationTargetNotFound,
     AutomationReviewConflict,
@@ -74,6 +76,10 @@ class TaskDefinitionRequest(BaseModel):
         default_factory=list,
         description="Delegated sub-agents and instructions",
     )
+
+
+class TaskExecutionRequest(BaseModel):
+    idempotency_key: UUID4
 
 
 class TaskReviewRequest(BaseModel):
@@ -145,6 +151,8 @@ async def create_task(
             user=user,
         )
         return TaskDefinitionResponse(**record)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Task creation not authorized") from exc
     except AutomationNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (AutomationDefinitionError, OutputVerificationContractError) as exc:
@@ -284,7 +292,8 @@ async def review_task(
 async def execute_task(
     task_id: str,
     request: Request,
-    user: UserData = Depends(get_current_user),
+    execution_request: TaskExecutionRequest,
+    user: UserData = Depends(get_current_user_with_session_witness),
 ):
     correlation_id = get_request_correlation_id(request)
     request_id = str(getattr(request.state, "request_id", correlation_id))
@@ -292,6 +301,7 @@ async def execute_task(
         outcome = await execute_saved_task(
             task_id,
             user=user,
+            idempotency_key=execution_request.idempotency_key,
             request_id=request_id,
             correlation_id=correlation_id,
         )
@@ -309,6 +319,15 @@ async def execute_task(
         raise
     except AutomationTargetNotFound as exc:
         raise HTTPException(status_code=404, detail="Task not found") from exc
+    except AutomationTaskExecutionForbidden as exc:
+        raise HTTPException(status_code=403, detail="Task execution not authorized") from exc
+    except TaskExecutionRequestConflict as exc:
+        # The receipt proves admission only, never completion. A conflicting
+        # task binding does not disclose the other task or its attempt ID.
+        detail = {"code": "execution_request_consumed", "message": str(exc)}
+        if exc.execution_id is not None:
+            detail["execution_id"] = exc.execution_id
+        raise HTTPException(status_code=409, detail=detail) from exc
     except AutomationTaskBusy as exc:
         raise HTTPException(
             status_code=409,

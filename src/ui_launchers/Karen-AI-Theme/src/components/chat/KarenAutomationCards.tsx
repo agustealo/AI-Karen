@@ -1,5 +1,8 @@
 "use client";
 
+import { AGENT_ID_RE, readBoundedString, parseStandaloneTaskProposal, parseStandaloneTaskSaveReceipt } from "@/lib/automation-presentation-contract";
+export { parseStandaloneTaskProposal, parseStandaloneTaskSaveReceipt } from "@/lib/automation-presentation-contract";
+
 export interface AutomationProposal {
   proposalId: string;
   title: string;
@@ -33,7 +36,6 @@ export interface AutomationReceipt {
   webSearchAvailable?: boolean;
 }
 
-const AGENT_ID_RE = /^[A-Za-z0-9_.-]{1,96}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 const PROPOSAL_FIELDS = new Set([
@@ -73,15 +75,7 @@ const RECEIPT_ALLOWED_FIELDS = new Set<string>([
   "web_search_available",
 ]);
 
-function readBoundedString(value: unknown, maxLen: number): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.length > maxLen) return null;
-  for (let i = 0; i < trimmed.length; i += 1) {
-    if (trimmed.charCodeAt(i) < 32) return null;
-  }
-  return trimmed;
-}
+
 
 /**
  * Parse only the canonical runtime's staged unpersisted automation proposal.
@@ -372,4 +366,38 @@ export function KarenAutomationReceiptCard({
       )}
     </section>
   );
+}
+
+
+export function KarenStandaloneTaskProposalCard({ data }: { data: unknown }) {
+  const proposal = parseStandaloneTaskProposal(data);
+  if (!proposal) return null;
+  return <section aria-label="Standalone task proposal" data-testid="karen-standalone-task-proposal"
+    className="my-3 min-w-0 rounded-xl border border-border/70 p-4 text-sm">
+    <p className="text-xs text-muted-foreground">Standalone task proposal</p>
+    <h3 className="mt-1 break-words font-semibold">{proposal.purpose}</h3>
+    <dl className="mt-3 space-y-2">
+      <div><dt className="text-xs text-muted-foreground">Primary agent</dt><dd className="break-all">{proposal.agent}</dd></div>
+      <div><dt className="text-xs text-muted-foreground">Acceptance criteria</dt><dd className="whitespace-pre-wrap break-words">{proposal.criteria || "Not specified"}</dd></div>
+      <div><dt className="text-xs text-muted-foreground">Original confirmation deadline (UTC)</dt><dd><time dateTime={proposal.expiry}>{proposal.expiry}</time></dd></div>
+    </dl>
+    <p className="mt-3 text-xs">Confirmation was required when proposed. This proposal did not save, schedule or run a task.</p>
+    <p className="mt-1 text-xs text-muted-foreground">Only the current, unexpired proposal can be confirmed through chat. Historical cards do not grant permission.</p>
+  </section>;
+}
+
+export function KarenStandaloneTaskSaveReceiptCard({ data }: { data: unknown }) {
+  const receipt = parseStandaloneTaskSaveReceipt(data);
+  if (!receipt) return null;
+  return <section aria-label="Standalone task save receipt" data-testid="karen-standalone-task-save-receipt"
+    className="my-3 min-w-0 rounded-xl border border-border/70 p-4 text-sm">
+    <p className="text-xs text-muted-foreground">{receipt.replayed ? "Original save acknowledged" : "Task definition saved"}</p>
+    <h3 className="mt-1 break-words font-semibold">{receipt.name}</h3>
+    <dl className="mt-3 space-y-2">
+      <div><dt className="text-xs text-muted-foreground">Primary agent</dt><dd className="break-all">{receipt.agent}</dd></div>
+      <div><dt className="text-xs text-muted-foreground">Task ID</dt><dd className="break-all font-mono">{receipt.id}</dd></div>
+      <div><dt className="text-xs text-muted-foreground">Original save time (UTC)</dt><dd><time dateTime={receipt.timestamp}>{receipt.timestamp}</time></dd></div>
+    </dl>
+    <p className="mt-3 text-xs">This save did not schedule or run the task. This receipt records the original save, not current task availability or status.</p>
+  </section>;
 }

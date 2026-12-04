@@ -137,3 +137,39 @@ async def test_task_execution_rejects_missing_trusted_identity():
             {"id": "task-1", "name": "x", "description": "y"},
             user=user,
         )
+
+
+
+@pytest.mark.asyncio
+async def test_task_adapter_preserves_admitted_context_and_rejects_scope_drift(monkeypatch):
+    from dataclasses import replace
+
+    user = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+    task = {"id": "task-1", "name": "x", "description": "y"}
+    context = task_execution.build_task_execution_context(
+        "task-1", user=user, request_id="request-1", correlation_id="corr-1",
+    )
+    calls = []
+
+    class FakeRuntime:
+        async def execute(self, request):
+            calls.append(request.context)
+            return ChatExecutionResult(
+                answer="done", status=ChatExecutionStatus.OK,
+                metadata=ChatRuntimeMetadata(correlation_id=request.context.correlation_id),
+            )
+
+    monkeypatch.setattr(task_execution, "get_chat_runtime", lambda: FakeRuntime())
+    args = dict(user=user, request_id="request-1", correlation_id="corr-1")
+    await task_execution.execute_task_definition(task, context=context, **args)
+    assert len(calls) == 1 and calls[0] is context
+    for invalid in (
+        replace(context, tenant_id="tenant-b"),
+        replace(context, request_id="different"),
+        replace(context, authenticated_user=UserData(
+            user_id="user-a", tenant_id="tenant-a", roles=["user"],
+        )),
+    ):
+        with pytest.raises(PermissionError, match="task_execution_context_changed"):
+            await task_execution.execute_task_definition(task, context=invalid, **args)
+    assert len(calls) == 1

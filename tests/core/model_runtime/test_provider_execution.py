@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import httpx
 import pytest
@@ -272,10 +273,11 @@ async def test_private_attachment_http_payload_preserves_complete_ordered_eviden
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("structured", [False, True])
-async def test_cancelled_json_transport_closes_response(monkeypatch, structured):
+async def test_cancelled_json_transport_closes_response(monkeypatch, structured, caplog):
     from dataclasses import replace
     from ai_karen_engine.core.model_runtime import provider_execution
 
+    caplog.set_level(logging.INFO, logger=provider_execution.__name__)
     entered = asyncio.Event()
     closed = asyncio.Event()
 
@@ -305,6 +307,58 @@ async def test_cancelled_json_transport_closes_response(monkeypatch, structured)
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=2)
     assert closed.is_set()
+    messages = [r.getMessage() for r in caplog.records if r.name == provider_execution.__name__]
+    assert len(messages) == 1
+    assert messages[0].startswith(
+        "provider_json_transport_interrupted outcome=cancelled phase=reading_response_body "
+    )
+    assert "wire_elapsed_ms=unobserved" not in messages[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("logger_failure", [False, True])
+async def test_cancelled_json_transport_before_headers_is_neutral_and_redacted(
+    monkeypatch, caplog, logger_failure,
+):
+    from ai_karen_engine.core.model_runtime import provider_execution
+
+    caplog.set_level(logging.INFO, logger=provider_execution.__name__)
+    entered = asyncio.Event()
+
+    async def paused(request):
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("cancelled request unexpectedly resumed")
+
+    _mock_client(monkeypatch, paused)
+    if logger_failure:
+        def fail_log(*args, **kwargs):
+            raise RuntimeError("private diagnostic failure")
+        monkeypatch.setattr(provider_execution.logger, "info", fail_log)
+    endpoint = _endpoint("ollama-local")
+    task = asyncio.create_task(provider_execution._post_chat_completions(
+        endpoint, provider_execution._resolve_base_url(endpoint),
+        {"messages": [{"role": "user", "content": "private-prompt-marker"}]},
+        personal_key="private-key-marker",
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+    messages = [r.getMessage() for r in caplog.records if r.name == provider_execution.__name__]
+    if logger_failure:
+        assert not messages
+    else:
+        assert len(messages) == 1
+        assert messages[0].startswith(
+            "provider_json_transport_interrupted outcome=cancelled phase=awaiting_response_headers "
+        )
+        assert "wire_elapsed_ms=unobserved" not in messages[0]
+        assert "private-prompt-marker" not in messages[0]
+        assert "private-key-marker" not in messages[0]
+        assert "http://" not in messages[0]
 
 
 @pytest.mark.asyncio
@@ -328,10 +382,11 @@ async def test_async_json_wire_rejects_untrusted_envelopes(monkeypatch, status, 
 
 
 @pytest.mark.asyncio
-async def test_async_json_transport_has_total_wire_deadline(monkeypatch):
+async def test_async_json_transport_has_total_wire_deadline(monkeypatch, caplog):
     from dataclasses import replace
     from ai_karen_engine.core.model_runtime import provider_execution
 
+    caplog.set_level(logging.INFO, logger=provider_execution.__name__)
     closed = asyncio.Event()
 
     class Trickle(httpx.AsyncByteStream):
@@ -353,6 +408,11 @@ async def test_async_json_transport_has_total_wire_deadline(monkeypatch):
             timeout=2,
         )
     assert closed.is_set()
+    messages = [r.getMessage() for r in caplog.records if r.name == provider_execution.__name__]
+    assert len(messages) == 1
+    assert messages[0].startswith(
+        "provider_json_transport_interrupted outcome=provider_timeout phase=reading_response_body "
+    )
 
 
 @pytest.mark.asyncio

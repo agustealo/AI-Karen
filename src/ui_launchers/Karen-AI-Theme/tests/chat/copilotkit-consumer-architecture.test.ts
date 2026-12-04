@@ -229,9 +229,27 @@ describe("canonical CopilotKit chat ownership", () => {
     expect(taskHealth).toBeGreaterThan(taskRevision);
     expect(taskPostflight.match(/await requireLiveCanonicalBackend\(page, target\);/g)).toHaveLength(1);
     expect(taskPostflight).not.toContain("await signInApprovedKaren(");
+    // The standalone save has one login and one independent postflight.
+    const standaloneStart = liveBrowser.indexOf('test("KCON-490C3 local standalone task save survives reload without execution"');
+    const standaloneEnd = liveBrowser.indexOf("// KCON-490: real signed-in consumer first turn", standaloneStart);
+    expect(standaloneStart).toBeGreaterThan(documentEnd);
+    expect(standaloneEnd).toBeGreaterThan(standaloneStart);
+    const standalone = liveBrowser.slice(standaloneStart, standaloneEnd);
+    const standaloneHealth = "await requireLiveCanonicalBackend(page, target);";
+    const standaloneRevision = "await requireReviewedRevision(page, target);";
+    const standaloneLogin = "await signInApprovedKaren(";
+    expect(standalone.match(/await signInApprovedKaren\(/g)).toHaveLength(1);
+    expect(standalone.match(/await requireLiveCanonicalBackend\(page, target\);/g)).toHaveLength(2);
+    expect(standalone.match(/await requireReviewedRevision\(page, target\);/g)).toHaveLength(2);
+    expect(standalone.indexOf(standaloneRevision)).toBeLessThan(standalone.indexOf(standaloneHealth));
+    expect(standalone.indexOf(standaloneHealth)).toBeLessThan(standalone.indexOf(standaloneLogin));
+    expect(standalone.lastIndexOf(standaloneRevision)).toBeGreaterThan(standalone.lastIndexOf("await verifyDefinition();"));
+    expect(standalone.lastIndexOf(standaloneHealth)).toBeGreaterThan(standalone.lastIndexOf(standaloneRevision));
+    const standalonePostflight = standalone.lastIndexOf(standaloneHealth);
     const beforeCredentials = (liveBrowser.slice(0, documentStart) + liveBrowser.slice(documentEnd))
       .replace(postflight, "")
-      .replace(taskPostflight, taskPostflight.replace("await requireLiveCanonicalBackend(page, target);", ""));
+      .replace(taskPostflight, taskPostflight.replace("await requireLiveCanonicalBackend(page, target);", ""))
+      .replace(standalone, standalone.slice(0, standalonePostflight) + standalone.slice(standalonePostflight + standaloneHealth.length));
     const preflights = [...beforeCredentials.matchAll(/await requireLiveCanonicalBackend\(page, target\);/g)]
       .map(match => match.index!);
     const signIns = [...beforeCredentials.matchAll(/await signInApprovedKaren\(page, (?:approvedEmail!, approvedPassword!|account\.email!, account\.password!), \{ allowLocalLoopback: localMode \}\);/g)]

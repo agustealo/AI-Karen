@@ -43,6 +43,9 @@ async def test_backend_selection_is_frozen_despite_concurrent_switch():
         )),
         get_persona=AsyncMock(return_value=SimpleNamespace(
             is_active=True, is_system_persona=False,
+            name="Troy", description="Design assistance",
+            domain_knowledge=["Brand strategy", "Typography"],
+            updated_at="2026-12-01T12:00:00+00:00",
             default_tone=SimpleNamespace(value="professional"),
             default_verbosity=SimpleNamespace(value="balanced"),
             default_language=SimpleNamespace(value="en-US"),
@@ -54,11 +57,17 @@ async def test_backend_selection_is_frozen_despite_concurrent_switch():
     ):
         first = await ChatRuntime._freeze_persona_snapshot(request)
         service.get_user_preferences.return_value.active_persona_id = "Morgan"
+        service.get_persona.return_value.description = "Changed purpose"
         second = await ChatRuntime._freeze_persona_snapshot(request)
 
     assert first is second
     assert first.persona_id == "Troy"
     assert first.selection_revision == 7
+    assert first.persona_name == "Troy"
+    assert first.declared_purpose == "Design assistance"
+    assert first.declared_specialties == ("Brand strategy", "Typography")
+    assert first.definition_updated_at == "2026-12-01T12:00:00+00:00"
+    assert len(first.definition_digest) == 64
     assert first.memory_filter_required is True
     service.get_user_preferences.assert_awaited_once()
     service.get_persona.assert_awaited_once()
@@ -291,8 +300,14 @@ async def test_canonical_history_replaces_untrusted_transport_prior_turns():
     )))
     runtime = ChatRuntime.__new__(ChatRuntime)
     runtime._conversation_gateway = gateway
-    runtime._resolve_typed_pending_clarification = lambda req: True
+    def resolve_pending(req, *, canonical_history_verified: bool = False) -> bool:
+        assert req is request
+        assert canonical_history_verified is False
+        return True
+
+    runtime._resolve_typed_pending_clarification = resolve_pending
     await runtime._prepare_conversation_continuation(request)
+    assert request.standalone_task_confirmation is None
     assert [message["content"] for message in request.messages] == [
         "Authorized Troy context", "Design this brand",
     ]
@@ -535,6 +550,7 @@ def test_terminal_receipt_uses_only_frozen_in_scope_persona_selection():
     request.persona_snapshot = PersonaExecutionSnapshot(
         user_id="u1", tenant_id="t1", status="ready",
         persona_id="server-persona", selection_revision=9,
+        definition_digest="a" * 64, definition_updated_at="2026-12-01T12:00:00+00:00",
     )
 
     def terminal():
@@ -545,6 +561,8 @@ def test_terminal_receipt_uses_only_frozen_in_scope_persona_selection():
     result = terminal()
     assert result["persona_id"] == "server-persona"
     assert result["persona_selection_revision"] == 9
+    assert result["persona_definition_digest"] == "a" * 64
+    assert result["persona_definition_updated_at"] == "2026-12-01T12:00:00+00:00"
     assert result["persona_id"] != request.metadata["persona_id"]
 
     # An internally reused snapshot with a different tenant must not become
@@ -552,15 +570,21 @@ def test_terminal_receipt_uses_only_frozen_in_scope_persona_selection():
     request.persona_snapshot = PersonaExecutionSnapshot(
         user_id="u1", tenant_id="other-tenant", status="ready",
         persona_id="foreign-persona", selection_revision=10,
+        definition_digest="b" * 64, definition_updated_at="foreign",
     )
     foreign = terminal()
     assert foreign["persona_id"] is None
     assert foreign["persona_selection_revision"] is None
+    assert foreign["persona_definition_digest"] is None
+    assert foreign["persona_definition_updated_at"] is None
 
     request.persona_snapshot = PersonaExecutionSnapshot(
         user_id="u1", tenant_id="t1", status="unavailable",
         persona_id="unverified-persona", selection_revision=11,
+        definition_digest="c" * 64, definition_updated_at="unverified",
     )
     unavailable = terminal()
     assert unavailable["persona_id"] is None
     assert unavailable["persona_selection_revision"] is None
+    assert unavailable["persona_definition_digest"] is None
+    assert unavailable["persona_definition_updated_at"] is None
