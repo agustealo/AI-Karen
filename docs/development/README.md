@@ -16,6 +16,7 @@ This directory contains the current developer-facing architecture and engineerin
 
 ## Subsystem docs
 
+- [`KAREN_KNOWLEDGE_DEV_SHEET.md`](KAREN_KNOWLEDGE_DEV_SHEET.md) — proposed Docker-native knowledge authority, Docling qualification, ingestion, retrieval and consumer acceptance (implementation not yet certified).
 - [`CORTEX_RUNTIME.md`](CORTEX_RUNTIME.md) — CORTEX decision authority, ChatRuntime execution authority, cognitive contracts, assistant profile boundaries.
 - [`MEMORY.md`](MEMORY.md) — STM, episodic, LTM, NeuroRecall, NeuroVault, PostgreSQL/Supabase, Redis, scope/governance.
 - [`REASONING_LANGGRAPH_MEDUSA.md`](REASONING_LANGGRAPH_MEDUSA.md) — canonical reasoning, LangChain usage rules, LangGraph boundaries, AgentMedusa topology.
