@@ -73,3 +73,27 @@ jobs:
         with:
           name: pdf-reference-inventory
           path: proof-evidence/pdf-references.json
+
+  model-free-office:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated Office candidate
+        run: docker build --target office --tag karen-docling-office:proof scripts/ci/docling-qualification
+      - name: Capture actual installed dependency and image metadata
+        run: |
+          mkdir -p proof-evidence
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m --cap-drop ALL --security-opt no-new-privileges --memory 1g --cpus 2 --pids-limit 128 karen-docling-office:proof python -m pip inspect > proof-evidence/pip-inspect.json
+          docker image inspect karen-docling-office:proof > proof-evidence/image-inspect.json
+      - name: Execute real offline Word Excel PowerPoint fixtures
+        run: |
+          set -o pipefail
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m --cap-drop ALL --security-opt no-new-privileges --memory 1g --cpus 2 --pids-limit 128 karen-docling-office:proof | tee proof-evidence/fixture-result.json
+      - name: Preserve qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docling-office-fixture-evidence
+          path: proof-evidence/
+          if-no-files-found: warn

@@ -16,3 +16,12 @@ RUN python -m pip install --no-cache-dir -r requirements-native-pdf.txt && pytho
 COPY proof_native_pdf.py ./
 USER 65532:65532
 CMD ["python", "/proof/proof_native_pdf.py"]
+
+# Separate Office qualification; no PDF, OCR or local-model extras required.
+FROM markdown AS office
+USER root
+COPY requirements-office.txt .
+RUN python -m pip install --no-cache-dir -r requirements-office.txt && python -m pip check
+COPY proof_office.py ./
+USER 65532:65532
+CMD ["python", "/proof/proof_office.py"]
