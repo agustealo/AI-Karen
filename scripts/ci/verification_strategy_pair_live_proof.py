@@ -1045,6 +1045,47 @@ def comparison_coverage(rows, *, experimental_arm: str = "formalization") -> dic
             "false_refutation": sum(row["false_refutation"] is True for row in selected),
             "statuses": dict(Counter(row["status"] for row in selected)),
         }
+        if experimental_arm == "compact":
+            # The ordinary deduction is effective (possibly reconciled);
+            # the compact deduction is a raw observation. Preserve that
+            # distinction even when no identical candidate pair is available.
+            cases = {case.case_id: case for case in FORMALIZATION_COMPARISON_CASES}
+            counts = Counter(row.get("case_id") for row in selected
+                             if type(row.get("case_id")) is str)
+            labels = {"supported", "contradicted", "insufficient_evidence"}
+            field = "raw_provider_label" if arm == "ordinary" else "compact_label"
+            scored = []
+            for row in selected:
+                case_id, gold, label = row.get("case_id"), row.get("gold_label"), row.get(field)
+                if not (
+                    type(case_id) is str and case_id in cases and counts[case_id] == 1
+                    and row.get("verified_generation") is True
+                    and row.get("verified_assessment") is True
+                    and row.get("gold_matched") is True
+                    and row.get("status") == "observed"
+                    and type(row.get("charged_model_calls")) is int
+                    and row["charged_model_calls"] == 2
+                    and row.get("meter_exhausted") is False
+                    and type(gold) is str and gold in labels
+                    and type(label) is str and label in labels
+                    and any(item.expected_label == gold for item in cases[case_id].gold)
+                ):
+                    continue
+                scored.append((label, gold))
+            report[arm]["deduction_authority"] = (
+                "effective_canonical" if arm == "ordinary" else "raw_provider"
+            )
+            report[arm]["raw_provider"] = {
+                "scope": "independently_reviewed_arms_not_paired_accuracy",
+                "planned": len(cases),
+                "scored": len(scored),
+                "unscored": len(cases) - len(scored),
+                "correct": sum(label == gold for label, gold in scored),
+                "false_support": sum(label == "supported" and gold != "supported"
+                                     for label, gold in scored),
+                "false_refutation": sum(label == "contradicted" and gold != "contradicted"
+                                        for label, gold in scored),
+            }
     return report
 
 

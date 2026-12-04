@@ -1207,3 +1207,56 @@ def test_compact_comparison_entrypoint_retains_partial_diagnostic(monkeypatch, c
     monkeypatch.setattr(proof, "run_compact_comparison", partial)
     assert proof.compact_comparison_main() == 1
     assert json.loads(capsys.readouterr().out)["compact_comparison"]["stop_reason"] == "assessment_deadline"
+
+
+def test_compact_independent_raw_coverage_does_not_conflate_effective_or_paired_accuracy():
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, comparison_coverage, comparison_paired_coverage,
+    )
+    case = FORMALIZATION_COMPARISON_CASES[0]
+    base = dict(case_id=case.case_id, status="observed", verified_generation=True,
+                verified_assessment=True, gold_matched=True, gold_label="supported",
+                expected_abstention=False, charged_model_calls=2, meter_exhausted=False,
+                exact_candidate_pair=False, deduction_matches=True,
+                reviewed_interpretation_match=None, qualified_deduction_match=None,
+                abstention_matches=None, false_support=False, false_refutation=False)
+    rows = [dict(base, arm="ordinary", ordinary_label="supported", raw_provider_label="contradicted"),
+            dict(base, arm="compact", compact_label="supported")]
+    report = comparison_coverage(rows, experimental_arm="compact")
+    ordinary, compact = report["ordinary"], report["compact"]
+    assert ordinary["deduction_authority"] == "effective_canonical"
+    assert compact["deduction_authority"] == "raw_provider"
+    assert ordinary["deduction_correct"] == compact["deduction_correct"] == 1
+    assert ordinary["raw_provider"] == {
+        "scope": "independently_reviewed_arms_not_paired_accuracy",
+        "planned": len(FORMALIZATION_COMPARISON_CASES), "scored": 1,
+        "unscored": len(FORMALIZATION_COMPARISON_CASES) - 1,
+        "correct": 0, "false_support": 0, "false_refutation": 1,
+    }
+    assert compact["raw_provider"]["correct"] == 1
+    assert comparison_paired_coverage(rows, experimental_arm="compact")["comparable_deduction_pairs"] == 0
+    assert "raw_provider" not in comparison_coverage(rows)["ordinary"]
+
+
+@pytest.mark.parametrize("mutation", [
+    {"verified_generation": False}, {"verified_assessment": False},
+    {"gold_matched": False}, {"status": "rejected"}, {"charged_model_calls": True},
+    {"charged_model_calls": 1}, {"meter_exhausted": True}, {"compact_label": "unavailable"},
+    {"compact_label": ["supported"]}, {"gold_label": None}, {"case_id": "unknown"},
+    {"duplicate": True},
+])
+def test_compact_independent_raw_coverage_excludes_unverified_or_ambiguous_rows(mutation):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, comparison_coverage,
+    )
+    base = dict(case_id=FORMALIZATION_COMPARISON_CASES[0].case_id, arm="compact",
+                status="observed", verified_generation=True, verified_assessment=True,
+                gold_matched=True, gold_label="supported", charged_model_calls=2,
+                meter_exhausted=False, compact_label="supported", deduction_matches=True,
+                reviewed_interpretation_match=None, qualified_deduction_match=None,
+                abstention_matches=None, false_support=False, false_refutation=False)
+    row = dict(base, **mutation)
+    rows = [base, row] if mutation.get("duplicate") else [row]
+    raw = comparison_coverage(rows, experimental_arm="compact")["compact"]["raw_provider"]
+    assert raw["planned"] == raw["unscored"] == len(FORMALIZATION_COMPARISON_CASES)
+    assert raw["scored"] == raw["correct"] == raw["false_support"] == raw["false_refutation"] == 0
