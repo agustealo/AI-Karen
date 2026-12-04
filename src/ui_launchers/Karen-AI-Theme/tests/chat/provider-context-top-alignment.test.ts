@@ -42,11 +42,12 @@ describe("provider/model and selected response context alignment", () => {
 
   it("keeps visible backend-authorized provider/model choices with diagnostics secondary", () => {
     expect(catalog).toContain("Provider / Model");
-    expect(catalog).toContain('aria-label="Requested model provider"');
-    expect(catalog).toContain('aria-label="Requested model"');
+    expect(catalog).toContain('aria-label="Search available models"');
+    expect(catalog).toContain('aria-label="Choose a model"');
     expect(catalog).toContain("isRuntimeProviderOperational(provider)");
     expect(catalog).toContain("model.available === true");
-    expect(catalog).toContain("Advanced provider details");
+    expect(catalog).not.toContain("Advanced provider details");
+    expect(catalog).toContain("model.chat_enabled !== false");
     expect(catalog).toContain("Refresh models");
     expect(catalog).toContain("Configure providers");
     expect(catalog).not.toContain("providerRegistryFallback");

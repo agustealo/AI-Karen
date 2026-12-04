@@ -23,7 +23,7 @@ export function getRuntimeProviderStatusLabel(provider: RuntimeProviderCatalogPr
   if (status === "unavailable") return "Unavailable";
   if (status === "unhealthy") return "Unhealthy";
   if (status !== "healthy" || provider.healthy !== true) return "Unverified";
-  const available = (provider.models ?? []).filter((model) => model.available === true).length;
+  const available = (provider.models ?? []).filter((model) => model.available === true && model.chat_enabled !== false).length;
   return available > 0 ? `${available} ready model${available === 1 ? "" : "s"}` : "No verified models";
 }
 
@@ -40,7 +40,7 @@ function isSelectableProvider(provider: RuntimeProviderCatalogProvider): boolean
 function selectableModels(provider: RuntimeProviderCatalogProvider | undefined): RuntimeProviderCatalogModel[] {
   if (!provider || !isSelectableProvider(provider)) return [];
   return (provider.models ?? []).filter(
-    (model) => typeof model.id === "string" && model.id.length > 0 && model.available === true,
+    (model) => typeof model.id === "string" && model.id.length > 0 && model.available === true && model.chat_enabled !== false,
   );
 }
 
@@ -58,8 +58,7 @@ export function KarenComposerRuntimeCatalog({
   const [loadError, setLoadError] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [refreshGeneration, setRefreshGeneration] = useState(0);
-  const [browsedProvider, setBrowsedProvider] = useState("");
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [query, setQuery] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -84,10 +83,6 @@ export function KarenComposerRuntimeCatalog({
   }, [refreshGeneration]);
 
   useEffect(() => {
-    if (selection?.provider) setBrowsedProvider(selection.provider);
-  }, [selection?.provider]);
-
-  useEffect(() => {
     if (!catalog || catalog.catalog_version === "bootstrap" || !selection) return;
     const selected = catalog.providers.find((provider) => provider.id === selection.provider);
     if (!selectableModels(selected).some((model) => model.id === selection.model)) {
@@ -97,195 +92,99 @@ export function KarenComposerRuntimeCatalog({
     }
   }, [catalog, selection, onSelectionChange]);
 
-  // The conversation picker offers executable choices only. Keep other
-  // authorized providers visible in the diagnostics and Settings panels.
-  const inspectableProviders = useMemo(
+  // Search is presentation only. Every row keeps its original provider/model
+  // pair; provider labels or duplicate model IDs are not routing identities.
+  const providers = useMemo(
     () => (catalog?.providers ?? []).filter((provider) =>
-      provider.allowed_for_current_user !== false &&
-      typeof provider.id === "string" && provider.id.length > 0,
-    ),
+      typeof provider.id === "string" && provider.id.length > 0 &&
+      selectableModels(provider).length > 0),
     [catalog],
   );
-  const providers = useMemo(
-    () => inspectableProviders.filter((provider) => selectableModels(provider).length > 0),
-    [inspectableProviders],
-  );
-  const notReadyCount = inspectableProviders.length - providers.length;
-  const displayedProvider = providers.find((provider) => provider.id === browsedProvider);
-  const models = selectableModels(displayedProvider);
-  const hasSelectableModels = providers.length > 0;
-
-  useEffect(() => {
-    if (catalog && browsedProvider && !providers.some((provider) => provider.id === browsedProvider)) {
-      setBrowsedProvider("");
-    }
-  }, [catalog, browsedProvider, providers]);
+  const needle = query.trim().toLocaleLowerCase();
+  const groups = providers.map((provider) => ({
+    provider,
+    models: selectableModels(provider).filter((model) =>
+      !needle || [provider.id, provider.label, model.id, model.label]
+        .some((value) => typeof value === "string" && value.toLocaleLowerCase().includes(needle))),
+  })).filter((group) => group.models.length > 0);
   const validCatalog = Boolean(catalog && catalog.catalog_version !== "bootstrap");
-  const modelValue = selection?.provider === browsedProvider &&
-    models.some((model) => model.id === selection.model)
-    ? selection.model : "";
+  const canChoose = validCatalog && !isLoading;
+  const refresh = () => {
+    setIsLoading(true);
+    setRefreshGeneration((generation) => generation + 1);
+  };
 
   return (
     <section aria-label="Runtime provider discovery" className="min-w-0 space-y-2">
-      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
-          <h2 className="text-sm font-semibold leading-5">Provider / Model</h2>
-          <p className="text-[11px] leading-4 text-muted-foreground">
-            An optional request. The runtime confirms the actual executor after each response.
+          <h2 className="text-sm font-semibold">Provider / Model</h2>
+          <p className="text-xs text-muted-foreground">
+            Request a model; Karen reports the actual executor after the response.
           </p>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setRefreshGeneration((generation) => generation + 1)}
-            disabled={isLoading}
-            className="min-h-9 rounded-lg border border-input px-2.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
-          >
-            {isLoading ? "Checking…" : "Refresh models"}
-          </button>
-          {onOpenProviders && (
-            <button
-              type="button"
-              onClick={onOpenProviders}
-              className="min-h-9 rounded-lg border border-input px-2.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
-            >
-              Configure providers
-            </button>
-          )}
-        </div>
+        <button type="button" onClick={refresh} disabled={isLoading}
+          className="min-h-9 rounded-lg px-2.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+          {isLoading ? "Checking…" : "Refresh models"}
+        </button>
       </div>
-      <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
-        <div className="min-w-0">
-          <label htmlFor="karen-provider-request" className="mb-1 block text-xs font-medium text-muted-foreground">
-            Provider
-          </label>
-          <select
-            id="karen-provider-request"
-            aria-label="Requested model provider"
-            value={browsedProvider}
-            disabled={!validCatalog || isLoading}
-            onChange={(event) => {
-              setBrowsedProvider(event.target.value);
-              onSelectionChange(null);
-            }}
-            className="h-10 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60"
-          >
-            <option value="">Automatic routing (Karen default)</option>
-            {providers.map((provider) => (
-              <option key={provider.id} value={provider.id}>
-                {provider.label} · {getRuntimeProviderStatusLabel(provider)}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="min-w-0">
-          <label htmlFor="karen-model-request" className="mb-1 block text-xs font-medium text-muted-foreground">
-            Model
-          </label>
-          <select
-            id="karen-model-request"
-            aria-label="Requested model"
-            value={modelValue}
-            disabled={!validCatalog || isLoading || models.length === 0}
-            onChange={(event) => {
-              const model = event.target.value;
-              if (!model || !displayedProvider ||
-                  !models.some((entry) => entry.id === model)) {
-                onSelectionChange(null);
-                return;
-              }
-              onSelectionChange({ provider: displayedProvider.id, model });
-            }}
-            className="h-10 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60"
-          >
-            <option value="">{browsedProvider ? "Select an available model" : "Karen chooses automatically"}</option>
-            {models.map((model) => (
-              <option key={model.id} value={model.id}>{model.label || model.id}</option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      {loadError || !validCatalog ? (
+      <button type="button" aria-pressed={selection === null} onClick={() => onSelectionChange(null)}
+        className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border border-border/60 px-3 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-muted">
+        <span>Automatic routing (Karen default)</span>
+        {selection === null && <span className="text-xs font-medium">Selected</span>}
+      </button>
+      <input type="search" aria-label="Search available models" placeholder="Search models…"
+        value={query} onChange={(event) => setQuery(event.target.value)}
+        className="h-10 w-full min-w-0 rounded-lg border border-input bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring" />
+      {isLoading ? (
+        <p role="status" className="text-xs text-muted-foreground">Checking available models…</p>
+      ) : loadError || !validCatalog ? (
         <p role="status" className="text-xs text-muted-foreground">
           Runtime provider catalog unavailable. No provider selection was changed.
         </p>
-      ) : !hasSelectableModels ? (
+      ) : providers.length === 0 ? (
         <p role="status" className="text-xs text-muted-foreground">
           No selectable models are verified. Configure a provider or local runtime, then refresh models.
           Automatic routing remains the default; it does not guarantee an available executor.
         </p>
-      ) : displayedProvider && models.length === 0 ? (
-        <p role="status" className="text-xs text-muted-foreground">
-          {displayedProvider.label}: {getRuntimeProviderStatusLabel(displayedProvider)}.
-          This provider cannot be requested until an available model is reported.
-        </p>
+      ) : groups.length === 0 ? (
+        <p role="status" className="text-xs text-muted-foreground">No models match your search.</p>
       ) : (
-        <p className="text-xs text-muted-foreground">
-          {selection
-            ? `Requested: ${displayedProvider?.label || selection.provider} / ${selection.model}. Karen reports the actual model after execution.`
-            : "Automatic lets Karen choose an available model. Your preference may change if a model is unavailable."}
-        </p>
+        <div aria-label="Choose a model" className="max-h-56 space-y-3 overflow-y-auto">
+          {groups.map(({ provider, models }) => (
+            <section key={provider.id} aria-label={provider.label || provider.id} className="space-y-1">
+              <h3 className="px-2 text-xs font-medium text-muted-foreground">{provider.label || provider.id}</h3>
+              {models.map((model) => {
+                const selected = selection?.provider === provider.id && selection.model === model.id;
+                return (
+                  <button key={model.id} type="button" disabled={!canChoose}
+                    aria-label={`${model.label || model.id} (${provider.label || provider.id})`}
+                    aria-pressed={selected}
+                    onClick={() => {
+                      if (canChoose && selectableModels(provider).some((entry) => entry.id === model.id)) {
+                        onSelectionChange({ provider: provider.id, model: model.id });
+                      }
+                    }}
+                    className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg px-3 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-muted disabled:opacity-50">
+                    <span className="min-w-0 break-all">{model.label || model.id}</span>
+                    {selected && <span className="shrink-0 text-xs font-medium">Selected</span>}
+                  </button>
+                );
+              })}
+            </section>
+          ))}
+        </div>
       )}
-
-      {validCatalog && notReadyCount > 0 && (
-        <p className="text-xs text-muted-foreground">
-          {notReadyCount} provider{notReadyCount === 1 ? "" : "s"} hidden from chat selection because setup, health, or live model verification is incomplete.
-          Use Configure providers to inspect or repair connections.
-        </p>
-      )}
-
-      {validCatalog && (
-        <details
-          onToggle={(event) => setShowAdvanced(event.currentTarget.open)}
-          className="rounded-lg border border-border/60 px-3 py-2"
-        >
-          <summary className="cursor-pointer text-xs font-medium focus-visible:outline-2 focus-visible:outline-ring">
-            Advanced provider details
-          </summary>
-          {showAdvanced && (
-            <div className="mt-3 space-y-3">
-              <p className="text-xs text-muted-foreground">
-                Provider availability is reported by the backend.
-                It does not grant execution access.
-              </p>
-              {inspectableProviders.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No providers were returned for this user.</p>
-              ) : (
-                <ul className="max-h-40 space-y-1 overflow-y-auto text-sm">
-                  {inspectableProviders.map((provider) => (
-                    <li key={provider.id} className="rounded-lg border border-border/60 px-2 py-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="min-w-0 truncate font-medium">{provider.label}</span>
-                        <span className="shrink-0 text-xs text-muted-foreground">
-                          {getRuntimeProviderStatusLabel(provider)}
-                        </span>
-                      </div>
-                      {Boolean(provider.models?.length) && (
-                        <details className="mt-1 text-xs">
-                          <summary className="cursor-pointer text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring">
-                            View reported models
-                          </summary>
-                          <ul className="mt-1 space-y-1">
-                            {provider.models?.map((model) => (
-                              <li key={model.id} className="flex justify-between gap-2 rounded bg-muted/40 px-2 py-1">
-                                <span className="min-w-0 break-all">{model.label}</span>
-                                <span className="shrink-0 text-muted-foreground">
-                                  {model.available === true ? "Available" :
-                                    model.available === false ? "Unavailable" : "Unknown"}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-                        </details>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-        </details>
+      <p className="text-xs text-muted-foreground">
+        {selection
+          ? `Requested: ${selection.provider} / ${selection.model}. Karen reports the actual model after execution.`
+          : "Automatic lets Karen choose an available model. Your preference may change if a model is unavailable."}
+      </p>
+      {onOpenProviders && (
+        <button type="button" onClick={onOpenProviders}
+          className="min-h-11 w-full rounded-lg border-t border-border/60 px-3 text-left text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring">
+          Configure providers
+        </button>
       )}
     </section>
   );

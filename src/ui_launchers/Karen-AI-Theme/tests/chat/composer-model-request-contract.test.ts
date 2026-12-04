@@ -30,7 +30,8 @@ describe("CopilotKit model request transport", () => {
     expect(catalog).toContain("provider.allowed_for_current_user !== false");
     expect(catalog).toContain("onSelectionChange(null)");
     expect(catalog).toContain("Automatic lets Karen choose an available model.");
-    expect(catalog).toContain("Advanced provider details");
+    expect(catalog).not.toContain("Advanced provider details");
+    expect(catalog).toContain("model.chat_enabled !== false");
     expect(catalog).not.toContain("/api/agent-runtime/catalog");
   });
 
@@ -42,8 +43,9 @@ describe("CopilotKit model request transport", () => {
     expect(consumer).toContain('aria-label="Conversation model preferences"');
     expect(consumer).toContain("onOpenProviders={onOpenProviderSettings}");
     expect(consumer).not.toContain('<details data-testid="karen-copilot-model-discovery"');
-    expect(catalog).toContain('aria-label="Requested model provider"');
-    expect(catalog).toContain('aria-label="Requested model"');
+    expect(catalog).toContain('aria-label="Search available models"');
+    expect(catalog).toContain('aria-label="Choose a model"');
+    expect(catalog).toContain("onSelectionChange({ provider: provider.id, model: model.id })");
     expect(catalog).toContain("Configure providers");
     expect(catalog).toContain("Refresh models");
     expect(catalog).toContain("No selectable models are verified");
