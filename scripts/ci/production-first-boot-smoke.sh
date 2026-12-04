@@ -61,6 +61,15 @@ if [[ "${COMPACT_COMPARISON}" == "true" && "${FORMALIZATION_COMPARISON}" == "tru
   echo "Select only one isolated assessment diagnostic" >&2
   exit 1
 fi
+REVIEWED_CANDIDATE_ELICITATION="${KAREN_SMOKE_REVIEWED_CANDIDATE_ELICITATION:-false}"
+if [[ "${REVIEWED_CANDIDATE_ELICITATION}" != "true" && "${REVIEWED_CANDIDATE_ELICITATION}" != "false" ]]; then
+  echo "Invalid reviewed candidate elicitation opt-in" >&2
+  exit 1
+fi
+if [[ "${REVIEWED_CANDIDATE_ELICITATION}" == "true" && "${COMPACT_COMPARISON}" != "true" && "${FORMALIZATION_COMPARISON}" != "true" ]]; then
+  echo "Reviewed candidate elicitation requires an isolated assessment diagnostic" >&2
+  exit 1
+fi
 COMMS_BROWSER_PROOF="${KAREN_SMOKE_COMMS_BROWSER_PROOF:-false}"
 STANDALONE_TASK_PROOF="${KAREN_SMOKE_STANDALONE_TASK_PROOF:-false}"
 if [[ "${STANDALONE_TASK_PROOF}" != "true" && "${STANDALONE_TASK_PROOF}" != "false" ]]; then
@@ -751,6 +760,7 @@ PY
     docker exec -i -w /app \
       -e KAREN_CI_DUAL_STRATEGY_PROOF=enabled \
       -e "$diagnostic_env" \
+      -e "KAREN_CI_REVIEWED_CANDIDATE_ELICITATION=${REVIEWED_CANDIDATE_ELICITATION}" \
       -e "KAREN_CI_DUAL_USER_ID=${dual_identity[0]}" \
       -e "KAREN_CI_DUAL_TENANT_ID=${dual_identity[1]}" \
       -e "KAREN_CI_DUAL_MODEL=${LIVE_MODEL_NAME}" \

@@ -1305,3 +1305,90 @@ def test_reviewed_pair_same_label_different_fixture_cannot_receive_credit():
     report = proof.comparison_paired_coverage([ordinary, compact], experimental_arm="compact")
     assert report["comparable_deduction_pairs"] == 1
     assert report["outcomes"]["both_correct"] == 1
+
+
+def test_reviewed_elicitation_targets_preserve_original_premise_and_gold():
+    from collections import Counter
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    original = proof.FORMALIZATION_COMPARISON_CASES
+    before = proof.formalization_comparison_inventory_sha256()
+    cases = proof._reviewed_elicitation_cases()
+    assert len(cases) == len(original) == 9
+    assert Counter(case.gold[0].expected_label for case in cases) == {
+        "contradicted": 4, "supported": 2, "insufficient_evidence": 3,
+    }
+    for case, source in zip(cases, original, strict=True):
+        assert case.case_id == source.case_id
+        assert case.premise == source.premise
+        assert case.formal_premises == source.formal_premises
+        assert case.aliases == source.aliases
+        assert len(case.gold) == 1 and case.gold[0] in source.gold
+        instruction = proof._reviewed_elicitation_prior_turn(case)
+        assert instruction.endswith(case.gold[0].candidate)
+        assert case.gold[0].expected_label not in instruction
+        assert proof._comparison_request_messages(case.premise, instruction) == [
+            {"role": "user", "content": instruction},
+            {"role": "user", "content": source.premise},
+        ]
+        assert proof._comparison_request_messages(case.premise) == [
+            {"role": "user", "content": source.premise},
+        ]
+    assert proof.formalization_comparison_inventory_sha256() == before
+
+
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "out_of_range", "foreign"])
+def test_reviewed_elicitation_rejects_inventory_drift(monkeypatch, mutation):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    targets = list(proof._REVIEWED_ELICITATION_TARGETS)
+    if mutation == "missing":
+        targets.pop()
+    elif mutation == "duplicate":
+        targets.append(targets[0])
+    elif mutation == "out_of_range":
+        targets[0] = (targets[0][0], 999)
+    else:
+        targets[0] = ("foreign", 0)
+    monkeypatch.setattr(proof, "_REVIEWED_ELICITATION_TARGETS", tuple(targets))
+    with pytest.raises(LiveStrategyProofError, match="reviewed_elicitation_inventory_invalid"):
+        proof._reviewed_elicitation_cases()
+
+
+def test_conditioned_scoring_does_not_credit_other_reviewed_candidate():
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    case = proof._reviewed_elicitation_cases()[0]
+    other = proof.FORMALIZATION_COMPARISON_CASES[0].gold[0]
+    assert other != case.gold[0]
+    binding = PremiseAssessmentInput(other.candidate, (case.premise,))
+    result = proof.score_formalization_comparison(case, binding, None)
+    assert result["gold_matched"] is False
+    assert result["reviewed_candidate_sha256"] is None
+    assert result["deduction_matches"] is None
+
+
+@pytest.mark.asyncio
+async def test_reviewed_elicitation_invalid_flag_denied_before_runtime(monkeypatch):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_COMPACT_COMPARISON", "enabled")
+    monkeypatch.setenv("KAREN_CI_REVIEWED_CANDIDATE_ELICITATION", "invalid")
+    def forbidden():
+        raise AssertionError("runtime must not be reached")
+    monkeypatch.setattr(proof, "get_chat_runtime", forbidden)
+    with pytest.raises(LiveStrategyProofError, match="reviewed_elicitation_opt_in_invalid"):
+        await proof.run_compact_comparison(user_id="u", tenant_id="t", model="local")
+
+
+@pytest.mark.asyncio
+async def test_reviewed_elicitation_does_not_grant_diagnostic_authority(monkeypatch):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_REVIEWED_CANDIDATE_ELICITATION", "true")
+    monkeypatch.delenv("KAREN_CI_COMPACT_COMPARISON", raising=False)
+    with pytest.raises(LiveStrategyProofError, match="isolated_ci_approval_or_identity_missing"):
+        await proof.run_compact_comparison(user_id="u", tenant_id="t", model="local")

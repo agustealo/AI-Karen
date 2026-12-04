@@ -595,6 +595,34 @@ run_mandatory_pair_with_optional_diagnostic
                     self.assertEqual(result.stdout.splitlines(), ["baseline", "diagnostic"] if expected else ["baseline"])
 
 
+    def test_reviewed_elicitation_requires_explicit_assessment_diagnostic(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")
+        self.assertIn("reviewed_candidate_elicitation:\n", workflow)
+        self.assertIn("inputs.reviewed_candidate_elicitation == true", workflow)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:reviewed-candidate-elicitation')", workflow)
+        self.assertIn('KAREN_CI_REVIEWED_CANDIDATE_ELICITATION=${REVIEWED_CANDIDATE_ELICITATION}', smoke)
+        flags = smoke.split('OLLAMA_SETTINGS_ONLY="', 1)[1].split('\nCOMMS_BROWSER_PROOF=', 1)[0]
+        script = 'set -eu\nOLLAMA_SETTINGS_ONLY="' + flags + '\necho allowed'
+        for formal, compact, elicitation, allowed in (
+            ("false", "false", "true", False),
+            ("true", "false", "true", True),
+            ("false", "true", "true", True),
+            ("true", "true", "true", False),
+            ("false", "true", "invalid", False),
+            ("false", "false", "false", True),
+        ):
+            with self.subTest(formal=formal, compact=compact, elicitation=elicitation):
+                env = dict(os.environ, KAREN_SMOKE_FORMALIZATION_COMPARISON=formal,
+                           KAREN_SMOKE_COMPACT_COMPARISON=compact,
+                           KAREN_SMOKE_REVIEWED_CANDIDATE_ELICITATION=elicitation,
+                           KAREN_SMOKE_ONLY_OLLAMA_SETTINGS="true",
+                           KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF="true")
+                result = subprocess.run(["bash", "-c", script], env=env, text=True,
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0 if allowed else 1, result.stderr)
+                self.assertEqual(result.stdout.strip(), "allowed" if allowed else "")
+
     def test_compact_comparison_is_exclusive_and_explicit(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")

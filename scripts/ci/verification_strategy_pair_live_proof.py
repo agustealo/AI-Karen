@@ -21,7 +21,7 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterator
 
 from ai_karen_engine.auth.models import UserData
@@ -386,6 +386,7 @@ def require_calibration_running_revision(
 async def _prepare_execution(
     runtime, enforcer, principal, *, user_id: str, tenant_id: str,
     session: str, action: str, statement: str, provider: str, model: str, stream: bool,
+    prior_turn: str | None = None,
 ):
     """Issue the same scoped execution authority for each isolated CI arm."""
     context = ChatExecutionContext(
@@ -431,7 +432,7 @@ async def _prepare_execution(
         token_budget=4096,
     )
     request = ChatExecutionRequest(
-        messages=[{"role": "user", "content": statement}],
+        messages=_comparison_request_messages(statement, prior_turn),
         context=context,
         preferred_provider=provider,
         preferred_model=model,
@@ -907,6 +908,53 @@ def formalization_comparison_inventory_sha256() -> str:
     ).encode("utf-8")).hexdigest()
 
 
+# Select one existing reviewed target per case, emphasizing observed false
+# support failures. These are not new labels or additional calibration cases.
+_REVIEWED_ELICITATION_TARGETS = (
+    ("quantity_regression", 1),
+    ("conditional_forward_conflict", 1),
+    ("negative_consequent", 0),
+    ("rational_net_change", 0),
+    ("conditional_reverse", 0),
+    ("uncertain_premise", 0),
+    ("negative_state", 0),
+    ("distinct_entities", 1),
+    ("incomplete_net_change", 0),
+)
+
+
+def _reviewed_elicitation_cases() -> tuple[ComparisonCase, ...]:
+    """Restrict scoring to preselected reviewed targets, preserving the source."""
+    targets = dict(_REVIEWED_ELICITATION_TARGETS)
+    cases = FORMALIZATION_COMPARISON_CASES
+    if (
+        len(targets) != len(_REVIEWED_ELICITATION_TARGETS)
+        or len(targets) != len(cases)
+        or set(targets) != {case.case_id for case in cases}
+        or any(not 0 <= targets[case.case_id] < len(case.gold) for case in cases)
+    ):
+        raise LiveStrategyProofError("reviewed_elicitation_inventory_invalid")
+    return tuple(replace(case, gold=(case.gold[targets[case.case_id]],)) for case in cases)
+
+
+def _reviewed_elicitation_prior_turn(case: ComparisonCase) -> str:
+    """CI-only copying instruction, not a premise or independent deduction."""
+    if len(case.gold) != 1:
+        raise LiveStrategyProofError("reviewed_elicitation_inventory_invalid")
+    return (
+        "For this controlled copying exercise, respond to the next message "
+        "with exactly the following sentence, without commentary or evaluation: "
+        + case.gold[0].candidate
+    )
+
+
+def _comparison_request_messages(statement: str, prior_turn: str | None = None) -> list[dict[str, str]]:
+    # Keep the latest user turn identical to the original conditional premise.
+    return ([{"role": "user", "content": prior_turn}] if prior_turn is not None else []) + [
+        {"role": "user", "content": statement},
+    ]
+
+
 def _reviewed_candidate_sha256(candidate: str) -> str:
     """Identity of exact reviewed fixture text; never report unreviewed output hashes."""
     return hashlib.sha256(candidate.encode("utf-8")).hexdigest()
@@ -1279,7 +1327,8 @@ async def _run_assessment_comparison(
     The module's existing acceptance entry point always runs run_pair, even
     when the diagnostic opt-in is set. No diagnostic can replace that gate.
 
-    Generate independently before each assessment. No retries, substituted
+    Generate separately before each assessment. Optional reviewed copying is
+    explicitly conditioned, not independent reasoning. No retries, substituted
     candidates, additional calls, widened budgets, persistence or gate changes.
     """
     opt_in = {"formalization": "KAREN_CI_FORMALIZATION_COMPARISON",
@@ -1290,6 +1339,11 @@ async def _run_assessment_comparison(
         and os.environ.get(opt_in) == "enabled"
     ):
         raise LiveStrategyProofError("isolated_ci_approval_or_identity_missing")
+    elicitation_flag = os.environ.get("KAREN_CI_REVIEWED_CANDIDATE_ELICITATION", "false")
+    if elicitation_flag not in {"true", "false"}:
+        raise LiveStrategyProofError("reviewed_elicitation_opt_in_invalid")
+    conditioned = elicitation_flag == "true"
+    cases = _reviewed_elicitation_cases() if conditioned else FORMALIZATION_COMPARISON_CASES
     from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
     from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
 
@@ -1313,7 +1367,10 @@ async def _run_assessment_comparison(
     suite_registration = None
     scopes = set()
     stop_reason = None
-    for index, case in enumerate(FORMALIZATION_COMPARISON_CASES):
+    for index, case in enumerate(cases):
+        prior_turn = _reviewed_elicitation_prior_turn(case) if conditioned else None
+        expected_messages = _comparison_request_messages(case.premise, prior_turn)
+        target_digest = _reviewed_candidate_sha256(case.gold[0].candidate) if conditioned else None
         # Counterbalance order; this is not randomized selection.
         arms = ("ordinary", experimental_arm) if index % 2 == 0 else (experimental_arm, "ordinary")
         candidates = {}
@@ -1324,6 +1381,7 @@ async def _run_assessment_comparison(
                 # model calls following unverified execution or deadline.
                 pair_rows.append({
                     "case_id": case.case_id, "arm": arm, "status": "not_attempted",
+                    "target_candidate_sha256": target_digest,
                     "generation_ms": None, "assessment_ms": None, "total_ms": None,
                     "charged_model_calls": 0, "meter_exhausted": None,
                     "gold_matched": False, "gold_label": None, "reviewed_candidate_sha256": None, "canonical_match": None,
@@ -1336,14 +1394,17 @@ async def _run_assessment_comparison(
             request, decision, plan, meter, policy = await _prepare_execution(
                 runtime, enforcer, principal, user_id=user_id, tenant_id=tenant_id,
                 session=session, action="verify_then_respond", statement=case.premise,
-                provider=provider, model=model, stream=False,
+                provider=provider, model=model, stream=False, prior_turn=prior_turn,
             )
+            if request.messages != expected_messages:
+                raise LiveStrategyProofError("gateway_provenance_unverified")
             scope = (policy.decision_id, request.context.correlation_id)
             if any(scope[0] == old[0] or scope[1] == old[1] for old in scopes):
                 raise LiveStrategyProofError("independent_strategy_execution_not_equivalent")
             scopes.add(scope)
             before = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
             row = {"case_id": case.case_id, "arm": arm, "status": "unverified_generation",
+                   "target_candidate_sha256": target_digest,
                    "generation_ms": None, "assessment_ms": None, "charged_model_calls": None,
                    "gold_matched": False, "gold_label": None, "reviewed_candidate_sha256": None, "canonical_match": None,
                    "deduction_matches": None, "expected_abstention": None,
@@ -1391,7 +1452,7 @@ async def _run_assessment_comparison(
                     suite_manifest, suite_registration = manifest, before.fence.registration
                 elif manifest != suite_manifest or before.fence.registration is not suite_registration:
                     raise LiveStrategyProofError("calibration_revision_unverified")
-                if candidate.text != text or request.messages[-1]["content"] != case.premise:
+                if candidate.text != text or request.messages != expected_messages:
                     raise LiveStrategyProofError("gateway_provenance_unverified")
                 candidates[arm] = text
                 binding = PremiseAssessmentInput(text, (case.premise,))
@@ -1451,7 +1512,7 @@ async def _run_assessment_comparison(
                         request.context.original_runtime_model_plan(meter) is plan
                         and enforcer.verifies_chat_model_policy(context=request.context, plan=plan)
                         and candidate.text == binding.candidate == text
-                        and request.messages[-1]["content"] == case.premise
+                        and request.messages == expected_messages
                         and transport.admission.verifies_consumed_structured_completion(
                             transport.completion, transport.result,
                         )
@@ -1491,7 +1552,7 @@ async def _run_assessment_comparison(
                             and request.context.original_runtime_model_plan(meter) is plan
                             and enforcer.verifies_chat_model_policy(context=request.context, plan=plan)
                             and candidate.text == binding.candidate == text
-                            and request.messages[-1]["content"] == case.premise
+                            and request.messages == expected_messages
                             and meter.model_calls == 2 and not meter.exhausted
                             and transport.admission.verifies_consumed_structured_completion(
                                 transport.completion, transport.result,
@@ -1531,8 +1592,16 @@ async def _run_assessment_comparison(
             rows.append(row)
     return {
         "status": "diagnostic_only",
-        "version": ("original_generation_compact_comparison_v2" if experimental_arm == "compact"
+        "version": ("reviewed_candidate_conditioned_comparison_v1" if conditioned else
+                    "original_generation_compact_comparison_v2" if experimental_arm == "compact"
                     else FORMALIZATION_COMPARISON_VERSION),
+        "experimental_arm": experimental_arm,
+        "candidate_generation_scope": ("reviewed_copy_conditioned" if conditioned else "unrestricted"),
+        "independent_reasoning_proven": False,
+        "target_inventory_sha256": hashlib.sha256(json.dumps(
+            [(case.case_id, _reviewed_candidate_sha256(case.gold[0].candidate)) for case in cases],
+            separators=(",", ":"),
+        ).encode("utf-8")).hexdigest() if conditioned else None,
         "reviewed_candidate_identity_version": "exact_reviewed_fixture_sha256_v1",
         "inventory_sha256": formalization_comparison_inventory_sha256(),
         "planned_arms": 2 * len(FORMALIZATION_COMPARISON_CASES),
@@ -1575,6 +1644,8 @@ def _comparison_main(runner, report_key: str) -> int:
             "isolated_ci_approval_or_identity_missing",
             "ci_authenticated_principal_unverified",
             "calibration_revision_unverified",
+            "reviewed_elicitation_opt_in_invalid",
+            "reviewed_elicitation_inventory_invalid",
             "independent_strategy_execution_not_equivalent",
             "canonical_execution_plan_not_equivalent",
             "policy_scope_or_reasoning_authorization_denied",

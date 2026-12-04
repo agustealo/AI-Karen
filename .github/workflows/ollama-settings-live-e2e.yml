@@ -3,6 +3,10 @@ name: Ollama Settings Live E2E
 on:
   workflow_dispatch:
     inputs:
+      reviewed_candidate_elicitation:
+        description: Condition the selected diagnostic on reviewed copying (not independent reasoning)
+        type: boolean
+        default: false
       compact_comparison:
         description: "Run isolated compact assessment comparison in addition to mandatory acceptance"
         type: boolean
@@ -244,6 +248,12 @@ jobs:
               || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
                 && github.event.pull_request.head.repo.full_name == github.repository
                 && contains(github.event.pull_request.labels.*.name, 'ci:compact-comparison')))
+              && 'true' || 'false' }}
+          KAREN_SMOKE_REVIEWED_CANDIDATE_ELICITATION: >-
+            ${{ ((github.event_name == 'workflow_dispatch' && inputs.reviewed_candidate_elicitation == true)
+              || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.labels.*.name, 'ci:reviewed-candidate-elicitation')))
               && 'true' || 'false' }}
           KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF: "true"
           KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF: "true"
