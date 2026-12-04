@@ -8,6 +8,7 @@ budget contracts without falsely claiming to run a model.
 from __future__ import annotations
 
 import json
+import hashlib
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -1042,6 +1043,9 @@ def test_forward_conditional_scores_fidelity_independently_of_correct_verdict(
     ("unmatched_gold", "unreviewed_pair"),
     ("conflicting_gold", "unreviewed_pair"),
     ("malformed_gold", "unreviewed_pair"),
+    ("missing_reviewed_identity", "unreviewed_pair"),
+    ("foreign_reviewed_identity", "unreviewed_pair"),
+    ("wrong_reviewed_identity", "unreviewed_pair"),
     ("false_pair_flag", "different_candidates"),
     ("duplicate", "missing_or_duplicate_arm"),
     ("missing", "missing_or_duplicate_arm"),
@@ -1065,8 +1069,10 @@ def test_paired_coverage_excludes_unqualified_comparisons(mutation, expected):
         FORMALIZATION_COMPARISON_CASES, comparison_paired_coverage,
     )
 
-    case_id = FORMALIZATION_COMPARISON_CASES[0].case_id
+    case = FORMALIZATION_COMPARISON_CASES[0]
+    case_id = case.case_id
     base = dict(case_id=case_id, verified_generation=True, verified_assessment=True,
+                reviewed_candidate_sha256=hashlib.sha256(case.gold[0].candidate.encode()).hexdigest(),
                 exact_candidate_pair=True, gold_matched=True, gold_label="supported",
                 expected_abstention=False, deduction_matches=True,
                 charged_model_calls=2, meter_exhausted=False)
@@ -1090,6 +1096,12 @@ def test_paired_coverage_excludes_unqualified_comparisons(mutation, expected):
         formal["gold_label"] = "contradicted"
     elif mutation == "malformed_gold":
         ordinary["gold_label"] = []
+    elif mutation == "missing_reviewed_identity":
+        del formal["reviewed_candidate_sha256"]
+    elif mutation == "foreign_reviewed_identity":
+        formal["reviewed_candidate_sha256"] = "0" * 64
+    elif mutation == "wrong_reviewed_identity":
+        formal["reviewed_candidate_sha256"] = hashlib.sha256(case.gold[1].candidate.encode()).hexdigest()
     elif mutation == "false_pair_flag":
         formal["exact_candidate_pair"] = 1
     elif mutation == "duplicate":
@@ -1099,6 +1111,9 @@ def test_paired_coverage_excludes_unqualified_comparisons(mutation, expected):
     elif mutation in {"expected_abstention", "failed_abstention", "inconsistent_abstention"}:
         ordinary["expected_abstention"] = formal["expected_abstention"] = True
         ordinary["gold_label"] = formal["gold_label"] = "insufficient_evidence"
+        ordinary["reviewed_candidate_sha256"] = formal["reviewed_candidate_sha256"] = (
+            hashlib.sha256(case.gold[2].candidate.encode()).hexdigest()
+        )
         ordinary["ordinary_label"] = "insufficient_evidence"
         abstained = mutation != "failed_abstention"
         formal.update(status="abstained" if abstained else "proposed",
@@ -1187,6 +1202,7 @@ def test_compact_paired_coverage_compares_raw_not_reconciled(raw, compact, expec
 
     case = FORMALIZATION_COMPARISON_CASES[0]
     base = dict(case_id=case.case_id, verified_generation=True, verified_assessment=True,
+                reviewed_candidate_sha256=hashlib.sha256(case.gold[0].candidate.encode()).hexdigest(),
                 charged_model_calls=2, meter_exhausted=False, exact_candidate_pair=True,
                 gold_matched=True, gold_label="supported", expected_abstention=False,
                 status="observed", deduction_matches=True)
@@ -1215,6 +1231,7 @@ def test_compact_independent_raw_coverage_does_not_conflate_effective_or_paired_
     )
     case = FORMALIZATION_COMPARISON_CASES[0]
     base = dict(case_id=case.case_id, status="observed", verified_generation=True,
+                reviewed_candidate_sha256=hashlib.sha256(case.gold[0].candidate.encode()).hexdigest(),
                 verified_assessment=True, gold_matched=True, gold_label="supported",
                 expected_abstention=False, charged_model_calls=2, meter_exhausted=False,
                 exact_candidate_pair=False, deduction_matches=True,
@@ -1243,14 +1260,17 @@ def test_compact_independent_raw_coverage_does_not_conflate_effective_or_paired_
     {"gold_matched": False}, {"status": "rejected"}, {"charged_model_calls": True},
     {"charged_model_calls": 1}, {"meter_exhausted": True}, {"compact_label": "unavailable"},
     {"compact_label": ["supported"]}, {"gold_label": None}, {"case_id": "unknown"},
-    {"duplicate": True},
+    {"duplicate": True}, {"reviewed_candidate_sha256": None},
+    {"reviewed_candidate_sha256": "0" * 64}, {"expected_abstention": True},
 ])
 def test_compact_independent_raw_coverage_excludes_unverified_or_ambiguous_rows(mutation):
     from scripts.ci.verification_strategy_pair_live_proof import (
         FORMALIZATION_COMPARISON_CASES, comparison_coverage,
     )
-    base = dict(case_id=FORMALIZATION_COMPARISON_CASES[0].case_id, arm="compact",
-                status="observed", verified_generation=True, verified_assessment=True,
+    case = FORMALIZATION_COMPARISON_CASES[0]
+    base = dict(case_id=case.case_id, arm="compact",
+                reviewed_candidate_sha256=hashlib.sha256(case.gold[0].candidate.encode()).hexdigest(),
+                expected_abstention=False, status="observed", verified_generation=True, verified_assessment=True,
                 gold_matched=True, gold_label="supported", charged_model_calls=2,
                 meter_exhausted=False, compact_label="supported", deduction_matches=True,
                 reviewed_interpretation_match=None, qualified_deduction_match=None,
@@ -1260,3 +1280,28 @@ def test_compact_independent_raw_coverage_excludes_unverified_or_ambiguous_rows(
     raw = comparison_coverage(rows, experimental_arm="compact")["compact"]["raw_provider"]
     assert raw["planned"] == raw["unscored"] == len(FORMALIZATION_COMPARISON_CASES)
     assert raw["scored"] == raw["correct"] == raw["false_support"] == raw["false_refutation"] == 0
+
+
+def test_reviewed_pair_same_label_different_fixture_cannot_receive_credit():
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    case = next(item for item in proof.FORMALIZATION_COMPARISON_CASES
+                if item.case_id == "incomplete_net_change")
+    assert case.gold[0].expected_label == case.gold[1].expected_label
+    base = dict(case_id=case.case_id, status="observed", verified_generation=True,
+                verified_assessment=True, gold_matched=True,
+                gold_label="insufficient_evidence", expected_abstention=True,
+                charged_model_calls=2, meter_exhausted=False,
+                exact_candidate_pair=True, deduction_matches=True)
+    ordinary = dict(base, arm="ordinary", ordinary_label="insufficient_evidence",
+                    raw_provider_label="insufficient_evidence",
+                    reviewed_candidate_sha256=proof._reviewed_candidate_sha256(case.gold[0].candidate))
+    compact = dict(base, arm="compact", compact_label="insufficient_evidence",
+                   reviewed_candidate_sha256=proof._reviewed_candidate_sha256(case.gold[1].candidate))
+    report = proof.comparison_paired_coverage([ordinary, compact], experimental_arm="compact")
+    assert report["comparable_deduction_pairs"] == 0
+    assert report["outcomes"]["unreviewed_pair"] == 1
+    compact["reviewed_candidate_sha256"] = ordinary["reviewed_candidate_sha256"]
+    report = proof.comparison_paired_coverage([ordinary, compact], experimental_arm="compact")
+    assert report["comparable_deduction_pairs"] == 1
+    assert report["outcomes"]["both_correct"] == 1

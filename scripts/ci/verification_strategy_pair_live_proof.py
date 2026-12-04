@@ -907,6 +907,30 @@ def formalization_comparison_inventory_sha256() -> str:
     ).encode("utf-8")).hexdigest()
 
 
+def _reviewed_candidate_sha256(candidate: str) -> str:
+    """Identity of exact reviewed fixture text; never report unreviewed output hashes."""
+    return hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+
+
+def _reviewed_row_gold(case: ComparisonCase, row: dict) -> ComparisonGold | None:
+    """Bind a sanitized observation to one exact inventory entry, not just a label."""
+    digest = row.get("reviewed_candidate_sha256")
+    if (
+        row.get("gold_matched") is not True
+        or type(digest) is not str
+        or type(row.get("gold_label")) is not str
+        or type(row.get("expected_abstention")) is not bool
+    ):
+        return None
+    matches = [
+        gold for gold in case.gold
+        if _reviewed_candidate_sha256(gold.candidate) == digest
+        and gold.expected_label == row["gold_label"]
+        and (gold.formal_candidate is None) is row["expected_abstention"]
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _reviewed_representation_matches(case, gold, groups, candidate) -> bool:
     """Compare typed source and query under only the case's reviewed aliases."""
     from collections import Counter
@@ -974,12 +998,13 @@ def score_formalization_comparison(case, binding, observation) -> dict[str, Any]
 
     gold = next((item for item in case.gold if item.candidate == binding.candidate), None)
     if binding.premises != (case.premise,) or gold is None:
-        return {"gold_matched": False, "gold_label": None, "canonical_match": None,
+        return {"gold_matched": False, "gold_label": None, "reviewed_candidate_sha256": None, "canonical_match": None,
                 "deduction_matches": None, "expected_abstention": None,
                 "reviewed_interpretation_match": None, "qualified_deduction_match": None,
                 "abstention_matches": None,
                 "false_support": None, "false_refutation": None}
     report = {"gold_matched": True, "gold_label": gold.expected_label,
+              "reviewed_candidate_sha256": _reviewed_candidate_sha256(gold.candidate),
               "canonical_match": False, "deduction_matches": None,
               "reviewed_interpretation_match": None, "qualified_deduction_match": None,
               "abstention_matches": None,
@@ -1068,7 +1093,7 @@ def comparison_coverage(rows, *, experimental_arm: str = "formalization") -> dic
                     and row.get("meter_exhausted") is False
                     and type(gold) is str and gold in labels
                     and type(label) is str and label in labels
-                    and any(item.expected_label == gold for item in cases[case_id].gold)
+                    and _reviewed_row_gold(cases[case_id], row) is not None
                 ):
                     continue
                 scored.append((label, gold))
@@ -1134,17 +1159,8 @@ def comparison_paired_coverage(rows, *, experimental_arm: str = "formalization")
             outcomes["different_candidates"] += 1
             continue
         if (
-            any(row.get("gold_matched") is not True for row in group)
-            or type(ordinary.get("gold_label")) is not str
-            or ordinary.get("gold_label") not in {"supported", "contradicted", "insufficient_evidence"}
-            or ordinary.get("gold_label") != formal.get("gold_label")
-            or type(ordinary.get("expected_abstention")) is not bool
-            or ordinary.get("expected_abstention") is not formal.get("expected_abstention")
-            or not any(
-                gold.expected_label == ordinary["gold_label"]
-                and (gold.formal_candidate is None) is ordinary["expected_abstention"]
-                for gold in cases[case_id].gold
-            )
+            any(_reviewed_row_gold(cases[case_id], row) is None for row in group)
+            or ordinary["reviewed_candidate_sha256"] != formal["reviewed_candidate_sha256"]
         ):
             outcomes["unreviewed_pair"] += 1
             continue
@@ -1219,8 +1235,8 @@ def comparison_paired_coverage(rows, *, experimental_arm: str = "formalization")
         "compact_improved", "compact_regressed", "both_incorrect",
     ))
     return {
-        "report_version": ("paired_reviewed_raw_compact_v1" if experimental_arm == "compact"
-                           else "paired_reviewed_deduction_v1"),
+        "report_version": ("paired_reviewed_raw_compact_v2" if experimental_arm == "compact"
+                           else "paired_reviewed_deduction_v2"),
         "planned_pairs": len(groups),
         "comparable_deduction_pairs": comparable,
         "noncomparable_pairs": len(groups) - comparable,
@@ -1310,7 +1326,7 @@ async def _run_assessment_comparison(
                     "case_id": case.case_id, "arm": arm, "status": "not_attempted",
                     "generation_ms": None, "assessment_ms": None, "total_ms": None,
                     "charged_model_calls": 0, "meter_exhausted": None,
-                    "gold_matched": False, "gold_label": None, "canonical_match": None,
+                    "gold_matched": False, "gold_label": None, "reviewed_candidate_sha256": None, "canonical_match": None,
                     "deduction_matches": None, "expected_abstention": None,
                     "reviewed_interpretation_match": None, "qualified_deduction_match": None,
                     "abstention_matches": None, "verified_generation": False,
@@ -1329,7 +1345,7 @@ async def _run_assessment_comparison(
             before = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
             row = {"case_id": case.case_id, "arm": arm, "status": "unverified_generation",
                    "generation_ms": None, "assessment_ms": None, "charged_model_calls": None,
-                   "gold_matched": False, "gold_label": None, "canonical_match": None,
+                   "gold_matched": False, "gold_label": None, "reviewed_candidate_sha256": None, "canonical_match": None,
                    "deduction_matches": None, "expected_abstention": None,
                    "reviewed_interpretation_match": None, "qualified_deduction_match": None,
                    "abstention_matches": None,
@@ -1381,6 +1397,9 @@ async def _run_assessment_comparison(
                 binding = PremiseAssessmentInput(text, (case.premise,))
                 gold = next((item for item in case.gold if item.candidate == text), None)
                 row.update(verified_generation=True, gold_matched=gold is not None,
+                           reviewed_candidate_sha256=(
+                               _reviewed_candidate_sha256(gold.candidate) if gold is not None else None
+                           ),
                            gold_label=gold.expected_label if gold is not None else None,
                            expected_abstention=(gold.formal_candidate is None if gold is not None else None))
                 stage = "assessment"
@@ -1512,8 +1531,9 @@ async def _run_assessment_comparison(
             rows.append(row)
     return {
         "status": "diagnostic_only",
-        "version": ("original_generation_compact_comparison_v1" if experimental_arm == "compact"
+        "version": ("original_generation_compact_comparison_v2" if experimental_arm == "compact"
                     else FORMALIZATION_COMPARISON_VERSION),
+        "reviewed_candidate_identity_version": "exact_reviewed_fixture_sha256_v1",
         "inventory_sha256": formalization_comparison_inventory_sha256(),
         "planned_arms": 2 * len(FORMALIZATION_COMPARISON_CASES),
         "observed_arms": sum(row["status"] != "not_attempted" for row in rows),
