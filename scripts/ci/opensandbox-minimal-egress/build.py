@@ -10,6 +10,7 @@ import subprocess
 SOURCE = "380db891f9aa135b237a4dcc77fb95cd75394e71"
 DOCKER_BLOB = "8b4b74c1f63741484004798a55ca1247f1d64477"
 MAIN_BLOB = "0458903fe2af1b4fc831fc630c42f8008e624d9a"
+GO_MOD_BLOB = "4c8a4bf8341d5c6215ff89cab71cb60a00a0bac5"
 HERE = Path(__file__).resolve().parent
 
 
@@ -44,6 +45,7 @@ def main() -> None:
         raise ValueError("upstream revision mismatch")
     egress = a.source / "components/egress"
     original = verify_blob(egress / "Dockerfile", DOCKER_BLOB)
+    verify_blob(egress / "go.mod", GO_MOD_BLOB)
     main_source = verify_blob(egress / "main.go", MAIN_BLOB)
     main_source = replace_once(main_source, "func main() {\n",
         'func main() {\n\tif err := validateKarenBasicProfile(os.Getenv); err != nil {\n'
@@ -58,11 +60,15 @@ def main() -> None:
     stage = replace_once(stage, "FROM golang:1.26.11-bookworm AS builder",
                          "FROM " + base(a.builder, "golang") + " AS builder")
     stage = replace_once(stage, "COPY components/egress ./\n",
-                         "COPY components/egress ./\nRUN go test -run '^TestKarenBasicProfile$' -count=1 -v .\n")
+                         "COPY components/egress ./\n"
+                         "RUN GOFLAGS= go get golang.org/x/net@v0.62.0 && go mod verify "
+                         "&& test \"$(go list -m -f '{{.Version}}' golang.org/x/net)\" = v0.62.0 "
+                         "&& go list -m all\n"
+                         "RUN go test -mod=readonly -run '^TestKarenBasicProfile$' -count=1 -v .\n")
     runtime = """
 FROM """ + base(a.runtime, "debian") + """
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
-    iptables iproute2 nftables ca-certificates procps \\
+    iptables iproute2 nftables ca-certificates procps libzstd1=1.5.7+dfsg-1+deb13u1 \\
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/egress /opt/opensandbox-egress/egress
 COPY --from=builder /out/opensandbox-supervisor /opt/opensandbox-egress/supervisor

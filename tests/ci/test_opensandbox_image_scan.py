@@ -40,10 +40,23 @@ class ScanEvidenceTests(unittest.TestCase):
         report = copy.deepcopy(REPORT)
         report["ArtifactName"] = ref
         report["Metadata"]["ImageID"] = image_id
-        report["Results"] = [{"Packages": [{"Name": "nftables", "Version": "1"}]}]
+        report["Results"] = [{"Packages": [
+            {"Name": "nftables", "Version": "1"},
+            {"Name": "libzstd1", "Version": "1.5.7+dfsg-1+deb13u1"},
+            {"Name": "golang.org/x/net", "Version": "v0.62.0"},
+        ]}]
         self.assertFalse(m.summarize(report, BOM, DB, ref, "arm64", image_id)["production_acceptance"])
         with self.assertRaises(ValueError):
             m.summarize(report, BOM, DB, ref, "arm64", "sha256:" + "c" * 64)
+        bad = copy.deepcopy(report)
+        bad["Results"][0]["Packages"][2]["Version"] = "v0.58.0"
+        with self.assertRaises(ValueError):
+            m.summarize(bad, BOM, DB, ref, "arm64", image_id)
+        bad = copy.deepcopy(report)
+        bad["Results"][0]["Vulnerabilities"] = [{"VulnerabilityID": "CVE-2026-124851",
+                                                 "Severity": "HIGH"}]
+        with self.assertRaises(ValueError):
+            m.summarize(bad, BOM, DB, ref, "arm64", image_id)
         report["Results"] = REPORT["Results"]
         with self.assertRaises(ValueError):
             m.summarize(report, BOM, DB, ref, "arm64", image_id)

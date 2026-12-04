@@ -10,9 +10,22 @@ on:
 permissions:
   contents: read
 jobs:
-  lab-amd64:
-    runs-on: ubuntu-latest
+  lab:
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      LAB_ARCH: ${{ matrix.arch }}
+      LAB_MACHINE: ${{ matrix.machine }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,18 +39,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Resolve lab base identities and build source-derived candidate
+      - name: Build remediated candidate from pinned lab bases
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/kws-evidence"
-          docker pull --platform linux/amd64 golang:1.26.11-bookworm
-          docker pull --platform linux/amd64 debian:trixie-slim
-          builder="$(docker image inspect --format '{{index .RepoDigests 0}}' golang:1.26.11-bookworm)"
-          runtime="$(docker image inspect --format '{{index .RepoDigests 0}}' debian:trixie-slim)"
+          test "$(uname -m)" = "$LAB_MACHINE"
+          builder="golang@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52"
+          runtime="debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+          docker pull --platform "linux/$LAB_ARCH" "$builder"
+          docker pull --platform "linux/$LAB_ARCH" "$runtime"
+          test "$(docker image inspect --format '{{.Architecture}}' "$builder")" = "$LAB_ARCH"
+          test "$(docker image inspect --format '{{.Architecture}}' "$runtime")" = "$LAB_ARCH"
+          uname -m > "$RUNNER_TEMP/kws-evidence/host-architecture.txt"
           printf 'builder=%s\nruntime=%s\n' "$builder" "$runtime" > "$RUNNER_TEMP/kws-evidence/base-identities.txt"
           python scripts/ci/opensandbox-minimal-egress/build.py --source upstream-opensandbox --builder "$builder" --runtime "$runtime"
-          docker build --platform linux/amd64 --build-arg GOFLAGS=-mod=readonly --build-arg GIT_COMMIT=380db891f9aa135b237a4dcc77fb95cd75394e71 --file upstream-opensandbox/components/egress/Dockerfile.karen-basic --tag karen-egress-lab:qualification upstream-opensandbox
+          docker build --platform "linux/$LAB_ARCH" --build-arg GOFLAGS=-mod=readonly --build-arg GIT_COMMIT=380db891f9aa135b237a4dcc77fb95cd75394e71 --file upstream-opensandbox/components/egress/Dockerfile.karen-basic --tag karen-egress-lab:qualification upstream-opensandbox
           docker image inspect --format '{{.Id}}' karen-egress-lab:qualification > "$RUNNER_TEMP/kws-evidence/image-id.txt"
       - name: Verify forbidden startup configurations with no network or capabilities
         shell: bash
@@ -64,16 +81,16 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/kws-scan"
-          ./trivy --cache-dir "$PWD/cache" image --image-src docker --platform linux/amd64 --scanners vuln,license --license-full --list-all-pkgs --ignorefile /dev/null --format json --output "$RUNNER_TEMP/kws-evidence/scan.json" --exit-code 0 --timeout 8m karen-egress-lab:qualification
+          ./trivy --cache-dir "$PWD/cache" image --image-src docker --platform "linux/$LAB_ARCH" --scanners vuln,license --license-full --list-all-pkgs --ignorefile /dev/null --format json --output "$RUNNER_TEMP/kws-evidence/scan.json" --exit-code 0 --timeout 8m karen-egress-lab:qualification
           cp "$PWD/cache/db/metadata.json" "$RUNNER_TEMP/kws-evidence/database.json"
           sha256sum "$PWD/cache/db/trivy.db" | cut -d' ' -f1 > "$RUNNER_TEMP/kws-evidence/database-sha256.txt"
           ./trivy convert --format cyclonedx --output "$RUNNER_TEMP/kws-evidence/sbom.json" "$RUNNER_TEMP/kws-evidence/scan.json"
-          python "$GITHUB_WORKSPACE/scripts/ci/summarize_opensandbox_image_scan.py" --ref karen-egress-lab:qualification --arch amd64 --local-image-id "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" --report-dir "$RUNNER_TEMP/kws-evidence"
+          python "$GITHUB_WORKSPACE/scripts/ci/summarize_opensandbox_image_scan.py" --ref karen-egress-lab:qualification --arch "$LAB_ARCH" --local-image-id "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" --report-dir "$RUNNER_TEMP/kws-evidence"
       - name: Preserve lab evidence (no published image)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: opensandbox-minimal-egress-amd64
+          name: opensandbox-minimal-egress-${{ matrix.arch }}
           path: ${{ runner.temp }}/kws-evidence/
           if-no-files-found: error
           retention-days: 14

@@ -51,6 +51,9 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
     require(bom.get("bomFormat") == "CycloneDX" and isinstance(bom.get("components"), list)
             and bool(bom["components"]), "SBOM components missing")
     counts = Counter()
+    remediations = {"libzstd1": set(), "golang.org/x/net": set()}
+    target_advisories = {"CVE-2026-124851", "CVE-2026-78661", "CVE-2026-78669"}
+    remaining_target_advisories = set()
     watched = set()
     findings = []
     license_count = 0
@@ -59,11 +62,15 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
         for pkg in row.get("Packages") or []:
             package_count += 1
             name = pkg.get("Name", "").lower()
+            if name in remediations:
+                remediations[name].add(pkg.get("Version", ""))
             if name in {"mitmproxy", "h2", "hyperframe"}:
                 watched.add((name, pkg.get("Version", "")))
         for vuln in row.get("Vulnerabilities") or []:
             severity = vuln.get("Severity", "UNKNOWN")
             counts[severity] += 1
+            if vuln.get("VulnerabilityID") in target_advisories:
+                remaining_target_advisories.add(vuln["VulnerabilityID"])
             if vuln.get("PkgName", "").lower() in {"mitmproxy", "h2", "hyperframe"}:
                 findings.append({k: vuln.get(k) for k in
                                  ("VulnerabilityID", "PkgName", "InstalledVersion",
@@ -74,13 +81,19 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
         require(not watched and not findings, "proxy dependencies remain")
         require(not any(row.get("Type") == "python-pkg" and row.get("Packages") for row in results),
                 "Python package inventory remains")
+        require(remediations["libzstd1"] == {"1.5.7+dfsg-1+deb13u1"}, "libzstd remediation not observed")
+        require(remediations["golang.org/x/net"] == {"v0.62.0"}, "Go net remediation not observed")
+        require(not remaining_target_advisories, "target advisory remains")
     return {"schema": "kws.image-scan-evidence.v1", "status": "scan_completed",
             "image": ref, "local_image_id": local_image_id, "declared_architecture": arch, "scanner": "trivy 0.77.0",
             "database": database, "package_records": package_count,
             "sbom_components": len(bom["components"]), "license_records": license_count,
             "vulnerability_records": dict(sorted(counts.items())),
             "watched_packages": [{"name": n, "version": v} for n, v in sorted(watched)],
-            "watched_findings": findings, "production_acceptance": False,
+            "watched_findings": findings,
+            "remediation_packages": {k: sorted(v) for k, v in remediations.items()},
+            "target_advisories_remaining": sorted(remaining_target_advisories),
+            "production_acceptance": False,
             "license_clearance": "not_run", "applicability_review": "required",
             "native_execution": "not_run"}
 
