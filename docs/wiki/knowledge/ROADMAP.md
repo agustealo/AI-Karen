@@ -10,8 +10,8 @@ All runtime acceptance NOT_RUN. Follow [manifest](MANIFEST.md) and [continuity](
 | 01B.1b-native | Merged #1487; isolated native PDF page/box/span, limits and image-only fixture passed |
 | 01B.1b-retire | Merged #1487; exact-head clean production image, named absence audit, pip check and boot passed; post-merge checks pending at inspection; ARM and full SBOM remain release gates |
 | 01B.1b-office | Merged #1488; isolated DOCX/XLSX/PPTX structure and provenance proof passed |
-| 01B.1b-assets | Advanced layout/table model acquisition receipts, immutable revisions, known weight hashes, reviewed config/notice inventory; qualification prepared |
-| 01B.1b-models | Existing CPU profile compatibility, advanced PDF/OCR, separate ARM build/run; pin accepted assets |
+| 01B.1b-assets | Acquisition passed; seven file hashes and two exact revisions locked; full notices/rights review pending |
+| 01B.1b-models | CPU layout/table inference fixture prepared using existing Torch baseline; OCR, ARM and production compatibility pending |
 | 01B.2 | Prespecified extraction/locator/quality and resource benchmarks; hostile inputs/cancellation |
 | 02/03 | Canonical knowledge contracts, real PostgreSQL publication/FTS/vector, strict embeddings, cited evidence |
 | 04 | Signed-in chat, library, explorer and content intelligence journeys |

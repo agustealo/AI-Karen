@@ -1,0 +1,147 @@
+"""Offline advanced digital PDF layout/table proof with reviewed local assets.
+
+Synthetic scope only; no OCR, production runtime, or quality benchmark claim.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import resource
+import tempfile
+import time
+from importlib.metadata import version
+from pathlib import Path
+
+import torch
+from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
+from docling.datamodel.base_models import ConversionStatus, InputFormat
+from docling.datamodel.object_detection_engine_options import TransformersObjectDetectionEngineOptions
+from docling.datamodel.pipeline_options import (
+    LayoutObjectDetectionOptions, TableFormerMode, TableStructureOptions,
+    ThreadedPdfPipelineOptions,
+)
+from docling.document_converter import DocumentConverter, PdfFormatOption
+
+from proof_native_pdf import pdf, require, stream
+
+ASSETS = Path("/assets")
+MANIFEST = Path(__file__).with_name("advanced-model-candidates.json")
+
+
+def verify_assets() -> dict:
+    manifest = json.loads(MANIFEST.read_text())
+    expected = {}
+    models = {}
+    for model in manifest["models"]:
+        models[model["role"]] = model
+        folder = model["repo_id"].replace("/", "--")
+        for name, digest in model["file_sha256"].items():
+            expected[folder + "/" + name] = digest
+    actual = {p.relative_to(ASSETS).as_posix() for p in ASSETS.rglob("*") if p.is_file()}
+    require(actual == set(expected), "local asset inventory mismatch")
+    for name, digest in expected.items():
+        path = ASSETS / name
+        require(not path.is_symlink(), "symlink asset rejected")
+        with path.open("rb") as source:
+            require(hashlib.file_digest(source, "sha256").hexdigest() == digest, "local asset hash mismatch")
+    return models
+
+
+def fixture() -> bytes:
+    commands = [
+        "BT /F2 24 Tf 60 740 Td (Component Inventory) Tj ET",
+        "BT /F1 12 Tf 60 704 Td (The following table lists inventory quantities.) Tj ET",
+        "0.9 w 0 G",
+    ]
+    for y in (665, 630, 595, 560):
+        commands.append(f"60 {y} m 400 {y} l S")
+    for x in (60, 250, 400):
+        commands.append(f"{x} 560 m {x} 665 l S")
+    for i, (name, count) in enumerate((("Component", "Quantity"), ("Copper", "17"), ("Steel", "29"))):
+        y = 643 - 35 * i
+        for x, value in ((73, name), (263, count)):
+            font = "F2" if i == 0 else "F1"
+            commands.append(f"BT /{font} 13 Tf {x} {y} Td ({value}) Tj ET")
+    commands.append("BT /F1 12 Tf 60 520 Td (End of inventory report.) Tj ET")
+    return pdf([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>",
+        stream("\n".join(commands).encode()),
+    ])
+
+
+def main() -> None:
+    start = time.monotonic()
+    models = verify_assets()
+    require(version("docling-slim") == "2.152.0", "candidate changed")
+    require(version("torch") == "2.8.0+cpu" and version("torchvision") == "0.23.0+cpu",
+            "CPU baseline changed")
+    require(not torch.cuda.is_available() and torch.version.cuda is None, "unexpected GPU runtime")
+    layout = LayoutObjectDetectionOptions()
+    require(layout.model_spec.repo_id == models["layout"]["repo_id"], "layout model changed")
+    layout.model_spec.revision = models["layout"]["source_ref"]
+    layout.engine_options = TransformersObjectDetectionEngineOptions(torch_dtype="float32", compile_model=False)
+    options = ThreadedPdfPipelineOptions(
+        artifacts_path=ASSETS,
+        accelerator_options=AcceleratorOptions(device=AcceleratorDevice.CPU, num_threads=2),
+        layout_options=layout,
+        table_structure_options=TableStructureOptions(mode=TableFormerMode.ACCURATE, do_cell_matching=True),
+        do_ocr=False, do_table_structure=True,
+        enable_remote_services=False, allow_external_plugins=False,
+        generate_page_images=False, generate_picture_images=False, generate_table_images=False,
+        document_timeout=120,
+    )
+    converter = DocumentConverter(
+        allowed_formats=[InputFormat.PDF],
+        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)},
+    )
+    raw = fixture()
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "inventory.pdf"
+        path.write_bytes(raw)
+        result = converter.convert(path, max_num_pages=1, max_file_size=65536)
+        require(result.status == ConversionStatus.SUCCESS, "advanced PDF conversion incomplete")
+        doc = result.document
+        require(set(doc.pages) == {1}, "page identity mismatch")
+        text = doc.export_to_markdown()
+        expected_text = ("Component Inventory", "The following table lists inventory quantities.", "End of inventory report.")
+        require(all(text.count(value) == 1 for value in expected_text), "missing or duplicate document text")
+        require([text.index(value) for value in expected_text] == sorted(text.index(value) for value in expected_text),
+                "document reading order mismatch")
+        require(len(doc.tables) == 1, "expected exactly one reconstructed table")
+        table = doc.tables[0]
+        require(table.data.num_rows == 3 and table.data.num_cols == 2, "table dimensions mismatch")
+        cells = {}
+        for cell in table.data.table_cells:
+            key = (cell.start_row_offset_idx, cell.start_col_offset_idx)
+            require(key not in cells, "duplicate table coordinate")
+            require(cell.end_row_offset_idx == key[0] + 1 and cell.end_col_offset_idx == key[1] + 1,
+                    "unexpected cell span")
+            cells[key] = cell.text.strip()
+        expected = {(0, 0): "Component", (0, 1): "Quantity", (1, 0): "Copper",
+                    (1, 1): "17", (2, 0): "Steel", (2, 1): "29"}
+        require(cells == expected, "table cell associations mismatch")
+        require(len(table.prov) == 1 and table.prov[0].page_no == 1, "table provenance missing")
+        box = table.prov[0].bbox
+        require(all(math.isfinite(x) for x in (box.l, box.t, box.r, box.b)), "invalid table coordinates")
+        require(0 <= min(box.l, box.r) < max(box.l, box.r) <= 612, "table x bounds")
+        require(0 <= min(box.t, box.b) < max(box.t, box.b) <= 792, "table y bounds")
+        require(path.read_bytes() == raw, "source mutated")
+    print(json.dumps({
+        "scope": "trusted_advanced_digital_pdf_cpu_only", "status": "passed",
+        "docling_slim": version("docling-slim"), "torch": version("torch"),
+        "torchvision": version("torchvision"), "docling_ibm_models": version("docling-ibm-models"),
+        "fixture_sha256": hashlib.sha256(raw).hexdigest(),
+        "model_revisions": {role: model["source_ref"] for role, model in models.items()},
+        "pages": 1, "tables": 1, "table_cells": len(cells),
+        "elapsed_seconds": round(time.monotonic() - start, 3),
+        "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+    }, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

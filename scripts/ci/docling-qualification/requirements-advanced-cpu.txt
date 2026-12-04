@@ -1,0 +1,5 @@
+# Qualification only. Match Karen's runtime CPU Torch baseline.
+-r requirements-native-pdf.txt
+docling-slim[models-local]==2.152.0
+torch==2.8.0+cpu
+torchvision==0.23.0+cpu

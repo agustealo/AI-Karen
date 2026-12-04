@@ -25,3 +25,14 @@ RUN python -m pip install --no-cache-dir -r requirements-office.txt && python -m
 COPY proof_office.py ./
 USER 65532:65532
 CMD ["python", "/proof/proof_office.py"]
+
+# CPU layout/table model proof; no OCR or GPU runtime extras.
+FROM native-pdf AS advanced-cpu
+USER root
+COPY requirements-advanced-cpu.txt .
+RUN python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu' 'torchvision==0.23.0+cpu' && \
+    python -m pip install --no-cache-dir -r requirements-advanced-cpu.txt && python -m pip check
+COPY advanced-model-candidates.json proof_advanced_cpu.py ./
+ENV DOCLING_SECURITY_REFUSE_UNPINNED_REMOTE_CODE=1
+USER 65532:65532
+CMD ["python", "/proof/proof_advanced_cpu.py"]
