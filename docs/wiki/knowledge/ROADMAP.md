@@ -6,8 +6,10 @@ All runtime acceptance NOT_RUN. Follow [manifest](MANIFEST.md) and [continuity](
 | --- | --- |
 | 01A | Live source/owner map; unresolved registry/caller gaps documented |
 | 01B.0 | Exact candidate release metadata, actual resolved dependencies and license inventory; audit current PyMuPDF/Chunkr/legacy callers |
-| 01B.1a | Model-free Docker candidate: real Markdown conversion, table structure, native chunks offline, dependency inventory |
-| 01B.1b | Existing CPU profile compatibility, PDF/OCR assets and real fixtures, separate ARM build/run; pin all accepted artifacts |
+| 01B.1a | Merged #1483: real Markdown/table/native chunk fixture passed; no production acceptance |
+| 01B.1b-native | Native PDF page/box/span evidence, size/page caps, image-only no text; isolated candidate, NOT_RUN on new head |
+| 01B.1b-retire | Whole-tree reference inventory, dynamic callers, production reverse dependencies and clean-image absence of MuPDF; no removal before proof |
+| 01B.1b-models | Existing CPU profile compatibility, advanced PDF/OCR, Office, separate ARM build/run; pin accepted assets |
 | 01B.2 | Prespecified extraction/locator/quality and resource benchmarks; hostile inputs/cancellation |
 | 02/03 | Canonical knowledge contracts, real PostgreSQL publication/FTS/vector, strict embeddings, cited evidence |
 | 04 | Signed-in chat, library, explorer and content intelligence journeys |

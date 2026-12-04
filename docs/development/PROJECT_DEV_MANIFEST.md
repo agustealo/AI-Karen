@@ -152,6 +152,10 @@ KARI supports governed extensions/actions and MCP-related dependencies. External
 
 OpenSandbox is the preferred qualification candidate for governed, isolated computation and workspace-backed capabilities; it is not an active or required runtime dependency. See the [Karen Workspaces developer wiki](../wiki/workspaces/README.md) and [subsystem manifest](../wiki/workspaces/MANIFEST.md) for the source baseline, architecture boundaries, feature matrix, evidence and continuity. KCON-520 remains the canonical sandbox acceptance gate. No provider, plugin isolation, or production readiness claim is established by this plan.
 
+### 0.11b Document Intelligence and Knowledge (TARGET)
+
+Docling is the qualification candidate for shared local document parsing; PostgreSQL/pgvector/FTS and the existing governed runtime remain the proposed knowledge and retrieval substrate. Separate conversation attachments, explicitly authorized collections and cognitive memory. See the [Karen Knowledge wiki](../wiki/knowledge/README.md), [subsystem manifest](../wiki/knowledge/MANIFEST.md) and [continuity](../wiki/knowledge/CONTINUITY.md). The synthetic Markdown fixture passed; production document ingestion, PDF/OCR, ARM and commercial release remain separate gates. No competing database, runtime or mandatory LlamaIndex framework. PyMuPDF is a retirement candidate pending verified callers, transitive dependencies and clean production images.
+
 ### 0.12 Retired / prohibited-by-default technology inventory
 
 Unless a new benchmark-backed ADR explicitly changes the architecture, developers must treat these as retired from canonical memory/data authority:

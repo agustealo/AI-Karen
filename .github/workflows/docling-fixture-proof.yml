@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build isolated candidate
-        run: docker build --tag karen-docling-fixture:proof scripts/ci/docling-qualification
+        run: docker build --target markdown --tag karen-docling-fixture:proof scripts/ci/docling-qualification
       - name: Capture actual installed dependency metadata
         run: |
           mkdir -p proof-evidence
@@ -35,3 +35,41 @@ jobs:
           name: docling-trusted-fixture-evidence
           path: proof-evidence/
           if-no-files-found: warn
+
+  native-digital-pdf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated native PDF candidate
+        run: docker build --target native-pdf --tag karen-docling-native-pdf:proof scripts/ci/docling-qualification
+      - name: Capture dependency and image metadata
+        run: |
+          mkdir -p proof-evidence
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m --cap-drop ALL --security-opt no-new-privileges --memory 1g --cpus 2 --pids-limit 128 karen-docling-native-pdf:proof python -m pip inspect > proof-evidence/pip-inspect.json
+          docker image inspect karen-docling-native-pdf:proof > proof-evidence/image-inspect.json
+      - name: Execute real offline native PDF fixture
+        run: |
+          set -o pipefail
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m --cap-drop ALL --security-opt no-new-privileges --memory 1g --cpus 2 --pids-limit 128 karen-docling-native-pdf:proof | tee proof-evidence/fixture-result.json
+      - name: Preserve qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docling-native-pdf-fixture-evidence
+          path: proof-evidence/
+          if-no-files-found: warn
+
+  pdf-reference-inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inventory tracked PDF and document-tool references
+        run: |
+          mkdir -p proof-evidence
+          python3 scripts/ci/docling-qualification/audit_pdf_references.py > proof-evidence/pdf-references.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdf-reference-inventory
+          path: proof-evidence/pdf-references.json
