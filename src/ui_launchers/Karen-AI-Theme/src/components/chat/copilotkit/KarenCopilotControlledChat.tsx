@@ -10,7 +10,7 @@
  * persistence; there are no frontend tools or client-owned checkpoints.
  */
 import { CopilotChatView, useCopilotKit } from "@copilotkit/react-core/v2";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { KarenCopilotVoiceDock } from "./KarenCopilotVoiceDock";
 import { KarenComposerFileExplorer } from "../KarenComposerFileExplorer";
@@ -25,7 +25,35 @@ import {
   KarenCopilotUserSlot,
 } from "./KarenCopilotVerifiedHistory";
 import { useKarenPersistedDraft, MAX_DRAFT_ATTACHMENTS, retryIdentity, type DraftAttachment, type RetainedRetryDraft } from "./useKarenPersistedDraft";
-import { FileText, X } from "lucide-react";
+import { FileText, Plus, X } from "lucide-react";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+
+// Native SDK add-menu slot, with a stable component identity across draft edits.
+// Do not pass toolsMenu to the SDK input: slash-command invocation clears the
+// controlled draft before running its action in the pinned SDK.
+const ComposerCapabilities = createContext<ReactNode>(null);
+
+function KarenComposerAddMenu({ disabled = false }: { disabled?: boolean }) {
+  const capabilities = useContext(ComposerCapabilities);
+  if (!capabilities) return null;
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button type="button" aria-label="Add to message" data-testid="copilot-add-menu-button"
+          disabled={disabled}
+          className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+          <Plus aria-hidden="true" className="h-5 w-5" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent side="top" align="start" sideOffset={8}
+        aria-label="Message capabilities" data-testid="karen-composer-capability-menu"
+        className="w-96 max-w-[calc(100vw-2rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-2"
+        onClick={event => event.stopPropagation()}>
+        {capabilities}
+      </PopoverContent>
+    </Popover>
+  );
+}
 
 const MAX_INPUT_CHARS = 65536;
 const RUN_ID = /^[A-Za-z0-9_-]{1,100}$/;
@@ -953,16 +981,29 @@ export function KarenCopilotControlledChat({
       )}
       <div data-testid="karen-copilot-sdk-chat"
         className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <CopilotChatView
-          messages={agent.messages}
-          isRunning={agent.isRunning}
-          autoScroll
-          messageView={{
-            assistantMessage: KarenCopilotAssistantSlot,
-            userMessage: KarenCopilotUserSlot,
-          }}
-          input={{ value: draft, onChange: onDraftChange, onSubmitMessage, onStop }}
-        />
+        <ComposerCapabilities.Provider value={fileExplorerPluginId || onOpenAgents ? (
+          <div className="min-w-0 space-y-1">
+            {fileExplorerPluginId && <KarenComposerFileExplorer
+              key={conversationId + ":" + fileExplorerPluginId}
+              pluginId={fileExplorerPluginId}
+              onAttach={attachFiles}
+              existingAttachments={attachments}
+              disabled={attachmentEditsDisabled} />}
+            {onOpenAgents && <KarenComposerAgentDiscovery onOpenAgents={onOpenAgents}
+              disabled={draftStatus !== "ready" || !draftSynced || agent.isRunning || failedSubmission !== null} />}
+          </div>
+        ) : null}>
+          <CopilotChatView
+            messages={agent.messages}
+            isRunning={agent.isRunning}
+            autoScroll
+            messageView={{
+              assistantMessage: KarenCopilotAssistantSlot,
+              userMessage: KarenCopilotUserSlot,
+            }}
+            input={{ value: draft, onChange: onDraftChange, onSubmitMessage, onStop, addMenuButton: KarenComposerAddMenu }}
+          />
+        </ComposerCapabilities.Provider>
       </div>
       <div data-testid="karen-copilot-composer-accessories" aria-label="Composer preferences"
         className="shrink-0 min-w-0 border-t border-border/60 bg-background/95">
@@ -1008,16 +1049,6 @@ export function KarenCopilotControlledChat({
           </section>
         )}
         <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {fileExplorerPluginId && <KarenComposerFileExplorer
-              key={conversationId + ":" + fileExplorerPluginId}
-              pluginId={fileExplorerPluginId}
-              onAttach={attachFiles}
-              existingAttachments={attachments}
-              disabled={attachmentEditsDisabled} />}
-            {onOpenAgents && <KarenComposerAgentDiscovery onOpenAgents={onOpenAgents}
-              disabled={draftStatus !== "ready" || !draftSynced || agent.isRunning || failedSubmission !== null} />}
-          </div>
           <div className="w-full sm:w-auto sm:min-w-0 sm:flex-1">
             <KarenCopilotVoiceDock port={draftPort}
               disabled={draftStatus !== "ready" || agent.isRunning || failedSubmission !== null}

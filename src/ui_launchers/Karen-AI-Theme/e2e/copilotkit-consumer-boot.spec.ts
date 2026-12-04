@@ -1825,6 +1825,30 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
       expect(failures, "No chunk fetch errors or uncaught page exceptions are permitted").toEqual([]);
     }
 
+    // KUX-COMPOSER-01B: real SDK add slot opens governed discovery without
+    // editing the current draft or invoking the model. Exercise narrow and wide layouts.
+    for (const width of [390, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      const nativeInput = page.getByTestId("copilot-chat-input");
+      const add = nativeInput.getByRole("button", { name: "Add to message" });
+      const textarea = nativeInput.getByTestId("copilot-chat-textarea");
+      const previousDraft = await textarea.inputValue();
+      await expect(add).toBeEnabled();
+      await expect(page.getByRole("button", { name: "Discover agents" })).toHaveCount(0);
+      await add.click();
+      const capabilities = page.getByTestId("karen-composer-capability-menu");
+      await expect(capabilities.getByRole("button", { name: "Discover agents" })).toBeVisible();
+      await expect(textarea).toHaveValue(previousDraft);
+      const bounds = await capabilities.boundingBox();
+      expect(bounds).not.toBeNull();
+      expect(bounds!.x).toBeGreaterThanOrEqual(0);
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width + 1);
+      await page.keyboard.press("Escape");
+      await expect(capabilities).toBeHidden();
+      await expect(add).toBeFocused();
+      await expect(textarea).toHaveValue(previousDraft);
+    }
+
     // KUI: the runtime preference toolbar and verified evidence rail must
     // share a pixel-aligned desktop row, without hiding context on mobile.
     const layoutShell = page.getByTestId("karen-copilot-consumer-chat");

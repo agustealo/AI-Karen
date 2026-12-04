@@ -43,7 +43,10 @@ const sdk = vi.hoisted(() => ({
 vi.mock("@copilotkit/react-core/v2", () => ({
   CopilotChatView: (props: Record<string, unknown>) => {
     sdk.views.push(props);
-    return <div data-testid="native-copilot-view" />;
+    // Exercise the same native slot contract rather than hiding all input
+    // presentation behind an empty mock. Real SDK layout is covered in e2e.
+    const AddMenu = (props.input as { addMenuButton?: React.ComponentType<{ disabled?: boolean }> })?.addMenuButton;
+    return <div data-testid="native-copilot-view">{AddMenu && <AddMenu disabled={false} />}</div>;
   },
   useCopilotKit: () => ({
     copilotkit: { runAgent: sdk.runAgent, stopAgent: sdk.stopAgent },
@@ -250,12 +253,20 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
     render(<KarenCopilotControlledChat conversationId={THREAD} onOpenAgents={navigate} />);
     expect(sdk.get).not.toHaveBeenCalled();
     act(() => input().onChange("Keep this draft"));
+    expect(screen.queryByRole("button", { name: "Discover agents" })).toBeNull();
+    const add = screen.getByRole("button", { name: "Add to message" });
+    expect(screen.getByTestId("native-copilot-view").contains(add)).toBe(true);
+    fireEvent.click(add);
+    expect(input().value).toBe("Keep this draft");
+    expect(sdk.get).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Discover agents" }));
     expect(await screen.findByText("Research agent")).toBeTruthy();
     expect(screen.getByText("Registered and healthy; eligibility unverified")).toBeTruthy();
     expect(sdk.get).toHaveBeenCalledWith("/api/agent-runtime/catalog");
     fireEvent.click(screen.getByRole("button", { name: "Discover agents" }));
     expect(screen.queryByText("Research agent")).toBeNull();
+    fireEvent.click(add);
+    expect(screen.queryByRole("button", { name: "Discover agents" })).toBeNull();
     expect(input().value).toBe("Keep this draft");
     expect(navigate).not.toHaveBeenCalled();
     expect(sdk.runAgent).not.toHaveBeenCalled();
@@ -265,6 +276,7 @@ describe("CK-07E4: SDK-native view with explicitly controlled inference", () => 
   it("rejects malformed agent evidence without displaying an executable option", async () => {
     sdk.get.mockResolvedValue({ agents: [{ agent_id: "agent-one", name: "Unverified agent", lifecycle_state: "active", healthy: "true" }] });
     render(<KarenCopilotControlledChat conversationId={THREAD} onOpenAgents={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
     fireEvent.click(screen.getByRole("button", { name: "Discover agents" }));
     expect(await screen.findByText("Agent catalog unavailable.")).toBeTruthy();
     expect(screen.queryByText("Unverified agent")).toBeNull();
@@ -1131,11 +1143,15 @@ describe("KUI-004B2B composer file eligibility", () => {
     const view = render(<KarenCopilotControlledChat conversationId={THREAD} />);
     expect(screen.queryByTestId("composer-file-browser")).toBeNull();
     act(() => input().onChange("Preserve this draft"));
+    expect(screen.queryByRole("button", { name: "Add to message" })).toBeNull();
     view.rerender(<KarenCopilotControlledChat conversationId={THREAD} fileExplorerPluginId="file-explorer" />);
+    expect(screen.queryByTestId("composer-file-browser")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
     expect(screen.getByTestId("composer-file-browser").textContent).toBe("file-explorer");
     expect(input().value).toBe("Preserve this draft");
     view.rerender(<KarenCopilotControlledChat conversationId={THREAD} />);
     expect(screen.queryByTestId("composer-file-browser")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add to message" })).toBeNull();
     expect(input().value).toBe("Preserve this draft");
     expect(sdk.runAgent).not.toHaveBeenCalled();
     expect(sdk.agent.addMessage).not.toHaveBeenCalled();
