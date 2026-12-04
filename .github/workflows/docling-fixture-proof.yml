@@ -1,0 +1,37 @@
+name: Docling Trusted Fixture Proof
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/ci/docling-qualification/**'
+      - '.github/workflows/docling-fixture-proof.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  model-free-markdown:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated candidate
+        run: docker build --tag karen-docling-fixture:proof scripts/ci/docling-qualification
+      - name: Capture actual installed dependency metadata
+        run: |
+          mkdir -p proof-evidence
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m --cap-drop ALL --security-opt no-new-privileges --memory 1g --cpus 2 --pids-limit 128 karen-docling-fixture:proof python -m pip inspect > proof-evidence/pip-inspect.json
+          docker image inspect karen-docling-fixture:proof > proof-evidence/image-inspect.json
+      - name: Execute real offline Markdown fixture and native chunker
+        run: |
+          set -o pipefail
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=128m --cap-drop ALL --security-opt no-new-privileges --memory 1g --cpus 2 --pids-limit 128 karen-docling-fixture:proof | tee proof-evidence/fixture-result.json
+      - name: Preserve qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docling-trusted-fixture-evidence
+          path: proof-evidence/
+          if-no-files-found: warn
