@@ -57,7 +57,6 @@ PyJWT
 PyYAML
 markdown
 pytesseract
-pymupdf
 bs4
 plotly
 seaborn
