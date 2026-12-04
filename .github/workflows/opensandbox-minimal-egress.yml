@@ -60,20 +60,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Public dummy token only for negative startup tests; never a deployment credential.
+          token=abcdefghijklmnopqrstuvwxyz123456
           for mode in dns forward typo; do
             set +e
-            output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e "OPENSANDBOX_EGRESS_MODE=$mode" karen-egress-lab:qualification 2>&1)"
+            output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_MODE=$mode" karen-egress-lab:qualification 2>&1)"
             code=$?
             set -e
             test "$code" -eq 78
             grep -F 'karen-basic-profile rejected:' <<< "$output"
           done
           set +e
-          output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true karen-egress-lab:qualification 2>&1)"
+          output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e OPENSANDBOX_EGRESS_MODE=dns+nft -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true karen-egress-lab:qualification 2>&1)"
           code=$?
           set -e
           test "$code" -eq 78
-          grep -F 'karen-basic-profile rejected:' <<< "$output"
+          grep -F 'karen-basic-profile rejected: unsupported setting: OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT' <<< "$output"
+          set +e
+          output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e OPENSANDBOX_EGRESS_MODE=dns+nft karen-egress-lab:qualification 2>&1)"
+          code=$?
+          set -e
+          test "$code" -eq 78
+          grep -F 'karen-basic-profile rejected: explicit policy token' <<< "$output"
       - name: Obtain checksum-pinned scanner
         run: bash scripts/ci/install_opensandbox_scan_tool.sh
       - name: Scan local candidate without running its network service

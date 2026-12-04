@@ -1,11 +1,18 @@
 // Minimal-image qualification guard. Not a production authorization boundary.
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 func validateKarenBasicProfile(getenv func(string) string) error {
 	if getenv("OPENSANDBOX_EGRESS_MODE") != "dns+nft" {
 		return fmt.Errorf("explicit dns+nft required")
+	}
+	token := getenv("OPENSANDBOX_EGRESS_TOKEN")
+	if len(token) < 32 || strings.TrimSpace(token) != token || strings.ContainsAny(token, "\r\n\t ") {
+		return fmt.Errorf("explicit policy token of at least 32 bytes without whitespace required")
 	}
 	profile := getenv("OPENSANDBOX_EGRESS_PROFILE")
 	if profile != "" && profile != "sidecar" {
