@@ -94,6 +94,14 @@ jobs:
           sha256sum "$PWD/cache/db/trivy.db" | cut -d' ' -f1 > "$RUNNER_TEMP/kws-evidence/database-sha256.txt"
           ./trivy convert --format cyclonedx --output "$RUNNER_TEMP/kws-evidence/sbom.json" "$RUNNER_TEMP/kws-evidence/scan.json"
           python "$GITHUB_WORKSPACE/scripts/ci/summarize_opensandbox_image_scan.py" --ref karen-egress-lab:qualification --arch "$LAB_ARCH" --local-image-id "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" --report-dir "$RUNNER_TEMP/kws-evidence"
+      - name: Qualify authenticated IPv4 policy and kernel enforcement in internal Docker network
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/opensandbox-minimal-egress/network_lab.sh \
+            "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" \
+            "golang@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52" \
+            "$RUNNER_TEMP/kws-evidence"
       - name: Preserve lab evidence (no published image)
         if: always()
         uses: actions/upload-artifact@v4
