@@ -965,6 +965,13 @@ def test_premise_assessment_prompt_preserves_exact_untrusted_binding(premises):
     assert "mutually inconsistent" in system
     assert "Do not use outside knowledge or invent evidence" in system
     assert "Return only JSON" in system
+    # The observed provider failure was false support, not a missing label.
+    # Preserve inconsistency and contradiction checks before positive entailment.
+    assert system.index("Decide in this order.") < system.index("If premises are mutually inconsistent")
+    assert system.index("If premises are mutually inconsistent") < system.index("Otherwise use contradicted only if")
+    assert system.index("Otherwise use contradicted only if") < system.index("Use supported only if")
+    assert "Compatibility is not proof." in system
+    assert "If premises neither prove the candidate true nor false" in system
     assert json.loads(messages[1]["content"]) == {
         **binding.to_assessor_payload(), "input_sha256": binding.input_sha256,
     }
