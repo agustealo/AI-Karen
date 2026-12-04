@@ -20,6 +20,18 @@ def read_json(path: Path) -> dict:
     return data
 
 
+def debian_version(pkg: dict) -> str:
+    """Reconstruct Trivy's Debian package version, including revision and epoch."""
+    version = pkg.get("Version")
+    release = pkg.get("Release")
+    epoch = pkg.get("Epoch", 0)
+    require(isinstance(version, str) and bool(version) and
+            isinstance(release, str) and bool(release) and
+            type(epoch) is int and epoch >= 0,
+            "incomplete Debian version evidence")
+    return (f"{epoch}:" if epoch else "") + f"{version}-{release}"
+
+
 def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
               local_image_id: str | None = None) -> dict:
     if local_image_id is None:
@@ -62,7 +74,9 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
         for pkg in row.get("Packages") or []:
             package_count += 1
             name = pkg.get("Name", "").lower()
-            if name in remediations:
+            if name == "libzstd1" and row.get("Type") == "debian":
+                remediations[name].add(debian_version(pkg))
+            elif name == "golang.org/x/net" and row.get("Type") == "gobinary":
                 remediations[name].add(pkg.get("Version", ""))
             if name in {"mitmproxy", "h2", "hyperframe"}:
                 watched.add((name, pkg.get("Version", "")))

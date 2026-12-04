@@ -40,16 +40,20 @@ class ScanEvidenceTests(unittest.TestCase):
         report = copy.deepcopy(REPORT)
         report["ArtifactName"] = ref
         report["Metadata"]["ImageID"] = image_id
-        report["Results"] = [{"Packages": [
-            {"Name": "nftables", "Version": "1"},
-            {"Name": "libzstd1", "Version": "1.5.7+dfsg-1+deb13u1"},
-            {"Name": "golang.org/x/net", "Version": "v0.62.0"},
-        ]}]
+        report["Results"] = [
+            {"Type": "debian", "Packages": [
+                {"Name": "nftables", "Version": "1"},
+                {"Name": "libzstd1", "Version": "1.5.7+dfsg", "Release": "1+deb13u1"},
+            ]},
+            {"Type": "gobinary", "Packages": [
+                {"Name": "golang.org/x/net", "Version": "v0.62.0"},
+            ]},
+        ]
         self.assertFalse(m.summarize(report, BOM, DB, ref, "arm64", image_id)["production_acceptance"])
         with self.assertRaises(ValueError):
             m.summarize(report, BOM, DB, ref, "arm64", "sha256:" + "c" * 64)
         bad = copy.deepcopy(report)
-        bad["Results"][0]["Packages"][2]["Version"] = "v0.58.0"
+        bad["Results"][1]["Packages"][0]["Version"] = "v0.58.0"
         with self.assertRaises(ValueError):
             m.summarize(bad, BOM, DB, ref, "arm64", image_id)
         bad = copy.deepcopy(report)
@@ -57,9 +61,38 @@ class ScanEvidenceTests(unittest.TestCase):
                                                  "Severity": "HIGH"}]
         with self.assertRaises(ValueError):
             m.summarize(bad, BOM, DB, ref, "arm64", image_id)
+        for package in (
+            {"Name": "libzstd1", "Version": "1.5.7+dfsg", "Release": "1"},
+            {"Name": "libzstd1", "Version": "1.5.7+dfsg-1+deb13u1"},
+            {"Name": "libzstd1", "Version": "1.5.7+dfsg", "Release": "1+deb13u1", "Epoch": 1},
+        ):
+            bad = copy.deepcopy(report)
+            bad["Results"][0]["Packages"][1] = package
+            with self.subTest(package=package), self.assertRaises(ValueError):
+                m.summarize(bad, BOM, DB, ref, "arm64", image_id)
+        for idx in (0, 1):
+            bad = copy.deepcopy(report)
+            bad["Results"][idx]["Type"] = "unrelated"
+            with self.assertRaises(ValueError):
+                m.summarize(bad, BOM, DB, ref, "arm64", image_id)
+        bad = copy.deepcopy(report)
+        bad["Results"][0]["Packages"].append(
+            {"Name": "libzstd1", "Version": "1.5.7+dfsg", "Release": "1"})
+        with self.assertRaises(ValueError):
+            m.summarize(bad, BOM, DB, ref, "arm64", image_id)
         report["Results"] = REPORT["Results"]
         with self.assertRaises(ValueError):
             m.summarize(report, BOM, DB, ref, "arm64", image_id)
+
+    def test_debian_version_epoch_and_revision(self):
+        self.assertEqual(m.debian_version({"Version": "1.2", "Release": "3", "Epoch": 2}),
+                         "2:1.2-3")
+        self.assertEqual(m.debian_version({"Version": "1.2", "Release": "3", "Epoch": 0}),
+                         "1.2-3")
+        for package in ({"Version": "1.2"}, {"Version": "1.2", "Release": ""},
+                        {"Version": "1.2", "Release": "3", "Epoch": True}):
+            with self.subTest(package=package), self.assertRaises(ValueError):
+                m.debian_version(package)
 
     def test_empty_reports_fail(self):
         for report, bom, db in ((dict(REPORT, Results=[]), BOM, DB),
