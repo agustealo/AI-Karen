@@ -733,7 +733,7 @@ def test_synthesis_provenance_belongs_to_generation(has_generation_receipt):
         assert "provenance" not in combined
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("observe", [False, True])
+@pytest.mark.parametrize("observe", [False, True, "compact"])
 @pytest.mark.parametrize("outcome", [
     "supported", "fabricated", "uncharged", "replayed", "wrong_model",
     "fallback", "substituted", "mutated", "foreign_source", "foreign_candidate",
@@ -750,9 +750,12 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
 ):
     import json
     from ai_karen_engine.core.expression.contracts import ExpressionResult
-    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_contracts import (
+        CompactPremiseAssessmentInput, CompactPremiseAssessmentObservation, PremiseAssessmentInput,
+    )
     from ai_karen_engine.services.response.response_validator import ResponseValidator
 
+    compact = observe == "compact"
     runtime = _runtime()
     request, decision, plan, meter = await _governed_delivery_inputs(
         runtime, monkeypatch, assessment_transport_result,
@@ -835,29 +838,39 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         candidate.metadata["output_truncated"] = True
 
     async def generate(task):
-        assert task.task_id == "premise_formalization_corr-a"
         assert task.execution_admission.plan is plan
         assert task.execution_admission.meter is meter
         assert task.execution_admission.authenticated_context is request.context
-        assert task.response_schema == binding.to_formalization_schema()
-        source = json.loads(task.messages[-1]["content"])
-        assert source["schema_version"] == "premise_formalization_v1"
-        assert source["input_sha256"] == binding.input_sha256
-        row = source["premises"][0]
-        payload = {
-            "schema_version": source["schema_version"],
-            "input_sha256": source["input_sha256"],
-            "premises": [{
-                "ordinal": row["ordinal"], "content_sha256": row["content_sha256"],
-                "statements": [] if outcome in {"abstained", "fabricated_abstention"} else [
-                    "formal:v1 fact +A", "formal:v1 implies +A +B",
-                ],
-            }],
-            "candidate": None if outcome in {
-                "abstained", "malformed_abstention", "fabricated_abstention",
-            } else "formal:v1 fact +B",
-        }
-        raw = json.dumps(payload)
+        if compact:
+            assert task.task_id == "premise_assessment_compact_v2_corr-a"
+            wire = CompactPremiseAssessmentInput(binding)
+            assert task.response_schema == wire.to_response_schema()
+            assert json.loads(task.messages[-1]["content"]) == wire.to_assessor_payload()
+            raw = json.dumps({
+                "label": "insufficient_evidence" if outcome in {"abstained", "fabricated_abstention"} else "supported",
+                "evidence_ordinals": [] if outcome == "malformed_abstention" else [0],
+            })
+        else:
+            assert task.task_id == "premise_formalization_corr-a"
+            assert task.response_schema == binding.to_formalization_schema()
+            source = json.loads(task.messages[-1]["content"])
+            assert source["schema_version"] == "premise_formalization_v1"
+            assert source["input_sha256"] == binding.input_sha256
+            row = source["premises"][0]
+            payload = {
+                "schema_version": source["schema_version"],
+                "input_sha256": source["input_sha256"],
+                "premises": [{
+                    "ordinal": row["ordinal"], "content_sha256": row["content_sha256"],
+                    "statements": [] if outcome in {"abstained", "fabricated_abstention"} else [
+                        "formal:v1 fact +A", "formal:v1 implies +A +B",
+                    ],
+                }],
+                "candidate": None if outcome in {
+                    "abstained", "malformed_abstention", "fabricated_abstention",
+                } else "formal:v1 fact +B",
+            }
+            raw = json.dumps(payload)
         assert ResponseValidator.parse_premise_assessment(raw, binding) is None
         result = await assessment_transport_result(
             monkeypatch, task, candidate,
@@ -878,7 +891,11 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
     }
     if outcome == "invalid_binding":
         binding = None
-    if observe:
+    if compact:
+        result = await runtime._observe_compact_premise_assessment(
+            request, decision, plan, meter, candidate, binding,
+        )
+    elif observe:
         observation = await runtime._observe_premise_formalization(
             request, decision, plan, meter, candidate, binding,
         )
@@ -904,7 +921,21 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         result = await runtime._propose_premise_formalization(
             request, decision, plan, meter, candidate, binding,
         )
-    if outcome == "supported":
+    if compact and outcome in {"supported", "abstained"}:
+        assert result is not None
+        observation, transport = result
+        assert type(observation) is CompactPremiseAssessmentObservation
+        assert observation.label == ("supported" if outcome == "supported" else "insufficient_evidence")
+        assert observation.input_sha256 == binding.input_sha256
+        assert observation.binding_authority == "runtime_derived"
+        assert transport.admission.verifies_consumed_structured_completion(
+            transport.completion, transport.result,
+        )
+        assert meter.model_calls == 2
+        assert await runtime._observe_compact_premise_assessment(
+            request, decision, plan, meter, candidate, binding,
+        ) is None
+    elif outcome == "supported":
         assert result is not None
         proposal, transport = result
         assert proposal.conditional_derivation.kind.value == "entailed"
@@ -926,6 +957,10 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         assert await runtime._propose_premise_formalization(
             request, decision, plan, meter, candidate, binding,
         ) is None
+        if compact:
+            assert await runtime._observe_compact_premise_assessment(
+                request, decision, plan, meter, candidate, binding,
+            ) is None
         runtime._composition.expression_gateway.generate.assert_awaited_once()
     runtime._assess_premise_candidate.assert_not_awaited()
 
