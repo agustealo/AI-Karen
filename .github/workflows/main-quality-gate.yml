@@ -500,6 +500,35 @@ jobs:
           }
           NODE
 
+      - name: Discover exact standalone save scenario without authenticating
+        shell: bash
+        env:
+          KAREN_STANDALONE_TASK_ACCEPTANCE: "1"
+          KAREN_STANDALONE_TASK_MUTATION_APPROVED: "true"
+          KAREN_SANITIZED_ACCOUNT: "true"
+          KAREN_LOCAL_CHAT_ACCEPTANCE: "1"
+          KAREN_CHAT_BOOT_ACCEPTANCE: "0"
+          KAREN_BASE_URL: http://127.0.0.1:8010
+          KAREN_UX_EMAIL: kcon490-list@example.invalid
+          KAREN_UX_PASSWORD: not-a-real-credential
+          KAREN_STANDALONE_TASK_USER_ID: 11111111-1111-4111-8111-111111111111
+          KAREN_STANDALONE_TASK_TENANT_ID: 22222222-2222-4222-8222-222222222222
+        run: |
+          set -euo pipefail
+          umask 077
+          export KAREN_CHAT_BOOT_REVISION="$(git rev-parse HEAD)"
+          private_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$private_dir"' EXIT
+          # Discovery only. No browser installation, login or mutation.
+          PLAYWRIGHT_JSON_OUTPUT_FILE="$private_dir/report.json" \
+            npx playwright test e2e/copilotkit-consumer-boot.spec.ts \
+              --config=e2e/playwright.config.ts --project=chromium \
+              --grep='KCON-490C3 local standalone task save survives reload without execution$' \
+              --workers=1 --retries=0 --forbid-only --reporter=json --list \
+              >"$private_dir/discovery.log" 2>&1
+          python ../../../scripts/ci/verify_local_browser_report.py \
+            --standalone-task --list-only "$private_dir/report.json"
+
       - name: Build production frontend
         env:
           NODE_ENV: production

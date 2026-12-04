@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { parseStandaloneTaskProposal, parseStandaloneTaskSaveReceipt } from "@/lib/automation-presentation-contract";
 import type { KarenVerifiedPrincipal } from "./owned-thread-history";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -16,6 +17,7 @@ const REPLAYABLE_TYPES = new Set([
 const REPLAYABLE_CUSTOM = new Set([
   "karen.presentation.v1", "karen.presentation.withheld.v1",
   "karen.execution_receipt.v1", "karen.response_integrity.v1",
+  "karen.standalone_task_proposal.v1", "karen.standalone_task_save_receipt.v1",
 ]);
 const TERMINAL = new Set(["completed", "failed", "cancelled", "orphaned"]);
 
@@ -172,6 +174,17 @@ export async function readKarenOwnedRunEvents(
           !value || typeof value !== "object" || Array.isArray(value) ||
           Object.keys(value).length !== 1 ||
           (value as Record<string, unknown>).reason !== "revocable_code_not_replayable") {
+        return refuse(409, "Observed event cannot be faithfully restored");
+      }
+    }
+    if (event.type === "CUSTOM" && (
+      event.name === "karen.standalone_task_proposal.v1" ||
+      event.name === "karen.standalone_task_save_receipt.v1"
+    )) {
+      const validated = event.name === "karen.standalone_task_proposal.v1"
+        ? parseStandaloneTaskProposal(event.value) : parseStandaloneTaskSaveReceipt(event.value);
+      if (Object.keys(event).length !== 3 || !Object.hasOwn(event, "value") ||
+          !validated || data.runStatus !== "completed" || !data.terminalConfirmed) {
         return refuse(409, "Observed event cannot be faithfully restored");
       }
     }

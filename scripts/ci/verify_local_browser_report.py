@@ -13,6 +13,8 @@ EXPLORER_PREFIXES = (
     "KFILE-ISOLATION-LOCAL:",
 )
 EXPLORER_SPEC = "file-explorer-real-acceptance.spec.ts"
+STANDALONE_TASK_SPEC = "copilotkit-consumer-boot.spec.ts"
+STANDALONE_TASK_TITLE = "KCON-490C3 local standalone task save survives reload without execution"
 CONTENT_INTELLIGENCE_PREFIXES = (
     "KCONTENT-LIVE:",
     "KCONTENT-DENY-LIVE:",
@@ -57,7 +59,9 @@ def validate_report(
                 file = spec.get("file")
                 matches = [
                     prefix for prefix in prefixes
-                    if isinstance(title, str) and title.startswith(prefix)
+                    if isinstance(title, str) and (
+                        title == prefix if filename == STANDALONE_TASK_SPEC else title.startswith(prefix)
+                    )
                 ]
                 if (
                     len(matches) != 1 or matches[0] in observed
@@ -120,14 +124,21 @@ def main() -> int:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--content-intelligence", action="store_true")
     modes.add_argument("--owner-text", action="store_true")
+    modes.add_argument("--standalone-task", action="store_true")
     args = parser.parse_args()
     prefixes = CONTENT_INTELLIGENCE_PREFIXES if args.content_intelligence else EXPLORER_PREFIXES
     name = "Content Intelligence" if args.content_intelligence else "Explorer"
+    filename = EXPLORER_SPEC
+    if args.standalone_task:
+        prefixes, filename, name = (STANDALONE_TASK_TITLE,), STANDALONE_TASK_SPEC, "Standalone task"
     try:
         report = json.loads(args.report.read_text(encoding="utf-8"))
-        validate_report(report, prefixes, EXPLORER_SPEC, list_only=args.list_only, owner_text=args.owner_text)
+        validate_report(report, prefixes, filename, list_only=args.list_only, owner_text=args.owner_text)
     except (OSError, ValueError):
         # Reports may include private metadata and request or assertion details.
+        if args.standalone_task:
+            print("STANDALONE_TASK_BROWSER_EVIDENCE_REJECTED")
+            return 1
         print("CONTENT_INTELLIGENCE_BROWSER_EVIDENCE_REJECTED" if args.content_intelligence
               else "FILE_EXPLORER_BROWSER_EVIDENCE_REJECTED")
         return 1

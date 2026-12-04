@@ -25,37 +25,89 @@ class PostgresQueueClient(QueueClient):
             text("SELECT set_config('app.automation_worker', '1', true)")
         )
 
+    @classmethod
+    async def lock_automation_dispatch_claim(cls, session, *, item_id: str,
+                                             claim_token: str, tenant_id: str) -> Optional[dict]:
+        """Lock only the exact automation queue source; use existing worker RLS."""
+        await cls._authorize_worker(session)
+        row = (await session.execute(text("""
+            SELECT payload FROM public.automation_queue_items
+            WHERE item_id = :item_id
+              AND queue_name = 'automation'
+              AND tenant_id = CAST(:tenant_id AS uuid)
+              AND status = 'processing'
+              AND claim_token = CAST(:claim_token AS uuid)
+              AND claim_expires_at > clock_timestamp()
+            FOR UPDATE
+        """), {"item_id": item_id, "claim_token": claim_token,
+               "tenant_id": tenant_id})).mappings().one_or_none()
+        # Do not carry queue-worker privileges into target writes.
+        await session.execute(text("SELECT set_config('app.automation_worker', '0', true)"))
+        return dict(row["payload"]) if row is not None else None
+
+    @staticmethod
+    async def _insert_item(session, item: QueueItem, *, idempotent: bool = False) -> bool:
+        """One persistence path for queue creation; never update existing work."""
+        statement = """
+            INSERT INTO public.automation_queue_items (
+                item_id, queue_name, payload, tenant_id,
+                created_at, available_at, attempts, max_attempts,
+                last_error, status
+            ) VALUES (
+                :item_id, :queue_name, CAST(:payload AS jsonb),
+                CAST(NULLIF(:tenant_id, '') AS uuid),
+                :created_at, :available_at, :attempts, :max_attempts,
+                :last_error, 'pending'
+            )
+        """
+        if idempotent:
+            statement += " ON CONFLICT (item_id) DO NOTHING"
+        result = await session.execute(text(statement + " RETURNING item_id"), {
+            "item_id": item.id,
+            "queue_name": item.queue,
+            "payload": json.dumps(item.payload),
+            "tenant_id": item.tenant_id or "",
+            "created_at": item.created_at,
+            "available_at": item.available_at,
+            "attempts": item.attempts,
+            "max_attempts": item.max_attempts,
+            "last_error": item.last_error,
+        })
+        return result.scalar_one_or_none() is not None
+
+    @classmethod
+    async def persist_cron_occurrence(cls, session, item: QueueItem) -> str:
+        """Persist one immutable enqueue identity inside the locked cron transaction.
+
+        Existing matching work is a dispatch receipt, not proof of target
+        execution. A replay must never reset completed/dead-letter work.
+        """
+        if not session.in_transaction() or item.queue != "automation" or not item.tenant_id:
+            raise ValueError("Cron enqueue requires scoped transaction")
+        if item.id != f"cron-occurrence:{item.payload.get('occurrence_key')}":
+            raise ValueError("Invalid cron queue identity")
+        await cls._authorize_worker(session)
+        if not await cls._insert_item(session, item, idempotent=True):
+            existing = (await session.execute(text("""
+                SELECT item_id FROM public.automation_queue_items
+                WHERE item_id = :item_id AND queue_name = :queue_name
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND payload = CAST(:payload AS jsonb)
+                FOR UPDATE
+            """), {"item_id": item.id, "queue_name": item.queue,
+                   "tenant_id": item.tenant_id,
+                   "payload": json.dumps(item.payload)})).scalar_one_or_none()
+            if existing is None:
+                raise ValueError("Cron queue occurrence identity conflict")
+        await session.execute(text("SELECT set_config('app.automation_worker', '0', true)"))
+        return item.id
+
     async def enqueue(self, item: QueueItem) -> RepositoryResult[str]:
         try:
             async with async_transaction_scope() as session:
                 await self._authorize_worker(session)
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO public.automation_queue_items (
-                            item_id, queue_name, payload, tenant_id,
-                            created_at, available_at, attempts, max_attempts,
-                            last_error, status
-                        ) VALUES (
-                            :item_id, :queue_name, CAST(:payload AS jsonb),
-                            CAST(NULLIF(:tenant_id, '') AS uuid),
-                            :created_at, :available_at, :attempts, :max_attempts,
-                            :last_error, 'pending'
-                        )
-                        """
-                    ),
-                    {
-                        "item_id": item.id,
-                        "queue_name": item.queue,
-                        "payload": json.dumps(item.payload),
-                        "tenant_id": item.tenant_id or "",
-                        "created_at": item.created_at,
-                        "available_at": item.available_at,
-                        "attempts": item.attempts,
-                        "max_attempts": item.max_attempts,
-                        "last_error": item.last_error,
-                    },
-                )
+                if not await self._insert_item(session, item):
+                    raise RuntimeError("Queue insertion did not return a receipt")
             return RepositoryResult(success=True, data=item.id)
         except Exception as exc:
             return RepositoryResult(success=False, error=str(exc))
@@ -163,7 +215,7 @@ class PostgresQueueClient(QueueClient):
                           AND queue_name = :queue_name
                           AND status = 'processing'
                           AND claim_token = CAST(:claim_token AS uuid)
-                          AND claim_expires_at > now()
+                          AND claim_expires_at > clock_timestamp()
                         RETURNING item_id
                         """
                     ),
@@ -205,6 +257,7 @@ class PostgresQueueClient(QueueClient):
                           AND queue_name = :queue_name
                           AND status = 'processing'
                           AND claim_token = CAST(:claim_token AS uuid)
+                          AND claim_expires_at > clock_timestamp()
                         RETURNING item_id
                         """
                     ),
@@ -255,6 +308,7 @@ class PostgresQueueClient(QueueClient):
                           AND queue_name = :queue_name
                           AND status = 'processing'
                           AND claim_token = CAST(:claim_token AS uuid)
+                          AND claim_expires_at > clock_timestamp()
                         RETURNING item_id
                         """
                     ),

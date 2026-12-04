@@ -27,13 +27,16 @@ from ai_karen_engine.services.automation.definitions import (
 )
 from ai_karen_engine.services.automation.execution import (
     execute_automation_target,
+    legacy_queue_occurrence_key,
     resolve_scheduled_principal,
+    scheduled_occurrence_key,
+    ScheduledSourceClaim,
+    enqueue_claimed_cron_occurrence,
 )
 from ai_karen_engine.services.automation.queue_lease import (
     run_with_queue_claim_heartbeat,
 )
 from ai_karen_engine.services.database.repositories.queue_accessor import (
-    enqueue,
     get_queue_client,
 )
 from ai_karen_engine.services.database.repositories.queue_client import QueueItem
@@ -136,26 +139,42 @@ async def toggle_cron_job(
         raise HTTPException(status_code=404, detail="Cron job not found") from exc
 
 
-async def _dispatch_claimed_cron(job: Dict[str, Any]) -> Optional[str]:
+def _terminal_dispatch_status(result: Any, *, job_type: str, target_id: str) -> str:
+    target_type = "Job" if job_type in ("Job", "Sequence") else job_type
+    statuses = (
+        {"ReviewRequired", "Success", "Rejected", "Failed"} if target_type == "Task"
+        else {"Success", "Failed"} if target_type == "Job" else set()
+    )
+    if (
+        not isinstance(result, dict)
+        or result.get("target_type") != target_type
+        or result.get("target_id") != target_id
+        or not isinstance(result.get("status"), str)
+        or result["status"] not in statuses
+    ):
+        raise RuntimeError("Scheduled target lacks terminal execution evidence")
+    return result["status"]
+
+
+async def _dispatch_claimed_cron(job: Dict[str, Any]) -> str:
     """Execute or durably enqueue one claimed cron occurrence."""
     tenant_id = str(job["tenant_id"])
     created_by = str(job["created_by"])
     cron_id = str(job["id"])
     job_type = str(job["type"])
     target_id = str(job["targetId"])
+    due_at = job["next_run_at"]
+    occurrence_key = scheduled_occurrence_key(
+        tenant_id=tenant_id, owner_id=created_by, source_id=cron_id, due_at=due_at,
+    )
 
+    principal = await resolve_scheduled_principal(
+        user_id=created_by, tenant_id=tenant_id,
+    )
     if job["action"] == "enqueue":
-        item_id = await enqueue(
-            _AUTOMATION_QUEUE,
-            {
-                "cron_id": cron_id,
-                "target_id": target_id,
-                "job_type": job_type,
-                "tenant_id": tenant_id,
-                "created_by": created_by,
-                "trigger": "cron",
-            },
-            tenant_id=tenant_id,
+        item_id = await enqueue_claimed_cron_occurrence(
+            source_claim=ScheduledSourceClaim("cron", cron_id, str(job.get("claim_token") or "")),
+            user=principal, occurrence_key=occurrence_key,
         )
         if not item_id:
             raise RuntimeError("Durable queue enqueue failed")
@@ -169,17 +188,15 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> Optional[str]:
         )
         return item_id
 
-    principal = await resolve_scheduled_principal(
-        user_id=created_by,
-        tenant_id=tenant_id,
-    )
-    await execute_automation_target(
+    result = await execute_automation_target(
         job_type=job_type,
         target_id=target_id,
         user=principal,
         source_id=cron_id,
+        occurrence_key=occurrence_key,
+        source_claim=ScheduledSourceClaim("cron", cron_id, str(job.get("claim_token") or "")),
     )
-    return None
+    return _terminal_dispatch_status(result, job_type=job_type, target_id=target_id)
 
 
 async def _cron_executor_loop() -> None:
@@ -198,7 +215,7 @@ async def _cron_executor_loop() -> None:
             claim_token = str(job.get("claim_token") or "")
             error: Optional[str] = None
             try:
-                await run_with_cron_claim_heartbeat(
+                receipt = await run_with_cron_claim_heartbeat(
                     repository,
                     job,
                     _dispatch_claimed_cron(job),
@@ -218,8 +235,23 @@ async def _cron_executor_loop() -> None:
                     },
                 )
 
-            # Only a terminal dispatch attempt may advance the recurrence.
-            # Cancellation must never acknowledge or skip this occurrence.
+            if error is not None:
+                # Unknown or failed admission is not a terminal receipt.
+                # Preserve the occurrence for lease-expiry recovery.
+                continue
+            if job["action"] == "enqueue":
+                if not isinstance(receipt, str) or not receipt:
+                    continue
+            else:
+                if not isinstance(receipt, str) or receipt not in {
+                    "ReviewRequired", "Success", "Rejected", "Failed",
+                }:
+                    continue
+                if receipt in {"Failed", "Rejected"}:
+                    error = f"scheduled_target_{receipt.lower()}"
+
+            # Durable enqueue or terminal execution evidence permits advancing
+            # recurrence. Neither is independent proof of goal attainment.
             next_run_at = next_cron_run(
                 str(job["schedule"]),
                 now=datetime.now(timezone.utc),
@@ -247,25 +279,52 @@ async def _cron_executor_loop() -> None:
             await asyncio.sleep(_CRON_POLL_SECONDS)
 
 
-async def _execute_claimed_queue_item(item: QueueItem) -> str:
+async def _execute_claimed_queue_item(item: QueueItem) -> tuple[str, str]:
     """Execute one claimed queue item while preserving persisted identity."""
     payload = dict(item.payload or {})
     tenant_id = str(payload["tenant_id"])
     created_by = str(payload["created_by"])
-    if item.tenant_id and str(item.tenant_id) != tenant_id:
+    if not item.tenant_id or str(item.tenant_id) != tenant_id:
         raise RuntimeError("Queue tenant metadata mismatch")
+    source_id = str(payload.get("cron_id") or item.id)
+    if "due_at" in payload or "occurrence_key" in payload:
+        # Both fields are required; never degrade malformed current work to
+        # the legacy identity. Queue claim tokens rotate on redelivery.
+        try:
+            due_at = datetime.fromisoformat(payload["due_at"])
+            occurrence_key = scheduled_occurrence_key(
+                tenant_id=tenant_id, owner_id=created_by, source_id=source_id,
+                due_at=due_at,
+            )
+            if str(occurrence_key) != payload["occurrence_key"]:
+                raise ValueError("mismatched occurrence")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("Invalid persisted queue occurrence identity") from exc
+    else:
+        # Historical queue rows predate the due-instant contract. Only their
+        # own persisted item identity can be recovered, not a guessed due time.
+        occurrence_key = legacy_queue_occurrence_key(
+            tenant_id=tenant_id, owner_id=created_by, item_id=item.id,
+        )
 
     principal = await resolve_scheduled_principal(
         user_id=created_by,
         tenant_id=tenant_id,
     )
-    await execute_automation_target(
+    result = await execute_automation_target(
         job_type=str(payload["job_type"]),
         target_id=str(payload["target_id"]),
         user=principal,
-        source_id=str(payload.get("cron_id") or item.id),
+        source_id=source_id,
+        occurrence_key=occurrence_key,
+        source_claim=ScheduledSourceClaim("queue", item.id, str(item.claim_token or "")),
     )
-    return tenant_id
+    status = _terminal_dispatch_status(
+        result, job_type=str(payload["job_type"]), target_id=str(payload["target_id"]),
+    )
+    if status == "Failed":
+        raise RuntimeError("Scheduled target recorded terminal failure")
+    return tenant_id, status
 
 
 async def _queue_worker_loop() -> None:
@@ -292,7 +351,7 @@ async def _queue_worker_loop() -> None:
                 continue
 
             try:
-                tenant_id = await run_with_queue_claim_heartbeat(
+                tenant_id, target_status = await run_with_queue_claim_heartbeat(
                     client,
                     item,
                     _execute_claimed_queue_item(item),
@@ -305,11 +364,13 @@ async def _queue_worker_loop() -> None:
                 if not ack.success or not ack.data:
                     raise RuntimeError(ack.error or "Queue acknowledgement claim was lost")
                 logger.info(
-                    "automation.queue.completed",
+                    "automation.queue.delivery_acknowledged",
                     extra={
                         "queue_item_id": item.id,
                         "tenant_id": tenant_id,
                         "worker_id": worker_id,
+                        "target_status": target_status,
+                        "independently_verified": False,
                     },
                 )
             except asyncio.CancelledError:

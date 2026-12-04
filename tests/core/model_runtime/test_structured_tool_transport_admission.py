@@ -42,6 +42,11 @@ from ai_karen_engine.core.runtime.contracts import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_local_only_setting(monkeypatch):
+    monkeypatch.delenv("KAREN_LOCAL_ONLY_MODE", raising=False)
+
+
 def _endpoint(url: str = "http://127.0.0.1:11434/v1", *, runtime=RuntimeEngine.CUSTOM):
     return ProviderEndpoint(
         provider_id="governed-tool-endpoint",
@@ -274,6 +279,34 @@ async def test_external_admin_permission_and_both_quotas_are_required(monkeypatc
     transport.assert_awaited_once()
     assert grant.meter.model_calls == 1
     assert grant.meter.external_requests == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["true", "", "invalid"])
+async def test_strict_local_only_blocks_remote_tool_model_without_spending_quota(monkeypatch, value):
+    transport = _wire(monkeypatch)
+    _policy(monkeypatch, enabled=True, admin_required=True)
+    model, grant = _model(
+        url="https://external.vendor.example/v1",
+        principal_roles=["admin"],
+    )
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", value)
+    with pytest.raises(PermissionError, match="external_model_execution_denied"):
+        await _invoke(model)
+    transport.assert_not_awaited()
+    assert grant.meter.model_calls == 0
+    assert grant.meter.external_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_strict_local_only_preserves_governed_loopback_model(monkeypatch):
+    transport = _wire(monkeypatch)
+    model, grant = _model()
+    monkeypatch.setenv("KAREN_LOCAL_ONLY_MODE", "true")
+    await _invoke(model)
+    transport.assert_awaited_once()
+    assert grant.meter.model_calls == 1
+    assert grant.meter.external_requests == 0
 
 
 @pytest.mark.asyncio

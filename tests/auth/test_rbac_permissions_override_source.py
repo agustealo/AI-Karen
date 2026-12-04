@@ -62,3 +62,15 @@ def test_owner_explorer_permissions_are_narrow_and_configurable():
     assert not manager.has_permission(user, rbac.Permission.DATA_DELETE)
     assert not manager.has_permission(readonly, rbac.Permission.FILE_EXPLORER_ORGANIZE)
     assert not manager.has_permission(readonly, rbac.Permission.FILE_EXPLORER_DELETE_EMPTY)
+
+
+def test_task_definition_creation_role_is_not_scheduler_authority():
+    from ai_karen_engine.auth.models import UserData
+
+    manager = rbac.get_rbac_manager()
+    user = UserData(user_id="owner", tenant_id="tenant", roles=["user"])
+    readonly = UserData(user_id="reader", tenant_id="tenant", roles=["readonly"])
+    assert manager.has_permission(user, rbac.Permission.TASK_DEFINITION_CREATE_OWN)
+    assert not manager.has_permission(readonly, rbac.Permission.TASK_DEFINITION_CREATE_OWN)
+    assert not manager.has_permission(user, rbac.Permission.SCHEDULER_WRITE)
+    assert not manager.has_permission(user, rbac.Permission.SCHEDULER_EXECUTE)

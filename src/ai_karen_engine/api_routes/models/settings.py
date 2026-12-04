@@ -853,6 +853,7 @@ async def update_model_settings(
 
     # Validate the selected runtime against backend-owned endpoints before
     # persisting any part of this settings update.
+    effective_base_url = request.base_url
     if request.runtime_source is not None:
         if _normalize_provider_id(request.provider) != "ollama":
             raise HTTPException(status_code=400, detail="Runtime source is only supported for Ollama")
@@ -860,7 +861,11 @@ async def update_model_settings(
         option = next((item for item in options if item.source == request.runtime_source), None)
         if option is None or not option.available:
             raise HTTPException(status_code=409, detail="Selected Ollama runtime is unavailable")
-        if request.base_url and _discovery_url_key(request.base_url, ollama=True) != _discovery_url_key(option.base_url, ollama=True):
+        if effective_base_url is None:
+            # A source-only change must replace the previous endpoint as well.
+            # Resolve it from the same backend-owned, available option.
+            effective_base_url = option.base_url
+        if _discovery_url_key(effective_base_url, ollama=True) != _discovery_url_key(option.base_url, ollama=True):
             raise HTTPException(status_code=400, detail="Runtime source and endpoint do not match")
 
     # Connection edits identify their target provider but must not silently
@@ -887,12 +892,12 @@ async def update_model_settings(
             save=False,
         )
 
-    if request.base_url is not None:
+    if effective_base_url is not None:
         if request.provider:
             provider_id = _normalize_provider_id(request.provider)
             settings.set_setting(
                 f"model_providers.{provider_id}.base_url",
-                request.base_url,
+                effective_base_url,
                 save=False,
             )
             # Also update the ProviderConfigManager for persistence across reloads
@@ -900,7 +905,7 @@ async def update_model_settings(
                 provider_config = provider_manager.get_provider(provider_id)
                 if provider_config and provider_config.endpoint:
                     # Update the dataclass field
-                    provider_config.endpoint.base_url = request.base_url
+                    provider_config.endpoint.base_url = effective_base_url
                     provider_manager.update_provider(provider_id, {"endpoint": provider_config.endpoint})
             except Exception as e:
                 logger.warning(f"Failed to update provider config for {provider_id}: {e}")

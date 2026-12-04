@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict, List, Literal, Optional, Tuple
 
 from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.core.logging import get_logger
@@ -89,7 +89,9 @@ from ai_karen_engine.services.approvals import (
 if TYPE_CHECKING:
     from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
     from ai_karen_engine.core.model_runtime.provider_execution import StructuredTransportCompletion
-    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput, PremiseAssessmentProposal
+    from ai_karen_engine.services.response.response_contracts import (
+        PremiseAssessmentInput, PremiseAssessmentProposal, PremiseFormalizationProposal,
+    )
 
 logger = get_logger(__name__)
 
@@ -202,12 +204,106 @@ def _resolve_premise_judgment(
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
+class _CapturedFormalizationCandidate:
+    """Request-local observation of the actual gateway return, not wire proof.
+
+    Only the existing _run_simple capture site records this object. It is
+    never serialized, projected as a receipt, or a policy grant.
+    """
+
+    request: ChatExecutionRequest
+    context: ChatExecutionContext
+    decision: ExecutionDecision
+    plan: AuthorizedExecutionPlan
+    meter: ExecutionBudgetMeter
+    result: ExpressionResult
+    input_sha256: str
+    snapshot: tuple[Any, ...]
+    model_calls: int
+
+    @staticmethod
+    def candidate_snapshot(candidate: ExpressionResult) -> tuple[Any, ...] | None:
+        from ai_karen_engine.core.expression.gateway import MODEL_GENERATION_RESPONSE_SOURCES
+
+        if not (
+            type(candidate) is ExpressionResult
+            and type(candidate.task_id) is str
+            and type(candidate.text) is str and candidate.text.strip()
+            and type(candidate.provider) is str and bool(candidate.provider)
+            and type(candidate.model) is str and bool(candidate.model)
+            and type(candidate.response_source) is str
+            and candidate.response_source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+            and candidate.degraded is False
+            and type(candidate.metadata) is dict
+            and type(candidate.metadata.get("fallback_level")) is int
+            and candidate.metadata["fallback_level"] == 0
+            and (
+                candidate.metadata.get("output_truncated") is None
+                or candidate.metadata.get("output_truncated") is False
+            )
+        ):
+            return None
+        return (
+            candidate.task_id, candidate.text, candidate.provider, candidate.model,
+            candidate.response_source, candidate.degraded,
+            candidate.metadata["fallback_level"], candidate.metadata.get("output_truncated"),
+        )
+
+    def matches(self, request, decision, plan, meter, candidate, binding) -> bool:
+        if not (
+            request is self.request and request.context is self.context
+            and decision is self.decision and plan is self.plan and meter is self.meter
+            and candidate is self.result
+            and self.candidate_snapshot(candidate) == self.snapshot
+            and self.context.original_runtime_model_plan(meter) is plan
+            and self.context.is_runtime_model_plan_authorized(plan, meter)
+        ):
+            return False
+        latest = next(
+            (msg.get("content") for msg in reversed(request.messages)
+             if msg.get("role") == "user"), None,
+        )
+        try:
+            return (
+                binding.premises == (latest,)
+                and binding.candidate == candidate.text
+                and binding.input_sha256 == self.input_sha256
+            )
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            return False
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
 class _ConsumedAssessmentTransport:
     """Private reference to the exact successfully consumed execution."""
 
     admission: GovernedToolModelAdmission
     completion: StructuredTransportCompletion
     result: ExpressionResult
+
+
+@dataclass(slots=True)
+class _AssessmentDispatchObservation:
+    """Ephemeral gateway invocation marker, not provider execution proof."""
+
+    gateway_invoked: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _FormalizationObservation:
+    """Request-local evaluation result; no delivery or authorization authority.
+
+    Not dispatched means the assessment gateway was not invoked; unverified
+    means it was invoked without a verified completion. Neither proves that
+    provider inference occurred. Deadline exceptions still propagate.
+    Only an authenticated consumed completion can yield abstained or rejected.
+    """
+
+    status: Literal[
+        "proposed", "abstained", "rejected", "invalid_input", "not_dispatched", "unverified",
+    ]
+    proposal: PremiseFormalizationProposal | None = field(default=None, repr=False)
+    transport: _ConsumedAssessmentTransport | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -888,6 +984,24 @@ class ChatRuntime:
                     correlation_id=ctx.correlation_id,
                     degraded_mode=True, degradation_reason="search_retrieval_unsupported",
                     extra={"error_code": "SEARCH_RETRIEVAL_UNSUPPORTED"},
+                ),
+            )
+        if decision.intent in {"automation.task.save", "automation.task.propose"} and (
+            set(decision.required_capabilities) != {decision.intent}
+            or decision.requires_human_gate
+        ):
+            self._emitter.emit(
+                RuntimeEventType.REQUEST_FAILED, status="denied",
+                intent=decision.intent,
+                metadata={"error_code": "STANDALONE_TASK_SAVE_DENIED"},
+            )
+            return ChatExecutionResult(
+                answer="The task save was not authorized. No save was attempted.",
+                status=ChatExecutionStatus.ERROR,
+                metadata=ChatRuntimeMetadata(
+                    correlation_id=ctx.correlation_id, degraded_mode=True,
+                    degradation_reason="standalone_task_save_denied",
+                    extra={"error_code": "STANDALONE_TASK_SAVE_DENIED"},
                 ),
             )
         await self._record_user_behavior_observation(request, decision)
@@ -1740,6 +1854,27 @@ class ChatRuntime:
                 ),
                 sequence, request_id, response_id, conversation_id,
             )
+            return
+        if decision.intent in {"automation.task.save", "automation.task.propose"} and (
+            set(decision.required_capabilities) != {decision.intent}
+            or decision.requires_human_gate
+        ):
+            denial = {"status": "error", "error_code": "STANDALONE_TASK_SAVE_DENIED",
+                      "response_source": "unavailable", "degraded_mode": True}
+            self._emitter.emit(
+                RuntimeEventType.REQUEST_FAILED, status="denied",
+                intent=decision.intent, metadata={"error_code": denial["error_code"]},
+            )
+            for event_type, body in (
+                (ChatStreamEventType.ERROR, "The task save was not authorized. No save was attempted."),
+                (ChatStreamEventType.COMPLETE, ""),
+            ):
+                yield self._enrich_chunk(
+                    ChatStreamChunk(type=event_type, content=body,
+                                    correlation_id=ctx.correlation_id, metadata=denial),
+                    sequence, request_id, response_id, conversation_id,
+                )
+                sequence += 1
             return
         await self._record_user_behavior_observation(request, decision)
         plan = self._build_authorized_plan(request, decision)
@@ -3444,8 +3579,14 @@ class ChatRuntime:
         )
         from ai_karen_engine.core.cortex.routing_intents import (
             parse_attached_document_command, parse_owner_generated_text_request,
+            is_standalone_task_proposal_request,
         )
 
+        if (
+            getattr(request, "standalone_task_confirmation", None) is not None
+            or is_standalone_task_proposal_request(self._extract_user_message(request.messages))
+        ):
+            return False
         user_text = self._extract_user_message(request.messages)
         return (
             parse_owner_generated_text_request(user_text) is None
@@ -3820,6 +3961,8 @@ class ChatRuntime:
         they are reloaded from the tenant/user-owned canonical repository.
         """
         request.research_continuation_question = None
+        request.standalone_task_confirmation = None
+        canonical_history_verified = False
         # Scrub before any early exit, including an unavailable persona.
         self._discard_untrusted_clarification_metadata(request)
         if not request.messages:
@@ -3878,6 +4021,23 @@ class ChatRuntime:
                 ]
                 if prior:
                     request.messages = [*prior, current]
+                    # Only the standalone mutation confirmation requires
+                    # an exact completed-run attestation. Owned rows alone
+                    # can include imported/caller-authored assistant messages.
+                    pending = (prior[-1].get("metadata") or {}).get("pending_clarification")
+                    if (
+                        len(prior) >= 2 and isinstance(pending, dict)
+                        and pending.get("slot") == "standalone_task.confirm"
+                    ):
+                        from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
+                            verify_owned_standalone_proposal_turn,
+                        )
+
+                        canonical_history_verified = await verify_owned_standalone_proposal_turn(
+                            request.context, gateway=gateway,
+                            user_turn=prior[-2], assistant_turn=prior[-1],
+                            persona_scope_id=persona_scope_id,
+                        )
                     request.metadata["conversation_history_source"] = "canonical_repository"
                     request.metadata["conversation_history_materialized"] = True
                     request.metadata["conversation_history_status"] = "materialized"
@@ -3911,7 +4071,9 @@ class ChatRuntime:
             request.metadata["history_message_count"] = 0
         if request.research_continuation_question is not None:
             return
-        if not self._resolve_typed_pending_clarification(request):
+        if not self._resolve_typed_pending_clarification(
+            request, canonical_history_verified=canonical_history_verified,
+        ):
             self._resolve_pending_weather_followup(request)
 
     @staticmethod
@@ -3929,6 +4091,8 @@ class ChatRuntime:
             "clarification_inputs",
             "clarification_from_task_purpose",
             "clarification_confirmed_proposal_id",
+            "standalone_task_confirmation",
+            "clarification_standalone_binding",
             "weather_followup_location",
             "weather_followup_resolved",
         ):
@@ -4047,6 +4211,47 @@ class ChatRuntime:
         payload = getattr(result, "payload", None)
         if not isinstance(payload, dict):
             return None
+
+        # Standalone save proposals have a separate slot and never inherit
+        # recurring schedule authority. No current result producer emits this
+        # source until the governed proposal admission path is implemented.
+        if getattr(result, "source", None) == "standalone_task_proposal":
+            from datetime import datetime, timezone
+            from ai_karen_engine.core.runtime.automation_receipt_contract import (
+                validate_standalone_task_proposal_binding,
+            )
+
+            if (
+                getattr(result, "handled", None) is not True
+                or getattr(result, "success", None) is not True
+                or payload.get("status") != "awaiting_confirmation"
+                or payload.get("missing_requirement") != "standalone_task.confirm"
+                or not request.messages
+                or request.messages[-1].get("role") != "user"
+            ):
+                return None
+            original = request.messages[-1].get("content")
+            try:
+                principal = request.context.require_authenticated_user()
+                conversation = request.context.require_conversation_id()
+            except (PermissionError, ValueError):
+                return None
+            binding = validate_standalone_task_proposal_binding(
+                payload.get("proposal_binding"),
+                owner_user_id=str(principal.user_id),
+                owner_tenant_id=str(principal.tenant_id),
+                owner_conversation_id=conversation,
+                original_request=original,
+                now=datetime.now(timezone.utc),
+            )
+            if binding is None:
+                return None
+            return {
+                "status": "awaiting_user",
+                "slot": "standalone_task.confirm",
+                "original_request": original.strip(),
+                "proposal_binding": binding,
+            }
 
         # Governed recurring-task proposal staged after objective capture.
         # Bound by SHA-256 digest to actor, tenant, conversation and expiry;
@@ -4247,7 +4452,9 @@ class ChatRuntime:
         return pending
 
     @staticmethod
-    def _resolve_typed_pending_clarification(request: ChatExecutionRequest) -> bool:
+    def _resolve_typed_pending_clarification(
+        request: ChatExecutionRequest, *, canonical_history_verified: bool = False,
+    ) -> bool:
         """Resume any explicitly registered pending slot, never guess one.
 
         The assistant turn's metadata is part of the scoped canonical transcript.
@@ -4290,6 +4497,47 @@ class ChatRuntime:
             for item in messages[:-2]
         ):
             return False
+        if slot == "standalone_task.confirm":
+            from datetime import datetime, timezone
+            from ai_karen_engine.core.runtime.automation_receipt_contract import (
+                is_standalone_task_affirmation, validate_standalone_task_proposal_binding,
+            )
+
+            # The local completed-run attestation witness is supplied by
+            # ChatRuntime, never by metadata. Only the immediately preceding
+            # attested original user/assistant pair may establish evidence.
+            if (
+                canonical_history_verified is not True
+                or set(pending) != {
+                    "status", "slot", "original_request", "proposal_binding",
+                }
+                or request.attachment_references
+                or messages[-3].get("role") != "user"
+                or not isinstance(messages[-3].get("content"), str)
+                or messages[-3]["content"].strip() != original
+            ):
+                return False
+            if not is_standalone_task_affirmation(answer):
+                return False
+            try:
+                principal = request.context.require_authenticated_user()
+                conversation = request.context.require_conversation_id()
+            except (PermissionError, ValueError):
+                return False
+            binding = validate_standalone_task_proposal_binding(
+                pending.get("proposal_binding"),
+                owner_user_id=str(principal.user_id),
+                owner_tenant_id=str(principal.tenant_id),
+                owner_conversation_id=conversation,
+                original_request=messages[-3]["content"],
+                now=datetime.now(timezone.utc),
+            )
+            if binding is None:
+                return False
+            # This is evidence for later CORTEX/RuntimePolicy admission only.
+            # Do not manufacture an effective recurring command or grant.
+            request.standalone_task_confirmation = binding
+            return True
         if slot == "action_proposal.automation.create":
             from datetime import datetime, timezone
             from ai_karen_engine.core.cortex.routing_intents import (
@@ -4851,14 +5099,17 @@ class ChatRuntime:
             allowed_tools=allowed_tools,
             allowed_plugins=allowed_plugins,
             allowed_agents=allowed_agents,
-            resource_scope={
+            resource_scope=(
+                {"standalone_task_proposal_digest": policy_constraints["standalone_task_proposal_digest"]}
+                if policy_constraints.get("standalone_task_proposal_digest") is not None else {
                 "attachment_references": [
                     dict(item) for item in
                     (policy_constraints.get("attachment_references") or [])
                 ],
                 **({"document_operation_digest": policy_constraints["document_operation_digest"]}
                    if policy_constraints.get("document_operation_digest") is not None else {}),
-            } if policy_constraints.get("attachment_references") else {},
+            } if policy_constraints.get("attachment_references") else {}
+            ),
             budget=budget,
             memory_scope=decision.memory_scope,
             reasoning_modes=list(decision.reasoning_modes),
@@ -6275,9 +6526,74 @@ class ChatRuntime:
             ))
         return proposal
 
+    async def _propose_premise_formalization(
+        self, request, decision, plan, meter, candidate, binding,
+    ):
+        """Compatibility projection: never return an abstention as a proposal."""
+        observation = await self._observe_premise_formalization(
+            request, decision, plan, meter, candidate, binding,
+        )
+        if observation.status != "proposed":
+            return None
+        return observation.proposal, observation.transport
+
+    async def _observe_premise_formalization(
+        self, request, decision, plan, meter, candidate, binding,
+    ) -> _FormalizationObservation:
+        """Internal conditional observation; never a delivery judgment.
+
+        No automatic caller is registered. A future caller must select this
+        purpose within the original policy-issued execution budget. Do not
+        publish proposal text, source hashes or transport as a truth receipt.
+        """
+        from ai_karen_engine.services.response.response_contracts import (
+            PremiseAssessmentInput, PremiseFormalizationInput,
+        )
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        if type(binding) is not PremiseAssessmentInput or not binding.supports_formalization():
+            return _FormalizationObservation("invalid_input")
+        consumed: list[_ConsumedAssessmentTransport] = []
+        dispatch = _AssessmentDispatchObservation()
+        calls_before = meter.model_calls
+        result = await self._execute_bound_assessment(
+            request, decision, plan, meter, candidate,
+            binding=PremiseFormalizationInput(binding), consumed_evidence=consumed,
+            dispatch_observation=dispatch,
+        )
+        if not dispatch.gateway_invoked:
+            return _FormalizationObservation("not_dispatched")
+        if result is None or len(consumed) != 1:
+            return _FormalizationObservation("unverified")
+        transport = consumed[0]
+        if not (
+            await meter.check_duration()
+            and request.context.original_runtime_model_plan(meter) is plan
+            and self._composition.runtime_policy.verifies_chat_model_policy(
+                context=request.context, plan=plan,
+            )
+            and transport.result is result
+            and transport.admission.plan is plan
+            and transport.admission.meter is meter
+            and transport.admission.authenticated_context is request.context
+            and transport.admission.verifies_consumed_structured_completion(
+                transport.completion, result,
+            )
+            and 0 < calls_before < meter.model_calls <= decision.max_model_calls
+        ):
+            return _FormalizationObservation("unverified")
+        inspection = ResponseValidator.inspect_premise_formalization(result.text, binding)
+        proposal = inspection.proposal
+        if proposal is not None and proposal.input_sha256 != binding.input_sha256:
+            return _FormalizationObservation("unverified")
+        # Preserve the consumed transport only within this internal evaluation
+        # result. An explicit abstention is not a successful deduction.
+        return _FormalizationObservation(inspection.status, proposal, transport)
+
     async def _execute_bound_assessment(
         self, request, decision, plan, meter, candidate, *, binding,
         consumed_evidence: Optional[list[_ConsumedAssessmentTransport]] = None,
+        dispatch_observation: Optional[_AssessmentDispatchObservation] = None,
     ):
         """Canonical assessment execution; admit only known typed contracts.
 
@@ -6289,11 +6605,12 @@ class ChatRuntime:
         from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
         from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
         from ai_karen_engine.services.response.response_contracts import (
-            PremiseAssessmentInput, ResearchAssessmentInput,
+            PremiseAssessmentInput, PremiseFormalizationInput, ResearchAssessmentInput,
         )
         from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
 
         context = request.context
+        captured_candidate = None
         if type(binding) is ResearchAssessmentInput:
             if not (
                 binding.units
@@ -6306,7 +6623,32 @@ class ChatRuntime:
                 return None
             mode = "research_assessment"
             messages = ResponsePromptBuilder.build_research_assessment_messages(binding)
-        elif type(binding) is PremiseAssessmentInput:
+        elif type(binding) in (PremiseAssessmentInput, PremiseFormalizationInput):
+            formalizing = type(binding) is PremiseFormalizationInput
+            assessment = binding.assessment if formalizing else binding
+            if formalizing and not (
+                type(assessment) is PremiseAssessmentInput
+                and assessment.supports_formalization()
+                and isinstance(context, ChatExecutionContext)
+                and isinstance(plan, AuthorizedExecutionPlan)
+                and isinstance(meter, ExecutionBudgetMeter)
+                and isinstance(decision, ExecutionDecision)
+                and type(candidate) is ExpressionResult
+                and candidate.task_id == f"expr_{context.correlation_id}"
+                and type(candidate.text) is str and candidate.text.strip()
+                and type(candidate.provider) is str and bool(candidate.provider)
+                and type(candidate.model) is str and bool(candidate.model)
+                and type(candidate.response_source) is str
+                and candidate.response_source in MODEL_GENERATION_RESPONSE_SOURCES - {"fallback_provider_runtime"}
+                and candidate.degraded is False
+                and type(candidate.metadata) is dict
+                and type(candidate.metadata.get("fallback_level")) is int
+                and candidate.metadata["fallback_level"] == 0
+                and candidate.metadata.get("output_truncated") is not True
+                and type(decision.max_model_calls) is int
+                and 0 < meter.model_calls < decision.max_model_calls
+            ):
+                return None
             # The complete latest user turn is a conditional premise, not
             # independent evidence. Never admit caller-invented premises.
             latest = next(
@@ -6316,8 +6658,8 @@ class ChatRuntime:
             )
             if not (
                 type(latest) is str
-                and binding.premises == (latest,)
-                and binding.candidate == candidate.text
+                and assessment.premises == (latest,)
+                and assessment.candidate == candidate.text
                 and decision.topology is ExecutionTopology.REASONING
                 and plan.topology is ExecutionTopology.REASONING
                 and not decision.graph_required
@@ -6333,8 +6675,12 @@ class ChatRuntime:
             ):
                 logger.warning("assessment_rejected:premise_scope", extra={"stage": "premise_scope", "assessment_kind": "premise"})
                 return None
-            mode = "premise_assessment"
-            messages = ResponsePromptBuilder.build_premise_assessment_messages(binding)
+            if formalizing:
+                mode = "premise_formalization"
+                messages = ResponsePromptBuilder.build_premise_formalization_messages(assessment)
+            else:
+                mode = "premise_assessment"
+                messages = ResponsePromptBuilder.build_premise_assessment_messages(assessment)
         else:
             return None
         # Preserve short-circuit authorization semantics and emit only fixed
@@ -6364,8 +6710,24 @@ class ChatRuntime:
                 extra={"stage": "policy_scope", "assessment_kind": mode, "predicate": policy_rejection},
             )
             return None
+        if mode == "premise_formalization":
+            captured_candidate = vars(context).get("_formalization_candidate_capture")
+            if not (
+                type(captured_candidate) is _CapturedFormalizationCandidate
+                and captured_candidate.model_calls == meter.model_calls
+                and captured_candidate.matches(request, decision, plan, meter, candidate, assessment)
+            ):
+                return None
+            # Burn the request-local opportunity before the first await.
+            # Keep the key present so a subsequent generation cannot renew it.
+            vars(context)["_formalization_candidate_capture"] = None
         if not await meter.consume_reasoning_step():
             logger.warning("assessment_rejected:reasoning_budget", extra={"stage": "reasoning_budget", "assessment_kind": mode})
+            return None
+        if captured_candidate is not None and not (
+            captured_candidate.model_calls == meter.model_calls
+            and captured_candidate.matches(request, decision, plan, meter, candidate, assessment)
+        ):
             return None
         admission = GovernedToolModelAdmission(
             plan=plan, meter=meter, user_id=context.user_id,
@@ -6394,6 +6756,8 @@ class ChatRuntime:
         # The governed endpoint charges the actual transport. Never reserve a
         # second initial call here or create a fresh execution meter.
         calls_before = meter.model_calls
+        if dispatch_observation is not None:
+            dispatch_observation.gateway_invoked = True
         result = await self._composition.expression_gateway.generate(task)
         if not (
             await meter.check_duration()
@@ -6417,6 +6781,10 @@ class ChatRuntime:
                 "assessment_rejected:transport_completion",
                 extra={"stage": "transport_completion", "assessment_kind": mode},
             )
+            return None
+        if captured_candidate is not None and not captured_candidate.matches(
+            request, decision, plan, meter, candidate, assessment,
+        ):
             return None
         if consumed_evidence is not None:
             consumed_evidence.append(_ConsumedAssessmentTransport(
@@ -6748,6 +7116,7 @@ class ChatRuntime:
         token_sink: Optional[Callable[[str], Awaitable[None]]] = None,
         reasoning_preflight: Optional[Dict[str, Any]] = None,
         candidate_sink: Optional[Callable[[ExpressionResult], None]] = None,
+        capture_formalization_candidate: bool = False,
     ) -> Tuple[str, Dict[str, Any]]:
         """Simple conversational path: CORTEX -> ExpressionGateway."""
         if decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY:
@@ -6845,9 +7214,37 @@ class ChatRuntime:
 
         from ai_karen_engine.core.expression.errors import PrivateEvidenceAuthorizationError
 
+        # Reuse the existing verification candidate capture, scoped to the
+        # original issuer-bound request. No capture on unrelated chat paths.
+        capture_source = None
+        original_candidate_snapshot = None
+        if (
+            capture_formalization_candidate is True
+            and candidate_sink is not None and reasoning_preflight is not None
+            and token_sink is None
+            and isinstance(ctx, ChatExecutionContext)
+            and isinstance(plan, AuthorizedExecutionPlan)
+            and isinstance(meter, ExecutionBudgetMeter)
+            and isinstance(decision, ExecutionDecision)
+            and self._requires_candidate_assessment(decision)
+            and not decision.requires_human_gate
+            and not plan.approval_requirements
+            and getattr(decision.risk_level, "value", decision.risk_level) in {"low", "medium"}
+            and ctx.original_runtime_model_plan(meter) is plan
+            and ctx.is_runtime_model_plan_authorized(plan, meter)
+            and "_formalization_candidate_capture" not in vars(ctx)
+        ):
+            vars(ctx)["_formalization_candidate_capture"] = None
+            capture_source = next(
+                (msg.get("content") for msg in reversed(request.messages)
+                 if msg.get("role") == "user"), None,
+            )
+
         try:
             await task.require_private_evidence_authorization()
             result = await gateway.generate(task)
+            if type(capture_source) is str and capture_source.strip():
+                original_candidate_snapshot = _CapturedFormalizationCandidate.candidate_snapshot(result)
             await task.require_private_evidence_authorization()
         except PrivateEvidenceAuthorizationError:
             raise AttachmentAdmissionDenied("attachment_session_denied") from None
@@ -6943,6 +7340,36 @@ class ChatRuntime:
             normalized["artifacts"] = [receipt]
             normalized["structured_content"] = {"presentation": presentation}
         if candidate_sink is not None:
+            if (
+                type(capture_source) is str and capture_source.strip()
+                and request.context is ctx
+                and ctx.original_runtime_model_plan(meter) is plan
+                and ctx.is_runtime_model_plan_authorized(plan, meter)
+                and type(result) is ExpressionResult
+                and result.task_id == task.task_id
+            ):
+                from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+                snapshot = _CapturedFormalizationCandidate.candidate_snapshot(result)
+                latest = next(
+                    (msg.get("content") for msg in reversed(request.messages)
+                     if msg.get("role") == "user"), None,
+                )
+                if (
+                    snapshot is not None and snapshot == original_candidate_snapshot
+                    and capture_source == latest
+                ):
+                    try:
+                        binding = PremiseAssessmentInput(result.text, (capture_source,))
+                        if binding.supports_formalization():
+                            vars(ctx)["_formalization_candidate_capture"] = _CapturedFormalizationCandidate(
+                                request, ctx, decision, plan, meter, result,
+                                binding.input_sha256, snapshot, meter.model_calls,
+                            )
+                    except (ValueError, TypeError, UnicodeError, RecursionError):
+                        # Candidate capture is optional and does not alter the
+                        # existing premise assessment or ordinary delivery.
+                        pass
             candidate_sink(result)
         return result.text, normalized
 

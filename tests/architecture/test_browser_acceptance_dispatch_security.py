@@ -225,8 +225,8 @@ def test_copilotkit_main_only_browser_dispatch_is_exact_revision_attested() -> N
     # Release SHA verification is centralized instead of duplicated at each
     # invocation; every release scenario still invokes the same exact check.
     assert 'async function requireReviewedRevision(page: Page, target: URL)' in consumer_source
-    assert 'if (!releaseMode && !localSpecialistMode && !generatedDocumentAcceptance && !taskContinuityAcceptance) return;' in consumer_source
-    assert 'if (localSpecialistMode || generatedDocumentAcceptance || taskContinuityAcceptance) {' in consumer_source
+    assert 'if (!releaseMode && !localSpecialistMode && !generatedDocumentAcceptance && !taskContinuityAcceptance && !standaloneTaskAcceptance) return;' in consumer_source
+    assert 'if (localSpecialistMode || generatedDocumentAcceptance || taskContinuityAcceptance || standaloneTaskAcceptance) {' in consumer_source
     assert 'process.env.KAREN_GENERATED_DOCUMENT_APPROVED !== "true"' in consumer_source
     assert 'process.env.VERCEL_AUTOMATION_BYPASS_SECRET !== undefined' in consumer_source
     assert 'approvedUrl !== "http://127.0.0.1:8010"' in consumer_source
@@ -241,7 +241,12 @@ def test_copilotkit_main_only_browser_dispatch_is_exact_revision_attested() -> N
     document = consumer_source.split('test("KIQ-03G6 local generated document download and revocation"', 1)[1].split(
         'test("boots, restores and loads assets without an inspector chunk failure"', 1
     )[0]
-    assert consumer_source.count("await requireReviewedRevision(page, target)") == 9
+    assert consumer_source.count("await requireReviewedRevision(page, target)") == 11
+    standalone = consumer_source.split('test("KCON-490C3 local standalone task save survives reload without execution"', 1)[1].split("// KCON-490: real signed-in consumer first turn", 1)[0]
+    assert standalone.count("await requireReviewedRevision(page, target)") == 2
+    assert standalone.count("await requireLiveCanonicalBackend(page, target)") == 2
+    assert standalone.index("await requireReviewedRevision(page, target)") < standalone.index("await requireLiveCanonicalBackend(page, target)") < standalone.index("await signInApprovedKaren(")
+    assert standalone.index("await verifyDefinition();", standalone.index("const restored =")) < standalone.rindex("await requireReviewedRevision(page, target)") < standalone.rindex("await requireLiveCanonicalBackend(page, target)")
     # Delegated-task mode adds a postflight after verifying identical replay.
     task = consumer_source.split("if (!taskContinuationProof)", 1)[1].split("if (approvedSpecialist)", 1)[0]
     assert task.count("await requireReviewedRevision(page, target)") == 1

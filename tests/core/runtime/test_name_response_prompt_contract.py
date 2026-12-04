@@ -39,3 +39,39 @@ def test_task_continuation_and_delegated_agency_are_canonical():
         "this instruction does not authorize a tool",
     ):
         assert requirement in prompt
+
+
+def test_fixed_conversation_instruction_stays_within_reviewed_character_budget():
+    # This is a static footprint guard, not a tokenizer or latency guarantee.
+    # Preserve the behavioral assertions above when changing the contract.
+    assert len(_EVIDENCE_FIRST_INSTRUCTION) <= 4000
+
+
+def test_compact_contract_retains_evidence_and_authority_boundaries():
+    prompt = _EVIDENCE_FIRST_INSTRUCTION.lower()
+    for requirement in (
+        "authorized prior-conversation evidence before questions or tools",
+        "verified live readiness and user-authorized actions",
+        "runtime catalog, health and policy evidence",
+        "unverified, not absent",
+        "acknowledgment is not a write",
+        "confirmed write receipt",
+        "not verified memories or permission to save",
+        "this instruction does not authorize a tool, memory write, or disclosure",
+    ):
+        assert requirement in prompt
+
+
+def test_compact_contract_retains_translation_and_complaint_obligations():
+    prompt = _EVIDENCE_FIRST_INSTRUCTION.lower()
+    for requirement in (
+        "jamaican patwa, haitian creole, nigerian pidgin, aave, scots",
+        "immediately preceding assistant message",
+        "without blaming the user or inventing fake word meanings",
+        "accept their authority immediately without question",
+        "never lecture, correct, or advise a speaker on how to speak their own language",
+        "not unsafe and not a request for a language lesson",
+        "apologize sincerely",
+        "never refuse to assist or lecture on tone; de-escalate respectfully",
+    ):
+        assert requirement in prompt
