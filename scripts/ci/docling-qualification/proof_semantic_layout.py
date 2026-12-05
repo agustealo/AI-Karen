@@ -1,0 +1,174 @@
+"""Prespecified semantic-layout measurement, not a production qualification."""
+from __future__ import annotations
+
+import hashlib
+from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pypdfium2
+from docling.datamodel.base_models import ConversionStatus
+from proof_native_pdf import pdf, stream, require
+
+# Ground truth is authored independently of model output. Each text role is
+# intentionally unambiguous in the fixture; no relabeling of predictions.
+PAGES = (
+    (
+        ("Laboratory inventory report", "title", 26, 740),
+        ("Materials and supplies", "section_header", 17, 690),
+        ("Inventory was counted on Monday.", "text", 12, 650),
+        ("All quantities are recorded below.", "text", 12, 625),
+    ),
+    (
+        ("Quality control results", "section_header", 17, 740),
+        ("The samples were tested separately.", "text", 12, 700),
+        ("Results are retained for review.", "text", 12, 675),
+    ),
+    (
+        ("Final observations", "section_header", 17, 740),
+        ("No additional samples were received.", "text", 12, 700),
+        ("The inspection is complete.", "text", 12, 675),
+    ),
+)
+CELLS = (("Material", "Count"), ("Copper", "17"), ("Steel", "29"))
+# Header annotations apply to the first row only; no inferred row headers.
+EXPECTED_HEADER = {(0, 0), (0, 1)}
+
+
+def fixture() -> bytes:
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>",
+               b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>"]
+    for i in range(3):
+        objects.append(
+            (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+             f"/Resources << /Font << /F1 6 0 R /F2 7 0 R >> >> "
+             f"/Contents {8+i} 0 R >>").encode()
+        )
+    objects.extend((b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                    b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>"))
+    for page, rows in enumerate(PAGES, 1):
+        commands = []
+        for text, role, size, y in rows:
+            font = "F1" if role == "text" else "F2"
+            commands.append(f"BT /{font} {size} Tf 60 {y} Td ({text}) Tj ET")
+        if page == 2:
+            for y in (600, 565, 530, 495):
+                commands.append(f"60 {y} m 400 {y} l S")
+            for x in (60, 250, 400):
+                commands.append(f"{x} 495 m {x} 600 l S")
+            for row, values in enumerate(CELLS):
+                for x, value in zip((73, 263), values, strict=True):
+                    font = "F2" if row == 0 else "F1"
+                    commands.append(f"BT /{font} 13 Tf {x} {578-35*row} Td ({value}) Tj ET")
+        objects.append(stream("\n".join(commands).encode()))
+    return pdf(objects)
+
+
+def source_oracle(raw: bytes) -> None:
+    document = pypdfium2.PdfDocument(raw)
+    try:
+        require(len(document) == len(PAGES), "layout fixture page count")
+        for i, rows in enumerate(PAGES):
+            expected = [row[0] for row in rows]
+            if i == 1:
+                expected.extend(value for row in CELLS for value in row)
+            page = document[i]
+            try:
+                text_page = page.get_textpage()
+                try:
+                    require(text_page.get_text_bounded().split() == " ".join(expected).split(),
+                            "layout source oracle mismatch")
+                finally:
+                    text_page.close()
+            finally:
+                page.close()
+    finally:
+        document.close()
+
+
+def score_text(expected, observed):
+    """Exact page/text matching; missing or ambiguous matches never score correct."""
+    matches = []
+    for page, text, role in expected:
+        candidates = [row for row in observed if row["page"] == page and row["text"] == text]
+        actual = candidates[0]["role"] if len(candidates) == 1 else None
+        matches.append({"page": page, "text": text, "expected": role,
+                        "actual": actual, "matches": len(candidates), "correct": actual == role})
+    expected_keys = Counter((page, text) for page, text, _ in expected)
+    actual_keys = Counter((row["page"], row["text"]) for row in observed)
+    return {"expected": len(expected), "correct": sum(row["correct"] for row in matches),
+            "missing": sum((expected_keys - actual_keys).values()),
+            "unexpected": sum((actual_keys - expected_keys).values()),
+            "exact_order": list(expected_keys.elements()) ==
+                           [(row["page"], row["text"]) for row in observed],
+            "matches": matches}
+
+
+def score_headers(actual):
+    return {"expected": len(EXPECTED_HEADER), "true_positive": len(EXPECTED_HEADER & actual),
+            "false_positive": len(actual - EXPECTED_HEADER),
+            "false_negative": len(EXPECTED_HEADER - actual)}
+
+
+def measure_layout(converter, record) -> dict:
+    raw = fixture()
+    source_oracle(raw)
+    expected = [(page, row[0], row[1]) for page, rows in enumerate(PAGES, 1) for row in rows]
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "semantic-layout.pdf"
+        path.write_bytes(raw)
+        result = converter.convert(path, max_num_pages=3, max_file_size=len(raw))
+        doc = result.document
+        observed = []
+        # Use actual document-tree reading order, including picture children.
+        for item, _ in doc.iterate_items(traverse_pictures=True):
+            if hasattr(item, "text") and item.text.strip():
+                pages = {loc.page_no for loc in item.prov}
+                observed.append({"page": next(iter(pages)) if len(pages) == 1 else None,
+                                 "text": item.text.strip(), "role": item.label.value,
+                                 "ref": item.self_ref})
+        text = score_text(expected, observed)
+        expected_cells = {(r, c): value for r, row in enumerate(CELLS)
+                          for c, value in enumerate(row)}
+        cells = {}
+        headers = set()
+        duplicates = 0
+        exact_spans = True
+        table_page_correct = False
+        if len(doc.tables) == 1:
+            table = doc.tables[0]
+            table_page_correct = bool(table.prov) and {p.page_no for p in table.prov} == {2}
+            for cell in table.data.table_cells:
+                key = (cell.start_row_offset_idx, cell.start_col_offset_idx)
+                duplicates += int(key in cells)
+                cells[key] = cell.text.strip()
+                exact_spans &= (cell.end_row_offset_idx == key[0]+1 and
+                                cell.end_col_offset_idx == key[1]+1)
+                if cell.column_header:
+                    headers.add(key)
+        table_ok = (len(doc.tables) == 1 and table_page_correct and not duplicates
+                    and exact_spans and cells == expected_cells)
+        header = score_headers(headers)
+        complete = result.status == ConversionStatus.SUCCESS and set(doc.pages) == {1, 2, 3}
+        exact = (complete and text["correct"] == text["expected"] and not text["missing"]
+                 and not text["unexpected"] and text["exact_order"] and table_ok
+                 and not header["false_positive"] and not header["false_negative"])
+        receipt = {"scope": "authored_three_page_semantic_layout_measurement",
+                   "fixture_sha256": hashlib.sha256(raw).hexdigest(),
+                   "conversion_complete": complete, "text_roles": text,
+                   "table_structure_exact": table_ok, "column_headers": header,
+                   "table_count": len(doc.tables), "table_page_correct": table_page_correct,
+                   "observed_cells": [{"row": r, "col": c, "text": v}
+                                      for (r, c), v in sorted(cells.items())],
+                   "row_header_flags": sum(cell.row_header for table in doc.tables
+                                           for cell in table.data.table_cells),
+                   "fixture_semantics_exact": exact,
+                   "layout_classification_qualified": False,
+                   "status": "measured" if complete else "conversion_failed"}
+        record("semantic_layout_measurement", receipt=receipt, observed=observed)
+        require(complete, "semantic benchmark conversion incomplete")
+        require(path.read_bytes() == raw, "semantic layout source mutated")
+        # A measured failure in semantic quality is evidence, not a pass.
+        # The existing content/structure gates remain mandatory. This new
+        # benchmark is observational until a comparative candidate is chosen.
+        return receipt
