@@ -223,3 +223,8 @@ KMODEL-PERF-01D: Chat System Burn job 145589796057 failed 1/52 in the name/outpu
 ### KMODEL-PERF-02C: behavioral baseline recovery
 
 Compression revision 37f123c7 failed volunteered-fact acknowledgment (job 145594798343), after repairing the earlier conversation-turn regression. Native representative input was 625 tokens, 26.071s prompt evaluation, 29.528s wall; mandatory authenticated chat HTTP 503. Restore exact assembler and footprint-test blobs from 910ebf185209 (14/15 workflow families, Chat System Burn passed). This reverses the experimental compression and reinstates its original 3650-character guard, not a new performance acceptance threshold. Preserve all other changes and prior observations. No latency improvement claimed. Fresh exact-head qualification mandatory.
+
+
+### KMODEL-PERF-02D: isolated resource attribution
+
+Restored baseline 1ab137b passed Chat System Burn and 14/15 workflows. Mandatory Ollama job 145600304969 failed ordinary chat HTTP 503; native representative 3716 chars timed out without content, tiny resident 3.010s. Extend existing before/after trial snapshots with bounded daemon leaf cgroup-v2 quota/counters, daemon affinity count and native residency/context inventory projection. Missing observations explicitly unavailable. These are boundary samples, not worker affinity, effective ancestor quota, per-request resource attribution or proof of contention. No inference deadlines, model or production config changed. New regression checks require execution.

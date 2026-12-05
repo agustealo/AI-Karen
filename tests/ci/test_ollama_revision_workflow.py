@@ -282,6 +282,39 @@ exit "$SMOKE_STATUS"
         self.assertEqual(result.returncode, 1)
         self.assertIn("isolated scheduling diagnostic not authorized", result.stderr)
 
+    def test_native_resource_snapshot_cgroup_projection(self):
+        from unittest.mock import patch
+
+        source = (ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh").read_text()
+        body = source.split("snapshot_host() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n}", 1)[0]
+        import ast
+        tree = ast.parse(body)
+        selected = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name in {"read_small", "observe_resources"}]
+        self.assertEqual(len(selected), 2)
+        namespace = {"Path": Path, "os": os}
+        exec(compile(ast.Module(body=selected, type_ignores=[]), "<resource snapshot>", "exec"), namespace)
+        observe = namespace["observe_resources"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / "proc" / "123"
+            proc.mkdir(parents=True)
+            group = root / "cgroup" / "trial"
+            group.mkdir(parents=True)
+            (proc / "cgroup").write_text("0::/trial\n")
+            (group / "cpu.max").write_text("200000 100000\n")
+            (group / "cpu.stat").write_text("usage_usec 123\nnr_throttled 4\nthrottled_usec 50\n")
+            with patch.object(os, "sched_getaffinity", return_value={0, 1}):
+                report = observe(123, root / "cgroup", root / "proc")
+                self.assertEqual(report["cpu_quota_us"], 200000)
+                self.assertEqual(report["daemon_affinity_cpu_count"], 2)
+                self.assertEqual(report["cpu_stat"]["nr_throttled"], 4)
+                (group / "cpu.max").write_text("max 100000\n")
+                self.assertIsNone(observe(123, root / "cgroup", root / "proc")["cpu_quota_us"])
+                (proc / "cgroup").write_text("0::/../proc\n")
+                with self.assertRaises(ValueError):
+                    observe(123, root / "cgroup", root / "proc")
+
     def test_structured_cost_reuses_isolated_orchestration(self):
         source = (ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh").read_text()
         self.assertIn('cost_args=(--structured-cost-mode "$cost_arm")', source)

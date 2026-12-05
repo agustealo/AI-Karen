@@ -66,14 +66,25 @@ image_id="$(docker image inspect --format '{{.Id}}' "$OLLAMA_CI_IMAGE")"
 
 # Host-wide boundary samples, not peak usage or proof of per-request contention.
 snapshot_host() {
-  python - "$1" <<'PY'
+  python - "$1" "$trial_id" <<'PY'
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
+import urllib.request
 
 report = {"scope": "host_boundary_snapshot_not_per_request_attribution",
           "logical_cpus": os.cpu_count()}
+
+def read_small(path):
+    with path.open("r", encoding="ascii") as stream:
+        value = stream.read(16385)
+    if len(value) > 16384:
+        raise ValueError("oversized resource observation")
+    return value
+
 for line in Path("/proc/meminfo").read_text().splitlines():
     if line.startswith(("MemTotal:", "MemAvailable:")):
         key, value = line.split(":", 1)
@@ -87,6 +98,79 @@ for resource in ("cpu", "memory"):
             if (fields := line.split())[0] in {"some", "full"}
             and fields[-1].startswith("total=")
         }
+
+def daemon_pid():
+    value = subprocess.check_output(
+        ["docker", "inspect", "--format", "{{.State.Pid}}", sys.argv[2]],
+        timeout=5, text=True,
+    ).strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", value):
+        raise ValueError("invalid daemon pid")
+    return int(value)
+
+def observe_resources(pid, root=Path("/sys/fs/cgroup"), proc=Path("/proc")):
+    # Read the host-visible daemon's cgroup, never the diagnostic client's.
+    # v1 or inaccessible cgroups are explicitly unavailable.
+    rows = read_small(proc / str(pid) / "cgroup").splitlines()
+    paths = [row[3:] for row in rows if row.startswith("0::")]
+    if len(paths) != 1 or not paths[0].startswith("/"):
+        raise ValueError("unavailable unified cgroup")
+    root = root.resolve()
+    group = (root / paths[0].lstrip("/")).resolve()
+    if group == root or not group.is_relative_to(root):
+        raise ValueError("unattributed cgroup")
+    quota, period = read_small(group / "cpu.max").split()
+    period = int(period)
+    quota = None if quota == "max" else int(quota)
+    if period <= 0 or (quota is not None and quota <= 0):
+        raise ValueError("invalid cpu quota")
+    counters = {}
+    for line in read_small(group / "cpu.stat").splitlines():
+        key, value = line.split()
+        if key in {"usage_usec", "user_usec", "system_usec", "nr_periods",
+                   "nr_throttled", "throttled_usec"}:
+            number = int(value)
+            if number < 0 or key in counters:
+                raise ValueError("invalid cpu counter")
+            counters[key] = number
+    return {"scope": "daemon_cgroup_v2_leaf_boundary_not_worker_or_effective_ancestor_limit",
+            "cpu_quota_us": quota, "cpu_period_us": period,
+            "daemon_affinity_cpu_count": len(os.sched_getaffinity(pid)),
+            "cpu_stat": counters}
+
+try:
+    pid = daemon_pid()
+    resources = observe_resources(pid)
+    if daemon_pid() != pid:
+        raise ValueError("daemon identity changed")
+    report["daemon_resources"] = {"status": "observed", **resources}
+except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+    report["daemon_resources"] = {"status": "unavailable"}
+
+# Native inventory reports residency/context only if the pinned daemon exposes
+# it. Do not log the response, model names, environment or process arguments.
+try:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open("http://127.0.0.1:11434/api/ps", timeout=3) as response:
+        raw = response.read(262145)
+    if len(raw) > 262144:
+        raise ValueError("oversized inventory")
+    models = json.loads(raw)["models"]
+    if type(models) is not list:
+        raise ValueError("invalid inventory")
+    matches = [row for row in models if type(row) is dict and
+               row.get("name") == os.environ["OLLAMA_CI_MODEL"]]
+    if len(matches) > 1:
+        raise ValueError("ambiguous residency")
+    context = matches[0].get("context_length") if matches else None
+    report["native_residency"] = {
+        "status": "observed", "model_listed": bool(matches),
+        "reported_context_length": context if type(context) is int and context > 0 else None,
+        "scope": "native_inventory_boundary_not_effective_request_context",
+    }
+except (OSError, ValueError, KeyError, TypeError):
+    report["native_residency"] = {"status": "unavailable"}
+
 Path(sys.argv[1]).write_text(json.dumps(report, sort_keys=True) + "\n")
 PY
 }
