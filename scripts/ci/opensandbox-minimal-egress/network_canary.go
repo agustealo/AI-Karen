@@ -3,6 +3,8 @@ package main
 
 import (
  "fmt"
+ "context"
+ "encoding/binary"
  "errors"
  "syscall"
  "encoding/json"
@@ -19,7 +21,63 @@ import (
 
 const marker = "karen-egress-fixture"
 
+// DNS fixture accepts only a single uncompressed IN question. No recursion,
+// external network, or general-purpose DNS forwarding.
+func fixtureDNS(addr net.IP) error {
+ p, err := net.ListenPacket("udp4", "0.0.0.0:15354")
+ if err != nil { return err }
+ defer p.Close()
+ buf := make([]byte, 4096)
+ for {
+  n, peer, err := p.ReadFrom(buf)
+  if err != nil { return err }
+  q := buf[:n]
+  if n < 17 || binary.BigEndian.Uint16(q[4:6]) != 1 || q[2]&0x80 != 0 { continue }
+  i := 12
+  var labels []string
+  for i < n {
+   k := int(q[i]); i++
+   if k == 0 { break }
+   if k > 63 || i+k > n { i = n; break }
+   labels = append(labels, string(q[i:i+k])); i += k
+  }
+  if i+4 > n || q[i-1] != 0 || binary.BigEndian.Uint16(q[i+2:i+4]) != 1 { continue }
+  typ := binary.BigEndian.Uint16(q[i:i+2])
+  reply := append([]byte(nil), q[:i+4]...)
+  binary.BigEndian.PutUint16(reply[2:4], 0x8180)
+  for j := 6; j < 12; j++ { reply[j] = 0 }
+  if strings.Join(labels, ".") != "allowed.karen.test" {
+   reply[3] |= 3
+  } else if typ == 1 {
+   reply[7] = 1
+   reply = append(reply, 0xc0, 0x0c, 0,1,0,1,0,0,0,60,0,4)
+   reply = append(reply, addr.To4()...)
+  }
+  if _, err := p.WriteTo(reply, peer); err != nil { return err }
+ }
+}
+
 func run(args []string) error {
+ if len(args) == 2 && args[0] == "dns-serve" {
+  ip := net.ParseIP(args[1]).To4()
+  if ip == nil { return fmt.Errorf("invalid DNS fixture address") }
+  return fixtureDNS(ip)
+ }
+ if len(args) == 4 && args[0] == "dns-query" {
+  ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+  defer cancel()
+  resolver := &net.Resolver{PreferGo:true, Dial:func(ctx context.Context, network, _ string)(net.Conn,error){
+   return (&net.Dialer{}).DialContext(ctx, network, args[1])
+  }}
+  ips, err := resolver.LookupIP(ctx, "ip4", args[2]+".")
+  if args[3] == "deny" {
+   var de *net.DNSError
+   if errors.As(err, &de) && de.IsNotFound { return nil }
+   return fmt.Errorf("expected DNS NXDOMAIN, got %v", err)
+  }
+  if err != nil || len(ips) != 1 || ips[0].String() != args[3] { return fmt.Errorf("unexpected DNS answer %v: %v", ips,err) }
+  return nil
+ }
  if len(args) == 1 && args[0] == "serve" {
   udp, err := net.ListenPacket("udp4", "0.0.0.0:18091")
   if err != nil { return err }

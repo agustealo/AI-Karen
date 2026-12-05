@@ -14,11 +14,16 @@ anchor=""
 egress=""
 watcher=""
 held=""
+dns_server=""
 endpoints=()
 cleanup() {
   local code=$? failed=0 id
   trap - EXIT
   set +e
+  if [[ -n "$dns_server" ]]; then
+    docker logs "$dns_server" > "$evidence/dns-fixture.log" 2>&1
+    docker rm -f "$dns_server" >/dev/null || failed=1
+  fi
   if [[ -n "$held" ]]; then
     docker logs "$held" > "$evidence/held-aborted.log" 2>&1
     docker rm -f "$held" >/dev/null || failed=1
@@ -347,3 +352,43 @@ retry udp allow "$resolver"
 record resolver_host_final_liveness
 test "$failed" -eq 0
 record resolver_infrastructure_isolation_complete
+# Separate DNS-only process sharing the resolver endpoint namespace, no caps.
+dns_server="$(docker run -d --name "$prefix-dns" --network "container:${endpoints[2]}" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-serve "$a")"
+dns_query() {
+  timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-query "$@"
+}
+retry dns_query "$resolver:15354" allowed.karen.test "$a"
+record dns_upstream_baseline
+docker rm "$egress" >/dev/null
+egress=""
+egress="$(docker run -d --name "$prefix-dns-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
+  -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
+  -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$resolver:15354" "$image")"
+retry api "$token" GET 200 '"policy"' ''
+rules dns_initial
+probe deny "$resolver"
+udp deny "$resolver"
+probe deny "$a"
+dns_query "$resolver:53" allowed.karen.test deny
+record dns_default_deny
+domain_allow='{"defaultAction":"deny","egress":[{"action":"allow","target":"allowed.karen.test"}]}'
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+dns_query "$resolver:53" allowed.karen.test "$a"
+record dns_authorized_resolution
+dns_query "$resolver:53" denied.karen.test deny
+probe allow "$a"
+probe deny "$b"
+probe deny "$resolver"
+udp deny "$resolver"
+rules dns_granted
+record dns_dynamic_destination_allowed
+api "$token" POST 200 '"status":"ok"' "$deny"
+dns_query "$resolver:53" allowed.karen.test deny
+probe deny "$a"
+rules dns_revoked
+record dns_domain_revoked
+docker stop -t 15 "$egress" >/dev/null
+retry dns_query "$resolver:15354" allowed.karen.test "$a"
+record dns_final_liveness
+record dns_functional_lab_complete
