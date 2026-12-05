@@ -588,7 +588,10 @@ done
 test "$credited" -eq 1
 rules activity_credited
 record dns_activity_renewal_proven
-api "$token" POST 200 '"status":"ok"' "$deny"
+# POST replaces policy but intentionally preserves established flows.
+# Remove the final domain owner using the documented explicit teardown API.
+domain_targets='["allowed.karen.test"]'
+api "$token" DELETE 200 dropped-observed "$domain_targets" | tee "$evidence/activity-revocation-api.txt"
 rules activity_revoked
 activity_lease revoked absent
 test "$(timeout 20s docker wait "$held")" = 0
