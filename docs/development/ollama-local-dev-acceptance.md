@@ -233,3 +233,8 @@ Restored baseline 1ab137b passed Chat System Burn and 14/15 workflows. Mandatory
 ### KMODEL-PERF-02F: explicit scheduling isolation selection
 
 Expose existing standalone scheduling mode through workflow dispatch and an explicit same-repository PR opt-in label `ci:native-scheduling-isolation`, taking precedence over semantic diagnostic selectors. Existing native scheduling opt-in gate still required; mandatory production acceptance remains independent and unchanged. Existing ABBA order, workload and inference deadlines retained. New selector regression and exact-head native evidence required. Stage while 807ee68 qualification remains active; do not invalidate active evidence.
+
+
+### KASSESS-COMPACT-03A: controlled output-envelope selection
+
+Native ABBA scheduling job 145666441533: representative one-slot mean 17.345s, two-slot 16.434s; all four representative arms completed, all canonical structured arms exceeded 30s. Retain two slots; no production scheduling change. Reuse existing envelope-cost ABBA with explicit `ci:native-envelope-isolation` opt-in selection ahead of scheduling and semantic selectors. Existing same-repository synchronize diagnostic gate, mandatory acceptance, model, image, deadlines, semantic checks and original governed contracts unchanged. Native compact envelope retains identical canonical user payload and is not an admissible governed assessment. Stage until previous qualification terminal; new tests NOT_RUN. No production promotion.

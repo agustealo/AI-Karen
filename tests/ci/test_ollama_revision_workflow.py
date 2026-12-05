@@ -315,6 +315,19 @@ exit "$SMOKE_STATUS"
                 with self.assertRaises(ValueError):
                     observe(123, root / "cgroup", root / "proc")
 
+    def test_explicit_envelope_isolation_precedes_scheduling_and_semantic_modes(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        selector = next(line for line in workflow.splitlines()
+                        if "NATIVE_DIAGNOSTIC_MODE:" in line)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:native-envelope-isolation') && 'envelope-cost'", selector)
+        self.assertLess(selector.index("inputs.native_diagnostic_mode"),
+                        selector.index("ci:native-envelope-isolation"))
+        self.assertLess(selector.index("ci:native-envelope-isolation"),
+                        selector.index("ci:native-scheduling-isolation"))
+        script = (ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh").read_text()
+        self.assertIn('["schema", "compact", "compact", "schema"]', script)
+        self.assertIn('--timeout-seconds 30', script)
+
     def test_explicit_scheduling_isolation_selects_existing_mode(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         selector = next(line for line in workflow.splitlines()
