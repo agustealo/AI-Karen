@@ -826,7 +826,18 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         "content_chars": sum(len(m["content"]) for m in messages),
                         "schema_requested": schema_requested,
                         "schema_conformance_proven": False,
-                        "wire_footprint": _structured_latency_footprint(canonical_schema),
+                        **({"wire_footprint": _structured_latency_footprint(canonical_schema)}
+                           if structured_cost_mode != "formalization" else {
+                               "formalization_request_footprint": {
+                                   "scope": "static_source_built_formalization_not_transport_measurement",
+                                   "messages_minified_utf8_bytes": len(json.dumps(
+                                       messages, ensure_ascii=False, separators=(",", ":"),
+                                   ).encode("utf-8")),
+                                   "schema_minified_utf8_bytes": len(json.dumps(
+                                       schema, ensure_ascii=False, separators=(",", ":"),
+                                   ).encode("utf-8")),
+                               },
+                           }),
                         **({"request_footprint": _structured_request_footprint()}
                            if semantic_fixture is None else {}),
                         "response_contract_scope": (

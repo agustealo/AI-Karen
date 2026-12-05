@@ -448,6 +448,60 @@ elif name != "curl":
             abstention = dict(wire, premises=[dict(row, statements=[])], candidate=None)
             self.assertIs(probe._inspect_native_formalization(json.dumps(abstention), binding, case_id)["abstention_matches"], False)
 
+    def test_native_formalization_requires_exact_fixture_and_verified_terminal(self):
+        import asyncio
+        import httpx
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from scripts.ci.reviewed_formalization import reviewed_native_calibration_case
+
+        case_id = "conditional_unknown"
+        case, gold = reviewed_native_calibration_case(case_id)
+        binding, messages, schema, _ = probe._native_formalization_calibration_request(case_id)
+        wire = {
+            "schema_version": "premise_formalization_v1", "input_sha256": binding.input_sha256,
+            "premises": [{"ordinal": 0, "content_sha256": binding.to_assessor_payload()["premises"][0]["content_sha256"],
+                          "statements": list(case.formal_premises)}],
+            "candidate": gold.formal_candidate,
+        }
+        for variant in ("valid", "truncated", "missing_terminal", "wrong_digest"):
+            with self.subTest(variant=variant):
+                payload = dict(wire)
+                if variant == "wrong_digest":
+                    payload["input_sha256"] = "0" * 64
+                events = [{"model": MODEL, "done": False,
+                           "message": {"role": "assistant", "content": json.dumps(payload)}}]
+                if variant != "missing_terminal":
+                    events.append({"model": MODEL, "done": True,
+                                   "done_reason": "length" if variant == "truncated" else "stop",
+                                   "message": {"role": "assistant", "content": ""},
+                                   "total_duration": 10000000, "load_duration": 1000000,
+                                   "prompt_eval_duration": 4000000, "eval_duration": 4000000,
+                                   "prompt_eval_count": 10, "eval_count": 10})
+                def respond(request):
+                    request_payload = json.loads(request.content)
+                    self.assertEqual(request_payload["messages"], messages)
+                    self.assertEqual(request_payload["format"], schema)
+                    self.assertEqual(request_payload["options"]["num_predict"], 512)
+                    return httpx.Response(200, content="\n".join(json.dumps(event) for event in events).encode())
+
+                async def measure():
+                    async with httpx.AsyncClient(base_url="http://127.0.0.1:11434",
+                                                transport=httpx.MockTransport(respond)) as client:
+                        with self.assertRaises(probe.LiveInferenceProofError):
+                            await probe._measure_native_stream_latency(
+                                client, MODEL, messages=messages, response_schema=schema,
+                                assessment_binding=binding, formalization_probe=True,
+                                semantic_case_id="conditional_conflict")
+                        return await probe._measure_native_stream_latency(
+                            client, MODEL, messages=messages, response_schema=schema,
+                            assessment_binding=binding, formalization_probe=True, semantic_case_id=case_id)
+
+                report = asyncio.run(measure())
+                self.assertIs(report.get("qualified_deduction_match") is True, variant == "valid")
+                self.assertIs(report.get("diagnostic_projection_valid", False), variant == "valid")
+                self.assertNotIn(binding.candidate, json.dumps(report))
+                self.assertNotIn(binding.input_sha256, json.dumps(report))
+
     def test_native_formalization_denies_correct_but_unfaithful_derivation(self):
         from scripts.ci import ollama_live_cancellation_probe as probe
         binding, _, _, _ = probe._native_formalization_calibration_request("conditional_conflict")

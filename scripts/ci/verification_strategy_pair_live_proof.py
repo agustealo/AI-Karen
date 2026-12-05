@@ -27,7 +27,8 @@ from typing import Any, Iterator
 from scripts.ci.reviewed_formalization import (
     ComparisonCase, ComparisonGold, FORMALIZATION_COMPARISON_CASES,
     FORMALIZATION_COMPARISON_VERSION, formalization_comparison_inventory_sha256,
-    _reviewed_candidate_sha256, _reviewed_representation_matches,
+    _reviewed_candidate_sha256,
+    _reviewed_representation_matches as _reviewed_representation_matches,
     score_formalization_comparison,
 )
 

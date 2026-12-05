@@ -162,6 +162,9 @@ if sys.argv[3] in {"semantic-compact", "semantic-formalization"}:
         "deadline_seconds": probe._LATENCY_SECONDS,
         "max_output_tokens": probe._LATENCY_OUTPUT_TOKENS,
     }
+    if sys.argv[3] == "semantic-formalization":
+        from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
+        workloads["reviewed_inventory_sha256"] = formalization_comparison_inventory_sha256()
 report = {
     "scope": "same_host_native_scheduling_diagnostic_not_runtime_acceptance",
     "checkout_sha": os.environ["GITHUB_SHA"],
@@ -174,6 +177,8 @@ report = {
     **({"semantic_case_order": list(NATIVE_COMPACT_CALIBRATION_CASE_IDS),
         "semantic_inventory_sha256": workloads["semantic_inventory_sha256"]}
        if sys.argv[3] in {"semantic-compact", "semantic-formalization"} else {}),
+    **({"reviewed_inventory_sha256": workloads["reviewed_inventory_sha256"]}
+       if sys.argv[3] == "semantic-formalization" else {}),
     "schema_order": (["formalization"] * 4 if sys.argv[3] == "semantic-formalization" else
                      ["compact"] * 4 if sys.argv[3] == "semantic-compact" else
                      ["schema", "unconstrained", "unconstrained", "schema"]
@@ -304,7 +309,7 @@ if len(sys.argv) > 3:
         assert report["production_qualification"] is False
         if experiment["experiment_mode"] == "semantic-formalization":
             from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
-            assert report["reviewed_inventory_sha256"] == formalization_comparison_inventory_sha256()
+            assert report["reviewed_inventory_sha256"] == experiment["reviewed_inventory_sha256"] == formalization_comparison_inventory_sha256()
             if observation["status"] == "observed":
                 assert observation["response_contract_scope"] == "native_formalization_not_admissible"
                 assert observation["schema_conformance_proven"] is False
