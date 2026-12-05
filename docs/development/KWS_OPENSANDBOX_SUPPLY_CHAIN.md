@@ -59,3 +59,7 @@ Exact 71f97233e1c62eb597721a78bf84bb34d251fbf1 passed native lifecycle jobs 1453
 ## KWS-01B.2C.4E — sampled failure evidence and protocol expansion
 
 Exact b6d86195eb69806b3d8e4fcb56f9d18ca4dc57a7 native jobs 145396842558 AMD64 / 145396842229 ARM64 (run 47434722996) passed; logs contain all three sampled transition markers and lifecycle completion. Added controlled UDP echo baseline, deny, selective allow, revocation and post-stop liveness, plus a persistent TCP echo connection with verified pre-revocation exchanges and authenticated DELETE ?dropEstablished=true. Require positive droppedEstablished API evidence and actual held-connection read timeout, then new connection denial. This tests blocked traffic only, not socket destruction. Fresh CI required. DNS/domain and IPv6 remain outstanding. Production HOLD; KCON-520 unchecked.
+
+## KWS-01B.2C.4E.2 — UDP denial errno recovery
+
+Exact 560ea3281771faddab2f8c1b2a21202b4b180c58 native jobs 145474329411 AMD64 and 145474329905 ARM64 (run 47457430548) built and scanned successfully, then failed after both TCP and UDP baseline reachability markers. Connected UDP write returned Linux EPERM under initial default-deny OUTPUT policy. Correct the fixture to accept only errors.Is(err, syscall.EPERM) at send in deny mode, or its existing read timeout; allow mode and unrelated errors still fail. Positive baseline, kernel readback, selective allow and final liveness remain required. Established-flow test was not reached. Fresh exact-head CI required; no security waiver. Production HOLD; KCON-520 unchecked.

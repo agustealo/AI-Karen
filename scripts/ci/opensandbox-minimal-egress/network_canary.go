@@ -3,6 +3,8 @@ package main
 
 import (
  "fmt"
+ "errors"
+ "syscall"
  "encoding/json"
  "bufio"
  "io"
@@ -58,7 +60,16 @@ func run(args []string) error {
   if err != nil { return err }
   defer c.Close()
   if err := c.SetDeadline(time.Now().Add(2*time.Second)); err != nil { return err }
-  if _, err := c.Write([]byte(marker)); err != nil { return err }
+  if _, err := c.Write([]byte(marker)); err != nil {
+   // Linux nftables OUTPUT drop can reject a connected UDP send locally
+   // with EPERM rather than silently discard it. Only accept that exact
+   // errno in the deny case; unrelated failures and allowed sends fail.
+   if args[1] == "deny" && errors.Is(err, syscall.EPERM) {
+    fmt.Println("udp_denied_at_send_eperm")
+    return nil
+   }
+   return err
+  }
   buf := make([]byte, 128)
   n, err := c.Read(buf)
   if args[1] == "deny" {
