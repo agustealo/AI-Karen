@@ -218,3 +218,8 @@ Baseline V4 authenticated job 145576256954: ordinary chat completed in 16.317s (
 
 
 KMODEL-PERF-01D: Chat System Burn job 145589796057 failed 1/52 in the name/output hygiene group on the prior compact revision. Restored all three exact conversation-turn obligations from test_prompt_turn_order.py without modifying that test or relaxing the 3168-character guard. Static phrase checks only; fresh execution required. Preserve active qualification before promotion.
+
+
+### KMODEL-PERF-02C: behavioral baseline recovery
+
+Compression revision 37f123c7 failed volunteered-fact acknowledgment (job 145594798343), after repairing the earlier conversation-turn regression. Native representative input was 625 tokens, 26.071s prompt evaluation, 29.528s wall; mandatory authenticated chat HTTP 503. Restore exact assembler and footprint-test blobs from 910ebf185209 (14/15 workflow families, Chat System Burn passed). This reverses the experimental compression and reinstates its original 3650-character guard, not a new performance acceptance threshold. Preserve all other changes and prior observations. No latency improvement claimed. Fresh exact-head qualification mandatory.
