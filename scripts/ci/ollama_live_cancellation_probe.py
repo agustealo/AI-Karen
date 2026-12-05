@@ -441,6 +441,30 @@ def _native_compact_formalization_request(case_id: str):
     ], schema, expected
 
 
+def _native_compact_canonical_rejection_detail(payload: dict) -> str:
+    """Diagnose an already schema-valid, canonically rejected CI projection.
+
+    Reuse the canonical typed binder. No text, corrected statements, proof,
+    or inferred interpretation leaves this diagnostic.
+    """
+    from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+
+    statements = tuple(payload["statements"])
+    candidate = payload["candidate"]
+    if bool(statements) != (candidate is not None):
+        return "abstention_shape_mismatch"
+    if candidate is None:
+        return "canonical_rejection_unattributed"
+    bind = BeliefEngine.bind_explicit_formal_source
+    if bind((), candidate) is None:
+        return "candidate_unbound"
+    if bind(statements, candidate) is not None:
+        return "canonical_rejection_unattributed"
+    if any(bind((statement,), candidate) is None for statement in statements):
+        return "premise_unbound_to_candidate_fragment"
+    return "combined_source_unbound"
+
+
 def _inspect_native_compact_formalization(raw: str, binding, case_id: str) -> dict:
     """Bind a validated CI projection for offline scoring only; never return a proposal."""
     from jsonschema import Draft202012Validator
@@ -474,7 +498,13 @@ def _inspect_native_compact_formalization(raw: str, binding, case_id: str) -> di
             if projection_status == "schema_valid":
                 projection_status = "binding_rejected"
     report = _inspect_native_formalization(canonical, binding, case_id)
+    rejection_detail = (
+        _native_compact_canonical_rejection_detail(payload)
+        if projection_status == "schema_valid" and report["formalization_status"] == "rejected"
+        else None
+    )
     report.update(
+        canonical_rejection_detail=rejection_detail,
         compact_projection_status=projection_status,
         formalization_rejection_stage=(
             projection_status if projection_status != "schema_valid"

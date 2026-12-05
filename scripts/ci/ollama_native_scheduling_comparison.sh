@@ -340,6 +340,15 @@ if len(sys.argv) > 3:
                         assert rejection == ("canonical_validation" if projection == "schema_valid" else projection)
                     else:
                         assert projection == "schema_valid" and rejection is None
+                    detail = observation["canonical_rejection_detail"]
+                    if rejection == "canonical_validation":
+                        assert detail in {
+                            "abstention_shape_mismatch", "candidate_unbound",
+                            "premise_unbound_to_candidate_fragment", "combined_source_unbound",
+                            "canonical_rejection_unattributed",
+                        }
+                    else:
+                        assert detail is None
                 reasons = observation.get("reviewed_interpretation_mismatches")
                 if reasons is not None:
                     assert type(reasons) is list and len(reasons) == len(set(reasons))

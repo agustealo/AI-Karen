@@ -533,6 +533,87 @@ elif name != "curl":
                 self.assertNotIn(binding.input_sha256, json.dumps(report))
                 self.assertIs(report["provider_identity_echo_proven"], False)
 
+    def test_compact_formalization_rejection_detail_reuses_canonical_binder(self):
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from scripts.ci.reviewed_formalization import reviewed_native_calibration_case
+
+        case_id = "quantity_conflict"
+        case, gold = reviewed_native_calibration_case(case_id)
+        binding, _, _, _ = probe._native_compact_formalization_request(case_id)
+        wire = {"statements": list(case.formal_premises), "candidate": gold.formal_candidate}
+        private = "UNTRUSTED_OUTPUT_NOT_FOR_REPORT"
+        variants = (
+            (dict(wire, candidate=private), "candidate_unbound"),
+            (dict(wire, candidate=gold.formal_candidate.replace("5/1", "5")), "candidate_unbound"),
+            (dict(wire, statements=[private]), "premise_unbound_to_candidate_fragment"),
+            (dict(wire, statements=["formal:v1 fact +unrelated"]), "premise_unbound_to_candidate_fragment"),
+            (dict(wire, statements=[]), "abstention_shape_mismatch"),
+            (dict(wire, candidate=None), "abstention_shape_mismatch"),
+            (dict(wire, extra=private), None),
+            (wire, None),
+            ({"statements": [], "candidate": None}, None),
+        )
+        for payload, detail in variants:
+            with self.subTest(detail=detail):
+                report = probe._inspect_native_compact_formalization(json.dumps(payload), binding, case_id)
+                self.assertEqual(report["canonical_rejection_detail"], detail)
+                self.assertNotIn(private, json.dumps(report))
+                self.assertNotIn(binding.input_sha256, json.dumps(report))
+                if detail is not None:
+                    self.assertEqual(report["formalization_rejection_stage"], "canonical_validation")
+                    self.assertEqual(report["formalization_status"], "rejected")
+                    self.assertIsNone(report["qualified_deduction_match"])
+        # A bindable group cannot be blamed on grammar. Do not infer the
+        # missing rejection cause or turn diagnostic attribution into credit.
+        self.assertEqual(probe._native_compact_canonical_rejection_detail(wire),
+                         "canonical_rejection_unattributed")
+
+    def test_reviewed_transfer_cohort_preflight_is_disjoint_from_targeted_sources(self):
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from scripts.ci import reviewed_formalization as reviewed
+        from scripts.ci.premise_calibration_inventory import NATIVE_COMPACT_CALIBRATION_CASE_IDS
+        from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        # Pre-existing reviewed cases, not unseen model data. Freeze one
+        # candidate per source without altering the shared fixture inventory.
+        targets = (
+            ("rational_net_change", 0, "supported"),
+            ("negative_consequent", 0, "contradicted"),
+            ("distinct_entities", 1, "contradicted"),
+            ("negative_state", 1, "insufficient_evidence"),
+        )
+        inventory = {case.case_id: case for case in reviewed.FORMALIZATION_COMPARISON_CASES}
+        self.assertEqual(len(inventory), len(reviewed.FORMALIZATION_COMPARISON_CASES))
+        tuned_sources = {
+            reviewed.reviewed_native_calibration_case(case_id)[0].premise
+            for case_id in NATIVE_COMPACT_CALIBRATION_CASE_IDS
+        }
+        example_inputs = {example["input"]["premise"] for example in probe._COMPACT_FORMALIZATION_EXAMPLES}
+        selected_sources = set()
+        for case_id, index, label in targets:
+            with self.subTest(case_id=case_id):
+                case = inventory[case_id]
+                gold = case.gold[index]
+                self.assertEqual(gold.expected_label, label)
+                self.assertIsNotNone(gold.formal_candidate)
+                self.assertNotIn(case.premise, tuned_sources | example_inputs | selected_sources)
+                selected_sources.add(case.premise)
+                binding = PremiseAssessmentInput(gold.candidate, (case.premise,))
+                row = binding.to_assessor_payload()["premises"][0]
+                wire = {
+                    "schema_version": "premise_formalization_v1",
+                    "input_sha256": binding.input_sha256,
+                    "premises": [{"ordinal": 0, "content_sha256": row["content_sha256"],
+                                  "statements": list(case.formal_premises)}],
+                    "candidate": gold.formal_candidate,
+                }
+                inspection = ResponseValidator.inspect_premise_formalization(json.dumps(wire), binding)
+                score = reviewed.score_formalization_comparison(case, binding, inspection)
+                self.assertIs(score["reviewed_interpretation_match"], True)
+                self.assertIs(score["qualified_deduction_match"], True)
+        self.assertEqual(len(selected_sources), 4)
+
     def test_compact_formalization_rejects_wrong_source_and_unfaithful_deduction(self):
         from scripts.ci import ollama_live_cancellation_probe as probe
 
