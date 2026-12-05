@@ -84,6 +84,51 @@ class LayoutProfileTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "symlink asset rejected"):
                         proof.verify_assets(profile)
 
+    def test_manifest_scope_schema_and_duplicate_roles(self):
+        for key, value in (("schema_version", 2), ("scope", "production")):
+            manifest = copy.deepcopy(self.manifest)
+            manifest[key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "unexpected candidate manifest"):
+                select_models(manifest, "heron")
+        manifest = copy.deepcopy(self.manifest)
+        manifest["models"][1]["role"] = "layout"
+        with self.assertRaisesRegex(RuntimeError, "unexpected model roles"):
+            select_models(manifest, "heron")
+
+    def test_bidirectional_repository_substitution(self):
+        baseline = self.manifest["models"][0]
+        alternative = self.manifest["layout_alternatives"]["heron-101"]
+        for profile in ("heron", "heron-101"):
+            manifest = copy.deepcopy(self.manifest)
+            if profile == "heron":
+                manifest["models"][0] = copy.deepcopy(alternative)
+            else:
+                manifest["layout_alternatives"][profile] = copy.deepcopy(baseline)
+            with self.subTest(profile=profile), self.assertRaisesRegex(RuntimeError, "layout profile mismatch"):
+                select_models(manifest, profile)
+
+    def test_symlinked_root_directory_and_dangling_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real = root / "real"
+            real.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            with patch.object(proof, "ASSETS", alias):
+                with self.assertRaisesRegex(RuntimeError, "symlink asset rejected"):
+                    proof.verify_assets("heron")
+            assets = root / "assets"
+            assets.mkdir()
+            repo = assets / "docling-project--docling-layout-heron"
+            repo.symlink_to(real, target_is_directory=True)
+            with patch.object(proof, "ASSETS", assets):
+                with self.assertRaisesRegex(RuntimeError, "symlink asset rejected"):
+                    proof.verify_assets("heron")
+                repo.unlink()
+                (assets / "dangling").symlink_to(root / "nonexistent")
+                with self.assertRaisesRegex(RuntimeError, "symlink asset rejected"):
+                    proof.verify_assets("heron")
+
     def test_vocabulary_exact_and_inverse(self):
         labels = {str(i): label.lower().replace("-", "_").replace(" ", "_")
                   for i, label in enumerate(SOURCE_LABELS)}
