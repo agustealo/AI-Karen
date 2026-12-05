@@ -13,7 +13,8 @@ All runtime acceptance NOT_RUN. Follow [manifest](MANIFEST.md) and [continuity](
 | 01B.1b-assets | Acquisition passed; seven file hashes and two exact revisions locked; full notices/rights review pending |
 | 01B.1b-models | Merged #1489: offline advanced digital PDF content fidelity, six exact cells and table provenance passed; heading/header semantics unqualified; OCR/ARM pending |
 | 01B.1b-chunks | Merged #1490: one-page advanced hierarchical/hybrid conservation, exact source projection and damaged provenance rejection passed; production tokenizer unqualified |
-| 01B.1b-multipage | Three-page native PDF chunk conservation and authored oversized structured item, repeated source refs, heading overhead and deterministic splitting; prepared, NOT_RUN |
+| 01B.1b-multipage | Merged #1491: three native PDF pages, 180-word structured split into 3 hybrid chunks, 64-token contextualized cap, deterministic conservation passed |
+| 01B.1b-semantic | Authored three-page semantic-layout baseline: exact text/page matching, role accuracy, reading order, table structure and header confusion counts; measurement prepared, NOT_RUN; semantic acceptance remains gated |
 | 01B.2 | Prespecified extraction/locator/quality and resource benchmarks; hostile inputs/cancellation |
 | 02/03 | Canonical knowledge contracts, real PostgreSQL publication/FTS/vector, strict embeddings, cited evidence |
 | 04 | Signed-in chat, library, explorer and content intelligence journeys |
