@@ -837,3 +837,61 @@ done
 retry dns6_tcp "$v4:15354" allowed.karen.test "$a6"
 record ipv6_aaaa_final_liveness
 record ipv6_aaaa_complete
+# Dynamic IPv6 lease continuity: seed a DNS-only grant, then demonstrate
+# activity credit on an independently held connection and explicit teardown.
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+activity_lease ipv6-activity-before absent "$a6"
+dns6_tcp "$v4:53" allowed.karen.test "$a6"
+activity_lease ipv6-activity-seed present "$a6"
+held="$(docker run -d --name "$prefix-dns6-held" --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" held-flow "$a6")"
+retry held_ready
+credited=0
+for attempt in {1..40}; do
+  test "$(docker inspect -f '{{.State.Running}}' "$held")" = true
+  if activity_lease "ipv6-activity-poll-$attempt" credited "$a6"; then credited=1; break; fi
+  sleep 1
+done
+test "$credited" -eq 1
+record ipv6_dns_activity_renewal_proven
+api "$token" DELETE 200 dropped-observed "$domain_targets" | tee "$evidence/ipv6-dns-activity-revocation-api.txt"
+activity_lease ipv6-activity-revoked absent "$a6"
+test "$(timeout 20s docker wait "$held")" = 0
+docker logs "$held" > "$evidence/ipv6-dns-held-flow.log" 2>&1
+grep -q '^held_flow_echo=2$' "$evidence/ipv6-dns-held-flow.log"
+grep -q '^held_flow_blocked$' "$evidence/ipv6-dns-held-flow.log"
+docker rm "$held" >/dev/null
+held=""
+record ipv6_dns_active_flow_revoked
+# Sample over two default refresh intervals without client DNS queries.
+for attempt in {1..7}; do
+  probe deny "$a6"
+  activity_lease "ipv6-post-revoke-$attempt" absent "$a6"
+  sleep 8
+done
+probe deny "$a6"
+activity_lease ipv6-activity-final absent "$a6"
+record ipv6_dns_activity_no_resurrection
+dns6_tcp "$v4:53" allowed.karen.test deny
+for target in "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+# Explicit reauthorization must recover the previously revoked destination.
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+activity_lease ipv6-recovery-before absent "$a6"
+dns6_tcp "$v4:53" allowed.karen.test "$a6"
+activity_lease ipv6-recovery present "$a6"
+probe allow "$a6"
+udp allow "$a6"
+api "$token" DELETE 200 dropped-observed "$domain_targets"
+activity_lease ipv6-recovery-revoked absent "$a6"
+probe deny "$a6"
+docker stop -t 15 "$egress" >/dev/null
+for target in "$a6" "$b6" "$v4"; do
+  retry probe allow "$target"
+  retry udp allow "$target"
+done
+record ipv6_dns_activity_final_liveness
+record ipv6_dns_activity_complete

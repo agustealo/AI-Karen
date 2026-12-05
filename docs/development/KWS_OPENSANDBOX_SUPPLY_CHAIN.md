@@ -127,3 +127,7 @@ Prior outage run 47516014247 at 2b3907ecbe80dbbd01f7c728da276a7069cf9de2 remains
 ## KWS-01B.2C.5D — dynamic IPv6 AAAA authorization
 
 Exact 1b9c9464245b8becbf3ac3a965d75273b9bea1ea native run 47516868411 jobs 145664258693 AMD64 and 145664258496 ARM64 passed outage, dual-stack positive controls, static default deny, cross-family isolation, explicit IPv6 established-flow withdrawal and final liveness. Generalize controlled DNS A/AAAA response and client validation (AAAA query over IPv4 DNS transport), reuse dynamic kernel lease JSON reader with canonical IP comparison and selected family set. Independent TCP and UDP AAAA grant phases with intervening explicit revocation, pre-query absence, unrelated destination denial, and final liveness. No claim of DNS transport over IPv6, dynamic IPv6 renewal, or dual-stack lifecycle acceptance. Fresh native execution required. Production HOLD; KCON-520 unchecked.
+
+## KWS-01B.2C.5E — IPv6 dynamic activity lifecycle
+
+Native run 47518272687 at c45efd4848e87444153ad6fd4aa9f46a417f5f76 passed both architectures, including independent TCP/UDP AAAA authorization, explicit withdrawal and final liveness. Extend the existing held-flow and structured kernel lease assertions to IPv6 dynamic grants. Require activity credit above 120 seconds, explicit domain withdrawal, observed established-flow interruption, sampled non-resurrection over two refresh intervals, authorized recovery and final liveness. Fresh native qualification pending. No production activation; KCON-520 unchecked.
