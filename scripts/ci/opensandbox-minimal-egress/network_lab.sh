@@ -13,11 +13,16 @@ network=""
 anchor=""
 egress=""
 watcher=""
+held=""
 endpoints=()
 cleanup() {
   local code=$? failed=0 id
   trap - EXIT
   set +e
+  if [[ -n "$held" ]]; then
+    docker logs "$held" > "$evidence/held-aborted.log" 2>&1
+    docker rm -f "$held" >/dev/null || failed=1
+  fi
   if [[ -n "$watcher" ]]; then
     docker logs "$watcher" > "$evidence/watch-aborted.log" 2>&1
     docker rm -f "$watcher" >/dev/null || failed=1
@@ -58,6 +63,9 @@ test -n "$a" && test -n "$b" && test "$a" != "$b"
 probe() {
   timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" probe "$@"
 }
+udp() {
+  timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" udp "$@"
+}
 api() {
   local token="$1"; shift
   FIXTURE_TOKEN="$token" timeout 20s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" -e FIXTURE_TOKEN --entrypoint /canary "$image" api "$@"
@@ -85,7 +93,10 @@ PY
 }
 retry probe allow "$a"
 retry probe allow "$b"
+retry udp allow "$a"
+retry udp allow "$b"
 record baseline_both_reachable
+record udp_baseline_reachable
 token="$(python -c 'import secrets; print(secrets.token_hex(32))')"
 deny='{"defaultAction":"deny","egress":[]}'
 allow="$(python -c 'import json,sys; print(json.dumps({"defaultAction":"deny","egress":[{"action":"allow","target":sys.argv[1]}]}))' "$a")"
@@ -98,7 +109,10 @@ retry api "$token" GET 200 '"policy"' ''
 rules initial
 probe deny "$a"
 probe deny "$b"
+udp deny "$a"
+udp deny "$b"
 record initial_default_deny
+record udp_default_deny
 api "" GET 401 - ''
 api "" POST 401 - "$allow"
 api wrong POST 401 - "$allow"
@@ -108,7 +122,10 @@ api "$token" POST 200 '"status":"ok"' "$allow"
 rules allowed
 probe allow "$a"
 probe deny "$b"
+udp allow "$a"
+udp deny "$b"
 record authorized_selective_allow
+record udp_selective_allow
 api "$token" POST 400 - '{"defaultAction":"invalid"}'
 probe allow "$a"
 probe deny "$b"
@@ -117,7 +134,31 @@ api "$token" POST 200 '"status":"ok"' "$deny"
 rules revoked
 probe deny "$a"
 probe deny "$b"
+udp deny "$a"
+udp deny "$b"
 record new_connections_revoked
+record udp_new_connections_revoked
+# Use the documented DELETE contract, not POST, for established flow withdrawal.
+api "$token" POST 200 '"status":"ok"' "$allow"
+held="$(docker run -d --name "$prefix-held" --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" held-flow "$a")"
+held_ready() {
+  test "$(docker inspect -f '{{.State.Running}}' "$held")" = true &&
+    docker logs "$held" > "$evidence/held-progress.log" 2>&1 &&
+    grep -q '^held_flow_echo=2$' "$evidence/held-progress.log"
+}
+retry held_ready
+targets="$(python -c 'import json,sys; print(json.dumps([sys.argv[1]]))' "$a")"
+api "$token" DELETE 200 dropped-positive "$targets" | tee "$evidence/established-revocation-api.txt"
+test "$(timeout 20s docker wait "$held")" = 0
+docker logs "$held" > "$evidence/held-flow.log" 2>&1
+grep -q '^held_flow_echo=2$' "$evidence/held-flow.log"
+grep -q '^held_flow_blocked$' "$evidence/held-flow.log"
+docker rm "$held" >/dev/null
+held=""
+rules established_revoked
+probe deny "$a"
+probe deny "$b"
+record established_flow_blocked
 # Independent trusted fixture owner: same namespace, separate from egress
 # process lifetime. Never grant this capability to workload probes.
 fence_nft() {
@@ -254,6 +295,9 @@ watch_finish abrupt_restart
 docker stop -t 15 "$egress" >/dev/null
 retry probe allow "$a"
 retry probe allow "$b"
+retry udp allow "$a"
+retry udp allow "$b"
+record udp_endpoint_liveness
 record endpoint_liveness_after_enforcement
 record ipv4_lab_complete
 record lifecycle_lab_complete

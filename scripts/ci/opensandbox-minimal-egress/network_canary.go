@@ -3,6 +3,8 @@ package main
 
 import (
  "fmt"
+ "encoding/json"
+ "bufio"
  "io"
  "net"
  "net/http"
@@ -17,9 +19,76 @@ const marker = "karen-egress-fixture"
 
 func run(args []string) error {
  if len(args) == 1 && args[0] == "serve" {
+  udp, err := net.ListenPacket("udp4", "0.0.0.0:18091")
+  if err != nil { return err }
+  defer udp.Close()
+  go func() {
+   buf := make([]byte, 128)
+   for {
+    n, addr, err := udp.ReadFrom(buf)
+    if err != nil { return }
+    if string(buf[:n]) == marker { _, _ = udp.WriteTo([]byte(marker), addr) }
+   }
+  }()
+  listener, err := net.Listen("tcp4", "0.0.0.0:18092")
+  if err != nil { return err }
+  defer listener.Close()
+  go func() {
+   for {
+    c, err := listener.Accept()
+    if err != nil { return }
+    go func(c net.Conn) {
+     defer c.Close()
+     _ = c.SetDeadline(time.Now().Add(90*time.Second))
+     reader := bufio.NewReader(c)
+     for {
+      line, err := reader.ReadString('\n')
+      if err != nil || line != marker+"\n" { return }
+      if _, err := fmt.Fprintln(c, marker); err != nil { return }
+     }
+    }(c)
+   }
+  }()
   return http.ListenAndServe("0.0.0.0:18090", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
    fmt.Fprint(w, marker)
   }))
+ }
+ if len(args) == 3 && args[0] == "udp" {
+  c, err := net.DialTimeout("udp4", net.JoinHostPort(args[2], "18091"), 2*time.Second)
+  if err != nil { return err }
+  defer c.Close()
+  if err := c.SetDeadline(time.Now().Add(2*time.Second)); err != nil { return err }
+  if _, err := c.Write([]byte(marker)); err != nil { return err }
+  buf := make([]byte, 128)
+  n, err := c.Read(buf)
+  if args[1] == "deny" {
+   if e, ok := err.(net.Error); ok && e.Timeout() { return nil }
+   return fmt.Errorf("expected UDP timeout, got %v", err)
+  }
+  if args[1] != "allow" || err != nil || string(buf[:n]) != marker { return fmt.Errorf("unexpected UDP echo: %v", err) }
+  return nil
+ }
+ if len(args) == 2 && args[0] == "held-flow" {
+  c, err := net.DialTimeout("tcp4", net.JoinHostPort(args[1], "18092"), 2*time.Second)
+  if err != nil { return err }
+  defer c.Close()
+  reader := bufio.NewReader(c)
+  for i := 0; i < 300; i++ {
+   if err := c.SetDeadline(time.Now().Add(2*time.Second)); err != nil { return err }
+   if _, err := fmt.Fprintln(c, marker); err != nil { return err }
+   line, err := reader.ReadString('\n')
+   if err != nil {
+    if e, ok := err.(net.Error); ok && e.Timeout() && i >= 2 {
+     fmt.Println("held_flow_blocked")
+     return nil
+    }
+    return err
+   }
+   if line != marker+"\n" { return fmt.Errorf("unexpected held-flow echo") }
+   fmt.Printf("held_flow_echo=%d\n", i+1)
+   time.Sleep(100*time.Millisecond)
+  }
+  return fmt.Errorf("held flow never blocked")
  }
  if len(args) == 3 && args[0] == "watch-deny" {
   // Concurrent bounded TCP attempts to both controlled destinations. This is
@@ -64,7 +133,9 @@ func run(args []string) error {
   return nil
  }
  if len(args) == 5 && args[0] == "api" {
-  req, err := http.NewRequest(args[1], "http://127.0.0.1:18080/policy", strings.NewReader(args[4]))
+  url := "http://127.0.0.1:18080/policy"
+  if args[1] == "DELETE" { url += "?dropEstablished=true" }
+  req, err := http.NewRequest(args[1], url, strings.NewReader(args[4]))
   if err != nil { return err }
   req.Header.Set("Content-Type", "application/json")
   if token := os.Getenv("FIXTURE_TOKEN"); token != "" { req.Header.Set("OPENSANDBOX-EGRESS-AUTH", token) }
@@ -76,7 +147,13 @@ func run(args []string) error {
   if args[3] != "-" {
    data, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
    if err != nil { return err }
-   if !strings.Contains(string(data), args[3]) { return fmt.Errorf("policy response missing expected field") }
+   if args[3] == "dropped-positive" {
+    var result struct { Status string; Dropped *int `json:"droppedEstablished"` }
+    if err := json.Unmarshal(data, &result); err != nil || result.Status != "ok" || result.Dropped == nil || *result.Dropped < 1 {
+     return fmt.Errorf("missing positive established-flow evidence")
+    }
+    fmt.Printf("dropped_established=%d\n", *result.Dropped)
+   } else if !strings.Contains(string(data), args[3]) { return fmt.Errorf("policy response missing expected field") }
   }
   return nil
  }
