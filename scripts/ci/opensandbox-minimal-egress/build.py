@@ -50,6 +50,11 @@ def main() -> None:
     main_source = replace_once(main_source, "func main() {\n",
         'func main() {\n\tif err := validateKarenBasicProfile(os.Getenv); err != nil {\n'
         '\t\tfmt.Fprintln(os.Stderr, "karen-basic-profile rejected:", err)\n\t\tos.Exit(78)\n\t}\n')
+    # Reduced profile: the proxy's privileged SO_MARK authorizes its own
+    # upstream DNS. Never merge resolver addresses into workload policy.
+    # This single input feeds both setupNft and startPolicyServer.
+    main_source = replace_once(main_source, "\tallowIPs := allowIps()\n",
+                               "\tvar allowIPs []netip.Addr\n")
     (egress / "main.go").write_text(main_source, encoding="utf-8")
     for name in ("karen_basic_profile.go", "karen_basic_profile_test.go"):
         (egress / name).write_bytes((HERE / name).read_bytes())

@@ -28,6 +28,7 @@ func validateKarenBasicProfile(getenv func(string) string) error {
 		}
 	}
 	for _, key := range []string{
+		"OPENSANDBOX_EGRESS_NAMESERVER_EXEMPT",
 		"OPENSANDBOX_EGRESS_UPSTREAM_PROXY",
 		"OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH",
 		"OPENSANDBOX_CREDENTIAL_PROXY_SOCKET",

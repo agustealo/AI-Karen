@@ -320,6 +320,9 @@ egress="$(docker run -d --name "$prefix-resolver-egress" --network "container:$a
   -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$resolver:53" "$image")"
 retry api "$token" GET 200 '"policy"' ''
 rules resolver_initial
+# Explicit replacement exercises the same narrowed policy-server input.
+api "$token" POST 200 '"status":"ok"' "$deny"
+rules resolver_policy_replaced
 probe deny "$a"
 probe deny "$b"
 # A configured resolver host is not an authorized application destination.
