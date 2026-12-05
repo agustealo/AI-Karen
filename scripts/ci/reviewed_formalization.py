@@ -160,20 +160,28 @@ def _reviewed_candidate_sha256(candidate: str) -> str:
     return hashlib.sha256(candidate.encode("utf-8")).hexdigest()
 
 
-def _reviewed_representation_matches(case, gold, groups, candidate) -> bool:
-    """Compare typed source and query under only the case's reviewed aliases."""
+def _reviewed_representation_mismatches(case, gold, groups, candidate) -> tuple[str, ...]:
+    """Return bounded categories, never model text or arbitrary alias identities.
+
+    Empty means the existing conservative reviewed match. A mismatch is not
+    proof that the different representation is semantically inequivalent.
+    """
     from collections import Counter
     from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
     from ai_karen_engine.core.reasoning.belief.contracts import (
         FormalLiteral, FormalImplication, QuantitySnapshot, QuantityTransition,
     )
 
-    if gold.formal_candidate is None or len(groups) != 1:
-        return False
+    if gold.formal_candidate is None:
+        return ("reviewed_representation_absent",)
+    if len(groups) != 1:
+        return ("source_group_count_mismatch",)
     expected = BeliefEngine.bind_explicit_formal_source(case.formal_premises, gold.formal_candidate)
     actual = BeliefEngine.bind_explicit_formal_source(groups[0], candidate)
-    if expected is None or actual is None or type(actual) is not type(expected):
-        return False
+    if expected is None or actual is None:
+        return ("formal_source_unbound",)
+    if type(actual) is not type(expected):
+        return ("fragment_mismatch",)
     aliases = {(field, alias): canonical for field, alias, canonical in case.aliases}
     # The solver sees distinct raw identifiers. Do not grant interpretation
     # credit by collapsing multiple identifiers that the actual solver kept
@@ -207,11 +215,21 @@ def _reviewed_representation_matches(case, gold, groups, candidate) -> bool:
     seen_spellings.clear()
     actual_premises = Counter(key(p) for p in actual.premises)
     actual_candidate = key(actual.candidate)
-    return (
-        all(len(spellings) == 1 for spellings in seen_spellings.values())
-        and expected_premises == actual_premises
-        and expected_candidate == actual_candidate
-    )
+    reasons = []
+    if any(len(spellings) != 1 for spellings in seen_spellings.values()):
+        reasons.append("split_reviewed_alias")
+    if expected_premises - actual_premises:
+        reasons.append("reviewed_premise_missing")
+    if actual_premises - expected_premises:
+        reasons.append("unreviewed_premise_added")
+    if expected_candidate != actual_candidate:
+        reasons.append("candidate_mismatch")
+    return tuple(reasons)
+
+
+def _reviewed_representation_matches(case, gold, groups, candidate) -> bool:
+    """Compatibility predicate; the category reducer owns the comparison."""
+    return not _reviewed_representation_mismatches(case, gold, groups, candidate)
 
 
 def score_formalization_comparison(case, binding, observation) -> dict[str, Any]:
@@ -229,13 +247,15 @@ def score_formalization_comparison(case, binding, observation) -> dict[str, Any]
     if binding.premises != (case.premise,) or gold is None:
         return {"gold_matched": False, "gold_label": None, "reviewed_candidate_sha256": None, "canonical_match": None,
                 "deduction_matches": None, "expected_abstention": None,
-                "reviewed_interpretation_match": None, "qualified_deduction_match": None,
+                "reviewed_interpretation_match": None, "reviewed_interpretation_mismatches": None,
+                "qualified_deduction_match": None,
                 "abstention_matches": None,
                 "false_support": None, "false_refutation": None}
     report = {"gold_matched": True, "gold_label": gold.expected_label,
               "reviewed_candidate_sha256": _reviewed_candidate_sha256(gold.candidate),
               "canonical_match": False, "deduction_matches": None,
-              "reviewed_interpretation_match": None, "qualified_deduction_match": None,
+              "reviewed_interpretation_match": None, "reviewed_interpretation_mismatches": None,
+                "qualified_deduction_match": None,
               "abstention_matches": None,
               "expected_abstention": gold.formal_candidate is None,
               "false_support": None, "false_refutation": None}
@@ -256,10 +276,12 @@ def score_formalization_comparison(case, binding, observation) -> dict[str, Any]
     kind = proposal.conditional_derivation.kind.value
     label = {"entailed": "supported", "refuted": "contradicted",
              "undetermined": "insufficient_evidence"}.get(kind)
-    reviewed_match = _reviewed_representation_matches(case, gold, groups, proposal.candidate_statement)
+    mismatches = _reviewed_representation_mismatches(case, gold, groups, proposal.candidate_statement)
+    reviewed_match = not mismatches
     report.update(
         abstention_matches=False if gold.formal_candidate is None else None,
         reviewed_interpretation_match=reviewed_match,
+        reviewed_interpretation_mismatches=mismatches,
         qualified_deduction_match=(reviewed_match and label == gold.expected_label
                                    if gold.formal_candidate is not None else None),
         canonical_match=(gold.formal_candidate is not None

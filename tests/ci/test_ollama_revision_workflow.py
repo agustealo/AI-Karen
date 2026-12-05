@@ -459,6 +459,40 @@ elif name != "curl":
             self.assertIs(abstain["abstention_matches"], False)
             self.assertIsNone(abstain["qualified_deduction_match"])
 
+    def test_compact_formalization_reports_bounded_rejection_stage(self):
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from scripts.ci.reviewed_formalization import reviewed_native_calibration_case
+
+        case_id = "quantity_conflict"
+        case, gold = reviewed_native_calibration_case(case_id)
+        binding, _, _, _ = probe._native_compact_formalization_request(case_id)
+        wire = {"statements": list(case.formal_premises), "candidate": gold.formal_candidate}
+        private = "UNTRUSTED_OUTPUT_NOT_FOR_REPORT"
+        variants = (
+            ("", "invalid_input", "invalid_input"),
+            ("x" * 65537, "invalid_input", "invalid_input"),
+            ("{", "invalid_json", "invalid_json"),
+            ('{"statements":[],"candidate":null,"candidate":null}', "invalid_json", "invalid_json"),
+            (json.dumps(dict(wire, extra=private)), "schema_rejected", "schema_rejected"),
+            (json.dumps(dict(wire, statements=[True])), "schema_rejected", "schema_rejected"),
+            (json.dumps(dict(wire, candidate=private)), "schema_valid", "canonical_validation"),
+            (json.dumps(dict(wire, statements=[])), "schema_valid", "canonical_validation"),
+            (json.dumps(wire), "schema_valid", None),
+            ('{"statements":[],"candidate":null}', "schema_valid", None),
+        )
+        for raw, projection, rejection in variants:
+            with self.subTest(projection=projection, rejection=rejection):
+                report = probe._inspect_native_compact_formalization(raw, binding, case_id)
+                self.assertEqual(report["compact_projection_status"], projection)
+                self.assertEqual(report["formalization_rejection_stage"], rejection)
+                if rejection:
+                    self.assertEqual(report["formalization_status"], "rejected")
+                    self.assertIsNone(report["reviewed_interpretation_mismatches"])
+                    self.assertIsNone(report["qualified_deduction_match"])
+                self.assertNotIn(private, json.dumps(report))
+                self.assertNotIn(binding.input_sha256, json.dumps(report))
+                self.assertIs(report["provider_identity_echo_proven"], False)
+
     def test_compact_formalization_rejects_wrong_source_and_unfaithful_deduction(self):
         from scripts.ci import ollama_live_cancellation_probe as probe
 
@@ -466,6 +500,9 @@ elif name != "curl":
         raw = json.dumps({"statements": ["formal:v1 fact +lamp_glows"],
                           "candidate": "formal:v1 fact -lamp_glows"})
         report = probe._inspect_native_compact_formalization(raw, binding, "conditional_conflict")
+        self.assertEqual(report["compact_projection_status"], "schema_valid")
+        self.assertIsNone(report["formalization_rejection_stage"])
+        self.assertEqual(report["reviewed_interpretation_mismatches"], ("reviewed_premise_missing", "unreviewed_premise_added"))
         self.assertIs(report["deduction_matches"], True)
         self.assertIs(report["reviewed_interpretation_match"], False)
         self.assertIs(report["qualified_deduction_match"], False)

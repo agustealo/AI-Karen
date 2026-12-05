@@ -416,10 +416,14 @@ def _inspect_native_compact_formalization(raw: str, binding, case_id: str) -> di
     if binding != expected:
         raise LiveInferenceProofError("native_compact_formalization_fixture_unverified")
     canonical = ""
+    projection_status = "invalid_input"
     if type(raw) is str and 0 < len(raw) <= 65536:
         try:
+            projection_status = "invalid_json"
             payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+            projection_status = "schema_rejected"
             if type(payload) is dict and Draft202012Validator(schema).is_valid(payload):
+                projection_status = "schema_valid"
                 # Only known source identities are reconstructed. All formal statements
                 # and abstention intent must originate from the completed model output.
                 row = binding.to_assessor_payload()["premises"][0]
@@ -433,8 +437,16 @@ def _inspect_native_compact_formalization(raw: str, binding, case_id: str) -> di
                 }, ensure_ascii=False, separators=(",", ":"))
         except (ValueError, TypeError, RecursionError, UnicodeError):
             canonical = ""
+            if projection_status == "schema_valid":
+                projection_status = "binding_rejected"
     report = _inspect_native_formalization(canonical, binding, case_id)
     report.update(
+        compact_projection_status=projection_status,
+        formalization_rejection_stage=(
+            projection_status if projection_status != "schema_valid"
+            else "canonical_validation" if report["formalization_status"] == "rejected"
+            else None
+        ),
         identity_scope="synthetic_harness_reconstructed_not_provider_bound",
         provider_identity_echo_proven=False,
         schema_conformance_proven=False,
@@ -456,6 +468,7 @@ def _inspect_native_formalization(raw: str, binding, case_id: str) -> dict:
         "formalization_status": inspection.status,
         "diagnostic_projection_valid": inspection.status in {"proposed", "abstained"},
         "reviewed_interpretation_match": scored["reviewed_interpretation_match"],
+        "reviewed_interpretation_mismatches": scored["reviewed_interpretation_mismatches"],
         "deduction_matches": scored["deduction_matches"],
         "qualified_deduction_match": scored["qualified_deduction_match"],
         "abstention_matches": scored["abstention_matches"],
@@ -721,7 +734,8 @@ async def _measure_native_stream_latency(
                 ))
             else:
                 outcome.update(formalization_status="incomplete", diagnostic_projection_valid=False,
-                               semantic_equivalence_proven=False, schema_conformance_proven=False)
+                               semantic_equivalence_proven=False, schema_conformance_proven=False,
+                               reviewed_interpretation_mismatches=None)
         elif assessment_binding is not None:
             from ai_karen_engine.services.response.response_validator import ResponseValidator
 

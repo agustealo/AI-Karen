@@ -1430,3 +1430,41 @@ def test_conditioned_report_credit_requires_selected_target(mutation):
     assert coverage["compact"]["gold_matched_assessment"] == int(valid)
     assert coverage["compact"]["raw_provider"]["scored"] == int(valid)
     assert coverage["compact"]["raw_provider"]["correct"] == int(valid)
+
+
+@pytest.mark.parametrize("variant,expected", [
+    ("exact", ()),
+    ("missing", ("reviewed_premise_missing",)),
+    ("additional", ("unreviewed_premise_added",)),
+    ("candidate", ("candidate_mismatch",)),
+    ("reverse", ("reviewed_premise_missing", "unreviewed_premise_added")),
+    ("alias_split", ("split_reviewed_alias",)),
+    ("invalid", ("formal_source_unbound",)),
+    ("wrong_fragment", ("fragment_mismatch",)),
+])
+def test_reviewed_fidelity_diagnostics_preserve_conservative_match(variant, expected):
+    from scripts.ci import reviewed_formalization as reviewed
+
+    case, gold = reviewed.reviewed_native_calibration_case("conditional_conflict")
+    premises = list(case.formal_premises)
+    candidate = gold.formal_candidate
+    if variant == "missing":
+        premises.pop()
+    elif variant == "additional":
+        premises.append("formal:v1 fact +UNREVIEWED")
+    elif variant == "candidate":
+        candidate = "formal:v1 fact +lamp_glows"
+    elif variant == "reverse":
+        premises[0] = "formal:v1 implies +lamp_glows +switch_on"
+    elif variant == "alias_split":
+        premises[1] = "formal:v1 fact +switch_is_on"
+    elif variant == "invalid":
+        candidate = "UNTRUSTED_OUTPUT_NOT_FOR_REPORT"
+    elif variant == "wrong_fragment":
+        premises = ["formal:v1 snapshot tank volume L 0 1/1"]
+        candidate = premises[0]
+    groups = (tuple(premises),)
+    reasons = reviewed._reviewed_representation_mismatches(case, gold, groups, candidate)
+    assert reasons == expected
+    assert reviewed._reviewed_representation_matches(case, gold, groups, candidate) is (not expected)
+    assert "UNTRUSTED_OUTPUT" not in repr(reasons)

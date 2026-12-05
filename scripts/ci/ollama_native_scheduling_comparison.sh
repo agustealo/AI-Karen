@@ -325,6 +325,22 @@ if len(sys.argv) > 3:
                 if compact_formalization and observation["formalization_status"] != "incomplete":
                     assert observation["identity_scope"] == "synthetic_harness_reconstructed_not_provider_bound"
                     assert observation["provider_identity_echo_proven"] is False
+                    projection = observation["compact_projection_status"]
+                    rejection = observation["formalization_rejection_stage"]
+                    assert projection in {"invalid_input", "invalid_json", "schema_rejected", "binding_rejected", "schema_valid"}
+                    if observation["formalization_status"] == "rejected":
+                        assert rejection == ("canonical_validation" if projection == "schema_valid" else projection)
+                    else:
+                        assert projection == "schema_valid" and rejection is None
+                reasons = observation.get("reviewed_interpretation_mismatches")
+                if reasons is not None:
+                    assert type(reasons) is list and len(reasons) == len(set(reasons))
+                    assert set(reasons) <= {"reviewed_representation_absent", "source_group_count_mismatch",
+                                            "formal_source_unbound", "fragment_mismatch", "split_reviewed_alias",
+                                            "reviewed_premise_missing", "unreviewed_premise_added", "candidate_mismatch"}
+                    assert observation["reviewed_interpretation_match"] is (not reasons)
+                else:
+                    assert observation.get("reviewed_interpretation_match") is None
                 assert observation["schema_conformance_proven"] is False
                 assert observation["semantic_equivalence_proven"] is False
                 assert observation["formalization_status"] in {"proposed", "abstained", "rejected", "incomplete"}
