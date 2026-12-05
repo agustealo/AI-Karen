@@ -549,28 +549,34 @@ held="$(docker run -d --name "$prefix-dns-held" --network "container:$anchor" "$
 retry held_ready
 # Match pinned upstream readKernelLeaseExpiry JSON contract (seconds).
 activity_lease() {
-  local label="$1" mode="$2"
-  docker exec "$egress" nft -j list set inet opensandbox dyn_allow_v4 > "$evidence/activity-lease-$label.json" || return 2
-  python - "$evidence/activity-lease-$label.json" "$a" "$mode" <<'PY'
-import json, sys
+  local label="$1" mode="$2" address="${3:-$a}" set_name=dyn_allow_v4
+  if [[ "$address" == *:* ]]; then set_name=dyn_allow_v6; fi
+  docker exec "$egress" nft -j list set inet opensandbox "$set_name" > "$evidence/activity-lease-$label.json" || return 2
+  python - "$evidence/activity-lease-$label.json" "$address" "$mode" "$set_name" <<'PY'
+import ipaddress, json, sys
 with open(sys.argv[1]) as f:
     data = json.load(f)
 sets = [x["set"] for x in data["nftables"] if "set" in x]
 assert len(sets) == 1
 entry = sets[0]
-assert (entry["family"], entry["table"], entry["name"]) == ("inet", "opensandbox", "dyn_allow_v4")
+assert (entry["family"], entry["table"], entry["name"]) == ("inet", "opensandbox", sys.argv[4])
 leases = {}
 for wrapper in entry.get("elem", []):
     elem = wrapper["elem"]
     address, expires = elem["val"], elem["expires"]
     assert isinstance(address, str) and type(expires) is int
     assert 0 <= expires <= 360, f"invalid lease duration: {expires}"
+    address = ipaddress.ip_address(address)
+    assert address.version == (6 if sys.argv[4] == "dyn_allow_v6" else 4)
     assert address not in leases
     leases[address] = expires
+target = ipaddress.ip_address(sys.argv[2])
 if sys.argv[3] == "absent":
-    assert sys.argv[2] not in leases, "revoked destination still present"
+    assert target not in leases, "revoked destination still present"
+elif sys.argv[3] == "present":
+    assert 0 < leases.get(target, 0) <= 360, "missing live destination grant"
 elif sys.argv[3] == "credited":
-    remaining = leases.get(sys.argv[2], 0)
+    remaining = leases.get(target, 0)
     if remaining <= 120:
         sys.exit(1)
     print(f"activity_lease_remaining_seconds={remaining}")
@@ -753,3 +759,81 @@ for target in "$a6" "$b6" "$v4"; do
 done
 record dual_stack_final_liveness
 record dual_stack_static_complete
+# Controlled AAAA records over the already qualified IPv4 DNS transport.
+# The DNS server shares the dual-stack IPv4 endpoint namespace, not the
+# workload namespace. Its application ports remain subject to policy.
+docker rm "$egress" >/dev/null
+egress=""
+docker rm -f "$dns_server" >/dev/null
+dns_server=""
+dns_server="$(docker run -d --name "$prefix-dual-dns" --network "container:${endpoints[5]}" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-serve "$a6")"
+dns6_tcp() {
+  timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-tcp6 "$@"
+}
+dns6_query() {
+  timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-query6 "$@"
+}
+retry dns6_tcp "$v4:15354" allowed.karen.test "$a6"
+retry dns6_tcp "$v4:15354" denied.karen.test "$a6"
+retry dns6_query "$v4:15354" allowed.karen.test "$a6"
+record ipv6_aaaa_upstream_baseline
+egress="$(docker run -d --name "$prefix-dual-dns-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
+  -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
+  -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$v4:15354" "$image")"
+retry api "$token" GET 200 '"policy"' ''
+dns6_tcp "$v4:53" allowed.karen.test deny
+dns6_query "$v4:53" denied.karen.test deny
+for target in "$a6" "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+activity_lease aaaa-initial absent "$a6"
+record ipv6_aaaa_default_deny
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+# Before any authorized resolution, policy admission alone is insufficient.
+dns6_tcp "$v4:53" denied.karen.test deny
+activity_lease aaaa-before-query absent "$a6"
+probe deny "$a6"
+dns6_tcp "$v4:53" allowed.karen.test "$a6"
+activity_lease aaaa-tcp present "$a6"
+probe allow "$a6"
+udp allow "$a6"
+for target in "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+  activity_lease "aaaa-cross-${target//:/_}" absent "$target"
+done
+record ipv6_aaaa_tcp_authorized
+api "$token" DELETE 200 dropped-observed "$domain_targets"
+activity_lease aaaa-tcp-revoked absent "$a6"
+probe deny "$a6"
+# Independent UDP authorization: no preceding TCP query can hide a missing grant.
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+activity_lease aaaa-udp-before absent "$a6"
+dns6_query "$v4:53" allowed.karen.test "$a6"
+activity_lease aaaa-udp present "$a6"
+probe allow "$a6"
+udp allow "$a6"
+dns6_query "$v4:53" denied.karen.test deny
+probe deny "$b6"
+probe deny "$v4"
+record ipv6_aaaa_udp_authorized
+api "$token" DELETE 200 dropped-observed "$domain_targets"
+activity_lease aaaa-final-revoked absent "$a6"
+dns6_tcp "$v4:53" allowed.karen.test deny
+dns6_query "$v4:53" allowed.karen.test deny
+for target in "$a6" "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+rules aaaa_revoked
+record ipv6_aaaa_revocation
+docker stop -t 15 "$egress" >/dev/null
+for target in "$a6" "$b6" "$v4"; do
+  retry probe allow "$target"
+  retry udp allow "$target"
+done
+retry dns6_tcp "$v4:15354" allowed.karen.test "$a6"
+record ipv6_aaaa_final_liveness
+record ipv6_aaaa_complete

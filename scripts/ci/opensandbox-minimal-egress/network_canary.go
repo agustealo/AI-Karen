@@ -43,10 +43,12 @@ func fixtureDNSReply(q []byte, addr net.IP) []byte {
    reply[3] |= 2 // SERVFAIL: reachable resolver, no address authorization.
   } else if strings.Join(labels, ".") != "allowed.karen.test" && strings.Join(labels, ".") != "denied.karen.test" {
    reply[3] |= 3
-  } else if typ == 1 {
+  } else if (typ == 1 && addr.To4() != nil) || (typ == 28 && addr.To4() == nil && addr.To16() != nil) {
+   payload := addr.To4()
+   if typ == 28 { payload = addr.To16() }
    reply[7] = 1
-   reply = append(reply, 0xc0, 0x0c, 0,1,0,1,0,0,0,60,0,4)
-   reply = append(reply, addr.To4()...)
+   reply = append(reply, 0xc0, 0x0c, 0,byte(typ),0,1,0,0,0,60,0,byte(len(payload)))
+   reply = append(reply, payload...)
   }
  return reply
 }
@@ -160,17 +162,19 @@ func run(args []string) error {
  if len(args)==1 && args[0]=="socket-privilege" {return checkSocketPrivilege()}
  if len(args) == 2 && args[0] == "dns-serve" {
   if args[1] == "servfail" { return fixtureDNS(nil) }
-  ip := net.ParseIP(args[1]).To4()
-  if ip == nil { return fmt.Errorf("invalid DNS fixture address") }
+  if _, err := transportFamily("tcp",args[1]); err != nil { return err }
+  ip := net.ParseIP(args[1])
   return fixtureDNS(ip)
  }
- if len(args) == 4 && args[0] == "dns-tcp" {
+ if len(args) == 4 && (args[0] == "dns-tcp" || args[0] == "dns-tcp6") {
+  qtype, rdlen := uint16(1), 4
+  if args[0] == "dns-tcp6" { qtype, rdlen = 28, 16 }
   q := []byte{0x4b,0x52,1,0,0,1,0,0,0,0,0,0}
   for _, label := range strings.Split(args[2],".") {
    if len(label)==0 || len(label)>63 { return fmt.Errorf("invalid DNS label") }
    q=append(q,byte(len(label))); q=append(q,[]byte(label)...)
   }
-  q=append(q,0,0,1,0,1)
+  q=append(q,0,0,byte(qtype),0,1)
   c,err:=net.DialTimeout("tcp4",args[1],2*time.Second)
   if err!=nil{return err}; defer c.Close()
   if err=c.SetDeadline(time.Now().Add(5*time.Second));err!=nil{return err}
@@ -196,25 +200,29 @@ func run(args []string) error {
   owner,off,err:=dnsName(reply,len(q))
   if err!=nil{return err}
   if owner!=strings.ToLower(args[2]){return fmt.Errorf("unexpected TCP DNS owner %q",owner)}
-  if off+14>len(reply){return fmt.Errorf("truncated TCP DNS answer")}
+  if off+10+rdlen>len(reply){return fmt.Errorf("truncated TCP DNS answer")}
   rr:=reply[off:]
-  if binary.BigEndian.Uint16(rr[0:2])!=1||binary.BigEndian.Uint16(rr[2:4])!=1||binary.BigEndian.Uint16(rr[8:10])!=4{return fmt.Errorf("unexpected TCP DNS type/class/length")}
-  if net.IP(rr[10:14]).String()!=args[3]{return fmt.Errorf("unexpected TCP DNS address %s",net.IP(rr[10:14]))}
+  if binary.BigEndian.Uint16(rr[0:2])!=qtype||binary.BigEndian.Uint16(rr[2:4])!=1||int(binary.BigEndian.Uint16(rr[8:10]))!=rdlen{return fmt.Errorf("unexpected TCP DNS type/class/length")}
+  expected:=net.ParseIP(args[3])
+  if expected==nil || (expected.To4()!=nil)!=(qtype==1) || !net.IP(rr[10:10+rdlen]).Equal(expected){return fmt.Errorf("unexpected TCP DNS address %s",net.IP(rr[10:10+rdlen]))}
   return nil
  }
- if len(args) == 4 && args[0] == "dns-query" {
+ if len(args) == 4 && (args[0] == "dns-query" || args[0] == "dns-query6") {
+  family := "ip4"
+  if args[0] == "dns-query6" { family = "ip6" }
   ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
   defer cancel()
   resolver := &net.Resolver{PreferGo:true, Dial:func(ctx context.Context, network, _ string)(net.Conn,error){
    return (&net.Dialer{}).DialContext(ctx, network, args[1])
   }}
-  ips, err := resolver.LookupIP(ctx, "ip4", args[2]+".")
+  ips, err := resolver.LookupIP(ctx, family, args[2]+".")
   if args[3] == "deny" {
    var de *net.DNSError
    if errors.As(err, &de) && de.IsNotFound { return nil }
    return fmt.Errorf("expected DNS NXDOMAIN, got %v", err)
   }
-  if err != nil || len(ips) != 1 || ips[0].String() != args[3] { return fmt.Errorf("unexpected DNS answer %v: %v", ips,err) }
+  expected := net.ParseIP(args[3])
+  if err != nil || len(ips) != 1 || expected == nil || (expected.To4()!=nil)!=(family=="ip4") || !ips[0].Equal(expected) { return fmt.Errorf("unexpected DNS answer %v: %v", ips,err) }
   return nil
  }
  if len(args) == 1 && (args[0] == "serve" || args[0] == "serve6") {
