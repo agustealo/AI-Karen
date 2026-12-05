@@ -23,16 +23,9 @@ const marker = "karen-egress-fixture"
 
 // DNS fixture accepts only a single uncompressed IN question. No recursion,
 // external network, or general-purpose DNS forwarding.
-func fixtureDNS(addr net.IP) error {
- p, err := net.ListenPacket("udp4", "0.0.0.0:15354")
- if err != nil { return err }
- defer p.Close()
- buf := make([]byte, 4096)
- for {
-  n, peer, err := p.ReadFrom(buf)
-  if err != nil { return err }
-  q := buf[:n]
-  if n < 17 || binary.BigEndian.Uint16(q[4:6]) != 1 || q[2]&0x80 != 0 { continue }
+func fixtureDNSReply(q []byte, addr net.IP) []byte {
+ n := len(q)
+  if n < 17 || binary.BigEndian.Uint16(q[4:6]) != 1 || q[2]&0x80 != 0 { return nil }
   i := 12
   var labels []string
   for i < n {
@@ -41,19 +34,55 @@ func fixtureDNS(addr net.IP) error {
    if k > 63 || i+k > n { i = n; break }
    labels = append(labels, string(q[i:i+k])); i += k
   }
-  if i+4 > n || q[i-1] != 0 || binary.BigEndian.Uint16(q[i+2:i+4]) != 1 { continue }
+  if i+4 > n || q[i-1] != 0 || binary.BigEndian.Uint16(q[i+2:i+4]) != 1 { return nil }
   typ := binary.BigEndian.Uint16(q[i:i+2])
   reply := append([]byte(nil), q[:i+4]...)
   binary.BigEndian.PutUint16(reply[2:4], 0x8180)
   for j := 6; j < 12; j++ { reply[j] = 0 }
-  if strings.Join(labels, ".") != "allowed.karen.test" {
+  if strings.Join(labels, ".") != "allowed.karen.test" && strings.Join(labels, ".") != "denied.karen.test" {
    reply[3] |= 3
   } else if typ == 1 {
    reply[7] = 1
    reply = append(reply, 0xc0, 0x0c, 0,1,0,1,0,0,0,60,0,4)
    reply = append(reply, addr.To4()...)
   }
-  if _, err := p.WriteTo(reply, peer); err != nil { return err }
+ return reply
+}
+
+func fixtureDNS(addr net.IP) error {
+ p, err := net.ListenPacket("udp4", "0.0.0.0:15354")
+ if err != nil { return err }
+ defer p.Close()
+ tcp, err := net.Listen("tcp4", "0.0.0.0:15354")
+ if err != nil { return err }
+ defer tcp.Close()
+ go func() {
+  for {
+   c, err := tcp.Accept()
+   if err != nil { return }
+   go func(c net.Conn) {
+    defer c.Close()
+    if c.SetDeadline(time.Now().Add(5*time.Second)) != nil { return }
+    var size [2]byte
+    if _, err := io.ReadFull(c,size[:]); err != nil { return }
+    n := int(binary.BigEndian.Uint16(size[:]))
+    if n < 17 || n > 4096 { return }
+    q := make([]byte,n)
+    if _, err := io.ReadFull(c,q); err != nil { return }
+    reply := fixtureDNSReply(q,addr)
+    if reply == nil { return }
+    binary.BigEndian.PutUint16(size[:],uint16(len(reply)))
+    if _, err := c.Write(append(size[:],reply...)); err != nil { return }
+   }(c)
+  }
+ }()
+ buf := make([]byte,4096)
+ for {
+  n, peer, err := p.ReadFrom(buf)
+  if err != nil { return err }
+  reply := fixtureDNSReply(buf[:n],addr)
+  if reply == nil { continue }
+  if _, err := p.WriteTo(reply,peer); err != nil { return err }
  }
 }
 
@@ -62,6 +91,34 @@ func run(args []string) error {
   ip := net.ParseIP(args[1]).To4()
   if ip == nil { return fmt.Errorf("invalid DNS fixture address") }
   return fixtureDNS(ip)
+ }
+ if len(args) == 4 && args[0] == "dns-tcp" {
+  q := []byte{0x4b,0x52,1,0,0,1,0,0,0,0,0,0}
+  for _, label := range strings.Split(args[2],".") {
+   if len(label)==0 || len(label)>63 { return fmt.Errorf("invalid DNS label") }
+   q=append(q,byte(len(label))); q=append(q,[]byte(label)...)
+  }
+  q=append(q,0,0,1,0,1)
+  c,err:=net.DialTimeout("tcp4",args[1],2*time.Second)
+  if err!=nil{return err}; defer c.Close()
+  if err=c.SetDeadline(time.Now().Add(5*time.Second));err!=nil{return err}
+  var size [2]byte
+  binary.BigEndian.PutUint16(size[:],uint16(len(q)))
+  if _,err=c.Write(append(size[:],q...));err!=nil{return err}
+  if _,err=io.ReadFull(c,size[:]);err!=nil{return err}
+  n:=int(binary.BigEndian.Uint16(size[:]))
+  if n<len(q)||n>4096{return fmt.Errorf("invalid DNS response size")}
+  reply:=make([]byte,n)
+  if _,err=io.ReadFull(c,reply);err!=nil{return err}
+  if reply[0]!=q[0]||reply[1]!=q[1]||reply[2]&0x80==0||reply[2]&2!=0||binary.BigEndian.Uint16(reply[4:6])!=1||string(reply[12:len(q)])!=string(q[12:]){return fmt.Errorf("invalid DNS response identity")}
+  answers:=binary.BigEndian.Uint16(reply[6:8])
+  if args[3]=="deny" {
+   if reply[3]&15==3&&answers==0{return nil}
+   return fmt.Errorf("expected TCP DNS NXDOMAIN")
+  }
+  rr:=reply[len(q):]
+  if reply[3]&15!=0||answers!=1||len(rr)<16||rr[0]!=0xc0||rr[1]!=0x0c||binary.BigEndian.Uint16(rr[2:4])!=1||binary.BigEndian.Uint16(rr[4:6])!=1||binary.BigEndian.Uint16(rr[10:12])!=4||net.IP(rr[12:16]).String()!=args[3]{return fmt.Errorf("unexpected TCP DNS answer")}
+  return nil
  }
  if len(args) == 4 && args[0] == "dns-query" {
   ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

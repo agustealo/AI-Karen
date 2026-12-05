@@ -357,8 +357,15 @@ dns_server="$(docker run -d --name "$prefix-dns" --network "container:${endpoint
 dns_query() {
   timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-query "$@"
 }
+dns_tcp() {
+  timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-tcp "$@"
+}
 retry dns_query "$resolver:15354" allowed.karen.test "$a"
+retry dns_query "$resolver:15354" denied.karen.test "$a"
+retry dns_tcp "$resolver:15354" allowed.karen.test "$a"
+retry dns_tcp "$resolver:15354" denied.karen.test "$a"
 record dns_upstream_baseline
+record dns_tcp_upstream_baseline
 docker rm "$egress" >/dev/null
 egress=""
 egress="$(docker run -d --name "$prefix-dns-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
@@ -371,12 +378,17 @@ probe deny "$resolver"
 udp deny "$resolver"
 probe deny "$a"
 dns_query "$resolver:53" allowed.karen.test deny
+dns_tcp "$resolver:53" allowed.karen.test deny
 record dns_default_deny
+record dns_tcp_default_deny
 domain_allow='{"defaultAction":"deny","egress":[{"action":"allow","target":"allowed.karen.test"}]}'
 api "$token" POST 200 '"status":"ok"' "$domain_allow"
 dns_query "$resolver:53" allowed.karen.test "$a"
 record dns_authorized_resolution
 dns_query "$resolver:53" denied.karen.test deny
+dns_tcp "$resolver:53" denied.karen.test deny
+dns_tcp "$resolver:53" allowed.karen.test "$a"
+record dns_tcp_authorized_resolution
 probe allow "$a"
 probe deny "$b"
 probe deny "$resolver"
@@ -387,8 +399,12 @@ api "$token" POST 200 '"status":"ok"' "$deny"
 dns_query "$resolver:53" allowed.karen.test deny
 probe deny "$a"
 rules dns_revoked
+dns_tcp "$resolver:53" allowed.karen.test deny
 record dns_domain_revoked
+record dns_tcp_domain_revoked
 docker stop -t 15 "$egress" >/dev/null
 retry dns_query "$resolver:15354" allowed.karen.test "$a"
+retry dns_tcp "$resolver:15354" allowed.karen.test "$a"
+record dns_tcp_final_liveness
 record dns_final_liveness
 record dns_functional_lab_complete
