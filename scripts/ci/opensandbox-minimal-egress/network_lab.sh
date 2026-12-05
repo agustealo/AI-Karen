@@ -623,3 +623,46 @@ retry probe allow "$a"
 retry probe allow "$b"
 record dns_activity_final_liveness
 record dns_activity_revocation_complete
+# Physical upstream outage, distinct from reachable SERVFAIL. Seed A and
+# remove only the DNS service; the resolver namespace and HTTP/UDP canary
+# remain live. Keep all application traffic away from A until lease expiry.
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+dns_tcp "$resolver:53" allowed.karen.test "$a"
+rules outage_seeded
+docker rm -f "$dns_server" >/dev/null
+dns_server=""
+record dns_upstream_process_removed
+# Authorized proxy response must fail without granting any address.
+dns_tcp "$resolver:53" allowed.karen.test servfail
+dns_tcp "$resolver:53" denied.karen.test deny
+probe deny "$b"
+probe deny "$resolver"
+udp deny "$resolver"
+record dns_outage_fail_closed
+sleep 135
+rules outage_elapsed
+activity_lease outage-expired absent
+probe deny "$a"
+record dns_outage_lease_expired
+# Restore a different address, without changing policy or querying the
+# authorized name until the negative reachability control has passed.
+dns_server="$(docker run -d --name "$prefix-dns-outage-recovered" --network "container:${endpoints[2]}" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-serve "$b")"
+probe deny "$b"
+retry dns_tcp "$resolver:53" allowed.karen.test "$b"
+probe allow "$b"
+probe deny "$a"
+rules outage_recovered
+record dns_outage_authorized_recovery
+api "$token" DELETE 200 dropped-observed "$domain_targets"
+probe deny "$a"
+probe deny "$b"
+docker stop -t 15 "$egress" >/dev/null
+retry probe allow "$a"
+retry probe allow "$b"
+retry probe allow "$resolver"
+retry udp allow "$resolver"
+retry dns_tcp "$resolver:15354" allowed.karen.test "$b"
+record dns_outage_final_liveness
+record dns_outage_complete
