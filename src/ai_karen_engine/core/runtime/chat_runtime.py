@@ -90,6 +90,7 @@ if TYPE_CHECKING:
     from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
     from ai_karen_engine.core.model_runtime.provider_execution import StructuredTransportCompletion
     from ai_karen_engine.services.response.response_contracts import (
+        CompactPremiseAssessmentObservation,
         PremiseAssessmentInput, PremiseAssessmentProposal, PremiseFormalizationProposal,
     )
 
@@ -6590,6 +6591,67 @@ class ChatRuntime:
         # result. An explicit abstention is not a successful deduction.
         return _FormalizationObservation(inspection.status, proposal, transport)
 
+    async def _observe_compact_premise_assessment(
+        self, request, decision, plan, meter, candidate, binding,
+    ) -> Optional[tuple[CompactPremiseAssessmentObservation, _ConsumedAssessmentTransport]]:
+        """Explicit experimental observation, never a production delivery verdict.
+
+        Share the original single-use candidate capture with formalization.
+        An eventual evaluator must select one purpose, not renew the capture
+        or execute both purposes against the same authorization.
+        """
+        from ai_karen_engine.services.response.response_contracts import (
+            CompactPremiseAssessmentInput, PremiseAssessmentInput,
+        )
+        from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+        if (
+            type(binding) is not PremiseAssessmentInput
+            or not binding.supports_formalization()
+            or len(binding.premises) != 1
+            or not isinstance(request.context, ChatExecutionContext)
+            or not isinstance(meter, ExecutionBudgetMeter)
+            or not isinstance(plan, AuthorizedExecutionPlan)
+            or not isinstance(decision, ExecutionDecision)
+        ):
+            return None
+        compact = CompactPremiseAssessmentInput(binding)
+        context = request.context
+        capture = vars(context).get("_formalization_candidate_capture")
+        if type(capture) is not _CapturedFormalizationCandidate:
+            return None
+        calls_before = meter.model_calls
+        consumed: list[_ConsumedAssessmentTransport] = []
+        result = await self._execute_bound_assessment(
+            request, decision, plan, meter, candidate,
+            binding=compact, consumed_evidence=consumed,
+        )
+        if result is None or len(consumed) != 1:
+            return None
+        transport = consumed[0]
+        observation = await ResponseValidator.inspect_compact_premise_assessment(
+            compact, transport.completion, result,
+            context=context, plan=plan, meter=meter,
+        )
+        # Recheck after the validator's await; mutation or reauthorization
+        # during inspection must not transfer the original observation.
+        if not (
+            observation is not None
+            and transport.result is result
+            and capture.matches(request, decision, plan, meter, candidate, binding)
+            and self._composition.runtime_policy.verifies_chat_model_policy(
+                context=context, plan=plan,
+            )
+            and 0 < calls_before < meter.model_calls <= decision.max_model_calls
+            and meter.model_calls == calls_before + 1
+            and observation.input_sha256 == capture.input_sha256
+            and transport.admission.verifies_consumed_structured_completion(
+                transport.completion, result,
+            )
+        ):
+            return None
+        return observation, transport
+
     async def _execute_bound_assessment(
         self, request, decision, plan, meter, candidate, *, binding,
         consumed_evidence: Optional[list[_ConsumedAssessmentTransport]] = None,
@@ -6605,7 +6667,8 @@ class ChatRuntime:
         from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
         from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
         from ai_karen_engine.services.response.response_contracts import (
-            PremiseAssessmentInput, PremiseFormalizationInput, ResearchAssessmentInput,
+            CompactPremiseAssessmentInput, PremiseAssessmentInput,
+            PremiseFormalizationInput, ResearchAssessmentInput,
         )
         from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
 
@@ -6623,10 +6686,14 @@ class ChatRuntime:
                 return None
             mode = "research_assessment"
             messages = ResponsePromptBuilder.build_research_assessment_messages(binding)
-        elif type(binding) in (PremiseAssessmentInput, PremiseFormalizationInput):
+        elif type(binding) in (
+            PremiseAssessmentInput, PremiseFormalizationInput, CompactPremiseAssessmentInput,
+        ):
             formalizing = type(binding) is PremiseFormalizationInput
-            assessment = binding.assessment if formalizing else binding
-            if formalizing and not (
+            compacting = type(binding) is CompactPremiseAssessmentInput
+            experimental = formalizing or compacting
+            assessment = binding.assessment if experimental else binding
+            if experimental and not (
                 type(assessment) is PremiseAssessmentInput
                 and assessment.supports_formalization()
                 and isinstance(context, ChatExecutionContext)
@@ -6678,6 +6745,9 @@ class ChatRuntime:
             if formalizing:
                 mode = "premise_formalization"
                 messages = ResponsePromptBuilder.build_premise_formalization_messages(assessment)
+            elif compacting:
+                mode = "premise_assessment_compact_v2"
+                messages = ResponsePromptBuilder.build_compact_premise_assessment_messages(binding)
             else:
                 mode = "premise_assessment"
                 messages = ResponsePromptBuilder.build_premise_assessment_messages(assessment)
@@ -6710,7 +6780,7 @@ class ChatRuntime:
                 extra={"stage": "policy_scope", "assessment_kind": mode, "predicate": policy_rejection},
             )
             return None
-        if mode == "premise_formalization":
+        if mode in {"premise_formalization", "premise_assessment_compact_v2"}:
             captured_candidate = vars(context).get("_formalization_candidate_capture")
             if not (
                 type(captured_candidate) is _CapturedFormalizationCandidate

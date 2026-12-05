@@ -1425,20 +1425,38 @@ class DirectCapabilityExecutor:
                 "action_id": action_id,
             },
         )
+        # A fresh plugin policy must not renew the parent chat's clock.
+        # Read the deadline for the already-reserved action (not a new quota).
+        remaining_ms = await meter.remaining_admitted_duration_ms()
+        if remaining_ms <= 0:
+            return DirectCapabilityResult(
+                handled=True, degraded=True,
+                text="Plugin execution budget exhausted. No action was run.",
+                error="plugin_action_budget_exhausted",
+            )
         try:
-            execution = await service.execute_plugin(
-                plugin_name=plugin_id,
-                parameters=dict(parameters),
-                user_id=str(principal.user_id),
-                tenant_id=str(principal.tenant_id),
-                session_id=request.context.session_id,
-                conversation_id=request.context.conversation_id,
-                correlation_id=request.context.correlation_id,
-                roles=list(principal.roles or []),
-                permissions=granted,
-                # Never reuse plugin.inspect as an execution grant. The
-                # application service mints its own fresh RuntimePolicy plan.
-                authorized_plan=None,
+            execution = await asyncio.wait_for(
+                service.execute_plugin(
+                    plugin_name=plugin_id,
+                    parameters=dict(parameters),
+                    user_id=str(principal.user_id),
+                    tenant_id=str(principal.tenant_id),
+                    session_id=request.context.session_id,
+                    conversation_id=request.context.conversation_id,
+                    correlation_id=request.context.correlation_id,
+                    roles=list(principal.roles or []),
+                    permissions=granted,
+                    # Never reuse plugin.inspect as an execution grant. The
+                    # application service mints its own fresh RuntimePolicy plan.
+                    authorized_plan=None,
+                ),
+                timeout=remaining_ms / 1000.0,
+            )
+        except asyncio.TimeoutError:
+            return DirectCapabilityResult(
+                handled=True, degraded=True,
+                text="The plugin action exceeded its execution deadline. I cannot confirm its outcome.",
+                error="plugin_action_deadline_exhausted",
             )
         except Exception as exc:
             logger.warning(
@@ -1456,6 +1474,14 @@ class DirectCapabilityExecutor:
                 handled=True, degraded=True,
                 text="The plugin action failed. I cannot confirm an execution.",
                 error="plugin_action_execution_unavailable",
+            )
+        # A cancellation-resistant handler can return normally after the
+        # deadline. A late receipt is not an on-time successful execution.
+        if await meter.remaining_admitted_duration_ms() <= 0:
+            return DirectCapabilityResult(
+                handled=True, degraded=True,
+                text="The plugin action exceeded its execution deadline. I cannot confirm its outcome.",
+                error="plugin_action_deadline_exhausted",
             )
         output = execution.result if isinstance(execution.result, dict) else None
         completed = (

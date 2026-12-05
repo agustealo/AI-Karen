@@ -319,6 +319,54 @@ class PremiseAssessmentProposal:
 
 
 @dataclass(frozen=True, slots=True)
+class CompactPremiseAssessmentInput:
+    """Experimental single-premise wire purpose, never a v1 proposal or grant."""
+
+    assessment: PremiseAssessmentInput = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.assessment) is not PremiseAssessmentInput
+            or len(self.assessment.premises) != 1
+            or len(self.assessment.candidate) > 65536
+            or len(self.assessment.premises[0]) > 65536
+        ):
+            raise ValueError("invalid_compact_assessment_input")
+
+    def to_assessor_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": "premise_assessment_compact_v2",
+            "candidate": self.assessment.candidate,
+            "premises": [{"ordinal": 0, "content": self.assessment.premises[0]}],
+        }
+
+    def to_response_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "label": self.assessment.to_response_schema()["properties"]["label"],
+                "evidence_ordinals": {
+                    "type": "array", "items": {"type": "integer", "const": 0},
+                    "minItems": 1, "maxItems": 1, "uniqueItems": True,
+                },
+            },
+            "required": ["label", "evidence_ordinals"],
+            "additionalProperties": False,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CompactPremiseAssessmentObservation:
+    """Diagnostic observation with runtime-derived identities, not delivery authority."""
+
+    input_sha256: str
+    label: ResearchAssessmentLabel
+    evidence_refs: tuple[tuple[int, str], ...]
+    wire_schema_version: Literal["premise_assessment_compact_v2"] = "premise_assessment_compact_v2"
+    binding_authority: Literal["runtime_derived"] = "runtime_derived"
+
+
+@dataclass(frozen=True, slots=True)
 class PremiseFormalizationInput:
     """Distinct internal execution purpose; not an authorization grant."""
 
