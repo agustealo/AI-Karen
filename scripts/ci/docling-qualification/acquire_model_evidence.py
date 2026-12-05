@@ -15,17 +15,13 @@ import tempfile
 from pathlib import Path
 
 from huggingface_hub import HfApi, hf_hub_download
+from layout_profiles import select_models, require
 
 ROOT = Path(__file__).resolve().parent
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
-
-
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise RuntimeError(message)
 
 
 def digest_file(path: Path) -> str:
@@ -39,24 +35,22 @@ def digest_file(path: Path) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--materialize", type=Path, help="new qualification-only asset directory")
+    parser.add_argument("--layout", choices=("heron", "heron-101"), default="heron")
     args = parser.parse_args()
     output = args.materialize
     if output is not None:
         require(not output.exists(), "refusing to overwrite asset directory")
     manifest = json.loads((ROOT / "advanced-model-candidates.json").read_text())
-    require(manifest["schema_version"] == 1 and manifest["scope"] == "qualification_only",
-            "unexpected candidate manifest")
-    require(len(manifest["models"]) == 2, "unexpected model count")
+    models = select_models(manifest, args.layout)
+
     api = HfApi(endpoint="https://huggingface.co", token=False)
     receipts = []
     total = 0
     with tempfile.TemporaryDirectory() as directory:
         staging = Path(directory) / 'verified'
         staging.mkdir()
-        for model in manifest["models"]:
+        for model in models:
             repo = model["repo_id"]
-            require(repo in {"docling-project/docling-layout-heron", "docling-project/docling-models"},
-                    "repository not approved for qualification")
             info = api.model_info(repo, revision=model["source_ref"], files_metadata=True, token=False)
             revision = info.sha or ""
             require(SHA.fullmatch(revision) is not None, "immutable revision missing")
@@ -112,7 +106,7 @@ def main() -> None:
             # Publish only after every requested asset has passed all checks.
             shutil.copytree(staging, output)
     print(json.dumps({"scope": "public_model_acquisition_only", "status": "passed",
-                      "total_bytes": total, "models": receipts}, indent=2, sort_keys=True))
+                      "layout_profile": args.layout, "total_bytes": total, "models": receipts}, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":
