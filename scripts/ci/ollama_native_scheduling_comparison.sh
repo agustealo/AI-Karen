@@ -427,7 +427,8 @@ if len(sys.argv) > 3:
                     detail = observation["canonical_rejection_detail"]
                     if rejection == "canonical_validation":
                         assert detail in {
-                            "abstention_shape_mismatch", "candidate_unbound",
+                            "abstention_empty_statements_with_candidate",
+                            "abstention_null_candidate_with_statements", "candidate_unbound",
                             "premise_unbound_to_candidate_fragment", "combined_source_unbound",
                             "canonical_rejection_unattributed",
                         }
