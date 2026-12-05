@@ -16,6 +16,7 @@ from docling_core.transforms.chunker.hierarchical_chunker import (
 from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
 from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
 from docling_core.types.doc import DoclingDocument
+from docling_core.types.doc.document import DocItem
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
@@ -57,10 +58,35 @@ def fixture_tokenizer() -> HuggingFaceTokenizer:
     return HuggingFaceTokenizer(tokenizer=fast, max_tokens=BUDGET)
 
 
+def verify_chunk_source(item: DocItem, source: DocItem, *, mode: str, record) -> str:
+    """Validate exact SDK metadata; the original document owns full source data.
+
+    HybridChunker round-trips fitting chunks through DocChunk.export_json_dict().
+    DocMeta.doc_items is declared as list[DocItem]; subtype-only fields are not
+    carried by that JSON representation. The full source snapshot is checked
+    independently, and every base field, including provenance, must match.
+    """
+    actual = item.model_dump(mode="json")
+    if type(item) is type(source):
+        expected = source.model_dump(mode="json")
+        representation = "full"
+    elif mode == "hybrid" and type(item) is DocItem:
+        expected = source.model_dump(mode="json", include=set(DocItem.model_fields))
+        representation = "base_doc_item_projection"
+    else:
+        raise RuntimeError(f"{mode}: unexpected source metadata type {type(item).__name__}")
+    if actual != expected:
+        record("chunk_source_mismatch", mode=mode, ref=item.self_ref,
+               representation=representation, actual=actual, expected=expected)
+    require(actual == expected, f"{mode}: source item altered")
+    return representation
+
+
 def prove_chunks(doc: DoclingDocument, *, record) -> dict:
     require(version("docling-core") == "2.109.0", "chunk candidate changed")
     original = doc.model_dump(mode="json")
     source_items = {item.self_ref: item for item in [*doc.texts, *doc.tables]}
+    source_snapshots = {ref: item.model_dump(mode="json") for ref, item in source_items.items()}
     expected_refs = set(source_items)
     require(len(expected_refs) == 4, "unexpected fixture source items")
     baseline = list(HierarchicalChunker().chunk(dl_doc=doc))
@@ -95,12 +121,14 @@ def prove_chunks(doc: DoclingDocument, *, record) -> dict:
         refs = [ref for entry in entries for ref in entry["refs"]]
         require(set(refs) == expected_refs and len(refs) == len(expected_refs),
                 f"{mode}: missing, duplicated or unknown source references")
+        representations = set()
         for chunk in chunks:
             require(not chunk.meta.headings, f"{mode}: fabricated heading metadata")
             for item in chunk.meta.doc_items:
                 source = source_items[item.self_ref]
-                require(item.model_dump(mode="json") == source.model_dump(mode="json"),
-                        f"{mode}: source item altered")
+                require(source.model_dump(mode="json") == source_snapshots[item.self_ref],
+                        f"{mode}: canonical source item altered")
+                representations.add(verify_chunk_source(item, source, mode=mode, record=record))
                 require(len(item.prov) == 1 and item.prov[0].page_no == 1,
                         f"{mode}: invalid source page")
                 box = item.prov[0].bbox
@@ -109,10 +137,25 @@ def prove_chunks(doc: DoclingDocument, *, record) -> dict:
                 require(0 <= min(box.l, box.r) < max(box.l, box.r) <= 612 and
                         0 <= min(box.t, box.b) < max(box.t, box.b) <= 792,
                         f"{mode}: invalid source locator bounds")
+        # A copied metadata item with lost provenance must fail even if its
+        # source reference still resolves to the unchanged original document.
+        control = chunks[0].meta.doc_items[0]
+        damaged = control.model_copy(update={"prov": []})
+        try:
+            verify_chunk_source(damaged, source_items[control.self_ref],
+                                mode=mode, record=lambda *args, **kwargs: None)
+        except RuntimeError as exc:
+            require(str(exc) == f"{mode}: source item altered",
+                    f"{mode}: negative control rejected for unexpected reason")
+        else:
+            raise RuntimeError(f"{mode}: missing provenance accepted")
+        require(doc.model_dump(mode="json") == original, f"{mode}: chunking mutated document")
         if mode == "hybrid":
             require(all(entry["tokens"] <= BUDGET for entry in entries),
                     "hybrid: contextualized token budget exceeded")
         receipts[mode] = {"chunks": len(chunks), "source_refs": len(refs),
+                          "source_metadata_representations": sorted(representations),
+                          "lost_provenance_negative_control": "rejected",
                           "max_contextualized_fixture_tokens": max(e["tokens"] for e in entries)}
     require(doc.model_dump(mode="json") == original, "chunking mutated document")
     return {"scope": "one_page_advanced_chunk_conservation",
