@@ -215,3 +215,6 @@ V3 `9b60597d0964972ce81a1449789615b85d568643`, native job 145571214267: 2/4 qual
 ### KMODEL-PERF-01C: conversation contract v2
 
 Baseline V4 authenticated job 145576256954: ordinary chat completed in 16.317s (713 reported input tokens; 3,649 fixed instruction characters of 3,716 total). Governed direct_support calibration exceeded 30s. Concise contract reduces fixed characters to 3168; existing behavioral assertions retained and character guard tightened. This is a conservative wording-only experiment, not contextual routing or a measured latency improvement. The earlier 50% footprint target is not met. All authority, assembly, truncation, model selection and execution deadlines remain unchanged. Fresh regression and live inference evidence required.
+
+
+KMODEL-PERF-01D: Chat System Burn job 145589796057 failed 1/52 in the name/output hygiene group on the prior compact revision. Restored all three exact conversation-turn obligations from test_prompt_turn_order.py without modifying that test or relaxing the 3168-character guard. Static phrase checks only; fresh execution required. Preserve active qualification before promotion.
