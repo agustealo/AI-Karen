@@ -462,3 +462,43 @@ retry probe allow "$b"
 retry dns_query "$resolver:15354" allowed.karen.test "$b"
 record dns_lease_final_liveness
 record dns_lease_rotation_complete
+# Independent renewal failure experiment. Seed an inactive destination and
+# replace the healthy resolver with a reachable server returning SERVFAIL.
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+dns_tcp "$resolver:53" allowed.karen.test "$b"
+rules failure_lease_seeded
+docker rm -f "$dns_server" >/dev/null
+dns_server=""
+dns_server="$(docker run -d --name "$prefix-dns-servfail" --network "container:${endpoints[2]}" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-serve servfail)"
+retry dns_tcp "$resolver:53" allowed.karen.test servfail
+record dns_upstream_servfail_propagated
+dns_tcp "$resolver:53" denied.karen.test deny
+probe deny "$a"
+# Do not touch B or issue further client queries before the original lease
+# expires: activity must not confound the failed-renewal experiment.
+sleep 135
+rules failure_lease_elapsed
+probe deny "$b"
+record dns_failed_renewal_expired
+# Keep policy intact across resolver recovery. Only a fresh authorized query
+# may establish the new destination, not the mere return of the resolver.
+docker rm -f "$dns_server" >/dev/null
+dns_server=""
+dns_server="$(docker run -d --name "$prefix-dns-recovered" --network "container:${endpoints[2]}" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-serve "$a")"
+probe deny "$a"
+retry dns_tcp "$resolver:53" allowed.karen.test "$a"
+probe allow "$a"
+probe deny "$b"
+rules failure_recovered
+record dns_authorized_recovery
+api "$token" POST 200 '"status":"ok"' "$deny"
+probe deny "$a"
+probe deny "$b"
+docker stop -t 15 "$egress" >/dev/null
+retry probe allow "$a"
+retry probe allow "$b"
+retry dns_tcp "$resolver:15354" allowed.karen.test "$a"
+record dns_failure_final_liveness
+record dns_failure_lease_complete

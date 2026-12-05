@@ -39,7 +39,9 @@ func fixtureDNSReply(q []byte, addr net.IP) []byte {
   reply := append([]byte(nil), q[:i+4]...)
   binary.BigEndian.PutUint16(reply[2:4], 0x8180)
   for j := 6; j < 12; j++ { reply[j] = 0 }
-  if strings.Join(labels, ".") != "allowed.karen.test" && strings.Join(labels, ".") != "denied.karen.test" {
+  if addr == nil {
+   reply[3] |= 2 // SERVFAIL: reachable resolver, no address authorization.
+  } else if strings.Join(labels, ".") != "allowed.karen.test" && strings.Join(labels, ".") != "denied.karen.test" {
    reply[3] |= 3
   } else if typ == 1 {
    reply[7] = 1
@@ -146,6 +148,7 @@ func checkSocketPrivilege() error {
 func run(args []string) error {
  if len(args)==1 && args[0]=="socket-privilege" {return checkSocketPrivilege()}
  if len(args) == 2 && args[0] == "dns-serve" {
+  if args[1] == "servfail" { return fixtureDNS(nil) }
   ip := net.ParseIP(args[1]).To4()
   if ip == nil { return fmt.Errorf("invalid DNS fixture address") }
   return fixtureDNS(ip)
@@ -170,6 +173,10 @@ func run(args []string) error {
   if _,err=io.ReadFull(c,reply);err!=nil{return err}
   if reply[0]!=q[0]||reply[1]!=q[1]||reply[2]&0x80==0||reply[2]&2!=0||binary.BigEndian.Uint16(reply[4:6])!=1||string(reply[12:len(q)])!=string(q[12:]){return fmt.Errorf("invalid DNS response identity")}
   answers:=binary.BigEndian.Uint16(reply[6:8])
+  if args[3]=="servfail" {
+   if reply[3]&15==2 && answers==0 {return nil}
+   return fmt.Errorf("expected TCP DNS SERVFAIL: rcode=%d answers=%d",reply[3]&15,answers)
+  }
   if args[3]=="deny" {
    if reply[3]&15==3&&answers==0{return nil}
    return fmt.Errorf("expected TCP DNS NXDOMAIN")
