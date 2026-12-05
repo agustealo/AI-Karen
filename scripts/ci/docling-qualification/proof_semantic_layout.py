@@ -147,6 +147,49 @@ def score_headers(actual):
             "false_negative": len(EXPECTED_HEADER - actual)}
 
 
+def score_tables(tables):
+    """Only score header roles on a uniquely and exactly corresponding table."""
+    expected_cells = {(r, c): value for r, row in enumerate(CELLS)
+                      for c, value in enumerate(row)}
+    cells = {}
+    headers = set()
+    duplicates = 0
+    exact_spans = True
+    table_page_correct = False
+    table_dimensions_correct = False
+    if len(tables) == 1:
+        table = tables[0]
+        table_dimensions_correct = (table.data.num_rows == len(CELLS) and
+                                    table.data.num_cols == len(CELLS[0]))
+        table_page_correct = bool(table.prov) and {p.page_no for p in table.prov} == {2}
+        for cell in table.data.table_cells:
+            key = (cell.start_row_offset_idx, cell.start_col_offset_idx)
+            duplicates += int(key in cells)
+            cells[key] = cell.text.strip()
+            exact_spans &= (cell.end_row_offset_idx == key[0]+1 and
+                            cell.end_col_offset_idx == key[1]+1)
+            if cell.column_header:
+                headers.add(key)
+    table_ok = (len(tables) == 1 and table_page_correct and not duplicates
+                and table_dimensions_correct and exact_spans and cells == expected_cells)
+    header = score_headers(headers) if table_ok else {
+        "expected": len(EXPECTED_HEADER), "true_positive": None,
+        "false_positive": None, "false_negative": None,
+    }
+    header.update({"status": "scored" if table_ok else "unavailable",
+                   "reason": None if table_ok else "exact_table_correspondence_not_established",
+                   "observed_flagged_cells": sum(cell.column_header for table in tables
+                                                 for cell in table.data.table_cells)})
+    row_header_flags = sum(cell.row_header for table in tables
+                           for cell in table.data.table_cells)
+    return {"table_structure_exact": table_ok, "column_headers": header,
+            "table_count": len(tables), "table_page_correct": table_page_correct,
+            "observed_cells": [{"row": r, "col": c, "text": v}
+                               for (r, c), v in sorted(cells.items())],
+            "row_header_flags": row_header_flags,
+            "table_dimensions_correct": table_dimensions_correct}
+
+
 def measure_layout(converter, record) -> dict:
     raw = fixture()
     source_oracle(raw)
@@ -166,47 +209,19 @@ def measure_layout(converter, record) -> dict:
                                  "ref": item.self_ref})
         text = score_text(expected, observed)
         aligned = score_aligned_content(expected, observed)
-        expected_cells = {(r, c): value for r, row in enumerate(CELLS)
-                          for c, value in enumerate(row)}
-        cells = {}
-        headers = set()
-        duplicates = 0
-        exact_spans = True
-        table_page_correct = False
-        table_dimensions_correct = False
-        if len(doc.tables) == 1:
-            table = doc.tables[0]
-            table_dimensions_correct = (table.data.num_rows == len(CELLS) and
-                                        table.data.num_cols == len(CELLS[0]))
-            table_page_correct = bool(table.prov) and {p.page_no for p in table.prov} == {2}
-            for cell in table.data.table_cells:
-                key = (cell.start_row_offset_idx, cell.start_col_offset_idx)
-                duplicates += int(key in cells)
-                cells[key] = cell.text.strip()
-                exact_spans &= (cell.end_row_offset_idx == key[0]+1 and
-                                cell.end_col_offset_idx == key[1]+1)
-                if cell.column_header:
-                    headers.add(key)
-        table_ok = (len(doc.tables) == 1 and table_page_correct and not duplicates
-                    and table_dimensions_correct and exact_spans and cells == expected_cells)
-        header = score_headers(headers)
-        row_header_flags = sum(cell.row_header for table in doc.tables
-                               for cell in table.data.table_cells)
+        table_scores = score_tables(doc.tables)
+        header = table_scores["column_headers"]
         complete = result.status == ConversionStatus.SUCCESS and set(doc.pages) == {1, 2, 3}
         exact = (complete and text["correct"] == text["expected"] and not text["missing"]
-                 and not text["unexpected"] and text["exact_order"] and table_ok
+                 and not text["unexpected"] and text["exact_order"] and table_scores["table_structure_exact"]
+                 and header["status"] == "scored"
                  and not header["false_positive"] and not header["false_negative"]
-                 and not row_header_flags and aligned["exact_page_token_order"])
+                 and not table_scores["row_header_flags"] and aligned["exact_page_token_order"])
         receipt = {"scope": "authored_three_page_semantic_layout_measurement",
                    "fixture_sha256": hashlib.sha256(raw).hexdigest(),
                    "conversion_complete": complete, "text_roles": text,
                    "aligned_content": aligned,
-                   "table_structure_exact": table_ok, "column_headers": header,
-                   "table_count": len(doc.tables), "table_page_correct": table_page_correct,
-                   "observed_cells": [{"row": r, "col": c, "text": v}
-                                      for (r, c), v in sorted(cells.items())],
-                   "row_header_flags": row_header_flags,
-                   "table_dimensions_correct": table_dimensions_correct,
+                   **table_scores,
                    "fixture_semantics_exact": exact,
                    "layout_classification_qualified": False,
                    "status": "measured" if complete else "conversion_failed"}
