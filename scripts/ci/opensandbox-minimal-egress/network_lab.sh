@@ -502,3 +502,37 @@ retry probe allow "$b"
 retry dns_tcp "$resolver:15354" allowed.karen.test "$a"
 record dns_failure_final_liveness
 record dns_failure_lease_complete
+# Shared ownership: the fixture already resolves both controlled names to A.
+# No client lookup between partial withdrawal and the first reachability probe:
+# re-resolution must not conceal loss of the surviving owner's grant.
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+both_domains='{"defaultAction":"deny","egress":[{"action":"allow","target":"allowed.karen.test"},{"action":"allow","target":"denied.karen.test"}]}'
+second_domain='{"defaultAction":"deny","egress":[{"action":"allow","target":"denied.karen.test"}]}'
+api "$token" POST 200 '"status":"ok"' "$both_domains"
+dns_tcp "$resolver:53" allowed.karen.test "$a"
+dns_tcp "$resolver:53" denied.karen.test "$a"
+probe allow "$a"
+probe deny "$b"
+rules shared_both
+api "$token" POST 200 '"status":"ok"' "$second_domain"
+rules shared_partial
+probe allow "$a"
+probe deny "$b"
+dns_tcp "$resolver:53" allowed.karen.test deny
+record dns_shared_owner_preserved
+dns_tcp "$resolver:53" denied.karen.test "$a"
+api "$token" POST 200 '"status":"ok"' "$deny"
+rules shared_final
+probe deny "$a"
+probe deny "$b"
+dns_tcp "$resolver:53" allowed.karen.test deny
+dns_tcp "$resolver:53" denied.karen.test deny
+record dns_shared_final_owner_revoked
+docker stop -t 15 "$egress" >/dev/null
+retry probe allow "$a"
+retry probe allow "$b"
+retry dns_tcp "$resolver:15354" allowed.karen.test "$a"
+retry dns_tcp "$resolver:15354" denied.karen.test "$a"
+record dns_shared_final_liveness
+record dns_shared_ownership_complete
