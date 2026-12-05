@@ -51,7 +51,7 @@ network="$(docker network create --internal "$prefix")"
 test "$(docker network inspect -f '{{.Internal}}' "$network")" = true
 common=(--cap-drop ALL --security-opt no-new-privileges --user 65534:65534 --read-only)
 mount=(-v "$tmp/canary:/canary:ro")
-for n in a b; do
+for n in a b resolver; do
   id="$(docker run -d --name "$prefix-$n" --network "$network" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" serve)"
   endpoints+=("$id")
 done
@@ -59,7 +59,8 @@ anchor="$(docker run -d --name "$prefix-anchor" --network "$network" "${common[@
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
 a="$(ip "${endpoints[0]}")"
 b="$(ip "${endpoints[1]}")"
-test -n "$a" && test -n "$b" && test "$a" != "$b"
+resolver="$(ip "${endpoints[2]}")"
+test -n "$a" && test -n "$b" && test -n "$resolver" && test "$a" != "$b" && test "$resolver" != "$a" && test "$resolver" != "$b"
 probe() {
   timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" probe "$@"
 }
@@ -305,3 +306,41 @@ record udp_endpoint_liveness
 record endpoint_liveness_after_enforcement
 record ipv4_lab_complete
 record lifecycle_lab_complete
+# Separate experiment after all previously qualified regression paths finish.
+# Use a fresh egress container so its explicit resolver configuration differs
+# without changing the qualified TCP/UDP/lifecycle baseline.
+retry probe allow "$resolver"
+retry udp allow "$resolver"
+record resolver_host_baseline_reachable
+docker rm "$egress" >/dev/null
+egress=""
+egress="$(docker run -d --name "$prefix-resolver-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
+  -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
+  -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$resolver:53" "$image")"
+retry api "$token" GET 200 '"policy"' ''
+rules resolver_initial
+probe deny "$a"
+probe deny "$b"
+# A configured resolver host is not an authorized application destination.
+# Fail closed if either unrelated service can be reached. Keep separate
+# diagnostic results even when the first check fails.
+failed=0
+if probe deny "$resolver"; then
+  record resolver_http_denied
+else
+  record resolver_http_denial_failed
+  failed=1
+fi
+if udp deny "$resolver"; then
+  record resolver_udp_denied
+else
+  record resolver_udp_denial_failed
+  failed=1
+fi
+docker stop -t 15 "$egress" >/dev/null
+retry probe allow "$resolver"
+retry udp allow "$resolver"
+record resolver_host_final_liveness
+test "$failed" -eq 0
+record resolver_infrastructure_isolation_complete
