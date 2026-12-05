@@ -374,6 +374,9 @@ egress="$(docker run -d --name "$prefix-dns-egress" --network "container:$anchor
   -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$resolver:15354" "$image")"
 retry api "$token" GET 200 '"policy"' ''
 rules dns_initial
+# Check the actual unprivileged workload identity and kernel socket authority.
+timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" socket-privilege
+record dns_socket_privilege_isolation
 probe deny "$resolver"
 udp deny "$resolver"
 probe deny "$a"
@@ -402,6 +405,22 @@ rules dns_revoked
 dns_tcp "$resolver:53" allowed.karen.test deny
 record dns_domain_revoked
 record dns_tcp_domain_revoked
+# Restart behind the existing independent fence; release only after readiness.
+fence_install
+fence_read dns_pre_restart
+docker stop -t 15 "$egress" >/dev/null
+fence_read dns_stopped
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+rules dns_restarted
+fence_read dns_restarted
+fence_nft delete table inet karen_lab_fence
+probe deny "$resolver"
+udp deny "$resolver"
+probe deny "$a"
+dns_query "$resolver:53" allowed.karen.test deny
+dns_tcp "$resolver:53" allowed.karen.test deny
+record dns_restarted_restrictive
 docker stop -t 15 "$egress" >/dev/null
 retry dns_query "$resolver:15354" allowed.karen.test "$a"
 retry dns_tcp "$resolver:15354" allowed.karen.test "$a"

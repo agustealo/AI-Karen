@@ -116,7 +116,35 @@ func dnsName(msg []byte, off int) (string, int, error) {
  return "",0,fmt.Errorf("invalid DNS owner encoding")
 }
 
+// Verify kernel capability enforcement on fresh TCP and UDP sockets.
+// No packets are sent and no privileged mark value is needed for this check.
+func checkSocketPrivilege() error {
+ if os.Geteuid()!=65534 { return fmt.Errorf("unexpected workload identity") }
+ status,err:=os.ReadFile("/proc/self/status")
+ if err!=nil{return err}
+ fields:=map[string]string{}
+ for _,line:=range strings.Split(string(status),"\n"){
+  k,v,ok:=strings.Cut(line,":")
+  if ok {fields[k]=strings.TrimSpace(v)}
+ }
+ for _,key:=range []string{"CapInh","CapPrm","CapEff","CapBnd","CapAmb"}{
+  if fields[key]!="0000000000000000"{return fmt.Errorf("nonempty or missing %s",key)}
+ }
+ if fields["NoNewPrivs"]!="1"{return fmt.Errorf("no-new-privileges not enforced")}
+ for _,kind:=range []int{syscall.SOCK_STREAM,syscall.SOCK_DGRAM}{
+  fd,err:=syscall.Socket(syscall.AF_INET,kind|syscall.SOCK_CLOEXEC,0)
+  if err!=nil{return err}
+  markErr:=syscall.SetsockoptInt(fd,syscall.SOL_SOCKET,syscall.SO_MARK,1)
+  closeErr:=syscall.Close(fd)
+  if !errors.Is(markErr,syscall.EPERM){return fmt.Errorf("socket mark privilege check failed: %v",markErr)}
+  if closeErr!=nil{return closeErr}
+ }
+ fmt.Println("workload_socket_mark_denied")
+ return nil
+}
+
 func run(args []string) error {
+ if len(args)==1 && args[0]=="socket-privilege" {return checkSocketPrivilege()}
  if len(args) == 2 && args[0] == "dns-serve" {
   ip := net.ParseIP(args[1]).To4()
   if ip == nil { return fmt.Errorf("invalid DNS fixture address") }
