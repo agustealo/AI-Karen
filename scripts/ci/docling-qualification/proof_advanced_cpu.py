@@ -32,6 +32,7 @@ from layout_profiles import select_models
 from heron_label_compatibility import derive_assets, SOURCE_LABELS
 from proof_chunk_conservation import prove_chunks
 from proof_multipage import prove_multipage
+from proof_semantic_layout import measure_layout
 
 ASSETS = Path("/assets")
 MANIFEST = Path(__file__).with_name("advanced-model-candidates.json")
@@ -255,8 +256,10 @@ def execute(models: dict, view: Path, compatibility: dict, start: float,
         chunk_receipt = prove_chunks(doc, record=diagnostic)
         require(path.read_bytes() == raw, "source mutated during chunking")
     multipage_receipt = prove_multipage(diagnostic)
+    semantic_receipt = measure_layout(converter, diagnostic)
     print(json.dumps({
         "multipage_conservation": multipage_receipt,
+        "semantic_layout_measurement": semantic_receipt,
         "scope": "trusted_advanced_digital_pdf_cpu_only", "status": "passed",
         "docling_slim": version("docling-slim"), "torch": version("torch"),
         "torchvision": version("torchvision"), "docling_ibm_models": version("docling-ibm-models"),
