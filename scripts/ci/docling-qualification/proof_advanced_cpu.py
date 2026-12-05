@@ -114,11 +114,17 @@ def diagnostic(event: str, **payload: object) -> None:
 def record_conversion(result, native_text: str, elapsed: float) -> str:
     """Capture actual evidence before assertions, including on quality failure."""
     doc = result.document
-    markdown = doc.export_to_markdown()
+    default_markdown = doc.export_to_markdown()
+    # Upstream-supported traversal preserves text under picture containers.
+    # This is a serialization policy, not a correction to model classification.
+    markdown = doc.export_to_markdown(traverse_pictures=True)
     diagnostic(
         "advanced_conversion",
         status=str(result.status),
         markdown=markdown,
+        default_markdown=default_markdown,
+        default_text_counts={value: default_markdown.count(value) for value in EXPECTED_TEXT},
+        pictures=[item.model_dump(mode="json", exclude_none=True) for item in doc.pictures],
         source_text=native_text,
         expected_text_counts={value: markdown.count(value) for value in EXPECTED_TEXT},
         source_text_counts={value: native_text.count(value) for value in EXPECTED_TEXT},
@@ -219,6 +225,9 @@ def execute(models: dict, view: Path, compatibility: dict, start: float) -> None
         "fixture_sha256": hashlib.sha256(raw).hexdigest(),
         "model_revisions": {role: model["source_ref"] for role, model in models.items()},
         "layout_config_compatibility": compatibility,
+        "serialization_policy": "traverse_picture_children",
+        "layout_classification_qualified": False,
+        "default_markdown_text_counts": {value: doc.export_to_markdown().count(value) for value in EXPECTED_TEXT},
         "pages": 1, "tables": 1, "table_cells": len(cells),
         "elapsed_seconds": round(time.monotonic() - start, 3),
         "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
