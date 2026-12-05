@@ -1,7 +1,8 @@
 """Adversarial controls for the semantic measurement oracle."""
 import unittest
+from types import SimpleNamespace
 
-from proof_semantic_layout import score_aligned_content, score_text, score_headers
+from proof_semantic_layout import score_aligned_content, score_text, score_headers, score_tables, CELLS
 
 
 def observed(page, text, role="text"):
@@ -64,6 +65,39 @@ class SemanticScoringTest(unittest.TestCase):
         self.assertEqual(score_headers({(0, 0), (1, 0)}),
                          {"expected": 2, "true_positive": 1,
                           "false_positive": 1, "false_negative": 1})
+
+    def table(self, page=2, wrong_cell=False):
+        cells = [SimpleNamespace(start_row_offset_idx=r, start_col_offset_idx=c,
+                                 end_row_offset_idx=r+1, end_col_offset_idx=c+1,
+                                 text="wrong" if wrong_cell and (r, c) == (0, 0) else value,
+                                 column_header=(r, c) in {(0, 0), (1, 0)}, row_header=False)
+                 for r, row in enumerate(CELLS) for c, value in enumerate(row)]
+        return SimpleNamespace(prov=[SimpleNamespace(page_no=page)],
+                               data=SimpleNamespace(num_rows=3, num_cols=2, table_cells=cells))
+
+    def test_header_scoring_requires_exact_correspondence(self):
+        cases = [([], 0), ([self.table(), self.table()], 4),
+                 ([self.table(page=1)], 2), ([self.table(wrong_cell=True)], 2)]
+        for tables, flags in cases:
+            with self.subTest(tables=tables):
+                scores = score_tables(tables)
+                self.assertFalse(scores["table_structure_exact"])
+                header = scores["column_headers"]
+                self.assertEqual(header["status"], "unavailable")
+                self.assertEqual(header["reason"], "exact_table_correspondence_not_established")
+                self.assertEqual(header["observed_flagged_cells"], flags)
+                for key in ("true_positive", "false_positive", "false_negative"):
+                    self.assertIsNone(header[key])
+
+    def test_corresponding_table_reports_actual_header_confusion(self):
+        scores = score_tables([self.table()])
+        self.assertTrue(scores["table_structure_exact"])
+        header = scores["column_headers"]
+        self.assertEqual(header["status"], "scored")
+        self.assertIsNone(header["reason"])
+        self.assertEqual(header["observed_flagged_cells"], 2)
+        self.assertEqual((header["true_positive"], header["false_positive"],
+                          header["false_negative"]), (1, 1, 1))
 
 
 if __name__ == "__main__":
