@@ -8,10 +8,11 @@ All runtime acceptance NOT_RUN. Follow [manifest](MANIFEST.md) and [continuity](
 | 01B.0 | Exact candidate release metadata, actual resolved dependencies and license inventory; audit current PyMuPDF/Chunkr/legacy callers |
 | 01B.1a | Merged #1483: real Markdown/table/native chunk fixture passed; no production acceptance |
 | 01B.1b-native | Merged #1487; isolated native PDF page/box/span, limits and image-only fixture passed |
-| 01B.1b-retire | Merged #1487; exact-head clean production image, named absence audit, pip check and boot passed; post-merge checks pending at inspection; ARM and full SBOM remain release gates |
+| 01B.1b-retire | Merged #1487; exact-head clean production image, named absence audit, pip check and boot passed; post-merge quality, First-Boot and Medusa passed; ARM and full SBOM remain release gates |
 | 01B.1b-office | Merged #1488; isolated DOCX/XLSX/PPTX structure and provenance proof passed |
 | 01B.1b-assets | Acquisition passed; seven file hashes and two exact revisions locked; full notices/rights review pending |
-| 01B.1b-models | CPU layout/table inference fixture prepared using existing Torch baseline; OCR, ARM and production compatibility pending |
+| 01B.1b-models | Merged #1489: offline advanced digital PDF content fidelity, six exact cells and table provenance passed; heading/header semantics unqualified; OCR/ARM pending |
+| 01B.1b-chunks | Advanced hierarchical/hybrid content conservation and source refs; local fixture tokenizer, no production token/retrieval claim; prepared, NOT_RUN |
 | 01B.2 | Prespecified extraction/locator/quality and resource benchmarks; hostile inputs/cancellation |
 | 02/03 | Canonical knowledge contracts, real PostgreSQL publication/FTS/vector, strict embeddings, cited evidence |
 | 04 | Signed-in chat, library, explorer and content intelligence journeys |
