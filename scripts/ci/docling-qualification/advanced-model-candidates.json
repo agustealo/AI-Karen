@@ -40,5 +40,27 @@
         "model_artifacts/tableformer/accurate/tableformer_accurate.safetensors": "2a7d6c924b3cd12fb99a09280ca9c33a89c5d60b93253617d2e088c1a40374d9"
       }
     }
-  ]
+  ],
+  "layout_alternatives": {
+    "heron-101": {
+      "role": "layout",
+      "repo_id": "docling-project/docling-layout-heron-101",
+      "source_ref": "2e4993cf6bb211112084a2f80938f26138008917",
+      "expected_license": "apache-2.0",
+      "files": [
+        "README.md",
+        "config.json",
+        "preprocessor_config.json",
+        "model.safetensors"
+      ],
+      "weight": "model.safetensors",
+      "weight_sha256": "c11fe1df2087f29c77359834ac34700a5d9a41516b3387a3df0d7c3d52440c4e",
+      "file_sha256": {
+        "README.md": "f9cfdf7be25f60b6793f1fd49560688dd9bcfb012ad7023342705bfdf6f046a8",
+        "config.json": "8cf34c2562f519819fe83dd3a0e53502c447161dd73c8956ce59323b201b350d",
+        "preprocessor_config.json": "cd38cd59999e7a95d68e487fbe5132df3d4e5c32a0836add57e6126ba0c4eaf1",
+        "model.safetensors": "c11fe1df2087f29c77359834ac34700a5d9a41516b3387a3df0d7c3d52440c4e"
+      }
+    }
+  }
 }
