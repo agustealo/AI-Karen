@@ -15,17 +15,13 @@ import tempfile
 from pathlib import Path
 
 from huggingface_hub import HfApi, hf_hub_download
+from layout_profiles import select_models, require
 
 ROOT = Path(__file__).resolve().parent
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
-
-
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise RuntimeError(message)
 
 
 def digest_file(path: Path) -> str:
@@ -45,19 +41,7 @@ def main() -> None:
     if output is not None:
         require(not output.exists(), "refusing to overwrite asset directory")
     manifest = json.loads((ROOT / "advanced-model-candidates.json").read_text())
-    require(manifest["schema_version"] == 1 and manifest["scope"] == "qualification_only",
-            "unexpected candidate manifest")
-    require(len(manifest["models"]) == 2, "unexpected model count")
-    baseline = {model["role"]: model for model in manifest["models"]}
-    require(set(baseline) == {"layout", "table_structure"}, "unexpected model roles")
-    layout_repo = {"heron": "docling-project/docling-layout-heron",
-                   "heron-101": "docling-project/docling-layout-heron-101"}[args.layout]
-    layout = baseline["layout"] if args.layout == "heron" else manifest["layout_alternatives"][args.layout]
-    require(layout["role"] == "layout" and layout["repo_id"] == layout_repo,
-            "layout profile mismatch")
-    require(baseline["table_structure"]["repo_id"] == "docling-project/docling-models",
-            "table profile mismatch")
-    models = [layout, baseline["table_structure"]]
+    models = select_models(manifest, args.layout)
 
     api = HfApi(endpoint="https://huggingface.co", token=False)
     receipts = []
@@ -67,8 +51,6 @@ def main() -> None:
         staging.mkdir()
         for model in models:
             repo = model["repo_id"]
-            require(repo in {layout_repo, "docling-project/docling-models"},
-                    "repository not approved for qualification")
             info = api.model_info(repo, revision=model["source_ref"], files_metadata=True, token=False)
             revision = info.sha or ""
             require(SHA.fullmatch(revision) is not None, "immutable revision missing")
