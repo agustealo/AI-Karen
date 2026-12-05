@@ -28,6 +28,7 @@ from docling.datamodel.pipeline_options import (
 from docling.document_converter import DocumentConverter, PdfFormatOption
 
 from proof_native_pdf import pdf, require, stream
+from layout_profiles import select_models
 from heron_label_compatibility import derive_assets, SOURCE_LABELS
 from proof_chunk_conservation import prove_chunks
 from proof_multipage import prove_multipage
@@ -40,17 +41,16 @@ def verify_assets(profile: str = "heron") -> dict:
     manifest = json.loads(MANIFEST.read_text())
     expected = {}
     models = {}
-    require(profile in {"heron", "heron-101"}, "unknown layout profile")
-    selected = manifest["models"] if profile == "heron" else [
-        manifest["layout_alternatives"][profile],
-        next(model for model in manifest["models"] if model["role"] == "table_structure"),
-    ]
+    selected = select_models(manifest, profile)
     for model in selected:
         models[model["role"]] = model
         folder = model["repo_id"].replace("/", "--")
         for name, digest in model["file_sha256"].items():
             expected[folder + "/" + name] = digest
-    actual = {p.relative_to(ASSETS).as_posix() for p in ASSETS.rglob("*") if p.is_file()}
+    paths = list(ASSETS.rglob("*"))
+    require(not ASSETS.is_symlink() and not any(p.is_symlink() for p in paths),
+            "symlink asset rejected")
+    actual = {p.relative_to(ASSETS).as_posix() for p in paths if p.is_file()}
     require(actual == set(expected), "local asset inventory mismatch")
     for name, digest in expected.items():
         path = ASSETS / name
