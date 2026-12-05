@@ -315,6 +315,18 @@ exit "$SMOKE_STATUS"
                 with self.assertRaises(ValueError):
                     observe(123, root / "cgroup", root / "proc")
 
+    def test_explicit_scheduling_isolation_selects_existing_mode(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        selector = next(line for line in workflow.splitlines()
+                        if "NATIVE_DIAGNOSTIC_MODE:" in line)
+        self.assertIn("inputs.native_diagnostic_mode", selector)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-isolation') && 'scheduling'", selector)
+        self.assertLess(selector.index("ci:native-scheduling-isolation"),
+                        selector.index("ci:native-compact-formalization"))
+        script = (ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh").read_text()
+        self.assertIn('for slots in 1 2 2 1; do', script)
+        self.assertIn('--timeout-seconds 30', script)
+
     def test_structured_cost_reuses_isolated_orchestration(self):
         source = (ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh").read_text()
         self.assertIn('cost_args=(--structured-cost-mode "$cost_arm")', source)
@@ -324,7 +336,7 @@ exit "$SMOKE_STATUS"
         self.assertIn('report["structured_cost_mode"] == sys.argv[4]', source)
         self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"',
                       WORKFLOW.read_text())
-        self.assertIn("options: [combined, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact]", WORKFLOW.read_text())
+        self.assertIn("options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact]", WORKFLOW.read_text())
         self.assertIn("|| 'envelope-cost'", WORKFLOW.read_text())
         self.assertIn('cost_arm=compact', source)
         self.assertIn('run_phase scheduling', source)

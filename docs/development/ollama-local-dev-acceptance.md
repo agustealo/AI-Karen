@@ -228,3 +228,8 @@ Compression revision 37f123c7 failed volunteered-fact acknowledgment (job 145594
 ### KMODEL-PERF-02D: isolated resource attribution
 
 Restored baseline 1ab137b passed Chat System Burn and 14/15 workflows. Mandatory Ollama job 145600304969 failed ordinary chat HTTP 503; native representative 3716 chars timed out without content, tiny resident 3.010s. Extend existing before/after trial snapshots with bounded daemon leaf cgroup-v2 quota/counters, daemon affinity count and native residency/context inventory projection. Missing observations explicitly unavailable. These are boundary samples, not worker affinity, effective ancestor quota, per-request resource attribution or proof of contention. No inference deadlines, model or production config changed. New regression checks require execution.
+
+
+### KMODEL-PERF-02F: explicit scheduling isolation selection
+
+Expose existing standalone scheduling mode through workflow dispatch and an explicit same-repository PR opt-in label `ci:native-scheduling-isolation`, taking precedence over semantic diagnostic selectors. Existing native scheduling opt-in gate still required; mandatory production acceptance remains independent and unchanged. Existing ABBA order, workload and inference deadlines retained. New selector regression and exact-head native evidence required. Stage while 807ee68 qualification remains active; do not invalidate active evidence.
