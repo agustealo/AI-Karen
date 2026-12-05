@@ -537,7 +537,7 @@ retry dns_tcp "$resolver:15354" denied.karen.test "$a"
 record dns_shared_final_liveness
 record dns_shared_ownership_complete
 # Activity-based renewal: positive control requires a real kernel lease
-# above the DNS-only maximum of 120s. Use nft text readback (seconds/minutes).
+# above the DNS-only maximum of 120s. Use structured nft JSON readback.
 docker start "$egress" >/dev/null
 retry api "$token" GET 200 '"policy"' ''
 api "$token" POST 200 '"status":"ok"' "$domain_allow"
@@ -545,25 +545,44 @@ dns_tcp "$resolver:53" allowed.karen.test "$a"
 rules activity_seeded
 held="$(docker run -d --name "$prefix-dns-held" --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" held-flow "$a")"
 retry held_ready
-activity_credited() {
-  test "$(docker inspect -f '{{.State.Running}}' "$held")" = true || return 1
-  docker exec "$egress" nft list set inet opensandbox dyn_allow_v4 > "$evidence/activity-lease.txt" || return 1
-  python - "$evidence/activity-lease.txt" "$a" <<'PY'
-import re, sys
-text = open(sys.argv[1]).read()
-match = re.search(r"(?<![\d.])" + re.escape(sys.argv[2]) + r"\s+timeout\s+\S+\s+expires\s+([0-9dhms]+)", text)
-if not match:
-    raise SystemExit(1)
-units = {"d":86400,"h":3600,"m":60,"s":1}
-remaining = sum(int(n)*units[u] for n,u in re.findall(r"(\d+)([dhms])", match[1]))
-if remaining <= 120:
-    raise SystemExit(1)
-print("activity_lease_remaining_seconds=" + str(remaining))
+# Match pinned upstream readKernelLeaseExpiry JSON contract (seconds).
+activity_lease() {
+  local label="$1" mode="$2"
+  docker exec "$egress" nft -j list set inet opensandbox dyn_allow_v4 > "$evidence/activity-lease-$label.json" || return 2
+  python - "$evidence/activity-lease-$label.json" "$a" "$mode" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+sets = [x["set"] for x in data["nftables"] if "set" in x]
+assert len(sets) == 1
+entry = sets[0]
+assert (entry["family"], entry["table"], entry["name"]) == ("inet", "opensandbox", "dyn_allow_v4")
+leases = {}
+for wrapper in entry.get("elem", []):
+    elem = wrapper["elem"]
+    address, expires = elem["val"], elem["expires"]
+    assert isinstance(address, str) and type(expires) is int
+    assert 0 <= expires <= 360, f"invalid lease duration: {expires}"
+    assert address not in leases
+    leases[address] = expires
+if sys.argv[3] == "absent":
+    assert sys.argv[2] not in leases, "revoked destination still present"
+elif sys.argv[3] == "credited":
+    remaining = leases.get(sys.argv[2], 0)
+    if remaining <= 120:
+        sys.exit(1)
+    print(f"activity_lease_remaining_seconds={remaining}")
+else:
+    raise ValueError("unknown lease mode")
 PY
+}
+activity_credited() {
+  test "$(docker inspect -f '{{.State.Running}}' "$held")" = true || return 2
+  activity_lease "poll-$1" credited
 }
 credited=0
 for attempt in {1..40}; do
-  if activity_credited; then credited=1; break; fi
+  if activity_credited "$attempt"; then credited=1; break; fi
   sleep 1
 done
 test "$credited" -eq 1
@@ -571,6 +590,7 @@ rules activity_credited
 record dns_activity_renewal_proven
 api "$token" POST 200 '"status":"ok"' "$deny"
 rules activity_revoked
+activity_lease revoked absent
 test "$(timeout 20s docker wait "$held")" = 0
 docker logs "$held" > "$evidence/dns-held-flow.log" 2>&1
 grep -q '^held_flow_blocked$' "$evidence/dns-held-flow.log"
@@ -583,10 +603,12 @@ record dns_active_flow_revoked
 for attempt in {1..7}; do
   probe deny "$a"
   rules "activity_post_revoke_$attempt"
+  activity_lease "post-revoke-$attempt" absent
   sleep 8
 done
 probe deny "$a"
 rules activity_final
+activity_lease final absent
 record dns_activity_no_resurrection
 api "$token" POST 200 '"status":"ok"' "$domain_allow"
 dns_tcp "$resolver:53" allowed.karen.test "$a"
