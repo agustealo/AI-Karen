@@ -139,3 +139,7 @@ Stage network diagnostics outside the artifact directory, mask the disposable to
 ## KWS-01B.2C.6C.1 — response confidentiality and evidence preflight
 
 Native activity run 47520349218 at 8bafccbf388da68183dc4e0e8c0165988d044fe6 passed AMD64 and ARM64 with 359-second IPv6 activity credit and sampled non-resurrection. Inspect every bounded policy response body, header and trailer for literal presented credential reflection, including status-only assertions. Reject oversized bodies. Extend evidence publisher to validate current and retired credentials and reserve status paths; add multi-token and malicious filesystem regression cases. Rotation wiring and native proof pending. Production HOLD.
+
+## KWS-01B.2C.6C.2 — disposable policy credential replacement
+
+Native run 47520772371 at 353361c49a3d028ba5369531cbba30051edd28ea passed both architectures, including two publisher unit tests, workload credential environment absence and clean diagnostic publication. Replace the stopped egress container with a new random token and default-deny policy; require retired credential GET/POST/DELETE rejection, new credential selective authorization, rejected retired mutation preserving enforcement, explicit withdrawal and workload credential absence. Pass both tokens to evidence publication via environment, never command arguments. This is stopped-service replacement, not hot rotation or a live lifecycle fence. Fresh native qualification pending; production HOLD.

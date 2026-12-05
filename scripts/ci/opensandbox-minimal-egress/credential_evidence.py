@@ -55,7 +55,8 @@ def publish(source: Path, destination: Path, token: str, *retired: str) -> int:
 
 if __name__ == "__main__":
     try:
-        sys.exit(publish(Path(sys.argv[1]), Path(sys.argv[2]), os.environ["OPENSANDBOX_EGRESS_TOKEN"]))
+        retired = os.environ.get("KWS_RETIRED_TOKEN", "")
+        sys.exit(publish(Path(sys.argv[1]), Path(sys.argv[2]), os.environ["OPENSANDBOX_EGRESS_TOKEN"], *((retired,) if retired else ())))
     except Exception:
         # Never print exception details that might include a secret path.
         print("credential_evidence_publication_failed", file=sys.stderr)

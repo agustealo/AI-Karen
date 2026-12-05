@@ -14,6 +14,7 @@ mkdir -m 700 "$evidence"
 token="$(python -c 'import secrets; print(secrets.token_hex(32))')"
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then printf '::add-mask::%s\n' "$token"; fi
 export OPENSANDBOX_EGRESS_TOKEN="$token"
+retired_token=""
 egress_log_index=0
 capture_egress() {
   egress_log_index=$((egress_log_index+1))
@@ -58,8 +59,8 @@ cleanup() {
   if [[ -n "$network6" ]]; then docker network rm "$network6" >/dev/null || failed=1; fi
   if [[ -n "$network" ]]; then docker network rm "$network" >/dev/null || failed=1; fi
   printf 'cleanup_failed=%s\n' "$failed" > "$evidence/network-cleanup.txt"
-  python "$(dirname "$0")/credential_evidence.py" "$evidence" "$public_evidence" || failed=1
-  unset OPENSANDBOX_EGRESS_TOKEN token
+  KWS_RETIRED_TOKEN="$retired_token" python "$(dirname "$0")/credential_evidence.py" "$evidence" "$public_evidence" || failed=1
+  unset OPENSANDBOX_EGRESS_TOKEN token retired_token
   rm -rf "$tmp" || failed=1
   if (( failed )); then exit 1; fi
   exit "$code"
@@ -912,3 +913,50 @@ for target in "$a6" "$b6" "$v4"; do
 done
 record ipv6_dns_activity_final_liveness
 record ipv6_dns_activity_complete
+# Replacement, not hot rotation. No ordinary workload runs during the
+# stopped-service transition; this experiment does not certify a live fence.
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$deny"
+probe deny "$a6"
+probe deny "$v4"
+docker stop -t 15 "$egress" >/dev/null
+remove_egress
+egress=""
+retired_token="$token"
+token="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then printf '::add-mask::%s\n' "$token"; fi
+test "$token" != "$retired_token"
+export OPENSANDBOX_EGRESS_TOKEN="$token"
+egress="$(docker run -d --name "$prefix-rotated-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
+  -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
+  -e OPENSANDBOX_EGRESS_TOKEN -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$v4:15354" "$image")"
+retry api "$token" GET 200 '"policy"' ''
+rules credential_replacement_initial
+api "$retired_token" GET 401 - ''
+api "$retired_token" POST 401 - "$allow6"
+api "$retired_token" DELETE 401 - "$targets6"
+api "" GET 401 - ''
+for target in "$a6" "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+record retired_policy_credential_rejected
+api "$token" POST 200 '"status":"ok"' "$allow6"
+probe allow "$a6"
+udp allow "$a6"
+api "$retired_token" POST 401 - "$deny"
+api "$retired_token" DELETE 401 - "$targets6"
+probe allow "$a6"
+probe deny "$b6"
+probe deny "$v4"
+record replacement_policy_credential_authorized
+api "$token" DELETE 200 dropped-observed "$targets6"
+for target in "$a6" "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" socket-privilege
+rules credential_replacement_final
+record credential_replacement_complete
