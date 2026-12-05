@@ -166,6 +166,8 @@ if sys.argv[3] in {"semantic-compact", "semantic-formalization", "semantic-forma
     if sys.argv[3] in {"semantic-formalization", "semantic-formalization-compact"}:
         from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
         workloads["reviewed_inventory_sha256"] = formalization_comparison_inventory_sha256()
+    if sys.argv[3] == "semantic-formalization-compact":
+        workloads["compact_formalization_prompt_version"] = probe._COMPACT_FORMALIZATION_PROMPT_VERSION
 report = {
     "scope": "same_host_native_scheduling_diagnostic_not_runtime_acceptance",
     "checkout_sha": os.environ["GITHUB_SHA"],
@@ -180,6 +182,8 @@ report = {
        if sys.argv[3] in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact"} else {}),
     **({"reviewed_inventory_sha256": workloads["reviewed_inventory_sha256"]}
        if sys.argv[3] in {"semantic-formalization", "semantic-formalization-compact"} else {}),
+    **({"compact_formalization_prompt_version": workloads["compact_formalization_prompt_version"]}
+       if sys.argv[3] == "semantic-formalization-compact" else {}),
     "schema_order": (["formalization-compact"] * 4 if sys.argv[3] == "semantic-formalization-compact" else
                      ["formalization"] * 4 if sys.argv[3] == "semantic-formalization" else
                      ["compact"] * 4 if sys.argv[3] == "semantic-compact" else
@@ -315,6 +319,10 @@ if len(sys.argv) > 3:
             assert report["reviewed_inventory_sha256"] == experiment["reviewed_inventory_sha256"] == formalization_comparison_inventory_sha256()
             compact_formalization = experiment["experiment_mode"] == "semantic-formalization-compact"
             if compact_formalization:
+                from scripts.ci.ollama_live_cancellation_probe import _COMPACT_FORMALIZATION_PROMPT_VERSION
+                assert report["compact_formalization_prompt_version"] == (
+                    experiment["compact_formalization_prompt_version"]
+                ) == _COMPACT_FORMALIZATION_PROMPT_VERSION
                 assert report["identity_scope"] == "synthetic_harness_reconstructed_not_provider_bound"
                 assert report["provider_identity_echo_proven"] is False
             if observation["status"] == "observed":
