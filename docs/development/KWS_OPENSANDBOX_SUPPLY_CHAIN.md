@@ -131,3 +131,7 @@ Exact 1b9c9464245b8becbf3ac3a965d75273b9bea1ea native run 47516868411 jobs 14566
 ## KWS-01B.2C.5E — IPv6 dynamic activity lifecycle
 
 Native run 47518272687 at c45efd4848e87444153ad6fd4aa9f46a417f5f76 passed both architectures, including independent TCP/UDP AAAA authorization, explicit withdrawal and final liveness. Extend the existing held-flow and structured kernel lease assertions to IPv6 dynamic grants. Require activity credit above 120 seconds, explicit domain withdrawal, observed established-flow interruption, sampled non-resurrection over two refresh intervals, authorized recovery and final liveness. Fresh native qualification pending. No production activation; KCON-520 unchecked.
+
+## KWS-01B.2C.6B — credential evidence publication
+
+Stage network diagnostics outside the artifact directory, mask the disposable token, pass the trusted startup token by environment name, preserve intermediate egress diagnostics, and publish only through the raw-token redaction gate on EXIT. Reject leaked evidence after redaction; reject unsafe entries before publication. Verify ordinary workload credential environment absence. Native and unit execution pending; no claim of host administrator secrecy, encoded-secret detection, rotation or production credential authority. Production HOLD.

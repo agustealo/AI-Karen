@@ -8,6 +8,21 @@ evidence="${3:?evidence directory}"
 [[ "$builder" =~ @sha256:[a-f0-9]{64}$ ]]
 mkdir -p "$evidence"
 tmp="$(mktemp -d)"
+public_evidence="$evidence"
+evidence="$tmp/private-evidence"
+mkdir -m 700 "$evidence"
+token="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then printf '::add-mask::%s\n' "$token"; fi
+export OPENSANDBOX_EGRESS_TOKEN="$token"
+egress_log_index=0
+capture_egress() {
+  egress_log_index=$((egress_log_index+1))
+  docker logs "$egress" > "$evidence/egress-$egress_log_index.log" 2>&1
+}
+remove_egress() {
+  capture_egress
+  docker rm "$egress" >/dev/null
+}
 prefix="kws-$(python -c 'import secrets; print(secrets.token_hex(8))')"
 network=""
 network6=""
@@ -34,7 +49,7 @@ cleanup() {
     docker rm -f "$watcher" >/dev/null || failed=1
   fi
   if [[ -n "$egress" ]]; then
-    docker logs "$egress" > "$evidence/network-egress.log" 2>&1
+    capture_egress || failed=1
     docker rm -f "$egress" >/dev/null || failed=1
   fi
   for id in "$anchor" "${endpoints[@]}"; do
@@ -42,8 +57,10 @@ cleanup() {
   done
   if [[ -n "$network6" ]]; then docker network rm "$network6" >/dev/null || failed=1; fi
   if [[ -n "$network" ]]; then docker network rm "$network" >/dev/null || failed=1; fi
-  rm -rf "$tmp" || failed=1
   printf 'cleanup_failed=%s\n' "$failed" > "$evidence/network-cleanup.txt"
+  python "$(dirname "$0")/credential_evidence.py" "$evidence" "$public_evidence" || failed=1
+  unset OPENSANDBOX_EGRESS_TOKEN token
+  rm -rf "$tmp" || failed=1
   if (( failed )); then exit 1; fi
   exit "$code"
 }
@@ -105,13 +122,13 @@ retry udp allow "$a"
 retry udp allow "$b"
 record baseline_both_reachable
 record udp_baseline_reachable
-token="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+
 deny='{"defaultAction":"deny","egress":[]}'
 allow="$(python -c 'import json,sys; print(json.dumps({"defaultAction":"deny","egress":[{"action":"allow","target":sys.argv[1]}]}))' "$a")"
 # Egress alone has NET_ADMIN. No workload starts until authenticated readiness.
 egress="$(docker run -d --name "$prefix-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
   -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
-  -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e OPENSANDBOX_EGRESS_TOKEN -e "OPENSANDBOX_EGRESS_RULES=$deny" \
   -e OPENSANDBOX_EGRESS_DNS_UPSTREAM=192.0.2.53 "$image")"
 retry api "$token" GET 200 '"policy"' ''
 rules initial
@@ -319,11 +336,11 @@ record lifecycle_lab_complete
 retry probe allow "$resolver"
 retry udp allow "$resolver"
 record resolver_host_baseline_reachable
-docker rm "$egress" >/dev/null
+remove_egress
 egress=""
 egress="$(docker run -d --name "$prefix-resolver-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
   -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
-  -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e OPENSANDBOX_EGRESS_TOKEN -e "OPENSANDBOX_EGRESS_RULES=$deny" \
   -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$resolver:53" "$image")"
 retry api "$token" GET 200 '"policy"' ''
 rules resolver_initial
@@ -368,11 +385,11 @@ retry dns_tcp "$resolver:15354" allowed.karen.test "$a"
 retry dns_tcp "$resolver:15354" denied.karen.test "$a"
 record dns_upstream_baseline
 record dns_tcp_upstream_baseline
-docker rm "$egress" >/dev/null
+remove_egress
 egress=""
 egress="$(docker run -d --name "$prefix-dns-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
   -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
-  -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e OPENSANDBOX_EGRESS_TOKEN -e "OPENSANDBOX_EGRESS_RULES=$deny" \
   -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$resolver:15354" "$image")"
 retry api "$token" GET 200 '"policy"' ''
 rules dns_initial
@@ -676,7 +693,7 @@ record dns_outage_final_liveness
 record dns_outage_complete
 # Independent dual-stack network, retaining the existing IPv4 DNS topology.
 # Reuse compiled canary, candidate image, authenticated API and cleanup owner.
-docker rm "$egress" >/dev/null
+remove_egress
 egress=""
 docker rm -f "$anchor" >/dev/null
 anchor=""
@@ -706,7 +723,7 @@ done
 record dual_stack_baseline_reachable
 egress="$(docker run -d --name "$prefix-dual-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
   -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
-  -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e OPENSANDBOX_EGRESS_TOKEN -e "OPENSANDBOX_EGRESS_RULES=$deny" \
   -e OPENSANDBOX_EGRESS_DNS_UPSTREAM=192.0.2.53 "$image")"
 retry api "$token" GET 200 '"policy"' ''
 rules dual_initial
@@ -762,7 +779,7 @@ record dual_stack_static_complete
 # Controlled AAAA records over the already qualified IPv4 DNS transport.
 # The DNS server shares the dual-stack IPv4 endpoint namespace, not the
 # workload namespace. Its application ports remain subject to policy.
-docker rm "$egress" >/dev/null
+remove_egress
 egress=""
 docker rm -f "$dns_server" >/dev/null
 dns_server=""
@@ -779,7 +796,7 @@ retry dns6_query "$v4:15354" allowed.karen.test "$a6"
 record ipv6_aaaa_upstream_baseline
 egress="$(docker run -d --name "$prefix-dual-dns-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
   -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
-  -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e OPENSANDBOX_EGRESS_TOKEN -e "OPENSANDBOX_EGRESS_RULES=$deny" \
   -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$v4:15354" "$image")"
 retry api "$token" GET 200 '"policy"' ''
 dns6_tcp "$v4:53" allowed.karen.test deny

@@ -124,6 +124,10 @@ func dnsName(msg []byte, off int) (string, int, error) {
 // No packets are sent and no privileged mark value is needed for this check.
 func checkSocketPrivilege() error {
  if os.Geteuid()!=65534 { return fmt.Errorf("unexpected workload identity") }
+ for _, key := range []string{"OPENSANDBOX_EGRESS_TOKEN","FIXTURE_TOKEN"} {
+  if _, ok := os.LookupEnv(key); ok { return fmt.Errorf("unexpected credential environment") }
+ }
+ fmt.Println("workload_credential_environment_absent")
  status,err:=os.ReadFile("/proc/self/status")
  if err!=nil{return err}
  fields:=map[string]string{}

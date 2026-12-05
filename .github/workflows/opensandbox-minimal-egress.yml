@@ -94,7 +94,9 @@ jobs:
           sha256sum "$PWD/cache/db/trivy.db" | cut -d' ' -f1 > "$RUNNER_TEMP/kws-evidence/database-sha256.txt"
           ./trivy convert --format cyclonedx --output "$RUNNER_TEMP/kws-evidence/sbom.json" "$RUNNER_TEMP/kws-evidence/scan.json"
           python "$GITHUB_WORKSPACE/scripts/ci/summarize_opensandbox_image_scan.py" --ref karen-egress-lab:qualification --arch "$LAB_ARCH" --local-image-id "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" --report-dir "$RUNNER_TEMP/kws-evidence"
-      - name: Qualify authenticated IPv4 policy and kernel enforcement in internal Docker network
+      - name: Test credential evidence publication gate
+        run: python scripts/ci/opensandbox-minimal-egress/test_credential_evidence.py
+      - name: Qualify authenticated dual-stack policy and kernel enforcement in internal Docker network
         shell: bash
         run: |
           set -euo pipefail
