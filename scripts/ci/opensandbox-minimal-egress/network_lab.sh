@@ -1046,3 +1046,59 @@ retry dns6_tcp "$v4:15354" allowed.karen.test "$b6"
 retry dns6_tcp "$v4:15354" denied.karen.test "$b6"
 record ipv6_dns_shared_final_liveness
 record ipv6_dns_shared_ownership_complete
+# IPv6 renewal failure with a reachable resolver returning SERVFAIL.
+# Seed B6 without application traffic, then prove expiration and recovery
+# with unchanged domain policy and a fresh authorized AAAA resolution.
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+activity_lease ipv6-failure-before-b absent "$b6"
+dns6_tcp "$v4:53" allowed.karen.test "$b6"
+activity_lease ipv6-failure-seeded-b present "$b6"
+docker rm -f "$dns_server" >/dev/null
+dns_server=""
+dns_server="$(docker run -d --name "$prefix-dual-dns-servfail" --network "container:${endpoints[5]}" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-serve servfail)"
+retry dns6_tcp "$v4:53" allowed.karen.test servfail
+dns6_tcp "$v4:53" denied.karen.test deny
+probe deny "$a6"
+udp deny "$a6"
+probe deny "$v4"
+udp deny "$v4"
+record ipv6_dns_upstream_servfail_propagated
+# No client queries or traffic to B6 during the DNS-only lease window.
+sleep 135
+activity_lease ipv6-failure-expired-b absent "$b6"
+probe deny "$b6"
+udp deny "$b6"
+record ipv6_dns_failed_renewal_expired
+docker rm -f "$dns_server" >/dev/null
+dns_server=""
+dns_server="$(docker run -d --name "$prefix-dual-dns-recovered" --network "container:${endpoints[5]}" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-serve "$a6")"
+activity_lease ipv6-failure-before-recovery-a absent "$a6"
+probe deny "$a6"
+udp deny "$a6"
+retry dns6_tcp "$v4:53" allowed.karen.test "$a6"
+activity_lease ipv6-failure-recovered-a present "$a6"
+probe allow "$a6"
+udp allow "$a6"
+probe deny "$b6"
+udp deny "$b6"
+probe deny "$v4"
+udp deny "$v4"
+record ipv6_dns_authorized_recovery
+api "$token" DELETE 200 dropped-observed "$domain_targets"
+activity_lease ipv6-failure-final-a absent "$a6"
+activity_lease ipv6-failure-final-b absent "$b6"
+for target in "$a6" "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+dns6_tcp "$v4:53" allowed.karen.test deny
+docker stop -t 15 "$egress" >/dev/null
+for target in "$a6" "$b6" "$v4"; do
+  retry probe allow "$target"
+  retry udp allow "$target"
+done
+retry dns6_tcp "$v4:15354" allowed.karen.test "$a6"
+record ipv6_dns_failure_final_liveness
+record ipv6_dns_failure_lease_complete
