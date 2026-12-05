@@ -10,6 +10,7 @@ mkdir -p "$evidence"
 tmp="$(mktemp -d)"
 prefix="kws-$(python -c 'import secrets; print(secrets.token_hex(8))')"
 network=""
+network6=""
 anchor=""
 egress=""
 watcher=""
@@ -39,6 +40,7 @@ cleanup() {
   for id in "$anchor" "${endpoints[@]}"; do
     if [[ -n "$id" ]]; then docker rm -f "$id" >/dev/null || failed=1; fi
   done
+  if [[ -n "$network6" ]]; then docker network rm "$network6" >/dev/null || failed=1; fi
   if [[ -n "$network" ]]; then docker network rm "$network" >/dev/null || failed=1; fi
   rm -rf "$tmp" || failed=1
   printf 'cleanup_failed=%s\n' "$failed" > "$evidence/network-cleanup.txt"
@@ -666,3 +668,88 @@ retry udp allow "$resolver"
 retry dns_tcp "$resolver:15354" allowed.karen.test "$b"
 record dns_outage_final_liveness
 record dns_outage_complete
+# Independent dual-stack network, retaining the existing IPv4 DNS topology.
+# Reuse compiled canary, candidate image, authenticated API and cleanup owner.
+docker rm "$egress" >/dev/null
+egress=""
+docker rm -f "$anchor" >/dev/null
+anchor=""
+network6="$(docker network create --internal --ipv6 "$prefix-dual")"
+test "$(docker network inspect -f '{{.Internal}} {{.EnableIPv6}}' "$network6")" = 'true true'
+for n in a b; do
+  id="$(docker run -d --name "$prefix-dual-$n" --network "$network6" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" serve6)"
+  endpoints+=("$id")
+done
+a6="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "${endpoints[3]}")"
+b6="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "${endpoints[4]}")"
+python - "$a6" "$b6" <<'PY'
+import ipaddress, sys
+a,b = map(ipaddress.IPv6Address, sys.argv[1:])
+assert a != b and not a.is_link_local and not b.is_link_local
+assert not a.is_unspecified and not b.is_unspecified
+PY
+# Separate IPv4 endpoint on same dual-stack bridge for cross-family controls.
+id="$(docker run -d --name "$prefix-dual-v4" --network "$network6" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" serve)"
+endpoints+=("$id")
+v4="$(ip "$id")"
+anchor="$(docker run -d --name "$prefix-dual-anchor" --network "$network6" "${common[@]}" --entrypoint /bin/sleep "$image" infinity)"
+for target in "$a6" "$b6" "$v4"; do
+  retry probe allow "$target"
+  retry udp allow "$target"
+done
+record dual_stack_baseline_reachable
+egress="$(docker run -d --name "$prefix-dual-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
+  -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
+  -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e OPENSANDBOX_EGRESS_DNS_UPSTREAM=192.0.2.53 "$image")"
+retry api "$token" GET 200 '"policy"' ''
+rules dual_initial
+for target in "$a6" "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+record dual_stack_default_deny
+allow6="$(python -c 'import json,sys; print(json.dumps({"defaultAction":"deny","egress":[{"action":"allow","target":sys.argv[1]}]}))' "$a6")"
+allow4="$(python -c 'import json,sys; print(json.dumps({"defaultAction":"deny","egress":[{"action":"allow","target":sys.argv[1]}]}))' "$v4")"
+api "$token" POST 200 '"status":"ok"' "$allow6"
+rules dual_ipv6_allowed
+probe allow "$a6"
+udp allow "$a6"
+for target in "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+record ipv6_selective_allow
+api "$token" POST 200 '"status":"ok"' "$allow4"
+rules dual_ipv4_allowed
+probe allow "$v4"
+udp allow "$v4"
+for target in "$a6" "$b6"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+record dual_stack_cross_family_isolation
+api "$token" POST 200 '"status":"ok"' "$allow6"
+held="$(docker run -d --name "$prefix-dual-held" --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" held-flow "$a6")"
+retry held_ready
+targets6="$(python -c 'import json,sys; print(json.dumps([sys.argv[1]]))' "$a6")"
+api "$token" DELETE 200 dropped-observed "$targets6" | tee "$evidence/ipv6-revocation-api.txt"
+rules dual_revoked
+test "$(timeout 20s docker wait "$held")" = 0
+docker logs "$held" > "$evidence/ipv6-held-flow.log" 2>&1
+grep -q '^held_flow_echo=2$' "$evidence/ipv6-held-flow.log"
+grep -q '^held_flow_blocked$' "$evidence/ipv6-held-flow.log"
+docker rm "$held" >/dev/null
+held=""
+for target in "$a6" "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+record ipv6_explicit_flow_revocation
+docker stop -t 15 "$egress" >/dev/null
+for target in "$a6" "$b6" "$v4"; do
+  retry probe allow "$target"
+  retry udp allow "$target"
+done
+record dual_stack_final_liveness
+record dual_stack_static_complete

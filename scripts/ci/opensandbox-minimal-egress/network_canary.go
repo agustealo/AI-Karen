@@ -145,6 +145,17 @@ func checkSocketPrivilege() error {
  return nil
 }
 
+// Literal addresses only; do not let DNS or IPv4-mapped IPv6 obscure family.
+func transportFamily(protocol, target string) (string, error) {
+ ip := net.ParseIP(target)
+ if ip == nil { return "", fmt.Errorf("invalid literal destination") }
+ if ip.To4() != nil {
+  if strings.Contains(target, ":") { return "", fmt.Errorf("mapped IPv4 destination not supported") }
+  return protocol+"4", nil
+ }
+ return protocol+"6", nil
+}
+
 func run(args []string) error {
  if len(args)==1 && args[0]=="socket-privilege" {return checkSocketPrivilege()}
  if len(args) == 2 && args[0] == "dns-serve" {
@@ -206,8 +217,10 @@ func run(args []string) error {
   if err != nil || len(ips) != 1 || ips[0].String() != args[3] { return fmt.Errorf("unexpected DNS answer %v: %v", ips,err) }
   return nil
  }
- if len(args) == 1 && args[0] == "serve" {
-  udp, err := net.ListenPacket("udp4", "0.0.0.0:18091")
+ if len(args) == 1 && (args[0] == "serve" || args[0] == "serve6") {
+  host, family := "0.0.0.0", "4"
+  if args[0] == "serve6" { host, family = "::", "6" }
+  udp, err := net.ListenPacket("udp"+family, net.JoinHostPort(host,"18091"))
   if err != nil { return err }
   defer udp.Close()
   go func() {
@@ -218,7 +231,7 @@ func run(args []string) error {
     if string(buf[:n]) == marker { _, _ = udp.WriteTo([]byte(marker), addr) }
    }
   }()
-  listener, err := net.Listen("tcp4", "0.0.0.0:18092")
+  listener, err := net.Listen("tcp"+family, net.JoinHostPort(host,"18092"))
   if err != nil { return err }
   defer listener.Close()
   go func() {
@@ -237,12 +250,17 @@ func run(args []string) error {
     }(c)
    }
   }()
-  return http.ListenAndServe("0.0.0.0:18090", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+  httpListener, err := net.Listen("tcp"+family, net.JoinHostPort(host,"18090"))
+  if err != nil { return err }
+  defer httpListener.Close()
+  return http.Serve(httpListener, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
    fmt.Fprint(w, marker)
   }))
  }
  if len(args) == 3 && args[0] == "udp" {
-  c, err := net.DialTimeout("udp4", net.JoinHostPort(args[2], "18091"), 2*time.Second)
+  family, err := transportFamily("udp", args[2])
+  if err != nil { return err }
+  c, err := net.DialTimeout(family, net.JoinHostPort(args[2], "18091"), 2*time.Second)
   if err != nil { return err }
   defer c.Close()
   if err := c.SetDeadline(time.Now().Add(2*time.Second)); err != nil { return err }
@@ -266,7 +284,9 @@ func run(args []string) error {
   return nil
  }
  if len(args) == 2 && args[0] == "held-flow" {
-  c, err := net.DialTimeout("tcp4", net.JoinHostPort(args[1], "18092"), 2*time.Second)
+  family, err := transportFamily("tcp", args[1])
+  if err != nil { return err }
+  c, err := net.DialTimeout(family, net.JoinHostPort(args[1], "18092"), 2*time.Second)
   if err != nil { return err }
   defer c.Close()
   reader := bufio.NewReader(c)
@@ -313,7 +333,9 @@ func run(args []string) error {
   return fmt.Errorf("watch deadline expired before controller completed")
  }
  if len(args) == 3 && args[0] == "probe" {
-  c, err := net.DialTimeout("tcp4", net.JoinHostPort(args[2], "18090"), 2*time.Second)
+  family, err := transportFamily("tcp", args[2])
+  if err != nil { return err }
+  c, err := net.DialTimeout(family, net.JoinHostPort(args[2], "18090"), 2*time.Second)
   if args[1] == "deny" {
    if err == nil { c.Close(); return fmt.Errorf("denied destination connected") }
    if e, ok := err.(net.Error); !ok || !e.Timeout() { return fmt.Errorf("expected kernel drop timeout, got %v", err) }
