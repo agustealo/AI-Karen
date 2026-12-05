@@ -742,7 +742,7 @@ PY
     # The exact production-image checkout includes these CI modules. Compare
     # source digests before importing; never execute a stale helper.
     local path expected actual
-    for path in scripts/ci/verification_strategy_pair_live_proof.py scripts/ci/verification_strategy_durable_live_proof.py scripts/ci/premise_calibration_inventory.py; do
+    for path in scripts/ci/verification_strategy_pair_live_proof.py scripts/ci/verification_strategy_durable_live_proof.py scripts/ci/premise_calibration_inventory.py scripts/ci/reviewed_formalization.py; do
       expected="$(sha256sum "$path" | cut -d ' ' -f 1)" || return 1
       actual="$(docker exec "${API_CONTAINER}" sha256sum "/app/$path" | cut -d ' ' -f 1)" || return 1
       [[ -n "$expected" && "$expected" == "$actual" ]] || return 1
@@ -769,10 +769,12 @@ PY
   }
   run_baseline_pair() {
     # The streamed baseline imports its inventory from the production image.
-    local path=scripts/ci/premise_calibration_inventory.py expected actual
-    expected="$(sha256sum "$path" | cut -d ' ' -f 1)" || return 1
-    actual="$(docker exec "${API_CONTAINER}" sha256sum "/app/$path" | cut -d ' ' -f 1)" || return 1
-    [[ -n "$expected" && "$expected" == "$actual" ]] || return 1
+    local path expected actual
+    for path in scripts/ci/premise_calibration_inventory.py scripts/ci/reviewed_formalization.py; do
+      expected="$(sha256sum "$path" | cut -d ' ' -f 1)" || return 1
+      actual="$(docker exec "${API_CONTAINER}" sha256sum "/app/$path" | cut -d ' ' -f 1)" || return 1
+      [[ -n "$expected" && "$expected" == "$actual" ]] || return 1
+    done
     docker exec -i \
       -e KAREN_CI_DUAL_STRATEGY_PROOF=enabled \
       -e "KAREN_CI_DUAL_USER_ID=${dual_identity[0]}" \

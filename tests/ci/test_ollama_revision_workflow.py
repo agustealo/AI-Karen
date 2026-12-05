@@ -291,7 +291,7 @@ exit "$SMOKE_STATUS"
         self.assertIn('report["structured_cost_mode"] == sys.argv[4]', source)
         self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"',
                       WORKFLOW.read_text())
-        self.assertIn("options: [combined, envelope-cost, semantic-compact]", WORKFLOW.read_text())
+        self.assertIn("options: [combined, envelope-cost, semantic-compact, semantic-formalization]", WORKFLOW.read_text())
         self.assertIn("|| 'envelope-cost'", WORKFLOW.read_text())
         self.assertIn('cost_arm=compact', source)
         self.assertIn('run_phase scheduling', source)
@@ -348,7 +348,7 @@ elif name != "curl":
 """
         for mode, fail_cost, acquisition_failure in (
             ("combined", False, ""), ("combined", True, ""), ("envelope-cost", False, ""),
-            ("semantic-compact", False, ""),
+            ("semantic-compact", False, ""), ("semantic-formalization", False, ""),
             ("envelope-cost", False, "image"), ("envelope-cost", False, "model"),
         ):
             with self.subTest(mode=mode, fail_cost=fail_cost, acquisition_failure=acquisition_failure), tempfile.TemporaryDirectory() as directory:
@@ -397,26 +397,70 @@ elif name != "curl":
                 self.assertEqual(sum(c[:3] == ["docker", "volume", "rm"] for c in calls), 1)
                 creates = [c for c in calls if c[:2] == ["docker", "create"]]
                 probes = [c for c in calls if c[:2] == ["python", "scripts/ci/ollama_live_cancellation_probe.py"]]
-                self.assertEqual(len(creates), 4 if mode in {"envelope-cost", "semantic-compact"} else 5 if fail_cost else 8)
+                self.assertEqual(len(creates), 4 if mode in {"envelope-cost", "semantic-compact", "semantic-formalization"} else 5 if fail_cost else 8)
                 self.assertEqual(len(probes), len(creates))
                 self.assertTrue(all(c[c.index("--timeout-seconds") + 1] == "30" for c in probes))
                 self.assertEqual(len({c[c.index("--name") + 1] for c in creates}), len(creates))
                 self.assertTrue(all(c[c.index("--pull") + 1] == "never" and c[-1] == IMAGE for c in creates))
                 self.assertEqual([c[c.index("-e") + 1] for c in creates],
                                  ["OLLAMA_NUM_PARALLEL=" + str(x) for x in
-                                  ([2, 2, 2, 2] if mode in {"envelope-cost", "semantic-compact"} else
+                                  ([2, 2, 2, 2] if mode in {"envelope-cost", "semantic-compact", "semantic-formalization"} else
                                    [1, 2, 2, 1, 2] if fail_cost else [1, 2, 2, 1, 2, 2, 2, 2])])
                 self.assertEqual([c[c.index("--structured-cost-mode") + 1]
                                   for c in probes if "--structured-cost-mode" in c],
                                  ["schema", "compact", "compact", "schema"] if mode == "envelope-cost" else
+                                 ["formalization"] * 4 if mode == "semantic-formalization" else
                                  ["compact"] * 4 if mode == "semantic-compact" else
                                  ["schema"] if fail_cost else ["schema", "unconstrained", "unconstrained", "schema"])
-                if mode == "semantic-compact":
+                if mode in {"semantic-compact", "semantic-formalization"}:
                     self.assertEqual([c[c.index("--semantic-case") + 1] for c in probes],
                                      ["quantity_support", "quantity_conflict", "conditional_conflict", "conditional_unknown"])
                 self.assertTrue(all(c[c.index("--expected-manifest") + 1] == DIGEST for c in probes))
                 self.assertEqual(sum(c[:3] == ["docker", "rm", "-f"] for c in calls), len(creates))
                 self.assertEqual(calls[-1][:3], ["docker", "volume", "rm"])
+
+    def test_native_formalization_reuses_reviewed_gold_and_canonical_solver(self):
+        from scripts.ci import premise_calibration_inventory as inventory
+        from scripts.ci import reviewed_formalization as reviewed
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+        for case_id in inventory.NATIVE_COMPACT_CALIBRATION_CASE_IDS:
+            case, gold = reviewed.reviewed_native_calibration_case(case_id)
+            binding, messages, schema, expected = probe._native_formalization_calibration_request(case_id)
+            self.assertEqual(binding.premises, (case.premise,))
+            self.assertEqual(binding.candidate, gold.candidate)
+            self.assertEqual(expected, gold.expected_label)
+            self.assertEqual(messages, ResponsePromptBuilder.build_premise_formalization_messages(binding))
+            self.assertEqual(schema, binding.to_formalization_schema())
+            row = {"ordinal": 0, "content_sha256": binding.to_assessor_payload()["premises"][0]["content_sha256"],
+                   "statements": list(case.formal_premises)}
+            wire = {"schema_version": "premise_formalization_v1", "input_sha256": binding.input_sha256,
+                    "premises": [row], "candidate": gold.formal_candidate}
+            report = probe._inspect_native_formalization(json.dumps(wire), binding, case_id)
+            self.assertEqual(report["formalization_status"], "proposed")
+            self.assertIs(report["qualified_deduction_match"], True)
+            self.assertIs(report["semantic_equivalence_proven"], False)
+            self.assertNotIn(binding.candidate, json.dumps(report))
+            self.assertNotIn(binding.input_sha256, json.dumps(report))
+            bad = dict(wire, input_sha256="0" * 64)
+            self.assertEqual(probe._inspect_native_formalization(json.dumps(bad), binding, case_id)["formalization_status"], "rejected")
+            abstention = dict(wire, premises=[dict(row, statements=[])], candidate=None)
+            self.assertIs(probe._inspect_native_formalization(json.dumps(abstention), binding, case_id)["abstention_matches"], False)
+
+    def test_native_formalization_denies_correct_but_unfaithful_derivation(self):
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        binding, _, _, _ = probe._native_formalization_calibration_request("conditional_conflict")
+        payload = {
+            "schema_version": "premise_formalization_v1", "input_sha256": binding.input_sha256,
+            "premises": [{"ordinal": 0, "content_sha256": binding.to_assessor_payload()["premises"][0]["content_sha256"],
+                          "statements": ["formal:v1 fact +lamp_glows"]}],
+            "candidate": "formal:v1 fact -lamp_glows",
+        }
+        report = probe._inspect_native_formalization(json.dumps(payload), binding, "conditional_conflict")
+        self.assertIs(report["deduction_matches"], True)
+        self.assertIs(report["reviewed_interpretation_match"], False)
+        self.assertIs(report["qualified_deduction_match"], False)
 
     def test_native_semantic_cases_reuse_exact_calibration_and_compact_builder(self):
         from scripts.ci import premise_calibration_inventory as inventory

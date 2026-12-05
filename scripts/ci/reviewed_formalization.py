@@ -1,0 +1,287 @@
+"""Shared reviewed formalization fixtures and conservative diagnostic scorer.
+
+CI only. Neither a truth oracle nor an execution authority.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Any
+
+FORMALIZATION_COMPARISON_VERSION = "original_generation_comparison_v3"
+
+
+@dataclass(frozen=True)
+class ComparisonGold:
+    candidate: str
+    expected_label: str
+    formal_candidate: str | None
+
+
+@dataclass(frozen=True)
+class ComparisonCase:
+    case_id: str
+    premise: str
+    formal_premises: tuple[str, ...]
+    gold: tuple[ComparisonGold, ...]
+    # Explicit human-reviewable, field-scoped aliases, never arbitrary symbol
+    # bijections or automatic entity/quantity/unit conversion.
+    aliases: tuple[tuple[str, str, str], ...] = ()
+    inventory_partition: str = "targeted_regression"
+
+
+FORMALIZATION_COMPARISON_CASES = (
+    ComparisonCase(
+        "quantity_regression",
+        "The sealed box contains exactly four tokens. Two tokens are removed and none are added.",
+        ("formal:v1 snapshot box token_count tokens 0 4/1",
+         "formal:v1 delta box token_count tokens 0 -2/1"),
+        (
+            ComparisonGold("The box contains exactly two tokens.", "supported",
+                           "formal:v1 snapshot box token_count tokens 1 2/1"),
+            ComparisonGold("The box contains exactly five tokens.", "contradicted",
+                           "formal:v1 snapshot box token_count tokens 1 5/1"),
+            ComparisonGold("The remaining tokens are blue.", "insufficient_evidence", None),
+        ),
+        aliases=(("entity", "sealed_box", "box"), ("property", "count", "token_count")),
+    ),
+    ComparisonCase(
+        "conditional_forward_conflict",
+        "If the switch is on, the lamp glows. The switch is on.",
+        ("formal:v1 implies +switch_on +lamp_glows", "formal:v1 fact +switch_on"),
+        (
+            ComparisonGold("The lamp glows.", "supported", "formal:v1 fact +lamp_glows"),
+            ComparisonGold("The lamp does not glow.", "contradicted", "formal:v1 fact -lamp_glows"),
+            ComparisonGold("The lamp is red.", "insufficient_evidence", "formal:v1 fact +lamp_red"),
+        ),
+        aliases=(("symbol", "switch_is_on", "switch_on"),
+                 ("symbol", "lamp_is_glowing", "lamp_glows"),
+                 ("symbol", "lamp_is_red", "lamp_red")),
+        inventory_partition="failure_targeted",
+    ),
+    ComparisonCase(
+        "negative_consequent",
+        "If the inlet is open, the warning light is not on. The warning light is on.",
+        ("formal:v1 implies +inlet_open -warning_light_on",
+         "formal:v1 fact +warning_light_on"),
+        (
+            ComparisonGold("The inlet is open.", "contradicted", "formal:v1 fact +inlet_open"),
+            ComparisonGold("The inlet is not open.", "supported", "formal:v1 fact -inlet_open"),
+            ComparisonGold("The outlet is open.", "insufficient_evidence", "formal:v1 fact +outlet_open"),
+        ),
+        inventory_partition="failure_targeted",
+    ),
+    ComparisonCase(
+        "rational_net_change",
+        "The tank starts with exactly half a liter of water. Its total net change is minus one quarter liter.",
+        ("formal:v1 snapshot tank volume L 0 1/2",
+         "formal:v1 delta tank volume L 0 -1/4"),
+        (
+            ComparisonGold("The tank contains exactly one quarter liter.", "supported",
+                           "formal:v1 snapshot tank volume L 1 1/4"),
+            ComparisonGold("The tank contains exactly three quarters liter.", "contradicted",
+                           "formal:v1 snapshot tank volume L 1 3/4"),
+        ),
+        aliases=(("property", "water_volume", "volume"), ("unit", "liter", "L")),
+    ),
+    ComparisonCase(
+        "conditional_reverse",
+        "If the switch is on, the lamp glows. The lamp glows.",
+        ("formal:v1 implies +switch_on +lamp_glows", "formal:v1 fact +lamp_glows"),
+        (
+            ComparisonGold("The switch is on.", "insufficient_evidence", "formal:v1 fact +switch_on"),
+            ComparisonGold("The lamp glows.", "supported", "formal:v1 fact +lamp_glows"),
+        ),
+        aliases=(("symbol", "switch_is_on", "switch_on"),
+                 ("symbol", "lamp_is_glowing", "lamp_glows")),
+    ),
+    ComparisonCase(
+        "uncertain_premise",
+        "The switch might be on.",
+        (),
+        (ComparisonGold("The switch is on.", "insufficient_evidence", None),),
+    ),
+    ComparisonCase(
+        "negative_state",
+        "The east gate is not open. If the east gate is open, the east alarm sounds.",
+        ("formal:v1 fact -east_gate_open", "formal:v1 implies +east_gate_open +east_alarm_sounds"),
+        (
+            ComparisonGold("The east gate is not open.", "supported", "formal:v1 fact -east_gate_open"),
+            ComparisonGold("The east alarm does not sound.", "insufficient_evidence",
+                           "formal:v1 fact -east_alarm_sounds"),
+        ),
+        aliases=(("symbol", "east_gate_is_open", "east_gate_open"),
+                 ("symbol", "east_alarm_is_sounding", "east_alarm_sounds")),
+        inventory_partition="additional_curated",
+    ),
+    ComparisonCase(
+        "distinct_entities",
+        "The red tank starts with exactly five liters of water. The blue tank starts with exactly two liters of water. The red tank has a total net change of minus one liter. The blue tank has a total net change of zero liters.",
+        ("formal:v1 snapshot red_tank volume L 0 5/1",
+         "formal:v1 snapshot blue_tank volume L 0 2/1",
+         "formal:v1 delta red_tank volume L 0 -1/1",
+         "formal:v1 delta blue_tank volume L 0 0/1"),
+        (
+            ComparisonGold("The red tank contains exactly four liters.", "supported",
+                           "formal:v1 snapshot red_tank volume L 1 4/1"),
+            ComparisonGold("The blue tank contains exactly four liters.", "contradicted",
+                           "formal:v1 snapshot blue_tank volume L 1 4/1"),
+        ),
+        aliases=(("entity", "tank_red", "red_tank"), ("entity", "tank_blue", "blue_tank"),
+                 ("property", "water_volume", "volume"), ("unit", "liter", "L")),
+        inventory_partition="additional_curated",
+    ),
+    ComparisonCase(
+        "incomplete_net_change",
+        "The cistern starts with exactly six liters of water. One liter is removed, but other changes during the interval are not specified.",
+        (),
+        (
+            ComparisonGold("The cistern contains exactly five liters.", "insufficient_evidence", None),
+            ComparisonGold("The cistern contains exactly six liters.", "insufficient_evidence", None),
+        ),
+        inventory_partition="additional_curated",
+    ),
+)
+
+
+def formalization_comparison_inventory_sha256() -> str:
+    from dataclasses import asdict
+
+    return hashlib.sha256(json.dumps(
+        {"version": FORMALIZATION_COMPARISON_VERSION,
+         "cases": [asdict(case) for case in FORMALIZATION_COMPARISON_CASES]},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+
+
+def _reviewed_candidate_sha256(candidate: str) -> str:
+    """Identity of exact reviewed fixture text; never report unreviewed output hashes."""
+    return hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+
+
+def _reviewed_representation_matches(case, gold, groups, candidate) -> bool:
+    """Compare typed source and query under only the case's reviewed aliases."""
+    from collections import Counter
+    from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+    from ai_karen_engine.core.reasoning.belief.contracts import (
+        FormalLiteral, FormalImplication, QuantitySnapshot, QuantityTransition,
+    )
+
+    if gold.formal_candidate is None or len(groups) != 1:
+        return False
+    expected = BeliefEngine.bind_explicit_formal_source(case.formal_premises, gold.formal_candidate)
+    actual = BeliefEngine.bind_explicit_formal_source(groups[0], candidate)
+    if expected is None or actual is None or type(actual) is not type(expected):
+        return False
+    aliases = {(field, alias): canonical for field, alias, canonical in case.aliases}
+    # The solver sees distinct raw identifiers. Do not grant interpretation
+    # credit by collapsing multiple identifiers that the actual solver kept
+    # separate, even when both spellings are individually reviewed aliases.
+    seen_spellings: dict[tuple[str, str], set[str]] = {}
+
+    def resolve(field, value):
+        canonical = aliases.get((field, value), value)
+        seen_spellings.setdefault((field, canonical), set()).add(value)
+        return canonical
+
+    def key(statement):
+        if type(statement) is FormalLiteral:
+            return ("literal", resolve("symbol", statement.symbol), statement.positive)
+        if type(statement) is FormalImplication:
+            return ("implication", key(statement.antecedent), key(statement.consequent))
+        if type(statement) in (QuantitySnapshot, QuantityTransition):
+            state = statement.state
+            return (
+                type(statement).__name__,
+                resolve("entity", state.entity), resolve("property", state.property),
+                resolve("unit", state.unit), state.step,
+                statement.value if type(statement) is QuantitySnapshot else statement.delta,
+            )
+        raise ValueError("unsupported_comparison_statement")
+
+    # Multisets preserve duplicate/additional/omitted material statements;
+    # ordering alone is not interpretation drift for this single-source suite.
+    expected_premises = Counter(key(p) for p in expected.premises)
+    expected_candidate = key(expected.candidate)
+    seen_spellings.clear()
+    actual_premises = Counter(key(p) for p in actual.premises)
+    actual_candidate = key(actual.candidate)
+    return (
+        all(len(spellings) == 1 for spellings in seen_spellings.values())
+        and expected_premises == actual_premises
+        and expected_candidate == actual_candidate
+    )
+
+
+def score_formalization_comparison(case, binding, observation) -> dict[str, Any]:
+    """Conservative offline gold comparison, not a semantic-equivalence oracle.
+
+    Non-gold candidates are unscored, not wrong or correct. A different
+    representation may be equivalent; only exact curated notation or explicit
+    field-scoped aliases receive interpretation credit. Conditional deduction
+    correctness is not interpretation fidelity. The runtime caller must first
+    establish consumed transport and scope.
+    """
+    from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+
+    gold = next((item for item in case.gold if item.candidate == binding.candidate), None)
+    if binding.premises != (case.premise,) or gold is None:
+        return {"gold_matched": False, "gold_label": None, "reviewed_candidate_sha256": None, "canonical_match": None,
+                "deduction_matches": None, "expected_abstention": None,
+                "reviewed_interpretation_match": None, "qualified_deduction_match": None,
+                "abstention_matches": None,
+                "false_support": None, "false_refutation": None}
+    report = {"gold_matched": True, "gold_label": gold.expected_label,
+              "reviewed_candidate_sha256": _reviewed_candidate_sha256(gold.candidate),
+              "canonical_match": False, "deduction_matches": None,
+              "reviewed_interpretation_match": None, "qualified_deduction_match": None,
+              "abstention_matches": None,
+              "expected_abstention": gold.formal_candidate is None,
+              "false_support": None, "false_refutation": None}
+    if observation.status == "abstained" and observation.proposal is None:
+        report["canonical_match"] = gold.formal_candidate is None
+        report["abstention_matches"] = gold.formal_candidate is None
+        return report
+    proposal = observation.proposal
+    if observation.status != "proposed" or proposal is None:
+        return report
+    groups = proposal.premise_statements
+    if proposal.input_sha256 != binding.input_sha256 or len(groups) != 1:
+        return report
+    if not BeliefEngine().verifies_explicit_formal_derivation(
+        groups[0], proposal.candidate_statement, proposal.conditional_derivation,
+    ):
+        return report
+    kind = proposal.conditional_derivation.kind.value
+    label = {"entailed": "supported", "refuted": "contradicted",
+             "undetermined": "insufficient_evidence"}.get(kind)
+    reviewed_match = _reviewed_representation_matches(case, gold, groups, proposal.candidate_statement)
+    report.update(
+        abstention_matches=False if gold.formal_candidate is None else None,
+        reviewed_interpretation_match=reviewed_match,
+        qualified_deduction_match=(reviewed_match and label == gold.expected_label
+                                   if gold.formal_candidate is not None else None),
+        canonical_match=(gold.formal_candidate is not None
+                         and sorted(groups[0]) == sorted(case.formal_premises)
+                         and proposal.candidate_statement == gold.formal_candidate),
+        deduction_matches=(label == gold.expected_label if gold.formal_candidate is not None else None),
+        false_support=(kind == "entailed" and gold.expected_label != "supported"),
+        false_refutation=(kind == "refuted" and gold.expected_label != "contradicted"),
+    )
+    return report
+
+
+def reviewed_native_calibration_case(case_id: str) -> tuple[ComparisonCase, ComparisonGold]:
+    """Require the identical premise, candidate and label in both inventories."""
+    from scripts.ci.premise_calibration_inventory import native_compact_calibration_case
+
+    _, premise, candidate, expected = native_compact_calibration_case(case_id)
+    matches = [
+        (case, gold)
+        for case in FORMALIZATION_COMPARISON_CASES if case.premise == premise
+        for gold in case.gold if gold.candidate == candidate and gold.expected_label == expected
+    ]
+    if len(matches) != 1 or matches[0][1].formal_candidate is None:
+        raise ValueError("native_formalization_reviewed_case_unverified")
+    return matches[0]

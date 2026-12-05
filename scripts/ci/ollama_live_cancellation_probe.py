@@ -368,6 +368,39 @@ def _native_compact_calibration_request(case_id: str):
     return binding, ResponsePromptBuilder.build_compact_premise_assessment_messages(compact), compact.to_response_schema(), expected
 
 
+def _native_formalization_calibration_request(case_id: str):
+    from scripts.ci.reviewed_formalization import reviewed_native_calibration_case
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+    case, gold = reviewed_native_calibration_case(case_id)
+    binding = PremiseAssessmentInput(gold.candidate, (case.premise,))
+    return binding, ResponsePromptBuilder.build_premise_formalization_messages(binding), binding.to_formalization_schema(), gold.expected_label
+
+
+def _inspect_native_formalization(raw: str, binding, case_id: str) -> dict:
+    from scripts.ci.reviewed_formalization import reviewed_native_calibration_case, score_formalization_comparison
+    from ai_karen_engine.services.response.response_validator import ResponseValidator
+
+    case, gold = reviewed_native_calibration_case(case_id)
+    if binding.premises != (case.premise,) or binding.candidate != gold.candidate:
+        raise LiveInferenceProofError("native_formalization_fixture_unverified")
+    inspection = ResponseValidator.inspect_premise_formalization(raw, binding)
+    scored = score_formalization_comparison(case, binding, inspection)
+    return {
+        "formalization_status": inspection.status,
+        "diagnostic_projection_valid": inspection.status in {"proposed", "abstained"},
+        "reviewed_interpretation_match": scored["reviewed_interpretation_match"],
+        "deduction_matches": scored["deduction_matches"],
+        "qualified_deduction_match": scored["qualified_deduction_match"],
+        "abstention_matches": scored["abstention_matches"],
+        "false_support": scored["false_support"],
+        "false_refutation": scored["false_refutation"],
+        "semantic_equivalence_proven": False,
+        "schema_conformance_proven": False,
+    }
+
+
 def _inspect_compact_latency_projection(raw: str, *, expected_label: str = "supported",
                                         schema: dict | None = None) -> tuple[bool, bool]:
     """Validate synthetic projection only; never reconstruct a bound proposal."""
@@ -512,6 +545,7 @@ async def _measure_native_stream_latency(
     assessment_binding: PremiseAssessmentInput | None = None,
     compact_projection: bool = False,
     semantic_case_id: str | None = None,
+    formalization_probe: bool = False,
 ) -> dict:
     """Observe a bounded native NDJSON prefix even if no terminal arrives.
 
@@ -519,7 +553,16 @@ async def _measure_native_stream_latency(
     Keep only counts, elapsed times and verified terminal metrics in the report.
     """
     expected_label = "supported"
-    if semantic_case_id is not None:
+    if formalization_probe:
+        if compact_projection or semantic_case_id is None:
+            raise LiveInferenceProofError("native_formalization_fixture_unverified")
+        expected_binding, expected_messages, expected_schema, expected_label = (
+            _native_formalization_calibration_request(semantic_case_id)
+        )
+        if (assessment_binding != expected_binding or messages != expected_messages
+                or response_schema != expected_schema):
+            raise LiveInferenceProofError("native_formalization_fixture_unverified")
+    elif semantic_case_id is not None:
         expected_binding, expected_messages, expected_schema, expected_label = (
             _native_compact_calibration_request(semantic_case_id)
         )
@@ -601,7 +644,15 @@ async def _measure_native_stream_latency(
             if terminal is None:
                 raise LiveInferenceProofError("native_latency_terminal_unverified")
         outcome = {"status": "observed", **terminal}
-        if assessment_binding is not None:
+        if formalization_probe:
+            if terminal["finish_reason"] == "stop":
+                outcome.update(_inspect_native_formalization(
+                    "".join(assessment_chunks), assessment_binding, semantic_case_id,
+                ))
+            else:
+                outcome.update(formalization_status="incomplete", diagnostic_projection_valid=False,
+                               semantic_equivalence_proven=False, schema_conformance_proven=False)
+        elif assessment_binding is not None:
             from ai_karen_engine.services.response.response_validator import ResponseValidator
 
             # Canonical arms must meet the bound wire contract; compact arms
@@ -664,17 +715,21 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)):
         raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
     if structured_cost_mode is not None and (
-        structured_cost_mode not in {"schema", "unconstrained", "compact"}
+        structured_cost_mode not in {"schema", "unconstrained", "compact", "formalization"}
         or os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") != "enabled"
         or os.environ.get("GITHUB_ACTIONS") != "true"
         or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
     ):
         raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
     semantic_fixture = None
+    if structured_cost_mode == "formalization" and semantic_case_id is None:
+        raise LiveInferenceProofError("native_formalization_case_required")
     if semantic_case_id is not None:
-        if structured_cost_mode != "compact":
+        if structured_cost_mode not in {"compact", "formalization"}:
             raise LiveInferenceProofError("native_semantic_mode_unverified")
-        semantic_fixture = _native_compact_calibration_request(semantic_case_id)
+        builder = (_native_formalization_calibration_request if structured_cost_mode == "formalization"
+                   else _native_compact_calibration_request)
+        semantic_fixture = builder(semantic_case_id)
     endpoint = _get_local_endpoint(base_url, model, timeout_seconds)
     report = {
         "scope": "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance",
@@ -695,10 +750,15 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             semantic_case_id=semantic_case_id,
             semantic_expected_label=semantic_fixture[3],
             semantic_inventory_sha256=semantic_calibration_inventory_sha256(),
-            semantic_scope="native_compact_synthetic_candidate_not_governed_assessment",
+            semantic_scope=("native_formalization_synthetic_candidate_not_governed_assessment"
+                            if structured_cost_mode == "formalization" else
+                            "native_compact_synthetic_candidate_not_governed_assessment"),
             governed_execution_proven=False,
             production_qualification=False,
         )
+    if structured_cost_mode == "formalization":
+        from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
+        report["reviewed_inventory_sha256"] = formalization_comparison_inventory_sha256()
     async with httpx.AsyncClient(
         base_url=endpoint.base_url.removesuffix("/v1").rstrip("/"),
         timeout=httpx.Timeout(_LATENCY_SECONDS), trust_env=False,
@@ -770,6 +830,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         **({"request_footprint": _structured_request_footprint()}
                            if semantic_fixture is None else {}),
                         "response_contract_scope": (
+                            "native_formalization_not_admissible" if structured_cost_mode == "formalization" else
                             "native_semantic_compact_not_admissible" if semantic_fixture is not None else
                             "synthetic_compact_projection_not_admissible" if compact else "canonical_v1"
                         ),
@@ -782,6 +843,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                                 _structured_latency_binding() if structured_cost_mode else None
                             ),
                             compact_projection=compact, semantic_case_id=semantic_case_id,
+                            formalization_probe=structured_cost_mode == "formalization",
                         ),
                     }
             async with asyncio.timeout(_LATENCY_SECONDS):
@@ -977,14 +1039,16 @@ def main() -> int:
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--diagnose-latency", action="store_true")
     parser.add_argument("--expected-manifest", default="")
-    parser.add_argument("--structured-cost-mode", choices=("schema", "unconstrained", "compact"))
+    parser.add_argument("--structured-cost-mode", choices=("schema", "unconstrained", "compact", "formalization"))
     parser.add_argument("--semantic-case")
     args = parser.parse_args()
 
     if args.semantic_case is not None and (
-        not args.diagnose_latency or args.structured_cost_mode != "compact"
+        not args.diagnose_latency or args.structured_cost_mode not in {"compact", "formalization"}
     ):
-        parser.error("--semantic-case requires isolated compact latency diagnostics")
+        parser.error("--semantic-case requires isolated compact or formalization latency diagnostics")
+    if args.structured_cost_mode == "formalization" and args.semantic_case is None:
+        parser.error("formalization mode requires --semantic-case")
     if args.structured_cost_mode and not args.diagnose_latency:
         parser.error("--structured-cost-mode requires --diagnose-latency")
     if args.diagnose_latency:
