@@ -28,6 +28,7 @@ from docling.document_converter import DocumentConverter, PdfFormatOption
 
 from proof_native_pdf import pdf, require, stream
 from heron_label_compatibility import derive_assets
+from proof_chunk_conservation import prove_chunks
 
 ASSETS = Path("/assets")
 MANIFEST = Path(__file__).with_name("advanced-model-candidates.json")
@@ -216,6 +217,8 @@ def execute(models: dict, view: Path, compatibility: dict, start: float) -> None
         require(0 <= min(box.l, box.r) < max(box.l, box.r) <= 612, "table x bounds")
         require(0 <= min(box.t, box.b) < max(box.t, box.b) <= 792, "table y bounds")
         require(path.read_bytes() == raw, "source mutated")
+        chunk_receipt = prove_chunks(doc, record=diagnostic)
+        require(path.read_bytes() == raw, "source mutated during chunking")
     print(json.dumps({
         "scope": "trusted_advanced_digital_pdf_cpu_only", "status": "passed",
         "docling_slim": version("docling-slim"), "torch": version("torch"),
@@ -226,6 +229,7 @@ def execute(models: dict, view: Path, compatibility: dict, start: float) -> None
         "model_revisions": {role: model["source_ref"] for role, model in models.items()},
         "layout_config_compatibility": compatibility,
         "serialization_policy": "traverse_picture_children",
+        "chunk_conservation": chunk_receipt,
         "layout_classification_qualified": False,
         "default_markdown_text_counts": {value: doc.export_to_markdown().count(value) for value in EXPECTED_TEXT},
         "pages": 1, "tables": 1, "table_cells": len(cells),
