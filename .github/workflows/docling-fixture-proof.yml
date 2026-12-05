@@ -150,7 +150,13 @@ jobs:
       - name: Execute actual offline CPU layout and table inference
         run: |
           set -o pipefail
-          timeout --signal=TERM --kill-after=30s 300s docker run --rm --name karen-docling-advanced-proof --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m --cap-drop ALL --security-opt no-new-privileges --memory 5g --cpus 2 --pids-limit 256 --mount "type=bind,source=$RUNNER_TEMP/docling-reviewed-assets,target=/assets,readonly" karen-docling-advanced-cpu:proof | tee proof-evidence/fixture-result.json
+          timeout --signal=TERM --kill-after=30s 300s docker run --rm --name karen-docling-advanced-proof --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m --cap-drop ALL --security-opt no-new-privileges --memory 5g --cpus 2 --pids-limit 256 --mount "type=bind,source=$RUNNER_TEMP/docling-reviewed-assets,target=/assets,readonly" karen-docling-advanced-cpu:proof 2>proof-evidence/fixture-diagnostics.log | tee proof-evidence/fixture-result.json
+      - name: Print retained synthetic fixture diagnostics
+        if: always()
+        run: |
+          if [ -f proof-evidence/fixture-diagnostics.log ]; then
+            cat proof-evidence/fixture-diagnostics.log
+          fi
       - name: Clean up local candidate assets
         if: always()
         run: |

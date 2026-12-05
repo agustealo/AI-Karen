@@ -8,12 +8,14 @@ import hashlib
 import json
 import math
 import resource
+import sys
 import tempfile
 import time
 from importlib.metadata import version
 from pathlib import Path
 
 import torch
+import pypdfium2
 from docling_core.types.doc import DocItemLabel
 from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
 from docling.datamodel.base_models import ConversionStatus, InputFormat
@@ -76,6 +78,59 @@ def fixture() -> bytes:
     ])
 
 
+# Only synthetic authored fixture content is emitted; never use this diagnostic
+# recorder with user documents or arbitrary input paths.
+EXPECTED_TEXT = (
+    "Component Inventory",
+    "The following table lists inventory quantities.",
+    "End of inventory report.",
+)
+
+
+def source_text(raw: bytes) -> str:
+    """Independent PDFium text-layer control for the identical PDF bytes."""
+    document = pypdfium2.PdfDocument(raw)
+    try:
+        require(len(document) == 1, "source fixture must have one page")
+        page = document[0]
+        try:
+            text_page = page.get_textpage()
+            try:
+                return text_page.get_text_bounded()
+            finally:
+                text_page.close()
+        finally:
+            page.close()
+    finally:
+        document.close()
+
+
+def diagnostic(event: str, **payload: object) -> None:
+    print(json.dumps({"scope": "synthetic_advanced_pdf_diagnostics",
+                      "event": event, **payload}, ensure_ascii=True,
+                     sort_keys=True), file=sys.stderr, flush=True)
+
+
+def record_conversion(result, native_text: str, elapsed: float) -> str:
+    """Capture actual evidence before assertions, including on quality failure."""
+    doc = result.document
+    markdown = doc.export_to_markdown()
+    diagnostic(
+        "advanced_conversion",
+        status=str(result.status),
+        markdown=markdown,
+        source_text=native_text,
+        expected_text_counts={value: markdown.count(value) for value in EXPECTED_TEXT},
+        source_text_counts={value: native_text.count(value) for value in EXPECTED_TEXT},
+        texts=[item.model_dump(mode="json", exclude_none=True) for item in doc.texts],
+        tables=[table.model_dump(mode="json", exclude_none=True) for table in doc.tables],
+        pages=[page.model_dump(mode="json", exclude_none=True) for page in doc.pages.values()],
+        elapsed_seconds=round(elapsed, 3),
+        peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+    )
+    return markdown
+
+
 def main() -> None:
     start = time.monotonic()
     models = verify_assets()
@@ -117,12 +172,22 @@ def execute(models: dict, view: Path, compatibility: dict, start: float) -> None
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "inventory.pdf"
         path.write_bytes(raw)
+        native_text = source_text(raw)
+        diagnostic("independent_source_text", fixture_sha256=hashlib.sha256(raw).hexdigest(),
+                   text=native_text)
+        # Exact source phrases (apart from PDF line separators) must exist before
+        # the advanced model is evaluated. Do not substitute this for model proof.
+        normalized_source = " ".join(native_text.split())
+        require(all(normalized_source.count(value) == 1 for value in EXPECTED_TEXT),
+                "independent source fixture text mismatch")
+        require(all(value in normalized_source.split() for value in ("Copper", "17", "Steel", "29")),
+                "independent source fixture table tokens missing")
         result = converter.convert(path, max_num_pages=1, max_file_size=65536)
         require(result.status == ConversionStatus.SUCCESS, "advanced PDF conversion incomplete")
         doc = result.document
+        text = record_conversion(result, native_text, time.monotonic() - start)
         require(set(doc.pages) == {1}, "page identity mismatch")
-        text = doc.export_to_markdown()
-        expected_text = ("Component Inventory", "The following table lists inventory quantities.", "End of inventory report.")
+        expected_text = EXPECTED_TEXT
         require(all(text.count(value) == 1 for value in expected_text), "missing or duplicate document text")
         require([text.index(value) for value in expected_text] == sorted(text.index(value) for value in expected_text),
                 "document reading order mismatch")
