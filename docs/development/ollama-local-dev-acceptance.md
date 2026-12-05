@@ -210,3 +210,8 @@ At `8200541e3bac325cc5c3619de255bd213cc2b46c`, native job 145517189710 repeated 
 ### KIQ-HYBRID-02O: Conditional premise conservation experiment
 
 V3 `9b60597d0964972ce81a1449789615b85d568643`, native job 145571214267: 2/4 qualified, both quantity cases passed, no partial abstention; conditional conflict failed premise binding and conditional uncertainty failed reviewed premise conservation. V4 clarifies independent translation of rules and separately asserted facts, preserves direction and signed symbol identity, and adds reviewed negative controls for omitted facts/rules and reversed rules. Existing examples, quantity instructions, schema, canonical validation, aliases, budgets and acceptance remain unchanged. The exact malformed conditional text was not retained; this is a targeted hypothesis, not a proven fix. V3 qualification remains active; V4 executable proof pending.
+
+
+### KMODEL-PERF-01C: conversation contract v2
+
+Baseline V4 authenticated job 145576256954: ordinary chat completed in 16.317s (713 reported input tokens; 3,649 fixed instruction characters of 3,716 total). Governed direct_support calibration exceeded 30s. Concise contract reduces fixed characters to 3168; existing behavioral assertions retained and character guard tightened. This is a conservative wording-only experiment, not contextual routing or a measured latency improvement. The earlier 50% footprint target is not met. All authority, assembly, truncation, model selection and execution deadlines remain unchanged. Fresh regression and live inference evidence required.
