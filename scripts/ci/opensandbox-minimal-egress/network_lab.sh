@@ -427,3 +427,38 @@ retry dns_tcp "$resolver:15354" allowed.karen.test "$a"
 record dns_tcp_final_liveness
 record dns_final_liveness
 record dns_functional_lab_complete
+# Isolated lease experiment: start with clean egress state and no application
+# traffic to either address until the original 120s lease has elapsed.
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+rules lease_initial
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+dns_query "$resolver:53" allowed.karen.test "$a"
+rules lease_original
+# Rotate the controlled upstream answer. Background refresh renews only
+# previously observed addresses; a fresh authorized query admits a new one.
+docker rm -f "$dns_server" >/dev/null
+dns_server=""
+dns_server="$(docker run -d --name "$prefix-dns-rotated" --network "container:${endpoints[2]}" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-serve "$b")"
+retry dns_query "$resolver:53" allowed.karen.test "$b"
+rules lease_rotated
+record dns_lease_rotated_answer
+# Fixture TTL 60s + upstream slack 60s = 120s. No client DNS queries or
+# application connections during this window; B must survive by renewal.
+sleep 135
+rules lease_after_original_deadline
+probe deny "$a"
+probe allow "$b"
+record dns_obsolete_address_expired
+record dns_stable_address_renewed
+api "$token" POST 200 '"status":"ok"' "$deny"
+probe deny "$a"
+probe deny "$b"
+rules lease_revoked
+record dns_rotated_grants_revoked
+docker stop -t 15 "$egress" >/dev/null
+retry probe allow "$a"
+retry probe allow "$b"
+retry dns_query "$resolver:15354" allowed.karen.test "$b"
+record dns_lease_final_liveness
+record dns_lease_rotation_complete
