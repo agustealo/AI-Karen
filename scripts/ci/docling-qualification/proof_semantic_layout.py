@@ -99,9 +99,46 @@ def score_text(expected, observed):
     return {"expected": len(expected), "correct": sum(row["correct"] for row in matches),
             "missing": sum((expected_keys - actual_keys).values()),
             "unexpected": sum((actual_keys - expected_keys).values()),
-            "exact_order": list(expected_keys.elements()) ==
+            "exact_order": [(page, text) for page, text, _ in expected] ==
                            [(row["page"], row["text"]) for row in observed],
             "matches": matches}
+
+
+def score_aligned_content(expected, observed):
+    """Separate ordered page-token conservation from item-boundary fidelity.
+
+    Align only when the entire page token sequence agrees. No fuzzy matching,
+    substring credit, label substitution or dropping unmatched tokens.
+    Roles remain the actual predicted roles on each token. An unalignable
+    page contributes zero correct passages, never silently disappears.
+    """
+    expected_tokens = [(page, token) for page, text, _ in expected for token in text.split()]
+    observed_tokens = [(row["page"], token) for row in observed for token in row["text"].split()]
+    expected_counts = Counter(expected_tokens)
+    observed_counts = Counter(observed_tokens)
+    page_results = []
+    matches = []
+    for page in dict.fromkeys(page for page, _, _ in expected):
+        passages = [(text, role) for p, text, role in expected if p == page]
+        actual = [(token, row["role"]) for row in observed if row["page"] == page
+                  for token in row["text"].split()]
+        words = [token for text, _ in passages for token in text.split()]
+        aligned = words == [token for token, _ in actual]
+        page_results.append({"page": page, "aligned": aligned})
+        offset = 0
+        for text, role in passages:
+            length = len(text.split())
+            roles = [label for _, label in actual[offset:offset+length]] if aligned else []
+            matches.append({"page": page, "text": text, "expected": role,
+                            "actual_roles": sorted(set(roles)), "aligned": aligned,
+                            "correct": aligned and len(roles) == length and all(r == role for r in roles)})
+            offset += length
+    return {"expected_passages": len(expected), "correct_passages": sum(m["correct"] for m in matches),
+            "expected_tokens": len(expected_tokens), "observed_tokens": len(observed_tokens),
+            "missing_page_tokens": sum((expected_counts-observed_counts).values()),
+            "unexpected_page_tokens": sum((observed_counts-expected_counts).values()),
+            "exact_page_token_order": expected_tokens == observed_tokens,
+            "pages": page_results, "matches": matches}
 
 
 def score_headers(actual):
@@ -128,6 +165,7 @@ def measure_layout(converter, record) -> dict:
                                  "text": item.text.strip(), "role": item.label.value,
                                  "ref": item.self_ref})
         text = score_text(expected, observed)
+        aligned = score_aligned_content(expected, observed)
         expected_cells = {(r, c): value for r, row in enumerate(CELLS)
                           for c, value in enumerate(row)}
         cells = {}
@@ -135,8 +173,11 @@ def measure_layout(converter, record) -> dict:
         duplicates = 0
         exact_spans = True
         table_page_correct = False
+        table_dimensions_correct = False
         if len(doc.tables) == 1:
             table = doc.tables[0]
+            table_dimensions_correct = (table.data.num_rows == len(CELLS) and
+                                        table.data.num_cols == len(CELLS[0]))
             table_page_correct = bool(table.prov) and {p.page_no for p in table.prov} == {2}
             for cell in table.data.table_cells:
                 key = (cell.start_row_offset_idx, cell.start_col_offset_idx)
@@ -147,21 +188,25 @@ def measure_layout(converter, record) -> dict:
                 if cell.column_header:
                     headers.add(key)
         table_ok = (len(doc.tables) == 1 and table_page_correct and not duplicates
-                    and exact_spans and cells == expected_cells)
+                    and table_dimensions_correct and exact_spans and cells == expected_cells)
         header = score_headers(headers)
+        row_header_flags = sum(cell.row_header for table in doc.tables
+                               for cell in table.data.table_cells)
         complete = result.status == ConversionStatus.SUCCESS and set(doc.pages) == {1, 2, 3}
         exact = (complete and text["correct"] == text["expected"] and not text["missing"]
                  and not text["unexpected"] and text["exact_order"] and table_ok
-                 and not header["false_positive"] and not header["false_negative"])
+                 and not header["false_positive"] and not header["false_negative"]
+                 and not row_header_flags and aligned["exact_page_token_order"])
         receipt = {"scope": "authored_three_page_semantic_layout_measurement",
                    "fixture_sha256": hashlib.sha256(raw).hexdigest(),
                    "conversion_complete": complete, "text_roles": text,
+                   "aligned_content": aligned,
                    "table_structure_exact": table_ok, "column_headers": header,
                    "table_count": len(doc.tables), "table_page_correct": table_page_correct,
                    "observed_cells": [{"row": r, "col": c, "text": v}
                                       for (r, c), v in sorted(cells.items())],
-                   "row_header_flags": sum(cell.row_header for table in doc.tables
-                                           for cell in table.data.table_cells),
+                   "row_header_flags": row_header_flags,
+                   "table_dimensions_correct": table_dimensions_correct,
                    "fixture_semantics_exact": exact,
                    "layout_classification_qualified": False,
                    "status": "measured" if complete else "conversion_failed"}
