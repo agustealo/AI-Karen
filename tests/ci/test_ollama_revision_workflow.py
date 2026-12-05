@@ -291,7 +291,7 @@ exit "$SMOKE_STATUS"
         self.assertIn('report["structured_cost_mode"] == sys.argv[4]', source)
         self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"',
                       WORKFLOW.read_text())
-        self.assertIn("options: [combined, envelope-cost]", WORKFLOW.read_text())
+        self.assertIn("options: [combined, envelope-cost, semantic-compact]", WORKFLOW.read_text())
         self.assertIn("|| 'envelope-cost'", WORKFLOW.read_text())
         self.assertIn('cost_arm=compact', source)
         self.assertIn('run_phase scheduling', source)
@@ -348,6 +348,7 @@ elif name != "curl":
 """
         for mode, fail_cost, acquisition_failure in (
             ("combined", False, ""), ("combined", True, ""), ("envelope-cost", False, ""),
+            ("semantic-compact", False, ""),
             ("envelope-cost", False, "image"), ("envelope-cost", False, "model"),
         ):
             with self.subTest(mode=mode, fail_cost=fail_cost, acquisition_failure=acquisition_failure), tempfile.TemporaryDirectory() as directory:
@@ -396,22 +397,102 @@ elif name != "curl":
                 self.assertEqual(sum(c[:3] == ["docker", "volume", "rm"] for c in calls), 1)
                 creates = [c for c in calls if c[:2] == ["docker", "create"]]
                 probes = [c for c in calls if c[:2] == ["python", "scripts/ci/ollama_live_cancellation_probe.py"]]
-                self.assertEqual(len(creates), 4 if mode == "envelope-cost" else 5 if fail_cost else 8)
+                self.assertEqual(len(creates), 4 if mode in {"envelope-cost", "semantic-compact"} else 5 if fail_cost else 8)
                 self.assertEqual(len(probes), len(creates))
                 self.assertTrue(all(c[c.index("--timeout-seconds") + 1] == "30" for c in probes))
                 self.assertEqual(len({c[c.index("--name") + 1] for c in creates}), len(creates))
                 self.assertTrue(all(c[c.index("--pull") + 1] == "never" and c[-1] == IMAGE for c in creates))
                 self.assertEqual([c[c.index("-e") + 1] for c in creates],
                                  ["OLLAMA_NUM_PARALLEL=" + str(x) for x in
-                                  ([2, 2, 2, 2] if mode == "envelope-cost" else
+                                  ([2, 2, 2, 2] if mode in {"envelope-cost", "semantic-compact"} else
                                    [1, 2, 2, 1, 2] if fail_cost else [1, 2, 2, 1, 2, 2, 2, 2])])
                 self.assertEqual([c[c.index("--structured-cost-mode") + 1]
                                   for c in probes if "--structured-cost-mode" in c],
                                  ["schema", "compact", "compact", "schema"] if mode == "envelope-cost" else
+                                 ["compact"] * 4 if mode == "semantic-compact" else
                                  ["schema"] if fail_cost else ["schema", "unconstrained", "unconstrained", "schema"])
+                if mode == "semantic-compact":
+                    self.assertEqual([c[c.index("--semantic-case") + 1] for c in probes],
+                                     ["quantity_support", "quantity_conflict", "conditional_conflict", "conditional_unknown"])
                 self.assertTrue(all(c[c.index("--expected-manifest") + 1] == DIGEST for c in probes))
                 self.assertEqual(sum(c[:3] == ["docker", "rm", "-f"] for c in calls), len(creates))
                 self.assertEqual(calls[-1][:3], ["docker", "volume", "rm"])
+
+    def test_native_semantic_cases_reuse_exact_calibration_and_compact_builder(self):
+        from scripts.ci import premise_calibration_inventory as inventory
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from ai_karen_engine.services.response.response_contracts import CompactPremiseAssessmentInput
+        from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+        self.assertEqual(inventory.semantic_calibration_inventory_sha256(),
+                         "8fa0b6d460fc34049ba895847b2593f98d4b9b80fe5850cd5f1b6c7252425068")
+        self.assertEqual(len(inventory.NATIVE_COMPACT_CALIBRATION_CASE_IDS), 4)
+        for case_id in inventory.NATIVE_COMPACT_CALIBRATION_CASE_IDS:
+            _, premise, candidate, expected = inventory.native_compact_calibration_case(case_id)
+            binding, messages, schema, label = probe._native_compact_calibration_request(case_id)
+            compact = CompactPremiseAssessmentInput(binding)
+            self.assertEqual(binding.premises, (premise,))
+            self.assertEqual(binding.candidate, candidate)
+            self.assertEqual(label, expected)
+            self.assertEqual(messages, ResponsePromptBuilder.build_compact_premise_assessment_messages(compact))
+            self.assertEqual(schema, compact.to_response_schema())
+            for actual in ("supported", "contradicted", "insufficient_evidence"):
+                raw = json.dumps({"label": actual, "evidence_ordinals": [0]})
+                self.assertEqual(probe._inspect_compact_latency_projection(
+                    raw, expected_label=expected, schema=schema), (True, actual == expected))
+            for raw in ('{"label":"supported","evidence_ordinals":[true]}',
+                        '{"label":"supported","evidence_ordinals":[1]}',
+                        '{"label":"supported","label":"contradicted","evidence_ordinals":[0]}'):
+                self.assertEqual(probe._inspect_compact_latency_projection(
+                    raw, expected_label=expected, schema=schema), (False, False))
+        with self.assertRaises(ValueError):
+            probe._native_compact_calibration_request("direct_support")
+
+    def test_native_semantic_case_requires_exact_source_and_complete_terminal(self):
+        import asyncio
+        import httpx
+        from scripts.ci import ollama_live_cancellation_probe as probe
+
+        binding, messages, schema, expected = probe._native_compact_calibration_request("conditional_conflict")
+        for variant in ("correct", "false_support", "invalid", "truncated", "missing_terminal"):
+            with self.subTest(variant=variant):
+                actual = "supported" if variant == "false_support" else expected
+                output = {"label": actual, "evidence_ordinals": [1 if variant == "invalid" else 0]}
+                events = [{"model": MODEL, "done": False,
+                           "message": {"role": "assistant", "content": json.dumps(output)}}]
+                if variant != "missing_terminal":
+                    events.append({"model": MODEL, "done": True,
+                                   "done_reason": "length" if variant == "truncated" else "stop",
+                                   "message": {"role": "assistant", "content": ""},
+                                   "total_duration": 10000000, "load_duration": 1000000,
+                                   "prompt_eval_duration": 4000000, "eval_duration": 4000000,
+                                   "prompt_eval_count": 10, "eval_count": 10})
+                def respond(request):
+                    payload = json.loads(request.content)
+                    self.assertEqual(payload["messages"], messages)
+                    self.assertEqual(payload["format"], schema)
+                    return httpx.Response(200, content="\n".join(json.dumps(event) for event in events).encode())
+
+                async def measure():
+                    async with httpx.AsyncClient(base_url="http://127.0.0.1:11434",
+                                                transport=httpx.MockTransport(respond)) as client:
+                        with self.assertRaises(probe.LiveInferenceProofError):
+                            await probe._measure_native_stream_latency(
+                                client, MODEL, messages=messages, response_schema=schema,
+                                assessment_binding=binding, compact_projection=True,
+                                semantic_case_id="conditional_unknown")
+                        return await probe._measure_native_stream_latency(
+                            client, MODEL, messages=messages, response_schema=schema,
+                            assessment_binding=binding, compact_projection=True,
+                            semantic_case_id="conditional_conflict")
+
+                report = asyncio.run(measure())
+                valid = variant in {"correct", "false_support"}
+                self.assertEqual(report.get("diagnostic_projection_valid", False), valid)
+                self.assertEqual(report.get("synthetic_expected_label_matched", False), variant == "correct")
+                self.assertEqual(report.get("observed_label"), actual if valid else None)
+                self.assertIs(report.get("schema_conformance_proven", False), False)
+                self.assertNotIn(binding.candidate, json.dumps(report))
 
     def test_native_request_footprint_separates_output_control_from_governed_shape(self):
         from scripts.ci import ollama_live_cancellation_probe as probe

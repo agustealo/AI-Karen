@@ -22,7 +22,7 @@ on:
       native_diagnostic_mode:
         description: Select isolated native diagnostic comparison
         type: choice
-        options: [combined, envelope-cost]
+        options: [combined, envelope-cost, semantic-compact]
         default: combined
   pull_request:
     branches:
@@ -32,6 +32,7 @@ on:
       - "scripts/ci/ollama_live_cancellation_probe.py"
       - "scripts/ci/ollama_native_scheduling_comparison.sh"
       - "scripts/ci/verification_strategy_pair_live_proof.py"
+      - "scripts/ci/premise_calibration_inventory.py"
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
@@ -59,6 +60,7 @@ on:
       - "scripts/ci/ollama_live_cancellation_probe.py"
       - "scripts/ci/ollama_native_scheduling_comparison.sh"
       - "scripts/ci/verification_strategy_pair_live_proof.py"
+      - "scripts/ci/premise_calibration_inventory.py"
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
@@ -353,7 +355,7 @@ jobs:
         shell: bash
         env:
           KAREN_CI_OLLAMA_SCHEDULING_PROOF: enabled
-          NATIVE_DIAGNOSTIC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_mode || 'envelope-cost' }}
+          NATIVE_DIAGNOSTIC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_mode || (contains(github.event.pull_request.labels.*.name, 'ci:native-semantic-calibration') && 'semantic-compact' || 'envelope-cost') }}
           PYTHONPATH: src
         run: |
           set -euo pipefail

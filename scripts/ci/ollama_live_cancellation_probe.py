@@ -354,7 +354,22 @@ def _compact_latency_request() -> tuple[list[dict[str, str]], dict]:
     ], schema
 
 
-def _inspect_compact_latency_projection(raw: str) -> tuple[bool, bool]:
+def _native_compact_calibration_request(case_id: str):
+    """Use actual compact request shape; no governed authority."""
+    from scripts.ci.premise_calibration_inventory import native_compact_calibration_case
+    from ai_karen_engine.services.response.response_contracts import (
+        CompactPremiseAssessmentInput, PremiseAssessmentInput,
+    )
+    from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
+
+    _, premise, candidate, expected = native_compact_calibration_case(case_id)
+    binding = PremiseAssessmentInput(candidate, (premise,))
+    compact = CompactPremiseAssessmentInput(binding)
+    return binding, ResponsePromptBuilder.build_compact_premise_assessment_messages(compact), compact.to_response_schema(), expected
+
+
+def _inspect_compact_latency_projection(raw: str, *, expected_label: str = "supported",
+                                        schema: dict | None = None) -> tuple[bool, bool]:
     """Validate synthetic projection only; never reconstruct a bound proposal."""
     from jsonschema import Draft202012Validator
     from ai_karen_engine.services.response.response_validator import _unique_json_object
@@ -368,9 +383,10 @@ def _inspect_compact_latency_projection(raw: str) -> tuple[bool, bool]:
         ordinals = payload["evidence_ordinals"]
         if type(ordinals) is not list or len(ordinals) != 1 or type(ordinals[0]) is not int:
             return False, False
-        _, schema = _compact_latency_request()
+        if schema is None:
+            _, schema = _compact_latency_request()
         valid = Draft202012Validator(schema).is_valid(payload)
-        return valid, valid and payload["label"] == "supported"
+        return valid, valid and payload["label"] == expected_label
     except (ValueError, TypeError, RecursionError):
         return False, False
 
@@ -495,13 +511,22 @@ async def _measure_native_stream_latency(
     response_schema: dict | None = None,
     assessment_binding: PremiseAssessmentInput | None = None,
     compact_projection: bool = False,
+    semantic_case_id: str | None = None,
 ) -> dict:
     """Observe a bounded native NDJSON prefix even if no terminal arrives.
 
     Event arrival is client-observed, not daemon queue or tokenizer timing.
     Keep only counts, elapsed times and verified terminal metrics in the report.
     """
-    if compact_projection:
+    expected_label = "supported"
+    if semantic_case_id is not None:
+        expected_binding, expected_messages, expected_schema, expected_label = (
+            _native_compact_calibration_request(semantic_case_id)
+        )
+        if (not compact_projection or assessment_binding != expected_binding
+                or messages != expected_messages or response_schema != expected_schema):
+            raise LiveInferenceProofError("native_semantic_fixture_unverified")
+    elif compact_projection:
         expected_messages, expected_schema = _compact_latency_request()
         if (assessment_binding != _structured_latency_binding()
                 or messages != expected_messages or response_schema != expected_schema):
@@ -588,6 +613,7 @@ async def _measure_native_stream_latency(
                 if compact_projection:
                     valid, matches_fixture = _inspect_compact_latency_projection(
                         "".join(assessment_chunks),
+                        expected_label=expected_label, schema=response_schema,
                     )
                 else:
                     inspection = ResponseValidator.inspect_premise_assessment(
@@ -599,6 +625,8 @@ async def _measure_native_stream_latency(
                 outcome.update(schema_conformance_proven=False,
                                diagnostic_projection_valid=valid,
                                synthetic_expected_label_matched=matches_fixture)
+                if semantic_case_id is not None:
+                    outcome["observed_label"] = json.loads("".join(assessment_chunks))["label"] if valid else None
             else:
                 outcome.update(schema_conformance_proven=valid,
                                synthetic_expected_label_matched=matches_fixture)
@@ -629,7 +657,8 @@ async def _latency_manifest(client: httpx.AsyncClient, model: str) -> str:
 
 async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                            report_path: Path, expected_manifest: str,
-                           structured_cost_mode: str | None = None) -> dict:
+                           structured_cost_mode: str | None = None,
+                           semantic_case_id: str | None = None) -> dict:
     if (os.environ.get("KAREN_CI_OLLAMA_LATENCY_PROOF") != "enabled"
             or timeout_seconds != _LATENCY_SECONDS
             or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)):
@@ -641,6 +670,11 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
         or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
     ):
         raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
+    semantic_fixture = None
+    if semantic_case_id is not None:
+        if structured_cost_mode != "compact":
+            raise LiveInferenceProofError("native_semantic_mode_unverified")
+        semantic_fixture = _native_compact_calibration_request(semantic_case_id)
     endpoint = _get_local_endpoint(base_url, model, timeout_seconds)
     report = {
         "scope": "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance",
@@ -655,6 +689,16 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
     }
     if structured_cost_mode is not None:
         report["structured_cost_mode"] = structured_cost_mode
+    if semantic_fixture is not None:
+        from scripts.ci.premise_calibration_inventory import semantic_calibration_inventory_sha256
+        report.update(
+            semantic_case_id=semantic_case_id,
+            semantic_expected_label=semantic_fixture[3],
+            semantic_inventory_sha256=semantic_calibration_inventory_sha256(),
+            semantic_scope="native_compact_synthetic_candidate_not_governed_assessment",
+            governed_execution_proven=False,
+            production_qualification=False,
+        )
     async with httpx.AsyncClient(
         base_url=endpoint.base_url.removesuffix("/v1").rstrip("/"),
         timeout=httpx.Timeout(_LATENCY_SECONDS), trust_env=False,
@@ -710,7 +754,10 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                     messages, schema = _structured_latency_request()
                     canonical_schema = schema
                     compact = structured_cost_mode == "compact"
-                    if compact:
+                    if semantic_fixture is not None:
+                        binding, messages, schema, _ = semantic_fixture
+                        canonical_schema = binding.to_response_schema()
+                    elif compact:
                         messages, schema = _compact_latency_request()
                     schema_requested = structured_cost_mode != "unconstrained"
                     report["structured_resident"] = {
@@ -720,8 +767,10 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         "schema_requested": schema_requested,
                         "schema_conformance_proven": False,
                         "wire_footprint": _structured_latency_footprint(canonical_schema),
-                        "request_footprint": _structured_request_footprint(),
+                        **({"request_footprint": _structured_request_footprint()}
+                           if semantic_fixture is None else {}),
                         "response_contract_scope": (
+                            "native_semantic_compact_not_admissible" if semantic_fixture is not None else
                             "synthetic_compact_projection_not_admissible" if compact else "canonical_v1"
                         ),
                         **({"diagnostic_projection_valid": False} if compact else {}),
@@ -729,9 +778,10 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                             native, model, messages=messages,
                             response_schema=schema if schema_requested else None,
                             assessment_binding=(
+                                semantic_fixture[0] if semantic_fixture is not None else
                                 _structured_latency_binding() if structured_cost_mode else None
                             ),
-                            compact_projection=compact,
+                            compact_projection=compact, semantic_case_id=semantic_case_id,
                         ),
                     }
             async with asyncio.timeout(_LATENCY_SECONDS):
@@ -928,8 +978,13 @@ def main() -> int:
     parser.add_argument("--diagnose-latency", action="store_true")
     parser.add_argument("--expected-manifest", default="")
     parser.add_argument("--structured-cost-mode", choices=("schema", "unconstrained", "compact"))
+    parser.add_argument("--semantic-case")
     args = parser.parse_args()
 
+    if args.semantic_case is not None and (
+        not args.diagnose_latency or args.structured_cost_mode != "compact"
+    ):
+        parser.error("--semantic-case requires isolated compact latency diagnostics")
     if args.structured_cost_mode and not args.diagnose_latency:
         parser.error("--structured-cost-mode requires --diagnose-latency")
     if args.diagnose_latency:
@@ -939,6 +994,7 @@ def main() -> int:
                 timeout_seconds=args.timeout_seconds, report_path=args.report,
                 expected_manifest=args.expected_manifest,
                 structured_cost_mode=args.structured_cost_mode,
+                semantic_case_id=args.semantic_case,
             ))
         except Exception:
             print(json.dumps({"diagnostic_status": "unavailable"}))

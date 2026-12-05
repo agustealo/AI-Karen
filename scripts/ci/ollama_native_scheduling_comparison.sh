@@ -13,9 +13,9 @@ fi
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
 [[ "${OLLAMA_CI_IMAGE:-}" =~ ^ollama/ollama@sha256:[0-9a-f]{64}$ ]]
 [[ -n "${OLLAMA_CI_MODEL:-}" ]]
-export PYTHONPATH=src
+export PYTHONPATH=src:.
 mode="${1:-scheduling}"
-[[ "$#" -le 1 && ( "$mode" == scheduling || "$mode" == structured-cost || "$mode" == combined || "$mode" == envelope-cost ) ]]
+[[ "$#" -le 1 && ( "$mode" == scheduling || "$mode" == structured-cost || "$mode" == combined || "$mode" == envelope-cost || "$mode" == semantic-compact ) ]]
 volume="karen-native-scheduling-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 trial_id=""
 volume_created=false
@@ -116,7 +116,8 @@ expected_manifest=""
 run_phase() {
   local mode="$1"
   local out=build/ollama-native-scheduling
-  local ordinal=0 slots arm cost_arm ready attempt actual_parallel
+  local ordinal=0 slots arm cost_arm ready attempt actual_parallel semantic_case
+  local -a semantic_cases=(quantity_support quantity_conflict conditional_conflict conditional_unknown)
   local -a cost_args=()
   if [[ "$mode" != scheduling ]]; then
     out="$out/$mode"
@@ -145,6 +146,20 @@ workloads = {
 if sys.argv[3] == "envelope-cost":
     compact_messages, compact_schema = probe._compact_latency_request()
     workloads["compact_projection"] = {"messages": compact_messages, "schema": compact_schema}
+if sys.argv[3] == "semantic-compact":
+    from scripts.ci.premise_calibration_inventory import (
+        NATIVE_COMPACT_CALIBRATION_CASE_IDS, semantic_calibration_inventory_sha256,
+    )
+    workloads = {
+        "cases": [
+            {"case_id": case_id, "messages": fixture[1], "schema": fixture[2], "expected_label": fixture[3]}
+            for case_id in NATIVE_COMPACT_CALIBRATION_CASE_IDS
+            for fixture in [probe._native_compact_calibration_request(case_id)]
+        ],
+        "semantic_inventory_sha256": semantic_calibration_inventory_sha256(),
+        "deadline_seconds": probe._LATENCY_SECONDS,
+        "max_output_tokens": probe._LATENCY_OUTPUT_TOKENS,
+    }
 report = {
     "scope": "same_host_native_scheduling_diagnostic_not_runtime_acceptance",
     "checkout_sha": os.environ["GITHUB_SHA"],
@@ -154,7 +169,11 @@ report = {
     "parallel_order": [2, 2, 2, 2] if sys.argv[3] != "scheduling" else [1, 2, 2, 1],
     "experiment_mode": sys.argv[3],
     "structured_fixture_version": probe._STRUCTURED_LATENCY_FIXTURE_VERSION,
-    "schema_order": (["schema", "unconstrained", "unconstrained", "schema"]
+    **({"semantic_case_order": list(NATIVE_COMPACT_CALIBRATION_CASE_IDS),
+        "semantic_inventory_sha256": workloads["semantic_inventory_sha256"]}
+       if sys.argv[3] == "semantic-compact" else {}),
+    "schema_order": (["compact"] * 4 if sys.argv[3] == "semantic-compact" else
+                     ["schema", "unconstrained", "unconstrained", "schema"]
                      if sys.argv[3] == "structured-cost" else
                      ["schema", "compact", "compact", "schema"]
                      if sys.argv[3] == "envelope-cost" else None),
@@ -174,7 +193,12 @@ PY
 for slots in 1 2 2 1; do
   ordinal=$((ordinal + 1))
   cost_args=()
-  if [[ "$mode" != scheduling ]]; then
+  if [[ "$mode" == semantic-compact ]]; then
+    slots=2
+    semantic_case="${semantic_cases[$((ordinal - 1))]}"
+    cost_args=(--structured-cost-mode compact --semantic-case "$semantic_case")
+    arm="$out/trial-$ordinal-$semantic_case"
+  elif [[ "$mode" != scheduling ]]; then
     cost_arm=schema
     if [[ "$slots" != 1 ]]; then
       if [[ "$mode" == envelope-cost ]]; then
@@ -258,8 +282,28 @@ if len(sys.argv) > 3:
     if observation["status"] != "not_run":
         assert observation["schema_requested"] == (sys.argv[4] != "unconstrained")
         if sys.argv[4] == "compact":
-            assert observation["response_contract_scope"] == "synthetic_compact_projection_not_admissible"
+            scope = ("native_semantic_compact_not_admissible"
+                     if experiment["experiment_mode"] == "semantic-compact"
+                     else "synthetic_compact_projection_not_admissible")
+            assert observation["response_contract_scope"] == scope
             assert observation["schema_conformance_proven"] is False
+    if experiment["experiment_mode"] == "semantic-compact":
+        from scripts.ci.premise_calibration_inventory import native_compact_calibration_case
+        assert len(sys.argv) == 7 and sys.argv[5] == "--semantic-case"
+        identity = json.loads((Path(sys.argv[1]).parent / "identity.json").read_text())
+        case_id = experiment["semantic_case_order"][identity["trial"] - 1]
+        assert sys.argv[6] == report["semantic_case_id"] == case_id
+        assert report["semantic_inventory_sha256"] == experiment["semantic_inventory_sha256"]
+        assert report["semantic_expected_label"] == native_compact_calibration_case(case_id)[3]
+        assert report["governed_execution_proven"] is False
+        assert report["production_qualification"] is False
+        if observation.get("diagnostic_projection_valid") is True:
+            assert observation["observed_label"] in {"supported", "contradicted", "insufficient_evidence"}
+            assert observation["synthetic_expected_label_matched"] is (
+                observation["observed_label"] == report["semantic_expected_label"]
+            )
+        else:
+            assert observation.get("observed_label") is None
 # Deadline-exceeded / not-run arms are diagnostic outcomes, not a pass.
 PY
   [[ "$(capture_manifest)" == "$expected_manifest" ]]
