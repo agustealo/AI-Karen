@@ -135,3 +135,7 @@ Native run 47518272687 at c45efd4848e87444153ad6fd4aa9f46a417f5f76 passed both a
 ## KWS-01B.2C.6B — credential evidence publication
 
 Stage network diagnostics outside the artifact directory, mask the disposable token, pass the trusted startup token by environment name, preserve intermediate egress diagnostics, and publish only through the raw-token redaction gate on EXIT. Reject leaked evidence after redaction; reject unsafe entries before publication. Verify ordinary workload credential environment absence. Native and unit execution pending; no claim of host administrator secrecy, encoded-secret detection, rotation or production credential authority. Production HOLD.
+
+## KWS-01B.2C.6C.1 — response confidentiality and evidence preflight
+
+Native activity run 47520349218 at 8bafccbf388da68183dc4e0e8c0165988d044fe6 passed AMD64 and ARM64 with 359-second IPv6 activity credit and sampled non-resurrection. Inspect every bounded policy response body, header and trailer for literal presented credential reflection, including status-only assertions. Reject oversized bodies. Extend evidence publisher to validate current and retired credentials and reserve status paths; add multi-token and malicious filesystem regression cases. Rotation wiring and native proof pending. Production HOLD.

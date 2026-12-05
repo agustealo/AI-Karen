@@ -5,22 +5,32 @@ import sys
 from pathlib import Path
 
 
-def publish(source: Path, destination: Path, token: str) -> int:
-    if not re.fullmatch(r"[0-9a-f]{64}", token):
+def publish(source: Path, destination: Path, token: str, *retired: str) -> int:
+    tokens = (token, *retired)
+    if any(not re.fullmatch(r"[0-9a-f]{64}", item) for item in tokens):
         raise ValueError("invalid fixture credential")
-    secret = token.encode("ascii")
+    secrets = tuple(item.encode("ascii") for item in tokens)
+    status_path = destination / "credential-evidence-status.txt"
+    if source.is_symlink() or destination.is_symlink() or not source.is_dir() or not destination.is_dir():
+        raise ValueError("invalid evidence root")
+    if status_path.exists() or status_path.is_symlink():
+        raise ValueError("reserved status destination collision")
     files = []
     leaked = False
     for path in sorted(source.rglob("*")):
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
             raise ValueError("unsupported evidence entry")
         relative = path.relative_to(source)
-        if token in str(relative):
+        if relative.parts[0] == status_path.name:
+            raise ValueError("reserved evidence path")
+        if any(item in str(relative) for item in tokens):
             raise ValueError("credential in evidence path")
         if path.is_file():
             payload = path.read_bytes()
-            leaked |= secret in payload
-            files.append((relative, payload.replace(secret, b"[REDACTED]")))
+            for secret in secrets:
+                leaked |= secret in payload
+                payload = payload.replace(secret, b"[REDACTED]")
+            files.append((relative, payload))
     # Validate every destination before copying any files.
     for relative, _ in files:
         target = destination / relative
@@ -29,7 +39,7 @@ def publish(source: Path, destination: Path, token: str) -> int:
         for parent in target.parents:
             if parent == destination:
                 break
-            if parent.is_symlink():
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
                 raise ValueError("unsupported destination")
     for relative, payload in files:
         target = destination / relative
@@ -37,7 +47,7 @@ def publish(source: Path, destination: Path, token: str) -> int:
         with target.open("xb") as stream:
             stream.write(payload)
     status = "rejected_redacted" if leaked else "clean"
-    with (destination / "credential-evidence-status.txt").open("x") as stream:
+    with status_path.open("x") as stream:
         stream.write(status + "\n")
     print("credential_evidence_" + status)
     return int(leaked)

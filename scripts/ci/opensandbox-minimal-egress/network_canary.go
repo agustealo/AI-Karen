@@ -369,15 +369,32 @@ func run(args []string) error {
   req, err := http.NewRequest(args[1], url, strings.NewReader(args[4]))
   if err != nil { return err }
   req.Header.Set("Content-Type", "application/json")
-  if token := os.Getenv("FIXTURE_TOKEN"); token != "" { req.Header.Set("OPENSANDBOX-EGRESS-AUTH", token) }
+  token := os.Getenv("FIXTURE_TOKEN")
+  if token != "" { req.Header.Set("OPENSANDBOX-EGRESS-AUTH", token) }
   client := &http.Client{Timeout: 8*time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
   resp, err := client.Do(req)
   if err != nil { return err }
   defer resp.Body.Close()
   if fmt.Sprint(resp.StatusCode) != args[2] { return fmt.Errorf("unexpected policy status %d (expected %s)", resp.StatusCode, args[2]) }
+  data, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
+  if err != nil { return fmt.Errorf("policy response read failed") }
+  if len(data)>65536 { return fmt.Errorf("policy response exceeds inspection limit") }
+  if token != "" {
+   if strings.Contains(string(data),token) || strings.Contains(resp.Status,token) { return fmt.Errorf("policy credential reflected in response") }
+   for name, values := range resp.Header {
+    if strings.Contains(name,token) { return fmt.Errorf("policy credential reflected in header") }
+    for _, value := range values {
+     if strings.Contains(value,token) { return fmt.Errorf("policy credential reflected in header") }
+    }
+   }
+   for name, values := range resp.Trailer {
+    if strings.Contains(name,token) { return fmt.Errorf("policy credential reflected in trailer") }
+    for _, value := range values {
+     if strings.Contains(value,token) { return fmt.Errorf("policy credential reflected in trailer") }
+    }
+   }
+  }
   if args[3] != "-" {
-   data, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
-   if err != nil { return err }
    if args[3] == "dropped-observed" {
     var result struct { Status string; Dropped *int `json:"droppedEstablished"` }
     if err := json.Unmarshal(data, &result); err != nil || result.Status != "ok" || result.Dropped == nil || *result.Dropped < 0 {
