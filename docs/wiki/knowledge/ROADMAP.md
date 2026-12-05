@@ -12,7 +12,8 @@ All runtime acceptance NOT_RUN. Follow [manifest](MANIFEST.md) and [continuity](
 | 01B.1b-office | Merged #1488; isolated DOCX/XLSX/PPTX structure and provenance proof passed |
 | 01B.1b-assets | Acquisition passed; seven file hashes and two exact revisions locked; full notices/rights review pending |
 | 01B.1b-models | Merged #1489: offline advanced digital PDF content fidelity, six exact cells and table provenance passed; heading/header semantics unqualified; OCR/ARM pending |
-| 01B.1b-chunks | Advanced hierarchical/hybrid content conservation and source refs; local fixture tokenizer, no production token/retrieval claim; prepared, NOT_RUN |
+| 01B.1b-chunks | Merged #1490: one-page advanced hierarchical/hybrid conservation, exact source projection and damaged provenance rejection passed; production tokenizer unqualified |
+| 01B.1b-multipage | Three-page native PDF chunk conservation and authored oversized structured item, repeated source refs, heading overhead and deterministic splitting; prepared, NOT_RUN |
 | 01B.2 | Prespecified extraction/locator/quality and resource benchmarks; hostile inputs/cancellation |
 | 02/03 | Canonical knowledge contracts, real PostgreSQL publication/FTS/vector, strict embeddings, cited evidence |
 | 04 | Signed-in chat, library, explorer and content intelligence journeys |
