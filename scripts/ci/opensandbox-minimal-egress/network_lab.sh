@@ -536,3 +536,65 @@ retry dns_tcp "$resolver:15354" allowed.karen.test "$a"
 retry dns_tcp "$resolver:15354" denied.karen.test "$a"
 record dns_shared_final_liveness
 record dns_shared_ownership_complete
+# Activity-based renewal: positive control requires a real kernel lease
+# above the DNS-only maximum of 120s. Use nft text readback (seconds/minutes).
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+dns_tcp "$resolver:53" allowed.karen.test "$a"
+rules activity_seeded
+held="$(docker run -d --name "$prefix-dns-held" --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" held-flow "$a")"
+retry held_ready
+activity_credited() {
+  test "$(docker inspect -f '{{.State.Running}}' "$held")" = true || return 1
+  docker exec "$egress" nft list set inet opensandbox dyn_allow_v4 > "$evidence/activity-lease.txt" || return 1
+  python - "$evidence/activity-lease.txt" "$a" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+match = re.search(r"(?<![\d.])" + re.escape(sys.argv[2]) + r"\s+timeout\s+\S+\s+expires\s+([0-9dhms]+)", text)
+if not match:
+    raise SystemExit(1)
+units = {"d":86400,"h":3600,"m":60,"s":1}
+remaining = sum(int(n)*units[u] for n,u in re.findall(r"(\d+)([dhms])", match[1]))
+if remaining <= 120:
+    raise SystemExit(1)
+print("activity_lease_remaining_seconds=" + str(remaining))
+PY
+}
+credited=0
+for attempt in {1..40}; do
+  if activity_credited; then credited=1; break; fi
+  sleep 1
+done
+test "$credited" -eq 1
+rules activity_credited
+record dns_activity_renewal_proven
+api "$token" POST 200 '"status":"ok"' "$deny"
+rules activity_revoked
+test "$(timeout 20s docker wait "$held")" = 0
+docker logs "$held" > "$evidence/dns-held-flow.log" 2>&1
+grep -q '^held_flow_blocked$' "$evidence/dns-held-flow.log"
+docker rm "$held" >/dev/null
+held=""
+probe deny "$a"
+record dns_active_flow_revoked
+# Observe more than two default connection-refresh intervals without DNS
+# client lookups. Sample denial throughout; retain kernel snapshots.
+for attempt in {1..7}; do
+  probe deny "$a"
+  rules "activity_post_revoke_$attempt"
+  sleep 8
+done
+probe deny "$a"
+rules activity_final
+record dns_activity_no_resurrection
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+dns_tcp "$resolver:53" allowed.karen.test "$a"
+probe allow "$a"
+api "$token" POST 200 '"status":"ok"' "$deny"
+probe deny "$a"
+docker stop -t 15 "$egress" >/dev/null
+retry probe allow "$a"
+retry probe allow "$b"
+record dns_activity_final_liveness
+record dns_activity_revocation_complete

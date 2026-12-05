@@ -270,7 +270,7 @@ func run(args []string) error {
   if err != nil { return err }
   defer c.Close()
   reader := bufio.NewReader(c)
-  for i := 0; i < 300; i++ {
+  for i := 0; i < 750; i++ {
    if err := c.SetDeadline(time.Now().Add(2*time.Second)); err != nil { return err }
    if _, err := fmt.Fprintln(c, marker); err != nil { return err }
    line, err := reader.ReadString('\n')
