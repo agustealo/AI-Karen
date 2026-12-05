@@ -3,3 +3,8 @@
 docling-slim[models-local]==2.152.0
 torch==2.8.0+cpu
 torchvision==0.23.0+cpu
+
+# TableFormer imports cv2; the upstream IBM model package exposes this extra.
+# Install one headless OpenCV provider only in this isolated image.
+docling-ibm-models[opencv-python-headless]==4.0.5
+opencv-python-headless==4.13.0.92

@@ -149,6 +149,7 @@ def execute(models: dict, view: Path, compatibility: dict, start: float) -> None
         "scope": "trusted_advanced_digital_pdf_cpu_only", "status": "passed",
         "docling_slim": version("docling-slim"), "torch": version("torch"),
         "torchvision": version("torchvision"), "docling_ibm_models": version("docling-ibm-models"),
+        "opencv_headless": version("opencv-python-headless"), "numpy": version("numpy"),
         "fixture_sha256": hashlib.sha256(raw).hexdigest(),
         "model_revisions": {role: model["source_ref"] for role, model in models.items()},
         "layout_config_compatibility": compatibility,
