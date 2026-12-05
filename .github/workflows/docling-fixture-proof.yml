@@ -179,7 +179,17 @@ jobs:
           if-no-files-found: warn
 
   advanced-pdf-cpu:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: heron
+            evidence: docling-advanced-cpu-fixture-evidence
+          - profile: heron-101
+            evidence: docling-alternative-cpu-fixture-evidence
     runs-on: ubuntu-latest
+    env:
+      LAYOUT_PROFILE: ${{ matrix.profile }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -193,7 +203,7 @@ jobs:
         run: |
           mkdir -p proof-evidence
           python -m pip install 'huggingface-hub==2.6.0'
-          python scripts/ci/docling-qualification/acquire_model_evidence.py --materialize "$RUNNER_TEMP/docling-reviewed-assets" > proof-evidence/model-acquisition.json
+          python scripts/ci/docling-qualification/acquire_model_evidence.py --layout "$LAYOUT_PROFILE" --materialize "$RUNNER_TEMP/docling-reviewed-assets" > proof-evidence/model-acquisition.json
       - name: Build CPU candidate
         run: docker build --target advanced-cpu --tag karen-docling-advanced-cpu:proof scripts/ci/docling-qualification
       - name: Capture actual dependency and image metadata
@@ -203,7 +213,7 @@ jobs:
       - name: Execute actual offline CPU layout and table inference
         run: |
           set -o pipefail
-          timeout --signal=TERM --kill-after=30s 300s docker run --rm --name karen-docling-advanced-proof --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m --cap-drop ALL --security-opt no-new-privileges --memory 5g --cpus 2 --pids-limit 256 --mount "type=bind,source=$RUNNER_TEMP/docling-reviewed-assets,target=/assets,readonly" karen-docling-advanced-cpu:proof 2>proof-evidence/fixture-diagnostics.log | tee proof-evidence/fixture-result.json
+          timeout --signal=TERM --kill-after=30s 300s docker run --rm --name karen-docling-advanced-proof --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m --cap-drop ALL --security-opt no-new-privileges --memory 5g --cpus 2 --pids-limit 256 --mount "type=bind,source=$RUNNER_TEMP/docling-reviewed-assets,target=/assets,readonly" karen-docling-advanced-cpu:proof python /proof/proof_advanced_cpu.py --layout "$LAYOUT_PROFILE" 2>proof-evidence/fixture-diagnostics.log | tee proof-evidence/fixture-result.json
       - name: Print retained synthetic fixture diagnostics
         if: always()
         run: |
@@ -219,51 +229,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: docling-advanced-cpu-fixture-evidence
-          path: proof-evidence/
-          if-no-files-found: warn
-
-  alternative-pdf-cpu:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Acquire pinned assets for this isolated job
-        env:
-          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
-          HF_HUB_DISABLE_TELEMETRY: '1'
-        run: |
-          mkdir -p proof-evidence
-          python -m pip install 'huggingface-hub==2.6.0'
-          python scripts/ci/docling-qualification/acquire_model_evidence.py --layout heron-101 --materialize "$RUNNER_TEMP/docling-alternative-assets" > proof-evidence/model-acquisition.json
-      - name: Build CPU candidate
-        run: docker build --target advanced-cpu --tag karen-docling-alternative-cpu:proof scripts/ci/docling-qualification
-      - name: Capture actual dependency and image metadata
-        run: |
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m --cap-drop ALL --security-opt no-new-privileges --memory 5g --cpus 2 --pids-limit 256 karen-docling-alternative-cpu:proof python -m pip inspect > proof-evidence/pip-inspect.json
-          docker image inspect karen-docling-alternative-cpu:proof > proof-evidence/image-inspect.json
-      - name: Execute actual offline CPU layout and table inference
-        run: |
-          set -o pipefail
-          timeout --signal=TERM --kill-after=30s 300s docker run --rm --name karen-docling-alternative-proof --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m --cap-drop ALL --security-opt no-new-privileges --memory 5g --cpus 2 --pids-limit 256 --mount "type=bind,source=$RUNNER_TEMP/docling-alternative-assets,target=/assets,readonly" karen-docling-alternative-cpu:proof python /proof/proof_advanced_cpu.py --layout heron-101 2>proof-evidence/fixture-diagnostics.log | tee proof-evidence/fixture-result.json
-      - name: Print retained synthetic fixture diagnostics
-        if: always()
-        run: |
-          if [ -f proof-evidence/fixture-diagnostics.log ]; then
-            cat proof-evidence/fixture-diagnostics.log
-          fi
-      - name: Clean up local candidate assets
-        if: always()
-        run: |
-          docker rm -f karen-docling-alternative-proof 2>/dev/null || true
-          rm -rf "$RUNNER_TEMP/docling-alternative-assets"
-      - name: Preserve metadata receipts only
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: docling-alternative-cpu-fixture-evidence
+          name: ${{ matrix.evidence }}
           path: proof-evidence/
           if-no-files-found: warn
