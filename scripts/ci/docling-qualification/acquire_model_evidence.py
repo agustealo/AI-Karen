@@ -44,7 +44,6 @@ def main() -> None:
     output = args.materialize
     if output is not None:
         require(not output.exists(), "refusing to overwrite asset directory")
-        require(args.layout == "heron", "alternative materialization not qualified")
     manifest = json.loads((ROOT / "advanced-model-candidates.json").read_text())
     require(manifest["schema_version"] == 1 and manifest["scope"] == "qualification_only",
             "unexpected candidate manifest")
