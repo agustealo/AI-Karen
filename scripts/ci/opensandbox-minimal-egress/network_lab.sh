@@ -1003,3 +1003,46 @@ done
 retry dns6_tcp "$v4:15354" allowed.karen.test "$b6"
 record ipv6_dns_rotation_final_liveness
 record ipv6_dns_rotation_complete
+# Shared IPv6 destination ownership, reusing the two controlled domain
+# names. The rotated resolver now returns B6 for both names.
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+activity_lease ipv6-shared-initial absent "$b6"
+api "$token" POST 200 '"status":"ok"' "$both_domains"
+dns6_tcp "$v4:53" allowed.karen.test "$b6"
+dns6_tcp "$v4:53" denied.karen.test "$b6"
+activity_lease ipv6-shared-both present "$b6"
+probe allow "$b6"
+udp allow "$b6"
+# No client DNS query before the partial-withdrawal kernel/readiness
+# controls, so a new lookup cannot conceal loss of the surviving owner.
+api "$token" POST 200 '"status":"ok"' "$second_domain"
+activity_lease ipv6-shared-partial present "$b6"
+probe allow "$b6"
+udp allow "$b6"
+probe deny "$a6"
+udp deny "$a6"
+probe deny "$v4"
+udp deny "$v4"
+dns6_tcp "$v4:53" allowed.karen.test deny
+record ipv6_dns_shared_owner_preserved
+dns6_tcp "$v4:53" denied.karen.test "$b6"
+# Explicitly withdraw the final owner; prove both kernel state and traffic.
+api "$token" DELETE 200 dropped-observed '["denied.karen.test"]'
+activity_lease ipv6-shared-final absent "$b6"
+for target in "$a6" "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+dns6_tcp "$v4:53" allowed.karen.test deny
+dns6_tcp "$v4:53" denied.karen.test deny
+record ipv6_dns_shared_final_owner_revoked
+docker stop -t 15 "$egress" >/dev/null
+for target in "$a6" "$b6" "$v4"; do
+  retry probe allow "$target"
+  retry udp allow "$target"
+done
+retry dns6_tcp "$v4:15354" allowed.karen.test "$b6"
+retry dns6_tcp "$v4:15354" denied.karen.test "$b6"
+record ipv6_dns_shared_final_liveness
+record ipv6_dns_shared_ownership_complete

@@ -147,3 +147,7 @@ Native run 47520772371 at 353361c49a3d028ba5369531cbba30051edd28ea passed both a
 ## KWS-01B.2C.5E.2 — inactive IPv6 address rotation
 
 Extend the qualified IPv4 rotation experiment to AAAA destinations using the existing dual-stack network and current replacement credential. Seed A6, rotate upstream to B6, authorize B6 through a fresh lookup, observe 135 seconds without client queries or application traffic, require A6 absent and B6 present in the kernel before reachability probes, verify cross-family denial, explicit withdrawal and final liveness. Native qualification pending; no production activation. KCON-520 unchecked.
+
+## KWS-01B.2C.5E.3 — shared IPv6 destination ownership
+
+Native runs 47521925233 (f05a4a371466759d308ca6a59b9465d6b10ad1c0) and 47522337374 (c5f4ca2f07935ab2ca0d4791de3629283e533fc2) passed both architectures, including four evidence regression tests, retired credential rejection, replacement authorization and clean diagnostic publication. Extend the existing shared-owner experiment to two names resolving to B6; require surviving kernel authorization and TCP/UDP reachability before any fresh query, denied withdrawn name, unrelated-family denial, explicit final-owner removal and independent liveness. This tests destination IP ownership, not hostname-level application isolation. Fresh native qualification pending; production HOLD; KCON-520 unchecked.
