@@ -828,6 +828,11 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             governed_execution_proven=False,
             production_qualification=False,
         )
+    if structured_cost_mode == "formalization-compact":
+        report.update(
+            identity_scope="synthetic_harness_reconstructed_not_provider_bound",
+            provider_identity_echo_proven=False,
+        )
     if formalization_mode:
         from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
         report["reviewed_inventory_sha256"] = formalization_comparison_inventory_sha256()

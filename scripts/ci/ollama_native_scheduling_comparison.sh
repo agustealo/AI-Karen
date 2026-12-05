@@ -313,8 +313,11 @@ if len(sys.argv) > 3:
         if experiment["experiment_mode"] in {"semantic-formalization", "semantic-formalization-compact"}:
             from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
             assert report["reviewed_inventory_sha256"] == experiment["reviewed_inventory_sha256"] == formalization_comparison_inventory_sha256()
+            compact_formalization = experiment["experiment_mode"] == "semantic-formalization-compact"
+            if compact_formalization:
+                assert report["identity_scope"] == "synthetic_harness_reconstructed_not_provider_bound"
+                assert report["provider_identity_echo_proven"] is False
             if observation["status"] == "observed":
-                compact_formalization = experiment["experiment_mode"] == "semantic-formalization-compact"
                 assert observation["response_contract_scope"] == (
                     "native_compact_formalization_not_admissible" if compact_formalization
                     else "native_formalization_not_admissible"

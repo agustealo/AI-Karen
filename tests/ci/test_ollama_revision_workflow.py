@@ -509,51 +509,64 @@ elif name != "curl":
 
         case_id = "conditional_unknown"
         case, gold = reviewed_native_calibration_case(case_id)
-        binding, messages, schema, _ = probe._native_formalization_calibration_request(case_id)
-        wire = {
-            "schema_version": "premise_formalization_v1", "input_sha256": binding.input_sha256,
-            "premises": [{"ordinal": 0, "content_sha256": binding.to_assessor_payload()["premises"][0]["content_sha256"],
-                          "statements": list(case.formal_premises)}],
-            "candidate": gold.formal_candidate,
-        }
-        for variant in ("valid", "truncated", "missing_terminal", "wrong_digest"):
-            with self.subTest(variant=variant):
-                payload = dict(wire)
-                if variant == "wrong_digest":
-                    payload["input_sha256"] = "0" * 64
-                events = [{"model": MODEL, "done": False,
-                           "message": {"role": "assistant", "content": json.dumps(payload)}}]
-                if variant != "missing_terminal":
-                    events.append({"model": MODEL, "done": True,
-                                   "done_reason": "length" if variant == "truncated" else "stop",
-                                   "message": {"role": "assistant", "content": ""},
-                                   "total_duration": 10000000, "load_duration": 1000000,
-                                   "prompt_eval_duration": 4000000, "eval_duration": 4000000,
-                                   "prompt_eval_count": 10, "eval_count": 10})
-                def respond(request):
-                    request_payload = json.loads(request.content)
-                    self.assertEqual(request_payload["messages"], messages)
-                    self.assertEqual(request_payload["format"], schema)
-                    self.assertEqual(request_payload["options"]["num_predict"], 512)
-                    return httpx.Response(200, content="\n".join(json.dumps(event) for event in events).encode())
+        for compact in (False, True):
+            builder = (probe._native_compact_formalization_request if compact
+                       else probe._native_formalization_calibration_request)
+            binding, messages, schema, _ = builder(case_id)
+            wire = {
+                "schema_version": "premise_formalization_v1", "input_sha256": binding.input_sha256,
+                "premises": [{"ordinal": 0, "content_sha256": binding.to_assessor_payload()["premises"][0]["content_sha256"],
+                              "statements": list(case.formal_premises)}],
+                "candidate": gold.formal_candidate,
+            }
+            if compact:
+                wire = {"statements": list(case.formal_premises), "candidate": gold.formal_candidate}
+            for variant in ("valid", "truncated", "missing_terminal", "wrong_digest", "wrong_model", "after_terminal"):
+                with self.subTest(compact=compact, variant=variant):
+                    payload = dict(wire)
+                    if variant == "wrong_digest":
+                        payload["input_sha256"] = "0" * 64  # Extra property in compact mode.
+                    events = [{"model": MODEL, "done": False,
+                               "message": {"role": "assistant", "content": json.dumps(payload)}}]
+                    if variant != "missing_terminal":
+                        events.append({"model": MODEL, "done": True,
+                                       "done_reason": "length" if variant == "truncated" else "stop",
+                                       "message": {"role": "assistant", "content": ""},
+                                       "total_duration": 10000000, "load_duration": 1000000,
+                                       "prompt_eval_duration": 4000000, "eval_duration": 4000000,
+                                       "prompt_eval_count": 10, "eval_count": 10})
+                    if variant == "wrong_model":
+                        events[0]["model"] = "foreign-model"
+                    if variant == "after_terminal":
+                        events.append(events[0])
+                    def respond(request):
+                        request_payload = json.loads(request.content)
+                        self.assertEqual(request_payload["messages"], messages)
+                        self.assertEqual(request_payload["format"], schema)
+                        self.assertEqual(request_payload["options"]["num_predict"], 512)
+                        return httpx.Response(200, content="\n".join(json.dumps(event) for event in events).encode())
 
-                async def measure():
-                    async with httpx.AsyncClient(base_url="http://127.0.0.1:11434",
-                                                transport=httpx.MockTransport(respond)) as client:
-                        with self.assertRaises(probe.LiveInferenceProofError):
-                            await probe._measure_native_stream_latency(
+                    async def measure():
+                        async with httpx.AsyncClient(base_url="http://127.0.0.1:11434",
+                                                    transport=httpx.MockTransport(respond)) as client:
+                            with self.assertRaises(probe.LiveInferenceProofError):
+                                await probe._measure_native_stream_latency(
+                                    client, MODEL, messages=messages, response_schema=schema,
+                                    assessment_binding=binding, formalization_probe=True,
+                                    semantic_case_id="conditional_conflict", compact_formalization=compact)
+                            return await probe._measure_native_stream_latency(
                                 client, MODEL, messages=messages, response_schema=schema,
-                                assessment_binding=binding, formalization_probe=True,
-                                semantic_case_id="conditional_conflict")
-                        return await probe._measure_native_stream_latency(
-                            client, MODEL, messages=messages, response_schema=schema,
-                            assessment_binding=binding, formalization_probe=True, semantic_case_id=case_id)
+                                assessment_binding=binding, formalization_probe=True, semantic_case_id=case_id,
+                                compact_formalization=compact)
 
-                report = asyncio.run(measure())
-                self.assertIs(report.get("qualified_deduction_match") is True, variant == "valid")
-                self.assertIs(report.get("diagnostic_projection_valid", False), variant == "valid")
-                self.assertNotIn(binding.candidate, json.dumps(report))
-                self.assertNotIn(binding.input_sha256, json.dumps(report))
+                    report = asyncio.run(measure())
+                    self.assertIs(report.get("qualified_deduction_match") is True, variant == "valid")
+                    self.assertIs(report.get("diagnostic_projection_valid", False), variant == "valid")
+                    self.assertNotIn(binding.candidate, json.dumps(report))
+                    self.assertNotIn(binding.input_sha256, json.dumps(report))
+                    if compact and variant == "valid":
+                        self.assertIs(report["provider_identity_echo_proven"], False)
+                        self.assertEqual(report["identity_scope"], "synthetic_harness_reconstructed_not_provider_bound")
 
     def test_native_formalization_denies_correct_but_unfaithful_derivation(self):
         from scripts.ci import ollama_live_cancellation_probe as probe
