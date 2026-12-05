@@ -86,6 +86,36 @@ func fixtureDNS(addr net.IP) error {
  }
 }
 
+// Validate the answer owner semantically: DNS permits compressed and
+// uncompressed names. Bound pointer traversal and expanded name length.
+func dnsName(msg []byte, off int) (string, int, error) {
+ var labels []string
+ next := -1
+ expanded := 1
+ for steps:=0; steps<128; steps++ {
+  if off<0 || off>=len(msg) { break }
+  n:=int(msg[off]); off++
+  if n==0 {
+   if next<0 { next=off }
+   return strings.ToLower(strings.Join(labels,".")),next,nil
+  }
+  if n&0xc0==0xc0 {
+   if off>=len(msg) { break }
+   ptr:=((n&63)<<8)|int(msg[off])
+   if ptr>=off-1 { break }
+   if next<0 { next=off+1 }
+   off=ptr
+   continue
+  }
+  if n>63||off+n>len(msg) { break }
+  expanded+=n+1
+  if expanded>255 { break }
+  labels=append(labels,string(msg[off:off+n]))
+  off+=n
+ }
+ return "",0,fmt.Errorf("invalid DNS owner encoding")
+}
+
 func run(args []string) error {
  if len(args) == 2 && args[0] == "dns-serve" {
   ip := net.ParseIP(args[1]).To4()
@@ -116,8 +146,14 @@ func run(args []string) error {
    if reply[3]&15==3&&answers==0{return nil}
    return fmt.Errorf("expected TCP DNS NXDOMAIN")
   }
-  rr:=reply[len(q):]
-  if reply[3]&15!=0||answers!=1||len(rr)<16||rr[0]!=0xc0||rr[1]!=0x0c||binary.BigEndian.Uint16(rr[2:4])!=1||binary.BigEndian.Uint16(rr[4:6])!=1||binary.BigEndian.Uint16(rr[10:12])!=4||net.IP(rr[12:16]).String()!=args[3]{return fmt.Errorf("unexpected TCP DNS answer")}
+  if reply[3]&15!=0||answers!=1{return fmt.Errorf("unexpected TCP DNS status: rcode=%d answers=%d",reply[3]&15,answers)}
+  owner,off,err:=dnsName(reply,len(q))
+  if err!=nil{return err}
+  if owner!=strings.ToLower(args[2]){return fmt.Errorf("unexpected TCP DNS owner %q",owner)}
+  if off+14>len(reply){return fmt.Errorf("truncated TCP DNS answer")}
+  rr:=reply[off:]
+  if binary.BigEndian.Uint16(rr[0:2])!=1||binary.BigEndian.Uint16(rr[2:4])!=1||binary.BigEndian.Uint16(rr[8:10])!=4{return fmt.Errorf("unexpected TCP DNS type/class/length")}
+  if net.IP(rr[10:14]).String()!=args[3]{return fmt.Errorf("unexpected TCP DNS address %s",net.IP(rr[10:14]))}
   return nil
  }
  if len(args) == 4 && args[0] == "dns-query" {

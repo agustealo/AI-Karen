@@ -227,7 +227,7 @@ watch_finish() {
   docker kill --signal KILL "$watcher" >/dev/null
   test "$(docker inspect -f '{{.State.ExitCode}}' "$watcher")" = 137
   docker logs "$watcher" > "$evidence/watch-$label.log" 2>&1
-  ! grep -q 'watch_denied_connection_succeeded\|watch_unexpected_dial_error' "$evidence/watch-$label.log"
+  if grep -q 'watch_denied_connection_succeeded\|watch_unexpected_dial_error' "$evidence/watch-$label.log"; then return 1; fi
   docker rm "$watcher" >/dev/null
   watcher=""
   record "sampled_transition_$label"
