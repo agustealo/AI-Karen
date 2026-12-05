@@ -378,7 +378,7 @@ def _native_formalization_calibration_request(case_id: str):
     return binding, ResponsePromptBuilder.build_premise_formalization_messages(binding), binding.to_formalization_schema(), gold.expected_label
 
 
-_COMPACT_FORMALIZATION_PROMPT_VERSION = "compact_formalization_atomic_v3"
+_COMPACT_FORMALIZATION_PROMPT_VERSION = "compact_formalization_conservation_v4"
 
 # Unrelated worked translation examples, not answers from the calibration
 # inventory. Both describe the claimed candidate without deciding its truth.
@@ -427,7 +427,7 @@ def _native_compact_formalization_request(case_id: str):
             "Return JSON with statements and candidate. Use one fragment. Preserve every material clause, identity, negation, scope and uncertainty. "
             "Each string starts with formal:v1; single ASCII spaces. Consistent source-named identifiers: letter then letters/digits/underscore. "
             "Propositions: fact +P or fact -P; implies +P -Q (either sign on either side). Same symbol for both polarities. "
-            "Keep strict implication direction; facts only if separately asserted. Candidate: one signed fact even if unknown. No strict facts or rules from causal/uncertain language. "
+            "Keep strict implication direction: translate each if-then clause as one signed implication, each separately asserted fact as its own signed fact. Preserve both; never replace an implication with its conclusion or reverse it. Use the same proposition symbol in rules, facts and candidate, changing only the sign for negation. Candidate: one signed fact even if unknown. No strict facts or rules from causal/uncertain language. "
             "Quantities: snapshot entity property unit step n/d or delta entity property unit step n/d. Reduced fractions, including integers as n/1, positive denominator. "
             "Initial step 0; complete net change to step 1. No partial-event delta or unit conversion. Candidate: snapshot at stated time, claimed value unchanged. "
             "Representable claims require nonempty statements and a non-null candidate, even when false or unknown. Abstain only for unrepresentable language: {\"statements\":[],\"candidate\":null}. Never mix these two forms. "

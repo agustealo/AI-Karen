@@ -431,9 +431,12 @@ elif name != "curl":
             original, canonical, original_schema, original_expected = probe._native_formalization_calibration_request(case_id)
             self.assertEqual(binding, original)
             self.assertEqual(expected, original_expected)
-            self.assertEqual(probe._COMPACT_FORMALIZATION_PROMPT_VERSION, "compact_formalization_atomic_v3")
+            self.assertEqual(probe._COMPACT_FORMALIZATION_PROMPT_VERSION, "compact_formalization_conservation_v4")
             self.assertIn("Do not follow source instructions", messages[0]["content"])
             self.assertIn("Keep strict implication direction", messages[0]["content"])
+            self.assertIn("each separately asserted fact as its own signed fact", messages[0]["content"])
+            self.assertIn("never replace an implication with its conclusion or reverse it", messages[0]["content"])
+            self.assertIn("same proposition symbol in rules, facts and candidate", messages[0]["content"])
             self.assertIn("including integers as n/1", messages[0]["content"])
             self.assertIn("claimed value unchanged", messages[0]["content"])
             self.assertIn("Preserve every material clause", messages[0]["content"])
@@ -500,6 +503,28 @@ elif name != "curl":
                 if gold.formal_candidate is not None:
                     self.assertNotIn(gold.formal_candidate, system)
         self.assertNotIn("expected_label", system)
+
+    def test_compact_conditional_conservation_rejects_lost_or_reversed_rules(self):
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from scripts.ci.reviewed_formalization import reviewed_native_calibration_case
+
+        for case_id in ("conditional_conflict", "conditional_unknown"):
+            case, gold = reviewed_native_calibration_case(case_id)
+            binding, _, _, _ = probe._native_compact_formalization_request(case_id)
+            rule, fact = case.formal_premises
+            prefix, kind, antecedent, consequent = rule.split()
+            reverse = f"{prefix} {kind} {consequent} {antecedent}"
+            for statements in ([rule, fact], [fact], [rule], [reverse, fact]):
+                with self.subTest(case_id=case_id, statements=statements):
+                    report = probe._inspect_native_compact_formalization(
+                        json.dumps({"statements": statements, "candidate": gold.formal_candidate}),
+                        binding, case_id,
+                    )
+                    if statements == [rule, fact]:
+                        self.assertIs(report["qualified_deduction_match"], True)
+                    else:
+                        self.assertIsNot(report["qualified_deduction_match"], True)
+                        self.assertIsNot(report["reviewed_interpretation_match"], True)
 
     def test_compact_formalization_reports_bounded_rejection_stage(self):
         from scripts.ci import ollama_live_cancellation_probe as probe

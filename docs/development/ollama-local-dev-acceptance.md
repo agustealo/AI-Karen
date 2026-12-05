@@ -205,3 +205,8 @@ KIQ-HYBRID-02I: c8de80c51f3d37f8ce2d1fe1192fdfa08f7d60d6 native job 145511153429
 ### KIQ-HYBRID-02L: Atomic abstention prompt experiment
 
 At `8200541e3bac325cc5c3619de255bd213cc2b46c`, native job 145517189710 repeated 1/4 qualified deductions; both conflict cases had abstention shape mismatches. V3 explicitly separates representability from truth and requires complete proposal or complete abstention. The diagnostic distinguishes both malformed shapes without returning raw output. The compact schema is unchanged to isolate the prompt intervention and avoid assuming native support for cross-field schema constraints. Canonical validation still rejects both malformed shapes; no repair, production admission, transfer activation, or budget change. Fresh executable qualification pending.
+
+
+### KIQ-HYBRID-02O: Conditional premise conservation experiment
+
+V3 `9b60597d0964972ce81a1449789615b85d568643`, native job 145571214267: 2/4 qualified, both quantity cases passed, no partial abstention; conditional conflict failed premise binding and conditional uncertainty failed reviewed premise conservation. V4 clarifies independent translation of rules and separately asserted facts, preserves direction and signed symbol identity, and adds reviewed negative controls for omitted facts/rules and reversed rules. Existing examples, quantity instructions, schema, canonical validation, aliases, budgets and acceptance remain unchanged. The exact malformed conditional text was not retained; this is a targeted hypothesis, not a proven fix. V3 qualification remains active; V4 executable proof pending.
