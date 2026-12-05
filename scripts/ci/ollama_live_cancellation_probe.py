@@ -378,6 +378,71 @@ def _native_formalization_calibration_request(case_id: str):
     return binding, ResponsePromptBuilder.build_premise_formalization_messages(binding), binding.to_formalization_schema(), gold.expected_label
 
 
+def _native_compact_formalization_request(case_id: str):
+    """Single-source synthetic projection; not an admissible formalization wire."""
+    binding, messages, canonical, expected = _native_formalization_calibration_request(case_id)
+    boundary = "Return only JSON with schema_version, input_sha256, premises and candidate."
+    instruction = messages[0]["content"]
+    if instruction.count(boundary) != 1 or len(binding.premises) != 1:
+        raise LiveInferenceProofError("native_compact_formalization_boundary_unverified")
+    properties = canonical["properties"]
+    row = properties["premises"]["items"]["properties"]
+    schema = {
+        "type": "object",
+        "properties": {"statements": row["statements"], "candidate": properties["candidate"]},
+        "required": ["statements", "candidate"],
+        "additionalProperties": False,
+    }
+    return binding, [
+        {"role": "system", "content": instruction.split(boundary, 1)[0] +
+         "Return only JSON with exactly statements and candidate. "
+         "Translate the entire sole premise into statements (maximum 128 strings, each at most 256 characters). "
+         "If any source or entire candidate cannot be represented faithfully in one fragment, "
+         "return null candidate and empty statements. Do not emit labels, confidence, semantic verification, "
+         "permission, or proof claims."},
+        {"role": "user", "content": json.dumps(
+            {"premise": binding.premises[0], "candidate": binding.candidate},
+            ensure_ascii=False, separators=(",", ":"),
+        )},
+    ], schema, expected
+
+
+def _inspect_native_compact_formalization(raw: str, binding, case_id: str) -> dict:
+    """Bind a validated CI projection for offline scoring only; never return a proposal."""
+    from jsonschema import Draft202012Validator
+    from ai_karen_engine.services.response.response_validator import _unique_json_object
+
+    expected, _, schema, _ = _native_compact_formalization_request(case_id)
+    if binding != expected:
+        raise LiveInferenceProofError("native_compact_formalization_fixture_unverified")
+    canonical = ""
+    if type(raw) is str and 0 < len(raw) <= 65536:
+        try:
+            payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+            if type(payload) is dict and Draft202012Validator(schema).is_valid(payload):
+                # Only known source identities are reconstructed. All formal statements
+                # and abstention intent must originate from the completed model output.
+                row = binding.to_assessor_payload()["premises"][0]
+                canonical = json.dumps({
+                    "schema_version": "premise_formalization_v1",
+                    "input_sha256": binding.input_sha256,
+                    "premises": [{"ordinal": row["ordinal"],
+                                  "content_sha256": row["content_sha256"],
+                                  "statements": payload["statements"]}],
+                    "candidate": payload["candidate"],
+                }, ensure_ascii=False, separators=(",", ":"))
+        except (ValueError, TypeError, RecursionError, UnicodeError):
+            canonical = ""
+    report = _inspect_native_formalization(canonical, binding, case_id)
+    report.update(
+        identity_scope="synthetic_harness_reconstructed_not_provider_bound",
+        provider_identity_echo_proven=False,
+        schema_conformance_proven=False,
+        semantic_equivalence_proven=False,
+    )
+    return report
+
+
 def _inspect_native_formalization(raw: str, binding, case_id: str) -> dict:
     from scripts.ci.reviewed_formalization import reviewed_native_calibration_case, score_formalization_comparison
     from ai_karen_engine.services.response.response_validator import ResponseValidator
@@ -546,6 +611,7 @@ async def _measure_native_stream_latency(
     compact_projection: bool = False,
     semantic_case_id: str | None = None,
     formalization_probe: bool = False,
+    compact_formalization: bool = False,
 ) -> dict:
     """Observe a bounded native NDJSON prefix even if no terminal arrives.
 
@@ -553,12 +619,14 @@ async def _measure_native_stream_latency(
     Keep only counts, elapsed times and verified terminal metrics in the report.
     """
     expected_label = "supported"
+    if compact_formalization and not formalization_probe:
+        raise LiveInferenceProofError("native_compact_formalization_mode_unverified")
     if formalization_probe:
         if compact_projection or semantic_case_id is None:
             raise LiveInferenceProofError("native_formalization_fixture_unverified")
-        expected_binding, expected_messages, expected_schema, expected_label = (
-            _native_formalization_calibration_request(semantic_case_id)
-        )
+        builder = (_native_compact_formalization_request if compact_formalization
+                   else _native_formalization_calibration_request)
+        expected_binding, expected_messages, expected_schema, expected_label = builder(semantic_case_id)
         if (assessment_binding != expected_binding or messages != expected_messages
                 or response_schema != expected_schema):
             raise LiveInferenceProofError("native_formalization_fixture_unverified")
@@ -646,7 +714,9 @@ async def _measure_native_stream_latency(
         outcome = {"status": "observed", **terminal}
         if formalization_probe:
             if terminal["finish_reason"] == "stop":
-                outcome.update(_inspect_native_formalization(
+                inspect = (_inspect_native_compact_formalization if compact_formalization
+                           else _inspect_native_formalization)
+                outcome.update(inspect(
                     "".join(assessment_chunks), assessment_binding, semantic_case_id,
                 ))
             else:
@@ -715,19 +785,21 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)):
         raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
     if structured_cost_mode is not None and (
-        structured_cost_mode not in {"schema", "unconstrained", "compact", "formalization"}
+        structured_cost_mode not in {"schema", "unconstrained", "compact", "formalization", "formalization-compact"}
         or os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") != "enabled"
         or os.environ.get("GITHUB_ACTIONS") != "true"
         or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
     ):
         raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
     semantic_fixture = None
-    if structured_cost_mode == "formalization" and semantic_case_id is None:
+    formalization_mode = structured_cost_mode in {"formalization", "formalization-compact"}
+    if formalization_mode and semantic_case_id is None:
         raise LiveInferenceProofError("native_formalization_case_required")
     if semantic_case_id is not None:
-        if structured_cost_mode not in {"compact", "formalization"}:
+        if structured_cost_mode not in {"compact", "formalization", "formalization-compact"}:
             raise LiveInferenceProofError("native_semantic_mode_unverified")
-        builder = (_native_formalization_calibration_request if structured_cost_mode == "formalization"
+        builder = (_native_compact_formalization_request if structured_cost_mode == "formalization-compact"
+                   else _native_formalization_calibration_request if formalization_mode
                    else _native_compact_calibration_request)
         semantic_fixture = builder(semantic_case_id)
     endpoint = _get_local_endpoint(base_url, model, timeout_seconds)
@@ -751,12 +823,12 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             semantic_expected_label=semantic_fixture[3],
             semantic_inventory_sha256=semantic_calibration_inventory_sha256(),
             semantic_scope=("native_formalization_synthetic_candidate_not_governed_assessment"
-                            if structured_cost_mode == "formalization" else
+                            if formalization_mode else
                             "native_compact_synthetic_candidate_not_governed_assessment"),
             governed_execution_proven=False,
             production_qualification=False,
         )
-    if structured_cost_mode == "formalization":
+    if formalization_mode:
         from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
         report["reviewed_inventory_sha256"] = formalization_comparison_inventory_sha256()
     async with httpx.AsyncClient(
@@ -827,7 +899,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         "schema_requested": schema_requested,
                         "schema_conformance_proven": False,
                         **({"wire_footprint": _structured_latency_footprint(canonical_schema)}
-                           if structured_cost_mode != "formalization" else {
+                           if not formalization_mode else {
                                "formalization_request_footprint": {
                                    "scope": "static_source_built_formalization_not_transport_measurement",
                                    "messages_minified_utf8_bytes": len(json.dumps(
@@ -841,7 +913,8 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                         **({"request_footprint": _structured_request_footprint()}
                            if semantic_fixture is None else {}),
                         "response_contract_scope": (
-                            "native_formalization_not_admissible" if structured_cost_mode == "formalization" else
+                            "native_compact_formalization_not_admissible" if structured_cost_mode == "formalization-compact" else
+                            "native_formalization_not_admissible" if formalization_mode else
                             "native_semantic_compact_not_admissible" if semantic_fixture is not None else
                             "synthetic_compact_projection_not_admissible" if compact else "canonical_v1"
                         ),
@@ -854,7 +927,8 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                                 _structured_latency_binding() if structured_cost_mode else None
                             ),
                             compact_projection=compact, semantic_case_id=semantic_case_id,
-                            formalization_probe=structured_cost_mode == "formalization",
+                            formalization_probe=formalization_mode,
+                            compact_formalization=structured_cost_mode == "formalization-compact",
                         ),
                     }
             async with asyncio.timeout(_LATENCY_SECONDS):
@@ -1050,15 +1124,15 @@ def main() -> int:
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--diagnose-latency", action="store_true")
     parser.add_argument("--expected-manifest", default="")
-    parser.add_argument("--structured-cost-mode", choices=("schema", "unconstrained", "compact", "formalization"))
+    parser.add_argument("--structured-cost-mode", choices=("schema", "unconstrained", "compact", "formalization", "formalization-compact"))
     parser.add_argument("--semantic-case")
     args = parser.parse_args()
 
     if args.semantic_case is not None and (
-        not args.diagnose_latency or args.structured_cost_mode not in {"compact", "formalization"}
+        not args.diagnose_latency or args.structured_cost_mode not in {"compact", "formalization", "formalization-compact"}
     ):
         parser.error("--semantic-case requires isolated compact or formalization latency diagnostics")
-    if args.structured_cost_mode == "formalization" and args.semantic_case is None:
+    if args.structured_cost_mode in {"formalization", "formalization-compact"} and args.semantic_case is None:
         parser.error("formalization mode requires --semantic-case")
     if args.structured_cost_mode and not args.diagnose_latency:
         parser.error("--structured-cost-mode requires --diagnose-latency")

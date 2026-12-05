@@ -15,7 +15,7 @@ fi
 [[ -n "${OLLAMA_CI_MODEL:-}" ]]
 export PYTHONPATH=src:.
 mode="${1:-scheduling}"
-[[ "$#" -le 1 && ( "$mode" == scheduling || "$mode" == structured-cost || "$mode" == combined || "$mode" == envelope-cost || "$mode" == semantic-compact || "$mode" == semantic-formalization ) ]]
+[[ "$#" -le 1 && ( "$mode" == scheduling || "$mode" == structured-cost || "$mode" == combined || "$mode" == envelope-cost || "$mode" == semantic-compact || "$mode" == semantic-formalization || "$mode" == semantic-formalization-compact ) ]]
 volume="karen-native-scheduling-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 trial_id=""
 volume_created=false
@@ -146,11 +146,12 @@ workloads = {
 if sys.argv[3] == "envelope-cost":
     compact_messages, compact_schema = probe._compact_latency_request()
     workloads["compact_projection"] = {"messages": compact_messages, "schema": compact_schema}
-if sys.argv[3] in {"semantic-compact", "semantic-formalization"}:
+if sys.argv[3] in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact"}:
     from scripts.ci.premise_calibration_inventory import (
         NATIVE_COMPACT_CALIBRATION_CASE_IDS, semantic_calibration_inventory_sha256,
     )
-    builder = (probe._native_formalization_calibration_request if sys.argv[3] == "semantic-formalization"
+    builder = (probe._native_compact_formalization_request if sys.argv[3] == "semantic-formalization-compact"
+               else probe._native_formalization_calibration_request if sys.argv[3] == "semantic-formalization"
                else probe._native_compact_calibration_request)
     workloads = {
         "cases": [
@@ -162,7 +163,7 @@ if sys.argv[3] in {"semantic-compact", "semantic-formalization"}:
         "deadline_seconds": probe._LATENCY_SECONDS,
         "max_output_tokens": probe._LATENCY_OUTPUT_TOKENS,
     }
-    if sys.argv[3] == "semantic-formalization":
+    if sys.argv[3] in {"semantic-formalization", "semantic-formalization-compact"}:
         from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
         workloads["reviewed_inventory_sha256"] = formalization_comparison_inventory_sha256()
 report = {
@@ -176,10 +177,11 @@ report = {
     "structured_fixture_version": probe._STRUCTURED_LATENCY_FIXTURE_VERSION,
     **({"semantic_case_order": list(NATIVE_COMPACT_CALIBRATION_CASE_IDS),
         "semantic_inventory_sha256": workloads["semantic_inventory_sha256"]}
-       if sys.argv[3] in {"semantic-compact", "semantic-formalization"} else {}),
+       if sys.argv[3] in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact"} else {}),
     **({"reviewed_inventory_sha256": workloads["reviewed_inventory_sha256"]}
-       if sys.argv[3] == "semantic-formalization" else {}),
-    "schema_order": (["formalization"] * 4 if sys.argv[3] == "semantic-formalization" else
+       if sys.argv[3] in {"semantic-formalization", "semantic-formalization-compact"} else {}),
+    "schema_order": (["formalization-compact"] * 4 if sys.argv[3] == "semantic-formalization-compact" else
+                     ["formalization"] * 4 if sys.argv[3] == "semantic-formalization" else
                      ["compact"] * 4 if sys.argv[3] == "semantic-compact" else
                      ["schema", "unconstrained", "unconstrained", "schema"]
                      if sys.argv[3] == "structured-cost" else
@@ -201,11 +203,12 @@ PY
 for slots in 1 2 2 1; do
   ordinal=$((ordinal + 1))
   cost_args=()
-  if [[ "$mode" == semantic-compact || "$mode" == semantic-formalization ]]; then
+  if [[ "$mode" == semantic-compact || "$mode" == semantic-formalization || "$mode" == semantic-formalization-compact ]]; then
     slots=2
     semantic_case="${semantic_cases[$((ordinal - 1))]}"
     cost_arm=compact
     if [[ "$mode" == semantic-formalization ]]; then cost_arm=formalization; fi
+    if [[ "$mode" == semantic-formalization-compact ]]; then cost_arm=formalization-compact; fi
     cost_args=(--structured-cost-mode "$cost_arm" --semantic-case "$semantic_case")
     arm="$out/trial-$ordinal-$semantic_case"
   elif [[ "$mode" != scheduling ]]; then
@@ -297,7 +300,7 @@ if len(sys.argv) > 3:
                      else "synthetic_compact_projection_not_admissible")
             assert observation["response_contract_scope"] == scope
             assert observation["schema_conformance_proven"] is False
-    if experiment["experiment_mode"] in {"semantic-compact", "semantic-formalization"}:
+    if experiment["experiment_mode"] in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact"}:
         from scripts.ci.premise_calibration_inventory import native_compact_calibration_case
         assert len(sys.argv) == 7 and sys.argv[5] == "--semantic-case"
         identity = json.loads((Path(sys.argv[1]).parent / "identity.json").read_text())
@@ -307,11 +310,18 @@ if len(sys.argv) > 3:
         assert report["semantic_expected_label"] == native_compact_calibration_case(case_id)[3]
         assert report["governed_execution_proven"] is False
         assert report["production_qualification"] is False
-        if experiment["experiment_mode"] == "semantic-formalization":
+        if experiment["experiment_mode"] in {"semantic-formalization", "semantic-formalization-compact"}:
             from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
             assert report["reviewed_inventory_sha256"] == experiment["reviewed_inventory_sha256"] == formalization_comparison_inventory_sha256()
             if observation["status"] == "observed":
-                assert observation["response_contract_scope"] == "native_formalization_not_admissible"
+                compact_formalization = experiment["experiment_mode"] == "semantic-formalization-compact"
+                assert observation["response_contract_scope"] == (
+                    "native_compact_formalization_not_admissible" if compact_formalization
+                    else "native_formalization_not_admissible"
+                )
+                if compact_formalization and observation["formalization_status"] != "incomplete":
+                    assert observation["identity_scope"] == "synthetic_harness_reconstructed_not_provider_bound"
+                    assert observation["provider_identity_echo_proven"] is False
                 assert observation["schema_conformance_proven"] is False
                 assert observation["semantic_equivalence_proven"] is False
                 assert observation["formalization_status"] in {"proposed", "abstained", "rejected", "incomplete"}
