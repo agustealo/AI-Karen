@@ -32,8 +32,8 @@ USER root
 COPY requirements-advanced-cpu.txt .
 RUN python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu' 'torchvision==0.23.0+cpu' && \
     python -m pip install --no-cache-dir -r requirements-advanced-cpu.txt && python -m pip check
-COPY advanced-model-candidates.json layout_profiles.py test_layout_profiles.py proof_advanced_cpu.py heron_label_compatibility.py test_heron_label_compatibility.py verify_tableformer_dependencies.py test_picture_text_serialization.py proof_chunk_conservation.py test_chunk_conservation.py proof_multipage.py ./
-RUN python -m unittest -v test_heron_label_compatibility test_picture_text_serialization test_chunk_conservation test_layout_profiles
+COPY advanced-model-candidates.json layout_profiles.py test_layout_profiles.py proof_advanced_cpu.py heron_label_compatibility.py test_heron_label_compatibility.py verify_tableformer_dependencies.py test_picture_text_serialization.py proof_chunk_conservation.py test_chunk_conservation.py proof_multipage.py proof_semantic_layout.py test_semantic_layout.py ./
+RUN python -m unittest -v test_heron_label_compatibility test_picture_text_serialization test_chunk_conservation test_layout_profiles test_semantic_layout
 ENV DOCLING_SECURITY_REFUSE_UNPINNED_REMOTE_CODE=1
 USER 65532:65532
 RUN python /proof/verify_tableformer_dependencies.py
