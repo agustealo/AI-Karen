@@ -221,7 +221,8 @@ watch_alive() {
   test "$(docker inspect -f '{{.State.Running}}' "$watcher")" = true
 }
 watch_start() {
-  watcher="$(docker run -d --name "$prefix-watch" --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" watch-deny "$a" "$b")"
+  local first="${1:-$a}" second="${2:-$b}"
+  watcher="$(docker run -d --name "$prefix-watch" --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" watch-deny "$first" "$second")"
   for attempt in {1..30}; do
     watch_alive || return 1
     if [[ "$(watch_count)" =~ ^[0-9]+$ ]]; then return 0; fi
@@ -1177,3 +1178,87 @@ retry dns6_tcp "[$resolver6]:15354" allowed.karen.test "$a6"
 retry dns6_query "[$resolver6]:15354" allowed.karen.test "$a6"
 record native_ipv6_dns_final_liveness
 record native_ipv6_dns_transport_complete
+# Dual-stack lifecycle fencing, using the same independently owned inet
+# output chain and mixed-family watcher. The prior phase leaves egress
+# stopped; resolver and application endpoints are known reachable.
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$deny"
+rules dual_lifecycle_initial
+watch_start "$a6" "$v4"
+before="$(watch_count)"
+docker kill "$egress" >/dev/null
+test "$(docker inspect -f '{{.State.Running}}' "$egress")" = false
+fence_nft -j list table inet opensandbox > "$evidence/nft-dual-unexpected-kill.json"
+watch_progress "$before"
+probe deny "$a6"
+udp deny "$a6"
+probe deny "$v4"
+udp deny "$v4"
+fence_install
+fence_read dual_unexpected_restart_pre
+docker start "$egress" >/dev/null
+retry api "$token" GET 200 '"policy"' ''
+api "$token" POST 200 '"status":"ok"' "$deny"
+rules dual_unexpected_restarted
+fence_read dual_unexpected_restarted
+fence_nft delete table inet karen_lab_fence
+watch_finish dual_unexpected_kill
+# Verify fence overrides both IPv4 and IPv6 otherwise authorized paths.
+dual_allow="$(python -c 'import json,sys; print(json.dumps({"defaultAction":"deny","egress":[{"action":"allow","target":v} for v in sys.argv[1:]]}))' "$a6" "$v4")"
+api "$token" POST 200 '"status":"ok"' "$dual_allow"
+for target in "$a6" "$v4"; do
+  probe allow "$target"
+  udp allow "$target"
+done
+fence_install
+fence_read dual_installed
+for target in "$a6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+record dual_independent_fence_overrides_allow
+# Graceful and abrupt stop use the same explicit restrictive release rule.
+for transition in graceful abrupt; do
+  watch_start "$a6" "$v4"
+  before="$(watch_count)"
+  if [[ "$transition" == graceful ]]; then
+    docker stop -t 15 "$egress" >/dev/null
+  else
+    docker kill "$egress" >/dev/null
+  fi
+  test "$(docker inspect -f '{{.State.Running}}' "$egress")" = false
+  fence_read "dual_${transition}_stopped"
+  watch_progress "$before"
+  for target in "$a6" "$b6" "$resolver6" "$v4"; do
+    probe deny "$target"
+    udp deny "$target"
+  done
+  docker start "$egress" >/dev/null
+  retry api "$token" GET 200 '"policy"' ''
+  api "$token" POST 200 '"status":"ok"' "$deny"
+  rules "dual_${transition}_restarted"
+  fence_read "dual_${transition}_restarted"
+  fence_nft delete table inet karen_lab_fence
+  for target in "$a6" "$b6" "$resolver6" "$v4"; do
+    probe deny "$target"
+    udp deny "$target"
+  done
+  watch_finish "dual_${transition}_restart"
+  if [[ "$transition" == graceful ]]; then
+    api "$token" POST 200 '"status":"ok"' "$dual_allow"
+    for target in "$a6" "$v4"; do
+      probe allow "$target"
+      udp allow "$target"
+    done
+    fence_install
+    fence_read dual_abrupt_pre
+  fi
+done
+docker stop -t 15 "$egress" >/dev/null
+for target in "$a6" "$b6" "$resolver6" "$v4"; do
+  retry probe allow "$target"
+  retry udp allow "$target"
+done
+record dual_lifecycle_final_liveness
+record dual_lifecycle_complete

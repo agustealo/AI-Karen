@@ -159,3 +159,7 @@ Native run 47522752535 at 34e5409684dd0714e906d5d4a5841b309ae2d732 passed both a
 ## KWS-01B.2C.5E.5 — native IPv6 DNS transport
 
 Native runs 47524040855 at 1a35e874bcdf85ce044121cab83a5720c538264e and 47524794580 at b076c316b1480fd3ee7f36354f4a1f9e60ded24c passed both architectures, including shared IPv6 ownership, reachable SERVFAIL expiration and authorized recovery. Pinned upstream exposes IPv6 loopback DNS redirect listeners; exercise actual IPv6 client and upstream transport using a separate IPv6-only resolver fixture. Generalize existing TCP client to literal resolver family, enforce UDP-only resolution in the UDP canary (no TCP fallback), require independent TCP/UDP AAAA authorization, resolver application-port denial, cross-family isolation, explicit withdrawal and final liveness. Fresh native execution required; production HOLD; KCON-520 unchecked.
+
+## KWS-01B.2C.5F — dual-stack lifecycle fencing
+
+Reuse the independent inet output fence and generalize the existing bounded TCP watcher to literal IPv4/IPv6 families. Exercise unexpected process death under restrictive kernel policy, then fenced restart, positive controls for both otherwise allowed families, fenced graceful and abrupt stops, authenticated restrictive release, sampled TCP denial and explicit UDP denial, and independent endpoint liveness. This is a disposable lab lifecycle proof, not production orchestration or continuous zero-packet proof. Native IPv6 DNS transport and fresh lifecycle acceptance pending; production HOLD; KCON-520 unchecked.

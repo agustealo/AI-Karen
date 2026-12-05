@@ -341,19 +341,20 @@ func run(args []string) error {
   var wg sync.WaitGroup
   deadline := time.Now().Add(180*time.Second)
   for _, target := range args[1:] {
-   if net.ParseIP(target).To4() == nil { return fmt.Errorf("invalid IPv4 canary") }
+   family, err := transportFamily("tcp",target)
+   if err != nil { return err }
    for worker := 0; worker < 4; worker++ {
     wg.Add(1)
-    go func(target string) {
+    go func(target, family string) {
      defer wg.Done()
      for time.Now().Before(deadline) {
-      c, err := net.DialTimeout("tcp4", net.JoinHostPort(target, "18090"), 200*time.Millisecond)
+      c, err := net.DialTimeout(family, net.JoinHostPort(target, "18090"), 200*time.Millisecond)
       if err == nil { c.Close(); fmt.Fprintln(os.Stderr, "watch_denied_connection_succeeded"); os.Exit(1) }
       if e, ok := err.(net.Error); !ok || !e.Timeout() { fmt.Fprintln(os.Stderr, "watch_unexpected_dial_error"); os.Exit(1) }
       n := attempts.Add(1)
       if n == 8 || n % 40 == 0 { fmt.Printf("watch_attempts=%d\n", n) }
      }
-    }(target)
+    }(target,family)
    }
   }
   wg.Wait()
