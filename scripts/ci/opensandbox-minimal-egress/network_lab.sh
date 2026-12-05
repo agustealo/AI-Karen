@@ -1102,3 +1102,78 @@ done
 retry dns6_tcp "$v4:15354" allowed.karen.test "$a6"
 record ipv6_dns_failure_final_liveness
 record ipv6_dns_failure_lease_complete
+# Actual IPv6 DNS transport (not just AAAA over IPv4). Use a distinct
+# resolver endpoint with IPv6-only listeners, and the existing A6/B6
+# application endpoints. The resolver itself must not be application-allowed.
+remove_egress
+egress=""
+docker rm -f "$dns_server" >/dev/null
+dns_server=""
+id="$(docker run -d --name "$prefix-native6-resolver" --network "$network6" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" serve6)"
+endpoints+=("$id")
+resolver6="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "$id")"
+python - "$a6" "$b6" "$resolver6" <<'PY'
+import ipaddress, sys
+addresses = [ipaddress.IPv6Address(v) for v in sys.argv[1:]]
+assert len(set(addresses)) == 3
+assert all(not a.is_link_local and not a.is_unspecified for a in addresses)
+PY
+dns_server="$(docker run -d --name "$prefix-native6-dns" --network "container:$id" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-serve6 "$a6")"
+retry dns6_tcp "[$resolver6]:15354" allowed.karen.test "$a6"
+retry dns6_query "[$resolver6]:15354" denied.karen.test "$a6"
+retry probe allow "$resolver6"
+retry udp allow "$resolver6"
+record native_ipv6_dns_upstream_baseline
+egress="$(docker run -d --name "$prefix-native6-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
+  -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
+  -e OPENSANDBOX_EGRESS_TOKEN -e "OPENSANDBOX_EGRESS_RULES=$deny" \
+  -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=[$resolver6]:15354" "$image")"
+retry api "$token" GET 200 '"policy"' ''
+retry dns6_tcp "[$resolver6]:53" allowed.karen.test deny
+dns6_query "[$resolver6]:53" denied.karen.test deny
+for target in "$a6" "$b6" "$resolver6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+record native_ipv6_dns_default_deny
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+activity_lease native6-tcp-before absent "$a6"
+dns6_tcp "[$resolver6]:53" allowed.karen.test "$a6"
+activity_lease native6-tcp-grant present "$a6"
+probe allow "$a6"
+udp allow "$a6"
+api "$token" DELETE 200 dropped-observed "$domain_targets"
+activity_lease native6-tcp-revoked absent "$a6"
+probe deny "$a6"
+record native_ipv6_dns_tcp_authorized
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+activity_lease native6-udp-before absent "$a6"
+dns6_query "[$resolver6]:53" allowed.karen.test "$a6"
+activity_lease native6-udp-grant present "$a6"
+probe allow "$a6"
+udp allow "$a6"
+dns6_query "[$resolver6]:53" denied.karen.test deny
+for target in "$b6" "$resolver6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+  activity_lease "native6-cross-${target//:/_}" absent "$target"
+done
+record native_ipv6_dns_udp_authorized
+api "$token" DELETE 200 dropped-observed "$domain_targets"
+activity_lease native6-final-revoked absent "$a6"
+dns6_tcp "[$resolver6]:53" allowed.karen.test deny
+dns6_query "[$resolver6]:53" allowed.karen.test deny
+for target in "$a6" "$b6" "$resolver6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+record native_ipv6_dns_revocation
+docker stop -t 15 "$egress" >/dev/null
+for target in "$a6" "$b6" "$resolver6" "$v4"; do
+  retry probe allow "$target"
+  retry udp allow "$target"
+done
+retry dns6_tcp "[$resolver6]:15354" allowed.karen.test "$a6"
+retry dns6_query "[$resolver6]:15354" allowed.karen.test "$a6"
+record native_ipv6_dns_final_liveness
+record native_ipv6_dns_transport_complete

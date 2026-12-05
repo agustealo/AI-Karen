@@ -53,11 +53,14 @@ func fixtureDNSReply(q []byte, addr net.IP) []byte {
  return reply
 }
 
-func fixtureDNS(addr net.IP) error {
- p, err := net.ListenPacket("udp4", "0.0.0.0:15354")
+func fixtureDNS(addr net.IP, family string) error {
+ host := "0.0.0.0"
+ if family == "6" { host = "::" }
+ listen := net.JoinHostPort(host,"15354")
+ p, err := net.ListenPacket("udp"+family, listen)
  if err != nil { return err }
  defer p.Close()
- tcp, err := net.Listen("tcp4", "0.0.0.0:15354")
+ tcp, err := net.Listen("tcp"+family, listen)
  if err != nil { return err }
  defer tcp.Close()
  go func() {
@@ -164,11 +167,13 @@ func transportFamily(protocol, target string) (string, error) {
 
 func run(args []string) error {
  if len(args)==1 && args[0]=="socket-privilege" {return checkSocketPrivilege()}
- if len(args) == 2 && args[0] == "dns-serve" {
-  if args[1] == "servfail" { return fixtureDNS(nil) }
+ if len(args) == 2 && (args[0] == "dns-serve" || args[0] == "dns-serve6") {
+  family := "4"
+  if args[0] == "dns-serve6" { family = "6" }
+  if args[1] == "servfail" { return fixtureDNS(nil,family) }
   if _, err := transportFamily("tcp",args[1]); err != nil { return err }
   ip := net.ParseIP(args[1])
-  return fixtureDNS(ip)
+  return fixtureDNS(ip,family)
  }
  if len(args) == 4 && (args[0] == "dns-tcp" || args[0] == "dns-tcp6") {
   qtype, rdlen := uint16(1), 4
@@ -179,7 +184,11 @@ func run(args []string) error {
    q=append(q,byte(len(label))); q=append(q,[]byte(label)...)
   }
   q=append(q,0,0,byte(qtype),0,1)
-  c,err:=net.DialTimeout("tcp4",args[1],2*time.Second)
+  host,_,err:=net.SplitHostPort(args[1])
+  if err!=nil{return err}
+  transport,err:=transportFamily("tcp",host)
+  if err!=nil{return err}
+  c,err:=net.DialTimeout(transport,args[1],2*time.Second)
   if err!=nil{return err}; defer c.Close()
   if err=c.SetDeadline(time.Now().Add(5*time.Second));err!=nil{return err}
   var size [2]byte
@@ -216,8 +225,14 @@ func run(args []string) error {
   if args[0] == "dns-query6" { family = "ip6" }
   ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
   defer cancel()
+  host,_,err:=net.SplitHostPort(args[1])
+  if err!=nil{return err}
+  transport,err:=transportFamily("udp",host)
+  if err!=nil{return err}
   resolver := &net.Resolver{PreferGo:true, Dial:func(ctx context.Context, network, _ string)(net.Conn,error){
-   return (&net.Dialer{}).DialContext(ctx, network, args[1])
+   // UDP qualification must not silently fall back to TCP.
+   if network!="udp" && network!="udp4" && network!="udp6" { return nil,fmt.Errorf("unexpected non-UDP DNS transport") }
+   return (&net.Dialer{}).DialContext(ctx, transport, args[1])
   }}
   ips, err := resolver.LookupIP(ctx, family, args[2]+".")
   if args[3] == "deny" {
