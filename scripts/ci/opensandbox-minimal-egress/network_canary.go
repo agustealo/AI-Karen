@@ -158,10 +158,10 @@ func run(args []string) error {
   if args[3] != "-" {
    data, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
    if err != nil { return err }
-   if args[3] == "dropped-positive" {
+   if args[3] == "dropped-observed" {
     var result struct { Status string; Dropped *int `json:"droppedEstablished"` }
-    if err := json.Unmarshal(data, &result); err != nil || result.Status != "ok" || result.Dropped == nil || *result.Dropped < 1 {
-     return fmt.Errorf("missing positive established-flow evidence")
+    if err := json.Unmarshal(data, &result); err != nil || result.Status != "ok" || result.Dropped == nil || *result.Dropped < 0 {
+     return fmt.Errorf("missing or invalid established-flow observation")
     }
     fmt.Printf("dropped_established=%d\n", *result.Dropped)
    } else if !strings.Contains(string(data), args[3]) { return fmt.Errorf("policy response missing expected field") }

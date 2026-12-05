@@ -148,7 +148,11 @@ held_ready() {
 }
 retry held_ready
 targets="$(python -c 'import json,sys; print(json.dumps([sys.argv[1]]))' "$a")"
-api "$token" DELETE 200 dropped-positive "$targets" | tee "$evidence/established-revocation-api.txt"
+# Upstream count is best-effort, not an enforcement acknowledgement.
+# Preserve whether the procfs source is available without dumping flow data.
+docker exec "$egress" /bin/sh -c 'if test -r /proc/net/nf_conntrack; then echo conntrack_procfs_readable; else echo conntrack_procfs_unavailable; fi' | tee "$evidence/conntrack-source.txt"
+api "$token" DELETE 200 dropped-observed "$targets" | tee "$evidence/established-revocation-api.txt"
+rules established_withdrawal_applied
 test "$(timeout 20s docker wait "$held")" = 0
 docker logs "$held" > "$evidence/held-flow.log" 2>&1
 grep -q '^held_flow_echo=2$' "$evidence/held-flow.log"
