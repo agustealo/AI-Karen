@@ -4,6 +4,7 @@ Synthetic scope only; no OCR, production runtime, or quality benchmark claim.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -27,7 +28,8 @@ from docling.datamodel.pipeline_options import (
 from docling.document_converter import DocumentConverter, PdfFormatOption
 
 from proof_native_pdf import pdf, require, stream
-from heron_label_compatibility import derive_assets
+from layout_profiles import select_models
+from heron_label_compatibility import derive_assets, SOURCE_LABELS
 from proof_chunk_conservation import prove_chunks
 from proof_multipage import prove_multipage
 
@@ -35,22 +37,27 @@ ASSETS = Path("/assets")
 MANIFEST = Path(__file__).with_name("advanced-model-candidates.json")
 
 
-def verify_assets() -> dict:
+def verify_assets(profile: str = "heron") -> dict:
     manifest = json.loads(MANIFEST.read_text())
     expected = {}
     models = {}
-    for model in manifest["models"]:
+    selected = select_models(manifest, profile)
+    for model in selected:
         models[model["role"]] = model
         folder = model["repo_id"].replace("/", "--")
         for name, digest in model["file_sha256"].items():
             expected[folder + "/" + name] = digest
-    actual = {p.relative_to(ASSETS).as_posix() for p in ASSETS.rglob("*") if p.is_file()}
+    paths = list(ASSETS.rglob("*"))
+    require(not ASSETS.is_symlink() and not any(p.is_symlink() for p in paths),
+            "symlink asset rejected")
+    actual = {p.relative_to(ASSETS).as_posix() for p in paths if p.is_file()}
     require(actual == set(expected), "local asset inventory mismatch")
     for name, digest in expected.items():
         path = ASSETS / name
         require(not path.is_symlink(), "symlink asset rejected")
         with path.open("rb") as source:
             require(hashlib.file_digest(source, "sha256").hexdigest() == digest, "local asset hash mismatch")
+    require(set(models) == {"layout", "table_structure"}, "unexpected model roles")
     return models
 
 
@@ -140,25 +147,52 @@ def record_conversion(result, native_text: str, elapsed: float) -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--layout", choices=("heron", "heron-101"), default="heron")
+    args = parser.parse_args()
     start = time.monotonic()
-    models = verify_assets()
+    models = verify_assets(args.layout)
     require(version("docling-slim") == "2.152.0", "candidate changed")
     require(version("torch") == "2.8.0+cpu" and version("torchvision") == "0.23.0+cpu",
             "CPU baseline changed")
     require(not torch.cuda.is_available() and torch.version.cuda is None, "unexpected GPU runtime")
-    # Separate read-only-source-derived view for the upstream vocabulary defect.
-    with tempfile.TemporaryDirectory() as directory:
-        view = Path(directory) / "runtime-assets"
-        folder = models["layout"]["repo_id"].replace("/", "--")
-        compatibility = derive_assets(ASSETS, view, folder)
-        derived = json.loads((view / folder / "config.json").read_text())
-        require(all(label.upper() in DocItemLabel.__members__
-                    for label in derived["id2label"].values()), "unsupported Docling layout vocabulary")
-        execute(models, view, compatibility, start)
+    folder = models["layout"]["repo_id"].replace("/", "--")
+    if args.layout == "heron":
+        # Preserve the established baseline-only compatibility derivation.
+        with tempfile.TemporaryDirectory() as directory:
+            view = Path(directory) / "runtime-assets"
+            compatibility = derive_assets(ASSETS, view, folder)
+            validate_vocabulary(json.loads((view / folder / "config.json").read_text()))
+            execute(models, view, compatibility, start, args.layout)
+    else:
+        # Heron 101 already has canonical labels; use verified source bytes directly.
+        config_path = ASSETS / folder / "config.json"
+        raw = config_path.read_bytes()
+        config = json.loads(raw)
+        validate_vocabulary(config)
+        digest = hashlib.sha256(raw).hexdigest()
+        execute(models, ASSETS, {"source_config_sha256": digest,
+                                 "derived_config_sha256": digest,
+                                 "class_count": len(config["id2label"]),
+                                 "changed_class_spellings": 0,
+                                 "derived_fields": []}, start, args.layout)
+        require(config_path.read_bytes() == raw, "alternative config mutated")
 
 
-def execute(models: dict, view: Path, compatibility: dict, start: float) -> None:
-    layout = LayoutObjectDetectionOptions()
+def validate_vocabulary(config: dict) -> None:
+    expected = {str(i): label.lower().replace("-", "_").replace(" ", "_")
+                for i, label in enumerate(SOURCE_LABELS)}
+    require(config.get("id2label") == expected, "unexpected layout class vocabulary")
+    require(config.get("label2id") == {label: int(i) for i, label in expected.items()},
+            "unexpected inverse layout class vocabulary")
+    require(all(label.upper() in DocItemLabel.__members__ for label in expected.values()),
+            "unsupported Docling layout vocabulary")
+
+
+def execute(models: dict, view: Path, compatibility: dict, start: float,
+            profile: str = "heron") -> None:
+    layout = LayoutObjectDetectionOptions.from_preset(
+        {"heron": "layout_heron_default", "heron-101": "layout_heron_101"}[profile])
     require(layout.model_spec.repo_id == models["layout"]["repo_id"], "layout model changed")
     layout.model_spec.revision = models["layout"]["source_ref"]
     layout.engine_options = TransformersObjectDetectionEngineOptions(torch_dtype="float32", compile_model=False)
@@ -230,6 +264,7 @@ def execute(models: dict, view: Path, compatibility: dict, start: float) -> None
         "rtree": version("rtree"), "scipy": version("scipy"),
         "fixture_sha256": hashlib.sha256(raw).hexdigest(),
         "model_revisions": {role: model["source_ref"] for role, model in models.items()},
+        "layout_profile": profile,
         "layout_config_compatibility": compatibility,
         "serialization_policy": "traverse_picture_children",
         "chunk_conservation": chunk_receipt,
