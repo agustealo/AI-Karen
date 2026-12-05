@@ -960,3 +960,46 @@ done
 timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" socket-privilege
 rules credential_replacement_final
 record credential_replacement_complete
+# IPv6 inactive lease rotation: current resolver answers A6. Do not
+# create application traffic until the original DNS-only deadline passes.
+api "$token" POST 200 '"status":"ok"' "$domain_allow"
+activity_lease ipv6-rotation-before-a absent "$a6"
+activity_lease ipv6-rotation-before-b absent "$b6"
+dns6_tcp "$v4:53" allowed.karen.test "$a6"
+activity_lease ipv6-rotation-seed-a present "$a6"
+docker rm -f "$dns_server" >/dev/null
+dns_server=""
+dns_server="$(docker run -d --name "$prefix-dual-dns-rotated" --network "container:${endpoints[5]}" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" dns-serve "$b6")"
+retry dns6_tcp "$v4:53" allowed.karen.test "$b6"
+activity_lease ipv6-rotation-seed-b present "$b6"
+record ipv6_dns_lease_rotated_answer
+# Same 60-second fixture TTL and 60-second slack as the IPv4 experiment.
+# No application traffic or client DNS queries during this observation.
+sleep 135
+activity_lease ipv6-rotation-expired-a absent "$a6"
+activity_lease ipv6-rotation-renewed-b present "$b6"
+probe deny "$a6"
+udp deny "$a6"
+probe allow "$b6"
+udp allow "$b6"
+probe deny "$v4"
+udp deny "$v4"
+record ipv6_dns_obsolete_address_expired
+record ipv6_dns_stable_address_renewed
+api "$token" DELETE 200 dropped-observed "$domain_targets"
+activity_lease ipv6-rotation-final-a absent "$a6"
+activity_lease ipv6-rotation-final-b absent "$b6"
+for target in "$a6" "$b6" "$v4"; do
+  probe deny "$target"
+  udp deny "$target"
+done
+dns6_tcp "$v4:53" allowed.karen.test deny
+record ipv6_dns_rotated_grants_revoked
+docker stop -t 15 "$egress" >/dev/null
+for target in "$a6" "$b6" "$v4"; do
+  retry probe allow "$target"
+  retry udp allow "$target"
+done
+retry dns6_tcp "$v4:15354" allowed.karen.test "$b6"
+record ipv6_dns_rotation_final_liveness
+record ipv6_dns_rotation_complete

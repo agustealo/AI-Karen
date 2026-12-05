@@ -143,3 +143,7 @@ Native activity run 47520349218 at 8bafccbf388da68183dc4e0e8c0165988d044fe6 pass
 ## KWS-01B.2C.6C.2 — disposable policy credential replacement
 
 Native run 47520772371 at 353361c49a3d028ba5369531cbba30051edd28ea passed both architectures, including two publisher unit tests, workload credential environment absence and clean diagnostic publication. Replace the stopped egress container with a new random token and default-deny policy; require retired credential GET/POST/DELETE rejection, new credential selective authorization, rejected retired mutation preserving enforcement, explicit withdrawal and workload credential absence. Pass both tokens to evidence publication via environment, never command arguments. This is stopped-service replacement, not hot rotation or a live lifecycle fence. Fresh native qualification pending; production HOLD.
+
+## KWS-01B.2C.5E.2 — inactive IPv6 address rotation
+
+Extend the qualified IPv4 rotation experiment to AAAA destinations using the existing dual-stack network and current replacement credential. Seed A6, rotate upstream to B6, authorize B6 through a fresh lookup, observe 135 seconds without client queries or application traffic, require A6 absent and B6 present in the kernel before reachability probes, verify cross-family denial, explicit withdrawal and final liveness. Native qualification pending; no production activation. KCON-520 unchecked.
