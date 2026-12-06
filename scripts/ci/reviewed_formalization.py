@@ -307,3 +307,50 @@ def reviewed_native_calibration_case(case_id: str) -> tuple[ComparisonCase, Comp
     if len(matches) != 1 or matches[0][1].formal_candidate is None:
         raise ValueError("native_formalization_reviewed_case_unverified")
     return matches[0]
+
+
+# CI-only transfer selection. The shared reviewed inventory remains authoritative.
+_NATIVE_TRANSFER_SOURCES = (
+    "rational_net_change", "negative_consequent", "distinct_entities",
+    "negative_state", "incomplete_net_change",
+)
+
+
+def _native_transfer_cases() -> dict[str, tuple[ComparisonCase, ComparisonGold]]:
+    from scripts.ci.premise_calibration_inventory import NATIVE_COMPACT_CALIBRATION_CASE_IDS
+
+    inventory = {case.case_id: case for case in FORMALIZATION_COMPARISON_CASES}
+    if len(inventory) != len(FORMALIZATION_COMPARISON_CASES):
+        raise ValueError("native_transfer_duplicate_source")
+    targeted = {
+        reviewed_native_calibration_case(case_id)[0].premise
+        for case_id in NATIVE_COMPACT_CALIBRATION_CASE_IDS
+    }
+    selected = {}
+    sources = set()
+    for source_id in _NATIVE_TRANSFER_SOURCES:
+        case = inventory[source_id]
+        if case.premise in targeted or case.premise in sources:
+            raise ValueError("native_transfer_source_overlap")
+        sources.add(case.premise)
+        if len({gold.candidate for gold in case.gold}) != len(case.gold):
+            raise ValueError("native_transfer_duplicate_candidate")
+        for index, gold in enumerate(case.gold):
+            if gold.formal_candidate is None and gold.expected_label != "insufficient_evidence":
+                raise ValueError("native_transfer_invalid_abstention_gold")
+            selected[f"transfer_{source_id}_{index}"] = (case, gold)
+    return selected
+
+
+def reviewed_native_transfer_case_ids() -> tuple[str, ...]:
+    return tuple(_native_transfer_cases())
+
+
+def reviewed_native_formalization_case(case_id: str) -> tuple[ComparisonCase, ComparisonGold]:
+    """Resolve explicit transfer identities without relaxing targeted admission."""
+    if case_id.startswith("transfer_"):
+        selected = _native_transfer_cases()
+        if case_id not in selected:
+            raise ValueError("native_transfer_case_unverified")
+        return selected[case_id]
+    return reviewed_native_calibration_case(case_id)

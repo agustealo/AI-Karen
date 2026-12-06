@@ -666,6 +666,44 @@ elif name != "curl":
         self.assertEqual(probe._native_compact_canonical_rejection_detail(wire),
                          "canonical_rejection_unattributed")
 
+    def test_native_transfer_selection_and_compact_scoring(self):
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from scripts.ci import reviewed_formalization as reviewed
+
+        ids = reviewed.reviewed_native_transfer_case_ids()
+        self.assertEqual(len(ids), 11)
+        self.assertEqual(len(set(ids)), 11)
+        abstentions = 0
+        for case_id in ids:
+            with self.subTest(case_id=case_id):
+                case, gold = reviewed.reviewed_native_formalization_case(case_id)
+                binding, _, _, expected = probe._native_compact_formalization_request(case_id)
+                self.assertEqual(binding.premises, (case.premise,))
+                self.assertEqual(binding.candidate, gold.candidate)
+                self.assertEqual(expected, gold.expected_label)
+                self.assertNotIn(case.premise, {
+                    example["input"]["premise"] for example in probe._COMPACT_FORMALIZATION_EXAMPLES
+                })
+                payload = {"statements": list(case.formal_premises), "candidate": gold.formal_candidate}
+                report = probe._inspect_native_compact_formalization(json.dumps(payload), binding, case_id)
+                if gold.formal_candidate is None:
+                    abstentions += 1
+                    self.assertIs(report["expected_abstention"], True)
+                    self.assertIs(report["abstention_matches"], True)
+                    self.assertIsNone(report["qualified_deduction_match"])
+                else:
+                    self.assertIs(report["expected_abstention"], False)
+                    self.assertIs(report["qualified_deduction_match"], True)
+                    abstained = probe._inspect_native_compact_formalization(
+                        '{"statements":[],"candidate":null}', binding, case_id,
+                    )
+                    self.assertIs(abstained["abstention_matches"], False)
+        self.assertEqual(abstentions, 2)
+        with self.assertRaises(ValueError):
+            reviewed.reviewed_native_formalization_case("transfer_unknown_0")
+        with self.assertRaises(ValueError):
+            reviewed.reviewed_native_calibration_case(ids[0])
+
     def test_reviewed_transfer_cohort_preflight_is_disjoint_from_targeted_sources(self):
         from scripts.ci import ollama_live_cancellation_probe as probe
         from scripts.ci import reviewed_formalization as reviewed

@@ -369,11 +369,11 @@ def _native_compact_calibration_request(case_id: str):
 
 
 def _native_formalization_calibration_request(case_id: str):
-    from scripts.ci.reviewed_formalization import reviewed_native_calibration_case
+    from scripts.ci.reviewed_formalization import reviewed_native_formalization_case
     from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
     from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
 
-    case, gold = reviewed_native_calibration_case(case_id)
+    case, gold = reviewed_native_formalization_case(case_id)
     binding = PremiseAssessmentInput(gold.candidate, (case.premise,))
     return binding, ResponsePromptBuilder.build_premise_formalization_messages(binding), binding.to_formalization_schema(), gold.expected_label
 
@@ -522,10 +522,10 @@ def _inspect_native_compact_formalization(raw: str, binding, case_id: str) -> di
 
 
 def _inspect_native_formalization(raw: str, binding, case_id: str) -> dict:
-    from scripts.ci.reviewed_formalization import reviewed_native_calibration_case, score_formalization_comparison
+    from scripts.ci.reviewed_formalization import reviewed_native_formalization_case, score_formalization_comparison
     from ai_karen_engine.services.response.response_validator import ResponseValidator
 
-    case, gold = reviewed_native_calibration_case(case_id)
+    case, gold = reviewed_native_formalization_case(case_id)
     if binding.premises != (case.premise,) or binding.candidate != gold.candidate:
         raise LiveInferenceProofError("native_formalization_fixture_unverified")
     inspection = ResponseValidator.inspect_premise_formalization(raw, binding)
@@ -538,6 +538,7 @@ def _inspect_native_formalization(raw: str, binding, case_id: str) -> dict:
         "deduction_matches": scored["deduction_matches"],
         "qualified_deduction_match": scored["qualified_deduction_match"],
         "abstention_matches": scored["abstention_matches"],
+        "expected_abstention": scored["expected_abstention"],
         "false_support": scored["false_support"],
         "false_refutation": scored["false_refutation"],
         "semantic_equivalence_proven": False,
