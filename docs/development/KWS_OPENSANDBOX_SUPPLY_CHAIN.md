@@ -163,3 +163,20 @@ Native runs 47524040855 at 1a35e874bcdf85ce044121cab83a5720c538264e and 47524794
 ## KWS-01B.2C.5F — dual-stack lifecycle fencing
 
 Reuse the independent inet output fence and generalize the existing bounded TCP watcher to literal IPv4/IPv6 families. Exercise unexpected process death under restrictive kernel policy, then fenced restart, positive controls for both otherwise allowed families, fenced graceful and abrupt stops, authenticated restrictive release, sampled TCP denial and explicit UDP denial, and independent endpoint liveness. This is a disposable lab lifecycle proof, not production orchestration or continuous zero-packet proof. Native IPv6 DNS transport and fresh lifecycle acceptance pending; production HOLD; KCON-520 unchecked.
+
+## KWS-01B.2C.7 — consolidated native acceptance and remaining supply-chain blockers
+
+Exact revision 27feecc16d57d00f7d530f44e125d5bb638e7912 passed native run 47550252488 (AMD64 job 145768058745; ARM64 job 145768058983), including native IPv6 DNS transport, mixed-family sampled unexpected death, graceful/abrupt restart, independent fence override, final liveness and clean credential evidence. Preceding transport run 47550087525 at 918684a2b8c66f6238b07723fedcc0da33ae834c also passed both architectures. SDK 47550252602, inventory 47550252402 and DEV_FAST 47550252406 passed. Main Quality 47550252432 failed admission because ci:merge-gate was absent; backend/frontend/deployment/classifier jobs skipped, not passed.
+
+Trivy 0.77.0 database updated 2026-12-05T13:13:38.714295362Z. Per-architecture scanner record counts (not unique CVEs):
+
+| Image | Critical | High | Medium | Low | Unknown | License records |
+|---|---:|---:|---:|---:|---:|---:|
+| Upstream server | 0 | 59 | 114 | 93 | 15 | 1238 |
+| Upstream execd | 0 | 13 | 32 | 10 | 3 | 24 |
+| Upstream egress | 8 | 166 | 281 | 286 | 28 | 1349 ARM64 / 1352 AMD64 |
+| Local reduced egress | 0 | 47 | 76 | 97 | 12 | 708 |
+
+Local candidate identities AMD64 sha256:cb2ff3c2896483975504eedfe16f5cec0b5f51375b96a29cf007d10e38b522e5 and ARM64 sha256:f3b79c00a14f5e411071b2a9a616d1d60af70bd95fd26a9e46f619fb1155e1aa. Both report 157 package records, 161 SBOM components, x/net v0.62.0, libzstd1 1.5.7+dfsg-1+deb13u1, no watched proxy packages or target advisories. Upstream server retains CVE-2026-124851; execd retains CVE-2026-78661 and CVE-2026-78669; upstream egress retains all three. Full applicability and license clearance not established. Raw artifacts not inspected during this consolidation; counts derived from executed job summaries. No production waiver or authorization.
+
+Main ac4eac8e91960ac51ab4e57bea20c63418835ec1: comparison from common base ed9510cb3817aaaaa9bd73db2a56e6d97ed8ccaf shows 30 main paths, 16 PR paths, no direct overlap. GitHub reports mergeable. Qualification infrastructure may seek ordinary Main Quality admission independently of production acceptance; exact-head checks remain mandatory. Production HOLD; KCON-520 unchecked.
