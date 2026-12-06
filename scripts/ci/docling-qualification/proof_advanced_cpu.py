@@ -28,7 +28,7 @@ from docling.datamodel.pipeline_options import (
 from docling.document_converter import DocumentConverter, PdfFormatOption
 
 from proof_native_pdf import pdf, require, stream
-from layout_profiles import select_models
+from layout_profiles import LAYOUT_PROFILES, select_models
 from heron_label_compatibility import derive_assets, SOURCE_LABELS
 from proof_chunk_conservation import prove_chunks
 from proof_multipage import prove_multipage
@@ -149,7 +149,7 @@ def record_conversion(result, native_text: str, elapsed: float) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--layout", choices=("heron", "heron-101"), default="heron")
+    parser.add_argument("--layout", choices=tuple(LAYOUT_PROFILES), default="heron")
     args = parser.parse_args()
     start = time.monotonic()
     models = verify_assets(args.layout)
@@ -166,7 +166,7 @@ def main() -> None:
             validate_vocabulary(json.loads((view / folder / "config.json").read_text()))
             execute(models, view, compatibility, start, args.layout)
     else:
-        # Heron 101 already has canonical labels; use verified source bytes directly.
+        # Alternative candidates have canonical labels; use verified source bytes directly.
         config_path = ASSETS / folder / "config.json"
         raw = config_path.read_bytes()
         config = json.loads(raw)
@@ -190,10 +190,32 @@ def validate_vocabulary(config: dict) -> None:
             "unsupported Docling layout vocabulary")
 
 
+def require_table_structure(doc) -> dict:
+    require(len(doc.tables) == 1, "expected exactly one reconstructed table")
+    table = doc.tables[0]
+    require(table.data.num_rows == 3 and table.data.num_cols == 2, "table dimensions mismatch")
+    cells = {}
+    for cell in table.data.table_cells:
+        key = (cell.start_row_offset_idx, cell.start_col_offset_idx)
+        require(key not in cells, "duplicate table coordinate")
+        require(cell.end_row_offset_idx == key[0] + 1 and cell.end_col_offset_idx == key[1] + 1,
+                "unexpected cell span")
+        cells[key] = cell.text.strip()
+    expected = {(0, 0): "Component", (0, 1): "Quantity", (1, 0): "Copper",
+                (1, 1): "17", (2, 0): "Steel", (2, 1): "29"}
+    require(cells == expected, "table cell associations mismatch")
+    require(len(table.prov) == 1 and table.prov[0].page_no == 1, "table provenance missing")
+    box = table.prov[0].bbox
+    require(all(math.isfinite(x) for x in (box.l, box.t, box.r, box.b)), "invalid table coordinates")
+    require(0 <= min(box.l, box.r) < max(box.l, box.r) <= 612, "table x bounds")
+    require(0 <= min(box.t, box.b) < max(box.t, box.b) <= 792, "table y bounds")
+    return cells
+
+
 def execute(models: dict, view: Path, compatibility: dict, start: float,
             profile: str = "heron") -> None:
     layout = LayoutObjectDetectionOptions.from_preset(
-        {"heron": "layout_heron_default", "heron-101": "layout_heron_101"}[profile])
+        LAYOUT_PROFILES[profile][1])
     require(layout.model_spec.repo_id == models["layout"]["repo_id"], "layout model changed")
     layout.model_spec.revision = models["layout"]["source_ref"]
     layout.engine_options = TransformersObjectDetectionEngineOptions(torch_dtype="float32", compile_model=False)
@@ -234,33 +256,28 @@ def execute(models: dict, view: Path, compatibility: dict, start: float,
         require(all(text.count(value) == 1 for value in expected_text), "missing or duplicate document text")
         require([text.index(value) for value in expected_text] == sorted(text.index(value) for value in expected_text),
                 "document reading order mismatch")
-        require(len(doc.tables) == 1, "expected exactly one reconstructed table")
-        table = doc.tables[0]
-        require(table.data.num_rows == 3 and table.data.num_cols == 2, "table dimensions mismatch")
-        cells = {}
-        for cell in table.data.table_cells:
-            key = (cell.start_row_offset_idx, cell.start_col_offset_idx)
-            require(key not in cells, "duplicate table coordinate")
-            require(cell.end_row_offset_idx == key[0] + 1 and cell.end_col_offset_idx == key[1] + 1,
-                    "unexpected cell span")
-            cells[key] = cell.text.strip()
-        expected = {(0, 0): "Component", (0, 1): "Quantity", (1, 0): "Copper",
-                    (1, 1): "17", (2, 0): "Steel", (2, 1): "29"}
-        require(cells == expected, "table cell associations mismatch")
-        require(len(table.prov) == 1 and table.prov[0].page_no == 1, "table provenance missing")
-        box = table.prov[0].bbox
-        require(all(math.isfinite(x) for x in (box.l, box.t, box.r, box.b)), "invalid table coordinates")
-        require(0 <= min(box.l, box.r) < max(box.l, box.r) <= 612, "table x bounds")
-        require(0 <= min(box.t, box.b) < max(box.t, box.b) <= 792, "table y bounds")
+        # Source integrity is a prerequisite for any further measurement.
         require(path.read_bytes() == raw, "source mutated")
-        chunk_receipt = prove_chunks(doc, record=diagnostic)
-        require(path.read_bytes() == raw, "source mutated during chunking")
+        structural_error = None
+        chunk_receipt = None
+        try:
+            require_table_structure(doc)
+        except RuntimeError as error:
+            structural_error = str(error)
+            diagnostic("mandatory_structure_rejected", layout_profile=profile,
+                       reason=structural_error, observed_tables=len(doc.tables))
+        require(path.read_bytes() == raw, "source mutated during structure validation")
+        if structural_error is None:
+            chunk_receipt = prove_chunks(doc, record=diagnostic)
+            require(path.read_bytes() == raw, "source mutated during chunking")
     multipage_receipt = prove_multipage(diagnostic)
     semantic_receipt = measure_layout(converter, diagnostic)
     print(json.dumps({
         "multipage_conservation": multipage_receipt,
         "semantic_layout_measurement": semantic_receipt,
-        "scope": "trusted_advanced_digital_pdf_cpu_only", "status": "passed",
+        "scope": "trusted_advanced_digital_pdf_cpu_only",
+        "status": "failed" if structural_error else "passed",
+        "mandatory_structure_failure": structural_error,
         "docling_slim": version("docling-slim"), "torch": version("torch"),
         "torchvision": version("torchvision"), "docling_ibm_models": version("docling-ibm-models"),
         "opencv_headless": version("opencv-python-headless"), "numpy": version("numpy"),
@@ -273,10 +290,12 @@ def execute(models: dict, view: Path, compatibility: dict, start: float,
         "chunk_conservation": chunk_receipt,
         "layout_classification_qualified": False,
         "default_markdown_text_counts": {value: doc.export_to_markdown().count(value) for value in EXPECTED_TEXT},
-        "pages": 1, "tables": 1, "table_cells": len(cells),
+        "pages": 1, "tables": len(doc.tables),
+        "table_cells": sum(len(table.data.table_cells) for table in doc.tables),
         "elapsed_seconds": round(time.monotonic() - start, 3),
         "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-    }, sort_keys=True))
+    }, sort_keys=True), flush=True)
+    require(structural_error is None, structural_error or "mandatory structure rejected")
 
 
 if __name__ == "__main__":
