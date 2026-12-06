@@ -22,7 +22,7 @@ on:
       native_diagnostic_mode:
         description: Select isolated native diagnostic comparison
         type: choice
-        options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact]
+        options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact, semantic-transfer-compact]
         default: combined
   pull_request:
     branches:

@@ -350,7 +350,8 @@ exit "$SMOKE_STATUS"
         self.assertLess(selector.index("ci:native-scheduling-isolation"),
                         selector.index("ci:native-compact-formalization"))
         script = (ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh").read_text()
-        self.assertIn('for slots in 1 2 2 1; do', script)
+        self.assertIn('local -a trial_slots=(1 2 2 1)', script)
+        self.assertIn('for slots in "${trial_slots[@]}"; do', script)
         self.assertIn('--timeout-seconds 30', script)
 
     def test_structured_cost_reuses_isolated_orchestration(self):
@@ -362,7 +363,7 @@ exit "$SMOKE_STATUS"
         self.assertIn('report["structured_cost_mode"] == sys.argv[4]', source)
         self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"',
                       WORKFLOW.read_text())
-        self.assertIn("options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact]", WORKFLOW.read_text())
+        self.assertIn("options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact, semantic-transfer-compact]", WORKFLOW.read_text())
         self.assertIn("|| 'envelope-cost'", WORKFLOW.read_text())
         self.assertIn('cost_arm=compact', source)
         self.assertIn('run_phase scheduling', source)
