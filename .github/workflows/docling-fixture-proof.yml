@@ -194,6 +194,8 @@ jobs:
             evidence: docling-advanced-cpu-fixture-evidence
           - profile: heron-101
             evidence: docling-alternative-cpu-fixture-evidence
+          - profile: egret-medium
+            evidence: docling-egret-medium-cpu-fixture-evidence
     runs-on: ubuntu-latest
     env:
       LAYOUT_PROFILE: ${{ matrix.profile }}
