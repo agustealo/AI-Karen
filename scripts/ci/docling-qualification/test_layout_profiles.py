@@ -5,10 +5,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from itertools import permutations
 from unittest.mock import patch
 
 import proof_advanced_cpu as proof
-from layout_profiles import select_models
+from layout_profiles import LAYOUT_PROFILES, select_models
 from heron_label_compatibility import SOURCE_LABELS
 
 
@@ -17,10 +18,11 @@ class LayoutProfileTest(unittest.TestCase):
         self.manifest = json.loads(proof.MANIFEST.read_text())
 
     def test_profile_identity_and_shared_table(self):
-        baseline, table = select_models(self.manifest, "heron")
-        alternative, other_table = select_models(self.manifest, "heron-101")
-        self.assertNotEqual(baseline["repo_id"], alternative["repo_id"])
-        self.assertEqual(table, other_table)
+        profiles = [select_models(self.manifest, profile) for profile in LAYOUT_PROFILES]
+        self.assertEqual(len({layout["repo_id"] for layout, _ in profiles}), len(LAYOUT_PROFILES))
+        for profile, (layout, table) in zip(LAYOUT_PROFILES, profiles):
+            self.assertEqual(layout["repo_id"], LAYOUT_PROFILES[profile][0])
+            self.assertEqual(table, profiles[0][1])
 
     def test_unknown_profile(self):
         with self.assertRaisesRegex(RuntimeError, "unknown layout profile"):
@@ -40,12 +42,12 @@ class LayoutProfileTest(unittest.TestCase):
 
     def test_asset_admission(self):
         # Tiny synthetic bytes exercise the real verifier without loading weights.
-        for model in [*self.manifest["models"], self.manifest["layout_alternatives"]["heron-101"]]:
+        for model in [*self.manifest["models"], *self.manifest["layout_alternatives"].values()]:
             model["file_sha256"] = {
                 name: hashlib.sha256((model["repo_id"] + "/" + name).encode()).hexdigest()
                 for name in model["file_sha256"]
             }
-        for profile, other in (("heron", "heron-101"), ("heron-101", "heron")):
+        for profile, other in permutations(LAYOUT_PROFILES, 2):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 assets = root / "assets"
@@ -96,15 +98,14 @@ class LayoutProfileTest(unittest.TestCase):
             select_models(manifest, "heron")
 
     def test_bidirectional_repository_substitution(self):
-        baseline = self.manifest["models"][0]
-        alternative = self.manifest["layout_alternatives"]["heron-101"]
-        for profile in ("heron", "heron-101"):
+        for profile, other in permutations(LAYOUT_PROFILES, 2):
+            replacement = copy.deepcopy(select_models(self.manifest, other)[0])
             manifest = copy.deepcopy(self.manifest)
             if profile == "heron":
-                manifest["models"][0] = copy.deepcopy(alternative)
+                manifest["models"][0] = replacement
             else:
-                manifest["layout_alternatives"][profile] = copy.deepcopy(baseline)
-            with self.subTest(profile=profile), self.assertRaisesRegex(RuntimeError, "layout profile mismatch"):
+                manifest["layout_alternatives"][profile] = replacement
+            with self.subTest(profile=profile, other=other), self.assertRaisesRegex(RuntimeError, "layout profile mismatch"):
                 select_models(manifest, profile)
 
     def test_symlinked_root_directory_and_dangling_entry(self):
