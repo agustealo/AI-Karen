@@ -1,14 +1,19 @@
 """Synthetic negative controls; actual model inference is qualified separately."""
 import copy
+import io
+import time
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from itertools import permutations
+from unittest.mock import patch, Mock
 
 import proof_advanced_cpu as proof
-from layout_profiles import select_models
+from layout_profiles import LAYOUT_PROFILES, select_models
 from heron_label_compatibility import SOURCE_LABELS
 
 
@@ -17,10 +22,11 @@ class LayoutProfileTest(unittest.TestCase):
         self.manifest = json.loads(proof.MANIFEST.read_text())
 
     def test_profile_identity_and_shared_table(self):
-        baseline, table = select_models(self.manifest, "heron")
-        alternative, other_table = select_models(self.manifest, "heron-101")
-        self.assertNotEqual(baseline["repo_id"], alternative["repo_id"])
-        self.assertEqual(table, other_table)
+        profiles = [select_models(self.manifest, profile) for profile in LAYOUT_PROFILES]
+        self.assertEqual(len({layout["repo_id"] for layout, _ in profiles}), len(LAYOUT_PROFILES))
+        for profile, (layout, table) in zip(LAYOUT_PROFILES, profiles):
+            self.assertEqual(layout["repo_id"], LAYOUT_PROFILES[profile][0])
+            self.assertEqual(table, profiles[0][1])
 
     def test_unknown_profile(self):
         with self.assertRaisesRegex(RuntimeError, "unknown layout profile"):
@@ -40,12 +46,12 @@ class LayoutProfileTest(unittest.TestCase):
 
     def test_asset_admission(self):
         # Tiny synthetic bytes exercise the real verifier without loading weights.
-        for model in [*self.manifest["models"], self.manifest["layout_alternatives"]["heron-101"]]:
+        for model in [*self.manifest["models"], *self.manifest["layout_alternatives"].values()]:
             model["file_sha256"] = {
                 name: hashlib.sha256((model["repo_id"] + "/" + name).encode()).hexdigest()
                 for name in model["file_sha256"]
             }
-        for profile, other in (("heron", "heron-101"), ("heron-101", "heron")):
+        for profile, other in permutations(LAYOUT_PROFILES, 2):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 assets = root / "assets"
@@ -96,15 +102,14 @@ class LayoutProfileTest(unittest.TestCase):
             select_models(manifest, "heron")
 
     def test_bidirectional_repository_substitution(self):
-        baseline = self.manifest["models"][0]
-        alternative = self.manifest["layout_alternatives"]["heron-101"]
-        for profile in ("heron", "heron-101"):
+        for profile, other in permutations(LAYOUT_PROFILES, 2):
+            replacement = copy.deepcopy(select_models(self.manifest, other)[0])
             manifest = copy.deepcopy(self.manifest)
             if profile == "heron":
-                manifest["models"][0] = copy.deepcopy(alternative)
+                manifest["models"][0] = replacement
             else:
-                manifest["layout_alternatives"][profile] = copy.deepcopy(baseline)
-            with self.subTest(profile=profile), self.assertRaisesRegex(RuntimeError, "layout profile mismatch"):
+                manifest["layout_alternatives"][profile] = replacement
+            with self.subTest(profile=profile, other=other), self.assertRaisesRegex(RuntimeError, "layout profile mismatch"):
                 select_models(manifest, profile)
 
     def test_symlinked_root_directory_and_dangling_entry(self):
@@ -142,6 +147,61 @@ class LayoutProfileTest(unittest.TestCase):
         altered["label2id"]["title"] = 0
         with self.assertRaisesRegex(RuntimeError, "unexpected inverse layout class vocabulary"):
             proof.validate_vocabulary(altered)
+
+
+class StructuralOutcomeTest(unittest.TestCase):
+    """Mock conversion only; exercise the real orchestration and terminal gate."""
+
+    def run_rejected(self, mutate=False):
+        manifest = json.loads(proof.MANIFEST.read_text())
+        models = {model["role"]: model for model in select_models(manifest, "heron-101")}
+        doc = SimpleNamespace(pages={1: object()}, tables=[],
+                              export_to_markdown=lambda: "")
+        result = SimpleNamespace(status=proof.ConversionStatus.SUCCESS, document=doc)
+        converter = Mock()
+        converter.convert.return_value = result
+        text = " ".join(proof.EXPECTED_TEXT)
+        source = text + " Copper 17 Steel 29"
+        output = io.StringIO()
+
+        def convert(path, **kwargs):
+            if mutate:
+                path.write_bytes(b"mutated")
+            return result
+
+        converter.convert.side_effect = convert
+        with patch.object(proof, "DocumentConverter", return_value=converter), \
+             patch.object(proof, "source_text", return_value=source), \
+             patch.object(proof, "record_conversion", return_value=text), \
+             patch.object(proof, "prove_chunks") as chunks, \
+             patch.object(proof, "prove_multipage", return_value={"status": "passed"}) as multipage, \
+             patch.object(proof, "measure_layout", return_value={"status": "measured"}) as semantic, \
+             patch.object(proof, "diagnostic"), redirect_stdout(output):
+            reason = "source mutated" if mutate else "expected exactly one reconstructed table"
+            with self.assertRaisesRegex(RuntimeError, reason):
+                proof.execute(models, Path("/assets"), {}, time.monotonic(), "heron-101")
+            chunks.assert_not_called()
+            if mutate:
+                multipage.assert_not_called()
+                semantic.assert_not_called()
+                self.assertEqual(output.getvalue(), "")
+            else:
+                multipage.assert_called_once()
+                semantic.assert_called_once()
+                receipt = json.loads(output.getvalue())
+                self.assertEqual(receipt["status"], "failed")
+                self.assertEqual(receipt["mandatory_structure_failure"], reason)
+                self.assertEqual(receipt["semantic_layout_measurement"]["status"], "measured")
+                self.assertIsNone(receipt["chunk_conservation"])
+                self.assertEqual(receipt["tables"], 0)
+                self.assertEqual(receipt["table_cells"], 0)
+                self.assertEqual(receipt["layout_profile"], "heron-101")
+
+    def test_rejected_structure_retains_measurement_and_raises(self):
+        self.run_rejected()
+
+    def test_mutated_source_is_fatal_before_measurement(self):
+        self.run_rejected(mutate=True)
 
 
 if __name__ == "__main__":
