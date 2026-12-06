@@ -1255,3 +1255,27 @@ run_mandatory_pair_with_optional_diagnostic
                                         capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0 if allowed else 1, result.stderr)
                 self.assertEqual(result.stdout.strip(), "allowed" if allowed else "")
+
+    def test_native_transfer_cohort_shell_preserves_order_and_count(self):
+        source = (ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh").read_text()
+        # Execute the actual parser and count guard, without a daemon.
+        parser = source.split("  local cohort\n", 1)[1].split(
+            '  python - "$out/transfer-coverage.json"', 1
+        )[0]
+        script = 'set -eu\nout="$1"\n' + parser + '\nprintf "%s\\n" "${semantic_cases[@]}"\n'
+        from scripts.ci.reviewed_formalization import reviewed_native_transfer_case_ids
+
+        ids = list(reviewed_native_transfer_case_ids())
+        self.assertEqual(len(ids), 11)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "experiment.json"
+            for cohort in (ids, ids[:-1]):
+                with self.subTest(count=len(cohort)):
+                    path.write_text(json.dumps({"semantic_case_order": cohort}))
+                    result = subprocess.run(
+                        ["bash", "-c", script, "bash", directory],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, 0 if len(cohort) == 11 else 1,
+                                     result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), ids if len(cohort) == 11 else [])

@@ -295,7 +295,7 @@ PY
 local -a trial_slots=(1 2 2 1)
 if [[ "$mode" == semantic-transfer-compact ]]; then
   local cohort
-  cohort="$(python -c 'import json,sys; print("\\n".join(json.load(open(sys.argv[1]))["semantic_case_order"]))' "$out/experiment.json")"
+  cohort="$(python -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["semantic_case_order"]))' "$out/experiment.json")"
   mapfile -t semantic_cases <<< "$cohort"
   [[ "${#semantic_cases[@]}" -eq 11 ]]
   python - "$out/transfer-coverage.json" <<'PY'
