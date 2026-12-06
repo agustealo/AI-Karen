@@ -190,7 +190,7 @@ def validate_vocabulary(config: dict) -> None:
             "unsupported Docling layout vocabulary")
 
 
-def require_table_structure(doc, path: Path, raw: bytes) -> dict:
+def require_table_structure(doc) -> dict:
     require(len(doc.tables) == 1, "expected exactly one reconstructed table")
     table = doc.tables[0]
     require(table.data.num_rows == 3 and table.data.num_cols == 2, "table dimensions mismatch")
@@ -209,7 +209,6 @@ def require_table_structure(doc, path: Path, raw: bytes) -> dict:
     require(all(math.isfinite(x) for x in (box.l, box.t, box.r, box.b)), "invalid table coordinates")
     require(0 <= min(box.l, box.r) < max(box.l, box.r) <= 612, "table x bounds")
     require(0 <= min(box.t, box.b) < max(box.t, box.b) <= 792, "table y bounds")
-    require(path.read_bytes() == raw, "source mutated")
     return cells
 
 
@@ -261,13 +260,13 @@ def execute(models: dict, view: Path, compatibility: dict, start: float,
         require(path.read_bytes() == raw, "source mutated")
         structural_error = None
         chunk_receipt = None
-        cells = {}
         try:
-            cells = require_table_structure(doc, path, raw)
+            require_table_structure(doc)
         except RuntimeError as error:
             structural_error = str(error)
             diagnostic("mandatory_structure_rejected", layout_profile=profile,
                        reason=structural_error, observed_tables=len(doc.tables))
+        require(path.read_bytes() == raw, "source mutated during structure validation")
         if structural_error is None:
             chunk_receipt = prove_chunks(doc, record=diagnostic)
             require(path.read_bytes() == raw, "source mutated during chunking")
