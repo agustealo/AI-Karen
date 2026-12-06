@@ -28,7 +28,7 @@ from docling.datamodel.pipeline_options import (
 from docling.document_converter import DocumentConverter, PdfFormatOption
 
 from proof_native_pdf import pdf, require, stream
-from layout_profiles import select_models
+from layout_profiles import LAYOUT_PROFILES, select_models
 from heron_label_compatibility import derive_assets, SOURCE_LABELS
 from proof_chunk_conservation import prove_chunks
 from proof_multipage import prove_multipage
@@ -149,7 +149,7 @@ def record_conversion(result, native_text: str, elapsed: float) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--layout", choices=("heron", "heron-101"), default="heron")
+    parser.add_argument("--layout", choices=tuple(LAYOUT_PROFILES), default="heron")
     args = parser.parse_args()
     start = time.monotonic()
     models = verify_assets(args.layout)
@@ -166,7 +166,7 @@ def main() -> None:
             validate_vocabulary(json.loads((view / folder / "config.json").read_text()))
             execute(models, view, compatibility, start, args.layout)
     else:
-        # Heron 101 already has canonical labels; use verified source bytes directly.
+        # Alternative candidates have canonical labels; use verified source bytes directly.
         config_path = ASSETS / folder / "config.json"
         raw = config_path.read_bytes()
         config = json.loads(raw)
@@ -193,7 +193,7 @@ def validate_vocabulary(config: dict) -> None:
 def execute(models: dict, view: Path, compatibility: dict, start: float,
             profile: str = "heron") -> None:
     layout = LayoutObjectDetectionOptions.from_preset(
-        {"heron": "layout_heron_default", "heron-101": "layout_heron_101"}[profile])
+        LAYOUT_PROFILES[profile][1])
     require(layout.model_spec.repo_id == models["layout"]["repo_id"], "layout model changed")
     layout.model_spec.revision = models["layout"]["source_ref"]
     layout.engine_options = TransformersObjectDetectionEngineOptions(torch_dtype="float32", compile_model=False)
