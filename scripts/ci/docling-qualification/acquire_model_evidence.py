@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 from huggingface_hub import HfApi, hf_hub_download
-from layout_profiles import select_models, require
+from layout_profiles import LAYOUT_PROFILES, select_models, require
 
 ROOT = Path(__file__).resolve().parent
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
@@ -35,7 +35,7 @@ def digest_file(path: Path) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--materialize", type=Path, help="new qualification-only asset directory")
-    parser.add_argument("--layout", choices=("heron", "heron-101"), default="heron")
+    parser.add_argument("--layout", choices=tuple(LAYOUT_PROFILES), default="heron")
     args = parser.parse_args()
     output = args.materialize
     if output is not None:
