@@ -1,12 +1,16 @@
 """Synthetic negative controls; actual model inference is qualified separately."""
 import copy
+import io
+import time
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from itertools import permutations
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import proof_advanced_cpu as proof
 from layout_profiles import LAYOUT_PROFILES, select_models
@@ -143,6 +147,61 @@ class LayoutProfileTest(unittest.TestCase):
         altered["label2id"]["title"] = 0
         with self.assertRaisesRegex(RuntimeError, "unexpected inverse layout class vocabulary"):
             proof.validate_vocabulary(altered)
+
+
+class StructuralOutcomeTest(unittest.TestCase):
+    """Mock conversion only; exercise the real orchestration and terminal gate."""
+
+    def run_rejected(self, mutate=False):
+        manifest = json.loads(proof.MANIFEST.read_text())
+        models = {model["role"]: model for model in select_models(manifest, "egret-medium")}
+        doc = SimpleNamespace(pages={1: object()}, tables=[],
+                              export_to_markdown=lambda: "")
+        result = SimpleNamespace(status=proof.ConversionStatus.SUCCESS, document=doc)
+        converter = Mock()
+        converter.convert.return_value = result
+        text = " ".join(proof.EXPECTED_TEXT)
+        source = text + " Copper 17 Steel 29"
+        output = io.StringIO()
+
+        def convert(path, **kwargs):
+            if mutate:
+                path.write_bytes(b"mutated")
+            return result
+
+        converter.convert.side_effect = convert
+        with patch.object(proof, "DocumentConverter", return_value=converter), \
+             patch.object(proof, "source_text", return_value=source), \
+             patch.object(proof, "record_conversion", return_value=text), \
+             patch.object(proof, "prove_chunks") as chunks, \
+             patch.object(proof, "prove_multipage", return_value={"status": "passed"}) as multipage, \
+             patch.object(proof, "measure_layout", return_value={"status": "measured"}) as semantic, \
+             patch.object(proof, "diagnostic"), redirect_stdout(output):
+            reason = "source mutated" if mutate else "expected exactly one reconstructed table"
+            with self.assertRaisesRegex(RuntimeError, reason):
+                proof.execute(models, Path("/assets"), {}, time.monotonic(), "egret-medium")
+            chunks.assert_not_called()
+            if mutate:
+                multipage.assert_not_called()
+                semantic.assert_not_called()
+                self.assertEqual(output.getvalue(), "")
+            else:
+                multipage.assert_called_once()
+                semantic.assert_called_once()
+                receipt = json.loads(output.getvalue())
+                self.assertEqual(receipt["status"], "failed")
+                self.assertEqual(receipt["mandatory_structure_failure"], reason)
+                self.assertEqual(receipt["semantic_layout_measurement"]["status"], "measured")
+                self.assertIsNone(receipt["chunk_conservation"])
+                self.assertEqual(receipt["tables"], 0)
+                self.assertEqual(receipt["table_cells"], 0)
+                self.assertEqual(receipt["layout_profile"], "egret-medium")
+
+    def test_rejected_structure_retains_measurement_and_raises(self):
+        self.run_rejected()
+
+    def test_mutated_source_is_fatal_before_measurement(self):
+        self.run_rejected(mutate=True)
 
 
 if __name__ == "__main__":
