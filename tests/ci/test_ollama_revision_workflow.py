@@ -316,6 +316,20 @@ exit "$SMOKE_STATUS"
                 with self.assertRaises(ValueError):
                     observe(123, root / "cgroup", root / "proc")
 
+    def test_explicit_transfer_selection_preserves_diagnostic_authority(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        selector = next(line for line in workflow.splitlines()
+                        if "NATIVE_DIAGNOSTIC_MODE:" in line)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-compact') && 'semantic-transfer-compact'", selector)
+        self.assertLess(selector.index("inputs.native_diagnostic_mode"),
+                        selector.index("ci:native-transfer-compact"))
+        self.assertLess(selector.index("ci:native-transfer-compact"),
+                        selector.index("ci:native-compact-semantic-isolation"))
+        native = workflow.split("  native-scheduling-comparison:", 1)[1]
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", native)
+        self.assertIn("github.event.action == 'synchronize'", native)
+        self.assertIn("ci:native-scheduling-comparison", native)
+
     def test_explicit_compact_semantic_isolation_precedes_envelope_mode(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         selector = next(line for line in workflow.splitlines()
