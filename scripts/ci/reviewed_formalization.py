@@ -354,3 +354,85 @@ def reviewed_native_formalization_case(case_id: str) -> tuple[ComparisonCase, Co
             raise ValueError("native_transfer_case_unverified")
         return selected[case_id]
     return reviewed_native_calibration_case(case_id)
+
+
+def summarize_native_transfer_evidence(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Reduce harness-verified diagnostic rows, not raw provider assertions.
+
+    Missing and duplicate observations never receive credit. The denominator
+    comes from the reviewed cohort, not the number of successful responses.
+    """
+    selected = _native_transfer_cases()
+    indexed: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        case_id = row["case_id"]
+        if case_id not in selected or case_id in indexed:
+            raise ValueError("native_transfer_evidence_identity_invalid")
+        indexed[case_id] = row
+    outcomes = {}
+    for case_id, (_, gold) in selected.items():
+        row = indexed.get(case_id)
+        expected_abstention = gold.formal_candidate is None
+        outcome = {
+            "status": "missing",
+            "expected_abstention": expected_abstention,
+            "valid_response": False,
+            "faithful_representation": False,
+            "correct_deduction": False,
+            "correct_abstention": False,
+            "unexpected_abstention": False,
+            "qualified": False,
+            "false_support": False,
+            "false_refutation": False,
+            "within_deadline": False,
+        }
+        if row is not None:
+            observation = row["observation"]
+            status = observation["status"]
+            outcome["status"] = status
+            if status == "observed":
+                formalization_status = observation["formalization_status"]
+                outcome["status"] = formalization_status
+                timely = (
+                    type(observation.get("wall_ms")) in (int, float)
+                    and 0 <= observation["wall_ms"] <= 30000
+                    and observation.get("finish_reason") == "stop"
+                )
+                outcome["within_deadline"] = timely
+                valid = timely and observation.get("diagnostic_projection_valid") is True
+                outcome["valid_response"] = valid
+                proposed = valid and formalization_status == "proposed"
+                abstained = valid and formalization_status == "abstained"
+                outcome["faithful_representation"] = (
+                    proposed and observation.get("reviewed_interpretation_match") is True
+                )
+                outcome["correct_deduction"] = (
+                    proposed and observation.get("deduction_matches") is True
+                )
+                outcome["correct_abstention"] = (
+                    abstained and expected_abstention and observation.get("abstention_matches") is True
+                )
+                outcome["unexpected_abstention"] = abstained and not expected_abstention
+                outcome["qualified"] = outcome["correct_abstention"] or (
+                    not expected_abstention and outcome["faithful_representation"]
+                    and outcome["correct_deduction"]
+                    and observation.get("qualified_deduction_match") is True
+                )
+                outcome["false_support"] = proposed and observation.get("false_support") is True
+                outcome["false_refutation"] = proposed and observation.get("false_refutation") is True
+        outcomes[case_id] = outcome
+    fields = (
+        "valid_response", "faithful_representation", "correct_deduction",
+        "expected_abstention", "correct_abstention", "unexpected_abstention",
+        "qualified", "false_support", "false_refutation", "within_deadline",
+    )
+    return {
+        "scope": "native_transfer_diagnostic_not_production_acceptance",
+        "reviewed_inventory_sha256": formalization_comparison_inventory_sha256(),
+        "planned": len(selected),
+        "recorded": len(indexed),
+        "coverage_complete": len(indexed) == len(selected),
+        "counts": {field: sum(row[field] for row in outcomes.values()) for field in fields},
+        "outcomes": outcomes,
+        "production_qualification": False,
+    }

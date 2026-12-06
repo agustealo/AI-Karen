@@ -298,6 +298,13 @@ if [[ "$mode" == semantic-transfer-compact ]]; then
   cohort="$(python -c 'import json,sys; print("\\n".join(json.load(open(sys.argv[1]))["semantic_case_order"]))' "$out/experiment.json")"
   mapfile -t semantic_cases <<< "$cohort"
   [[ "${#semantic_cases[@]}" -eq 11 ]]
+  python - "$out/transfer-coverage.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+from scripts.ci.reviewed_formalization import summarize_native_transfer_evidence
+Path(sys.argv[1]).write_text(json.dumps(summarize_native_transfer_evidence([]), sort_keys=True) + "\n")
+PY
   trial_slots=()
   for semantic_case in "${semantic_cases[@]}"; do trial_slots+=(2); done
 fi
@@ -486,7 +493,40 @@ PY
   # A failed removal aborts; never overlap or reuse an uncertain daemon.
   docker rm -f "$trial_id" >/dev/null
   trial_id=""
+  if [[ "$mode" == semantic-transfer-compact ]]; then
+    python - "$out" "$arm" <<'PY'
+import json
+from pathlib import Path
+import sys
+from scripts.ci.reviewed_formalization import summarize_native_transfer_evidence
+
+out, arm = map(Path, sys.argv[1:])
+report = json.loads((arm / "latency.json").read_text())
+# This marker is written only after per-arm validation, manifest recheck
+# and successful retirement of the disposable daemon.
+marker = arm / "verified-transfer.json"
+with marker.open("x") as stream:
+    json.dump({"case_id": report["semantic_case_id"],
+               "observation": report["structured_resident"]}, stream, sort_keys=True)
+rows = [json.loads(path.read_text()) for path in sorted(out.glob("trial-*/verified-transfer.json"))]
+summary = summarize_native_transfer_evidence(rows)
+temporary = out / "transfer-coverage.tmp"
+temporary.write_text(json.dumps(summary, sort_keys=True) + "\n")
+temporary.replace(out / "transfer-coverage.json")
+PY
+  fi
 done
+if [[ "$mode" == semantic-transfer-compact ]]; then
+  python - "$out/transfer-coverage.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+summary = json.loads(Path(sys.argv[1]).read_text())
+assert summary["coverage_complete"] is True
+assert summary["recorded"] == summary["planned"] == 11
+assert summary["production_qualification"] is False
+PY
+fi
 }
 
 if [[ "$mode" == combined ]]; then

@@ -269,7 +269,8 @@ exit "$SMOKE_STATUS"
         script = ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh"
         subprocess.run(["bash", "-n", str(script)], check=True, timeout=5)
         source = script.read_text(encoding="utf-8")
-        self.assertIn("for slots in 1 2 2 1; do", source)
+        self.assertIn("local -a trial_slots=(1 2 2 1)", source)
+        self.assertIn('for slots in "${trial_slots[@]}"; do', source)
         self.assertIn("--timeout-seconds 30", source)
         self.assertIn("docker rm -f \"$trial_id\"", source)
         self.assertIn('report["revision_consistent"] is True', source)
@@ -666,6 +667,51 @@ elif name != "curl":
         # missing rejection cause or turn diagnostic attribution into credit.
         self.assertEqual(probe._native_compact_canonical_rejection_detail(wire),
                          "canonical_rejection_unattributed")
+
+    def test_native_transfer_evidence_retains_full_denominator(self):
+        from scripts.ci import reviewed_formalization as reviewed
+
+        ids = reviewed.reviewed_native_transfer_case_ids()
+        summarize = reviewed.summarize_native_transfer_evidence
+        empty = summarize([])
+        self.assertEqual(empty["planned"], 11)
+        self.assertEqual(empty["recorded"], 0)
+        self.assertFalse(empty["coverage_complete"])
+        self.assertEqual(empty["counts"]["qualified"], 0)
+        self.assertEqual(empty["counts"]["expected_abstention"], 2)
+        rows = []
+        for case_id in ids:
+            _, gold = reviewed.reviewed_native_formalization_case(case_id)
+            abstain = gold.formal_candidate is None
+            rows.append({"case_id": case_id, "observation": {
+                "status": "observed", "wall_ms": 29000, "finish_reason": "stop",
+                "formalization_status": "abstained" if abstain else "proposed",
+                "diagnostic_projection_valid": True,
+                "reviewed_interpretation_match": not abstain,
+                "deduction_matches": not abstain,
+                "qualified_deduction_match": not abstain,
+                "abstention_matches": abstain,
+            }})
+        complete = summarize(rows)
+        self.assertTrue(complete["coverage_complete"])
+        self.assertEqual(complete["counts"]["qualified"], 11)
+        self.assertEqual(complete["counts"]["correct_abstention"], 2)
+        self.assertFalse(complete["production_qualification"])
+        self.assertEqual(summarize(rows[:-1])["counts"]["qualified"], 10)
+        with self.assertRaises(ValueError):
+            summarize(rows + [rows[0]])
+        with self.assertRaises(ValueError):
+            summarize([{"case_id": "unknown", "observation": {}}])
+        for change in (
+            {"status": "deadline_exceeded"},
+            {"wall_ms": 30001},
+            {"reviewed_interpretation_match": False},
+            {"formalization_status": "rejected"},
+            {"formalization_status": "abstained", "abstention_matches": True},
+        ):
+            with self.subTest(change=change):
+                changed = dict(rows[0], observation=dict(rows[0]["observation"], **change))
+                self.assertEqual(summarize([changed, *rows[1:]])["counts"]["qualified"], 10)
 
     def test_native_transfer_selection_and_compact_scoring(self):
         from scripts.ci import ollama_live_cancellation_probe as probe
