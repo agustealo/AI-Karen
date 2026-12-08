@@ -436,3 +436,80 @@ def summarize_native_transfer_evidence(rows: list[dict[str, Any]]) -> dict[str, 
         "outcomes": outcomes,
         "production_qualification": False,
     }
+
+
+def serialize_native_typed_projection(payload: Any) -> dict[str, Any]:
+    """CI-only notation adapter; never repair or infer semantic fields."""
+    from fractions import Fraction
+    from ai_karen_engine.core.reasoning.belief.contracts import (
+        FormalLiteral, FormalImplication, FormalEntailmentInput,
+        QuantityState, QuantitySnapshot, QuantityTransition, QuantityEntailmentInput,
+    )
+    from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
+
+    def fields(row, keys):
+        if type(row) is not dict or set(row) != set(keys):
+            raise ValueError("typed_projection_fields_invalid")
+
+    def literal(row):
+        fields(row, ("symbol", "positive"))
+        return FormalLiteral(row["symbol"], row["positive"])
+
+    def parse(row):
+        if type(row) is not dict:
+            raise ValueError("typed_projection_statement_invalid")
+        kind = row.get("kind")
+        if kind == "literal":
+            fields(row, ("kind", "value"))
+            return literal(row["value"])
+        if kind == "implication":
+            fields(row, ("kind", "antecedent", "consequent"))
+            return FormalImplication(literal(row["antecedent"]), literal(row["consequent"]))
+        if kind not in ("snapshot", "complete_net_change"):
+            raise ValueError("typed_projection_kind_invalid")
+        fields(row, ("kind", "entity", "property", "unit", "step", "value"))
+        state = QuantityState(row["entity"], row["property"], row["unit"], row["step"])
+        value = row["value"]
+        if (type(value) is not list or len(value) != 2
+                or any(type(part) is not int for part in value)
+                or abs(value[0]) > 10**12 or not 0 < value[1] <= 10**12):
+            raise ValueError("typed_projection_fraction_invalid")
+        fraction = Fraction(*value)
+        return QuantitySnapshot(state, fraction) if kind == "snapshot" else QuantityTransition(state, fraction)
+
+    def signed(value):
+        return ("+" if value.positive else "-") + value.symbol
+
+    def encode(value):
+        if type(value) is FormalLiteral:
+            return "formal:v1 fact " + signed(value)
+        if type(value) is FormalImplication:
+            return "formal:v1 implies " + signed(value.antecedent) + " " + signed(value.consequent)
+        state = value.state
+        snapshot = type(value) is QuantitySnapshot
+        number = value.value if snapshot else value.delta
+        kind = "snapshot" if snapshot else "delta"
+        return f"formal:v1 {kind} {state.entity} {state.property} {state.unit} {state.step} {number.numerator}/{number.denominator}"
+
+    fields(payload, ("statements", "candidate"))
+    statements = payload["statements"]
+    candidate = payload["candidate"]
+    if type(statements) is not list or len(statements) > 128:
+        raise ValueError("typed_projection_statements_invalid")
+    if not statements and candidate is None:
+        return {"statements": [], "candidate": None}
+    if not statements or candidate is None:
+        raise ValueError("typed_projection_abstention_shape_invalid")
+    premises = tuple(parse(row) for row in statements)
+    query = parse(candidate)
+    if type(query) is FormalLiteral:
+        expected = FormalEntailmentInput(premises, query)
+    elif type(query) is QuantitySnapshot:
+        expected = QuantityEntailmentInput(premises, query)
+    else:
+        raise ValueError("typed_projection_candidate_invalid")
+    rendered = tuple(encode(row) for row in premises)
+    rendered_query = encode(query)
+    if BeliefEngine.bind_explicit_formal_source(rendered, rendered_query) != expected:
+        raise ValueError("typed_projection_roundtrip_invalid")
+    return {"statements": list(rendered), "candidate": rendered_query}

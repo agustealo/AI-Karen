@@ -507,6 +507,31 @@ elif name != "curl":
                 self.assertEqual(sum(c[:3] == ["docker", "rm", "-f"] for c in calls), len(creates))
                 self.assertEqual(calls[-1][:3], ["docker", "volume", "rm"])
 
+    def test_typed_projection_serializes_without_semantic_repair(self):
+        from scripts.ci.reviewed_formalization import serialize_native_typed_projection as serialize
+        literal = {"kind": "literal", "value": {"symbol": "open", "positive": False}}
+        snapshot = {"kind": "snapshot", "entity": "tank", "property": "volume",
+                    "unit": "L", "step": 0, "value": [2, 4]}
+        self.assertEqual(serialize({"statements": [snapshot], "candidate": snapshot}),
+                         {"statements": ["formal:v1 snapshot tank volume L 0 1/2"],
+                          "candidate": "formal:v1 snapshot tank volume L 0 1/2"})
+        self.assertEqual(serialize({"statements": [literal], "candidate": literal}),
+                         {"statements": ["formal:v1 fact -open"], "candidate": "formal:v1 fact -open"})
+        self.assertEqual(serialize({"statements": [], "candidate": None}),
+                         {"statements": [], "candidate": None})
+        for invalid in (
+            dict(snapshot, value=[1, 0]), dict(snapshot, value=[True, 2]),
+            dict(snapshot, step=True), dict(snapshot, value=[1, -2]),
+            dict(snapshot, kind="unknown"), dict(snapshot, extra=1),
+            dict(snapshot, entity="bad name"), dict(snapshot, value=[10**13, 1]),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                serialize({"statements": [invalid], "candidate": snapshot})
+        for premises, candidate in (([literal], snapshot), ([snapshot], None),
+                                    ([], snapshot), ([snapshot], dict(snapshot, kind="complete_net_change"))):
+            with self.assertRaises(ValueError):
+                serialize({"statements": premises, "candidate": candidate})
+
     def test_compact_formalization_preserves_semantics_and_rejects_invalid_projection(self):
         from scripts.ci import premise_calibration_inventory as inventory
         from scripts.ci import reviewed_formalization as reviewed
