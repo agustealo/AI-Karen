@@ -507,6 +507,34 @@ elif name != "curl":
                 self.assertEqual(sum(c[:3] == ["docker", "rm", "-f"] for c in calls), len(creates))
                 self.assertEqual(calls[-1][:3], ["docker", "volume", "rm"])
 
+    def test_native_typed_projection_reuses_canonical_fidelity(self):
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from jsonschema import Draft202012Validator
+
+        case_id = "transfer_negative_state_0"
+        binding, messages, schema, expected = probe._native_typed_formalization_request(case_id)
+        Draft202012Validator.check_schema(schema)
+        original, _, _, original_expected = probe._native_compact_formalization_request(case_id)
+        self.assertEqual(binding, original)
+        self.assertEqual(expected, original_expected)
+        self.assertEqual(json.loads(messages[1]["content"]), {
+            "premise": binding.premises[0], "candidate": binding.candidate,
+        })
+        for raw in ('{"statements":[],"candidate":null,"candidate":null}',
+                    '{"statements":[],"candidate":null,"extra":true}'):
+            report = probe._inspect_native_typed_formalization(raw, binding, case_id)
+            self.assertEqual(report["formalization_status"], "rejected")
+            self.assertIsNone(report["qualified_deduction_match"])
+        abstention = '{"statements":[],"candidate":null}'
+        report = probe._inspect_native_typed_formalization(abstention, binding, case_id)
+        self.assertEqual(report["typed_projection_status"], "serialized")
+        self.assertIs(report["abstention_matches"], False)
+        abstention_id = "transfer_incomplete_net_change_0"
+        abstention_binding, _, _, _ = probe._native_typed_formalization_request(abstention_id)
+        report = probe._inspect_native_typed_formalization(abstention, abstention_binding, abstention_id)
+        self.assertIs(report["abstention_matches"], True)
+        self.assertIs(report["semantic_equivalence_proven"], False)
+
     def test_typed_projection_serializes_without_semantic_repair(self):
         from scripts.ci.reviewed_formalization import serialize_native_typed_projection as serialize
         literal = {"kind": "literal", "value": {"symbol": "open", "positive": False}}
