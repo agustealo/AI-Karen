@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
+from dataclasses import dataclass
+from typing import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -64,14 +66,56 @@ def fixture() -> bytes:
     return pdf(objects)
 
 
-def source_oracle(raw: bytes) -> None:
+@dataclass(frozen=True)
+class TableSpec:
+    page: int
+    cells: tuple[tuple[str, ...], ...]
+    column_headers: frozenset[tuple[int, int]]
+
+    def __post_init__(self):
+        require(self.page > 0 and bool(self.cells) and bool(self.cells[0]), "invalid table specification")
+        require(all(len(row) == len(self.cells[0]) for row in self.cells), "ragged table specification")
+        require(all(0 <= r < len(self.cells) and 0 <= c < len(self.cells[0])
+                    for r, c in self.column_headers), "invalid expected header coordinate")
+
+
+@dataclass(frozen=True)
+class FixtureSpec:
+    fixture_id: str
+    render: Callable[[], bytes]
+    sha256: str
+    source_pages: tuple[tuple[str, ...], ...]
+    passages: tuple[tuple[int, str, str], ...]
+    table: TableSpec
+    scope: str
+
+    def __post_init__(self):
+        require(bool(self.fixture_id) and bool(self.source_pages), "invalid fixture identity")
+        require(1 <= self.table.page <= len(self.source_pages), "invalid table page")
+        require(all(1 <= page <= len(self.source_pages) and bool(text.strip()) and bool(role)
+                    for page, text, role in self.passages), "invalid expected passage")
+
+
+BASELINE_TABLE = TableSpec(2, CELLS, frozenset(EXPECTED_HEADER))
+BASELINE = FixtureSpec(
+    fixture_id="laboratory-inventory-v1",
+    render=fixture,
+    sha256="d35913fac65023360952f8dd95f1e4eccd024bf2cb4ed54980bbdf3972d8cad0",
+    source_pages=tuple(tuple(row[0] for row in rows) +
+                       (tuple(value for row in CELLS for value in row) if page == 2 else ())
+                       for page, rows in enumerate(PAGES, 1)),
+    passages=tuple((page, row[0], row[1]) for page, rows in enumerate(PAGES, 1) for row in rows),
+    table=BASELINE_TABLE,
+    scope="authored_three_page_semantic_layout_measurement",
+)
+
+
+def source_oracle(raw: bytes, spec: FixtureSpec = BASELINE) -> None:
+    require(hashlib.sha256(raw).hexdigest() == spec.sha256, "semantic fixture digest mismatch")
     document = pypdfium2.PdfDocument(raw)
     try:
-        require(len(document) == len(PAGES), "layout fixture page count")
-        for i, rows in enumerate(PAGES):
-            expected = [row[0] for row in rows]
-            if i == 1:
-                expected.extend(value for row in CELLS for value in row)
+        require(len(document) == len(spec.source_pages), "layout fixture page count")
+        for i, expected in enumerate(spec.source_pages):
             page = document[i]
             try:
                 text_page = page.get_textpage()
@@ -141,15 +185,15 @@ def score_aligned_content(expected, observed):
             "pages": page_results, "matches": matches}
 
 
-def score_headers(actual):
-    return {"expected": len(EXPECTED_HEADER), "true_positive": len(EXPECTED_HEADER & actual),
-            "false_positive": len(actual - EXPECTED_HEADER),
-            "false_negative": len(EXPECTED_HEADER - actual)}
+def score_headers(actual, expected=BASELINE_TABLE.column_headers):
+    return {"expected": len(expected), "true_positive": len(expected & actual),
+            "false_positive": len(actual - expected),
+            "false_negative": len(expected - actual)}
 
 
-def score_tables(tables):
+def score_tables(tables, spec: TableSpec = BASELINE_TABLE):
     """Only score header roles on a uniquely and exactly corresponding table."""
-    expected_cells = {(r, c): value for r, row in enumerate(CELLS)
+    expected_cells = {(r, c): value for r, row in enumerate(spec.cells)
                       for c, value in enumerate(row)}
     cells = {}
     headers = set()
@@ -159,9 +203,9 @@ def score_tables(tables):
     table_dimensions_correct = False
     if len(tables) == 1:
         table = tables[0]
-        table_dimensions_correct = (table.data.num_rows == len(CELLS) and
-                                    table.data.num_cols == len(CELLS[0]))
-        table_page_correct = bool(table.prov) and {p.page_no for p in table.prov} == {2}
+        table_dimensions_correct = (table.data.num_rows == len(spec.cells) and
+                                    table.data.num_cols == len(spec.cells[0]))
+        table_page_correct = bool(table.prov) and {p.page_no for p in table.prov} == {spec.page}
         for cell in table.data.table_cells:
             key = (cell.start_row_offset_idx, cell.start_col_offset_idx)
             duplicates += int(key in cells)
@@ -172,8 +216,8 @@ def score_tables(tables):
                 headers.add(key)
     table_ok = (len(tables) == 1 and table_page_correct and not duplicates
                 and table_dimensions_correct and exact_spans and cells == expected_cells)
-    header = score_headers(headers) if table_ok else {
-        "expected": len(EXPECTED_HEADER), "true_positive": None,
+    header = score_headers(headers, spec.column_headers) if table_ok else {
+        "expected": len(spec.column_headers), "true_positive": None,
         "false_positive": None, "false_negative": None,
     }
     header.update({"status": "scored" if table_ok else "unavailable",
@@ -190,14 +234,14 @@ def score_tables(tables):
             "table_dimensions_correct": table_dimensions_correct}
 
 
-def measure_layout(converter, record) -> dict:
-    raw = fixture()
-    source_oracle(raw)
-    expected = [(page, row[0], row[1]) for page, rows in enumerate(PAGES, 1) for row in rows]
+def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
+    raw = spec.render()
+    source_oracle(raw, spec)
+    expected = spec.passages
     with TemporaryDirectory() as directory:
         path = Path(directory) / "semantic-layout.pdf"
         path.write_bytes(raw)
-        result = converter.convert(path, max_num_pages=3, max_file_size=len(raw))
+        result = converter.convert(path, max_num_pages=len(spec.source_pages), max_file_size=len(raw))
         doc = result.document
         observed = []
         # Use actual document-tree reading order, including picture children.
@@ -209,15 +253,15 @@ def measure_layout(converter, record) -> dict:
                                  "ref": item.self_ref})
         text = score_text(expected, observed)
         aligned = score_aligned_content(expected, observed)
-        table_scores = score_tables(doc.tables)
+        table_scores = score_tables(doc.tables, spec.table)
         header = table_scores["column_headers"]
-        complete = result.status == ConversionStatus.SUCCESS and set(doc.pages) == {1, 2, 3}
+        complete = result.status == ConversionStatus.SUCCESS and set(doc.pages) == set(range(1, len(spec.source_pages) + 1))
         exact = (complete and text["correct"] == text["expected"] and not text["missing"]
                  and not text["unexpected"] and text["exact_order"] and table_scores["table_structure_exact"]
                  and header["status"] == "scored"
                  and not header["false_positive"] and not header["false_negative"]
                  and not table_scores["row_header_flags"] and aligned["exact_page_token_order"])
-        receipt = {"scope": "authored_three_page_semantic_layout_measurement",
+        receipt = {"scope": spec.scope, "fixture_id": spec.fixture_id,
                    "fixture_sha256": hashlib.sha256(raw).hexdigest(),
                    "conversion_complete": complete, "text_roles": text,
                    "aligned_content": aligned,

@@ -577,7 +577,7 @@ def _native_typed_formalization_request(case_id: str):
             "Quantity value is [signed integer numerator, positive integer denominator]; step 0 is the initial state. "
             "A complete_net_change is the entire net change to the next state, never a partial event. No unit conversion. "
             "Do not infer missing quantities or substitute a conclusion for the candidate. Use one reasoning fragment. "
-            "If any material source or candidate information cannot be represented faithfully, return {\\\"statements\\\":[],\\\"candidate\\\":null}. "
+            "If any material source or candidate information cannot be represented faithfully, return {\"statements\":[],\"candidate\":null}. "
             "Representable but unknown or false claims still require translation, not abstention. Examples: "
             + json.dumps(examples, ensure_ascii=False, separators=(",", ":"))
         )},

@@ -321,6 +321,9 @@ exit "$SMOKE_STATUS"
         selector = next(line for line in workflow.splitlines()
                         if "NATIVE_DIAGNOSTIC_MODE:" in line)
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-compact') && 'semantic-transfer-compact'", selector)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-typed') && 'semantic-transfer-typed'", selector)
+        self.assertLess(selector.index("inputs.native_diagnostic_mode"), selector.index("ci:native-transfer-typed"))
+        self.assertLess(selector.index("ci:native-transfer-typed"), selector.index("ci:native-transfer-compact"))
         self.assertLess(selector.index("inputs.native_diagnostic_mode"),
                         selector.index("ci:native-transfer-compact"))
         self.assertLess(selector.index("ci:native-transfer-compact"),
@@ -378,7 +381,7 @@ exit "$SMOKE_STATUS"
         self.assertIn('report["structured_cost_mode"] == sys.argv[4]', source)
         self.assertIn('bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"',
                       WORKFLOW.read_text())
-        self.assertIn("options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact, semantic-transfer-compact]", WORKFLOW.read_text())
+        self.assertIn("options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact, semantic-transfer-compact, semantic-transfer-typed]", WORKFLOW.read_text())
         self.assertIn("|| 'envelope-cost'", WORKFLOW.read_text())
         self.assertIn('cost_arm=compact', source)
         self.assertIn('run_phase scheduling', source)
