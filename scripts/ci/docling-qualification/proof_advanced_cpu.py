@@ -33,6 +33,7 @@ from heron_label_compatibility import derive_assets, SOURCE_LABELS
 from proof_chunk_conservation import prove_chunks
 from proof_multipage import prove_multipage
 from proof_semantic_layout import measure_layout
+from semantic_corpus import measure_corpus
 
 ASSETS = Path("/assets")
 MANIFEST = Path(__file__).with_name("advanced-model-candidates.json")
@@ -272,9 +273,11 @@ def execute(models: dict, view: Path, compatibility: dict, start: float,
             require(path.read_bytes() == raw, "source mutated during chunking")
     multipage_receipt = prove_multipage(diagnostic)
     semantic_receipt = measure_layout(converter, diagnostic)
+    corpus_receipt = measure_corpus(converter, diagnostic) if structural_error is None else None
     print(json.dumps({
         "multipage_conservation": multipage_receipt,
         "semantic_layout_measurement": semantic_receipt,
+        "semantic_corpus_measurement": corpus_receipt,
         "scope": "trusted_advanced_digital_pdf_cpu_only",
         "status": "failed" if structural_error else "passed",
         "mandatory_structure_failure": structural_error,
