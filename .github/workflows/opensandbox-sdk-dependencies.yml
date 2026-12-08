@@ -1,0 +1,37 @@
+name: OpenSandbox SDK candidate wheel evidence
+on:
+  pull_request:
+    paths:
+      - scripts/ci/opensandbox_sdk_dependencies.json
+      - scripts/ci/qualify_opensandbox_sdk_dependencies.py
+      - .github/workflows/opensandbox-sdk-dependencies.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate-wheels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile candidate verifier
+        run: python -m py_compile scripts/ci/qualify_opensandbox_sdk_dependencies.py
+      - name: Download and inspect exact wheels (no install or execution)
+        run: python scripts/ci/qualify_opensandbox_sdk_dependencies.py --arch ${{ matrix.arch }} --report sdk-wheel-evidence.json
+      - name: Publish candidate metadata evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensandbox-sdk-wheel-evidence-${{ matrix.arch }}
+          path: sdk-wheel-evidence.json
+          if-no-files-found: error
+          retention-days: 14
