@@ -22,7 +22,7 @@ on:
       native_diagnostic_mode:
         description: Select isolated native diagnostic comparison
         type: choice
-        options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact, semantic-transfer-compact]
+        options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact, semantic-transfer-compact, semantic-transfer-typed]
         default: combined
   pull_request:
     branches:
@@ -357,7 +357,7 @@ jobs:
         shell: bash
         env:
           KAREN_CI_OLLAMA_SCHEDULING_PROOF: enabled
-          NATIVE_DIAGNOSTIC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_mode || (contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-compact') && 'semantic-transfer-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-compact-semantic-isolation') && 'semantic-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-envelope-isolation') && 'envelope-cost' || contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-isolation') && 'scheduling' || contains(github.event.pull_request.labels.*.name, 'ci:native-compact-formalization') && 'semantic-formalization-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-formalization-calibration') && 'semantic-formalization' || contains(github.event.pull_request.labels.*.name, 'ci:native-semantic-calibration') && 'semantic-compact' || 'envelope-cost') }}
+          NATIVE_DIAGNOSTIC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_mode || (contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-typed') && 'semantic-transfer-typed' || contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-compact') && 'semantic-transfer-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-compact-semantic-isolation') && 'semantic-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-envelope-isolation') && 'envelope-cost' || contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-isolation') && 'scheduling' || contains(github.event.pull_request.labels.*.name, 'ci:native-compact-formalization') && 'semantic-formalization-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-formalization-calibration') && 'semantic-formalization' || contains(github.event.pull_request.labels.*.name, 'ci:native-semantic-calibration') && 'semantic-compact' || 'envelope-cost') }}
           PYTHONPATH: src
         run: |
           set -euo pipefail

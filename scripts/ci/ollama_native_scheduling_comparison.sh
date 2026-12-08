@@ -15,7 +15,7 @@ fi
 [[ -n "${OLLAMA_CI_MODEL:-}" ]]
 export PYTHONPATH=src:.
 mode="${1:-scheduling}"
-[[ "$#" -le 1 && ( "$mode" == scheduling || "$mode" == structured-cost || "$mode" == combined || "$mode" == envelope-cost || "$mode" == semantic-compact || "$mode" == semantic-formalization || "$mode" == semantic-formalization-compact || "$mode" == semantic-transfer-compact ) ]]
+[[ "$#" -le 1 && ( "$mode" == scheduling || "$mode" == structured-cost || "$mode" == combined || "$mode" == envelope-cost || "$mode" == semantic-compact || "$mode" == semantic-formalization || "$mode" == semantic-formalization-compact || "$mode" == semantic-transfer-compact || "$mode" == semantic-transfer-typed ) ]]
 volume="karen-native-scheduling-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 trial_id=""
 volume_created=false
@@ -230,14 +230,15 @@ workloads = {
 if sys.argv[3] == "envelope-cost":
     compact_messages, compact_schema = probe._compact_latency_request()
     workloads["compact_projection"] = {"messages": compact_messages, "schema": compact_schema}
-if sys.argv[3] in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact"}:
+if sys.argv[3] in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"}:
     from scripts.ci.premise_calibration_inventory import (
         NATIVE_COMPACT_CALIBRATION_CASE_IDS, semantic_calibration_inventory_sha256,
     )
     from scripts.ci.reviewed_formalization import reviewed_native_transfer_case_ids
-    case_ids = (reviewed_native_transfer_case_ids() if sys.argv[3] == "semantic-transfer-compact"
+    case_ids = (reviewed_native_transfer_case_ids() if sys.argv[3] in {"semantic-transfer-compact", "semantic-transfer-typed"}
                 else NATIVE_COMPACT_CALIBRATION_CASE_IDS)
-    builder = (probe._native_compact_formalization_request if sys.argv[3] in {"semantic-formalization-compact", "semantic-transfer-compact"}
+    builder = (probe._native_typed_formalization_request if sys.argv[3] == "semantic-transfer-typed"
+               else probe._native_compact_formalization_request if sys.argv[3] in {"semantic-formalization-compact", "semantic-transfer-compact"}
                else probe._native_formalization_calibration_request if sys.argv[3] == "semantic-formalization"
                else probe._native_compact_calibration_request)
     workloads = {
@@ -250,9 +251,11 @@ if sys.argv[3] in {"semantic-compact", "semantic-formalization", "semantic-forma
         "deadline_seconds": probe._LATENCY_SECONDS,
         "max_output_tokens": probe._LATENCY_OUTPUT_TOKENS,
     }
-    if sys.argv[3] in {"semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact"}:
+    if sys.argv[3] in {"semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"}:
         from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
         workloads["reviewed_inventory_sha256"] = formalization_comparison_inventory_sha256()
+    if sys.argv[3] == "semantic-transfer-typed":
+        workloads["typed_formalization_prompt_version"] = probe._TYPED_FORMALIZATION_PROMPT_VERSION
     if sys.argv[3] in {"semantic-formalization-compact", "semantic-transfer-compact"}:
         workloads["compact_formalization_prompt_version"] = probe._COMPACT_FORMALIZATION_PROMPT_VERSION
 report = {
@@ -261,18 +264,21 @@ report = {
     "model": os.environ["OLLAMA_CI_MODEL"],
     "image_pin": os.environ["OLLAMA_CI_IMAGE"],
     "image_id": sys.argv[2],
-    "parallel_order": ([2] * len(case_ids) if sys.argv[3] == "semantic-transfer-compact" else
+    "parallel_order": ([2] * len(case_ids) if sys.argv[3] in {"semantic-transfer-compact", "semantic-transfer-typed"} else
                        [2, 2, 2, 2] if sys.argv[3] != "scheduling" else [1, 2, 2, 1]),
     "experiment_mode": sys.argv[3],
     "structured_fixture_version": probe._STRUCTURED_LATENCY_FIXTURE_VERSION,
     **({"semantic_case_order": list(case_ids),
         "semantic_inventory_sha256": workloads["semantic_inventory_sha256"]}
-       if sys.argv[3] in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact"} else {}),
+       if sys.argv[3] in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"} else {}),
     **({"reviewed_inventory_sha256": workloads["reviewed_inventory_sha256"]}
-       if sys.argv[3] in {"semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact"} else {}),
+       if sys.argv[3] in {"semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"} else {}),
     **({"compact_formalization_prompt_version": workloads["compact_formalization_prompt_version"]}
        if sys.argv[3] in {"semantic-formalization-compact", "semantic-transfer-compact"} else {}),
-    "schema_order": (["formalization-compact"] * len(case_ids) if sys.argv[3] in {"semantic-formalization-compact", "semantic-transfer-compact"} else
+    **({"typed_formalization_prompt_version": workloads["typed_formalization_prompt_version"]}
+       if sys.argv[3] == "semantic-transfer-typed" else {}),
+    "schema_order": (["formalization-typed"] * len(case_ids) if sys.argv[3] == "semantic-transfer-typed" else
+                     ["formalization-compact"] * len(case_ids) if sys.argv[3] in {"semantic-formalization-compact", "semantic-transfer-compact"} else
                      ["formalization"] * 4 if sys.argv[3] == "semantic-formalization" else
                      ["compact"] * 4 if sys.argv[3] == "semantic-compact" else
                      ["schema", "unconstrained", "unconstrained", "schema"]
@@ -293,7 +299,7 @@ PY
 # ABBA order partially controls order effects. Each arm has a new daemon,
 # the same installed model volume and no concurrent sibling daemon.
 local -a trial_slots=(1 2 2 1)
-if [[ "$mode" == semantic-transfer-compact ]]; then
+if [[ "$mode" == semantic-transfer-compact || "$mode" == semantic-transfer-typed ]]; then
   local cohort
   cohort="$(python -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["semantic_case_order"]))' "$out/experiment.json")"
   mapfile -t semantic_cases <<< "$cohort"
@@ -311,12 +317,13 @@ fi
 for slots in "${trial_slots[@]}"; do
   ordinal=$((ordinal + 1))
   cost_args=()
-  if [[ "$mode" == semantic-compact || "$mode" == semantic-formalization || "$mode" == semantic-formalization-compact || "$mode" == semantic-transfer-compact ]]; then
+  if [[ "$mode" == semantic-compact || "$mode" == semantic-formalization || "$mode" == semantic-formalization-compact || "$mode" == semantic-transfer-compact || "$mode" == semantic-transfer-typed ]]; then
     slots=2
     semantic_case="${semantic_cases[$((ordinal - 1))]}"
     cost_arm=compact
     if [[ "$mode" == semantic-formalization ]]; then cost_arm=formalization; fi
     if [[ "$mode" == semantic-formalization-compact || "$mode" == semantic-transfer-compact ]]; then cost_arm=formalization-compact; fi
+    if [[ "$mode" == semantic-transfer-typed ]]; then cost_arm=formalization-typed; fi
     cost_args=(--structured-cost-mode "$cost_arm" --semantic-case "$semantic_case")
     arm="$out/trial-$ordinal-$semantic_case"
   elif [[ "$mode" != scheduling ]]; then
@@ -408,14 +415,14 @@ if len(sys.argv) > 3:
                      else "synthetic_compact_projection_not_admissible")
             assert observation["response_contract_scope"] == scope
             assert observation["schema_conformance_proven"] is False
-    if experiment["experiment_mode"] in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact"}:
+    if experiment["experiment_mode"] in {"semantic-compact", "semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"}:
         from scripts.ci.premise_calibration_inventory import native_compact_calibration_case
         assert len(sys.argv) == 7 and sys.argv[5] == "--semantic-case"
         identity = json.loads((Path(sys.argv[1]).parent / "identity.json").read_text())
         case_id = experiment["semantic_case_order"][identity["trial"] - 1]
         assert sys.argv[6] == report["semantic_case_id"] == case_id
         assert report["semantic_inventory_sha256"] == experiment["semantic_inventory_sha256"]
-        if experiment["experiment_mode"] == "semantic-transfer-compact":
+        if experiment["experiment_mode"] in {"semantic-transfer-compact", "semantic-transfer-typed"}:
             from scripts.ci.reviewed_formalization import reviewed_native_formalization_case, reviewed_native_transfer_case_ids
             assert experiment["semantic_case_order"] == list(reviewed_native_transfer_case_ids())
             gold = reviewed_native_formalization_case(case_id)[1]
@@ -426,10 +433,16 @@ if len(sys.argv) > 3:
             assert report["semantic_expected_label"] == native_compact_calibration_case(case_id)[3]
         assert report["governed_execution_proven"] is False
         assert report["production_qualification"] is False
-        if experiment["experiment_mode"] in {"semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact"}:
+        if experiment["experiment_mode"] in {"semantic-formalization", "semantic-formalization-compact", "semantic-transfer-compact", "semantic-transfer-typed"}:
             from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
             assert report["reviewed_inventory_sha256"] == experiment["reviewed_inventory_sha256"] == formalization_comparison_inventory_sha256()
+            typed_formalization = experiment["experiment_mode"] == "semantic-transfer-typed"
             compact_formalization = experiment["experiment_mode"] in {"semantic-formalization-compact", "semantic-transfer-compact"}
+            if typed_formalization:
+                from scripts.ci.ollama_live_cancellation_probe import _TYPED_FORMALIZATION_PROMPT_VERSION
+                assert report["typed_formalization_prompt_version"] == experiment["typed_formalization_prompt_version"] == _TYPED_FORMALIZATION_PROMPT_VERSION
+                assert report["identity_scope"] == "synthetic_harness_reconstructed_not_provider_bound"
+                assert report["provider_identity_echo_proven"] is False
             if compact_formalization:
                 from scripts.ci.ollama_live_cancellation_probe import _COMPACT_FORMALIZATION_PROMPT_VERSION
                 assert report["compact_formalization_prompt_version"] == (
@@ -439,10 +452,16 @@ if len(sys.argv) > 3:
                 assert report["provider_identity_echo_proven"] is False
             if observation["status"] == "observed":
                 assert observation["response_contract_scope"] == (
-                    "native_compact_formalization_not_admissible" if compact_formalization
+                    "native_typed_formalization_not_admissible" if typed_formalization
+                    else "native_compact_formalization_not_admissible" if compact_formalization
                     else "native_formalization_not_admissible"
                 )
-                if compact_formalization and observation["formalization_status"] != "incomplete":
+                if typed_formalization and observation["formalization_status"] != "incomplete":
+                    assert observation["typed_formalization_prompt_version"] == _TYPED_FORMALIZATION_PROMPT_VERSION
+                    assert observation["typed_projection_status"] in {"invalid_input", "invalid_json", "schema_rejected", "binding_rejected", "serialized"}
+                    if observation["formalization_status"] in {"proposed", "abstained"}:
+                        assert observation["typed_projection_status"] == "serialized"
+                if (compact_formalization or typed_formalization) and observation["formalization_status"] != "incomplete":
                     assert observation["identity_scope"] == "synthetic_harness_reconstructed_not_provider_bound"
                     assert observation["provider_identity_echo_proven"] is False
                     projection = observation["compact_projection_status"]
@@ -493,7 +512,7 @@ PY
   # A failed removal aborts; never overlap or reuse an uncertain daemon.
   docker rm -f "$trial_id" >/dev/null
   trial_id=""
-  if [[ "$mode" == semantic-transfer-compact ]]; then
+  if [[ "$mode" == semantic-transfer-compact || "$mode" == semantic-transfer-typed ]]; then
     python - "$out" "$arm" <<'PY'
 import json
 from pathlib import Path
@@ -516,7 +535,7 @@ temporary.replace(out / "transfer-coverage.json")
 PY
   fi
 done
-if [[ "$mode" == semantic-transfer-compact ]]; then
+if [[ "$mode" == semantic-transfer-compact || "$mode" == semantic-transfer-typed ]]; then
   python - "$out/transfer-coverage.json" <<'PY'
 import json
 from pathlib import Path
