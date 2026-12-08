@@ -1,3 +1,6 @@
 # Trusted-fixture qualification only, not a production dependency declaration.
 # PyPI release 2026-11-23; full transitive resolution and licenses unqualified.
 docling-slim[format-markdown,feat-chunking]==2.152.0
+# Keep chunking and document semantics on the previously qualified core release.
+# Upstream slim permits a wider range; the executable chunk proof requires this exact version.
+docling-core==2.109.0
