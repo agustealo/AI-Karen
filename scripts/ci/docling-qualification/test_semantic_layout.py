@@ -1,8 +1,12 @@
 """Adversarial controls for the semantic measurement oracle."""
 import unittest
+from dataclasses import replace
+from unittest.mock import Mock
 from types import SimpleNamespace
 
-from proof_semantic_layout import score_aligned_content, score_text, score_headers, score_tables, CELLS
+from proof_semantic_layout import (BASELINE, CELLS, TableSpec, fixture, source_oracle,
+                                   measure_layout, score_aligned_content, score_text,
+                                   score_headers, score_tables)
 
 
 def observed(page, text, role="text"):
@@ -98,6 +102,48 @@ class SemanticScoringTest(unittest.TestCase):
         self.assertEqual(header["observed_flagged_cells"], 2)
         self.assertEqual((header["true_positive"], header["false_positive"],
                           header["false_negative"]), (1, 1, 1))
+
+
+    def test_historical_fixture_identity_and_source(self):
+        raw = fixture()
+        source_oracle(raw)
+        self.assertEqual(len(BASELINE.passages), 10)
+        self.assertEqual(len(BASELINE.source_pages), 3)
+        with self.assertRaisesRegex(RuntimeError, "digest mismatch"):
+            source_oracle(raw + b" ")
+        with self.assertRaisesRegex(RuntimeError, "source oracle mismatch"):
+            source_oracle(raw, replace(BASELINE, source_pages=(("wrong",), *BASELINE.source_pages[1:])))
+
+    def test_alternate_table_coordinates_dimensions_and_headers(self):
+        spec = TableSpec(1, (("A", "B", "C"), ("D", "E", "F")), frozenset({(0, 2)}))
+        cells = [SimpleNamespace(start_row_offset_idx=r, start_col_offset_idx=c,
+                                 end_row_offset_idx=r+1, end_col_offset_idx=c+1,
+                                 text=value, column_header=(r, c) == (0, 2), row_header=False)
+                 for r, row in enumerate(spec.cells) for c, value in enumerate(row)]
+        table = SimpleNamespace(prov=[SimpleNamespace(page_no=1)],
+                                data=SimpleNamespace(num_rows=2, num_cols=3, table_cells=cells))
+        scores = score_tables([table], spec)
+        self.assertTrue(scores["table_structure_exact"])
+        self.assertEqual(scores["column_headers"]["true_positive"], 1)
+        self.assertFalse(score_tables([table])["table_structure_exact"])
+        table.prov[0].page_no = 2
+        self.assertFalse(score_tables([table], spec)["table_structure_exact"])
+
+    def test_invalid_fixture_specifications_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "ragged"):
+            TableSpec(1, (("A",), ("B", "C")), frozenset())
+        with self.assertRaisesRegex(RuntimeError, "header coordinate"):
+            TableSpec(1, (("A",),), frozenset({(0, 1)}))
+        with self.assertRaisesRegex(RuntimeError, "table page"):
+            replace(BASELINE, table=replace(BASELINE.table, page=4))
+        with self.assertRaisesRegex(RuntimeError, "expected passage"):
+            replace(BASELINE, passages=((4, "Wrong page", "text"),))
+
+    def test_digest_failure_prevents_conversion(self):
+        converter = Mock()
+        with self.assertRaisesRegex(RuntimeError, "digest mismatch"):
+            measure_layout(converter, Mock(), replace(BASELINE, sha256="0" * 64))
+        converter.convert.assert_not_called()
 
 
 if __name__ == "__main__":
