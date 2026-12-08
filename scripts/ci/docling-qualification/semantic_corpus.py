@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import hashlib
 
 from proof_native_pdf import pdf, stream, require
-from proof_semantic_layout import BASELINE, FixtureSpec, TableSpec, source_oracle
+from proof_semantic_layout import BASELINE, FixtureSpec, TableSpec, source_oracle, measure_layout
 
 
 def render_document(rows, cells):
@@ -92,3 +92,33 @@ def validate_corpus(entries=CORPUS):
         sources.add(signature)
         partitions.add(item.partition)
     require(partitions == {"calibration", "evaluation"}, "missing corpus partition")
+
+
+def measure_corpus(converter, record, entries=CORPUS):
+    """Run every admitted fixture, preserving raw denominators and partition identity."""
+    entries = tuple(entries)
+    validate_corpus(entries)
+    partitions = {}
+    for partition in ("calibration", "evaluation"):
+        receipts = []
+        for item in entries:
+            if item.partition != partition:
+                continue
+            receipt = measure_layout(converter, record, item.spec)
+            require(receipt["fixture_id"] == item.spec.fixture_id and
+                    receipt["fixture_sha256"] == item.spec.sha256 and
+                    receipt["status"] == "measured", "corpus receipt identity or status mismatch")
+            receipts.append(receipt)
+            record("corpus_fixture_measurement", partition=partition, receipt=receipt)
+        partitions[partition] = {
+            "fixtures": receipts,
+            "fixture_count": len(receipts),
+            "exact_fixtures": sum(r["fixture_semantics_exact"] for r in receipts),
+            "aligned_correct": sum(r["aligned_content"]["correct_passages"] for r in receipts),
+            "aligned_expected": sum(r["aligned_content"]["expected_passages"] for r in receipts),
+            "strict_correct": sum(r["text_roles"]["correct"] for r in receipts),
+            "strict_expected": sum(r["text_roles"]["expected"] for r in receipts),
+            "exact_tables": sum(r["table_structure_exact"] for r in receipts),
+        }
+    return {"scope": "authored_synthetic_partition_measurement", "status": "measured",
+            "layout_classification_qualified": False, "partitions": partitions}
