@@ -103,3 +103,7 @@ Baseline main c0b17153e960b0533fd8aea6e633d8bc365fa30c (2026-12-04). PR #1483 me
 
 ## KKNOW-01B.23I Reconciliation
 - #1496 retained as rejected-candidate evidence. This integration carries only shared profile/preset authority, diagnostic continuation, fatal source-integrity checks and terminal regressions (mocked rejection uses admitted Heron 101 identity). Mainline manifest and mandatory two-profile CPU matrix unchanged. Egret remains metadata-discovery only; no production or offline qualification admission. Fresh exact-head execution and review required; prior three-profile receipts are historical evidence, not acceptance for this revision.
+
+## KKNOW-01B.23K Fixture-independent semantic contract
+- #1497 merged d50a06e3ba59850e529ba8da4bc0bb9be4cf836b; postmerge Main Quality 47619308637 passed. #1496 closed unmerged, branch and failed evidence preserved.
+- Parameterize existing oracle with frozen fixture/table specifications, pinned digest before conversion, explicit source pages, passages, table page/cells/headers. Preserve original renderer and scoring defaults. Current contract deliberately supports exactly one rectangular unmerged table; no claim of multiple-table, table-free, hierarchical or partition qualification yet. Four new regression methods; fresh CI NOT_RUN. No dependency, model admission, budget or mandatory gate changes.
