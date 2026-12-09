@@ -277,6 +277,7 @@ def score_heading_hierarchy(expected, observed, levels):
                         "expected_level": wanted.get(key),
                         "actual_level": predicted[1] if predicted else None,
                         "level_exact": (valid and predicted[0] == "section_header" and
+                                        type(predicted[1]) is int and predicted[1] > 0 and
                                         predicted[1] == wanted[key]) if key in wanted else None,
                         "expected_ancestry": expected_path,
                         "actual_ancestry": predicted[2] if predicted else None,
