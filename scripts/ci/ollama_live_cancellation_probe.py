@@ -934,9 +934,17 @@ async def _measure_native_stream_latency(
                 outcome.update(schema_conformance_proven=valid,
                                synthetic_expected_label_matched=matches_fixture)
     except (TimeoutError, httpx.TimeoutException):
-        outcome = {"status": "deadline_exceeded"}
+        outcome = {"status": "deadline_exceeded", "failure_kind": "deadline"}
+    except httpx.HTTPStatusError as exc:
+        # Numeric status only; never publish response body, URL, headers or exception text.
+        outcome = {"status": "unavailable", "failure_kind": "http_status",
+                   "http_status": exc.response.status_code}
+    except httpx.TransportError:
+        outcome = {"status": "unavailable", "failure_kind": "transport"}
+    except (LiveInferenceProofError, ValueError, UnicodeError):
+        outcome = {"status": "unavailable", "failure_kind": "stream_or_inspection_invalid"}
     except Exception:
-        outcome = {"status": "unavailable"}
+        outcome = {"status": "unavailable", "failure_kind": "unexpected"}
     return {
         **outcome, **progress, "transport_mode": "native_ndjson_stream",
         "wall_ms": round((time.perf_counter() - started) * 1000, 3),

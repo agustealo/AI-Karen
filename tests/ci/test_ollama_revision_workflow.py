@@ -510,6 +510,44 @@ elif name != "curl":
                 self.assertEqual(sum(c[:3] == ["docker", "rm", "-f"] for c in calls), len(creates))
                 self.assertEqual(calls[-1][:3], ["docker", "volume", "rm"])
 
+    def test_native_stream_failure_attribution_never_discloses_provider_content(self):
+        import asyncio
+        import httpx
+        from scripts.ci import ollama_live_cancellation_probe as probe
+
+        sentinel = "private-provider-detail"
+        case_id = "transfer_negative_state_0"
+        binding, messages, schema, _ = probe._native_typed_formalization_request(case_id)
+
+        async def measure(kind):
+            def respond(request):
+                if kind == "transport":
+                    raise httpx.ConnectError(sentinel, request=request)
+                if kind == "invalid":
+                    return httpx.Response(200, content=sentinel.encode())
+                return httpx.Response(400, json={"error": sentinel})
+            async with httpx.AsyncClient(base_url="http://127.0.0.1:11434",
+                                        transport=httpx.MockTransport(respond)) as client:
+                return await probe._measure_native_stream_latency(
+                    client, "fixture", messages=messages, response_schema=schema,
+                    assessment_binding=binding, semantic_case_id=case_id,
+                    formalization_probe=True, typed_formalization=True,
+                )
+
+        for kind, failure in (("http", "http_status"), ("transport", "transport"),
+                              ("invalid", "stream_or_inspection_invalid")):
+            with self.subTest(kind=kind):
+                report = asyncio.run(measure(kind))
+                self.assertEqual(report["status"], "unavailable")
+                self.assertEqual(report["failure_kind"], failure)
+                self.assertEqual(report["stream_events"], 0)
+                self.assertEqual(report["generated_content_chars"], 0)
+                self.assertNotIn(sentinel, json.dumps(report))
+                if kind == "http":
+                    self.assertEqual(report["http_status"], 400)
+                else:
+                    self.assertNotIn("http_status", report)
+
     def test_native_typed_projection_reuses_canonical_fidelity(self):
         from scripts.ci import ollama_live_cancellation_probe as probe
         from jsonschema import Draft202012Validator
