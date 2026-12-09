@@ -548,6 +548,34 @@ elif name != "curl":
                 else:
                     self.assertNotIn("http_status", report)
 
+    def test_portable_typed_schema_does_not_relax_authoritative_validation(self):
+        from scripts.ci import ollama_live_cancellation_probe as probe
+        from jsonschema import Draft202012Validator
+
+        case_id = "transfer_rational_net_change_0"
+        binding, messages, generation, expected = probe._native_typed_formalization_request(case_id)
+        original, original_messages, strict, original_expected = probe._native_typed_formalization_request(
+            case_id, strict_validation=True,
+        )
+        self.assertEqual((binding, messages, expected), (original, original_messages, original_expected))
+        for schema in (generation, strict):
+            Draft202012Validator.check_schema(schema)
+        for keyword in ("oneOf", "prefixItems", "const", "pattern"):
+            self.assertNotIn('"' + keyword + '"', json.dumps(generation))
+        snapshot = {"kind": "snapshot", "entity": "tank", "property": "volume",
+                    "unit": "L", "step": 0, "value": [1, 2]}
+        valid = {"statements": [snapshot], "candidate": snapshot}
+        self.assertTrue(Draft202012Validator(generation).is_valid(valid))
+        self.assertTrue(Draft202012Validator(strict).is_valid(valid))
+        for bad in (dict(snapshot, value=[1, -2]), dict(snapshot, entity="bad name")):
+            payload = {"statements": [bad], "candidate": snapshot}
+            self.assertTrue(Draft202012Validator(generation).is_valid(payload))
+            self.assertFalse(Draft202012Validator(strict).is_valid(payload))
+            report = probe._inspect_native_typed_formalization(json.dumps(payload), binding, case_id)
+            self.assertEqual(report["typed_projection_status"], "schema_rejected")
+            self.assertEqual(report["formalization_status"], "rejected")
+            self.assertIsNone(report["qualified_deduction_match"])
+
     def test_native_typed_projection_reuses_canonical_fidelity(self):
         from scripts.ci import ollama_live_cancellation_probe as probe
         from jsonschema import Draft202012Validator

@@ -521,10 +521,36 @@ def _inspect_native_compact_formalization(raw: str, binding, case_id: str) -> di
     return report
 
 
-_TYPED_FORMALIZATION_PROMPT_VERSION = "typed_formalization_projection_v1"
+_TYPED_FORMALIZATION_PROMPT_VERSION = "typed_formalization_projection_v2_portable_schema"
+_TYPED_FORMALIZATION_VALIDATION_VERSION = "typed_formalization_projection_v1"
 
 
-def _native_typed_formalization_request(case_id: str):
+def _portable_typed_generation_schema(strict_schema: dict) -> dict:
+    """Translate generation constraints only; strict validation stays authoritative."""
+    def portable(node):
+        if isinstance(node, list):
+            return [portable(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        result = {key: portable(value) for key, value in node.items()
+                  if key not in {"oneOf", "const", "prefixItems", "pattern", "items"}}
+        if "oneOf" in node:
+            result["anyOf"] = portable(node["oneOf"])
+        if "const" in node:
+            result["type"] = "string"
+            result["enum"] = [node["const"]]
+        if "prefixItems" in node:
+            # The strict positional validator still rejects nonpositive denominators.
+            result["items"] = {"type": "integer", "minimum": -10**12, "maximum": 10**12}
+        elif "items" in node:
+            result["items"] = portable(node["items"])
+        return result
+
+    return portable(strict_schema)
+
+
+
+def _native_typed_formalization_request(case_id: str, *, strict_validation: bool = False):
     """Alternative synthetic wire; preserve the frozen compact-v4 control."""
     binding, _, _, expected = _native_formalization_calibration_request(case_id)
     symbol = {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.:-]{0,63}$", "maxLength": 64}
@@ -585,7 +611,7 @@ def _native_typed_formalization_request(case_id: str):
             {"premise": binding.premises[0], "candidate": binding.candidate},
             ensure_ascii=False, separators=(",", ":"))},
     ]
-    return binding, messages, schema, expected
+    return binding, messages, (schema if strict_validation else _portable_typed_generation_schema(schema)), expected
 
 
 def _inspect_native_typed_formalization(raw: str, binding, case_id: str) -> dict:
@@ -594,7 +620,7 @@ def _inspect_native_typed_formalization(raw: str, binding, case_id: str) -> dict
     from ai_karen_engine.services.response.response_validator import _unique_json_object
     from scripts.ci.reviewed_formalization import serialize_native_typed_projection
 
-    expected, _, schema, _ = _native_typed_formalization_request(case_id)
+    expected, _, schema, _ = _native_typed_formalization_request(case_id, strict_validation=True)
     if binding != expected:
         raise LiveInferenceProofError("native_typed_formalization_fixture_unverified")
     status = "invalid_input"
@@ -613,7 +639,8 @@ def _inspect_native_typed_formalization(raw: str, binding, case_id: str) -> dict
             pass
     report = _inspect_native_compact_formalization(projected, binding, case_id)
     report.update(typed_projection_status=status,
-                  typed_formalization_prompt_version=_TYPED_FORMALIZATION_PROMPT_VERSION)
+                  typed_formalization_prompt_version=_TYPED_FORMALIZATION_PROMPT_VERSION,
+                  typed_formalization_validation_version=_TYPED_FORMALIZATION_VALIDATION_VERSION)
     return report
 
 
