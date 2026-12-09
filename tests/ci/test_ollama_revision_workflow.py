@@ -265,6 +265,34 @@ exit "$SMOKE_STATUS"
         self.assertEqual(workflow.count("OLLAMA_CI_IMAGE: ollama/ollama@sha256:"), 1)
         self.assertEqual(workflow.count("OLLAMA_CI_MODEL: qwen3:4b-instruct"), 1)
 
+    def test_representative_native_model_selection_is_reviewed_and_isolated(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        required, diagnostic = workflow.split("\n  native-scheduling-comparison:\n", 1)
+        self.assertIn('options: [reference, "llama3.2:3b", "gemma3:4b", "mistral:7b-instruct"]', required)
+        self.assertIn("native_model_terms_reviewed:\n", required)
+        self.assertNotIn("NATIVE_DIAGNOSTIC_MODEL:", required)
+        self.assertNotIn("export OLLAMA_CI_MODEL=", required)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_model || 'reference'", diagnostic)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.native_model_terms_reviewed == true", diagnostic)
+        start = diagnostic.index('          case "$NATIVE_DIAGNOSTIC_MODEL" in\n')
+        end = diagnostic.index("          esac\n", start) + len("          esac\n")
+        guard = textwrap.dedent(diagnostic[start:end])
+        for candidate in ("reference", "llama3.2:3b", "gemma3:4b", "mistral:7b-instruct", "invalid:model", "$(exit 0)"):
+            for reviewed in ("true", "false"):
+                with self.subTest(candidate=candidate, reviewed=reviewed):
+                    env = dict(os.environ, OLLAMA_CI_MODEL=MODEL,
+                               NATIVE_DIAGNOSTIC_MODEL=candidate, NATIVE_MODEL_TERMS_REVIEWED=reviewed)
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", guard + '\nprintf "%s" "$OLLAMA_CI_MODEL"'],
+                        env=env, capture_output=True, text=True, timeout=5,
+                    )
+                    allowed = candidate == "reference" or (
+                        candidate in ("llama3.2:3b", "gemma3:4b", "mistral:7b-instruct") and reviewed == "true"
+                    )
+                    self.assertEqual(result.returncode == 0, allowed)
+                    if allowed:
+                        self.assertEqual(result.stdout, MODEL if candidate == "reference" else candidate)
+
     def test_native_scheduling_script_is_bounded_and_requires_opt_in(self):
         script = ROOT / "scripts/ci/ollama_native_scheduling_comparison.sh"
         subprocess.run(["bash", "-n", str(script)], check=True, timeout=5)

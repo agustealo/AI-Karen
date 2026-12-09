@@ -19,6 +19,15 @@ on:
         description: Run isolated scheduling and structured-cost native diagnostics
         type: boolean
         default: false
+      native_diagnostic_model:
+        description: Representative model for isolated native diagnostics only
+        type: choice
+        options: [reference, "llama3.2:3b", "gemma3:4b", "mistral:7b-instruct"]
+        default: reference
+      native_model_terms_reviewed:
+        description: Confirm selected nonreference model terms and runner capacity were reviewed
+        type: boolean
+        default: false
       native_diagnostic_mode:
         description: Select isolated native diagnostic comparison
         type: choice
@@ -357,11 +366,25 @@ jobs:
         shell: bash
         env:
           KAREN_CI_OLLAMA_SCHEDULING_PROOF: enabled
+          NATIVE_DIAGNOSTIC_MODEL: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_model || 'reference' }}
+          NATIVE_MODEL_TERMS_REVIEWED: ${{ github.event_name == 'workflow_dispatch' && inputs.native_model_terms_reviewed == true && 'true' || 'false' }}
           NATIVE_DIAGNOSTIC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_mode || (contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-typed') && 'semantic-transfer-typed' || contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-compact') && 'semantic-transfer-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-compact-semantic-isolation') && 'semantic-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-envelope-isolation') && 'envelope-cost' || contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-isolation') && 'scheduling' || contains(github.event.pull_request.labels.*.name, 'ci:native-compact-formalization') && 'semantic-formalization-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-formalization-calibration') && 'semantic-formalization' || contains(github.event.pull_request.labels.*.name, 'ci:native-semantic-calibration') && 'semantic-compact' || 'envelope-cost') }}
           PYTHONPATH: src
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # Nonreference selection is diagnostic-only, explicitly reviewed and bounded.
+          case "$NATIVE_DIAGNOSTIC_MODEL" in
+            reference) ;;
+            llama3.2:3b|gemma3:4b|mistral:7b-instruct)
+              if [[ "$NATIVE_MODEL_TERMS_REVIEWED" != true ]]; then
+                echo "Representative candidate requires model terms and capacity review" >&2
+                exit 1
+              fi
+              export OLLAMA_CI_MODEL="$NATIVE_DIAGNOSTIC_MODEL"
+              ;;
+            *) echo "Unsupported representative model" >&2; exit 1 ;;
+          esac
           bash -n scripts/ci/ollama_native_scheduling_comparison.sh
           bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"
 
