@@ -9,9 +9,12 @@ from proof_native_pdf import pdf, stream, require
 from proof_semantic_layout import BASELINE, FixtureSpec, TableSpec, source_oracle, measure_layout
 
 
-def render_document(rows, cells):
+def render_document(rows, cells, columns=None):
     commands = [f"BT /{'F1' if role == 'text' else 'F2'} {size} Tf 60 {y} Td ({text}) Tj ET"
-                for text, role, size, y in rows]
+                for text, role, size, y in rows] if columns is None else [
+        f"BT /{'F1' if role == 'text' else 'F2'} {size} Tf {x} {y} Td ({text}) Tj ET"
+        for text, role, size, y, x in columns
+    ]
     cols, width, top = len(cells[0]), 144, 560
     bottom, right = top - 32 * len(cells), 60 + cols * width
     for i in range(len(cells) + 1):
@@ -39,15 +42,16 @@ class CorpusEntry:
     spec: FixtureSpec
 
 
-def entry(identity, partition, digest, rows, cells):
+def entry(identity, partition, digest, rows, cells, columns=None):
     return CorpusEntry(partition, FixtureSpec(
         fixture_id=identity,
-        render=lambda: render_document(rows, cells),
+        render=lambda: render_document(rows, cells, columns),
         sha256=digest,
         source_pages=(tuple(row[0] for row in rows) + tuple(v for row in cells for v in row),),
         passages=tuple((1, text, role) for text, role, _, _ in rows),
         table=TableSpec(1, cells, frozenset((0, c) for c in range(len(cells[0])))),
         scope="authored_independent_semantic_measurement",
+        source_order_exact=columns is None,
     ))
 
 
@@ -68,6 +72,16 @@ CORPUS = (
           "b55bb87c9977a84d35f53391c0bf286f7a0a50e01d0bd76ec39205bbb601d3d2",
           (("Procurement schedule", "title", 24, 740,), ("Approved requisitions", "section_header", 17, 690,), ("Confirm supplier quotations independently.", "text", 12, 650,), ("Release orders after budget approval.", "text", 12, 620,),),
           (("Item", "Units", "Rate",), ("Gasket", "36", "8",), ("Valve", "14", "52",), ("Filter", "25", "19",),)),
+    entry("coastal-monitoring-v1", "calibration",
+          "011e1f1830435434182fb2f37d68c17c17450ed06ec1d2deb6b8ee4cb27f1c12",
+          (("Coastal monitoring bulletin", "title", 24, 740,), ("Tidal observations", "section_header", 16, 690,), ("Measure currents daily.", "text", 12, 665,), ("Archive buoy readings.", "text", 12, 640,), ("Habitat observations", "section_header", 16, 690,), ("Inspect nesting areas.", "text", 12, 665,), ("Log shoreline changes.", "text", 12, 640,),),
+          (("Station", "Depth",), ("Harbor", "18",), ("Lagoon", "7",),),
+          columns=(("Coastal monitoring bulletin", "title", 24, 740, 60,), ("Tidal observations", "section_header", 16, 690, 60,), ("Measure currents daily.", "text", 12, 665, 60,), ("Archive buoy readings.", "text", 12, 640, 60,), ("Habitat observations", "section_header", 16, 690, 330,), ("Inspect nesting areas.", "text", 12, 665, 330,), ("Log shoreline changes.", "text", 12, 640, 330,),)),
+    entry("archive-conservation-v1", "evaluation",
+          "c6dc66745f1680b7b6275e0e6c76d661b8cba24d9e4f686b7c1421041587a9fa",
+          (("Archive conservation brief", "title", 24, 740,), ("Storage conditions", "section_header", 16, 690,), ("Monitor cabinet humidity.", "text", 12, 665,), ("Separate damaged folders.", "text", 12, 640,), ("Restoration sequence", "section_header", 16, 690,), ("Stabilize fragile bindings.", "text", 12, 665,), ("Document treatment outcomes.", "text", 12, 640,),),
+          (("Collection", "Boxes",), ("Maps", "23",), ("Letters", "41",),),
+          columns=(("Archive conservation brief", "title", 24, 740, 60,), ("Storage conditions", "section_header", 16, 690, 60,), ("Monitor cabinet humidity.", "text", 12, 665, 60,), ("Separate damaged folders.", "text", 12, 640, 60,), ("Restoration sequence", "section_header", 16, 690, 330,), ("Stabilize fragile bindings.", "text", 12, 665, 330,), ("Document treatment outcomes.", "text", 12, 640, 330,),)),
 )
 
 
