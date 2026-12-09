@@ -374,7 +374,10 @@ def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
                  and not text["unexpected"] and text["exact_order"] and table_scores["table_structure_exact"]
                  and header["status"] == "scored"
                  and not header["false_positive"] and not header["false_negative"]
-                 and not table_scores["row_header_flags"] and aligned["exact_page_token_order"])
+                 and not table_scores["row_header_flags"] and aligned["exact_page_token_order"]
+                 and (hierarchy["status"] == "unannotated" or
+                      (hierarchy["correct_heading_levels"] == hierarchy["expected_headings"] and
+                       hierarchy["correct_ancestry"] == hierarchy["expected_passages"])))
         receipt = {"scope": spec.scope, "fixture_id": spec.fixture_id,
                    "fixture_sha256": hashlib.sha256(raw).hexdigest(),
                    "conversion_complete": complete, "text_roles": text,
