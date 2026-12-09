@@ -11,6 +11,7 @@ import io
 import json
 from pathlib import Path
 import re
+from statistics import median
 from typing import Any
 from zipfile import BadZipFile, ZipFile
 
@@ -54,6 +55,42 @@ def _unique_object(pairs):
 
 def _reject_constant(_value):
     raise ValueError("nonfinite_json")
+
+
+METRIC_FIELDS = ("wall_ms", "first_content_ms", "prompt_tokens", "generated_tokens")
+
+
+def _metric_projection(observation: dict[str, Any]) -> dict[str, Any]:
+    """Bounded numeric evidence only; missing measurements are never zero."""
+    result = {}
+    for key in METRIC_FIELDS:
+        value = observation.get(key)
+        if value is not None:
+            types = (int,) if key.endswith("_tokens") else (int, float)
+            _require(type(value) in types and 0 <= value <= 2**31 - 1,
+                     "metric_observation_invalid")
+        result[key] = value
+    wall, first = result["wall_ms"], result["first_content_ms"]
+    _require(wall is None or first is None or first <= wall,
+             "metric_time_order_invalid")
+    return result
+
+
+def _metric_summary(metrics: dict[str, dict[str, Any]], outcomes: dict[str, Any]) -> dict[str, Any]:
+    """Observed wall time includes deadline failures; never estimate uncensored latency."""
+    _require(set(metrics) == set(outcomes), "metric_case_identity_invalid")
+    result = {"planned": len(outcomes), "deadline_exceeded": sum(
+        row["status"] == "deadline_exceeded" for row in outcomes.values()),
+        "wall_scope": "observed_elapsed_including_deadline_censoring", "fields": {}}
+    for key in METRIC_FIELDS:
+        observed = [row[key] for row in metrics.values() if row[key] is not None]
+        timely = [row[key] for case_id, row in metrics.items()
+                  if outcomes[case_id]["within_deadline"] and row[key] is not None]
+        result["fields"][key] = {
+            "observed_count": len(observed), "observed_median": median(observed) if observed else None,
+            "timely_count": len(timely), "timely_median": median(timely) if timely else None,
+        }
+    return result
 
 
 def read_transfer_archive(path: Path, expected_sha256: str) -> dict[str, Any]:
@@ -108,6 +145,7 @@ def read_transfer_archive(path: Path, expected_sha256: str) -> dict[str, Any]:
         )
         expected = {f"{root}/experiment.json", f"{root}/transfer-coverage.json"}
         rows, manifests, containers = [], set(), set()
+        metrics = {}
         for ordinal, case_id in enumerate(ids, 1):
             prefix = f"{root}/trial-{ordinal}-{case_id}"
             expected.update(f"{prefix}/{name}" for name in (
@@ -140,6 +178,13 @@ def read_transfer_archive(path: Path, expected_sha256: str) -> dict[str, Any]:
                 and _canonical(marker.get("observation")) == _canonical(report["structured_resident"]),
                 "trial_identity_or_marker_invalid",
             )
+            observation = report["structured_resident"]
+            _require(observation.get("status") in ("observed", "deadline_exceeded", "unavailable", "not_run"),
+                     "observation_status_invalid")
+            if observation["status"] == "observed":
+                _require(observation.get("formalization_status") in ("proposed", "abstained", "rejected", "incomplete"),
+                         "formalization_status_invalid")
+            metrics[case_id] = _metric_projection(observation)
             manifests.add(manifest)
             containers.add(container)
             rows.append(marker)
@@ -148,8 +193,13 @@ def read_transfer_archive(path: Path, expected_sha256: str) -> dict[str, Any]:
         _require(summary["coverage_complete"] is True
                  and _canonical(summary) == _canonical(read(f"{root}/transfer-coverage.json")),
                  "coverage_summary_mismatch")
-        return {"archive_sha256": expected_sha256, "experiment": exp,
-                "manifest_sha256": manifests.pop(), "summary": summary}
+        # Preserve only source-owned comparison metadata, not arbitrary archive fields.
+        experiment = {key: exp[key] for key in (
+            *MATCHED_FIELDS, "scope", "checkout_sha", "model", "executed_model_revision_proven",
+        ) if key in exp}
+        return {"archive_sha256": expected_sha256, "experiment": experiment,
+                "manifest_sha256": manifests.pop(), "summary": summary,
+                "metrics": metrics, "metric_summary": _metric_summary(metrics, summary["outcomes"])}
 
 
 def compare_transfer_archives(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
@@ -168,6 +218,7 @@ def compare_transfer_archives(left: dict[str, Any], right: dict[str, Any]) -> di
         "workload_sha256": a["workload_sha256"],
         "same_checkout": a["checkout_sha"] == b["checkout_sha"],
         "same_model_manifest": left["manifest_sha256"] == right["manifest_sha256"],
+        "same_model_tag": a["model"] == b["model"],
         "host_equivalence_proven": False,
         "executed_model_revision_proven": False,
         "governed_execution_proven": False,
@@ -177,7 +228,9 @@ def compare_transfer_archives(left: dict[str, Any], right: dict[str, Any]) -> di
         "right": {key: right[key] for key in ("archive_sha256", "manifest_sha256", "experiment")},
         "left_counts": sa["counts"], "right_counts": sb["counts"],
         "count_delta": {key: sb["counts"][key] - value for key, value in sa["counts"].items()},
-        "cases": {case_id: {"left": sa["outcomes"][case_id], "right": sb["outcomes"][case_id]}
+        "left_metrics": left["metric_summary"], "right_metrics": right["metric_summary"],
+        "cases": {case_id: {"left": sa["outcomes"][case_id], "right": sb["outcomes"][case_id],
+                            "left_metrics": left["metrics"][case_id], "right_metrics": right["metrics"][case_id]}
                   for case_id in ids},
     }
 

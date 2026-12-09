@@ -957,6 +957,10 @@ elif name != "curl":
             report = compare_transfer_archives(left, right)
             self.assertEqual(report["planned"], len(ids))
             self.assertEqual(report["count_delta"]["qualified"], -1)
+            self.assertEqual(report["right_metrics"]["fields"]["wall_ms"]["observed_count"], len(ids) - 1)
+            self.assertEqual(report["right_metrics"]["deadline_exceeded"], 1)
+            self.assertIsNone(report["cases"][ids[0]]["right_metrics"]["wall_ms"])
+            self.assertFalse(report["same_model_tag"])
             self.assertFalse(report["same_model_manifest"])
             self.assertFalse(report["production_qualification"])
             self.assertFalse(report["host_equivalence_proven"])
@@ -973,6 +977,49 @@ elif name != "curl":
                 right_path, "other:fixture", "2" * 64, changed_workload=True))
             with self.assertRaises(ValueError):
                 compare_transfer_archives(left, right)
+
+    def test_native_transfer_metric_projection_preserves_missing_and_censored_observations(self):
+        from scripts.ci.compare_native_transfer_evidence import (
+            _metric_projection, _metric_summary,
+        )
+
+        metrics = {
+            "completed": _metric_projection({
+                "wall_ms": 15000, "first_content_ms": 4000, "prompt_tokens": 100,
+                "generated_tokens": 20,
+            }),
+            "deadline": _metric_projection({"wall_ms": 30001, "first_content_ms": 12000}),
+            "unavailable": _metric_projection({}),
+        }
+        outcomes = {
+            "completed": {"status": "rejected", "within_deadline": True},
+            "deadline": {"status": "deadline_exceeded", "within_deadline": False},
+            "unavailable": {"status": "unavailable", "within_deadline": False},
+        }
+        report = _metric_summary(metrics, outcomes)
+        self.assertEqual(report["planned"], 3)
+        self.assertEqual(report["deadline_exceeded"], 1)
+        self.assertEqual(report["fields"]["wall_ms"], {
+            "observed_count": 2, "observed_median": 22500.5,
+            "timely_count": 1, "timely_median": 15000,
+        })
+        self.assertEqual(report["fields"]["generated_tokens"], {
+            "observed_count": 1, "observed_median": 20,
+            "timely_count": 1, "timely_median": 20,
+        })
+        self.assertIsNone(metrics["deadline"]["generated_tokens"])
+        empty = _metric_summary({"unavailable": metrics["unavailable"]}, {
+            "unavailable": outcomes["unavailable"],
+        })
+        self.assertIsNone(empty["fields"]["wall_ms"]["observed_median"])
+        for invalid in (
+            {"wall_ms": True}, {"wall_ms": float("nan")}, {"wall_ms": float("inf")},
+            {"wall_ms": -1}, {"prompt_tokens": 2.5}, {"wall_ms": 1, "first_content_ms": 2},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                _metric_projection(invalid)
+        with self.assertRaises(ValueError):
+            _metric_summary({}, outcomes)
 
     def test_native_transfer_selection_and_compact_scoring(self):
         from scripts.ci import ollama_live_cancellation_probe as probe
