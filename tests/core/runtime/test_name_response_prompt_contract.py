@@ -44,7 +44,7 @@ def test_task_continuation_and_delegated_agency_are_canonical():
 def test_fixed_conversation_instruction_stays_within_reviewed_character_budget():
     # This is a static footprint guard, not a tokenizer or latency guarantee.
     # Preserve the behavioral assertions above when changing the contract.
-    assert len(_EVIDENCE_FIRST_INSTRUCTION) <= 3650
+    assert len(_EVIDENCE_FIRST_INSTRUCTION) <= 3297
 
 
 def test_compact_contract_retains_evidence_and_authority_boundaries():
