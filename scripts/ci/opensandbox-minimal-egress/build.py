@@ -84,6 +84,8 @@ COPY components/egress/scripts/cleanup.sh /opt/opensandbox-egress/cleanup.sh
 RUN chmod 0755 /opt/opensandbox-egress/cleanup.sh \\
     && ln -s /opt/opensandbox-egress/egress /egress \\
     && ln -s /opt/opensandbox-egress/egress-trace /usr/local/bin/egress-trace
+# Lab-only native redirect profile; no automatic xtables fallback.
+ENV OPENSANDBOX_EGRESS_REDIRECT_BACKEND=nft
 # Lab-only entrypoint: no restart supervisor until restart-fence proof exists.
 ENTRYPOINT ["/opt/opensandbox-egress/egress"]
 """

@@ -12,6 +12,11 @@ func TestKarenBasicProfile(t *testing.T) {
 		{"OPENSANDBOX_EGRESS_MODE", "dns"},
 		{"OPENSANDBOX_EGRESS_MODE", "forward"},
 		{"OPENSANDBOX_EGRESS_MODE", "typo"},
+		{"OPENSANDBOX_EGRESS_REDIRECT_BACKEND", ""},
+		{"OPENSANDBOX_EGRESS_REDIRECT_BACKEND", "auto"},
+		{"OPENSANDBOX_EGRESS_REDIRECT_BACKEND", "iptables"},
+		{"OPENSANDBOX_EGRESS_REDIRECT_BACKEND", "NFT"},
+		{"OPENSANDBOX_EGRESS_REDIRECT_BACKEND", " nft "},
 		{"OPENSANDBOX_EGRESS_PROFILE", "fast-sandbox"},
 		{"OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT", "true"},
 		{"OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT", "1"},
@@ -23,14 +28,14 @@ func TestKarenBasicProfile(t *testing.T) {
 		{"OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE", "credential-bound"},
 	} {
 		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
-			env := map[string]string{"OPENSANDBOX_EGRESS_MODE": "dns+nft", "OPENSANDBOX_EGRESS_TOKEN": "abcdefghijklmnopqrstuvwxyz123456"}
+			env := map[string]string{"OPENSANDBOX_EGRESS_MODE": "dns+nft", "OPENSANDBOX_EGRESS_REDIRECT_BACKEND": "nft", "OPENSANDBOX_EGRESS_TOKEN": "abcdefghijklmnopqrstuvwxyz123456"}
 			env[tc.key] = tc.value
 			if validateKarenBasicProfile(func(key string) string { return env[key] }) == nil {
 				t.Fatal("unsafe configuration accepted")
 			}
 		})
 	}
-	env := map[string]string{"OPENSANDBOX_EGRESS_MODE": "dns+nft", "OPENSANDBOX_EGRESS_TOKEN": "abcdefghijklmnopqrstuvwxyz123456",
+	env := map[string]string{"OPENSANDBOX_EGRESS_MODE": "dns+nft", "OPENSANDBOX_EGRESS_REDIRECT_BACKEND": "nft", "OPENSANDBOX_EGRESS_TOKEN": "abcdefghijklmnopqrstuvwxyz123456",
 		"OPENSANDBOX_EGRESS_PROFILE": "sidecar", "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT": "false"}
 	if err := validateKarenBasicProfile(func(key string) string { return env[key] }); err != nil {
 		t.Fatal(err)
