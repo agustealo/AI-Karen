@@ -167,6 +167,22 @@ class CorpusTest(unittest.TestCase):
                     self.assertLess(bad["correct_heading_levels"], 4)
                     self.assertLess(bad["correct_ancestry"], 8)
 
+    def test_invalid_observed_heading_levels_receive_no_credit(self):
+        for spec in (e.spec for e in CORPUS if e.spec.heading_levels):
+            levels = {(p, t): n for p, t, n in spec.heading_levels}
+            rows = [{"page": p, "text": t, "role": role, "level": levels.get((p, t))}
+                    for p, t, role in spec.passages]
+            for invalid in (True, 1.0, False, 0, -1, "1", None):
+                with self.subTest(fixture=spec.fixture_id, invalid=invalid):
+                    changed = [dict(row, level=invalid) if row["level"] == 1 else row
+                               for row in rows]
+                    result = score_heading_hierarchy(spec.passages, changed, spec.heading_levels)
+                    self.assertEqual(result["correct_heading_levels"], 2)
+                    for match in result["matches"]:
+                        if match["expected_level"] == 1:
+                            self.assertFalse(match["level_exact"])
+                            self.assertFalse(match["ancestry_exact"])
+
     def test_heading_annotation_validation(self):
         spec = CORPUS[-1].spec
         for levels in (spec.heading_levels[:-1], spec.heading_levels + spec.heading_levels[:1],
