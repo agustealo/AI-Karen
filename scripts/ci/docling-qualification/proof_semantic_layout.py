@@ -91,12 +91,22 @@ class FixtureSpec:
     # Geometry-aware fixtures may have a physical extraction order distinct
     # from their authored logical reading order.
     source_order_exact: bool = True
+    # Explicit authored heading levels, keyed by page and exact text.
+    heading_levels: tuple[tuple[int, str, int], ...] = ()
 
     def __post_init__(self):
         require(bool(self.fixture_id) and bool(self.source_pages), "invalid fixture identity")
         require(1 <= self.table.page <= len(self.source_pages), "invalid table page")
         require(all(1 <= page <= len(self.source_pages) and bool(text.strip()) and bool(role)
                     for page, text, role in self.passages), "invalid expected passage")
+        keys = [(p, t) for p, t, _ in self.heading_levels]
+        require(len(keys) == len(set(keys)), "duplicate expected heading")
+        require(all(type(level) is int and level > 0 and
+                    self.passages.count((p, t, "section_header")) == 1
+                    for p, t, level in self.heading_levels), "invalid expected heading")
+        if self.heading_levels:
+            require(set(keys) == {(p, t) for p, t, role in self.passages
+                                  if role == "section_header"}, "incomplete expected headings")
 
 
 BASELINE_TABLE = TableSpec(2, CELLS, frozenset(EXPECTED_HEADER))
@@ -224,6 +234,69 @@ def score_reading_order(expected, observed):
             "pages": pages}
 
 
+def score_heading_hierarchy(expected, observed, levels):
+    """Compare explicit heading levels and logical section ancestry.
+
+    This measures the SDK heading-level sequence, not the document-tree
+    parent pointers. No typography-based repair or inferred missing levels.
+    """
+    if not levels:
+        return {"status": "unannotated"}
+    wanted = {(p, t): level for p, t, level in levels}
+    def paths(rows):
+        stack = []
+        result = {}
+        for row in rows:
+            key = (row["page"], row["text"])
+            role = row["role"]
+            if role == "title":
+                stack = []
+            if role == "section_header":
+                level = row.get("level")
+                if type(level) is not int or level < 1:
+                    stack = [(None, key)]
+                else:
+                    while stack and stack[-1][0] is not None and stack[-1][0] >= level:
+                        stack.pop()
+                    stack.append((level, key))
+            result.setdefault(key, []).append((role, row.get("level"), tuple(stack)))
+        return result
+    expected_rows = [{"page": p, "text": t, "role": role, "level": wanted.get((p, t))}
+                     for p, t, role in expected]
+    target = paths(expected_rows)
+    actual = paths(observed)
+    matches = []
+    for p, t, role in expected:
+        key = (p, t)
+        candidates = actual.get(key, [])
+        valid = len(candidates) == 1 and len(target[key]) == 1
+        predicted = candidates[0] if valid else None
+        expected_path = target[key][0][2]
+        ancestry_exact = (valid and predicted[0] == role and predicted[2] == expected_path)
+        matches.append({"page": p, "text": t, "role": role,
+                        "expected_level": wanted.get(key),
+                        "actual_level": predicted[1] if predicted else None,
+                        "level_exact": (valid and predicted[0] == "section_header" and
+                                        predicted[1] == wanted[key]) if key in wanted else None,
+                        "expected_ancestry": expected_path,
+                        "actual_ancestry": predicted[2] if predicted else None,
+                        "ancestry_exact": ancestry_exact})
+    return {"status": "measured", "expected_headings": len(levels),
+            "correct_heading_levels": sum(m["level_exact"] is True for m in matches),
+            "expected_passages": len(expected),
+            "correct_ancestry": sum(m["ancestry_exact"] for m in matches),
+            "matches": matches}
+
+
+def role_confusion(text_scores):
+    """Strict passage matching; missing and ambiguous are explicit outcomes."""
+    counts = Counter((m["expected"], "missing" if m["matches"] == 0 else
+                      "ambiguous" if m["matches"] != 1 else m["actual"])
+                     for m in text_scores["matches"])
+    return [{"expected": expected, "observed": observed, "count": count}
+            for (expected, observed), count in sorted(counts.items())]
+
+
 def score_headers(actual, expected=BASELINE_TABLE.column_headers):
     return {"expected": len(expected), "true_positive": len(expected & actual),
             "false_positive": len(actual - expected),
@@ -289,10 +362,11 @@ def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
                 pages = {loc.page_no for loc in item.prov}
                 observed.append({"page": next(iter(pages)) if len(pages) == 1 else None,
                                  "text": item.text.strip(), "role": item.label.value,
-                                 "ref": item.self_ref})
+                                 "ref": item.self_ref, "level": getattr(item, "level", None)})
         text = score_text(expected, observed)
         aligned = score_aligned_content(expected, observed)
         reading_order = score_reading_order(expected, observed)
+        hierarchy = score_heading_hierarchy(expected, observed, spec.heading_levels)
         table_scores = score_tables(doc.tables, spec.table)
         header = table_scores["column_headers"]
         complete = result.status == ConversionStatus.SUCCESS and set(doc.pages) == set(range(1, len(spec.source_pages) + 1))
@@ -305,6 +379,7 @@ def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
                    "fixture_sha256": hashlib.sha256(raw).hexdigest(),
                    "conversion_complete": complete, "text_roles": text,
                    "aligned_content": aligned, "reading_order": reading_order,
+                   "heading_hierarchy": hierarchy, "role_confusion": role_confusion(text),
                    **table_scores,
                    "fixture_semantics_exact": exact,
                    "layout_classification_qualified": False,
