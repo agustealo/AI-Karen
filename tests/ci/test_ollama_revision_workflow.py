@@ -877,6 +877,103 @@ elif name != "curl":
                 changed = dict(rows[0], observation=dict(rows[0]["observation"], **change))
                 self.assertEqual(summarize([changed, *rows[1:]])["counts"]["qualified"], 10)
 
+    def test_offline_transfer_comparison_preserves_workload_and_full_denominator(self):
+        import hashlib
+        from zipfile import ZipFile
+        from scripts.ci import reviewed_formalization as reviewed
+        from scripts.ci.compare_native_transfer_evidence import (
+            compare_transfer_archives, read_transfer_archive,
+        )
+
+        ids = list(reviewed.reviewed_native_transfer_case_ids())
+        digest = reviewed.formalization_comparison_inventory_sha256()
+        root = "semantic-transfer-typed"
+        image = "sha256:" + "a" * 64
+        experiment = {
+            "scope": "same_host_native_scheduling_diagnostic_not_runtime_acceptance",
+            "experiment_mode": root, "executed_model_revision_proven": False,
+            "semantic_case_order": ids, "reviewed_inventory_sha256": digest,
+            "semantic_inventory_sha256": "b" * 64, "workload_sha256": "c" * 64,
+            "checkout_sha": "d" * 40, "deadline_seconds": 30, "max_output_tokens": 512,
+            "parallel_order": [2] * len(ids), "schema_order": ["formalization-typed"] * len(ids),
+            "model": MODEL, "structured_fixture_version": "fixture",
+            "typed_formalization_prompt_version": "typed-test", "image_id": image,
+            "image_pin": "ollama/ollama@" + image,
+        }
+
+        def write_archive(path, model, manifest, *, missing=False, drift=False,
+                          forged=False, changed_workload=False):
+            exp = dict(experiment, model=model)
+            if changed_workload:
+                exp["workload_sha256"] = "f" * 64
+            rows = []
+            with ZipFile(path, "w") as archive:
+                def write(name, record):
+                    archive.writestr(f"{root}/{name}", json.dumps(record))
+
+                write("experiment.json", exp)
+                for ordinal, case_id in enumerate(ids, 1):
+                    _, gold = reviewed.reviewed_native_formalization_case(case_id)
+                    abstain = gold.formal_candidate is None
+                    obs = {
+                        "status": "observed", "wall_ms": 29000, "finish_reason": "stop",
+                        "formalization_status": "abstained" if abstain else "proposed",
+                        "diagnostic_projection_valid": True, "reviewed_interpretation_match": not abstain,
+                        "deduction_matches": not abstain, "qualified_deduction_match": not abstain,
+                        "abstention_matches": abstain,
+                    }
+                    if ordinal == 1 and model != MODEL:
+                        obs = {"status": "deadline_exceeded"}
+                    if missing and ordinal == 1:
+                        continue
+                    arm = f"trial-{ordinal}-{case_id}"
+                    identity = {"trial": ordinal, "configured_parallel_slots": 2, "image_id": image,
+                                "container_id": format(ordinal, "064x"), "manifest_sha256": manifest}
+                    report = dict(exp, manifest_sha256=manifest, semantic_case_id=case_id,
+                                  revision_consistent=True, structured_cost_mode="formalization-typed",
+                                  production_qualification=False, governed_execution_proven=False,
+                                  structured_resident=obs)
+                    if drift and ordinal == 1:
+                        report["manifest_sha256"] = "9" * 64
+                    marker = {"case_id": case_id, "observation": obs}
+                    rows.append(marker)
+                    for filename, record in (
+                        ("identity.json", identity), ("latency.json", report),
+                        ("verified-transfer.json", marker), ("host-before.json", {}),
+                        ("host-after.json", {}),
+                    ):
+                        write(f"{arm}/{filename}", record)
+                summary = reviewed.summarize_native_transfer_evidence(rows)
+                if forged:
+                    summary["counts"]["qualified"] += 1
+                write("transfer-coverage.json", summary)
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        with tempfile.TemporaryDirectory() as directory:
+            left_path = Path(directory) / "left.zip"
+            right_path = Path(directory) / "right.zip"
+            left = read_transfer_archive(left_path, write_archive(left_path, MODEL, "1" * 64))
+            right = read_transfer_archive(right_path, write_archive(right_path, "other:fixture", "2" * 64))
+            report = compare_transfer_archives(left, right)
+            self.assertEqual(report["planned"], len(ids))
+            self.assertEqual(report["count_delta"]["qualified"], -1)
+            self.assertFalse(report["same_model_manifest"])
+            self.assertFalse(report["production_qualification"])
+            self.assertFalse(report["host_equivalence_proven"])
+            self.assertEqual(set(report["cases"]), set(ids))
+            with self.assertRaises(ValueError):
+                compare_transfer_archives(left, left)
+            with self.assertRaises(ValueError):
+                read_transfer_archive(left_path, "0" * 64)
+            for variant in ("missing", "drift", "forged"):
+                with self.subTest(variant=variant), self.assertRaises((ValueError, KeyError)):
+                    read_transfer_archive(right_path, write_archive(
+                        right_path, "other:fixture", "2" * 64, **{variant: True}))
+            right = read_transfer_archive(right_path, write_archive(
+                right_path, "other:fixture", "2" * 64, changed_workload=True))
+            with self.assertRaises(ValueError):
+                compare_transfer_archives(left, right)
+
     def test_native_transfer_selection_and_compact_scoring(self):
         from scripts.ci import ollama_live_cancellation_probe as probe
         from scripts.ci import reviewed_formalization as reviewed
