@@ -107,6 +107,34 @@ retry() {
 record() { printf '%s\n' "$1" | tee -a "$evidence/network-probes.txt"; }
 rules() {
   docker exec "$egress" nft -j list table inet opensandbox > "$evidence/nft-$1.json"
+  for family in ip ip6; do
+    docker exec "$egress" nft -j list table "$family" opensandbox_dns_redirect > "$evidence/redirect-$1-$family.json"
+    python - "$evidence/redirect-$1-$family.json" "$family" <<'PY_REDIRECT'
+import json, sys
+with open(sys.argv[1]) as f:
+    objects = json.load(f)["nftables"]
+family = sys.argv[2]
+table = "opensandbox_dns_redirect"
+assert any(c.get("family") == family and c.get("table") == table
+           and c.get("name") == "output" and c.get("type") == "nat"
+           and c.get("hook") == "output" and c.get("prio") == -100
+           for x in objects if (c := x.get("chain"))), "missing native DNS output redirect"
+protocols = set()
+for obj in objects:
+    rule = obj.get("rule", {})
+    if (rule.get("family"), rule.get("table"), rule.get("chain")) != (family, table, "output"):
+        continue
+    expr = rule.get("expr", [])
+    if not any(e.get("redirect", {}).get("port") == 15353 for e in expr):
+        continue
+    for e in expr:
+        match = e.get("match", {})
+        payload = match.get("left", {}).get("payload", {})
+        if match.get("op") == "==" and match.get("right") == 53 and payload.get("field") == "dport":
+            protocols.add(payload.get("protocol"))
+assert {"tcp", "udp"} <= protocols, "missing native TCP/UDP DNS redirect"
+PY_REDIRECT
+  done
   python - "$evidence/nft-$1.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
