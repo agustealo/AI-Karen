@@ -26,6 +26,48 @@ class ScanEvidenceTests(unittest.TestCase):
         self.assertFalse(out["production_acceptance"])
         self.assertEqual(out["watched_packages"], [{"name": "h2", "version": "4.1.0"}])
 
+    def test_residual_inventory_does_not_conflate_records_and_advisories(self):
+        report = copy.deepcopy(REPORT)
+        report["Results"][0]["Type"] = "debian"
+        report["Results"][0]["Vulnerabilities"] = [
+            {"VulnerabilityID": "CVE-test-a", "PkgName": "a", "Severity": "HIGH",
+             "FixedVersion": "2"},
+            {"VulnerabilityID": "CVE-test-a", "PkgName": "b", "Severity": "HIGH"},
+            {"VulnerabilityID": "CVE-test-b", "PkgName": "a", "Severity": "HIGH",
+             "FixedVersion": " "},
+            {"VulnerabilityID": "CVE-test-a", "PkgName": "c", "Severity": "MEDIUM"},
+        ]
+        out = m.summarize(report, BOM, DB, REF, "arm64")
+        self.assertEqual(out["vulnerability_records"], {"HIGH": 3, "MEDIUM": 1})
+        self.assertEqual(out["distinct_advisory_ids"], 2)
+        self.assertEqual(out["distinct_advisory_ids_by_severity"], {"HIGH": 2, "MEDIUM": 1})
+        self.assertEqual(out["scanner_fix_records_by_severity"],
+                         {"HIGH": {"listed": 1, "not_listed": 2},
+                          "MEDIUM": {"listed": 0, "not_listed": 1}})
+        self.assertEqual(out["serious_package_records"], [
+            {"severity": "HIGH", "type": "debian", "package": "a", "records": 2},
+            {"severity": "HIGH", "type": "debian", "package": "b", "records": 1},
+        ])
+        self.assertFalse(out["production_acceptance"])
+        self.assertEqual(out["applicability_review"], "required")
+
+    def test_invalid_finding_metadata_fails(self):
+        for mutation in ({"VulnerabilityID": ""}, {"Severity": "HIGHISH"},
+                         {"FixedVersion": []}, {"PkgName": ""}):
+            report = copy.deepcopy(REPORT)
+            report["Results"][0]["Vulnerabilities"][0].update(mutation)
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                m.summarize(report, BOM, DB, REF, "arm64")
+
+    def test_zero_findings_are_not_clearance(self):
+        report = copy.deepcopy(REPORT)
+        report["Results"][0]["Vulnerabilities"] = []
+        out = m.summarize(report, BOM, DB, REF, "arm64")
+        self.assertEqual(out["distinct_advisory_ids"], 0)
+        self.assertEqual(out["scanner_fix_records_by_severity"], {})
+        self.assertEqual(out["serious_package_records"], [])
+        self.assertFalse(out["production_acceptance"])
+
     def test_wrong_platform_or_digest(self):
         with self.assertRaises(ValueError):
             m.summarize(REPORT, BOM, DB, REF, "amd64")
