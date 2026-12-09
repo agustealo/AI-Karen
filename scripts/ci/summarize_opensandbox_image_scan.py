@@ -63,6 +63,9 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
     require(bom.get("bomFormat") == "CycloneDX" and isinstance(bom.get("components"), list)
             and bool(bom["components"]), "SBOM components missing")
     counts = Counter()
+    advisory_ids: dict[str, set[str]] = {}
+    fix_records = Counter()
+    serious_packages = Counter()
     remediations = {"libzstd1": set(), "golang.org/x/net": set()}
     target_advisories = {"CVE-2026-124851", "CVE-2026-78661", "CVE-2026-78669"}
     remaining_target_advisories = set()
@@ -82,7 +85,22 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
                 watched.add((name, pkg.get("Version", "")))
         for vuln in row.get("Vulnerabilities") or []:
             severity = vuln.get("Severity", "UNKNOWN")
+            require(severity in {"CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"},
+                    "invalid vulnerability severity")
             counts[severity] += 1
+            advisory = vuln.get("VulnerabilityID")
+            require(isinstance(advisory, str) and bool(advisory.strip()),
+                    "missing vulnerability identity")
+            advisory_ids.setdefault(severity, set()).add(advisory)
+            fixed = vuln.get("FixedVersion", "")
+            require(isinstance(fixed, str), "invalid fixed version")
+            if fixed.strip():
+                fix_records[severity] += 1
+            if severity in {"HIGH", "CRITICAL"}:
+                package = vuln.get("PkgName")
+                require(isinstance(package, str) and bool(package.strip()),
+                        "missing serious finding package")
+                serious_packages[(severity, row.get("Type") or "unknown", package)] += 1
             if vuln.get("VulnerabilityID") in target_advisories:
                 remaining_target_advisories.add(vuln["VulnerabilityID"])
             if vuln.get("PkgName", "").lower() in {"mitmproxy", "h2", "hyperframe"}:
@@ -103,6 +121,16 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
             "database": database, "package_records": package_count,
             "sbom_components": len(bom["components"]), "license_records": license_count,
             "vulnerability_records": dict(sorted(counts.items())),
+            "distinct_advisory_ids": len(set().union(*advisory_ids.values())),
+            "distinct_advisory_ids_by_severity": {
+                severity: len(ids) for severity, ids in sorted(advisory_ids.items())},
+            "scanner_fix_records_by_severity": {
+                severity: {"listed": fix_records[severity],
+                           "not_listed": count - fix_records[severity]}
+                for severity, count in sorted(counts.items())},
+            "serious_package_records": [
+                {"severity": severity, "type": kind, "package": package, "records": count}
+                for (severity, kind, package), count in sorted(serious_packages.items())],
             "watched_packages": [{"name": n, "version": v} for n, v in sorted(watched)],
             "watched_findings": findings,
             "remediation_packages": {k: sorted(v) for k, v in remediations.items()},
