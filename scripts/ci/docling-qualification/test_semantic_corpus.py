@@ -5,15 +5,15 @@ from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from semantic_corpus import CORPUS, validate_corpus, measure_corpus
-from proof_semantic_layout import BASELINE
+from proof_semantic_layout import BASELINE, score_reading_order, source_oracle
 
 
 class CorpusTest(unittest.TestCase):
     def test_actual_python_bytes_and_independent_source(self):
         validate_corpus()
-        self.assertEqual(len(CORPUS), 4)
-        self.assertEqual(sum(e.partition == "calibration" for e in CORPUS), 2)
-        self.assertEqual(sum(e.partition == "evaluation" for e in CORPUS), 2)
+        self.assertEqual(len(CORPUS), 6)
+        self.assertEqual(sum(e.partition == "calibration" for e in CORPUS), 3)
+        self.assertEqual(sum(e.partition == "evaluation" for e in CORPUS), 3)
         for item in CORPUS:
             with self.subTest(fixture=item.spec.fixture_id):
                 self.assertEqual(hashlib.sha256(item.spec.render()).hexdigest(), item.spec.sha256)
@@ -66,14 +66,14 @@ class CorpusTest(unittest.TestCase):
                     "text_roles": {"correct": 1, "expected": 4}, "table_structure_exact": False}
         with patch("semantic_corpus.measure_layout", side_effect=receipt) as measure:
             result = measure_corpus(Mock(), Mock())
-            self.assertEqual(measure.call_count, 4)
+            self.assertEqual(measure.call_count, 6)
         self.assertFalse(result["layout_classification_qualified"])
         for partition, group in result["partitions"].items():
-            self.assertEqual(group["fixture_count"], 2)
-            self.assertEqual(group["aligned_correct"], 4)
-            self.assertEqual(group["aligned_expected"], 8)
-            self.assertEqual(group["strict_correct"], 2)
-            self.assertEqual(group["strict_expected"], 8)
+            self.assertEqual(group["fixture_count"], 3)
+            self.assertEqual(group["aligned_correct"], 6)
+            self.assertEqual(group["aligned_expected"], 12)
+            self.assertEqual(group["strict_correct"], 3)
+            self.assertEqual(group["strict_expected"], 12)
             self.assertEqual(group["exact_fixtures"], 0)
             self.assertEqual(group["exact_tables"], 0)
             self.assertEqual([r["fixture_id"] for r in group["fixtures"]],
@@ -85,6 +85,50 @@ class CorpusTest(unittest.TestCase):
         }):
             with self.assertRaisesRegex(RuntimeError, "receipt identity or status mismatch"):
                 measure_corpus(Mock(), Mock())
+
+
+    def test_multicolumn_order_negative_controls(self):
+        for item in CORPUS[-2:]:
+            expected = item.spec.passages
+            rows = [{"page": p, "text": t, "role": "wrong"} for p, t, _ in expected]
+            with self.subTest(fixture=item.spec.fixture_id):
+                self.assertTrue(score_reading_order(expected, rows)["exact_order"])
+                reversed_columns = rows[:1] + rows[4:] + rows[1:4]
+                interleaved = rows[:1] + [rows[i] for i in (1, 4, 2, 5, 3, 6)]
+                for wrong in (reversed_columns, interleaved):
+                    result = score_reading_order(expected, wrong)
+                    self.assertTrue(result["tokens_conserved"])
+                    self.assertFalse(result["exact_order"])
+                    self.assertLess(result["pages"][0]["correct_unique_token_pairs"],
+                                    result["pages"][0]["unique_token_pairs"])
+                for wrong in (rows[:-1], rows + rows[-1:],
+                              rows[:-1] + [dict(rows[-1], page=2)]):
+                    result = score_reading_order(expected, wrong)
+                    self.assertFalse(result["tokens_conserved"])
+                    self.assertFalse(result["exact_order"])
+                    self.assertIsNone(result["pages"][0]["correct_unique_token_pairs"])
+
+    def test_multicolumn_source_geometry(self):
+        import pypdfium2
+        for item in CORPUS[-2:]:
+            raw = item.spec.render()
+            source_oracle(raw, item.spec)
+            doc = pypdfium2.PdfDocument(raw)
+            try:
+                page = doc[0]
+                try:
+                    text = page.get_textpage()
+                    try:
+                        left = text.get_text_bounded(left=50, bottom=620, right=300, top=710)
+                        right = text.get_text_bounded(left=320, bottom=620, right=590, top=710)
+                        self.assertEqual(left.split(), " ".join(t for _, t, _ in item.spec.passages[1:4]).split())
+                        self.assertEqual(right.split(), " ".join(t for _, t, _ in item.spec.passages[4:]).split())
+                    finally:
+                        text.close()
+                finally:
+                    page.close()
+            finally:
+                doc.close()
 
 
 if __name__ == "__main__":

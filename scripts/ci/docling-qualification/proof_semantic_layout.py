@@ -88,6 +88,9 @@ class FixtureSpec:
     passages: tuple[tuple[int, str, str], ...]
     table: TableSpec
     scope: str
+    # Geometry-aware fixtures may have a physical extraction order distinct
+    # from their authored logical reading order.
+    source_order_exact: bool = True
 
     def __post_init__(self):
         require(bool(self.fixture_id) and bool(self.source_pages), "invalid fixture identity")
@@ -120,7 +123,10 @@ def source_oracle(raw: bytes, spec: FixtureSpec = BASELINE) -> None:
             try:
                 text_page = page.get_textpage()
                 try:
-                    require(text_page.get_text_bounded().split() == " ".join(expected).split(),
+                    actual = text_page.get_text_bounded().split()
+                    expected_tokens = " ".join(expected).split()
+                    require((actual == expected_tokens if spec.source_order_exact else
+                             Counter(actual) == Counter(expected_tokens)),
                             "layout source oracle mismatch")
                 finally:
                     text_page.close()
@@ -183,6 +189,39 @@ def score_aligned_content(expected, observed):
             "unexpected_page_tokens": sum((observed_counts-expected_counts).values()),
             "exact_page_token_order": expected_tokens == observed_tokens,
             "pages": page_results, "matches": matches}
+
+
+def score_reading_order(expected, observed):
+    """Role-independent, page-qualified token order; never sort model output.
+
+    Exact conservation and exact sequence are separate. Pairwise order is
+    measured only for uniquely occurring expected tokens on a conserved
+    page; repeated tokens remain covered by exact sequence equality.
+    """
+    expected_tokens = [(page, token) for page, text, _ in expected for token in text.split()]
+    actual_tokens = [(row["page"], token) for row in observed for token in row["text"].split()]
+    counts = Counter(expected_tokens)
+    actual_counts = Counter(actual_tokens)
+    conserved = counts == actual_counts
+    pages = []
+    for page in dict.fromkeys(p for p, _ in expected_tokens):
+        want = [t for p, t in expected_tokens if p == page]
+        got = [t for p, t in actual_tokens if p == page]
+        page_conserved = Counter(want) == Counter(got)
+        unique = [t for t in want if counts[(page, t)] == 1]
+        pairs = len(unique) * (len(unique) - 1) // 2
+        correct = None
+        if page_conserved:
+            positions = {t: i for i, t in enumerate(got)}
+            correct = sum(positions[a] < positions[b] for i, a in enumerate(unique)
+                          for b in unique[i+1:])
+        pages.append({"page": page, "tokens_conserved": page_conserved,
+                      "exact_order": want == got, "unique_token_pairs": pairs,
+                      "correct_unique_token_pairs": correct})
+    return {"tokens_conserved": conserved, "exact_order": expected_tokens == actual_tokens,
+            "missing_tokens": sum((counts - actual_counts).values()),
+            "unexpected_tokens": sum((actual_counts - counts).values()),
+            "pages": pages}
 
 
 def score_headers(actual, expected=BASELINE_TABLE.column_headers):
@@ -253,6 +292,7 @@ def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
                                  "ref": item.self_ref})
         text = score_text(expected, observed)
         aligned = score_aligned_content(expected, observed)
+        reading_order = score_reading_order(expected, observed)
         table_scores = score_tables(doc.tables, spec.table)
         header = table_scores["column_headers"]
         complete = result.status == ConversionStatus.SUCCESS and set(doc.pages) == set(range(1, len(spec.source_pages) + 1))
@@ -264,7 +304,7 @@ def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
         receipt = {"scope": spec.scope, "fixture_id": spec.fixture_id,
                    "fixture_sha256": hashlib.sha256(raw).hexdigest(),
                    "conversion_complete": complete, "text_roles": text,
-                   "aligned_content": aligned,
+                   "aligned_content": aligned, "reading_order": reading_order,
                    **table_scores,
                    "fixture_semantics_exact": exact,
                    "layout_classification_qualified": False,
