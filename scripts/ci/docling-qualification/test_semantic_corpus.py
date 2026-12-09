@@ -5,15 +5,16 @@ from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from semantic_corpus import CORPUS, validate_corpus, measure_corpus
-from proof_semantic_layout import BASELINE, score_reading_order, source_oracle
+from proof_semantic_layout import (BASELINE, score_reading_order, source_oracle,
+                                   score_heading_hierarchy, score_text, role_confusion)
 
 
 class CorpusTest(unittest.TestCase):
     def test_actual_python_bytes_and_independent_source(self):
         validate_corpus()
-        self.assertEqual(len(CORPUS), 6)
-        self.assertEqual(sum(e.partition == "calibration" for e in CORPUS), 3)
-        self.assertEqual(sum(e.partition == "evaluation" for e in CORPUS), 3)
+        self.assertEqual(len(CORPUS), 8)
+        self.assertEqual(sum(e.partition == "calibration" for e in CORPUS), 4)
+        self.assertEqual(sum(e.partition == "evaluation" for e in CORPUS), 4)
         for item in CORPUS:
             with self.subTest(fixture=item.spec.fixture_id):
                 self.assertEqual(hashlib.sha256(item.spec.render()).hexdigest(), item.spec.sha256)
@@ -63,19 +64,29 @@ class CorpusTest(unittest.TestCase):
             return {"fixture_id": spec.fixture_id, "fixture_sha256": spec.sha256,
                     "status": "measured", "fixture_semantics_exact": False,
                     "aligned_content": {"correct_passages": 2, "expected_passages": 4},
-                    "text_roles": {"correct": 1, "expected": 4}, "table_structure_exact": False}
+                    "text_roles": {"correct": 1, "expected": 4}, "table_structure_exact": False,
+                    "reading_order": {"exact_order": False, "tokens_conserved": False,
+                                      "missing_tokens": 1, "unexpected_tokens": 0,
+                                      "pages": [{"unique_token_pairs": 6, "correct_unique_token_pairs": None}]},
+                    "heading_hierarchy": {"status": "unannotated"},
+                    "role_confusion": [{"expected": "text", "observed": "missing", "count": 1}]}
         with patch("semantic_corpus.measure_layout", side_effect=receipt) as measure:
             result = measure_corpus(Mock(), Mock())
-            self.assertEqual(measure.call_count, 6)
+            self.assertEqual(measure.call_count, 8)
         self.assertFalse(result["layout_classification_qualified"])
         for partition, group in result["partitions"].items():
-            self.assertEqual(group["fixture_count"], 3)
-            self.assertEqual(group["aligned_correct"], 6)
-            self.assertEqual(group["aligned_expected"], 12)
-            self.assertEqual(group["strict_correct"], 3)
-            self.assertEqual(group["strict_expected"], 12)
+            self.assertEqual(group["fixture_count"], 4)
+            self.assertEqual(group["aligned_correct"], 8)
+            self.assertEqual(group["aligned_expected"], 16)
+            self.assertEqual(group["strict_correct"], 4)
+            self.assertEqual(group["strict_expected"], 16)
             self.assertEqual(group["exact_fixtures"], 0)
             self.assertEqual(group["exact_tables"], 0)
+            self.assertEqual(group["reading_order"]["expected_unique_token_pairs"], 24)
+            self.assertEqual(group["reading_order"]["scored_unique_token_pairs"], 0)
+            self.assertEqual(group["reading_order"]["scored_pair_pages"], 0)
+            self.assertEqual(group["heading_hierarchy"]["unannotated_documents"], 4)
+            self.assertEqual(group["role_confusion"], [{"expected": "text", "observed": "missing", "count": 4}])
             self.assertEqual([r["fixture_id"] for r in group["fixtures"]],
                              [e.spec.fixture_id for e in CORPUS if e.partition == partition])
 
@@ -88,7 +99,7 @@ class CorpusTest(unittest.TestCase):
 
 
     def test_multicolumn_order_negative_controls(self):
-        for item in CORPUS[-2:]:
+        for item in (e for e in CORPUS if not e.spec.source_order_exact):
             expected = item.spec.passages
             rows = [{"page": p, "text": t, "role": "wrong"} for p, t, _ in expected]
             with self.subTest(fixture=item.spec.fixture_id):
@@ -110,7 +121,7 @@ class CorpusTest(unittest.TestCase):
 
     def test_multicolumn_source_geometry(self):
         import pypdfium2
-        for item in CORPUS[-2:]:
+        for item in (e for e in CORPUS if not e.spec.source_order_exact):
             raw = item.spec.render()
             source_oracle(raw, item.spec)
             doc = pypdfium2.PdfDocument(raw)
@@ -129,6 +140,49 @@ class CorpusTest(unittest.TestCase):
                     page.close()
             finally:
                 doc.close()
+
+
+    def test_authored_hierarchy_and_negative_controls(self):
+        annotated = [e.spec for e in CORPUS if e.spec.heading_levels]
+        self.assertEqual(len(annotated), 2)
+        for spec in annotated:
+            with self.subTest(fixture=spec.fixture_id):
+                levels = {(p, t): n for p, t, n in spec.heading_levels}
+                rows = [{"page": p, "text": t, "role": role, "level": levels.get((p, t))}
+                        for p, t, role in spec.passages]
+                good = score_heading_hierarchy(spec.passages, rows, spec.heading_levels)
+                self.assertEqual(good["correct_heading_levels"], 4)
+                self.assertEqual(good["correct_ancestry"], 8)
+                flat = [dict(row, level=1) if row["role"] == "section_header" else row for row in rows]
+                bad = score_heading_hierarchy(spec.passages, flat, spec.heading_levels)
+                self.assertEqual(bad["correct_heading_levels"], 2)
+                self.assertLess(bad["correct_ancestry"], 8)
+                misplaced = rows[:2] + rows[4:6] + rows[6:] + rows[2:4]
+                bad = score_heading_hierarchy(spec.passages, misplaced, spec.heading_levels)
+                self.assertEqual(bad["correct_heading_levels"], 4)
+                self.assertLess(bad["correct_ancestry"], 8)
+                for changed in (rows[:2] + rows[3:], rows + [rows[2]],
+                                rows[:2] + [dict(rows[2], level=None)] + rows[3:]):
+                    bad = score_heading_hierarchy(spec.passages, changed, spec.heading_levels)
+                    self.assertLess(bad["correct_heading_levels"], 4)
+                    self.assertLess(bad["correct_ancestry"], 8)
+
+    def test_heading_annotation_validation(self):
+        spec = CORPUS[-1].spec
+        for levels in (spec.heading_levels[:-1], spec.heading_levels + spec.heading_levels[:1],
+                       ((1, "not a heading", 1),), ((1, spec.heading_levels[0][1], True),)):
+            with self.subTest(levels=levels), self.assertRaises(RuntimeError):
+                replace(spec, heading_levels=levels)
+
+    def test_role_confusion_preserves_missing_and_ambiguous(self):
+        expected = [(1, "A", "title"), (1, "B", "section_header"), (1, "C", "text")]
+        rows = [{"page": 1, "text": "A", "role": "text"},
+                {"page": 1, "text": "B", "role": "section_header"},
+                {"page": 1, "text": "B", "role": "section_header"}]
+        result = role_confusion(score_text(expected, rows))
+        self.assertEqual({(r["expected"], r["observed"]): r["count"] for r in result},
+                         {("title", "text"): 1, ("section_header", "ambiguous"): 1,
+                          ("text", "missing"): 1})
 
 
 if __name__ == "__main__":
