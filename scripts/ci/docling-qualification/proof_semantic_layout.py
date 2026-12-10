@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from collections import Counter
 from dataclasses import dataclass
 from typing import Callable
@@ -10,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 import pypdfium2
 from docling.datamodel.base_models import ConversionStatus
+from docling_core.types.doc import DocItemLabel
 from proof_native_pdf import pdf, stream, require
 
 # Ground truth is authored independently of model output. Each text role is
@@ -347,7 +349,113 @@ def score_tables(tables, spec: TableSpec = BASELINE_TABLE):
             "table_dimensions_correct": table_dimensions_correct}
 
 
-def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
+def _layout_number(value, *, positive=False):
+    require(type(value) in (int, float) and math.isfinite(value)
+            and abs(value) <= 1_000_000 and (not positive or value > 0),
+            "invalid layout observation number")
+    return value
+
+
+def _layout_box(box):
+    origin = box.coord_origin.value
+    require(origin in {"TOPLEFT", "BOTTOMLEFT"}, "unknown coordinate origin")
+    return {"l": _layout_number(box.l), "t": _layout_number(box.t),
+            "r": _layout_number(box.r), "b": _layout_number(box.b),
+            "coord_origin": origin}
+
+
+def observe_retained_layout(result, expected_pages):
+    """Project retained SDK clusters, not raw detector output or a new scorer.
+
+    In 2.152.0 the postprocessing stage replaces page.predictions.layout;
+    table/assembly stages may further consume or modify those clusters.
+    Geometry is reported in its original coordinate system, never used to
+    infer a gold label or claim a cluster-to-document-item correspondence.
+    """
+    evidence = {"scope": "synthetic_calibration_retained_layout",
+                "raw_detector": {"status": "unavailable", "reason": "not_retained"},
+                "actual_model_input": {"status": "unavailable", "reason": "not_retained"},
+                "retained_layout": {"status": "unavailable", "pages": []},
+                "final_items": {"status": "unavailable", "items": []},
+                "causal_attribution_proven": False,
+                "layout_classification_qualified": False}
+    # Observe only the existing conversion result. No new model call, render,
+    # image retention, converter reconfiguration or SDK hook.
+    try:
+        pages = result.pages
+        require(type(expected_pages) is int and 0 < expected_pages <= 8,
+                "invalid layout fixture page count")
+        require(len(pages) == expected_pages, "retained page coverage incomplete")
+        numbers = [p.page_no for p in pages]
+        require(all(type(n) is int for n in numbers)
+                and set(numbers) == set(range(1, expected_pages + 1)),
+                "retained page identity invalid")
+        projected = []
+        for page in pages:
+            size = page.size
+            width = _layout_number(size.width, positive=True)
+            height = _layout_number(size.height, positive=True)
+            prediction = page.predictions.layout
+            if prediction is None:
+                projected.append({"page": page.page_no, "width": width, "height": height,
+                                  "status": "unavailable", "clusters": []})
+                continue
+            clusters, seen = [], set()
+            # A flat path preserves nesting without recursive serialization,
+            # and the fixed bound prevents huge/cyclic diagnostic payloads.
+            pending = [(cluster, (i,)) for i, cluster in enumerate(prediction.clusters)]
+            require(len(pending) <= 256, "layout cluster limit")
+            while pending:
+                cluster, path = pending.pop(0)
+                require(len(clusters) < 256 and len(path) <= 8
+                        and id(cluster) not in seen, "layout cluster identity or limit")
+                seen.add(id(cluster))
+                confidence = _layout_number(cluster.confidence)
+                require(0 <= confidence <= 1, "layout confidence invalid")
+                require(type(cluster.id) is int and 0 <= cluster.id <= 1_000_000,
+                        "layout cluster ID invalid")
+                label = cluster.label.value
+                require(label in {item.value for item in DocItemLabel}, "layout label invalid")
+                clusters.append({"path": list(path), "cluster_id": cluster.id,
+                                 "label": label, "confidence": confidence,
+                                 "bbox": _layout_box(cluster.bbox),
+                                 "cell_count": len(cluster.cells)})
+                require(len(clusters) + len(pending) + len(cluster.children) <= 256,
+                        "layout cluster limit")
+                pending[0:0] = [(child, (*path, i)) for i, child in enumerate(cluster.children)]
+            projected.append({"page": page.page_no, "width": width, "height": height,
+                              "status": "observed", "clusters": clusters})
+        evidence["retained_layout"] = {
+            "status": "observed" if all(p["status"] == "observed" for p in projected)
+                      else "partial_or_unavailable",
+            "pages": projected,
+        }
+    except (AttributeError, TypeError, ValueError, RuntimeError, OverflowError):
+        evidence["retained_layout"]["reason"] = "invalid_or_unavailable_sdk_observation"
+
+    try:
+        items = []
+        for item, _ in result.document.iterate_items(traverse_pictures=True):
+            require(len(items) < 256 and len(item.prov) <= 16, "final item observation limit")
+            label = item.label.value
+            ref = item.self_ref
+            require(label in {member.value for member in DocItemLabel}
+                    and type(ref) is str and ref.startswith("#/") and len(ref) <= 128,
+                    "final item identity invalid")
+            locators = []
+            for loc in item.prov:
+                require(type(loc.page_no) is int and 1 <= loc.page_no <= expected_pages,
+                        "final item page invalid")
+                locators.append({"page": loc.page_no, "bbox": _layout_box(loc.bbox)})
+            items.append({"ref": ref, "label": label, "locators": locators})
+        require(len({item["ref"] for item in items}) == len(items), "duplicate final item reference")
+        evidence["final_items"] = {"status": "observed", "items": items}
+    except (AttributeError, TypeError, ValueError, RuntimeError, OverflowError):
+        evidence["final_items"]["reason"] = "invalid_or_unavailable_sdk_observation"
+    return evidence
+
+
+def measure_layout(converter, record, spec: FixtureSpec = BASELINE, *, observe_stages=False) -> dict:
     raw = spec.render()
     source_oracle(raw, spec)
     expected = spec.passages
@@ -389,6 +497,10 @@ def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
                    "layout_classification_qualified": False,
                    "status": "measured" if complete else "conversion_failed"}
         record("semantic_layout_measurement", receipt=receipt, observed=observed)
+        if observe_stages:
+            record("calibration_layout_stage_observation", fixture_id=spec.fixture_id,
+                   fixture_sha256=receipt["fixture_sha256"],
+                   evidence=observe_retained_layout(result, len(spec.source_pages)))
         require(complete, "semantic benchmark conversion incomplete")
         require(path.read_bytes() == raw, "semantic layout source mutated")
         # A measured failure in semantic quality is evidence, not a pass.

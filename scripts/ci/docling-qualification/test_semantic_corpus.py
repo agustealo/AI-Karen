@@ -60,7 +60,10 @@ class CorpusTest(unittest.TestCase):
         converter.convert.assert_not_called()
 
     def test_partition_receipts_preserve_failed_semantics_and_denominators(self):
-        def receipt(converter, record, spec):
+        def receipt(converter, record, spec, *, observe_stages=False):
+            self.assertEqual(observe_stages, spec.fixture_id in {
+                item.spec.fixture_id for item in CORPUS if item.partition == "calibration"
+            })
             return {"fixture_id": spec.fixture_id, "fixture_sha256": spec.sha256,
                     "status": "measured", "fixture_semantics_exact": False,
                     "aligned_content": {"correct_passages": 2, "expected_passages": 4},

@@ -166,7 +166,8 @@ def measure_corpus(converter, record, entries=CORPUS):
         for item in entries:
             if item.partition != partition:
                 continue
-            receipt = measure_layout(converter, record, item.spec)
+            receipt = measure_layout(converter, record, item.spec,
+                                     observe_stages=partition == "calibration")
             require(receipt["fixture_id"] == item.spec.fixture_id and
                     receipt["fixture_sha256"] == item.spec.sha256 and
                     receipt["status"] == "measured", "corpus receipt identity or status mismatch")
