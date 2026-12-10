@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from proof_semantic_layout import (BASELINE, CELLS, TableSpec, fixture, source_oracle,
                                    measure_layout, score_aligned_content, score_text,
-                                   score_headers, score_tables)
+                                   score_headers, score_tables, observe_retained_layout)
 
 
 def observed(page, text, role="text"):
@@ -19,6 +19,62 @@ class SemanticScoringTest(unittest.TestCase):
                          (1, "First sentence.", "text"),
                          (1, "Second sentence.", "text"),
                          (2, "Final passage.", "text")]
+
+    def test_retained_layout_observation_preserves_scope_and_geometry(self):
+        from docling_core.types.doc import DocItemLabel, BoundingBox, CoordOrigin
+        from docling.datamodel.base_models import Cluster, LayoutPrediction, Page
+        from docling_core.types.doc import Size
+
+        box = BoundingBox(l=10, t=20, r=100, b=40, coord_origin=CoordOrigin.TOPLEFT)
+        child = Cluster(id=2, label=DocItemLabel.TEXT, bbox=box, confidence=0.7)
+        parent = Cluster(id=1, label=DocItemLabel.SECTION_HEADER, bbox=box,
+                         confidence=0.8, children=[child])
+        page = Page(page_no=1, size=Size(width=612, height=792))
+        page.predictions.layout = LayoutPrediction(clusters=[parent])
+        item = SimpleNamespace(self_ref="#/texts/0", label=DocItemLabel.TEXT,
+                               prov=[SimpleNamespace(page_no=1, bbox=box)])
+        result = SimpleNamespace(pages=[page], document=SimpleNamespace(
+            iterate_items=lambda **kwargs: iter([(item, 0)])))
+        before = page.model_dump(mode="json")
+        evidence = observe_retained_layout(result, 1)
+        self.assertEqual(evidence["retained_layout"]["status"], "observed")
+        self.assertEqual(evidence["raw_detector"]["status"], "unavailable")
+        self.assertEqual(evidence["actual_model_input"]["status"], "unavailable")
+        self.assertFalse(evidence["causal_attribution_proven"])
+        self.assertFalse(evidence["layout_classification_qualified"])
+        clusters = evidence["retained_layout"]["pages"][0]["clusters"]
+        self.assertEqual([row["path"] for row in clusters], [[0], [0, 0]])
+        self.assertEqual([row["label"] for row in clusters], ["section_header", "text"])
+        self.assertEqual(clusters[0]["bbox"]["coord_origin"], "TOPLEFT")
+        self.assertEqual(evidence["final_items"]["items"][0]["label"], "text")
+        self.assertEqual(page.model_dump(mode="json"), before)
+
+    def test_retained_layout_missing_or_invalid_observations_are_not_credit(self):
+        empty_document = SimpleNamespace(iterate_items=lambda **kwargs: iter([]))
+        result = SimpleNamespace(pages=[], document=empty_document)
+        evidence = observe_retained_layout(result, 1)
+        self.assertEqual(evidence["retained_layout"]["status"], "unavailable")
+        self.assertEqual(evidence["retained_layout"]["pages"], [])
+        size = SimpleNamespace(width=612, height=792)
+        page = SimpleNamespace(page_no=1, size=size, predictions=SimpleNamespace(layout=None))
+        result.pages = [page]
+        evidence = observe_retained_layout(result, 1)
+        self.assertEqual(evidence["retained_layout"]["status"], "partial_or_unavailable")
+        self.assertEqual(evidence["retained_layout"]["pages"][0]["status"], "unavailable")
+        for invalid in (True, float("nan"), -1):
+            page.size = SimpleNamespace(width=invalid, height=792)
+            self.assertEqual(observe_retained_layout(result, 1)["retained_layout"]["status"],
+                             "unavailable")
+        page.size = size
+        cyclic = SimpleNamespace(id=1, label=SimpleNamespace(value="text"), confidence=0.8,
+                                 bbox=SimpleNamespace(l=0, t=0, r=1, b=1,
+                                                      coord_origin=SimpleNamespace(value="TOPLEFT")),
+                                 cells=[], children=[])
+        cyclic.children.append(cyclic)
+        page.predictions.layout = SimpleNamespace(clusters=[cyclic])
+        self.assertEqual(observe_retained_layout(result, 1)["retained_layout"]["status"],
+                         "unavailable")
+        self.assertFalse(observe_retained_layout(result, 1)["layout_classification_qualified"])
 
     def test_same_role_merge_preserves_content_but_not_item_boundaries(self):
         rows = [observed(1, "Sample heading", "section_header"),
