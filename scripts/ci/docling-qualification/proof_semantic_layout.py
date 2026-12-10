@@ -401,15 +401,20 @@ def observe_retained_layout(result, expected_pages):
                                   "status": "unavailable", "clusters": []})
                 continue
             clusters, seen = [], set()
+            shared_occurrences = 0
             # A flat path preserves nesting without recursive serialization,
             # and the fixed bound prevents huge/cyclic diagnostic payloads.
-            pending = [(cluster, (i,)) for i, cluster in enumerate(prediction.clusters)]
+            pending = [(cluster, (i,), frozenset()) for i, cluster in enumerate(prediction.clusters)]
             require(len(pending) <= 256, "layout cluster limit")
             while pending:
-                cluster, path = pending.pop(0)
-                require(len(clusters) < 256 and len(path) <= 8
-                        and id(cluster) not in seen, "layout cluster identity or limit")
-                seen.add(id(cluster))
+                cluster, path, ancestors = pending.pop(0)
+                require(len(clusters) < 256 and len(path) <= 8, "layout cluster limit")
+                identity = id(cluster)
+                # The pinned SDK can share a regular cluster between overlapping
+                # picture and table wrappers. Only ancestor revisits are cycles.
+                require(identity not in ancestors, "layout cluster cycle")
+                shared_occurrences += int(identity in seen)
+                seen.add(identity)
                 confidence = _layout_number(cluster.confidence)
                 require(0 <= confidence <= 1, "layout confidence invalid")
                 require(type(cluster.id) is int and 0 <= cluster.id <= 1_000_000,
@@ -422,9 +427,12 @@ def observe_retained_layout(result, expected_pages):
                                  "cell_count": len(cluster.cells)})
                 require(len(clusters) + len(pending) + len(cluster.children) <= 256,
                         "layout cluster limit")
-                pending[0:0] = [(child, (*path, i)) for i, child in enumerate(cluster.children)]
+                lineage = ancestors | {identity}
+                pending[0:0] = [(child, (*path, i), lineage)
+                                for i, child in enumerate(cluster.children)]
             projected.append({"page": page.page_no, "width": width, "height": height,
-                              "status": "observed", "clusters": clusters})
+                              "status": "observed", "clusters": clusters,
+                              "shared_cluster_occurrences": shared_occurrences})
         evidence["retained_layout"] = {
             "status": "observed" if all(p["status"] == "observed" for p in projected)
                       else "partial_or_unavailable",
