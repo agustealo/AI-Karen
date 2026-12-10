@@ -91,7 +91,7 @@ def main() -> None:
     runtime = """
 FROM """ + base(a.runtime, "debian") + """
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
-    iptables iproute2 nftables ca-certificates procps libzstd1=1.5.7+dfsg-1+deb13u1 \\
+    iproute2 nftables ca-certificates procps libzstd1=1.5.7+dfsg-1+deb13u1 \\
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/egress /opt/opensandbox-egress/egress
 COPY --from=builder /out/opensandbox-supervisor /opt/opensandbox-egress/supervisor
