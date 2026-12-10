@@ -29,6 +29,17 @@ def replace_once(text: str, old: str, new: str) -> str:
     return text.replace(old, new)
 
 
+def native_redirect_cleanup(source: str) -> str:
+    """Keep native cleanup; omit legacy command removal only for native mode."""
+    return replace_once(
+        source, '\trules := dnsRedirectRules(port, exemptDst, "-D")\n',
+        '\tif redirectBackend() == backendNft {\n'
+        '\t\treturn\n'
+        '\t}\n'
+        '\trules := dnsRedirectRules(port, exemptDst, "-D")\n',
+    )
+
+
 def base(ref: str, repo: str) -> str:
     if not re.fullmatch(r"(?:docker.io/(?:library/)?)?" + repo + r"@sha256:[a-f0-9]{64}", ref):
         raise ValueError("invalid base image identity")
@@ -61,13 +72,7 @@ def main() -> None:
     # namespaces. Do not invoke legacy xtables removal on graceful shutdown.
     redirect_path = egress / "pkg/iptables/redirect.go"
     redirect_source = verify_blob(redirect_path, REDIRECT_BLOB)
-    redirect_source = replace_once(
-        redirect_source, '\\t' + 'rules := dnsRedirectRules(port, exemptDst, "-D")\\n',
-        '\\tif redirectBackend() == backendNft {\\n'
-        '\\t\\treturn\\n'
-        '\\t}\\n'
-        '\\trules := dnsRedirectRules(port, exemptDst, "-D")\\n',
-    )
+    redirect_source = native_redirect_cleanup(redirect_source)
     redirect_path.write_text(redirect_source, encoding="utf-8")
     for name in ("karen_basic_profile.go", "karen_basic_profile_test.go"):
         (egress / name).write_bytes((HERE / name).read_bytes())
