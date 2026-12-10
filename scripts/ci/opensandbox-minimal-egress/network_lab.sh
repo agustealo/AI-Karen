@@ -107,6 +107,34 @@ retry() {
 record() { printf '%s\n' "$1" | tee -a "$evidence/network-probes.txt"; }
 rules() {
   docker exec "$egress" nft -j list table inet opensandbox > "$evidence/nft-$1.json"
+  for family in ip ip6; do
+    docker exec "$egress" nft -j list table "$family" opensandbox_dns_redirect > "$evidence/redirect-$1-$family.json"
+    python - "$evidence/redirect-$1-$family.json" "$family" <<'PY_REDIRECT'
+import json, sys
+with open(sys.argv[1]) as f:
+    objects = json.load(f)["nftables"]
+family = sys.argv[2]
+table = "opensandbox_dns_redirect"
+assert any(c.get("family") == family and c.get("table") == table
+           and c.get("name") == "output" and c.get("type") == "nat"
+           and c.get("hook") == "output" and c.get("prio") == -100
+           for x in objects if (c := x.get("chain"))), "missing native DNS output redirect"
+protocols = set()
+for obj in objects:
+    rule = obj.get("rule", {})
+    if (rule.get("family"), rule.get("table"), rule.get("chain")) != (family, table, "output"):
+        continue
+    expr = rule.get("expr", [])
+    if not any(e.get("redirect", {}).get("port") == 15353 for e in expr):
+        continue
+    for e in expr:
+        match = e.get("match", {})
+        payload = match.get("left", {}).get("payload", {})
+        if match.get("op") == "==" and match.get("right") == 53 and payload.get("field") == "dport":
+            protocols.add(payload.get("protocol"))
+assert {"tcp", "udp"} <= protocols, "missing native TCP/UDP DNS redirect"
+PY_REDIRECT
+  done
   python - "$evidence/nft-$1.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
@@ -1229,6 +1257,31 @@ for transition in graceful abrupt; do
   fi
   test "$(docker inspect -f '{{.State.Running}}' "$egress")" = false
   fence_read "dual_${transition}_stopped"
+  # Inspect the surviving namespace via the independent fence controller,
+  # not the stopped egress container or its best-effort cleanup exit status.
+  fence_nft -j list tables > "$evidence/tables-dual-${transition}-stopped.json"
+  python - "$evidence/tables-dual-${transition}-stopped.json" "$transition" <<'PY_TABLES'
+import json, sys
+with open(sys.argv[1]) as f:
+    tables = {(t["family"], t["name"]) for x in json.load(f)["nftables"]
+              if (t := x.get("table"))}
+redirects = {("ip", "opensandbox_dns_redirect"),
+             ("ip6", "opensandbox_dns_redirect")}
+assert ("inet", "karen_lab_fence") in tables, "independent fence missing"
+if sys.argv[2] == "graceful":
+    assert not redirects & tables, "native DNS redirect survived graceful stop"
+    assert ("inet", "opensandbox") not in tables, "enforcement survived graceful stop"
+else:
+    assert redirects <= tables, "abrupt stop unexpectedly removed native redirects"
+    assert ("inet", "opensandbox") in tables, "abrupt stop lost enforcement"
+PY_TABLES
+  if [[ "$transition" == graceful ]]; then
+    test "$(docker inspect -f '{{.State.ExitCode}}' "$egress")" = 0
+    record native_graceful_cleanup_kernel_verified
+  else
+    test "$(docker inspect -f '{{.State.ExitCode}}' "$egress")" = 137
+    record native_abrupt_stale_tables_verified
+  fi
   watch_progress "$before"
   for target in "$a6" "$b6" "$resolver6" "$v4"; do
     probe deny "$target"

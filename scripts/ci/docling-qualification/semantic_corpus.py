@@ -4,6 +4,7 @@ No model-generated labels, tuning, or production qualification.
 """
 from dataclasses import dataclass
 import hashlib
+from collections import Counter
 
 from proof_native_pdf import pdf, stream, require
 from proof_semantic_layout import BASELINE, FixtureSpec, TableSpec, source_oracle, measure_layout
@@ -42,7 +43,7 @@ class CorpusEntry:
     spec: FixtureSpec
 
 
-def entry(identity, partition, digest, rows, cells, columns=None):
+def entry(identity, partition, digest, rows, cells, columns=None, heading_levels=()):
     return CorpusEntry(partition, FixtureSpec(
         fixture_id=identity,
         render=lambda: render_document(rows, cells, columns),
@@ -52,6 +53,7 @@ def entry(identity, partition, digest, rows, cells, columns=None):
         table=TableSpec(1, cells, frozenset((0, c) for c in range(len(cells[0])))),
         scope="authored_independent_semantic_measurement",
         source_order_exact=columns is None,
+        heading_levels=heading_levels,
     ))
 
 
@@ -82,6 +84,16 @@ CORPUS = (
           (("Archive conservation brief", "title", 24, 740,), ("Storage conditions", "section_header", 16, 690,), ("Monitor cabinet humidity.", "text", 12, 665,), ("Separate damaged folders.", "text", 12, 640,), ("Restoration sequence", "section_header", 16, 690,), ("Stabilize fragile bindings.", "text", 12, 665,), ("Document treatment outcomes.", "text", 12, 640,),),
           (("Collection", "Boxes",), ("Maps", "23",), ("Letters", "41",),),
           columns=(("Archive conservation brief", "title", 24, 740, 60,), ("Storage conditions", "section_header", 16, 690, 60,), ("Monitor cabinet humidity.", "text", 12, 665, 60,), ("Separate damaged folders.", "text", 12, 640, 60,), ("Restoration sequence", "section_header", 16, 690, 330,), ("Stabilize fragile bindings.", "text", 12, 665, 330,), ("Document treatment outcomes.", "text", 12, 640, 330,),)),
+    entry("water-treatment-hierarchy-v1", "calibration",
+          "78e656cef36393add1205393fcfa135e7affc2299d93f63bba0c99a5eef7e747",
+          (("Water treatment handbook", "title", 24, 750,), ("1 Filtration", "section_header", 18, 715,), ("1.1 Intake screening", "section_header", 14, 690,), ("Remove coarse debris.", "text", 12, 670,), ("1.2 Media inspection", "section_header", 14, 645,), ("Check filter resistance.", "text", 12, 625,), ("2 Disinfection", "section_header", 18, 600,), ("Verify residual levels.", "text", 12, 580,),),
+          (("Stage", "Target",), ("Intake", "8",), ("Outlet", "3",),),
+          heading_levels=((1, "1 Filtration", 1,), (1, "1.1 Intake screening", 2,), (1, "1.2 Media inspection", 2,), (1, "2 Disinfection", 1,),)),
+    entry("seed-storage-hierarchy-v1", "evaluation",
+          "1d3da4f8ae7d4016998c6a9cd245a7c1d5251ebaff46ae51385c1cfb3f554691",
+          (("Seed storage handbook", "title", 24, 750,), ("1 Receiving", "section_header", 18, 715,), ("1.1 Batch screening", "section_header", 14, 690,), ("Inspect incoming samples.", "text", 12, 670,), ("1.2 Moisture testing", "section_header", 14, 645,), ("Record measured humidity.", "text", 12, 625,), ("2 Preservation", "section_header", 18, 600,), ("Seal verified containers.", "text", 12, 580,),),
+          (("Batch", "Count",), ("Millet", "16",), ("Barley", "28",),),
+          heading_levels=((1, "1 Receiving", 1,), (1, "1.1 Batch screening", 2,), (1, "1.2 Moisture testing", 2,), (1, "2 Preservation", 1,),)),
 )
 
 
@@ -108,6 +120,42 @@ def validate_corpus(entries=CORPUS):
     require(partitions == {"calibration", "evaluation"}, "missing corpus partition")
 
 
+def summarize_structure(receipts):
+    orders = [r["reading_order"] for r in receipts]
+    pages = [p for order in orders for p in order["pages"]]
+    scored = [p for p in pages if p["correct_unique_token_pairs"] is not None]
+    hierarchies = [r["heading_hierarchy"] for r in receipts
+                   if r["heading_hierarchy"]["status"] == "measured"]
+    confusion = Counter()
+    for r in receipts:
+        for cell in r["role_confusion"]:
+            confusion[(cell["expected"], cell["observed"])] += cell["count"]
+    return {
+        "reading_order": {
+            "expected_documents": len(orders),
+            "exact_documents": sum(o["exact_order"] for o in orders),
+            "conserved_documents": sum(o["tokens_conserved"] for o in orders),
+            "missing_tokens": sum(o["missing_tokens"] for o in orders),
+            "unexpected_tokens": sum(o["unexpected_tokens"] for o in orders),
+            "expected_pages": len(pages),
+            "scored_pair_pages": len(scored),
+            "expected_unique_token_pairs": sum(p["unique_token_pairs"] for p in pages),
+            "scored_unique_token_pairs": sum(p["unique_token_pairs"] for p in scored),
+            "correct_unique_token_pairs": sum(p["correct_unique_token_pairs"] for p in scored),
+        },
+        "heading_hierarchy": {
+            "annotated_documents": len(hierarchies),
+            "unannotated_documents": len(receipts) - len(hierarchies),
+            "expected_headings": sum(h["expected_headings"] for h in hierarchies),
+            "correct_heading_levels": sum(h["correct_heading_levels"] for h in hierarchies),
+            "expected_passages": sum(h["expected_passages"] for h in hierarchies),
+            "correct_ancestry": sum(h["correct_ancestry"] for h in hierarchies),
+        },
+        "role_confusion": [{"expected": e, "observed": o, "count": n}
+                           for (e, o), n in sorted(confusion.items())],
+    }
+
+
 def measure_corpus(converter, record, entries=CORPUS):
     """Run every admitted fixture, preserving raw denominators and partition identity."""
     entries = tuple(entries)
@@ -118,7 +166,8 @@ def measure_corpus(converter, record, entries=CORPUS):
         for item in entries:
             if item.partition != partition:
                 continue
-            receipt = measure_layout(converter, record, item.spec)
+            receipt = measure_layout(converter, record, item.spec,
+                                     observe_stages=partition == "calibration")
             require(receipt["fixture_id"] == item.spec.fixture_id and
                     receipt["fixture_sha256"] == item.spec.sha256 and
                     receipt["status"] == "measured", "corpus receipt identity or status mismatch")
@@ -133,6 +182,7 @@ def measure_corpus(converter, record, entries=CORPUS):
             "strict_correct": sum(r["text_roles"]["correct"] for r in receipts),
             "strict_expected": sum(r["text_roles"]["expected"] for r in receipts),
             "exact_tables": sum(r["table_structure_exact"] for r in receipts),
+            **summarize_structure(receipts),
         }
     return {"scope": "authored_synthetic_partition_measurement", "status": "measured",
             "layout_classification_qualified": False, "partitions": partitions}

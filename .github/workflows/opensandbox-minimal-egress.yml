@@ -39,6 +39,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Verify native cleanup source transformation
+        run: python scripts/ci/opensandbox-minimal-egress/test_build.py upstream-opensandbox
       - name: Build remediated candidate from pinned lab bases
         shell: bash
         run: |
@@ -82,6 +84,14 @@ jobs:
           set -e
           test "$code" -eq 78
           grep -F 'karen-basic-profile rejected: explicit policy token' <<< "$output"
+          for backend in '' auto iptables NFT ' nft '; do
+            set +e
+            output="$(timeout 20s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -e OPENSANDBOX_EGRESS_MODE=dns+nft -e "OPENSANDBOX_EGRESS_TOKEN=$token" -e "OPENSANDBOX_EGRESS_REDIRECT_BACKEND=$backend" karen-egress-lab:qualification 2>&1)"
+            code=$?
+            set -e
+            test "$code" -eq 78
+            grep -F 'karen-basic-profile rejected: explicit native nft redirect required' <<< "$output"
+          done
       - name: Obtain checksum-pinned scanner
         run: bash scripts/ci/install_opensandbox_scan_tool.sh
       - name: Scan local candidate without running its network service
@@ -94,6 +104,13 @@ jobs:
           sha256sum "$PWD/cache/db/trivy.db" | cut -d' ' -f1 > "$RUNNER_TEMP/kws-evidence/database-sha256.txt"
           ./trivy convert --format cyclonedx --output "$RUNNER_TEMP/kws-evidence/sbom.json" "$RUNNER_TEMP/kws-evidence/scan.json"
           python "$GITHUB_WORKSPACE/scripts/ci/summarize_opensandbox_image_scan.py" --ref karen-egress-lab:qualification --arch "$LAB_ARCH" --local-image-id "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" --report-dir "$RUNNER_TEMP/kws-evidence"
+      - name: Inventory candidate runtime dependencies without network or capabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/opensandbox-minimal-egress/runtime_inventory.sh \
+            "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" \
+            "$RUNNER_TEMP/kws-evidence/runtime-inventory.txt"
       - name: Test credential evidence publication gate
         run: python scripts/ci/opensandbox-minimal-egress/test_credential_evidence.py
       - name: Qualify authenticated dual-stack policy and kernel enforcement in internal Docker network

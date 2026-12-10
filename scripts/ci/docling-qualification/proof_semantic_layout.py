@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from collections import Counter
 from dataclasses import dataclass
 from typing import Callable
@@ -10,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 import pypdfium2
 from docling.datamodel.base_models import ConversionStatus
+from docling_core.types.doc import DocItemLabel
 from proof_native_pdf import pdf, stream, require
 
 # Ground truth is authored independently of model output. Each text role is
@@ -91,12 +93,22 @@ class FixtureSpec:
     # Geometry-aware fixtures may have a physical extraction order distinct
     # from their authored logical reading order.
     source_order_exact: bool = True
+    # Explicit authored heading levels, keyed by page and exact text.
+    heading_levels: tuple[tuple[int, str, int], ...] = ()
 
     def __post_init__(self):
         require(bool(self.fixture_id) and bool(self.source_pages), "invalid fixture identity")
         require(1 <= self.table.page <= len(self.source_pages), "invalid table page")
         require(all(1 <= page <= len(self.source_pages) and bool(text.strip()) and bool(role)
                     for page, text, role in self.passages), "invalid expected passage")
+        keys = [(p, t) for p, t, _ in self.heading_levels]
+        require(len(keys) == len(set(keys)), "duplicate expected heading")
+        require(all(type(level) is int and level > 0 and
+                    self.passages.count((p, t, "section_header")) == 1
+                    for p, t, level in self.heading_levels), "invalid expected heading")
+        if self.heading_levels:
+            require(set(keys) == {(p, t) for p, t, role in self.passages
+                                  if role == "section_header"}, "incomplete expected headings")
 
 
 BASELINE_TABLE = TableSpec(2, CELLS, frozenset(EXPECTED_HEADER))
@@ -224,6 +236,70 @@ def score_reading_order(expected, observed):
             "pages": pages}
 
 
+def score_heading_hierarchy(expected, observed, levels):
+    """Compare explicit heading levels and logical section ancestry.
+
+    This measures the SDK heading-level sequence, not the document-tree
+    parent pointers. No typography-based repair or inferred missing levels.
+    """
+    if not levels:
+        return {"status": "unannotated"}
+    wanted = {(p, t): level for p, t, level in levels}
+    def paths(rows):
+        stack = []
+        result = {}
+        for row in rows:
+            key = (row["page"], row["text"])
+            role = row["role"]
+            if role == "title":
+                stack = []
+            if role == "section_header":
+                level = row.get("level")
+                if type(level) is not int or level < 1:
+                    stack = [(None, key)]
+                else:
+                    while stack and stack[-1][0] is not None and stack[-1][0] >= level:
+                        stack.pop()
+                    stack.append((level, key))
+            result.setdefault(key, []).append((role, row.get("level"), tuple(stack)))
+        return result
+    expected_rows = [{"page": p, "text": t, "role": role, "level": wanted.get((p, t))}
+                     for p, t, role in expected]
+    target = paths(expected_rows)
+    actual = paths(observed)
+    matches = []
+    for p, t, role in expected:
+        key = (p, t)
+        candidates = actual.get(key, [])
+        valid = len(candidates) == 1 and len(target[key]) == 1
+        predicted = candidates[0] if valid else None
+        expected_path = target[key][0][2]
+        ancestry_exact = (valid and predicted[0] == role and predicted[2] == expected_path)
+        matches.append({"page": p, "text": t, "role": role,
+                        "expected_level": wanted.get(key),
+                        "actual_level": predicted[1] if predicted else None,
+                        "level_exact": (valid and predicted[0] == "section_header" and
+                                        type(predicted[1]) is int and predicted[1] > 0 and
+                                        predicted[1] == wanted[key]) if key in wanted else None,
+                        "expected_ancestry": expected_path,
+                        "actual_ancestry": predicted[2] if predicted else None,
+                        "ancestry_exact": ancestry_exact})
+    return {"status": "measured", "expected_headings": len(levels),
+            "correct_heading_levels": sum(m["level_exact"] is True for m in matches),
+            "expected_passages": len(expected),
+            "correct_ancestry": sum(m["ancestry_exact"] for m in matches),
+            "matches": matches}
+
+
+def role_confusion(text_scores):
+    """Strict passage matching; missing and ambiguous are explicit outcomes."""
+    counts = Counter((m["expected"], "missing" if m["matches"] == 0 else
+                      "ambiguous" if m["matches"] != 1 else m["actual"])
+                     for m in text_scores["matches"])
+    return [{"expected": expected, "observed": observed, "count": count}
+            for (expected, observed), count in sorted(counts.items())]
+
+
 def score_headers(actual, expected=BASELINE_TABLE.column_headers):
     return {"expected": len(expected), "true_positive": len(expected & actual),
             "false_positive": len(actual - expected),
@@ -273,7 +349,113 @@ def score_tables(tables, spec: TableSpec = BASELINE_TABLE):
             "table_dimensions_correct": table_dimensions_correct}
 
 
-def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
+def _layout_number(value, *, positive=False):
+    require(type(value) in (int, float) and math.isfinite(value)
+            and abs(value) <= 1_000_000 and (not positive or value > 0),
+            "invalid layout observation number")
+    return value
+
+
+def _layout_box(box):
+    origin = box.coord_origin.value
+    require(origin in {"TOPLEFT", "BOTTOMLEFT"}, "unknown coordinate origin")
+    return {"l": _layout_number(box.l), "t": _layout_number(box.t),
+            "r": _layout_number(box.r), "b": _layout_number(box.b),
+            "coord_origin": origin}
+
+
+def observe_retained_layout(result, expected_pages):
+    """Project retained SDK clusters, not raw detector output or a new scorer.
+
+    In 2.152.0 the postprocessing stage replaces page.predictions.layout;
+    table/assembly stages may further consume or modify those clusters.
+    Geometry is reported in its original coordinate system, never used to
+    infer a gold label or claim a cluster-to-document-item correspondence.
+    """
+    evidence = {"scope": "synthetic_calibration_retained_layout",
+                "raw_detector": {"status": "unavailable", "reason": "not_retained"},
+                "actual_model_input": {"status": "unavailable", "reason": "not_retained"},
+                "retained_layout": {"status": "unavailable", "pages": []},
+                "final_items": {"status": "unavailable", "items": []},
+                "causal_attribution_proven": False,
+                "layout_classification_qualified": False}
+    # Observe only the existing conversion result. No new model call, render,
+    # image retention, converter reconfiguration or SDK hook.
+    try:
+        pages = result.pages
+        require(type(expected_pages) is int and 0 < expected_pages <= 8,
+                "invalid layout fixture page count")
+        require(len(pages) == expected_pages, "retained page coverage incomplete")
+        numbers = [p.page_no for p in pages]
+        require(all(type(n) is int for n in numbers)
+                and set(numbers) == set(range(1, expected_pages + 1)),
+                "retained page identity invalid")
+        projected = []
+        for page in pages:
+            size = page.size
+            width = _layout_number(size.width, positive=True)
+            height = _layout_number(size.height, positive=True)
+            prediction = page.predictions.layout
+            if prediction is None:
+                projected.append({"page": page.page_no, "width": width, "height": height,
+                                  "status": "unavailable", "clusters": []})
+                continue
+            clusters, seen = [], set()
+            # A flat path preserves nesting without recursive serialization,
+            # and the fixed bound prevents huge/cyclic diagnostic payloads.
+            pending = [(cluster, (i,)) for i, cluster in enumerate(prediction.clusters)]
+            require(len(pending) <= 256, "layout cluster limit")
+            while pending:
+                cluster, path = pending.pop(0)
+                require(len(clusters) < 256 and len(path) <= 8
+                        and id(cluster) not in seen, "layout cluster identity or limit")
+                seen.add(id(cluster))
+                confidence = _layout_number(cluster.confidence)
+                require(0 <= confidence <= 1, "layout confidence invalid")
+                require(type(cluster.id) is int and 0 <= cluster.id <= 1_000_000,
+                        "layout cluster ID invalid")
+                label = cluster.label.value
+                require(label in {item.value for item in DocItemLabel}, "layout label invalid")
+                clusters.append({"path": list(path), "cluster_id": cluster.id,
+                                 "label": label, "confidence": confidence,
+                                 "bbox": _layout_box(cluster.bbox),
+                                 "cell_count": len(cluster.cells)})
+                require(len(clusters) + len(pending) + len(cluster.children) <= 256,
+                        "layout cluster limit")
+                pending[0:0] = [(child, (*path, i)) for i, child in enumerate(cluster.children)]
+            projected.append({"page": page.page_no, "width": width, "height": height,
+                              "status": "observed", "clusters": clusters})
+        evidence["retained_layout"] = {
+            "status": "observed" if all(p["status"] == "observed" for p in projected)
+                      else "partial_or_unavailable",
+            "pages": projected,
+        }
+    except (AttributeError, TypeError, ValueError, RuntimeError, OverflowError):
+        evidence["retained_layout"]["reason"] = "invalid_or_unavailable_sdk_observation"
+
+    try:
+        items = []
+        for item, _ in result.document.iterate_items(traverse_pictures=True):
+            require(len(items) < 256 and len(item.prov) <= 16, "final item observation limit")
+            label = item.label.value
+            ref = item.self_ref
+            require(label in {member.value for member in DocItemLabel}
+                    and type(ref) is str and ref.startswith("#/") and len(ref) <= 128,
+                    "final item identity invalid")
+            locators = []
+            for loc in item.prov:
+                require(type(loc.page_no) is int and 1 <= loc.page_no <= expected_pages,
+                        "final item page invalid")
+                locators.append({"page": loc.page_no, "bbox": _layout_box(loc.bbox)})
+            items.append({"ref": ref, "label": label, "locators": locators})
+        require(len({item["ref"] for item in items}) == len(items), "duplicate final item reference")
+        evidence["final_items"] = {"status": "observed", "items": items}
+    except (AttributeError, TypeError, ValueError, RuntimeError, OverflowError):
+        evidence["final_items"]["reason"] = "invalid_or_unavailable_sdk_observation"
+    return evidence
+
+
+def measure_layout(converter, record, spec: FixtureSpec = BASELINE, *, observe_stages=False) -> dict:
     raw = spec.render()
     source_oracle(raw, spec)
     expected = spec.passages
@@ -289,10 +471,11 @@ def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
                 pages = {loc.page_no for loc in item.prov}
                 observed.append({"page": next(iter(pages)) if len(pages) == 1 else None,
                                  "text": item.text.strip(), "role": item.label.value,
-                                 "ref": item.self_ref})
+                                 "ref": item.self_ref, "level": getattr(item, "level", None)})
         text = score_text(expected, observed)
         aligned = score_aligned_content(expected, observed)
         reading_order = score_reading_order(expected, observed)
+        hierarchy = score_heading_hierarchy(expected, observed, spec.heading_levels)
         table_scores = score_tables(doc.tables, spec.table)
         header = table_scores["column_headers"]
         complete = result.status == ConversionStatus.SUCCESS and set(doc.pages) == set(range(1, len(spec.source_pages) + 1))
@@ -300,16 +483,24 @@ def measure_layout(converter, record, spec: FixtureSpec = BASELINE) -> dict:
                  and not text["unexpected"] and text["exact_order"] and table_scores["table_structure_exact"]
                  and header["status"] == "scored"
                  and not header["false_positive"] and not header["false_negative"]
-                 and not table_scores["row_header_flags"] and aligned["exact_page_token_order"])
+                 and not table_scores["row_header_flags"] and aligned["exact_page_token_order"]
+                 and (hierarchy["status"] == "unannotated" or
+                      (hierarchy["correct_heading_levels"] == hierarchy["expected_headings"] and
+                       hierarchy["correct_ancestry"] == hierarchy["expected_passages"])))
         receipt = {"scope": spec.scope, "fixture_id": spec.fixture_id,
                    "fixture_sha256": hashlib.sha256(raw).hexdigest(),
                    "conversion_complete": complete, "text_roles": text,
                    "aligned_content": aligned, "reading_order": reading_order,
+                   "heading_hierarchy": hierarchy, "role_confusion": role_confusion(text),
                    **table_scores,
                    "fixture_semantics_exact": exact,
                    "layout_classification_qualified": False,
                    "status": "measured" if complete else "conversion_failed"}
         record("semantic_layout_measurement", receipt=receipt, observed=observed)
+        if observe_stages:
+            record("calibration_layout_stage_observation", fixture_id=spec.fixture_id,
+                   fixture_sha256=receipt["fixture_sha256"],
+                   evidence=observe_retained_layout(result, len(spec.source_pages)))
         require(complete, "semantic benchmark conversion incomplete")
         require(path.read_bytes() == raw, "semantic layout source mutated")
         # A measured failure in semantic quality is evidence, not a pass.
