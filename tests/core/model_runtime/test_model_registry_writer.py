@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -103,3 +104,32 @@ def test_structured_projection_preserves_schema(tmp_path):
     assert result["source_roots"] == ["models"]
     assert result["models"] == [{"model_id": "fixture"}]
     assert result["generated_at"]
+
+
+def test_no_unreviewed_literal_root_registry_references():
+    """Find displaced-path references in tracked text, not untracked local state."""
+    result = subprocess.run(
+        ["git", "grep", "-I", "-l", "-z", "-F", "-e", "model_registry.json",
+         "--", ".", ":(exclude)tests/core/model_runtime/test_model_registry_writer.py",
+         ":(exclude)src/ai_karen_engine/core/model_runtime/model_registry_writer.py",
+         ":(exclude).gitignore"],
+        cwd=ROOT, capture_output=True,
+    )
+    assert result.returncode in (0, 1), result.stderr.decode(errors="replace")
+    reviewed_paths = (
+        "docs/archive/runtime-refactor/model_registry.json.txt",
+        "models/.runtime_registry/model_registry.json",
+        "server/model_registry.json",
+    )
+    unresolved = []
+    for raw in result.stdout.split(b"\x00"):
+        if not raw:
+            continue
+        relative = os.fsdecode(raw)
+        source = (ROOT / relative).read_text(encoding="utf-8", errors="replace")
+        for number, line in enumerate(source.splitlines(), start=1):
+            for reviewed in reviewed_paths:
+                line = line.replace(reviewed, "")
+            if "model_registry.json" in line:
+                unresolved.append(f"{relative}:{number}")
+    assert not unresolved, "Review displaced flat-registry references:\n" + "\n".join(unresolved)
