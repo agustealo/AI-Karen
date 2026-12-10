@@ -419,3 +419,45 @@ def test_logging_handler_proof_runs_in_the_built_api_image():
     assert "ai-karen-api:beta python -" in block
     assert "from ai_karen_engine.server.logging_setup import configure_logging" in block
     assert "PRODUCTION CORRELATED LOGGING SINK PROOF PASSED" in block
+
+
+def test_retired_manual_admin_entrypoints_cannot_mutate_accounts(tmp_path) -> None:
+    """The legacy paths are fail-closed during caller migration, not a second bootstrap."""
+    import subprocess
+    import sys
+
+    paths = (
+        "create_first_admin.py",
+        "scripts/admin/create_admin.py",
+        "scripts/admin/update_first_admin_user.py",
+        "scripts/admin/update_admin_password.py",
+    )
+    for relative in paths:
+        path = ROOT / relative
+        # Verify inert source before running it. Never execute a resurrected SQL writer.
+        tree = ast.parse(_read(path))
+        assert len(tree.body) == 2, relative
+        assert isinstance(tree.body[0], ast.Expr)
+        assert isinstance(tree.body[0].value, ast.Constant)
+        assert isinstance(tree.body[0].value.value, str)
+        guard = tree.body[1]
+        assert isinstance(guard, ast.If)
+        assert ast.unparse(guard.test) == "__name__ == '__main__'"
+        assert not guard.orelse and len(guard.body) == 1
+        statement = guard.body[0]
+        assert isinstance(statement, ast.Raise) and statement.cause is None
+        assert isinstance(statement.exc, ast.Call)
+        assert isinstance(statement.exc.func, ast.Name)
+        assert statement.exc.func.id == "SystemExit"
+        assert not statement.exc.keywords and len(statement.exc.args) == 1
+        assert isinstance(statement.exc.args[0], ast.Constant)
+        assert isinstance(statement.exc.args[0].value, str)
+        result = subprocess.run(
+            [sys.executable, "-I", str(path)],
+            cwd=tmp_path, env={}, capture_output=True, text=True, timeout=5,
+        )
+        assert result.returncode == 1, relative
+        assert not result.stdout, relative
+        assert "No account changes were made." in result.stderr
+        assert "/api/auth/first-run/setup" in result.stderr
+        assert not list(tmp_path.iterdir()), relative

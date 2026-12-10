@@ -1,23 +1,10 @@
-import psycopg2
+#!/usr/bin/env python3
+"""Retired legacy administrator utility; intentionally performs no writes."""
 
-# Connect to the database
-conn = psycopg2.connect(
-    host="localhost",
-    database="ai_karen",
-    user="karen_user",
-    password="karen_secure_pass_change_me",
-)
-
-# Update the admin user's password hash
-cursor = conn.cursor()
-cursor.execute("""
-    UPDATE auth_users
-    SET password_hash = '$2b$12$76OItNxTd1aLq5eGSSCBReJtsICNWSJVblEKOHneTYMfh.pBZHSDu'
-    WHERE email = 'admin@karen.ai'
-""")
-
-conn.commit()
-cursor.close()
-conn.close()
-
-print("Admin user password updated successfully!")
+if __name__ == "__main__":
+    raise SystemExit(
+        "Retired unsafe administrator utility. For a fresh installation use "
+        "the governed /setup flow or POST /api/auth/first-run/setup. "
+        "For existing accounts use the authorized account-management flow. "
+        "See docs/FIRST_RUN.md. No account changes were made."
+    )
