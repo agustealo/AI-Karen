@@ -11,6 +11,7 @@ SOURCE = "380db891f9aa135b237a4dcc77fb95cd75394e71"
 DOCKER_BLOB = "8b4b74c1f63741484004798a55ca1247f1d64477"
 MAIN_BLOB = "0458903fe2af1b4fc831fc630c42f8008e624d9a"
 GO_MOD_BLOB = "4c8a4bf8341d5c6215ff89cab71cb60a00a0bac5"
+REDIRECT_BLOB = "15b0b631cd651293e13a3faf8cd08deffff7739d"
 HERE = Path(__file__).resolve().parent
 
 
@@ -26,6 +27,17 @@ def replace_once(text: str, old: str, new: str) -> str:
     if text.count(old) != 1:
         raise ValueError("upstream source boundary changed")
     return text.replace(old, new)
+
+
+def native_redirect_cleanup(source: str) -> str:
+    """Keep native cleanup; omit legacy command removal only for native mode."""
+    return replace_once(
+        source, '\trules := dnsRedirectRules(port, exemptDst, "-D")\n',
+        '\tif redirectBackend() == backendNft {\n'
+        '\t\treturn\n'
+        '\t}\n'
+        '\trules := dnsRedirectRules(port, exemptDst, "-D")\n',
+    )
 
 
 def base(ref: str, repo: str) -> str:
@@ -56,6 +68,12 @@ def main() -> None:
     main_source = replace_once(main_source, "\tallowIPs := allowIps()\n",
                                "\tvar allowIPs []netip.Addr\n")
     (egress / "main.go").write_text(main_source, encoding="utf-8")
+    # The strict lab profile admits only native nft redirects in fresh lab
+    # namespaces. Do not invoke legacy xtables removal on graceful shutdown.
+    redirect_path = egress / "pkg/iptables/redirect.go"
+    redirect_source = verify_blob(redirect_path, REDIRECT_BLOB)
+    redirect_source = native_redirect_cleanup(redirect_source)
+    redirect_path.write_text(redirect_source, encoding="utf-8")
     for name in ("karen_basic_profile.go", "karen_basic_profile_test.go"):
         (egress / name).write_bytes((HERE / name).read_bytes())
     delimiter = "\nFROM debian:bookworm-slim\n"
