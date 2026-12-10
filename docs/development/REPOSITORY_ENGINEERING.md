@@ -137,3 +137,42 @@ A review should ask:
 - are fallback/degraded semantics honest?
 - is telemetry complete but cardinality-safe?
 - what proves the architecture remains intact?
+
+
+## 13. Tracked repository root governance (KROOT-01)
+
+The earlier ROOT-CLEANUP-1A workstream is the historical baseline, not proof that
+all remaining root authorities are converged. At the audited revision
+`69bfdcb048e244123ec0e11f854d2a69be5e2c30`, the root had 42 tracked entries; the relocation reduces that inventory to 39.
+
+KROOT-01B relocates three documents without changing their content:
+
+- `docs/archive/runtime-refactor/CORE-SPLIT-2-DEV-SHEET.md`: explicitly superseded history.
+- `docs/acceptance/Consumer_Readiness_Mandate.md`: acceptance requirements, not release evidence.
+- `docs/workstreams/WEBUI_COLLAPSE_PLAN.md`: workstream plan, completion not certified.
+
+Reference these documents by their repository-root-relative destination paths.
+The existing Main Quality Gate runs
+`tests/architecture/test_repository_root_contract.py`. It inventories Git-tracked
+paths, not untracked local caches, and rejects unowned root entries and
+file/directory category changes. It also searches tracked text for displaced
+document references. This literal audit does not prove dynamic or external links.
+
+Conventional tool entry points remain at the root. Existing debt is narrowly
+allowlisted pending qualification:
+
+| Existing entries | Owner / required retirement proof |
+| --- | --- |
+| Six standalone schema SQL files | Supabase migrations; compare DDL, RLS and callers, qualify fresh and upgrade databases before retirement |
+| create_first_admin.py | scripts/admin; trace bootstrap and administrative recovery contracts |
+| model_registry.json | Model Runtime; trace discovery/config consumers and compatibility |
+| docker/ | Deployment; trace mounts, image builds, local boot and recovery |
+| server/ | Canonical application and extension owners; trace imports, entry points and security before changes |
+| tools/ | scripts; trace diagnostics and operational callers |
+
+Exceptions are migration debt, not new authorities. Remove an exception in the
+same PR that retires it. Do not expand the allowlist to bypass the quality gate.
+Any new root entry requires a reviewed ownership justification and contract update.
+No schema, runtime, security, model, or deployment behavior is changed in this
+documentation slice. Full checkout CI, review, and merge remain required; no
+release or production acceptance is implied.
