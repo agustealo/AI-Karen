@@ -2,9 +2,49 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
+
+from ai_karen_engine.config.config_asset_loaders import load_model_runtime_discovery_config
+
+DEFAULT_DISCOVERY_CACHE_PATH = Path("models/.runtime_registry/local_models.generated.json")
+
+
+def _cache_path(config: Mapping[str, Any]) -> Path:
+    return Path((config.get("cache", {}) or {}).get("path", DEFAULT_DISCOVERY_CACHE_PATH))
+
+
+def _write_json_atomically(path: Path, payload: Any) -> None:
+    """Publish a complete cache snapshot, never a partially written JSON file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as output:
+            temporary = Path(output.name)
+            json.dump(payload, output, indent=2, sort_keys=True)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _compatibility_path(registry_path: Optional[Path]) -> Path:
+    if registry_path is not None:
+        return Path(registry_path)
+    override = os.getenv("KARI_MODEL_REGISTRY")
+    if override:
+        return Path(override)
+    config = load_model_runtime_discovery_config()
+    cache = config.get("cache", {}) or {}
+    configured = cache.get("compatibility_path")
+    return Path(configured) if configured else _cache_path(config).with_name("model_registry.json")
 
 
 def write_model_registry_cache(
@@ -13,8 +53,7 @@ def write_model_registry_cache(
 ) -> Path:
     config = discovery_config or {}
     cache_config = config.get("cache", {}) or {}
-    cache_path = Path(cache_config.get("path", "models/.runtime_registry/local_models.generated.json"))
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path = _cache_path(config)
 
     payload = {
         "schema_version": int(cache_config.get("schema_version", config.get("schema_version", 1))),
@@ -22,7 +61,7 @@ def write_model_registry_cache(
         "source_roots": list(config.get("model_roots", []) or []),
         "models": list(models),
     }
-    cache_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    _write_json_atomically(cache_path, payload)
     return cache_path
 
 
@@ -32,14 +71,12 @@ def sync_model_registry_cache(
     force_refresh: bool = True,
     emit_events: bool = True,
 ) -> Path:
-    """Discover models via the canonical ``ModelDiscoveryService`` and persist a flat
-    model registry at ``KARI_MODEL_REGISTRY`` (default ``model_registry.json``).
+    """Publish a legacy flat discovery projection; never an execution grant.
 
-    Canonical replacement for the retired integrations model discovery module's
-    ``sync_registry``. Preserves the flat-list JSON contract consumed by
-    ``services/models/discovery/model_library_service`` while sourcing model state
-    exclusively from ``core/model_runtime``. Eager imports inside the body avoid a
-    circular import with ``model_discovery_service`` (which imports this module).
+    Explicit path and KARI_MODEL_REGISTRY overrides retain precedence. Otherwise
+    the discovery asset owns the generated compatibility-cache location.
+    Preserve the flat-list schema for external compatibility consumers.
+    Eager imports avoid a cycle with ModelDiscoveryService.
     """
     from ai_karen_engine.core.model_runtime.model_discovery_service import (
         get_model_discovery_service,
@@ -49,13 +86,12 @@ def sync_model_registry_cache(
         emit_model_lifecycle_event,
     )
 
-    path = Path(registry_path or os.getenv("KARI_MODEL_REGISTRY", "model_registry.json"))
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = _compatibility_path(registry_path)
 
     service = get_model_discovery_service()
     models = service.get_all_models(force_refresh=force_refresh)
 
-    # Flat schema preserved for the existing ModelLibraryService reader (name/path/type/source).
+    # Compatibility projection only; preserve the original flat schema.
     payload = [
         {
             "name": summary.name,
@@ -66,7 +102,7 @@ def sync_model_registry_cache(
         }
         for summary in models
     ]
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    _write_json_atomically(path, payload)
 
     if emit_events:
         for summary in models:

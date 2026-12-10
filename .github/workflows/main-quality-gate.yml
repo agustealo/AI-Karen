@@ -275,6 +275,7 @@ jobs:
           pytest tests/architecture/test_model_flow_route_authority.py -q
           pytest tests/architecture/test_model_orchestrator_route_authority.py -q
           pytest tests/core/model_runtime/test_model_orchestrator_remote_listing.py -q
+          pytest tests/core/model_runtime/test_model_registry_writer.py -q
           pytest tests/architecture/test_llm_control_plane_authority.py -q
 
       - name: Reject retired memory consumer implementations

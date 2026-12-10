@@ -67,6 +67,7 @@
   "cache": {
     "enabled": true,
     "path": "models/.runtime_registry/local_models.generated.json",
+    "compatibility_path": "models/.runtime_registry/model_registry.json",
     "schema_version": 1
   }
 }
