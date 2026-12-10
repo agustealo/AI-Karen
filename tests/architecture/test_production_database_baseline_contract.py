@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 
@@ -161,3 +163,127 @@ def test_baseline_cutover_is_documented() -> None:
         in baseline
     )
     assert "Production Baseline 2026-08" in supabase_readme
+
+
+# Historical, non-executable-by-migration-glob snapshots. They are not schema inputs.
+ROOT_SQL_ARCHIVE = "docs/archive/migrations/"
+ROOT_SQL_NAMES = (
+    "create_chat_runtime.sql", "create_core_tables.sql", "create_memory_items.sql",
+    "create_memory_tables.sql", "create_privacy.sql", "create_rls_policies.sql",
+)
+TABLE_DECLARATION = re.compile(
+    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?(\w+)\s*\(", re.I,
+)
+POLICY_DECLARATION = re.compile(
+    r"\bCREATE\s+POLICY\s+(\w+)\s+ON\s+(?:public\.)?(\w+)", re.I,
+)
+
+
+def _historical_objects() -> tuple[set[str], set[tuple[str, str]]]:
+    sources = [_read(ROOT_SQL_ARCHIVE + name + ".txt") for name in ROOT_SQL_NAMES]
+    return (
+        {table.lower() for source in sources for table in TABLE_DECLARATION.findall(source)},
+        {(policy.lower(), table.lower()) for source in sources
+         for policy, table in POLICY_DECLARATION.findall(source)},
+    )
+
+
+def test_standalone_root_sql_is_archived_not_a_migration_authority() -> None:
+    result = subprocess.run(
+        ["git", "ls-files", "--cached", "-z"], cwd=ROOT, check=True, capture_output=True,
+    )
+    tracked = {os.fsdecode(path) for path in result.stdout.split(b"\x00") if path}
+    assert tracked, "Expected a populated repository checkout"
+    assert not {path for path in tracked if "/" not in path and path.lower().endswith(".sql")}
+    for name in ROOT_SQL_NAMES:
+        assert not (ROOT / name).exists()
+        assert ROOT_SQL_ARCHIVE + name + ".txt" in tracked
+
+
+def test_archived_root_sql_objects_have_canonical_declarations() -> None:
+    tables, policies = _historical_objects()
+    assert len(tables) == 38
+    assert len(policies) == 10
+    sources = [path.read_text(encoding="utf-8") for path in MIGRATIONS.glob("*.sql")]
+    canonical_tables = {
+        table.lower() for source in sources for table in TABLE_DECLARATION.findall(source)
+    }
+    canonical_policies = {
+        (policy.lower(), table.lower()) for source in sources
+        for policy, table in POLICY_DECLARATION.findall(source)
+    }
+    assert tables <= canonical_tables, sorted(tables - canonical_tables)
+    assert policies <= canonical_policies, sorted(policies - canonical_policies)
+
+
+def _unresolved_root_sql_lines(source: str, name: str) -> list[int]:
+    destination = ROOT_SQL_ARCHIVE + name + ".txt"
+    return [
+        number for number, line in enumerate(source.splitlines(), start=1)
+        if name in line.replace(destination, "")
+    ]
+
+
+def test_root_sql_reference_guard_rejects_mixed_current_and_legacy_references() -> None:
+    name = ROOT_SQL_NAMES[0]
+    destination = ROOT_SQL_ARCHIVE + name + ".txt"
+    assert _unresolved_root_sql_lines(destination, name) == []
+    assert _unresolved_root_sql_lines(f"{destination} and {name}", name) == [1]
+
+
+def test_no_unresolved_standalone_root_sql_references() -> None:
+    violations = []
+    for name in ROOT_SQL_NAMES:
+        result = subprocess.run(
+            ["git", "grep", "-I", "-l", "-z", "-F", "-e", name, "--", ".",
+             ":(exclude)tests/architecture/test_production_database_baseline_contract.py"],
+            cwd=ROOT, capture_output=True,
+        )
+        assert result.returncode in (0, 1), result.stderr.decode(errors="replace")
+        for raw in result.stdout.split(b"\x00"):
+            if not raw:
+                continue
+            path = os.fsdecode(raw)
+            source = (ROOT / path).read_text(encoding="utf-8", errors="replace")
+            violations.extend(
+                f"{path}:{number}" for number in _unresolved_root_sql_lines(source, name)
+            )
+    assert not violations, "Unresolved legacy SQL references:\n" + "\n".join(violations)
+
+
+def test_live_catalog_preserves_archived_root_sql_objects() -> None:
+    """Opt-in disposable PostgreSQL qualification, never a production DB connection."""
+    import pytest
+
+    container = os.getenv("KROOT_SCHEMA_CATALOG_CONTAINER")
+    if container is None:
+        pytest.skip("Requires isolated PostgreSQL baseline workflow")
+    expected = (
+        f"ai-karen-postgres-{os.environ['GITHUB_RUN_ID']}-"
+        f"{os.environ['GITHUB_RUN_ATTEMPT']}"
+    )
+    assert container == expected, "Refuse non-workflow database container"
+
+    def query(sql: str) -> list[str]:
+        result = subprocess.run(
+            ["docker", "exec", container, "psql", "-X", "-At", "-F", "|",
+             "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "ai_karen", "-c", sql],
+            check=True, capture_output=True, text=True, timeout=30,
+        )
+        return result.stdout.splitlines()
+
+    tables, policies = _historical_objects()
+    actual_tables = set(query(
+        "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
+    ))
+    assert tables <= actual_tables, sorted(tables - actual_tables)
+    actual_policies = {
+        tuple(row.split("|")) for row in query(
+            "SELECT p.policyname, p.tablename FROM pg_policies p "
+            "JOIN pg_class c ON c.relname = p.tablename "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = p.schemaname "
+            "WHERE p.schemaname = 'public' AND c.relrowsecurity "
+            "AND p.qual IS NOT NULL AND p.with_check IS NOT NULL"
+        )
+    }
+    assert policies <= actual_policies, sorted(policies - actual_policies)
