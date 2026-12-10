@@ -5,6 +5,7 @@ from docling_core.types.doc import DoclingDocument, DocItemLabel
 from docling_core.transforms.chunker.hierarchical_chunker import HierarchicalChunker
 from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
 from proof_chunk_conservation import PictureTraversingChunkProvider, fixture_tokenizer
+from proof_multipage import prove_nested_sections, verify_section_context
 
 
 class ChunkConservationTest(unittest.TestCase):
@@ -34,6 +35,39 @@ class ChunkConservationTest(unittest.TestCase):
                 self.assertTrue(all(tokenizer.count_tokens(chunker.contextualize(c)) <= tokenizer.get_max_tokens()
                                     for c in chunks))
         self.assertEqual(doc.model_dump(mode="json"), original)
+
+
+    def test_nested_sections_preserve_actual_sdk_context(self):
+        result = prove_nested_sections(lambda *args, **kwargs: None)
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["source_bodies"], 4)
+        self.assertFalse(result["pdf_hierarchy_qualified"])
+        for mode in ("hierarchical", "hybrid"):
+            receipt = result["modes"][mode]
+            self.assertEqual(receipt["exact_context_chunks"], receipt["chunks"])
+            self.assertEqual(receipt["source_bodies"], 4)
+        self.assertEqual(result["modes"]["hierarchical"]["oversized_fragments"], 1)
+        self.assertGreater(result["modes"]["hybrid"]["oversized_fragments"], 1)
+
+    def test_section_context_rejects_wrong_missing_and_stale_ancestry(self):
+        expected = {"a": ("Treatment", "Screening"), "b": ("Treatment", "Inspection"),
+                    "c": ("Storage",)}
+        verify_section_context(["a"], ["Treatment", "Screening"],
+                               "Treatment\nScreening\nBody", "Body", expected, mode="control")
+        cases = (
+            ([], [], "Body", "without source references"),
+            (["missing"], ["Treatment"], "Treatment Body", "unknown section source"),
+            (["a", "b"], ["Treatment", "Screening"], "Treatment Screening Body", "mixed section ancestry"),
+            (["a"], None, "Body", "incorrect section ancestry"),
+            (["a"], ["Screening", "Treatment"], "Screening Treatment Body", "incorrect section ancestry"),
+            (["b"], ["Treatment", "Screening"], "Treatment Screening Body", "incorrect section ancestry"),
+            (["c"], ["Treatment", "Storage"], "Treatment Storage Body", "incorrect section ancestry"),
+            (["a"], ["Treatment", "Screening"], "Body", "contextualized ancestry mismatch"),
+            (["a"], ["Treatment", "Screening"], "Treatment Screening Body Body", "contextualized ancestry mismatch"),
+        )
+        for refs, headings, context, reason in cases:
+            with self.subTest(reason=reason, refs=refs), self.assertRaisesRegex(RuntimeError, reason):
+                verify_section_context(refs, headings, context, "Body", expected, mode="control")
 
 
 if __name__ == "__main__":
