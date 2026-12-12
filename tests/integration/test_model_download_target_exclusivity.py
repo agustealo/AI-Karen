@@ -4,6 +4,7 @@ import asyncio
 import os
 import uuid
 from typing import Any
+from datetime import datetime, timezone
 
 import psycopg
 import pytest
@@ -578,3 +579,34 @@ async def test_removal_fences_distinct_target_and_legacy_job_admission(admission
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+@pytest.mark.parametrize("timestamp", [
+    "2026-10-01T10:30:00+03:00",
+    "2026-10-01T07:30:00Z",
+    "2026-10-01T07:30:00",
+    datetime(2026, 10, 1, 7, 30, tzinfo=timezone.utc),
+])
+async def test_legacy_import_preserves_timestamp_instant_and_replay(timestamp: Any) -> None:
+    repository = ModelDownloadRepository()
+    payload = _payload("mdl-legacy-timestamp", "/tmp/models/legacy-timestamp")
+    payload.update(status="completed", created_at=timestamp, updated_at=timestamp)
+    assert await repository.import_legacy_jobs([payload], max_attempts=3) == 1
+    row = await repository.get_job(payload["job_id"])
+    expected = datetime(2026, 10, 1, 7, 30, tzinfo=timezone.utc)
+    assert row is not None
+    assert row["created_at"] == expected
+    assert row["updated_at"] == expected
+    assert row["completed_at"] == expected
+    assert row["status"] == "completed"
+    assert await repository.import_legacy_jobs([payload], max_attempts=3) == 0
+
+
+async def test_invalid_legacy_timestamp_rolls_back_import_batch() -> None:
+    repository = ModelDownloadRepository()
+    valid = _payload("mdl-valid-legacy", "/tmp/models/valid-legacy")
+    invalid = _payload("mdl-invalid-legacy", "/tmp/models/invalid-legacy")
+    invalid["updated_at"] = "not-a-timestamp"
+    with pytest.raises(ValueError, match="Invalid legacy model download timestamp"):
+        await repository.import_legacy_jobs([valid, invalid], max_attempts=3)
+    assert await repository.get_job(valid["job_id"]) is None
+    assert await repository.get_job(invalid["job_id"]) is None

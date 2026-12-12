@@ -171,3 +171,13 @@ import, partial failures, process death and commit uncertainty. The existing
 download publication journal is job/lease-bound and cannot be reused as
 removal authorization. Do not represent this design gate as executable
 recovery or retire prior registry assets on the strength of this change.
+
+KROOT-01D.2B.5C.2 prerequisite repair — the C.1 PostgreSQL legacy
+admission case exposed an existing asyncpg timestamp bind failure.
+Legacy JSON timestamp strings now normalize to timezone-aware UTC
+datetime objects before insertion. Explicit offsets and UTC-naive legacy
+values preserve their instant; missing values retain the import-time
+default. Malformed timestamps abort the entire import transaction, leaving
+the source available for reconciliation. New PostgreSQL regressions cover
+timestamp variants, completion timestamps, replay and batch rollback.
+This is a prerequisite repair, not a durable removal-intent implementation.

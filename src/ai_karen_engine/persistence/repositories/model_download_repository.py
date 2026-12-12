@@ -52,6 +52,29 @@ def _json(value: Any) -> Optional[str]:
     return None if value is None else json.dumps(value, separators=(",", ":"), default=str)
 
 
+def _legacy_timestamp(value: Any, *, fallback: datetime) -> datetime:
+    """Normalize historical JSON timestamps for the asyncpg timestamptz codec.
+
+    Legacy naive values are UTC, consistent with the former UTC timestamp
+    producer. Missing values retain the import-time default; malformed values
+    abort the import rather than silently rewrite historical evidence.
+    """
+    if value is None or value == "":
+        return fallback
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            raise ValueError("Invalid legacy model download timestamp") from None
+    else:
+        raise ValueError("Invalid legacy model download timestamp")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _mapping(row: Any) -> Optional[dict[str, Any]]:
     if row is None:
         return None
@@ -1310,6 +1333,9 @@ class ModelDownloadRepository:
                 else:
                     status = "queued"
                     message = "Recovered from unknown legacy state; queued"
+                imported_at = datetime.now(timezone.utc)
+                created_at = _legacy_timestamp(source.get("created_at"), fallback=imported_at)
+                updated_at = _legacy_timestamp(source.get("updated_at"), fallback=imported_at)
                 result = await session.execute(
                     text(
                         """
@@ -1348,8 +1374,8 @@ class ModelDownloadRepository:
                         "message": message,
                         "error": source.get("error"),
                         "result_payload": _json(source.get("result")),
-                        "created_at": source.get("created_at") or datetime.now(timezone.utc).isoformat(),
-                        "updated_at": source.get("updated_at") or datetime.now(timezone.utc).isoformat(),
+                        "created_at": created_at,
+                        "updated_at": updated_at,
                         "requested_by": source.get("requested_by"),
                         "trust_remote_code": bool(source.get("trust_remote_code", False)),
                         "license_accepted": bool(source.get("license_accepted", False)),
