@@ -49,6 +49,31 @@ class SemanticScoringTest(unittest.TestCase):
         self.assertEqual(evidence["final_items"]["items"][0]["label"], "text")
         self.assertEqual(page.model_dump(mode="json"), before)
 
+    def test_retained_layout_shared_children_are_not_cycles(self):
+        from docling_core.types.doc import DocItemLabel, BoundingBox, CoordOrigin, Size
+        from docling.datamodel.base_models import Cluster, LayoutPrediction, Page
+
+        box = BoundingBox(l=10, t=20, r=100, b=40, coord_origin=CoordOrigin.TOPLEFT)
+        child = Cluster(id=2, label=DocItemLabel.TEXT, bbox=box, confidence=0.7)
+        picture = Cluster(id=1, label=DocItemLabel.PICTURE, bbox=box, children=[child])
+        table = Cluster(id=3, label=DocItemLabel.TABLE, bbox=box, children=[child])
+        page = Page(page_no=1, size=Size(width=612, height=792))
+        page.predictions.layout = LayoutPrediction(clusters=[picture, table])
+        self.assertIs(picture.children[0], table.children[0])
+        result = SimpleNamespace(pages=[page], document=SimpleNamespace(
+            iterate_items=lambda **kwargs: iter([])))
+        evidence = observe_retained_layout(result, 1)
+        self.assertEqual(evidence["retained_layout"]["status"], "observed")
+        projected = evidence["retained_layout"]["pages"][0]
+        self.assertEqual(projected["shared_cluster_occurrences"], 1)
+        self.assertEqual([row["path"] for row in projected["clusters"]],
+                         [[0], [0, 0], [1], [1, 0]])
+        self.assertEqual([row["cluster_id"] for row in projected["clusters"]], [1, 2, 3, 2])
+        self.assertFalse(evidence["causal_attribution_proven"])
+        picture.children = [child] * 256
+        self.assertEqual(observe_retained_layout(result, 1)["retained_layout"]["status"],
+                         "unavailable")
+
     def test_retained_layout_missing_or_invalid_observations_are_not_credit(self):
         empty_document = SimpleNamespace(iterate_items=lambda **kwargs: iter([]))
         result = SimpleNamespace(pages=[], document=empty_document)
