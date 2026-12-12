@@ -3,6 +3,20 @@
 set -eu
 export LC_ALL=C
 export DEBIAN_FRONTEND=noninteractive
+# Accept only the reviewed action. Test mode reads a plan on stdin and never
+# queries packages, invokes APT or mutates anything.
+validate_plan() {
+    awk '
+        $1 == "Remv" { count++; if ($2 != "mount") bad=1 }
+        $1 == "Inst" || $1 == "Conf" || $1 == "Purg" { bad=1 }
+        END { exit !(count == 1 && !bad) }
+    '
+}
+case "$#" in
+    0) ;;
+    1) test "$1" = --validate-plan; validate_plan; exit ;;
+    *) exit 2 ;;
+esac
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 installed_packages() {
@@ -18,12 +32,7 @@ installed_packages > "$work/before"
 awk -F '\t' '$1 != "mount"' "$work/before" > "$work/expected"
 apt-get --simulate --no-auto-remove --no-download remove mount > "$work/plan"
 cat "$work/plan"
-# Permit exactly one removal action and no install/configure/purge actions.
-awk '
-    $1 == "Remv" { count++; if ($2 != "mount") bad=1 }
-    $1 == "Inst" || $1 == "Conf" || $1 == "Purg" { bad=1 }
-    END { exit !(count == 1 && !bad) }
-' "$work/plan"
+validate_plan < "$work/plan"
 apt-get -y --no-auto-remove --no-download remove mount
 installed_packages > "$work/after"
 # Reject additional removals, upgrades, installations or package-version changes.
