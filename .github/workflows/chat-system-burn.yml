@@ -170,6 +170,9 @@ jobs:
       - name: Verify conversational name and output hygiene contracts
         run: pytest tests/core/runtime/test_name_response_prompt_contract.py tests/core/runtime/test_conversational_output_hygiene.py tests/core/runtime/test_prompt_turn_order.py -q
 
+      - name: Prove registered prompt recovery and pinned contract integrity
+        run: pytest tests/core/runtime/test_prompt_registry_recovery.py -v
+
       - name: Prove personal recall intent invariance under emotional phrasing
         run: pytest tests/core/cortex/test_personal_recall_nuance_normalization.py tests/core/cortex/test_personal_recall_degraded_routing.py -q
 
