@@ -159,10 +159,15 @@ export async function readKarenOwnedRunStatus(
   if (!RUN_ID.test(runId) || (selector !== "runs" && selector !== "submissions")) {
     return NextResponse.json({ detail: "Invalid run identity" }, { status: 422 });
   }
+  const admissionView = selector === "submissions" && request.nextUrl.search === "?view=admission";
+  if (request.nextUrl.search && !admissionView) {
+    return NextResponse.json({ detail: "Unsupported run status view" }, { status: 422 });
+  }
   let response: Response;
   try {
     response = await fetch(
-      backendBaseUrl + "/api/chat/ag-ui/" + selector + "/" + threadId + "/" + runId + "/status",
+      backendBaseUrl + "/api/chat/ag-ui/" + selector + "/" + threadId + "/" + runId + "/status" +
+        (admissionView ? "?view=admission" : ""),
       {
         method: "GET",
         headers: verifiedHeaders,
@@ -191,6 +196,12 @@ export async function readKarenOwnedRunStatus(
     return NextResponse.json({ detail: "Invalid run status receipt" }, { status: 503 });
   }
   const record = data as Record<string, unknown>;
+  if (admissionView && record.status === "not_admitted" &&
+      record.submissionId === runId && Object.keys(record).length === 2) {
+    return NextResponse.json({ status: "not_admitted", submissionId: runId }, {
+      status: 200, headers: { "Cache-Control": "private, no-store" },
+    });
+  }
   if (typeof record.status !== "string" ||
       !["running", "cancelling", "cancelled", "completed", "failed",
         "orphaned", "interrupted"].includes(record.status) ||
