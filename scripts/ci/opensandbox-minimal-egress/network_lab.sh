@@ -67,10 +67,12 @@ cleanup() {
 }
 trap cleanup EXIT
 cp "$(dirname "$0")/network_canary.go" "$tmp/main.go"
+cp "$(dirname "$0")"/namespace_evidence{,_test}.go "$tmp/"
 chmod 755 "$tmp"
 docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" -e CGO_ENABLED=0 -e GOCACHE=/tmp/go-cache -e GO111MODULE=off \
-  -v "$tmp:/fixture" -w /fixture "$builder" go build -o canary main.go
+  -v "$tmp:/fixture" -w /fixture "$builder" sh -eu -c \
+  'go test -v namespace_evidence.go namespace_evidence_test.go && go build -o canary main.go namespace_evidence.go'
 chmod 755 "$tmp/canary"
 network="$(docker network create --internal "$prefix")"
 test "$(docker network inspect -f '{{.Internal}}' "$network")" = true
@@ -423,9 +425,73 @@ egress="$(docker run -d --name "$prefix-dns-egress" --network "container:$anchor
   -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$resolver:15354" "$image")"
 retry api "$token" GET 200 '"policy"' ''
 rules dns_initial
-# Check the actual unprivileged workload identity and kernel socket authority.
-timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" socket-privilege
+# Compare the actual running egress PID 1 and the restricted workload.
+# Only selected kernel fields and namespace identities are published; no
+# environment, command line, descriptor contents or mount paths.
+timeout 15s docker exec "$egress" /bin/sh -eu -c '
+  test "$(readlink /proc/1/exe)" = /opt/opensandbox-egress/egress
+  awk -F: '"'"'$1 ~ /^(Uid|Gid|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs|Seccomp)$/ {
+    sub(/^[[:space:]]+/, "", $2); print $1 "=" $2
+  }'"'"' /proc/1/status
+  for ns in mnt pid net user cgroup; do
+    identity="$(readlink "/proc/1/ns/$ns")"
+    test -n "$identity"
+    printf "ns_%s=%s\n" "$ns" "$identity"
+  done
+' > "$evidence/egress-privilege.txt"
+timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" socket-privilege | tee "$evidence/workload-privilege.txt"
+python - "$evidence/egress-privilege.txt" "$evidence/workload-privilege.txt" <<'PY_PRIVILEGE'
+import re
+import sys
+from pathlib import Path
+
+fields = ("Uid", "Gid", "CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb", "NoNewPrivs", "Seccomp")
+namespaces = ("mnt", "pid", "net", "user", "cgroup")
+required = set(fields) | {"ns_" + ns for ns in namespaces}
+
+def read(path):
+    values = {}
+    for line in Path(path).read_text().splitlines():
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        if key not in required or key in values:
+            raise ValueError("unexpected or duplicate privilege field")
+        values[key] = value.strip()
+    if set(values) != required:
+        raise ValueError("incomplete privilege evidence")
+    for ns in namespaces:
+        if not re.fullmatch(re.escape(ns) + r":\[\d+\]", values["ns_" + ns]):
+            raise ValueError("invalid namespace identity")
+    return values
+
+egress, workload = map(read, sys.argv[1:])
+for role, values, uid, capabilities in (
+    ("egress", egress, "0", 1 << 12),
+    ("workload", workload, "65534", 0),
+):
+    for field in ("Uid", "Gid"):
+        if values[field].split() != [uid] * 4:
+            raise ValueError(role + " identity mismatch")
+    for field in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
+        expected = 0 if field in ("CapInh", "CapAmb") else capabilities
+        if not re.fullmatch(r"[0-9a-f]{16}", values[field]) or int(values[field], 16) != expected:
+            raise ValueError(role + " capability mismatch: " + field)
+    if values["NoNewPrivs"] != "1" or values["Seccomp"] != "2":
+        raise ValueError(role + " privilege guard mismatch")
+if egress["ns_net"] != workload["ns_net"]:
+    raise ValueError("expected shared network namespace")
+for ns in ("mnt", "pid"):
+    if egress["ns_" + ns] == workload["ns_" + ns]:
+        raise ValueError("unexpected shared " + ns + " namespace")
+# User and cgroup namespace identities are observations, not isolation claims.
+PY_PRIVILEGE
+uname -r > "$evidence/lab-kernel-release.txt"
 record dns_socket_privilege_isolation
+record workload_egress_privilege_boundary_verified
+# Bounded local workload probe: never write cgroup files or pass actual egress FDs.
+timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" cgroup-descriptor | tee "$evidence/workload-cgroup-descriptor.txt"
+record workload_cgroup_and_fixture_descriptor_verified
 probe deny "$resolver"
 udp deny "$resolver"
 probe deny "$a"

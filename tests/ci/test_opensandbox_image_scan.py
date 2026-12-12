@@ -86,6 +86,8 @@ class ScanEvidenceTests(unittest.TestCase):
             {"Type": "debian", "Packages": [
                 {"Name": "nftables", "Version": "1"},
                 {"Name": "libzstd1", "Version": "1.5.7+dfsg", "Release": "1+deb13u1"},
+                {"Name": "libc6", "Version": "2.41", "Release": "12+deb13u6"},
+                {"Name": "libc-bin", "Version": "2.41", "Release": "12+deb13u6"},
             ]},
             {"Type": "gobinary", "Packages": [
                 {"Name": "golang.org/x/net", "Version": "v0.62.0"},
@@ -121,6 +123,28 @@ class ScanEvidenceTests(unittest.TestCase):
         bad["Results"][0]["Packages"].append(
             {"Name": "libzstd1", "Version": "1.5.7+dfsg", "Release": "1"})
         with self.assertRaises(ValueError):
+            m.summarize(bad, BOM, DB, ref, "arm64", image_id)
+        for name in ("libc6", "libc-bin"):
+            for mode in ("missing", "old", "conflict", "wrong_type"):
+                bad = copy.deepcopy(report)
+                packages = bad["Results"][0]["Packages"]
+                pkg = next(p for p in packages if p["Name"] == name)
+                if mode == "missing":
+                    packages.remove(pkg)
+                elif mode == "old":
+                    pkg["Release"] = "12+deb13u5"
+                elif mode == "conflict":
+                    packages.append(dict(pkg, Release="12+deb13u5"))
+                else:
+                    packages.remove(pkg)
+                    bad["Results"].append({"Type": "unrelated", "Packages": [pkg]})
+                with self.subTest(name=name, mode=mode), self.assertRaisesRegex(ValueError, name):
+                    m.summarize(bad, BOM, DB, ref, "arm64", image_id)
+        bad = copy.deepcopy(report)
+        bad["Results"][0]["Vulnerabilities"] = [
+            {"VulnerabilityID": "CVE-2026-136270", "PkgName": "libc6", "Severity": "HIGH"}
+        ]
+        with self.assertRaisesRegex(ValueError, "target advisory remains"):
             m.summarize(bad, BOM, DB, ref, "arm64", image_id)
         report["Results"] = REPORT["Results"]
         with self.assertRaises(ValueError):

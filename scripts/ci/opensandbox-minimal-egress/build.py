@@ -88,11 +88,14 @@ def main() -> None:
                          "&& test \"$(go list -m -f '{{.Version}}' golang.org/x/net)\" = v0.62.0 "
                          "&& go list -m all\n"
                          "RUN go test -mod=readonly -run '^TestKarenBasicProfile$' -count=1 -v .\n")
+    (egress / "karen_remove_mount.sh").write_bytes((HERE / "remove_mount.sh").read_bytes())
     runtime = """
 FROM """ + base(a.runtime, "debian") + """
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
-    iproute2 nftables ca-certificates libzstd1=1.5.7+dfsg-1+deb13u1 \\
+    nftables ca-certificates libzstd1=1.5.7+dfsg-1+deb13u1 libc6=2.41-12+deb13u6 libc-bin=2.41-12+deb13u6 \\
     && rm -rf /var/lib/apt/lists/*
+COPY components/egress/karen_remove_mount.sh /tmp/karen_remove_mount.sh
+RUN sh /tmp/karen_remove_mount.sh && rm /tmp/karen_remove_mount.sh
 COPY --from=builder /out/egress /opt/opensandbox-egress/egress
 COPY --from=builder /out/opensandbox-supervisor /opt/opensandbox-egress/supervisor
 COPY --from=builder /out/egress-trace /opt/opensandbox-egress/egress-trace

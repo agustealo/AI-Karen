@@ -26,6 +26,8 @@ from docling.datamodel.pipeline_options import (
     ThreadedPdfPipelineOptions,
 )
 from docling.document_converter import DocumentConverter, PdfFormatOption
+from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
+from docling.models.stages.layout.layout_postprocessing_model import LayoutPostprocessingModel
 
 from proof_native_pdf import pdf, require, stream
 from layout_profiles import LAYOUT_PROFILES, select_models
@@ -34,6 +36,7 @@ from proof_chunk_conservation import prove_chunks
 from proof_multipage import prove_multipage
 from proof_semantic_layout import measure_layout
 from semantic_corpus import measure_corpus
+from layout_stage_observation import ObservedLayoutPostprocessor
 
 ASSETS = Path("/assets")
 MANIFEST = Path(__file__).with_name("advanced-model-candidates.json")
@@ -213,6 +216,19 @@ def require_table_structure(doc) -> dict:
     return cells
 
 
+class CalibrationObservationPipeline(StandardPdfPipeline):
+    """Qualification-only extension of the pinned pipeline's stage setup."""
+
+    def _init_models(self) -> None:
+        require(version("docling-slim") == "2.152.0", "unexpected Docling version")
+        super()._init_models()
+        original = self.layout_postprocessing_model
+        require(type(original) is LayoutPostprocessingModel,
+                "unexpected layout observation boundary")
+        self.layout_postprocessing_model = ObservedLayoutPostprocessor(
+            options=original.options, record=diagnostic)
+
+
 def execute(models: dict, view: Path, compatibility: dict, start: float,
             profile: str = "heron") -> None:
     layout = LayoutObjectDetectionOptions.from_preset(
@@ -232,7 +248,8 @@ def execute(models: dict, view: Path, compatibility: dict, start: float,
     )
     converter = DocumentConverter(
         allowed_formats=[InputFormat.PDF],
-        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)},
+        format_options={InputFormat.PDF: PdfFormatOption(
+            pipeline_cls=CalibrationObservationPipeline, pipeline_options=options)},
     )
     raw = fixture()
     with tempfile.TemporaryDirectory() as directory:

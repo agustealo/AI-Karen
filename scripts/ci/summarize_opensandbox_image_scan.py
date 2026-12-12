@@ -66,8 +66,8 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
     advisory_ids: dict[str, set[str]] = {}
     fix_records = Counter()
     serious_packages = Counter()
-    remediations = {"libzstd1": set(), "golang.org/x/net": set()}
-    target_advisories = {"CVE-2026-124851", "CVE-2026-78661", "CVE-2026-78669"}
+    remediations = {"libzstd1": set(), "golang.org/x/net": set(), "libc6": set(), "libc-bin": set()}
+    target_advisories = {"CVE-2026-124851", "CVE-2026-78661", "CVE-2026-78669", "CVE-2026-136270"}
     remaining_target_advisories = set()
     watched = set()
     findings = []
@@ -77,7 +77,7 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
         for pkg in row.get("Packages") or []:
             package_count += 1
             name = pkg.get("Name", "").lower()
-            if name == "libzstd1" and row.get("Type") == "debian":
+            if name in {"libzstd1", "libc6", "libc-bin"} and row.get("Type") == "debian":
                 remediations[name].add(debian_version(pkg))
             elif name == "golang.org/x/net" and row.get("Type") == "gobinary":
                 remediations[name].add(pkg.get("Version", ""))
@@ -115,6 +115,8 @@ def summarize(report: dict, bom: dict, database: dict, ref: str, arch: str,
                 "Python package inventory remains")
         require(remediations["libzstd1"] == {"1.5.7+dfsg-1+deb13u1"}, "libzstd remediation not observed")
         require(remediations["golang.org/x/net"] == {"v0.62.0"}, "Go net remediation not observed")
+        for name in ("libc6", "libc-bin"):
+            require(remediations[name] == {"2.41-12+deb13u6"}, f"{name} remediation not observed")
         require(not remaining_target_advisories, "target advisory remains")
     return {"schema": "kws.image-scan-evidence.v1", "status": "scan_completed",
             "image": ref, "local_image_id": local_image_id, "declared_architecture": arch, "scanner": "trivy 0.77.0",
