@@ -35,7 +35,7 @@ from heron_label_compatibility import derive_assets, SOURCE_LABELS
 from proof_chunk_conservation import prove_chunks
 from proof_multipage import prove_multipage
 from proof_semantic_layout import measure_layout
-from semantic_corpus import CalibrationAnnotationInput, measure_corpus
+from semantic_corpus import CalibrationAnnotationInput, build_calibration_handoff, measure_corpus
 from layout_stage_observation import ObservedLayoutPostprocessor
 
 ASSETS = Path("/assets")
@@ -301,10 +301,18 @@ def execute(models: dict, view: Path, compatibility: dict, start: float,
             require(path.read_bytes() == raw, "source mutated during chunking")
     multipage_receipt = prove_multipage(diagnostic)
     semantic_receipt = measure_layout(converter, diagnostic)
+    captures: list[CalibrationAnnotationInput] = []
+
+    def capture_inputs(inputs: tuple[CalibrationAnnotationInput, ...]) -> None:
+        record_calibration_annotation_inputs(inputs)
+        captures.extend(inputs)
+
     corpus_receipt = (measure_corpus(
-        converter, diagnostic, capture_calibration_inputs=record_calibration_annotation_inputs,
+        converter, diagnostic, capture_calibration_inputs=capture_inputs,
     ) if structural_error is None else None)
+    handoff = build_calibration_handoff(tuple(captures)) if structural_error is None else None
     print(json.dumps({
+        "calibration_annotation_handoff": handoff,
         "multipage_conservation": multipage_receipt,
         "semantic_layout_measurement": semantic_receipt,
         "semantic_corpus_measurement": corpus_receipt,

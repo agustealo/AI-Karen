@@ -5,7 +5,8 @@ import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
-from semantic_corpus import (CORPUS, validate_corpus, measure_corpus,
+from semantic_corpus import (CORPUS, CalibrationAnnotationInput, build_calibration_handoff,
+                             validate_corpus, measure_corpus,
                              prepare_calibration_annotation_input,
                              validate_calibration_annotation_response)
 from proof_semantic_layout import (BASELINE, score_reading_order, source_oracle,
@@ -87,6 +88,58 @@ class CorpusTest(unittest.TestCase):
             prepare_calibration_annotation_input(raw, [
                 dict(rows[0], ref=f"#/texts/{i}", text="x" * 16384) for i in range(5)
             ])
+
+    def test_calibration_handoff_exports_exact_partition_and_payloads(self):
+        rows = [{"ref": "#/texts/0", "page": 1, "text": "Observed heading",
+                 "role": "text", "level": None}]
+        specs = tuple(entry.spec for entry in CORPUS if entry.partition == "calibration")
+        inputs = tuple(CalibrationAnnotationInput(
+            spec.fixture_id, spec.sha256,
+            prepare_calibration_annotation_input(spec.render(), rows),
+        ) for spec in specs)
+        packet = build_calibration_handoff(inputs)
+        self.assertEqual(set(packet), {"schema_version", "scope", "inputs"})
+        self.assertEqual(packet["schema_version"], 1)
+        self.assertEqual(packet["scope"], "synthetic_calibration_extraction_only")
+        self.assertEqual(len(packet["inputs"]), 4)
+        for record, entry in zip(packet["inputs"], inputs):
+            self.assertEqual(set(record), {"fixture_id", "source_sha256",
+                                           "payload_sha256", "payload"})
+            self.assertEqual(record["fixture_id"], entry.fixture_id)
+            self.assertEqual(record["source_sha256"], entry.source_sha256)
+            self.assertEqual(record["payload"], entry.payload)
+            self.assertEqual(record["payload_sha256"],
+                             hashlib.sha256(entry.payload.encode("ascii")).hexdigest())
+            self.assertEqual(json.loads(record["payload"])["rows"], rows)
+        packet["inputs"][0]["payload"] = "mutated packet"
+        self.assertEqual(build_calibration_handoff(inputs)["inputs"][0]["payload"], inputs[0].payload)
+
+    def test_calibration_handoff_rejects_substitution_and_noncanonical_payload(self):
+        rows = [{"ref": "#/texts/0", "page": 1, "text": "Observed heading",
+                 "role": "text", "level": None}]
+        specs = tuple(entry.spec for entry in CORPUS if entry.partition == "calibration")
+        inputs = tuple(CalibrationAnnotationInput(
+            spec.fixture_id, spec.sha256,
+            prepare_calibration_annotation_input(spec.render(), rows),
+        ) for spec in specs)
+        first = inputs[0]
+        evaluation = next(entry.spec for entry in CORPUS if entry.partition == "evaluation")
+        decoded = json.loads(first.payload)
+        for invalid in (
+            inputs[:-1], (*inputs, first), tuple(reversed(inputs)),
+            (inputs[1], *inputs[1:]),
+            (replace(first, fixture_id=evaluation.fixture_id, source_sha256=evaluation.sha256),
+             *inputs[1:]),
+            (replace(first, payload=inputs[1].payload), *inputs[1:]),
+            (replace(first, payload=first.payload + " "), *inputs[1:]),
+            (replace(first, payload=first.payload.replace('"rows":', '"rows":[],"rows":')),
+             *inputs[1:]),
+            (replace(first, payload=json.dumps(dict(decoded, expected_roles=[]))), *inputs[1:]),
+            (replace(first, payload="x" * (64 * 1024 + 1)), *inputs[1:]),
+            (replace(first, payload="[" * 2048 + "]" * 2048), *inputs[1:]),
+        ):
+            with self.subTest(kind=type(invalid).__name__), self.assertRaises(RuntimeError):
+                build_calibration_handoff(invalid)
 
     def test_duplicate_identity_across_partitions(self):
         duplicate = replace(CORPUS[0], partition="evaluation")

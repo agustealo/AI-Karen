@@ -241,6 +241,45 @@ class CalibrationAnnotationInput:
     payload: str
 
 
+def build_calibration_handoff(inputs: tuple[CalibrationAnnotationInput, ...]) -> dict:
+    """Export only canonical calibration payloads, not execution authority.
+
+    Revalidate each captured payload against the pinned corpus and existing
+    serializer. This checks content identity, not the trustworthiness of an
+    arbitrary producer; the consuming host must verify workflow provenance.
+    """
+    expected = tuple(item.spec for item in CORPUS if item.partition == "calibration")
+    require(type(inputs) is tuple and len(inputs) == len(expected),
+            "invalid calibration handoff inventory")
+    records = []
+    for entry, spec in zip(inputs, expected):
+        require(type(entry) is CalibrationAnnotationInput
+                and entry.fixture_id == spec.fixture_id
+                and entry.source_sha256 == spec.sha256,
+                "invalid calibration handoff identity")
+        payload = entry.payload
+        require(type(payload) is str and 0 < len(payload) <= _ANNOTATION_INPUT_BYTES,
+                "invalid calibration handoff payload size")
+        try:
+            decoded = json.loads(payload)
+        except (ValueError, RecursionError):
+            raise RuntimeError("invalid calibration handoff JSON") from None
+        require(type(decoded) is dict and set(decoded) == {"source_digest", "rows"},
+                "invalid calibration handoff fields")
+        # Exact canonical serialization rejects duplicate JSON keys, extra
+        # whitespace, stale digests and noncanonical or invalid rows.
+        require(prepare_calibration_annotation_input(spec.render(), decoded["rows"]) == payload,
+                "invalid calibration handoff source binding")
+        records.append({
+            "fixture_id": entry.fixture_id,
+            "source_sha256": entry.source_sha256,
+            "payload_sha256": hashlib.sha256(payload.encode("ascii")).hexdigest(),
+            "payload": payload,
+        })
+    return {"schema_version": 1, "scope": "synthetic_calibration_extraction_only",
+            "inputs": records}
+
+
 def measure_corpus(
     converter, record, entries=CORPUS, *,
     capture_calibration_inputs: Callable[[tuple[CalibrationAnnotationInput, ...]], None] | None = None,
