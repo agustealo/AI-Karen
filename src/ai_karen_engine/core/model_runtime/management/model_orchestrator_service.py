@@ -873,12 +873,37 @@ class ModelOrchestratorService:
         if entry is None:
             raise ModelOrchestratorError(E_NOT_FOUND, f"Model not found in local registry: {model_id}", {"model_id": model_id})
 
+        if entry.get("pinned"):
+            raise ModelOrchestratorError(E_PERM, "Pinned model cannot be removed")
+
         deleted_artifacts: List[str] = []
         warnings: List[str] = []
 
         install_path = entry.get("install_path")
         if delete_files and install_path:
             model_dir = Path(install_path)
+            try:
+                root = self.models_root.resolve()
+                target = model_dir.resolve()
+                registry = self.registry_path.resolve()
+                if (
+                    not model_dir.is_absolute() or model_dir != target
+                    or target == root or not target.is_relative_to(root)
+                    or registry.is_relative_to(target)
+                    or target.is_relative_to(registry)
+                    or any(part.startswith(".") for part in target.relative_to(root).parts)
+                ):
+                    raise ValueError("Unsafe removal target")
+                for other_id, other in self._load_registry().items():
+                    if other_id == model_id:
+                        continue
+                    other_path = Path(other["install_path"]).resolve()
+                    if target.is_relative_to(other_path) or other_path.is_relative_to(target):
+                        raise ValueError("Shared removal target")
+            except (ValueError, OSError, RuntimeError) as exc:
+                raise ModelOrchestratorError(
+                    E_INVALID, "Model artifact target is unsafe or shared"
+                ) from exc
             try:
                 try:
                     # lstat distinguishes a missing directory entry from a
@@ -887,7 +912,18 @@ class ModelOrchestratorService:
                 except FileNotFoundError:
                     pass
                 else:
-                    await asyncio.to_thread(shutil.rmtree, model_dir)
+                    deletion = asyncio.create_task(asyncio.to_thread(shutil.rmtree, model_dir))
+                    cancelled = False
+                    while not deletion.done():
+                        try:
+                            await asyncio.shield(deletion)
+                        except asyncio.CancelledError:
+                            # Do not release the caller's publication fence while
+                            # the filesystem thread is still mutating artifacts.
+                            cancelled = True
+                    deletion.result()
+                    if cancelled:
+                        raise asyncio.CancelledError
                     deleted_artifacts.append(str(model_dir))
             except Exception as exc:
                 # Keep the receipt for diagnosis/recovery even if rmtree

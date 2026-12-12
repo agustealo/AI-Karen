@@ -132,3 +132,16 @@ shared publication fencing, durable removal intent, recoverable quarantine,
 crash/commit recovery and authorized terminal audit. Do not retire historical
 registry evidence or claim removal is crash-atomic on this basis.
 
+KROOT-01D.2B.5B — Administrative removal admission and coordination.
+The runtime-admin route delegates to the existing download control service.
+Validate the stored install alias against its channel namespace (not the
+resolved remote revision), reject unresolved/symlink targets, re-read the
+receipt after the shared registry and target locks, and deny outstanding
+download work for the model or overlapping path. The orchestrator refuses
+pinned, outside-root, registry-containing, hidden and overlapping registered
+artifact paths. Cancellation waits for recursive deletion to stop before
+unwinding the caller's fence. No synthetic download job grants removal.
+This is not durable removal intent or recovery: process death, DB commit
+failure, active inference admission, noncooperating writers and filesystem
+TOCTOU remain outside proof. Direct low-level callers are not globally
+fenced; retain historical evidence and do not certify irreversible removal.

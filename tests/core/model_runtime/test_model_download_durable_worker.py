@@ -1329,3 +1329,50 @@ async def test_model_library_root_write_failure_is_typed_and_preserves_state(
     assert service._orchestrator.models_root == original_root
     assert service._orchestrator.registry_path == original_registry
     assert not (target / ".karen-write-test").exists()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["allowed", "busy", "changed", "foreign_namespace"])
+async def test_control_removal_validates_alias_and_rechecks_under_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
+) -> None:
+    repository = FakeModelDownloadRepository()
+    service = _service(tmp_path, repository)
+    model_id = "test-owner/test-model"
+    channel = service._channels["core_runtime_transformers"]
+    path = service._build_install_path(
+        channel, "foreign/other" if scenario == "foreign_namespace" else model_id,
+        "refs/pr/8",
+    )
+    path.mkdir(parents=True)
+    artifact = path / "weights.bin"
+    artifact.write_bytes(b"weights")
+    entry = {
+        "model_id": model_id, "revision": "resolved-sha",
+        "storage_key": channel.storage_key, "install_path": str(path),
+    }
+    await service._orchestrator.replace_registry_entry(model_id, entry)
+    calls = []
+
+    @asynccontextmanager
+    async def guard(*, model_id: str, install_path: str):
+        calls.append((model_id, install_path))
+        if scenario == "changed":
+            await service._orchestrator.replace_registry_entry(
+                model_id, {**entry, "revision": "different-sha"},
+            )
+        yield scenario != "busy"
+
+    monkeypatch.setattr(repository, "removal_guard", guard, raising=False)
+    if scenario == "allowed":
+        result = await service.remove_model(model_id=model_id)
+        assert result.deleted_artifacts == [str(path)]
+        assert not artifact.exists()
+        assert await service._orchestrator.snapshot_registry_entry(model_id) is None
+    else:
+        with pytest.raises(ModelOrchestratorError) as captured:
+            await service.remove_model(model_id=model_id)
+        assert captured.value.code == ("E_INVALID" if scenario == "foreign_namespace" else "E_COMPAT")
+        assert artifact.read_bytes() == b"weights"
+        assert await service._orchestrator.snapshot_registry_entry(model_id) is not None
+    assert calls == ([] if scenario == "foreign_namespace" else [(model_id, str(path))])
+

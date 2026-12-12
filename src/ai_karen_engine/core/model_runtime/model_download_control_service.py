@@ -42,6 +42,7 @@ from ai_karen_engine.core.model_runtime.management.model_orchestrator_service im
     E_VERIFY,
     ModelOrchestratorError,
     ModelOrchestratorService,
+    RemoveResult,
 )
 from ai_karen_engine.core.model_runtime.model_discovery_service import get_model_discovery_service
 from ai_karen_engine.monitoring.model_storage_monitor import ModelStorageMonitor
@@ -850,6 +851,60 @@ class ModelDownloadControlService:
         )
         logger.info("model_download_job_queued job_id=%s model_id=%s", job.job_id, model_id)
         return self._job_payload(row)
+
+    def _validated_removal_target(
+        self, model_id: str, entry: Mapping[str, Any],
+    ) -> str:
+        """Match the stored installation alias, not the remote resolved revision."""
+        path = Path(str(entry.get("install_path") or ""))
+        channel = next(
+            (item for item in self._channels.values()
+             if item.storage_key == entry.get("storage_key")),
+            None,
+        )
+        try:
+            if channel is None or not path.is_absolute() or path != path.resolve():
+                raise ValueError("Unverified target")
+            root = self.models_root / channel.storage_key
+            if channel.id == "core_spacy":
+                expected = self._build_install_path(channel, model_id, None)
+            else:
+                namespace = self._build_install_path(channel, model_id, None).parent
+                revision = path.relative_to(namespace).as_posix()
+                expected = self._build_install_path(channel, model_id, revision)
+            if path != expected or not path.is_relative_to(root):
+                raise ValueError("Unverified target")
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise ModelOrchestratorError(
+                E_INVALID, "Model installation target cannot be verified"
+            ) from exc
+        return str(path)
+
+    async def remove_model(
+        self, *, model_id: str, delete_files: bool = True,
+    ) -> RemoveResult:
+        """Trusted runtime-admin lifecycle entry; no fabricated download lease."""
+        await self.initialize()
+        entry = await self._orchestrator.snapshot_registry_entry(model_id)
+        if entry is None:
+            raise ModelOrchestratorError(E_NOT_FOUND, "Model installation not found")
+        install_path = self._validated_removal_target(model_id, entry)
+        async with self._repository.removal_guard(
+            model_id=model_id, install_path=install_path,
+        ) as available:
+            if not available:
+                raise ModelOrchestratorError(
+                    E_COMPAT, "Model installation has outstanding lifecycle work"
+                )
+            current = await self._orchestrator.snapshot_registry_entry(model_id)
+            if current != entry:
+                raise ModelOrchestratorError(
+                    E_COMPAT, "Model installation changed; retry removal"
+                )
+            self._validated_removal_target(model_id, current)
+            return await self._orchestrator.remove_model(
+                model_id=model_id, delete_files=delete_files,
+            )
 
     async def _require_mutable_job(self, job_id: str, action: str) -> dict[str, Any]:
         row = await self._repository.get_job(job_id)

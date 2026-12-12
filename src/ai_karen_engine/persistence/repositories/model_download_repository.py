@@ -58,6 +58,14 @@ def _mapping(row: Any) -> Optional[dict[str, Any]]:
     return dict(row)
 
 
+async def _lock_publication_registry(session: Any) -> None:
+    """Serialize governed mutations of the shared installation registry."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_key)"),
+        {"lock_key": _MODEL_DOWNLOAD_PUBLICATION_LOCK},
+    )
+
+
 async def _lock_install_target(session: Any, install_path: Optional[str]) -> None:
     """Serialize durable mutations for one canonical installation target."""
     if not install_path:
@@ -1021,10 +1029,7 @@ class ModelDownloadRepository:
             # Different targets mutate the same installation registry. Hold the
             # shared publication fence through commit or compensation. Lease
             # revalidation below remains after every lock acquisition.
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(:lock_key)"),
-                {"lock_key": _MODEL_DOWNLOAD_PUBLICATION_LOCK},
-            )
+            await _lock_publication_registry(session)
             await _lock_install_target(session, install_path)
             result = await session.execute(
                 text(
@@ -1071,6 +1076,37 @@ class ModelDownloadRepository:
                 lease_token=lease_token,
                 install_path=install_path,
             )
+
+    @asynccontextmanager
+    async def removal_guard(
+        self, *, model_id: str, install_path: str,
+    ) -> AsyncIterator[bool]:
+        """Fence administrative removal against governed publication and recovery.
+
+        This is coordination, not authorization or a durable removal receipt.
+        Do not hold it for an operation that has not passed target validation.
+        """
+        if not model_id or not install_path:
+            raise ValueError("Removal target identity required")
+        async with async_transaction_scope() as session:
+            await _lock_publication_registry(session)
+            await _lock_install_target(session, install_path)
+            result = await session.execute(
+                text("""
+                    SELECT 1 FROM public.model_download_jobs
+                    WHERE status IN (
+                        'queued', 'running', 'promoting', 'paused', 'pause_requested'
+                    )
+                    AND (
+                        model_id = :model_id OR install_path = :install_path
+                        OR starts_with(install_path, :install_path || '/')
+                        OR starts_with(:install_path, install_path || '/')
+                    )
+                    LIMIT 1
+                """),
+                {"model_id": model_id, "install_path": install_path},
+            )
+            yield result.first() is None
 
     async def complete_job(
         self,

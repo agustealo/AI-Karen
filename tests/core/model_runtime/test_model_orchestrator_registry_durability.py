@@ -510,3 +510,34 @@ async def test_remove_registry_only_does_not_delete_artifacts(tmp_path: Path) ->
     assert artifact.read_bytes() == b"weights"
     assert await service.snapshot_registry_entry(model_id) is None
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["root", "outside", "symlink", "shared", "pinned"])
+async def test_removal_rejects_unsafe_or_protected_artifacts(tmp_path: Path, kind: str) -> None:
+    service = _service(tmp_path)
+    model_id = "test-owner/test-model"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "keep"
+    marker.write_text("untouched", encoding="utf-8")
+    target = service.models_root / "test-model"
+    if kind == "root":
+        target = service.models_root
+    elif kind == "outside":
+        target = outside
+    elif kind == "symlink":
+        target.symlink_to(outside, target_is_directory=True)
+    else:
+        target.mkdir()
+    entry = {**_entry("v1"), "install_path": str(target), "pinned": kind == "pinned"}
+    await service.replace_registry_entry(model_id, entry)
+    if kind == "shared":
+        await service.replace_registry_entry(
+            "test-owner/other",
+            {"model_id": "test-owner/other", "install_path": str(target / "nested")},
+        )
+    previous = service.registry_path.read_bytes()
+    with pytest.raises(ModelOrchestratorError):
+        await service.remove_model(model_id)
+    assert service.registry_path.read_bytes() == previous
+    assert marker.read_text(encoding="utf-8") == "untouched"
+    assert target.exists()

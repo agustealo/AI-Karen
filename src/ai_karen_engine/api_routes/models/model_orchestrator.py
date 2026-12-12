@@ -513,7 +513,7 @@ async def remove_model(
     current_user: Any = Depends(get_current_user),
 ):
     try:
-        removal_result: RemoveResult = await get_orchestrator_service().remove_model(
+        removal_result: RemoveResult = await _control_service().remove_model(
             model_id=model_id,
             delete_files=delete_files,
         )

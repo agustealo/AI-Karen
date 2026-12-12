@@ -499,3 +499,35 @@ async def test_distinct_install_targets_serialize_shared_registry_publication(tm
         assert await restarted.snapshot_registry_entry(model_ids[index]) == entry(index)
         row = await ModelDownloadRepository().get_job(job_ids[index])
         assert row is not None and row["status"] == "completed"
+
+async def test_removal_guard_rejects_nonterminal_target_and_blocks_new_same_target() -> None:
+    repository = ModelDownloadRepository()
+    target = "/tmp/models/transformers/test-owner--shared-target/main"
+    model_id = "test-owner/shared-target"
+    job = await repository.create_job(_payload("mdl-removal-existing", target), max_attempts=3)
+    async with repository.removal_guard(model_id=model_id, install_path=target) as available:
+        assert not available
+    await repository.cancel_job(job["job_id"])
+
+    started = asyncio.Event()
+
+    async def create_again():
+        started.set()
+        return await ModelDownloadRepository().create_job(
+            _payload("mdl-removal-next", target), max_attempts=3,
+        )
+
+    task = None
+    try:
+        async with repository.removal_guard(model_id=model_id, install_path=target) as available:
+            assert available
+            task = asyncio.create_task(create_again())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.25)
+        row = await asyncio.wait_for(task, timeout=10)
+        assert row["job_id"] == "mdl-removal-next"
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
