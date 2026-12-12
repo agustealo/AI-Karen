@@ -297,3 +297,22 @@ def test_removal_and_all_job_admission_share_registry_fence() -> None:
     import_lock = legacy_import.index("_MODEL_DOWNLOAD_IMPORT_LOCK", shared)
     insert = legacy_import.index("INSERT INTO public.model_download_jobs", import_lock)
     assert shared < import_lock < insert
+
+def test_persistent_removal_intent_is_database_owned_and_not_exposed_as_execution():
+    repository = _read(REPOSITORY)
+    migration = _read(
+        ROOT / "supabase/migrations/20261212010000_85_model_download_removal_intent.sql"
+    )
+    assert "CREATE TABLE public.model_removal_operations" in migration
+    assert "ENABLE ROW LEVEL SECURITY" in migration
+    assert "REVOKE ALL ON TABLE public.model_removal_operations FROM PUBLIC" in migration
+    assert "CHECK (state = 'prepared')" in migration
+    prepare = _method_body(repository, "prepare_removal_intent")
+    assert prepare.index("await _lock_publication_registry(session)") < prepare.index(
+        "await _lock_install_target(session, install_path)"
+    ) < prepare.index("INSERT INTO public.model_removal_operations")
+    for method in ("create_job", "publication_guard", "removal_guard", "import_legacy_jobs"):
+        assert "_has_removal_intent(" in _method_body(repository, method)
+    # No destructive activation or terminal transition until recovery is qualified.
+    assert "prepare_removal_intent(" not in _read(SERVICE)
+    assert "prepare_removal_intent(" not in _read(ROUTES)

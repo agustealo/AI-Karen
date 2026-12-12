@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
-from typing import Any
+from typing import Any, Iterator
 from datetime import datetime, timezone
 
 import psycopg
@@ -51,10 +51,10 @@ def _payload(job_id: str, install_path: str) -> dict[str, Any]:
 
 
 @pytest.fixture(autouse=True)
-def reset_download_authority() -> None:
+def reset_download_authority() -> Iterator[None]:
     assert DATABASE_URL is not None
     with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
-        connection.execute("TRUNCATE TABLE public.model_download_jobs")
+        connection.execute("TRUNCATE TABLE public.model_download_jobs, public.model_removal_operations")
         connection.execute(
             """
             INSERT INTO public.model_download_runtime_settings (
@@ -64,6 +64,12 @@ def reset_download_authority() -> None:
             SET max_concurrent_downloads = EXCLUDED.max_concurrent_downloads
             """
         )
+
+    try:
+        yield
+    finally:
+        with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+            connection.execute("TRUNCATE TABLE public.model_removal_operations")
 
 
 async def test_concurrent_create_reuses_one_nonterminal_target_owner() -> None:
@@ -610,3 +616,138 @@ async def test_invalid_legacy_timestamp_rolls_back_import_batch() -> None:
         await repository.import_legacy_jobs([valid, invalid], max_attempts=3)
     assert await repository.get_job(valid["job_id"]) is None
     assert await repository.get_job(invalid["job_id"]) is None
+
+def _removal_intent() -> dict[str, Any]:
+    model_id = "test-owner/shared-target"
+    install_path = "/tmp/models/transformers/test-owner--shared-target/main"
+    return {
+        "operation_id": str(uuid.uuid4()),
+        "actor_id": str(uuid.uuid4()),
+        "tenant_id": str(uuid.uuid4()),
+        "model_id": model_id,
+        "install_path": install_path,
+        "delete_files": True,
+        "prior_registry_entry": {
+            "model_id": model_id, "install_path": install_path,
+            "storage_key": "transformers", "revision": "resolved",
+        },
+    }
+
+
+async def test_removal_intent_commits_and_replays_across_repository_instances() -> None:
+    intent = _removal_intent()
+    first = await ModelDownloadRepository().prepare_removal_intent(**intent)
+    replay = await ModelDownloadRepository().prepare_removal_intent(**intent)
+    assert first == replay
+    assert first["state"] == "prepared"
+    assert first["prior_registry_entry"] == intent["prior_registry_entry"]
+    assert str(first["operation_id"]) == intent["operation_id"]
+    assert str(first["actor_id"]) == intent["actor_id"]
+    assert str(first["tenant_id"]) == intent["tenant_id"]
+    # Persisted reservation, not a held transaction, prevents new operations.
+    async with ModelDownloadRepository().removal_guard(
+        model_id=intent["model_id"], install_path=intent["install_path"],
+    ) as available:
+        assert not available
+
+
+@pytest.mark.parametrize("changed", ["actor_id", "tenant_id", "delete_files", "prior_registry_entry"])
+async def test_removal_intent_replay_rejects_changed_identity_or_evidence(changed: str) -> None:
+    intent = _removal_intent()
+    repository = ModelDownloadRepository()
+    first = await repository.prepare_removal_intent(**intent)
+    changed_intent = dict(intent)
+    if changed in ("actor_id", "tenant_id"):
+        changed_intent[changed] = str(uuid.uuid4())
+    elif changed == "delete_files":
+        changed_intent[changed] = False
+    else:
+        changed_intent[changed] = {**intent[changed], "revision": "changed"}
+    with pytest.raises(PermissionError, match="model_removal_intent_unavailable"):
+        await ModelDownloadRepository().prepare_removal_intent(**changed_intent)
+    assert await repository.prepare_removal_intent(**intent) == first
+
+
+@pytest.mark.parametrize("admission", ["same_model", "nested", "ancestor", "legacy"])
+async def test_committed_removal_intent_blocks_conflicting_admissions(admission: str) -> None:
+    intent = _removal_intent()
+    await ModelDownloadRepository().prepare_removal_intent(**intent)
+    target = intent["install_path"]
+    if admission == "nested":
+        target += "/child"
+    elif admission == "ancestor":
+        target = target.rsplit("/", 1)[0]
+    else:
+        target += "-alternate"
+    payload = _payload("mdl-removal-reservation", target)
+    if admission in ("nested", "ancestor"):
+        payload["model_id"] = "other-owner/other-model"
+    repository = ModelDownloadRepository()
+    with pytest.raises(PermissionError, match="model_download_target_unavailable"):
+        if admission == "legacy":
+            await repository.import_legacy_jobs([payload], max_attempts=3)
+        else:
+            await repository.create_job(payload, max_attempts=3)
+    assert await repository.get_job(payload["job_id"]) is None
+    independent = _payload("mdl-unrelated", "/tmp/models/unrelated")
+    independent["model_id"] = "other-owner/unrelated"
+    assert (await repository.create_job(independent, max_attempts=3))["job_id"] == "mdl-unrelated"
+
+
+async def test_removal_intent_rejects_outstanding_download_and_competing_operation() -> None:
+    intent = _removal_intent()
+    repository = ModelDownloadRepository()
+    job = await repository.create_job(
+        _payload("mdl-pending-before-removal", intent["install_path"]), max_attempts=3,
+    )
+    with pytest.raises(PermissionError, match="model_removal_target_unavailable"):
+        await repository.prepare_removal_intent(**intent)
+    await repository.cancel_job(job["job_id"])
+    await repository.prepare_removal_intent(**intent)
+    competitor = {**intent, "operation_id": str(uuid.uuid4())}
+    with pytest.raises(PermissionError, match="model_removal_target_unavailable"):
+        await ModelDownloadRepository().prepare_removal_intent(**competitor)
+
+
+async def test_removal_intent_blocks_legacy_promotion_even_with_live_lease() -> None:
+    intent = _removal_intent()
+    await ModelDownloadRepository().prepare_removal_intent(**intent)
+    token = str(uuid.uuid4())
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        # A non-cooperating historical writer cannot gain publication authority.
+        connection.execute("""
+            INSERT INTO public.model_download_jobs (
+                job_id, model_id, channel_id, storage_key, status, message,
+                install_path, lease_owner, lease_token, lease_expires_at
+            ) VALUES (
+                'mdl-legacy-promotion', %s, 'core_runtime_transformers',
+                'transformers', 'promoting', 'fixture', %s, 'fixture', %s::uuid,
+                clock_timestamp() + interval '30 seconds'
+            )
+        """, (intent["model_id"], intent["install_path"], token))
+    async with ModelDownloadRepository().publication_guard(
+        job_id="mdl-legacy-promotion", lease_token=token,
+        install_path=intent["install_path"],
+    ) as publication:
+        assert publication is None
+
+
+async def test_removal_intent_schema_is_server_owned_and_not_download_cleanup() -> None:
+    intent = _removal_intent()
+    repository = ModelDownloadRepository()
+    first = await repository.prepare_removal_intent(**intent)
+    await repository.cleanup_finished_jobs(max_age_seconds=0)
+    assert await repository.prepare_removal_intent(**intent) == first
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        assert connection.execute("""
+            SELECT relrowsecurity FROM pg_class
+            WHERE oid = 'public.model_removal_operations'::regclass
+        """).fetchone() == (True,)
+        for role in ("anon", "authenticated"):
+            if connection.execute("SELECT to_regrole(%s)", (role,)).fetchone()[0] is not None:
+                assert connection.execute(
+                    "SELECT has_table_privilege(%s, 'public.model_removal_operations', 'SELECT, INSERT, UPDATE, DELETE')",
+                    (role,),
+                ).fetchone() == (False,)

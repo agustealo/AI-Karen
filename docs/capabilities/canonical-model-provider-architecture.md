@@ -181,3 +181,20 @@ default. Malformed timestamps abort the entire import transaction, leaving
 the source available for reconciliation. New PostgreSQL regressions cover
 timestamp variants, completion timestamps, replay and batch rollback.
 This is a prerequisite repair, not a durable removal-intent implementation.
+
+KROOT-01D.2B.5C.3 — Persistent prepared-removal reservation.
+A new server-owned PostgreSQL relation in the canonical migration chain
+binds operation UUID, verified actor/tenant identity supplied by the trusted
+caller, model/target, deletion mode and exact prior installation receipt.
+It supports only immutable prepared state in this slice; identical replay
+returns the same record and mismatched replay is denied. Admission checks
+and inserts share the existing registry/target lock order. New jobs,
+nonterminal legacy imports, publication/recovery and direct administrative
+removal guard reject conflicting prepared intents across transaction release
+and independent repository instances. No download cleanup expires intents.
+RLS and explicit ACL revoke client access; no public API or filesystem
+mutation creates a reservation yet. Authentication, namespace/reference
+validation and proof of recovery are still service-layer prerequisites.
+No automatic clearing, destructive activation, quarantine, terminal outcome
+or process-crash recovery is claimed. Future migrations may introduce only
+evidence-backed transitions once that lifecycle is wired and qualified.

@@ -99,6 +99,44 @@ async def _lock_install_target(session: Any, install_path: Optional[str]) -> Non
     )
 
 
+async def _has_removal_intent(
+    session: Any, *, model_id: str, install_path: Optional[str],
+) -> bool:
+    """All prepared receipts survive transaction release and process restart."""
+    result = await session.execute(
+        text("""
+            SELECT 1 FROM public.model_removal_operations
+            WHERE model_id = :model_id OR install_path = :install_path
+               OR starts_with(install_path, CAST(:install_path AS text) || '/')
+               OR starts_with(CAST(:install_path AS text), install_path || '/')
+            LIMIT 1
+        """),
+        {"model_id": model_id, "install_path": install_path},
+    )
+    return result.first() is not None
+
+
+async def _has_outstanding_download(
+    session: Any, *, model_id: str, install_path: str,
+) -> bool:
+    result = await session.execute(
+        text("""
+            SELECT 1 FROM public.model_download_jobs
+            WHERE status IN (
+                'queued', 'running', 'promoting', 'paused', 'pause_requested'
+            )
+            AND (
+                model_id = :model_id OR install_path = :install_path
+                OR starts_with(install_path, :install_path || '/')
+                OR starts_with(:install_path, install_path || '/')
+            )
+            LIMIT 1
+        """),
+        {"model_id": model_id, "install_path": install_path},
+    )
+    return result.first() is not None
+
+
 async def _global_capacity_available(session: Any) -> bool:
     limit_result = await session.execute(
         text(
@@ -428,6 +466,10 @@ class ModelDownloadRepository:
             # appearing after that check. Serialize admission with removal.
             await _lock_publication_registry(session)
             await _lock_install_target(session, install_path)
+            if await _has_removal_intent(
+                session, model_id=params["model_id"], install_path=install_path,
+            ):
+                raise PermissionError("model_download_target_unavailable")
             if install_path is not None:
                 existing_result = await session.execute(
                     text(
@@ -1061,7 +1103,7 @@ class ModelDownloadRepository:
             result = await session.execute(
                 text(
                     """
-                    SELECT job_id
+                    SELECT job_id, model_id
                     FROM public.model_download_jobs
                     WHERE job_id = :job_id
                       AND install_path = :install_path
@@ -1078,7 +1120,10 @@ class ModelDownloadRepository:
                     "install_path": install_path,
                 },
             )
-            if result.first() is None:
+            job = result.mappings().first()
+            if job is None or await _has_removal_intent(
+                session, model_id=job["model_id"], install_path=install_path,
+            ):
                 yield None
                 return
 
@@ -1118,22 +1163,97 @@ class ModelDownloadRepository:
         async with async_transaction_scope() as session:
             await _lock_publication_registry(session)
             await _lock_install_target(session, install_path)
+            yield not (
+                await _has_removal_intent(
+                    session, model_id=model_id, install_path=install_path,
+                )
+                or await _has_outstanding_download(
+                    session, model_id=model_id, install_path=install_path,
+                )
+            )
+
+    async def prepare_removal_intent(
+        self, *, operation_id: str, actor_id: str, tenant_id: str,
+        model_id: str, install_path: str, delete_files: bool,
+        prior_registry_entry: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist a reservation from the trusted, authorized lifecycle owner.
+
+        This repository binds identity and evidence; it does not authenticate
+        the actor, validate the filesystem namespace or authorize execution.
+        The API must not call this until reference admission and recovery are
+        wired. The prepared reservation has no expiry or generic clear path.
+        """
+        try:
+            operation = uuid.UUID(operation_id)
+            actor = uuid.UUID(actor_id)
+            tenant = uuid.UUID(tenant_id)
+            if not all(item.int for item in (operation, actor, tenant)):
+                raise ValueError("Missing removal identity")
+            if (
+                not isinstance(model_id, str) or not model_id.strip()
+                or not isinstance(install_path, str) or not install_path.strip()
+                or type(delete_files) is not bool
+                or prior_registry_entry.get("install_path") != install_path
+                or prior_registry_entry.get("model_id", model_id) != model_id
+                or prior_registry_entry.get("pinned")
+            ):
+                raise ValueError("Invalid removal evidence")
+            receipt = json.dumps(dict(prior_registry_entry), allow_nan=False)
+            expected = json.loads(receipt)
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid removal intent identity or evidence") from None
+
+        async with async_transaction_scope() as session:
+            await _lock_publication_registry(session)
+            await _lock_install_target(session, install_path)
             result = await session.execute(
                 text("""
-                    SELECT 1 FROM public.model_download_jobs
-                    WHERE status IN (
-                        'queued', 'running', 'promoting', 'paused', 'pause_requested'
-                    )
-                    AND (
-                        model_id = :model_id OR install_path = :install_path
-                        OR starts_with(install_path, :install_path || '/')
-                        OR starts_with(:install_path, install_path || '/')
-                    )
-                    LIMIT 1
+                    SELECT * FROM public.model_removal_operations
+                    WHERE operation_id = :operation_id
+                    FOR UPDATE
                 """),
-                {"model_id": model_id, "install_path": install_path},
+                {"operation_id": operation},
             )
-            yield result.first() is None
+            existing = result.mappings().first()
+            if existing is not None:
+                if (
+                    str(existing["actor_id"]) != str(actor)
+                    or str(existing["tenant_id"]) != str(tenant)
+                    or existing["model_id"] != model_id
+                    or existing["install_path"] != install_path
+                    or existing["delete_files"] is not delete_files
+                    or existing["prior_registry_entry"] != expected
+                ):
+                    raise PermissionError("model_removal_intent_unavailable")
+                return dict(existing)
+            if (
+                await _has_removal_intent(
+                    session, model_id=model_id, install_path=install_path,
+                )
+                or await _has_outstanding_download(
+                    session, model_id=model_id, install_path=install_path,
+                )
+            ):
+                raise PermissionError("model_removal_target_unavailable")
+            inserted = await session.execute(
+                text("""
+                    INSERT INTO public.model_removal_operations (
+                        operation_id, actor_id, tenant_id, model_id, install_path,
+                        delete_files, prior_registry_entry
+                    ) VALUES (
+                        :operation_id, :actor_id, :tenant_id, :model_id, :install_path,
+                        :delete_files, CAST(:receipt AS jsonb)
+                    )
+                    RETURNING *
+                """),
+                {
+                    "operation_id": operation, "actor_id": actor, "tenant_id": tenant,
+                    "model_id": model_id, "install_path": install_path,
+                    "delete_files": delete_files, "receipt": receipt,
+                },
+            )
+            return dict(inserted.mappings().one())
 
     async def complete_job(
         self,
@@ -1333,6 +1453,10 @@ class ModelDownloadRepository:
                 else:
                     status = "queued"
                     message = "Recovered from unknown legacy state; queued"
+                if status not in ("completed", "failed", "cancelled") and await _has_removal_intent(
+                    session, model_id=source["model_id"], install_path=source.get("install_path"),
+                ):
+                    raise PermissionError("model_download_target_unavailable")
                 imported_at = datetime.now(timezone.utc)
                 created_at = _legacy_timestamp(source.get("created_at"), fallback=imported_at)
                 updated_at = _legacy_timestamp(source.get("updated_at"), fallback=imported_at)

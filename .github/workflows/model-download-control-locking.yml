@@ -230,6 +230,8 @@ jobs:
             -f supabase/migrations/20261025010000_42_model_download_tenant_ownership.sql
           psql "$MODEL_DOWNLOAD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 \
             -f supabase/migrations/20261117193000_63_model_download_transport.sql
+          psql "$MODEL_DOWNLOAD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -f supabase/migrations/20261212010000_85_model_download_removal_intent.sql
 
       - name: Prove requested-state lease accounting in PostgreSQL
         run: pytest tests/integration/test_model_download_requested_state_leases.py -q
