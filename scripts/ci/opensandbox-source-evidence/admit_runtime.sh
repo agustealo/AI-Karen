@@ -1,0 +1,123 @@
+#!/bin/sh
+# Only in a disposable image build, with read-only reviewed package context.
+set -eu
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+validate_plan() {
+    awk -v arch="$2" '
+        NR==FNR { old[$1]=$2; new[$1]=$3; next }
+        $1=="Remv" || $1=="Purg" { bad=1 }
+        $1=="Inst" || $1=="Conf" {
+            name=$2
+            sub(":" arch "$","",name)
+            if (!(name in old)) { bad=1; next }
+            if ($1=="Inst") {
+                if (++inst[name]!=1 || $3!="[" old[name] "]" || $4!="(" new[name]) bad=1
+            } else {
+                if (++conf[name]!=1 || $3!="(" new[name]) bad=1
+            }
+        }
+        END {
+            for (name in old) if(inst[name]!=1 || conf[name]!=1) bad=1
+            exit bad ? 1 : 0
+        }
+    ' "$1" -
+}
+if [ "$#" -eq 3 ] && [ "$1" = --validate-plan ]; then
+    validate_plan "$2" "$3"
+    exit
+fi
+test "$#" -eq 1
+dir="$1"
+test "$(id -u)" -eq 0
+test ! -d /run/systemd/system
+arch="$(dpkg --print-architecture)"
+case "$arch" in amd64|arm64) ;; *) exit 1;; esac
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+cd "$dir"
+sha256sum -c SHA256SUMS
+test "$(wc -l < versions.tsv)" -eq 8
+test "$(wc -l < SHA256SUMS)" -eq 8
+set -- ./*.deb
+test "$#" -eq 8
+# Validate the package identities independently of the staged filenames.
+for deb in "$@"; do
+    name="$(dpkg-deb -f "$deb" Package)"
+    version="$(dpkg-deb -f "$deb" Version)"
+    test "$(dpkg-deb -f "$deb" Architecture)" = "$arch"
+    printf '%s\t%s\n' "$name" "$version"
+done | sort > "$work/debs"
+cut -f1,3 versions.tsv | sort > "$work/targets"
+cmp "$work/debs" "$work/targets"
+installed() {
+    dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Version}\t${Essential}\t${Protected}\t${source:Package}\t${source:Version}\n' > "$work/status"
+    awk -F '\t' '$1=="installed" {print $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7}' "$work/status" | sort
+}
+check_clean() {
+    dpkg --audit > "$work/audit"
+    test ! -s "$work/audit"
+    apt-get check
+    test ! -d /run/systemd/system
+    test "$(dpkg-query -W -f='${db:Status-Status}' mount 2>/dev/null || true)" != installed
+    for command in mount umount; do
+        if command -v "$command" >/dev/null 2>&1; then exit 1; fi
+        for prefix in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin; do
+            test ! -e "$prefix/$command" && test ! -L "$prefix/$command"
+        done
+    done
+}
+config_evidence() {
+    for path in /etc/pam.d/login /etc/pam.d/su /etc/pam.d/su-l /etc/pam.d/runuser /etc/pam.d/runuser-l \
+        /etc/fstab /etc/mtab /etc/alternatives/pager /etc/systemd/system/timers.target.wants/fstrim.timer; do
+        if [ -L "$path" ]; then
+            printf 'config_link=%s target=%s\n' "$path" "$(readlink "$path")"
+        elif [ -f "$path" ]; then
+            stat -c 'config=%n mode=%a uid=%u gid=%g' "$path"
+            sha256sum "$path"
+        else
+            printf 'config_absent=%s\n' "$path"
+        fi
+    done
+}
+check_clean
+installed > "$work/before"
+# Derive the complete expected post-transaction installed set. Require that
+# exactly the eight reviewed packages comprise the original util-linux family.
+awk -F '\t' '
+    NR==FNR { old[$1]=$2; new[$1]=$3; next }
+    {
+        if ($1 in old) {
+            if (++seen[$1]!=1 || $2!=old[$1] || $5!="util-linux") bad=1
+            sub(/\+karen1$/, "", new[$1])
+            # Source version is the current source version plus the exact
+            # local revision; package epochs/prefixes are handled by TSV.
+            print $1 "\t" old[$1] "\t" $3 "\t" $4 "\t" $5 "\t" $6
+        } else {
+            if ($5=="util-linux") bad=1
+            print
+        }
+    }
+    END { for (p in old) if(seen[p]!=1) bad=1; exit bad?1:0 }
+' versions.tsv "$work/before" > "$work/baseline"
+cmp "$work/baseline" "$work/before"
+awk -F '\t' 'NR==FNR {new[$1]=$3; next}
+    $1 in new { $2=new[$1]; $6=$6 "+karen1" }
+    { print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 }
+' versions.tsv "$work/before" > "$work/expected"
+printf 'installed_before_begin\n'; cat "$work/before"; printf 'installed_before_end\n'
+printf 'configuration_before_begin\n'; config_evidence; printf 'configuration_before_end\n'
+apt-get --simulate --no-remove --no-auto-remove --no-download --no-install-recommends install "$@" > "$work/plan"
+cat "$work/plan"
+validate_plan versions.tsv "$arch" < "$work/plan"
+apt-get -y --no-remove --no-auto-remove --no-download --no-install-recommends install "$@"
+installed > "$work/after"
+cmp "$work/expected" "$work/after"
+check_clean
+printf 'installed_after_begin\n'; cat "$work/after"; printf 'installed_after_end\n'
+printf 'configuration_after_begin\n'; config_evidence; printf 'configuration_after_end\n'
+for path in /usr/bin/nsenter /usr/bin/unshare /usr/bin/su /usr/bin/newgrp; do
+    test -f "$path"
+    stat -c 'executable=%n mode=%a uid=%u gid=%g' "$path"
+    sha256sum "$path"
+done
+printf 'reviewed_runtime_eight_package_upgrade_verified\n'
