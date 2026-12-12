@@ -10,6 +10,9 @@ func validateKarenBasicProfile(getenv func(string) string) error {
 	if getenv("OPENSANDBOX_EGRESS_MODE") != "dns+nft" {
 		return fmt.Errorf("explicit dns+nft required")
 	}
+	if getenv("OPENSANDBOX_EGRESS_REDIRECT_BACKEND") != "nft" {
+		return fmt.Errorf("explicit native nft redirect required")
+	}
 	token := getenv("OPENSANDBOX_EGRESS_TOKEN")
 	if len(token) < 32 || strings.TrimSpace(token) != token || strings.ContainsAny(token, "\r\n\t ") {
 		return fmt.Errorf("explicit policy token of at least 32 bytes without whitespace required")

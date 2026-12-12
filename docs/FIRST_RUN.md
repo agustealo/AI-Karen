@@ -72,6 +72,33 @@ A headless caller should verify final installation state after the bootstrap mut
 - Do not let provider fallback, degraded runtime behavior, or frontend defaults alter installation-state truth.
 - Setup failures must fail closed. An unavailable status endpoint is not equivalent to a fresh installation.
 
+
+## Retired manual administrator utilities
+
+The historical root first-admin script and three direct database administrator
+writers are retired. Their original entry paths temporarily remain as
+non-mutating, nonzero-exit notices while references and operator procedures
+are reconciled. They must not create identities, reset passwords, connect to
+the database, or establish configuration defaults.
+
+For a fresh installation, use the web setup or the governed headless setup
+endpoint above. For an existing account, use the authenticated account
+management flow and its authorization and session-revocation requirements.
+First-run is not a recovery mechanism for an already configured installation.
+If all authorized administrators are locked out, stop and escalate to the
+installation operator for a verified recovery procedure. This change does not
+establish or certify an offline break-glass credential reset.
+
+Do not restore known default credentials or issue direct SQL password updates
+as a workaround. Operators who previously ran the legacy scripts should review
+affected identities, rotate exposed or default credentials through authorized
+procedures, and verify session invalidation. No actual installation accounts
+were inspected or modified by the repository retirement.
+
+The first-run architecture contract executes each retired entrypoint in an
+isolated temporary directory after checking its inert AST. Remove the temporary
+notices only after a full tracked-reference and operator compatibility audit.
+
 ## Authentication roadmap
 
 Karen should add WebAuthn/passkey support as a real authentication capability, not as a decorative UI control. Implementation requires credential persistence, registration and authentication ceremonies, recovery policy, re-authentication for sensitive actions, audit events, and tenant-aware credential ownership.

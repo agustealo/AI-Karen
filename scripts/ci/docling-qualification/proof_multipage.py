@@ -167,7 +167,98 @@ def prove_oversized(record) -> dict:
             "locator_scope": "structured fixture has no physical page locators"}
 
 
+def verify_section_context(refs, headings, contextualized, text, expected, *, mode):
+    """Validate actual SDK metadata against independently authored source paths."""
+    require(bool(refs), f"{mode}: chunk without source references")
+    require(all(ref in expected for ref in refs), f"{mode}: unknown section source")
+    paths = {expected[ref] for ref in refs}
+    require(len(paths) == 1, f"{mode}: mixed section ancestry")
+    path = next(iter(paths))
+    require(tuple(headings or ()) == path, f"{mode}: incorrect section ancestry")
+    require(contextualized.split() == " ".join((*path, text)).split(),
+            f"{mode}: contextualized ancestry mismatch")
+
+
+def prove_nested_sections(record) -> dict:
+    """Known-correct structured input isolates chunking from layout inference.
+
+    This tests logical SDK heading context, not inferred PDF hierarchy or
+    physical document-tree parent pointers.
+    """
+    doc = DoclingDocument(name="nested-section-context-control")
+    # Author the expected paths explicitly; do not derive them from SDK output.
+    doc.add_heading(text="Treatment", level=1)
+    doc.add_heading(text="Screening", level=2)
+    first = doc.add_text(label=DocItemLabel.TEXT, text="Remove coarse debris.")
+    doc.add_heading(text="Inspection", level=2)
+    long_words = tuple(f"inspection{i:03d}" for i in range(180))
+    second = doc.add_text(label=DocItemLabel.TEXT, text=" ".join(long_words))
+    doc.add_heading(text="Storage", level=1)
+    third = doc.add_text(label=DocItemLabel.TEXT, text="Seal verified containers.")
+    doc.add_heading(text="Monitoring", level=2)
+    fourth = doc.add_text(label=DocItemLabel.TEXT, text="Record humidity daily.")
+    bodies = (first, second, third, fourth)
+    paths = (("Treatment", "Screening"), ("Treatment", "Inspection"),
+             ("Storage",), ("Storage", "Monitoring"))
+    expected = {item.self_ref: path for item, path in zip(bodies, paths, strict=True)}
+    sources = {item.self_ref: item for item in bodies}
+    original = doc.model_dump(mode="json")
+    tokenizer, modes = chunkers()
+    require(tokenizer.count_tokens(second.text) > BUDGET, "nested fixture is not oversized")
+    receipts = {}
+    for mode, chunker in modes.items():
+        chunks = deterministic_chunks(chunker, doc)
+        refs = []
+        counts = []
+        source_words = {ref: [] for ref in sources}
+        entries = []
+        for chunk in chunks:
+            chunk_refs = [item.self_ref for item in chunk.meta.doc_items]
+            contextualized = chunker.contextualize(chunk)
+            verify_section_context(chunk_refs, chunk.meta.headings, contextualized,
+                                   chunk.text, expected, mode=mode)
+            # Exactly one authored body per chunk in this control. Oversized
+            # fragments may repeat that body's reference, but never its text.
+            require(len(chunk_refs) == 1, f"{mode}: unexpected section source count")
+            for item in chunk.meta.doc_items:
+                verify_chunk_source(item, sources[item.self_ref], mode=mode, record=record)
+            ref = chunk_refs[0]
+            source_words[ref].extend(chunk.text.split())
+            refs.append(ref)
+            count = tokenizer.count_tokens(contextualized)
+            counts.append(count)
+            entries.append({"ref": ref, "headings": chunk.meta.headings,
+                            "text": chunk.text, "contextualized": contextualized,
+                            "tokens": count})
+        record("nested_section_chunks", mode=mode, entries=entries)
+        require(list(dict.fromkeys(refs)) == list(expected), f"{mode}: section order/coverage changed")
+        require(refs == [ref for ref in expected for _ in range(refs.count(ref))],
+                f"{mode}: interleaved section fragments")
+        require(all(source_words[ref] == item.text.split() for ref, item in sources.items()),
+                f"{mode}: section text loss, duplication or reorder")
+        require(doc.model_dump(mode="json") == original, f"{mode}: nested source mutated")
+        oversized_fragments = refs.count(second.self_ref)
+        if mode == "hybrid":
+            require(oversized_fragments > 1 and max(counts) <= BUDGET,
+                    "hybrid: bounded nested splitting not demonstrated")
+        else:
+            require(oversized_fragments == 1 and max(counts) > BUDGET,
+                    "hierarchical: oversized nested control changed")
+        receipts[mode] = {"chunks": len(chunks), "source_bodies": len(sources),
+                          "exact_context_chunks": len(chunks),
+                          "oversized_fragments": oversized_fragments,
+                          "max_contextualized_fixture_tokens": max(counts)}
+    return {"status": "passed", "scope": "authored_structured_nested_sections",
+            "source_bodies": len(sources), "heading_levels": [1, 2],
+            "modes": receipts, "production_tokenizer_qualified": False,
+            "pdf_hierarchy_qualified": False,
+            "physical_parent_pointers_qualified": False,
+            "locator_scope": "structured fixture has no physical page locators"}
+
+
+
 def prove_multipage(record) -> dict:
     return {"status": "passed", "native_pdf": prove_pdf(record),
             "structured_split": prove_oversized(record),
+            "nested_sections": prove_nested_sections(record),
             "production_tokenizer_qualified": False, "advanced_multipage_layout_qualified": False}

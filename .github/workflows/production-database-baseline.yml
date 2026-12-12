@@ -6,6 +6,8 @@ on:
     branches: [main]
     paths:
       - "supabase/migrations/**"
+      - "*.sql"
+      - "docs/archive/migrations/**"
       - "supabase/README.md"
       - "docs/database/**"
       - "src/ai_karen_engine/database/**"
@@ -22,6 +24,8 @@ on:
     branches: [main]
     paths:
       - "supabase/migrations/**"
+      - "*.sql"
+      - "docs/archive/migrations/**"
       - "supabase/README.md"
       - "docs/database/**"
       - "src/ai_karen_engine/database/**"
@@ -48,7 +52,22 @@ jobs:
       - name: Install proof dependencies
         run: python -m pip install --upgrade pip pytest
       - name: Prove production database baseline contract
-        run: pytest tests/architecture/test_production_database_baseline_contract.py -q
+        run: pytest tests/architecture/test_production_database_baseline_contract.py -q -k 'not live_catalog'
+      - name: Start isolated canonical PostgreSQL
+        env:
+          KAREN_CI_DOCKERHUB_USERNAME: ${{ secrets.KAREN_CI_DOCKERHUB_USERNAME }}
+          KAREN_CI_DOCKERHUB_TOKEN: ${{ secrets.KAREN_CI_DOCKERHUB_TOKEN }}
+          KAREN_CI_POSTGRES_IMAGE: ${{ vars.KAREN_CI_POSTGRES_IMAGE || 'pgvector/pgvector:pg16' }}
+        run: bash scripts/ci/start-postgres-container.sh
+      - name: Apply canonical baseline and forward migrations to disposable database
+        shell: bash
+        run: |
+          set -euo pipefail
+          container="ai-karen-postgres-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          while IFS= read -r migration; do
+            docker exec -i "$container" psql -X -v ON_ERROR_STOP=1 -U postgres -d ai_karen < "$migration"
+          done < <(find supabase/migrations -maxdepth 1 -type f -name '*.sql' | sort)
+          KROOT_SCHEMA_CATALOG_CONTAINER="$container" pytest tests/architecture/test_production_database_baseline_contract.py -q -k live_catalog
       - name: Prove Identity Vault tenant contract
         run: pytest tests/architecture/test_identity_vault_tenant_contract.py -q
       - name: Prove recovery contract remains intact
