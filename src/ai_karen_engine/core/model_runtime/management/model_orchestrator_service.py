@@ -879,12 +879,24 @@ class ModelOrchestratorService:
         install_path = entry.get("install_path")
         if delete_files and install_path:
             model_dir = Path(install_path)
-            if model_dir.exists():
+            try:
                 try:
+                    # lstat distinguishes a missing directory entry from a
+                    # dangling symlink and does not hide permission failures.
+                    await asyncio.to_thread(model_dir.lstat)
+                except FileNotFoundError:
+                    pass
+                else:
                     await asyncio.to_thread(shutil.rmtree, model_dir)
                     deleted_artifacts.append(str(model_dir))
-                except Exception as exc:
-                    warnings.append(f"Failed to delete model files at {model_dir}: {exc}")
+            except Exception as exc:
+                # Keep the receipt for diagnosis/recovery even if rmtree
+                # already removed some children. Do not report success.
+                raise ModelOrchestratorError(
+                    E_DISK,
+                    "Model artifact removal failed; installation metadata retained",
+                    {"model_id": model_id},
+                ) from exc
 
         await self.replace_registry_entry(model_id, None)
 

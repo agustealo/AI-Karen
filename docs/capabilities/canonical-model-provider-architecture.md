@@ -119,3 +119,16 @@ certified by this change. Direct model removal currently bypasses the
 publication guard; audit authorization, references and recovery before
 changing that path. Do not treat the advisory lock as a filesystem security
 boundary or claim all installation mutations are serialized.
+
+KROOT-01D.2B.5A — Removal failure containment, not governed removal.
+A recursive deletion failure now raises the existing typed disk error before
+registry replacement. The retained installation receipt supports diagnosis;
+it does not certify that partially deleted artifacts are usable. The existing
+missing-artifact and metadata-only detach semantics remain unchanged.
+A missing directory entry is distinguished from other lstat failures and
+dangling symlinks. This is a narrow outcome-integrity correction. The direct
+removal path still requires verified target ownership, active-use exclusion,
+shared publication fencing, durable removal intent, recoverable quarantine,
+crash/commit recovery and authorized terminal audit. Do not retire historical
+registry evidence or claim removal is crash-atomic on this basis.
+

@@ -1,10 +1,13 @@
 """Adversarial corpus controls; real inference remains in CPU qualification."""
 import hashlib
+import json
 import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
-from semantic_corpus import CORPUS, validate_corpus, measure_corpus
+from semantic_corpus import (CORPUS, validate_corpus, measure_corpus,
+                             prepare_calibration_annotation_input,
+                             validate_calibration_annotation_response)
 from proof_semantic_layout import (BASELINE, score_reading_order, source_oracle,
                                    score_heading_hierarchy, score_text, role_confusion)
 
@@ -19,6 +22,71 @@ class CorpusTest(unittest.TestCase):
             with self.subTest(fixture=item.spec.fixture_id):
                 self.assertEqual(hashlib.sha256(item.spec.render()).hexdigest(), item.spec.sha256)
                 self.assertEqual(item.spec.render(), item.spec.render())
+
+    def test_calibration_annotation_scope_and_source_binding(self):
+        rows = [{"ref": "#/texts/0", "page": 1, "text": "Extracted heading",
+                 "role": "text", "level": None}]
+        for entry in CORPUS:
+            raw = entry.spec.render()
+            with self.subTest(fixture=entry.spec.fixture_id):
+                if entry.partition == "evaluation":
+                    with self.assertRaisesRegex(RuntimeError, "not pinned calibration"):
+                        prepare_calibration_annotation_input(raw, rows)
+                    with self.assertRaisesRegex(RuntimeError, "not pinned calibration"):
+                        validate_calibration_annotation_response(raw, rows, "{}")
+                    continue
+                payload = json.loads(prepare_calibration_annotation_input(raw, rows))
+                self.assertEqual(set(payload), {"source_digest", "rows"})
+                self.assertEqual(payload["rows"], rows)
+                proposal = {"source_digest": payload["source_digest"],
+                            "annotations": [{"ref": "#/texts/0", "role": "section_header",
+                                             "level": 1}]}
+                response = json.dumps(proposal)
+                overlay = validate_calibration_annotation_response(raw, rows, response)
+                self.assertEqual(overlay, [dict(rows[0], role="section_header", level=1)])
+                self.assertEqual(rows[0]["role"], "text")
+                with self.assertRaisesRegex(RuntimeError, "stale annotation source"):
+                    validate_calibration_annotation_response(
+                        raw, [dict(rows[0], text="Changed extraction")], response)
+                with self.assertRaisesRegex(RuntimeError, "not pinned calibration"):
+                    prepare_calibration_annotation_input(raw + b" ", rows)
+                self.assertEqual(validate_calibration_annotation_response(
+                    raw, rows, json.dumps(dict(proposal, annotations=[]))), rows)
+        with self.assertRaisesRegex(RuntimeError, "not pinned calibration"):
+            prepare_calibration_annotation_input(BASELINE.render(), rows)
+
+    def test_calibration_annotation_rejects_untrusted_envelopes(self):
+        raw = next(e.spec.render() for e in CORPUS if e.partition == "calibration")
+        rows = [{"ref": "#/texts/0", "page": 1, "text": "Heading",
+                 "role": "text", "level": None}]
+        digest = json.loads(prepare_calibration_annotation_input(raw, rows))["source_digest"]
+        valid = json.dumps({"source_digest": digest, "annotations": []})
+        malformed = (
+            valid + " trailing", "```json\n" + valid + "\n```",
+            valid.replace('"annotations": []', '"annotations": [], "annotations": []'),
+            '{"source_digest":"' + digest + '","annotations":[{"ref":"#/texts/0",'
+            '"role":"text","role":"title","level":null}]}',
+            valid.replace("[]", "[NaN]"), valid.replace("[]", "[Infinity]"),
+            "[" * 2048 + "]" * 2048,
+        )
+        for response in malformed:
+            with self.subTest(response=response[:120]), self.assertRaisesRegex(
+                    RuntimeError, "invalid annotation response JSON"):
+                validate_calibration_annotation_response(raw, rows, response)
+        with self.assertRaisesRegex(RuntimeError, "invalid annotation response size"):
+            validate_calibration_annotation_response(raw, rows, " " * (256 * 1024 + 1))
+        with self.assertRaisesRegex(RuntimeError, "invalid annotation response size"):
+            validate_calibration_annotation_response(raw, rows, "é" * (128 * 1024 + 1))
+        with self.assertRaisesRegex(RuntimeError, "invalid annotation response encoding"):
+            validate_calibration_annotation_response(raw, rows, "\ud800")
+        with self.assertRaisesRegex(RuntimeError, "invalid annotation row fields"):
+            prepare_calibration_annotation_input(raw, [dict(rows[0], expected_role="title")])
+        with self.assertRaisesRegex(RuntimeError, "invalid annotation row page"):
+            prepare_calibration_annotation_input(raw, [dict(rows[0], page=0)])
+        with self.assertRaisesRegex(RuntimeError, "annotation input exceeds limit"):
+            prepare_calibration_annotation_input(raw, [
+                dict(rows[0], ref=f"#/texts/{i}", text="x" * 16384) for i in range(5)
+            ])
 
     def test_duplicate_identity_across_partitions(self):
         duplicate = replace(CORPUS[0], partition="evaluation")

@@ -438,3 +438,75 @@ async def test_separate_registry_instances_reload_before_snapshot_and_replace(tm
     await second.replace_registry_entry(first_id, None)
     assert await stale.snapshot_registry_entry(first_id) is None
     assert await stale.snapshot_registry_entry(second_id) == second_entry
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_remove_failure_retains_installation_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
+) -> None:
+    service = _service(tmp_path)
+    model_id = "test-owner/test-model"
+    install = service.models_root / "test-model"
+    install.mkdir()
+    artifact = install / "weights.bin"
+    artifact.write_bytes(b"weights")
+    entry = {**_entry("v1"), "install_path": str(install)}
+    await service.replace_registry_entry(model_id, entry)
+    previous = service.registry_path.read_bytes()
+
+    def fail_removal(path: Path) -> None:
+        assert path == install
+        if partial:
+            artifact.unlink()
+        raise PermissionError("private filesystem detail")
+
+    monkeypatch.setattr(module.shutil, "rmtree", fail_removal)
+    with pytest.raises(ModelOrchestratorError) as captured:
+        await service.remove_model(model_id)
+
+    assert captured.value.code == E_DISK
+    assert "private filesystem detail" not in captured.value.message
+    assert "private filesystem detail" not in str(captured.value.details)
+    assert service.registry_path.read_bytes() == previous
+    assert await service.snapshot_registry_entry(model_id) == entry
+    assert install.is_dir()
+    assert artifact.exists() is not partial
+
+
+@pytest.mark.asyncio
+async def test_remove_missing_artifacts_preserves_existing_detach_contract(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path)
+    model_id = "test-owner/test-model"
+    install = service.models_root / "absent-model"
+    await service.replace_registry_entry(
+        model_id, {**_entry("v1"), "install_path": str(install)}
+    )
+
+    result = await service.remove_model(model_id)
+
+    assert result.deleted_artifacts == []
+    assert result.metadata["removed_from_registry"] is True
+    assert await service.snapshot_registry_entry(model_id) is None
+
+
+@pytest.mark.asyncio
+async def test_remove_registry_only_does_not_delete_artifacts(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    model_id = "test-owner/test-model"
+    install = service.models_root / "test-model"
+    install.mkdir()
+    artifact = install / "weights.bin"
+    artifact.write_bytes(b"weights")
+    await service.replace_registry_entry(
+        model_id, {**_entry("v1"), "install_path": str(install)}
+    )
+
+    result = await service.remove_model(model_id, delete_files=False)
+
+    assert result.deleted_artifacts == []
+    assert result.metadata["delete_files"] is False
+    assert artifact.read_bytes() == b"weights"
+    assert await service.snapshot_registry_entry(model_id) is None
+
