@@ -173,34 +173,27 @@ for config in /etc/fstab /etc/fstab.d /etc/mtab /etc/mtab.d /etc/filesystems /et
         printf 'mount_configuration_not_observed=%s\n' "$config"
     fi
 done
-# Package necessity evidence only: actual candidate dpkg relationship fields
-# and one offline APT simulation. Never change the package database.
+# Preserve full installed dependency evidence after guarded lab removal.
 printf 'package_relationships_begin\n'
 dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\t${Version}\t${Essential}\t${Protected}\t${Pre-Depends}\t${Depends}\n'
 printf 'package_relationships_end\n'
-status_before="$(sha256sum /var/lib/dpkg/status)"
-printf 'mount_package_state_begin\n'
-dpkg-query -W -f='${binary:Package}\t${Version}\t${Essential}\t${Protected}\t${db:Status-Status}\n' mount
-printf 'mount_package_state_end\n'
-# Simulation is deliberately not a qualification waiver. A nonzero solver
-# result is evidence of a blocked/unavailable plan, not permission to force.
-printf 'mount_removal_simulation_begin\n'
-if plan="$(apt-get --simulate --no-auto-remove remove mount 2>&1)"; then
-    printf 'solver_exit=0\n%s\n' "$plan"
-    # Preserve all solver actions; no automatic removal or eligibility claim.
-    printf 'mount_removal_simulation_status=plan_requires_review\n'
-else
-    result=$?
-    printf 'solver_exit=%s\n%s\n' "$result" "$plan"
-    printf 'mount_removal_simulation_status=blocked_or_unavailable\n'
-fi
-printf 'mount_removal_simulation_end\n'
-test "$(sha256sum /var/lib/dpkg/status)" = "$status_before"
-printf 'package_database_unchanged_after_simulation\n'
+mount_status="$(dpkg-query -W -f='${db:Status-Status}\n' mount 2>/dev/null || true)"
+test "$mount_status" != installed
+for command in mount umount; do
+    if command -v "$command" >/dev/null 2>&1; then
+        printf 'unexpected_mount_executable=%s\n' "$command" >&2
+        exit 1
+    fi
+    for prefix in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin; do
+        test ! -e "$prefix/$command"
+        test ! -L "$prefix/$command"
+    done
+done
+printf 'mount_package_and_selected_executables_absent\n'
 printf 'util_linux_source_inventory_complete\n'
 printf 'runtime_inventory_complete\n'
 SH
 grep -qx 'runtime_inventory_complete' "$output"
 grep -qx 'util_linux_source_inventory_complete' "$output"
-grep -qx 'package_database_unchanged_after_simulation' "$output"
+grep -qx 'mount_package_and_selected_executables_absent' "$output"
 printf 'runtime_dependency_inventory_complete\n'
