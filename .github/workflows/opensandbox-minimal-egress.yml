@@ -66,6 +66,11 @@ jobs:
           python scripts/ci/opensandbox-minimal-egress/build.py --source upstream-opensandbox --builder "$builder" --runtime "$runtime"
           docker build --platform "linux/$LAB_ARCH" --build-arg GOFLAGS=-mod=readonly --build-arg GIT_COMMIT=380db891f9aa135b237a4dcc77fb95cd75394e71 --file upstream-opensandbox/components/egress/Dockerfile.karen-basic --tag karen-egress-lab:qualification upstream-opensandbox
           docker image inspect --format '{{.Id}}' karen-egress-lab:qualification > "$RUNNER_TEMP/kws-evidence/image-id.txt"
+      - name: Test guarded APT plan validation
+        if: inputs.reviewed_backport == true
+        run: |
+          sh -n scripts/ci/opensandbox-source-evidence/admit_runtime.sh
+          python scripts/ci/opensandbox-source-evidence/test_runtime_admission.py -v
       - name: Verify and stage exact reviewed binary artifact
         if: inputs.reviewed_backport == true
         shell: bash
@@ -85,6 +90,7 @@ jobs:
             --argjson run "$run" '.expired == false and .digest == $digest and .workflow_run.id == $run' >/dev/null
           zip="$RUNNER_TEMP/kws-reviewed-binary.zip"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$zip"
+          unset GH_TOKEN
           python scripts/ci/opensandbox-source-evidence/stage_runtime.py "$LAB_ARCH" "$zip" "$RUNNER_TEMP/kws-runtime-input"
           rm "$zip"
       - name: Guarded offline upgrade of the mount-free candidate
@@ -98,7 +104,7 @@ jobs:
           test "$(docker image inspect --format '{{.Id}}' karen-egress-lab:qualification)" = "$(cat "$out/image-id.txt")"
           docker tag "$(cat "$out/image-id.txt")" karen-egress-lab:mount-free-baseline
           cp "$context/admission.json" "$out/reviewed-binary-admission.json"
-          cp "$context/versions.tsv" "$context/SHA256SUMS" "$out/"
+          cp "$context/versions.tsv" "$context/SHA256SUMS" "$context/payload.tsv" "$out/"
           cp scripts/ci/opensandbox-source-evidence/admit_runtime.sh "$context/"
           cat > "$context/Dockerfile" <<'DOCKER'
           FROM karen-egress-lab:mount-free-baseline
