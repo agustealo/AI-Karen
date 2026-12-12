@@ -9,6 +9,7 @@ from typing import Optional, List, Any, cast
 from hashlib import sha256
 
 from .response_contracts import (
+    CompactPremiseAssessmentInput, CompactPremiseAssessmentObservation,
     PremiseAssessmentInput, PremiseAssessmentProposal, PremiseFormalizationProposal,
     PremiseFormalizationInspection,
     ResearchAssessmentInput, ResearchAssessmentLabel, ResearchAssessmentProposal,
@@ -159,6 +160,66 @@ class PremiseAssessmentInspection:
 
 class ResponseValidator:
     """Validates LLM responses against generic quality and format contracts."""
+
+    @staticmethod
+    async def inspect_compact_premise_assessment(
+        binding: CompactPremiseAssessmentInput, completion: Any, result: Any,
+        *, context: Any, plan: Any, meter: Any,
+    ) -> CompactPremiseAssessmentObservation | None:
+        """Observe the distinct compact wire only after canonical consumption.
+
+        This is not a v1 parser, execution grant, delivery verdict or semantic
+        proof. The runtime must separately authorize any eventual caller.
+        Never synthesize provider output or accept caller-supplied raw JSON.
+        """
+        from ai_karen_engine.core.expression.contracts import ExpressionResult
+        from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
+        from ai_karen_engine.core.model_runtime.provider_execution import StructuredTransportCompletion
+        from .response_prompt_builder import ResponsePromptBuilder
+        from jsonschema import Draft202012Validator
+
+        if (
+            type(binding) is not CompactPremiseAssessmentInput
+            or type(completion) is not StructuredTransportCompletion
+            or type(result) is not ExpressionResult
+        ):
+            return None
+        admission = completion.admission
+        if (
+            type(admission) is not GovernedToolModelAdmission
+            or admission.authenticated_context is not context
+            or admission.plan is not plan or admission.meter is not meter
+            or completion.task_id != f"premise_assessment_compact_v2_{admission.correlation_id}"
+            or not admission.verifies_consumed_structured_completion(completion, result)
+            or not await meter.check_duration()
+            or not admission.verifies_consumed_structured_completion(completion, result)
+        ):
+            return None
+        try:
+            if (
+                completion.task.messages != ResponsePromptBuilder.build_compact_premise_assessment_messages(binding)
+                or completion.task.response_schema != binding.to_response_schema()
+                or type(result.text) is not str or not result.text or len(result.text) > 65536
+            ):
+                return None
+            payload = json.loads(result.text, object_pairs_hook=_unique_json_object)
+            if (
+                type(payload) is not dict or set(payload) != {"label", "evidence_ordinals"}
+                or type(payload["label"]) is not str
+                or type(payload["evidence_ordinals"]) is not list
+                or len(payload["evidence_ordinals"]) != 1
+                or type(payload["evidence_ordinals"][0]) is not int
+                or payload["evidence_ordinals"][0] != 0
+                or not Draft202012Validator(binding.to_response_schema()).is_valid(payload)
+            ):
+                return None
+            return CompactPremiseAssessmentObservation(
+                input_sha256=binding.assessment.input_sha256,
+                label=cast(ResearchAssessmentLabel, payload["label"]),
+                evidence_refs=((0, sha256(binding.assessment.premises[0].encode("utf-8")).hexdigest()),),
+            )
+        except (ValueError, TypeError, RecursionError, UnicodeError):
+            return None
 
     @staticmethod
     def parse_premise_formalization(

@@ -8,6 +8,7 @@ budget contracts without falsely claiming to run a model.
 from __future__ import annotations
 
 import json
+import hashlib
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -1042,6 +1043,9 @@ def test_forward_conditional_scores_fidelity_independently_of_correct_verdict(
     ("unmatched_gold", "unreviewed_pair"),
     ("conflicting_gold", "unreviewed_pair"),
     ("malformed_gold", "unreviewed_pair"),
+    ("missing_reviewed_identity", "unreviewed_pair"),
+    ("foreign_reviewed_identity", "unreviewed_pair"),
+    ("wrong_reviewed_identity", "unreviewed_pair"),
     ("false_pair_flag", "different_candidates"),
     ("duplicate", "missing_or_duplicate_arm"),
     ("missing", "missing_or_duplicate_arm"),
@@ -1065,8 +1069,10 @@ def test_paired_coverage_excludes_unqualified_comparisons(mutation, expected):
         FORMALIZATION_COMPARISON_CASES, comparison_paired_coverage,
     )
 
-    case_id = FORMALIZATION_COMPARISON_CASES[0].case_id
+    case = FORMALIZATION_COMPARISON_CASES[0]
+    case_id = case.case_id
     base = dict(case_id=case_id, verified_generation=True, verified_assessment=True,
+                reviewed_candidate_sha256=hashlib.sha256(case.gold[0].candidate.encode()).hexdigest(),
                 exact_candidate_pair=True, gold_matched=True, gold_label="supported",
                 expected_abstention=False, deduction_matches=True,
                 charged_model_calls=2, meter_exhausted=False)
@@ -1090,6 +1096,12 @@ def test_paired_coverage_excludes_unqualified_comparisons(mutation, expected):
         formal["gold_label"] = "contradicted"
     elif mutation == "malformed_gold":
         ordinary["gold_label"] = []
+    elif mutation == "missing_reviewed_identity":
+        del formal["reviewed_candidate_sha256"]
+    elif mutation == "foreign_reviewed_identity":
+        formal["reviewed_candidate_sha256"] = "0" * 64
+    elif mutation == "wrong_reviewed_identity":
+        formal["reviewed_candidate_sha256"] = hashlib.sha256(case.gold[1].candidate.encode()).hexdigest()
     elif mutation == "false_pair_flag":
         formal["exact_candidate_pair"] = 1
     elif mutation == "duplicate":
@@ -1099,6 +1111,9 @@ def test_paired_coverage_excludes_unqualified_comparisons(mutation, expected):
     elif mutation in {"expected_abstention", "failed_abstention", "inconsistent_abstention"}:
         ordinary["expected_abstention"] = formal["expected_abstention"] = True
         ordinary["gold_label"] = formal["gold_label"] = "insufficient_evidence"
+        ordinary["reviewed_candidate_sha256"] = formal["reviewed_candidate_sha256"] = (
+            hashlib.sha256(case.gold[2].candidate.encode()).hexdigest()
+        )
         ordinary["ordinary_label"] = "insufficient_evidence"
         abstained = mutation != "failed_abstention"
         formal.update(status="abstained" if abstained else "proposed",
@@ -1156,3 +1171,300 @@ def test_paired_coverage_preserves_empty_inventory_denominator_and_rejects_forei
     assert report["planned_pairs"] == len(FORMALIZATION_COMPARISON_CASES)
     assert report["comparable_deduction_pairs"] == 0
     assert report["outcomes"] == {"missing_or_duplicate_arm": report["planned_pairs"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dual,compact,formal", [
+    ("", "", ""), ("enabled", "", ""), ("", "enabled", ""),
+    ("enabled", "", "enabled"),
+])
+async def test_compact_comparison_requires_its_own_explicit_opt_in(monkeypatch, dual, compact, formal):
+    from scripts.ci.verification_strategy_pair_live_proof import run_compact_comparison
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", dual)
+    monkeypatch.setenv("KAREN_CI_COMPACT_COMPARISON", compact)
+    monkeypatch.setenv("KAREN_CI_FORMALIZATION_COMPARISON", formal)
+    with pytest.raises(LiveStrategyProofError, match="isolated_ci_approval_or_identity_missing"):
+        await run_compact_comparison(user_id="u", tenant_id="t", model="local")
+
+
+@pytest.mark.parametrize("raw,compact,expected", [
+    ("supported", "supported", "both_correct"),
+    ("contradicted", "supported", "compact_improved"),
+    ("supported", "contradicted", "compact_regressed"),
+    ("contradicted", "insufficient_evidence", "both_incorrect"),
+    ("unavailable", "supported", "unscored_deduction"),
+])
+def test_compact_paired_coverage_compares_raw_not_reconciled(raw, compact, expected):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, comparison_paired_coverage,
+    )
+
+    case = FORMALIZATION_COMPARISON_CASES[0]
+    base = dict(case_id=case.case_id, verified_generation=True, verified_assessment=True,
+                reviewed_candidate_sha256=hashlib.sha256(case.gold[0].candidate.encode()).hexdigest(),
+                charged_model_calls=2, meter_exhausted=False, exact_candidate_pair=True,
+                gold_matched=True, gold_label="supported", expected_abstention=False,
+                status="observed", deduction_matches=True)
+    rows = [dict(base, arm="ordinary", ordinary_label="supported", raw_provider_label=raw),
+            dict(base, arm="compact", compact_label=compact, deduction_matches=compact == "supported")]
+    report = comparison_paired_coverage(rows, experimental_arm="compact")
+    assert report["outcomes"][expected] == 1
+    assert report["planned_pairs"] == len(FORMALIZATION_COMPARISON_CASES)
+    assert report["production_qualification"] is False
+
+
+def test_compact_comparison_entrypoint_retains_partial_diagnostic(monkeypatch, capsys):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    async def partial(**kwargs):
+        return {"status": "diagnostic_only", "stop_reason": "assessment_deadline"}
+
+    monkeypatch.setattr(proof, "run_compact_comparison", partial)
+    assert proof.compact_comparison_main() == 1
+    assert json.loads(capsys.readouterr().out)["compact_comparison"]["stop_reason"] == "assessment_deadline"
+
+
+def test_compact_independent_raw_coverage_does_not_conflate_effective_or_paired_accuracy():
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, comparison_coverage, comparison_paired_coverage,
+    )
+    case = FORMALIZATION_COMPARISON_CASES[0]
+    base = dict(case_id=case.case_id, status="observed", verified_generation=True,
+                reviewed_candidate_sha256=hashlib.sha256(case.gold[0].candidate.encode()).hexdigest(),
+                verified_assessment=True, gold_matched=True, gold_label="supported",
+                expected_abstention=False, charged_model_calls=2, meter_exhausted=False,
+                exact_candidate_pair=False, deduction_matches=True,
+                reviewed_interpretation_match=None, qualified_deduction_match=None,
+                abstention_matches=None, false_support=False, false_refutation=False)
+    rows = [dict(base, arm="ordinary", ordinary_label="supported", raw_provider_label="contradicted"),
+            dict(base, arm="compact", compact_label="supported")]
+    report = comparison_coverage(rows, experimental_arm="compact")
+    ordinary, compact = report["ordinary"], report["compact"]
+    assert ordinary["deduction_authority"] == "effective_canonical"
+    assert compact["deduction_authority"] == "raw_provider"
+    assert ordinary["deduction_correct"] == compact["deduction_correct"] == 1
+    assert ordinary["raw_provider"] == {
+        "scope": "independently_reviewed_arms_not_paired_accuracy",
+        "planned": len(FORMALIZATION_COMPARISON_CASES), "scored": 1,
+        "unscored": len(FORMALIZATION_COMPARISON_CASES) - 1,
+        "correct": 0, "false_support": 0, "false_refutation": 1,
+    }
+    assert compact["raw_provider"]["correct"] == 1
+    assert comparison_paired_coverage(rows, experimental_arm="compact")["comparable_deduction_pairs"] == 0
+    assert "raw_provider" not in comparison_coverage(rows)["ordinary"]
+
+
+@pytest.mark.parametrize("mutation", [
+    {"verified_generation": False}, {"verified_assessment": False},
+    {"gold_matched": False}, {"status": "rejected"}, {"charged_model_calls": True},
+    {"charged_model_calls": 1}, {"meter_exhausted": True}, {"compact_label": "unavailable"},
+    {"compact_label": ["supported"]}, {"gold_label": None}, {"case_id": "unknown"},
+    {"duplicate": True}, {"reviewed_candidate_sha256": None},
+    {"reviewed_candidate_sha256": "0" * 64}, {"expected_abstention": True},
+])
+def test_compact_independent_raw_coverage_excludes_unverified_or_ambiguous_rows(mutation):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        FORMALIZATION_COMPARISON_CASES, comparison_coverage,
+    )
+    case = FORMALIZATION_COMPARISON_CASES[0]
+    base = dict(case_id=case.case_id, arm="compact",
+                reviewed_candidate_sha256=hashlib.sha256(case.gold[0].candidate.encode()).hexdigest(),
+                expected_abstention=False, status="observed", verified_generation=True, verified_assessment=True,
+                gold_matched=True, gold_label="supported", charged_model_calls=2,
+                meter_exhausted=False, compact_label="supported", deduction_matches=True,
+                reviewed_interpretation_match=None, qualified_deduction_match=None,
+                abstention_matches=None, false_support=False, false_refutation=False)
+    row = dict(base, **mutation)
+    rows = [base, row] if mutation.get("duplicate") else [row]
+    raw = comparison_coverage(rows, experimental_arm="compact")["compact"]["raw_provider"]
+    assert raw["planned"] == raw["unscored"] == len(FORMALIZATION_COMPARISON_CASES)
+    assert raw["scored"] == raw["correct"] == raw["false_support"] == raw["false_refutation"] == 0
+
+
+def test_reviewed_pair_same_label_different_fixture_cannot_receive_credit():
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    case = next(item for item in proof.FORMALIZATION_COMPARISON_CASES
+                if item.case_id == "incomplete_net_change")
+    assert case.gold[0].expected_label == case.gold[1].expected_label
+    base = dict(case_id=case.case_id, status="observed", verified_generation=True,
+                verified_assessment=True, gold_matched=True,
+                gold_label="insufficient_evidence", expected_abstention=True,
+                charged_model_calls=2, meter_exhausted=False,
+                exact_candidate_pair=True, deduction_matches=True)
+    ordinary = dict(base, arm="ordinary", ordinary_label="insufficient_evidence",
+                    raw_provider_label="insufficient_evidence",
+                    reviewed_candidate_sha256=proof._reviewed_candidate_sha256(case.gold[0].candidate))
+    compact = dict(base, arm="compact", compact_label="insufficient_evidence",
+                   reviewed_candidate_sha256=proof._reviewed_candidate_sha256(case.gold[1].candidate))
+    report = proof.comparison_paired_coverage([ordinary, compact], experimental_arm="compact")
+    assert report["comparable_deduction_pairs"] == 0
+    assert report["outcomes"]["unreviewed_pair"] == 1
+    compact["reviewed_candidate_sha256"] = ordinary["reviewed_candidate_sha256"]
+    report = proof.comparison_paired_coverage([ordinary, compact], experimental_arm="compact")
+    assert report["comparable_deduction_pairs"] == 1
+    assert report["outcomes"]["both_correct"] == 1
+
+
+def test_reviewed_elicitation_targets_preserve_original_premise_and_gold():
+    from collections import Counter
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    original = proof.FORMALIZATION_COMPARISON_CASES
+    before = proof.formalization_comparison_inventory_sha256()
+    cases = proof._reviewed_elicitation_cases()
+    assert len(cases) == len(original) == 9
+    assert Counter(case.gold[0].expected_label for case in cases) == {
+        "contradicted": 4, "supported": 2, "insufficient_evidence": 3,
+    }
+    for case, source in zip(cases, original, strict=True):
+        assert case.case_id == source.case_id
+        assert case.premise == source.premise
+        assert case.formal_premises == source.formal_premises
+        assert case.aliases == source.aliases
+        assert len(case.gold) == 1 and case.gold[0] in source.gold
+        instruction = proof._reviewed_elicitation_prior_turn(case)
+        assert instruction.endswith(case.gold[0].candidate)
+        assert case.gold[0].expected_label not in instruction
+        assert proof._comparison_request_messages(case.premise, instruction) == [
+            {"role": "user", "content": instruction},
+            {"role": "user", "content": source.premise},
+        ]
+        assert proof._comparison_request_messages(case.premise) == [
+            {"role": "user", "content": source.premise},
+        ]
+    assert proof.formalization_comparison_inventory_sha256() == before
+
+
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "out_of_range", "foreign"])
+def test_reviewed_elicitation_rejects_inventory_drift(monkeypatch, mutation):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    targets = list(proof._REVIEWED_ELICITATION_TARGETS)
+    if mutation == "missing":
+        targets.pop()
+    elif mutation == "duplicate":
+        targets.append(targets[0])
+    elif mutation == "out_of_range":
+        targets[0] = (targets[0][0], 999)
+    else:
+        targets[0] = ("foreign", 0)
+    monkeypatch.setattr(proof, "_REVIEWED_ELICITATION_TARGETS", tuple(targets))
+    with pytest.raises(LiveStrategyProofError, match="reviewed_elicitation_inventory_invalid"):
+        proof._reviewed_elicitation_cases()
+
+
+def test_conditioned_scoring_does_not_credit_other_reviewed_candidate():
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+    from ai_karen_engine.services.response.response_contracts import PremiseAssessmentInput
+
+    case = proof._reviewed_elicitation_cases()[0]
+    other = proof.FORMALIZATION_COMPARISON_CASES[0].gold[0]
+    assert other != case.gold[0]
+    binding = PremiseAssessmentInput(other.candidate, (case.premise,))
+    result = proof.score_formalization_comparison(case, binding, None)
+    assert result["gold_matched"] is False
+    assert result["reviewed_candidate_sha256"] is None
+    assert result["deduction_matches"] is None
+
+
+@pytest.mark.asyncio
+async def test_reviewed_elicitation_invalid_flag_denied_before_runtime(monkeypatch):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_COMPACT_COMPARISON", "enabled")
+    monkeypatch.setenv("KAREN_CI_REVIEWED_CANDIDATE_ELICITATION", "invalid")
+    def forbidden():
+        raise AssertionError("runtime must not be reached")
+    monkeypatch.setattr(proof, "get_chat_runtime", forbidden)
+    with pytest.raises(LiveStrategyProofError, match="reviewed_elicitation_opt_in_invalid"):
+        await proof.run_compact_comparison(user_id="u", tenant_id="t", model="local")
+
+
+@pytest.mark.asyncio
+async def test_reviewed_elicitation_does_not_grant_diagnostic_authority(monkeypatch):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    monkeypatch.setenv("KAREN_CI_DUAL_STRATEGY_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_REVIEWED_CANDIDATE_ELICITATION", "true")
+    monkeypatch.delenv("KAREN_CI_COMPACT_COMPARISON", raising=False)
+    with pytest.raises(LiveStrategyProofError, match="isolated_ci_approval_or_identity_missing"):
+        await proof.run_compact_comparison(user_id="u", tenant_id="t", model="local")
+
+
+@pytest.mark.parametrize("mutation", ["none", "wrong_target", "missing_target", "other_reviewed"])
+def test_conditioned_report_credit_requires_selected_target(mutation):
+    from scripts.ci import verification_strategy_pair_live_proof as proof
+
+    case = proof._reviewed_elicitation_cases()[0]
+    gold = case.gold[0]
+    digest = proof._reviewed_candidate_sha256(gold.candidate)
+    base = dict(case_id=case.case_id, status="observed", verified_generation=True,
+                verified_assessment=True, gold_matched=True,
+                gold_label=gold.expected_label, expected_abstention=False,
+                reviewed_candidate_sha256=digest, target_candidate_sha256=digest,
+                charged_model_calls=2, meter_exhausted=False,
+                exact_candidate_pair=True, deduction_matches=True,
+                reviewed_interpretation_match=None, qualified_deduction_match=None,
+                abstention_matches=None, false_support=False, false_refutation=False)
+    ordinary = dict(base, arm="ordinary", ordinary_label=gold.expected_label,
+                    raw_provider_label=gold.expected_label)
+    compact = dict(base, arm="compact", compact_label=gold.expected_label)
+    if mutation == "wrong_target":
+        compact["target_candidate_sha256"] = "0" * 64
+    elif mutation == "missing_target":
+        del compact["target_candidate_sha256"]
+    elif mutation == "other_reviewed":
+        other = proof.FORMALIZATION_COMPARISON_CASES[0].gold[0]
+        other_digest = proof._reviewed_candidate_sha256(other.candidate)
+        compact.update(gold_label=other.expected_label, compact_label=other.expected_label,
+                       reviewed_candidate_sha256=other_digest, target_candidate_sha256=other_digest)
+    rows = [ordinary, compact]
+    valid = mutation == "none"
+    paired = proof.comparison_paired_coverage(rows, experimental_arm="compact", conditioned=True)
+    coverage = proof.comparison_coverage(rows, experimental_arm="compact", conditioned=True)
+    assert paired["comparable_deduction_pairs"] == int(valid)
+    assert coverage["compact"]["verified_assessment"] == 1
+    assert coverage["compact"]["gold_matched_assessment"] == int(valid)
+    assert coverage["compact"]["raw_provider"]["scored"] == int(valid)
+    assert coverage["compact"]["raw_provider"]["correct"] == int(valid)
+
+
+@pytest.mark.parametrize("variant,expected", [
+    ("exact", ()),
+    ("missing", ("reviewed_premise_missing",)),
+    ("additional", ("unreviewed_premise_added",)),
+    ("candidate", ("candidate_mismatch",)),
+    ("reverse", ("reviewed_premise_missing", "unreviewed_premise_added")),
+    ("alias_split", ("split_reviewed_alias",)),
+    ("invalid", ("formal_source_unbound",)),
+    ("wrong_fragment", ("fragment_mismatch",)),
+])
+def test_reviewed_fidelity_diagnostics_preserve_conservative_match(variant, expected):
+    from scripts.ci import reviewed_formalization as reviewed
+
+    case, gold = reviewed.reviewed_native_calibration_case("conditional_conflict")
+    premises = list(case.formal_premises)
+    candidate = gold.formal_candidate
+    if variant == "missing":
+        premises.pop()
+    elif variant == "additional":
+        premises.append("formal:v1 fact +UNREVIEWED")
+    elif variant == "candidate":
+        candidate = "formal:v1 fact +lamp_glows"
+    elif variant == "reverse":
+        premises[0] = "formal:v1 implies +lamp_glows +switch_on"
+    elif variant == "alias_split":
+        premises[1] = "formal:v1 fact +switch_is_on"
+    elif variant == "invalid":
+        candidate = "UNTRUSTED_OUTPUT_NOT_FOR_REPORT"
+    elif variant == "wrong_fragment":
+        premises = ["formal:v1 snapshot tank volume L 0 1/1"]
+        candidate = premises[0]
+    groups = (tuple(premises),)
+    reasons = reviewed._reviewed_representation_mismatches(case, gold, groups, candidate)
+    assert reasons == expected
+    assert reviewed._reviewed_representation_matches(case, gold, groups, candidate) is (not expected)
+    assert "UNTRUSTED_OUTPUT" not in repr(reasons)
