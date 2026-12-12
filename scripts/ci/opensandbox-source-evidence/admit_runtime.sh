@@ -62,7 +62,8 @@ check_clean() {
     for command in mount umount; do
         if command -v "$command" >/dev/null 2>&1; then exit 1; fi
         for prefix in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin; do
-            test ! -e "$prefix/$command" && test ! -L "$prefix/$command"
+            test ! -e "$prefix/$command"
+            test ! -L "$prefix/$command"
         done
     done
 }
@@ -84,25 +85,17 @@ installed > "$work/before"
 # Derive the complete expected post-transaction installed set. Require that
 # exactly the eight reviewed packages comprise the original util-linux family.
 awk -F '\t' '
-    NR==FNR { old[$1]=$2; new[$1]=$3; next }
+    NR==FNR { old[$1]=$2; new[$1]=$3; sourceold[$1]=$4; sourcenew[$1]=$5; next }
     {
         if ($1 in old) {
-            if (++seen[$1]!=1 || $2!=old[$1] || $5!="util-linux") bad=1
-            sub(/\+karen1$/, "", new[$1])
-            # Source version is the current source version plus the exact
-            # local revision; package epochs/prefixes are handled by TSV.
-            print $1 "\t" old[$1] "\t" $3 "\t" $4 "\t" $5 "\t" $6
+            if (++seen[$1]!=1 || $2!=old[$1] || $5!="util-linux" || $6!=sourceold[$1]) bad=1
+            print $1 "\t" new[$1] "\t" $3 "\t" $4 "\t" $5 "\t" sourcenew[$1]
         } else {
             if ($5=="util-linux") bad=1
             print
         }
     }
     END { for (p in old) if(seen[p]!=1) bad=1; exit bad?1:0 }
-' versions.tsv "$work/before" > "$work/baseline"
-cmp "$work/baseline" "$work/before"
-awk -F '\t' 'NR==FNR {new[$1]=$3; next}
-    $1 in new { $2=new[$1]; $6=$6 "+karen1" }
-    { print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 }
 ' versions.tsv "$work/before" > "$work/expected"
 printf 'installed_before_begin\n'; cat "$work/before"; printf 'installed_before_end\n'
 printf 'configuration_before_begin\n'; config_evidence; printf 'configuration_before_end\n'
