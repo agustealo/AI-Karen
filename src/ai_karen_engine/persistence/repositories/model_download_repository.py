@@ -117,6 +117,22 @@ async def _has_removal_intent(
     return result.first() is not None
 
 
+async def _has_installation_reference(
+    session: Any, *, model_id: str, install_path: Optional[str],
+) -> bool:
+    result = await session.execute(
+        text("""
+            SELECT 1 FROM public.model_installation_references
+            WHERE model_id = :model_id OR install_path = :install_path
+               OR starts_with(install_path, CAST(:install_path AS text) || '/')
+               OR starts_with(CAST(:install_path AS text), install_path || '/')
+            LIMIT 1
+        """),
+        {"model_id": model_id, "install_path": install_path},
+    )
+    return result.first() is not None
+
+
 async def _has_outstanding_download(
     session: Any, *, model_id: str, install_path: str,
 ) -> bool:
@@ -507,8 +523,13 @@ class ModelDownloadRepository:
             # appearing after that check. Serialize admission with removal.
             await _lock_publication_registry(session)
             await _lock_install_target(session, install_path)
-            if await _has_removal_intent(
-                session, model_id=params["model_id"], install_path=install_path,
+            if (
+                await _has_removal_intent(
+                    session, model_id=params["model_id"], install_path=install_path,
+                )
+                or await _has_installation_reference(
+                    session, model_id=params["model_id"], install_path=install_path,
+                )
             ):
                 raise PermissionError("model_download_target_unavailable")
             if install_path is not None:
@@ -1162,8 +1183,14 @@ class ModelDownloadRepository:
                 },
             )
             job = result.mappings().first()
-            if job is None or await _has_removal_intent(
-                session, model_id=job["model_id"], install_path=install_path,
+            if (
+                job is None
+                or await _has_removal_intent(
+                    session, model_id=job["model_id"], install_path=install_path,
+                )
+                or await _has_installation_reference(
+                    session, model_id=job["model_id"], install_path=install_path,
+                )
             ):
                 yield None
                 return
@@ -1208,10 +1235,105 @@ class ModelDownloadRepository:
                 await _has_removal_intent(
                     session, model_id=model_id, install_path=install_path,
                 )
+                or await _has_installation_reference(
+                    session, model_id=model_id, install_path=install_path,
+                )
                 or await _has_outstanding_download(
                     session, model_id=model_id, install_path=install_path,
                 )
             )
+
+    async def reserve_installation_reference(
+        self, *, reference_id: str, runtime_owner_id: str,
+        model_id: str, install_path: str, installation_receipt: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Reserve a retained installation identity before trusted runtime loading.
+
+        This primitive binds supplied evidence but does not read the canonical
+        registry. Before activation, integrate current receipt validation into
+        this same transaction and independently authorize execution. Never call
+        it from a separate transaction already holding the lifecycle fence.
+        It is not a loader grant or lease; retirement/release remain unwired.
+        """
+        try:
+            reference = uuid.UUID(reference_id)
+            owner = uuid.UUID(runtime_owner_id)
+            if not reference.int or not owner.int:
+                raise ValueError("Missing runtime reference identity")
+            if (
+                not isinstance(model_id, str) or not model_id.strip()
+                or not isinstance(install_path, str) or not install_path.startswith("/")
+                or any(part in ("", ".", "..") for part in install_path[1:].split("/"))
+                or installation_receipt.get("install_path") != install_path
+                or installation_receipt.get("model_id", model_id) != model_id
+            ):
+                raise ValueError("Invalid installation identity")
+            receipt = json.dumps(dict(installation_receipt), allow_nan=False)
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid installation reference identity or evidence") from None
+        params = {
+            "reference_id": reference, "runtime_owner_id": owner,
+            "model_id": model_id, "install_path": install_path, "receipt": receipt,
+        }
+        async with async_transaction_scope() as session:
+            await _lock_publication_registry(session)
+            await _lock_install_target(session, install_path)
+            if (
+                await _has_removal_intent(
+                    session, model_id=model_id, install_path=install_path,
+                )
+                or await _has_outstanding_download(
+                    session, model_id=model_id, install_path=install_path,
+                )
+            ):
+                raise PermissionError("model_installation_reference_unavailable")
+            result = await session.execute(
+                text("""
+                    SELECT *, installation_receipt = CAST(:receipt AS jsonb) AS receipt_matches
+                    FROM public.model_installation_references
+                    WHERE reference_id = :reference_id
+                """),
+                params,
+            )
+            existing = result.mappings().first()
+            if existing is not None:
+                if (
+                    str(existing["runtime_owner_id"]) != str(owner)
+                    or existing["model_id"] != model_id
+                    or existing["install_path"] != install_path
+                    or existing["receipt_matches"] is not True
+                ):
+                    raise PermissionError("model_installation_reference_unavailable")
+                return {key: value for key, value in existing.items() if key != "receipt_matches"}
+            conflict = await session.execute(
+                text("""
+                    SELECT 1 FROM public.model_installation_references
+                    WHERE (
+                        model_id = :model_id OR install_path = :install_path
+                        OR starts_with(install_path, :install_path || '/')
+                        OR starts_with(:install_path, install_path || '/')
+                    ) AND NOT (
+                        model_id = :model_id AND install_path = :install_path
+                        AND installation_receipt = CAST(:receipt AS jsonb)
+                    )
+                    LIMIT 1
+                """),
+                params,
+            )
+            if conflict.first() is not None:
+                raise PermissionError("model_installation_reference_unavailable")
+            inserted = await session.execute(
+                text("""
+                    INSERT INTO public.model_installation_references (
+                        reference_id, runtime_owner_id, model_id, install_path, installation_receipt
+                    ) VALUES (
+                        :reference_id, :runtime_owner_id, :model_id, :install_path, CAST(:receipt AS jsonb)
+                    )
+                    RETURNING *
+                """),
+                params,
+            )
+            return dict(inserted.mappings().one())
 
     async def prepare_removal_intent(
         self, *, operation_id: str, actor_id: str, tenant_id: str,
@@ -1274,6 +1396,9 @@ class ModelDownloadRepository:
                 await _has_removal_intent(
                     session, model_id=model_id, install_path=install_path,
                 )
+                or await _has_installation_reference(
+                    session, model_id=model_id, install_path=install_path,
+                )
                 or await _has_outstanding_download(
                     session, model_id=model_id, install_path=install_path,
                 )
@@ -1324,8 +1449,13 @@ class ModelDownloadRepository:
                 yield None
                 return
             await _lock_install_target(session, row["install_path"])
-            if await _has_outstanding_download(
-                session, model_id=row["model_id"], install_path=row["install_path"],
+            if (
+                await _has_outstanding_download(
+                    session, model_id=row["model_id"], install_path=row["install_path"],
+                )
+                or await _has_installation_reference(
+                    session, model_id=row["model_id"], install_path=row["install_path"],
+                )
             ):
                 yield None
                 return
@@ -1533,8 +1663,13 @@ class ModelDownloadRepository:
                 else:
                     status = "queued"
                     message = "Recovered from unknown legacy state; queued"
-                if status not in ("completed", "failed", "cancelled") and await _has_removal_intent(
-                    session, model_id=source["model_id"], install_path=source.get("install_path"),
+                if status not in ("completed", "failed", "cancelled") and (
+                    await _has_removal_intent(
+                        session, model_id=source["model_id"], install_path=source.get("install_path"),
+                    )
+                    or await _has_installation_reference(
+                        session, model_id=source["model_id"], install_path=source.get("install_path"),
+                    )
                 ):
                     raise PermissionError("model_download_target_unavailable")
                 imported_at = datetime.now(timezone.utc)

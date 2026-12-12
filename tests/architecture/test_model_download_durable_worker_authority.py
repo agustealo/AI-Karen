@@ -342,3 +342,18 @@ def test_removal_recovery_milestones_do_not_release_or_activate_removal():
     assert "GRANT UPDATE (state)" in migration
     assert "Model removal identity is immutable" in migration
     assert "DELETE FROM" not in migration
+
+def test_retained_installation_reference_shares_lifecycle_fence_without_release():
+    repository = _read(REPOSITORY)
+    reserve = _method_body(repository, "reserve_installation_reference")
+    assert reserve.index("await _lock_publication_registry(session)") < reserve.index(
+        "await _lock_install_target(session, install_path)"
+    ) < reserve.index("INSERT INTO public.model_installation_references")
+    assert "_has_removal_intent(" in reserve
+    assert "_has_outstanding_download(" in reserve
+    for method in ("create_job", "publication_guard", "removal_guard",
+                   "prepare_removal_intent", "removal_recovery_guard", "import_legacy_jobs"):
+        assert "_has_installation_reference(" in _method_body(repository, method)
+    assert "DELETE FROM public.model_installation_references" not in repository
+    assert "reserve_installation_reference(" not in _read(SERVICE)
+    assert "reserve_installation_reference(" not in _read(ROUTES)

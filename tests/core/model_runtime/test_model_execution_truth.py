@@ -460,7 +460,7 @@ def test_native_generation_reports_its_loaded_model_at_execution() -> None:
         def __call__(self, prompt, **kwargs):
             return [{"generated_text": prompt + " authentic completion"}]
 
-    native = object.__new__(TransformersRuntime)
+    native = TransformersRuntime()
     native._transformers_available = True
     native._pipeline = Pipeline()
     native._generation_lock = threading.RLock()
@@ -483,7 +483,7 @@ async def test_native_model_fallback_drift_is_denied_before_receipt(monkeypatch)
         model="approved-local-model",
         runtime_engine="transformers",
     )
-    runtime = object.__new__(TransformersRuntime)
+    runtime = TransformersRuntime()
     monkeypatch.setattr(
         runtime, "generate_text_with_model",
         lambda prompt, **kwargs: ("generated text", "gpt2"),
@@ -527,7 +527,7 @@ async def test_native_relative_model_path_resolves_to_same_actual_model(monkeypa
         endpoint_type=ProviderEndpointType.BUILTIN_TRANSFORMERS,
         model="installed-model", runtime_engine="transformers",
     )
-    runtime = object.__new__(TransformersRuntime)
+    runtime = TransformersRuntime()
     monkeypatch.setattr(
         runtime, "generate_text_with_model",
         lambda prompt, **kwargs: ("real text", str(folder.resolve())),
@@ -571,7 +571,7 @@ async def test_auto_native_receipt_uses_observed_model_not_auto(monkeypatch) -> 
         model="auto",
         runtime_engine="transformers",
     )
-    runtime = object.__new__(TransformersRuntime)
+    runtime = TransformersRuntime()
     monkeypatch.setattr(
         runtime, "generate_text_with_model",
         lambda prompt, **kwargs: ("actual text", "gpt2"),

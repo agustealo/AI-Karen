@@ -57,7 +57,7 @@ def _payload(job_id: str, install_path: str) -> dict[str, Any]:
 def reset_download_authority() -> Iterator[None]:
     assert DATABASE_URL is not None
     with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
-        connection.execute("TRUNCATE TABLE public.model_download_jobs, public.model_removal_operations")
+        connection.execute("TRUNCATE TABLE public.model_download_jobs, public.model_removal_operations, public.model_installation_references")
         connection.execute(
             """
             INSERT INTO public.model_download_runtime_settings (
@@ -72,7 +72,7 @@ def reset_download_authority() -> Iterator[None]:
         yield
     finally:
         with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
-            connection.execute("TRUNCATE TABLE public.model_removal_operations")
+            connection.execute("TRUNCATE TABLE public.model_removal_operations, public.model_installation_references")
 
 
 async def test_concurrent_create_reuses_one_nonterminal_target_owner() -> None:
@@ -1037,3 +1037,135 @@ async def test_removal_recovery_survives_process_death(
         await restarted_repository.create_job(
             _payload("mdl-crash-fence", str(source)), max_attempts=3,
         )
+
+def _reference_from_intent(intent: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "reference_id": str(uuid.uuid4()),
+        "runtime_owner_id": str(uuid.uuid4()),
+        "model_id": intent["model_id"],
+        "install_path": intent["install_path"],
+        "installation_receipt": dict(intent["prior_registry_entry"]),
+    }
+
+
+async def test_retained_reference_replays_and_blocks_conflicting_mutations() -> None:
+    intent = _removal_intent()
+    reference = _reference_from_intent(intent)
+    repository = ModelDownloadRepository()
+    first = await repository.reserve_installation_reference(**reference)
+    restarted = ModelDownloadRepository()
+    assert await restarted.reserve_installation_reference(**reference) == first
+    second = await restarted.reserve_installation_reference(
+        **{**reference, "reference_id": str(uuid.uuid4()), "runtime_owner_id": str(uuid.uuid4())},
+    )
+    assert first["reference_id"] != second["reference_id"]
+    assert first["installation_receipt"] == second["installation_receipt"]
+    with pytest.raises(PermissionError, match="model_removal_target_unavailable"):
+        await restarted.prepare_removal_intent(**intent)
+    async with restarted.removal_guard(
+        model_id=intent["model_id"], install_path=intent["install_path"],
+    ) as available:
+        assert not available
+    with pytest.raises(PermissionError, match="model_download_target_unavailable"):
+        await restarted.create_job(_payload("mdl-reference-blocked", intent["install_path"]), max_attempts=3)
+    with pytest.raises(PermissionError, match="model_download_target_unavailable"):
+        await restarted.import_legacy_jobs([_payload("mdl-reference-legacy", intent["install_path"])], max_attempts=3)
+    independent = _payload("mdl-reference-independent", "/tmp/models/unrelated")
+    independent["model_id"] = "other-owner/unrelated"
+    assert (await restarted.create_job(independent, max_attempts=3))["job_id"] == "mdl-reference-independent"
+
+
+@pytest.mark.parametrize("changed", ["owner", "receipt", "alias"])
+async def test_retained_reference_rejects_changed_identity(changed: str) -> None:
+    reference = _reference_from_intent(_removal_intent())
+    reference["installation_receipt"]["numeric"] = 1
+    repository = ModelDownloadRepository()
+    first = await repository.reserve_installation_reference(**reference)
+    altered = dict(reference)
+    if changed == "owner":
+        altered["runtime_owner_id"] = str(uuid.uuid4())
+    elif changed == "receipt":
+        altered["installation_receipt"] = {**reference["installation_receipt"], "numeric": True}
+    else:
+        altered["reference_id"] = str(uuid.uuid4())
+        altered["install_path"] += "/child"
+        altered["installation_receipt"] = {
+            **reference["installation_receipt"], "install_path": altered["install_path"],
+        }
+    with pytest.raises(PermissionError, match="model_installation_reference_unavailable"):
+        await repository.reserve_installation_reference(**altered)
+    assert await repository.reserve_installation_reference(**reference) == first
+
+
+@pytest.mark.parametrize("existing", ["download", "removal"])
+async def test_reference_admission_denied_by_existing_mutation(existing: str) -> None:
+    intent = _removal_intent()
+    repository = ModelDownloadRepository()
+    if existing == "download":
+        await repository.create_job(_payload("mdl-before-reference", intent["install_path"]), max_attempts=3)
+    else:
+        await repository.prepare_removal_intent(**intent)
+    with pytest.raises(PermissionError, match="model_installation_reference_unavailable"):
+        await repository.reserve_installation_reference(**_reference_from_intent(intent))
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        assert connection.execute("SELECT count(*) FROM public.model_installation_references").fetchone() == (0,)
+
+
+async def test_reference_survives_cleanup_and_blocks_publication() -> None:
+    intent = _removal_intent()
+    reference = _reference_from_intent(intent)
+    repository = ModelDownloadRepository()
+    first = await repository.reserve_installation_reference(**reference)
+    await repository.cleanup_finished_jobs(max_age_seconds=0)
+    assert await repository.reserve_installation_reference(**reference) == first
+    token = str(uuid.uuid4())
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        connection.execute("""
+            INSERT INTO public.model_download_jobs (
+                job_id, model_id, channel_id, storage_key, status, message,
+                install_path, lease_owner, lease_token, lease_expires_at
+            ) VALUES (
+                'mdl-reference-promotion', %s, 'core_runtime_transformers',
+                'transformers', 'promoting', 'fixture', %s, 'fixture', %s::uuid,
+                clock_timestamp() + interval '30 seconds'
+            )
+        """, (intent["model_id"], intent["install_path"], token))
+    async with repository.publication_guard(
+        job_id="mdl-reference-promotion", lease_token=token, install_path=intent["install_path"],
+    ) as publication:
+        assert publication is None
+
+@pytest.mark.parametrize("mutation", ["download", "removal"])
+async def test_reference_and_mutation_admission_are_mutually_exclusive(mutation: str) -> None:
+    intent = _removal_intent()
+    reference = _reference_from_intent(intent)
+    gate = asyncio.Event()
+
+    async def reserve():
+        await gate.wait()
+        return await ModelDownloadRepository().reserve_installation_reference(**reference)
+
+    async def mutate():
+        await gate.wait()
+        repository = ModelDownloadRepository()
+        if mutation == "download":
+            return await repository.create_job(
+                _payload("mdl-reference-race", intent["install_path"]), max_attempts=3,
+            )
+        return await repository.prepare_removal_intent(**intent)
+
+    participants = [asyncio.create_task(reserve()), asyncio.create_task(mutate())]
+    gate.set()
+    results = await asyncio.wait_for(asyncio.gather(*participants, return_exceptions=True), timeout=10)
+    assert sum(isinstance(result, dict) for result in results) == 1
+    assert sum(isinstance(result, PermissionError) for result in results) == 1
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        references = connection.execute("SELECT count(*) FROM public.model_installation_references").fetchone()[0]
+        if mutation == "download":
+            mutations = connection.execute("SELECT count(*) FROM public.model_download_jobs").fetchone()[0]
+        else:
+            mutations = connection.execute("SELECT count(*) FROM public.model_removal_operations").fetchone()[0]
+    assert references + mutations == 1

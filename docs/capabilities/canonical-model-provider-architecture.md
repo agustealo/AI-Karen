@@ -337,3 +337,37 @@ unqualified. No database reference grant or removal activation is added.
 Six new regression cases cover superseded runtime denial, unscoped escape,
 failed device retirement, event-loop protection and lock contention; the
 existing focused gate also retains cache refresh and credential regressions.
+
+KROOT-01D.2B.5C.9 — Retained installation reference foundation.
+The preceding focused cache gate passed 249 tests, but broader Chat System
+Burn and Cognitive Proof failed because fixtures bypassed the native
+constructor. Use actual initialized runtimes in affected fixtures without
+relaxing production fail-closed state or existing assertions.
+EmbeddingManager owns a retained encoder; it can resolve a cache directory
+or a model identifier, and its legacy load probes encode before returning.
+CoreHelpersRuntime independently constructs a text pipeline,
+SentenceTransformer and spaCy, including a fallback spaCy download.
+These are not proven consumers of the canonical installation receipt.
+Do not infer exact artifact identity or lifetime from their configured name,
+request completion, or cache eviction.
+
+Migration 87 introduces an immutable, nonexpiring installation-reference
+reservation in the same PostgreSQL lifecycle authority. Bind reference UUID,
+runtime owner UUID, canonical POSIX installation path, model identity and
+JSONB receipt. Identical replay is allowed; altered identity/evidence and
+overlapping inconsistent references are denied. Multiple owners may retain
+the same exact receipt. Shared registry/target locks serialize reservation
+against removal and outstanding download admission. New downloads, legacy
+nonterminal import, publication, administrative removal and recovery deny
+conflicting references. No expiry or release is granted, including on
+download cleanup or connection loss. RLS and explicit ACL prevent consumer
+access. The repository primitive binds supplied evidence but does not validate
+current registry state or authorize inference. Future activation must
+integrate current receipt/path validation into this same transaction,
+not nest an independently locked transaction. No production loader
+calls it yet. Exact native/embedding/helper loader binding, cross-process
+retirement evidence, release and API activation remain prerequisites.
+Nine PostgreSQL cases cover replay, distinct owners, conflicts,
+cleanup/publication protection and concurrent admission. One architecture
+case verifies shared lifecycle fencing and absence of release/activation. No live database migration or inference
+activation in this slice.

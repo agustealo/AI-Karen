@@ -1218,7 +1218,7 @@ def _owned_worker_fixture(monkeypatch, native, worker):
             endpoint_type=endpoint.endpoint_type, model=endpoint.default_model,
             runtime_engine=endpoint.runtime_engine.value, base_url=endpoint.base_url,
         )
-        provider = object.__new__(TransformersRuntime)
+        provider = TransformersRuntime()
         def selected_worker(prompt, *, required_model, before_generate, **kwargs):
             assert required_model == endpoint.default_model
             before_generate()
@@ -2582,7 +2582,7 @@ async def test_direct_native_observation_uses_actual_library_call_and_owned_term
             def __call__(self, *args, **kwargs):
                 return compute(*args, **kwargs)
 
-        provider = object.__new__(native.TransformersRuntime)
+        provider = native.TransformersRuntime()
         provider._pipeline = Pipeline()
         provider.model_path = endpoint.default_model
         provider._transformers_available = True
