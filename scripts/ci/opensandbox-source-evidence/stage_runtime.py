@@ -54,7 +54,7 @@ def stage(archive, output, arch, admission, plan):
                 raise ValueError("invalid version transition")
             subprocess.run(["dpkg", "--compare-versions", item["version"], "gt", old], check=True)
             (output / item["file"]).write_bytes(path.read_bytes())
-            rows.append((name, old, item["version"]))
+            rows.append((name, old, item["version"], plan["source_version"], plan["candidate_version"]))
         (output / "versions.tsv").write_text("".join("\t".join(row) + "\n" for row in sorted(rows)))
         (output / "SHA256SUMS").write_text("".join(
             p["sha256"] + "  " + p["file"] + "\n" for p in sorted(selected, key=lambda x: x["file"])))
