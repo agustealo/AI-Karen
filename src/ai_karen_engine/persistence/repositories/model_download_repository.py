@@ -16,6 +16,9 @@ from ai_karen_engine.persistence.postgres.transactions import async_transaction_
 # worker process observes one installation-wide concurrency ceiling.
 _MODEL_DOWNLOAD_CLAIM_LOCK = 0x4B4152454E4D444C
 _MODEL_DOWNLOAD_IMPORT_LOCK = 0x4B4152454E4D494D
+# Different targets share one installation ledger. Serialize only the final
+# governed publication/recovery window, not downloads or staging.
+_MODEL_DOWNLOAD_PUBLICATION_LOCK = 0x4B4152454E4D5055
 
 # The owned-job API may disclose a bounded retry category, never the stored
 # worker exception: it can contain filesystem paths, credential fragments, or
@@ -1008,13 +1011,20 @@ class ModelDownloadRepository:
         """Hold durable ownership across final filesystem and registry publication.
 
         Publication authority must still have a live lease after this transaction
-        wins the target and job-row locks. That wall-clock check happens only after
+        wins the shared ledger, target and job-row locks. That wall-clock check happens only after
         the row is held so time spent waiting for either lock cannot resurrect an
         expired worker. Once validated, the short irreversible publication window
         remains owned by this transaction even if the lease later reaches its
         deadline; reclaim stays blocked until terminal durable state commits.
         """
         async with async_transaction_scope() as session:
+            # Different targets mutate the same installation registry. Hold the
+            # shared publication fence through commit or compensation. Lease
+            # revalidation below remains after every lock acquisition.
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                {"lock_key": _MODEL_DOWNLOAD_PUBLICATION_LOCK},
+            )
             await _lock_install_target(session, install_path)
             result = await session.execute(
                 text(

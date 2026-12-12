@@ -416,3 +416,25 @@ def test_registry_settings_snapshot_has_no_config_publication_or_observers(tmp_p
     monkeypatch.setenv("KARI_MODEL_DOWNLOAD", json.dumps({"registry_path": "override.json"}))
     assert load_model_download_settings() == {"registry_path": "override.json"}
     assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_separate_registry_instances_reload_before_snapshot_and_replace(tmp_path: Path) -> None:
+    first = _service(tmp_path)
+    second = _service(tmp_path)
+    stale = _service(tmp_path)
+    first_id = "test-owner/test-model"
+    second_id = "test-owner/another-model"
+    first_entry = _entry("first")
+    second_entry = {**_entry("second"), "model_id": second_id}
+    await first.replace_registry_entry(first_id, first_entry)
+    assert await second.snapshot_registry_entry(first_id) == first_entry
+    # The third instance has not refreshed since either was created.
+    await stale.replace_registry_entry(second_id, second_entry)
+    assert await first.snapshot_registry_entry(second_id) == second_entry
+    restarted = _service(tmp_path)
+    assert await restarted.snapshot_registry_entry(first_id) == first_entry
+    assert await restarted.snapshot_registry_entry(second_id) == second_entry
+    await second.replace_registry_entry(first_id, None)
+    assert await stale.snapshot_registry_entry(first_id) is None
+    assert await stale.snapshot_registry_entry(second_id) == second_entry

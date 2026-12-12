@@ -290,8 +290,9 @@ class ModelOrchestratorService:
             self._write_registry_unlocked(self._registry)
 
     async def snapshot_registry_entry(self, model_id: str) -> Optional[Dict[str, Any]]:
-        """Return a detached registry snapshot under the canonical registry lock."""
+        """Read current durable state, including publications by other workers."""
         async with self._registry_lock:
+            self._registry = self._load_registry()
             entry = self._registry.get(model_id)
             return copy.deepcopy(entry) if entry is not None else None
 
@@ -300,8 +301,11 @@ class ModelOrchestratorService:
         model_id: str,
         entry: Optional[Mapping[str, Any]],
     ) -> None:
-        """Durably replace one registry entry before publishing it in memory."""
+        """Durably replace one entry; canonical shared writers hold publication_guard."""
         async with self._registry_lock:
+            # Reload inside the worker's cross-process publication fence rather
+            # than replacing the ledger with this instance's stale snapshot.
+            self._registry = self._load_registry()
             candidate = copy.deepcopy(self._registry)
             if entry is None:
                 candidate.pop(model_id, None)

@@ -97,3 +97,25 @@ The configuration owner exposes a non-publishing snapshot read that reuses
 its normalization and environment-override logic. Registry safety checks do
 not create configuration files, notify configuration observers or acquire the
 observer-publication lock. This avoids adding a registry/config lock inversion.
+
+
+KROOT-01D.2B.4 — Governed shared-ledger publication fence. Distinct target
+paths previously held different PostgreSQL advisory locks but published
+the same registry document from per-instance snapshots. Extend the existing
+publication_guard with an installation-wide transaction-scoped advisory
+lock before its target and row locks; revalidate the lease after all locks.
+The download and staging phases stay parallel. Publication, compensation
+and interrupted recovery share that guard. Reload the durable registry in
+snapshot_registry_entry and replace_registry_entry to preserve changes from
+other canonical worker instances. Existing atomic replace/fsync and journal
+contracts remain unchanged. New regression cases cover independent registry
+instances and distinct-target PostgreSQL publication contention.
+
+Scope: this fences governed worker/recovery writes within the same PostgreSQL
+authority. Direct ModelOrchestratorService remove/download calls, direct
+private persistence, non-cooperating processes, rolling mixed-version
+workers, arbitrary path replacement and model-list freshness are not
+certified by this change. Direct model removal currently bypasses the
+publication guard; audit authorization, references and recovery before
+changing that path. Do not treat the advisory lock as a filesystem security
+boundary or claim all installation mutations are serialized.

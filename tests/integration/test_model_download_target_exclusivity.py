@@ -427,3 +427,75 @@ async def test_owned_single_job_lookup_isolated_by_tenant_and_user() -> None:
             job_id="mdl-owned-one", tenant_id="default",
             user_id="integration-test",
         )
+
+
+async def test_distinct_install_targets_serialize_shared_registry_publication(tmp_path) -> None:
+    from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import ModelOrchestratorService
+
+    assert DATABASE_URL is not None
+    model_ids = ("test-owner/shared-ledger-a", "test-owner/shared-ledger-b")
+    job_ids = ("mdl-shared-ledger-a", "mdl-shared-ledger-b")
+    tokens = (str(uuid.uuid4()), str(uuid.uuid4()))
+    targets = tuple(str(tmp_path / model_id.replace("/", "--")) for model_id in model_ids)
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        for job_id, model_id, token, target in zip(job_ids, model_ids, tokens, targets):
+            connection.execute(
+                """
+                INSERT INTO public.model_download_jobs (
+                    job_id, model_id, channel_id, storage_key, status, message,
+                    install_path, max_attempts, attempt_count, lease_owner, lease_token,
+                    lease_expires_at, heartbeat_at, started_at, created_at, available_at
+                ) VALUES (
+                    %s, %s, 'core_runtime_transformers', 'transformers', 'promoting',
+                    'Promoting staged artifacts', %s, 3, 1, 'worker', %s::uuid,
+                    clock_timestamp() + interval '30 seconds',
+                    now(), now(), now(), now()
+                )
+                """,
+                (job_id, model_id, target, token),
+            )
+
+    config = {"models_root": str(tmp_path), "registry_path": str(tmp_path / "installations.json")}
+    first = ModelOrchestratorService(config)
+    second = ModelOrchestratorService(config)
+    started = asyncio.Event()
+    entered = asyncio.Event()
+
+    def entry(index):
+        return {"model_id": model_ids[index], "revision": "fixture",
+                "storage_key": "transformers", "install_path": targets[index]}
+
+    async def publish_second():
+        started.set()
+        async with ModelDownloadRepository().publication_guard(
+            job_id=job_ids[1], lease_token=tokens[1], install_path=targets[1],
+        ) as publication:
+            assert publication is not None
+            entered.set()
+            assert await second.snapshot_registry_entry(model_ids[0]) == entry(0)
+            await second.replace_registry_entry(model_ids[1], entry(1))
+            await publication.complete({"install_path": targets[1]})
+
+    task = None
+    try:
+        async with ModelDownloadRepository().publication_guard(
+            job_id=job_ids[0], lease_token=tokens[0], install_path=targets[0],
+        ) as publication:
+            assert publication is not None
+            task = asyncio.create_task(publish_second())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(entered.wait(), timeout=0.25)
+            await first.replace_registry_entry(model_ids[0], entry(0))
+            await publication.complete({"install_path": targets[0]})
+        await asyncio.wait_for(task, timeout=10)
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    restarted = ModelOrchestratorService(config)
+    for index in range(2):
+        assert await restarted.snapshot_registry_entry(model_ids[index]) == entry(index)
+        row = await ModelDownloadRepository().get_job(job_ids[index])
+        assert row is not None and row["status"] == "completed"
