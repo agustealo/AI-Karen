@@ -1506,6 +1506,8 @@ describe("KUI uncertain finality recovery", () => {
   it.each([
     new Error('HTTP 409: {"detail":"Chat execution has already been admitted"}'),
     { response: { status: 409, data: { detail: "Chat execution has already been admitted" } } },
+    { status: 409, payload: { detail: "Chat execution has already been admitted" } },
+    { error: { status: 409, payload: { detail: "Chat execution has already been admitted" } } },
   ])("holds a rejected duplicate admission without resending or guessing its run ID", async (failure) => {
     sdk.revisionBoundSubmission = true;
     sdk.runAgent.mockRejectedValueOnce(failure);
@@ -1607,8 +1609,13 @@ describe("KUI uncertain finality recovery", () => {
     expect(sdk.runAgent).toHaveBeenCalledTimes(1);
   });
 
-  it("does not classify a distinct saved-draft conflict as duplicate admission", async () => {
-    sdk.runAgent.mockRejectedValueOnce(new Error('HTTP 409: {"detail":"Saved draft changed before execution admission"}'));
+  it.each([
+    new Error('HTTP 409: {"detail":"Saved draft changed before execution admission"}'),
+    { status: 409, payload: { detail: "Saved draft changed before execution admission" } },
+    { status: 503, payload: { detail: "Chat execution has already been admitted" } },
+    { payload: { detail: "Chat execution has already been admitted" } },
+  ])("does not classify a different or unverified HTTP failure as duplicate admission", async (failure) => {
+    sdk.runAgent.mockRejectedValueOnce(failure);
     render(<KarenCopilotControlledChat conversationId={THREAD} />);
     act(() => input().onSubmitMessage("Original question"));
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
