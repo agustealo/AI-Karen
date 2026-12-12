@@ -123,12 +123,16 @@ class TransformersRuntime(LLMProviderBase):
         finally:
             # Cancellation must not skip this fence. An unverified device
             # cannot be made healthy by replacing the cached runtime.
-            try:
-                self._synchronize_native_device(device)
-            except BaseException as exc:
-                TransformersRuntime._native_retirement_hold.set()
-                logger.error("native_device_retirement_failed")
-                raise NativeRetirementUnverified() from exc
+            self._verify_native_device_retirement(device)
+
+    def _verify_native_device_retirement(self, device: Any) -> None:
+        """Never allow an unknown device outcome to become a release receipt."""
+        try:
+            self._synchronize_native_device(device)
+        except BaseException as exc:
+            TransformersRuntime._native_retirement_hold.set()
+            logger.error("native_device_retirement_failed")
+            raise NativeRetirementUnverified() from exc
 
     def __init__(
         self,
@@ -515,8 +519,55 @@ class TransformersRuntime(LLMProviderBase):
             "supports_first_token_embedding_control": False,
         }
 
+    def _retire_loaded_pipeline(self) -> None:
+        """Caller holds loader then generation lock; no filesystem authority."""
+        self._require_native_retirement_ready()
+        active = self._pipeline
+        if active is None:
+            return
+        # Preserve the actual pipeline and process-wide hold on uncertain
+        # cessation. Dropping its Python reference is not a device fence.
+        self._verify_native_device_retirement(getattr(active, "device", None))
+        self._pipeline = None
+
+    def retire_generation_components(
+        self, required_model: str, *, expected: tuple[Any, Any],
+    ) -> bool:
+        """Detach the exact local components after verified device cessation.
+
+        Run outside any component borrow and off the event loop. This drains
+        this instance's load/generation owner, not arbitrary external holders
+        of model objects. A future authorized warm may load the model again.
+        Success is NOT an installation-reference release or removal grant.
+        """
+        if not isinstance(required_model, str) or not required_model.strip():
+            raise ValueError("Native retirement target is required")
+        if not isinstance(expected, tuple) or len(expected) != 2:
+            raise ValueError("Native retirement component identity is required")
+        with self._lock:
+            with self._generation_lock:
+                self._require_native_retirement_ready()
+                active = self._pipeline
+                if (
+                    active is None or not self.model_path
+                    or os.path.realpath(required_model) != os.path.realpath(self.model_path)
+                    or active.model is not expected[0]
+                    or active.tokenizer is not expected[1]
+                ):
+                    return False
+                self._retire_loaded_pipeline()
+                return True
+
     def shutdown(self) -> None:
-        logger.info("Shutting down Transformers runtime")
+        """Drain this runtime's work and detach its pipeline, not its artifacts.
+
+        As with warm(), callers must run outside a generation-component borrow.
+        This is a reloadable local cache shutdown, not a global retirement grant.
+        """
+        with self._lock:
+            with self._generation_lock:
+                self._retire_loaded_pipeline()
+        logger.info("Transformers runtime pipeline detached")
 
 
 __all__ = ["TransformersRuntime"]

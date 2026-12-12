@@ -290,3 +290,28 @@ response loss must preserve the milestone. These are bounded process-death
 and lost-acknowledgement cases, not arbitrary network partition, database
 crash/power loss or uncertain device retirement proof. No production
 activation, release or purge is introduced.
+
+KROOT-01D.2B.5C.7 — Local native retirement prerequisite.
+ModelManager.resolve_runtime owns endpoint-selected runtime caching;
+_execute_admitted_native resolves the concrete native target, reserves
+policy/budget, and runs generate_text_with_model under the owned worker
+deadline. TransformersRuntime.warm owns model/tokenizer load and
+placement under loader then generation lock. The existing component
+borrow binds the exact path and object identities. Previously shutdown
+only logged and did not retire the pipeline. Shutdown now drains loader
+and generation locks in the existing order, verifies actual device
+cessation, and detaches the local pipeline only on success. The exact
+component retirement operation additionally rejects a changed path/model/
+tokenizer. It shares the existing process-wide retirement hold and device
+fence; failed synchronization preserves the pipeline and blocks subsequent
+native work. Runtime construction and later authorized warming remain
+unchanged. The existing focused workflow now runs nine native retirement
+regressions covering stale identity, device order, failure and concurrent
+load/borrow exclusion. These are local ownership contracts, not proof
+of GPU memory release, cross-process reference retirement or artifact
+deletion eligibility. ModelManager cache replacement does not yet
+explicitly retire old instances. generation_components can expose raw
+objects outside its lock; embedding manager and core helper runtime
+independently load SentenceTransformer artifacts. Trace and govern
+these consumers before a durable reference-release contract. No new
+reference authority, removal activation or purge in this slice.

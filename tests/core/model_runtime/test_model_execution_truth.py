@@ -1010,3 +1010,132 @@ def test_compatibility_diagnostic_never_stores_raw_error(monkeypatch, caplog):
     )
     assert manager.health_monitor.get_provider_health("local").health_status is HealthStatus.UNKNOWN
     assert "private upstream exception body" not in caplog.text
+
+@pytest.mark.parametrize("mismatch", ["path", "model", "tokenizer"])
+def test_native_component_retirement_rejects_replaced_identity(monkeypatch, tmp_path, mismatch):
+    from ai_karen_engine.core.model_runtime.providers import transformers_runtime as module
+
+    monkeypatch.setattr(module, "_lazy_import_transformers", lambda: True)
+    monkeypatch.setattr(module.TransformersRuntime, "_native_retirement_hold", threading.Event())
+    runtime = module.TransformersRuntime(model_path=str(tmp_path / "selected"))
+    active = SimpleNamespace(model=object(), tokenizer=object(), device=SimpleNamespace(type="cpu"))
+    runtime._pipeline = active
+    target = str(tmp_path / "other") if mismatch == "path" else runtime.model_path
+    expected = (
+        object() if mismatch == "model" else active.model,
+        object() if mismatch == "tokenizer" else active.tokenizer,
+    )
+    monkeypatch.setattr(runtime, "_synchronize_native_device", lambda _: pytest.fail("foreign retirement fenced device"))
+    assert runtime.retire_generation_components(target, expected=expected) is False
+    assert runtime._pipeline is active
+
+
+@pytest.mark.parametrize("entrypoint", ["shutdown", "exact_components"])
+def test_native_shutdown_fences_device_before_detaching_pipeline(monkeypatch, tmp_path, entrypoint):
+    from ai_karen_engine.core.model_runtime.providers import transformers_runtime as module
+
+    monkeypatch.setattr(module, "_lazy_import_transformers", lambda: True)
+    monkeypatch.setattr(module.TransformersRuntime, "_native_retirement_hold", threading.Event())
+    runtime = module.TransformersRuntime(model_path=str(tmp_path / "selected"))
+    active = SimpleNamespace(model=object(), tokenizer=object(), device=SimpleNamespace(type="cuda", index=2))
+    runtime._pipeline = active
+    observed = []
+
+    def synchronize(device):
+        assert runtime._generation_lock._is_owned()
+        assert runtime._lock.locked()
+        assert runtime._pipeline is active
+        observed.append(device)
+
+    monkeypatch.setattr(runtime, "_synchronize_native_device", synchronize)
+    if entrypoint == "shutdown":
+        runtime.shutdown()
+    else:
+        assert runtime.retire_generation_components(
+            runtime.model_path, expected=(active.model, active.tokenizer),
+        ) is True
+    assert runtime._pipeline is None
+    assert observed == [active.device]
+    runtime.shutdown()
+    assert observed == [active.device]
+    # The runtime retains its selected path for a later authorized load.
+    assert runtime.model_path == str(tmp_path / "selected")
+
+
+@pytest.mark.parametrize("failure", ["driver", "unknown_device"])
+def test_native_shutdown_retains_pipeline_on_uncertain_retirement(monkeypatch, failure):
+    from ai_karen_engine.core.model_runtime.providers import transformers_runtime as module
+    from ai_karen_engine.core.model_runtime.provider_contracts import NativeRetirementUnverified
+
+    monkeypatch.setattr(module, "_lazy_import_transformers", lambda: True)
+    monkeypatch.setattr(module.TransformersRuntime, "_native_retirement_hold", threading.Event())
+    runtime = module.TransformersRuntime(model_path="selected")
+    active = SimpleNamespace(model=object(), tokenizer=object(), device=None)
+    runtime._pipeline = active
+    if failure == "driver":
+        def fail(_device):
+            raise RuntimeError("driver retirement failure")
+        monkeypatch.setattr(runtime, "_synchronize_native_device", fail)
+    with pytest.raises(NativeRetirementUnverified):
+        runtime.shutdown()
+    assert runtime._pipeline is active
+    assert module.TransformersRuntime._native_retirement_hold.is_set()
+    other = module.TransformersRuntime(model_path="other")
+    with pytest.raises(ProviderNotAvailable, match="native_device_retirement_hold"):
+        other.warm("other", exact_only=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["load", "borrow"])
+async def test_native_shutdown_waits_for_existing_runtime_owner(monkeypatch, owner):
+    from ai_karen_engine.core.model_runtime.providers import transformers_runtime as module
+
+    monkeypatch.setattr(module, "_lazy_import_transformers", lambda: True)
+    monkeypatch.setattr(module.TransformersRuntime, "_native_retirement_hold", threading.Event())
+    runtime = module.TransformersRuntime(model_path="selected")
+    active = SimpleNamespace(model=object(), tokenizer=object(), device=SimpleNamespace(type="cpu"))
+    runtime._pipeline = active
+    entered = threading.Event()
+    retiring = threading.Event()
+    release = threading.Event()
+    observed = threading.Event()
+
+    def hold():
+        # Simulate actual loader lock ownership or use the real borrow API.
+        context = (
+            runtime._lock if owner == "load" else
+            runtime.borrow_generation_components(
+                "selected", expected=(active.model, active.tokenizer),
+            )
+        )
+        with context:
+            entered.set()
+            assert release.wait(5)
+            assert runtime._pipeline is active
+
+    def synchronize(_device):
+        assert release.is_set()
+        observed.set()
+
+    def retire():
+        retiring.set()
+        runtime.shutdown()
+
+    monkeypatch.setattr(runtime, "_synchronize_native_device", synchronize)
+    holding = asyncio.create_task(asyncio.to_thread(hold))
+    retirement = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        retirement = asyncio.create_task(asyncio.to_thread(retire))
+        assert await asyncio.to_thread(retiring.wait, 5)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(retirement), timeout=0.15)
+        assert not observed.is_set()
+        assert runtime._pipeline is active
+    finally:
+        release.set()
+        await asyncio.wait_for(holding, timeout=5)
+        if retirement is not None:
+            await asyncio.wait_for(retirement, timeout=5)
+    assert observed.is_set()
+    assert runtime._pipeline is None
