@@ -17,6 +17,16 @@ def main():
             or report["upstream_ref"] != plan["upstream_ref"]
             or report["binary_built"] is not False):
         raise ValueError("candidate identity mismatch")
+    transitions = report["transitions"]
+    if len(transitions) != len(plan["steps"]):
+        raise ValueError("candidate transition count mismatch")
+    final = {item["path"]: item["blob"] for item in plan["reused"]}
+    for actual, expected_step in zip(transitions, plan["steps"]):
+        if actual["commit"] != expected_step["commit"] or actual["files"] != expected_step["files"]:
+            raise ValueError("candidate transition identity mismatch")
+        final.update({item["path"]: item["after"] for item in expected_step["files"]})
+    if report["final_blobs"] != final:
+        raise ValueError("candidate final blob inventory mismatch")
     expected = {
         f"util-linux_{plan['candidate_version']}.dsc",
         f"util-linux_{plan['candidate_version']}.debian.tar.xz",
