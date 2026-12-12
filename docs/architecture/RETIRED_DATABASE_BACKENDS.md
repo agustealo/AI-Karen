@@ -100,3 +100,30 @@ git grep -n -E 'DuckDBClient|storage[./]adapters[./]duckdb|KARI_DUCKDB_PASSWORD|
 Do not treat this source cleanup as a live Render backend repair. Render still
 requires securely configured PostgreSQL, Redis and cryptographic secrets, a
 reviewed exact-head backend deployment, and real `/ready` proof.
+
+
+## KROOT-01C.2 — Legacy database image-context isolation
+
+At revision `69bfdcb048e244123ec0e11f854d2a69be5e2c30`, Git tracks an obsolete multi-database Compose
+tree under `docker/database/`, including four environment files and nine
+backup archives. Their contents and data sensitivity have not been established;
+do not print, extract, restore, delete, or distribute those archives as part
+of routine repository cleanup.
+
+The root API Dockerfile copies its build context into the app image. Explicit
+root .dockerignore entries exclude the complete legacy database tree, Milvus
+migration subtree, and standalone Milvus/etcd configuration. Keep the active
+Redis, SearXNG, Grafana, Supabase migration and deployment owners unchanged.
+The existing Production First-Boot Smoke workflow runs an offline filesystem
+check inside the built API image, before boot; its .dockerignore path filters
+ensure that future edits trigger the proof. It also retains the real boot
+checks. This change is containment, not data deletion, history rewriting,
+credential rotation, or evidence that previously published images are clean.
+
+Operators must inventory prior image digests and access, classify the tracked
+archives and environment files with the data owner, review any exposed
+credentials and rotate them as appropriate, and establish verified retention
+and recovery before removing historical material. The old Compose tree is not
+a supported deployment path; use the canonical PostgreSQL/Supabase and Redis
+deployment procedure. Source-level reference audit and exact-head image proof
+are required before claiming acceptance.

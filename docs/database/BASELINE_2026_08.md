@@ -71,5 +71,5 @@ backup and recovery qualification before migration.
 
 No migration contents, production schema, grants, recovery data, or deployed
 service are modified by this change. Qualification is pending exact-head CI
-and review. Remove corresponding root-debt exceptions after the independent
-root governance PR lands; do not weaken the reference or database gates.
+and review. The six corresponding root-debt exceptions are removed now that
+the independent root governance PR has landed; both guards remain mandatory.

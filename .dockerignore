@@ -58,3 +58,9 @@ archives/
 # Ignore OS files
 .DS_Store
 Thumbs.db
+
+# Retired database infrastructure and historical data (never ship in API images)
+docker/database
+docker/migrations/milvus
+docker/milvus.yaml
+docker/etcd.conf.yml
