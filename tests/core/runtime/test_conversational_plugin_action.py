@@ -6,6 +6,7 @@ The runtime contains no Time Query or Telegram special cases.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from copy import deepcopy
 from types import SimpleNamespace
@@ -437,3 +438,122 @@ async def test_missing_session_denies_plugin_action_even_with_scoped_inspection_
     assert result.error == "plugin_action_context_incomplete"
     assert "No action was run" in result.text
     service.execute_plugin.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry", ["before_dispatch", "late_receipt"])
+async def test_declared_read_action_keeps_parent_deadline(expiry):
+    service = _service()
+    request = _request()
+    clock = [100.0]
+
+    def permissions(_principal):
+        if expiry == "before_dispatch":
+            clock[0] += 31
+        return {Permission.READ}
+
+    async def execute(**_kwargs):
+        clock[0] += 31
+        return _receipt(request)
+
+    service.execute_plugin.side_effect = execute
+    # Control the existing meter's monotonic clock without replacing asyncio's
+    # event-loop clock or faking a fresh budget.
+    with (
+        patch(
+            "ai_karen_engine.core.runtime.contracts.time",
+            SimpleNamespace(monotonic=lambda: clock[0]),
+        ),
+        patch(
+            "ai_karen_engine.core.runtime.direct_capability_executor.get_plugin_service",
+            return_value=service,
+        ),
+        patch(
+            "ai_karen_engine.auth.rbac_middleware.get_rbac_manager",
+            return_value=SimpleNamespace(get_user_permissions=permissions),
+        ),
+    ):
+        plan = _plan()
+        meter = _meter(plan)
+        response = await DirectCapabilityExecutor().execute(
+            request=request, decision=SimpleNamespace(intent="plugin.inspect"),
+            plan=plan, meter=meter,
+        )
+        assert await meter.remaining_admitted_duration_ms() == 0
+
+    assert response.handled and response.degraded and not response.success
+    assert meter.tool_calls == 2  # catalog inspection plus reserved read action
+    if expiry == "before_dispatch":
+        assert response.error == "plugin_action_budget_exhausted"
+        service.execute_plugin.assert_not_awaited()
+        assert "No action was run" in response.text
+    else:
+        assert response.error == "plugin_action_deadline_exhausted"
+        service.execute_plugin.assert_awaited_once()
+        assert "cannot confirm its outcome" in response.text
+        assert "4:21 PM" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_declared_read_action_timeout_cancels_await_and_does_not_retry():
+    service = _service()
+    request = _request()
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def execute(**_kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    service.execute_plugin.side_effect = execute
+    with (
+        patch(
+            "ai_karen_engine.core.runtime.direct_capability_executor.get_plugin_service",
+            return_value=service,
+        ),
+        patch(
+            "ai_karen_engine.auth.rbac_middleware.get_rbac_manager",
+            return_value=SimpleNamespace(get_user_permissions=lambda _: {Permission.READ}),
+        ),
+    ):
+        plan = _plan()
+        # Use the actual deadline/wait_for path, not a mocked TimeoutError.
+        plan.budget.max_duration_ms = 1000
+        meter = _meter(plan)
+        response = await DirectCapabilityExecutor().execute(
+            request=request, decision=SimpleNamespace(intent="plugin.inspect"),
+            plan=plan, meter=meter,
+        )
+    assert entered.is_set() and cancelled.is_set()
+    assert response.handled and response.degraded and not response.success
+    assert response.error == "plugin_action_deadline_exhausted"
+    assert "cannot confirm its outcome" in response.text
+    service.execute_plugin.assert_awaited_once()
+    assert meter.tool_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_declared_read_action_propagates_parent_cancellation():
+    service = _service()
+    request = _request()
+    service.execute_plugin.side_effect = asyncio.CancelledError()
+    with (
+        patch(
+            "ai_karen_engine.core.runtime.direct_capability_executor.get_plugin_service",
+            return_value=service,
+        ),
+        patch(
+            "ai_karen_engine.auth.rbac_middleware.get_rbac_manager",
+            return_value=SimpleNamespace(get_user_permissions=lambda _: {Permission.READ}),
+        ),
+    ):
+        plan = _plan()
+        with pytest.raises(asyncio.CancelledError):
+            await DirectCapabilityExecutor().execute(
+                request=request, decision=SimpleNamespace(intent="plugin.inspect"),
+                plan=plan, meter=_meter(plan),
+            )
+    service.execute_plugin.assert_awaited_once()
