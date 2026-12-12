@@ -49,8 +49,8 @@ class Transaction:
             return SimpleNamespace(mappings=lambda: SimpleNamespace(
                 one_or_none=lambda: {
                     "status": self.status,
-                    "lease_token": params.get("token"),
-                    "lease_expires_at": "future",
+                    "lease_token": params.get("token") if self.status in {"running", "cancelling"} else None,
+                    "lease_expires_at": "future" if self.status in {"running", "cancelling"} else None,
                     "cancel_requested_at": None,
                     "terminal_at": "terminal" if self.status in {
                         "completed", "cancelled", "failed", "orphaned"
@@ -74,6 +74,15 @@ class Transaction:
                     ),
                 },
             ))
+        if "AS starts" in sql and "AS ends" in sql:
+            events = [
+                entry["event_payload"] for entry in self.stored
+                if entry["event_payload"].get("messageId") == params["message_id"]
+            ]
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(one=lambda: {
+                "starts": sum(e["type"] == "TEXT_MESSAGE_START" and e.get("role") == "assistant" for e in events),
+                "ends": sum(e["type"] == "TEXT_MESSAGE_END" for e in events),
+            }))
         if "COALESCE(MAX(event_seq)" in sql:
             terminals = [
                 entry for entry in self.stored
@@ -306,6 +315,111 @@ async def test_atomic_completed_status_accepts_only_verifiable_final_envelope(mo
             owned, event={"type": "TEXT_MESSAGE_CONTENT",
                           "messageId": "a", "delta": "late token"},
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+async def test_failed_terminal_can_close_only_observed_assistant_message(monkeypatch, status):
+    tx = Transaction()
+    scoped(monkeypatch, tx)
+    owned = lease()
+    repo = repository.SqlChatRunRepository()
+    message_id = "assistant-" + RUN_ID
+    end = {"type": "TEXT_MESSAGE_END", "messageId": message_id}
+    tx.status = status
+    with pytest.raises(ValueError, match="not_active"):
+        await repo.append_projected_event(owned, event=end)
+    tx.status = "running"
+    await repo.append_projected_event(
+        owned, event={"type": "TEXT_MESSAGE_START", "messageId": message_id, "role": "assistant"},
+    )
+    await repo.append_projected_event(
+        owned, event={"type": "TEXT_MESSAGE_CONTENT", "messageId": message_id, "delta": "partial"},
+    )
+    tx.status = status
+    for event in (
+        {**end, "messageId": "foreign"},
+        {**end, "delta": "late"},
+        {"type": "TEXT_MESSAGE_CONTENT", "messageId": message_id, "delta": "late"},
+        {"type": "RUN_FINISHED", "threadId": THREAD, "runId": RUN_ID},
+    ):
+        with pytest.raises(ValueError, match="not_active"):
+            await repo.append_projected_event(owned, event=event)
+    assert await repo.append_projected_event(owned, event=end) == 3
+    with pytest.raises(ValueError, match="not_active"):
+        await repo.append_projected_event(owned, event=end)
+    assert await repo.append_projected_event(
+        owned, event={"type": "RUN_ERROR", "message": "failed", "code": "CHAT_GENERATION_FAILED"},
+    ) == 4
+    assert [e["event_payload"]["type"] for e in tx.stored] == [
+        "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "RUN_ERROR",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_partial_runtime_failure_retains_original_journal_error_code(monkeypatch):
+    from ai_karen_engine.core.runtime.chat_run_lifecycle import ChatRunCoordinator
+
+    tx = Transaction()
+    scoped(monkeypatch, tx)
+    owned = lease()
+
+    class Ledger(repository.SqlChatRunRepository):
+        async def cancel_requested(self, lease):
+            return False
+
+        async def finish(self, lease, *, status, error_code):
+            assert status == "failed" and error_code == "CHAT_RUNTIME_ERROR"
+            tx.status = status
+            return True
+
+    coordinator = ChatRunCoordinator(Ledger())
+
+    class Runtime:
+        async def execute_stream(self, request):
+            yield ChatStreamChunk(
+                type=ChatStreamEventType.CONTENT, content="partial",
+                correlation_id=owned.correlation_id,
+            )
+            yield ChatStreamChunk(
+                type=ChatStreamEventType.ERROR, content="Generation failed.",
+                correlation_id=owned.correlation_id,
+                metadata={"error_code": "CHAT_GENERATION_FAILED"},
+            )
+
+    monkeypatch.setattr(
+        ingress, "get_runtime_settings",
+        lambda: SimpleNamespace(features=SimpleNamespace(
+            enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=True,
+            enable_ag_ui_event_journal=True,
+        )),
+    )
+    monkeypatch.setattr(ingress, "get_chat_run_coordinator", lambda: coordinator)
+    monkeypatch.setattr(ingress, "get_chat_runtime", lambda: Runtime())
+    request = ingress._stream_execution_request(
+        request=ingress.ChatStreamRequest(
+            message="hi", session_id=THREAD, conversation_id=THREAD,
+        ),
+        user={"user_id": OWNER, "tenant_id": TENANT},
+        session_id=THREAD, correlation_id=owned.correlation_id,
+        response_id=owned.request_id,
+    )
+    stream = "".join([
+        part async for part in ingress._ag_ui_sse(
+            request, thread_id=THREAD, run_id=RUN_ID, run_lease=owned,
+        )
+    ])
+    assert tx.status == "failed"
+    assert [e["event_payload"]["type"] for e in tx.stored] == [
+        "RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END", "RUN_ERROR",
+    ]
+    assert tx.stored[-1]["event_payload"]["code"] == "CHAT_GENERATION_FAILED"
+    assert "CHAT_EVENT_JOURNAL_UNAVAILABLE" not in stream
+    assert "RUN_FINISHED" not in stream
+    assert [line for line in stream.splitlines() if line.startswith("id: ")] == [
+        f"id: {i}" for i in range(1, 6)
+    ]
 
 
 @pytest.mark.asyncio
