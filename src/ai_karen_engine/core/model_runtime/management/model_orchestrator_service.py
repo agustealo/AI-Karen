@@ -210,18 +210,20 @@ class ModelOrchestratorService:
                 E_SCHEMA, "Mixed or ambiguous provider and installation registry; recovery required",
             )
 
-        if isinstance(raw, dict):
-            return raw
         converted: Dict[str, Dict[str, Any]] = {}
-        for entry in raw:
-            model_id = entry.get("model_id") or entry.get("name")
+        entries = raw.items() if isinstance(raw, dict) else (
+            (entry.get("model_id") or entry.get("name"), entry) for entry in raw
+        )
+        for model_id, entry in entries:
+            declared_id = entry.get("model_id")
             if (
                 not isinstance(model_id, str) or not model_id.strip()
                 or model_id in converted
+                or (declared_id is not None and declared_id != model_id)
                 or not isinstance(entry.get("install_path"), str) or not entry["install_path"].strip()
             ):
                 raise ModelOrchestratorError(
-                    E_SCHEMA, "Ambiguous legacy installation record; recovery required",
+                    E_SCHEMA, "Ambiguous installation record; recovery required",
                 )
             converted[model_id] = dict(entry)
         return converted

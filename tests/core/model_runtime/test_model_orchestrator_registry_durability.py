@@ -272,6 +272,9 @@ def test_provider_snapshot_is_not_installation_inventory(tmp_path: Path, shape: 
     [{**_provider_record(), "files": [{"path": "model.bin"}]}],
     ["invalid"],
     [dict(name="unknown")],
+    {"unknown": {}},
+    {"wrong-id": _entry("v1")},
+    {"test-owner/test-model": {**_entry("v1"), "install_path": ""}},
     [_entry("v1"), _entry("v2")],
     42,
 ])

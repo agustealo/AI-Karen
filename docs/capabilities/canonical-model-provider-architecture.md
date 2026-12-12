@@ -73,3 +73,10 @@ existing Model Download Durable Worker Gate executes the added regression
 cases, including both compatibility writers and restart preservation. No
 live production data or inference policy is modified. Exact-head CI and
 independent review are required.
+
+Follow-up: changed-file lint exposed the pre-existing missing E_DISK import in
+model-library root updates. Restore the typed disk failure and test that denied
+probe writes do not change the library or registry path. Apply installation
+identity and nonempty install-path validation consistently to mapping and list
+formats; conflicting identity or unidentified mapping records require recovery.
+This validates metadata shape, not physical artifact presence or admission.

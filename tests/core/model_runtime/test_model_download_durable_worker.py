@@ -12,6 +12,7 @@ import pytest
 from ai_karen_engine.config.model_download import ModelDownloadWorkerSettings
 from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import (
     DownloadResult,
+    E_DISK,
     ModelInfo,
     ModelOrchestratorError,
     ModelOrchestratorService,
@@ -1302,3 +1303,29 @@ async def test_direct_transport_cannot_skip_review_or_source_license(
             request, {"user_id": "admin-test", "tenant_id": "tenant-test"},
         )
     assert repository.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_model_library_root_write_failure_is_typed_and_preserves_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _service(tmp_path, FakeModelDownloadRepository())
+    original_root = service.models_root
+    original_registry = service._orchestrator.registry_path
+    target = tmp_path / "unwritable-model-library"
+    target.mkdir()
+    original_write = Path.write_text
+
+    def fail_probe(path: Path, *args: Any, **kwargs: Any) -> int:
+        if path == target / ".karen-write-test":
+            raise PermissionError("fixture denies write")
+        return original_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_probe)
+    with pytest.raises(ModelOrchestratorError) as error:
+        await service.update_models_root(str(target))
+    assert error.value.code == E_DISK
+    assert service.models_root == original_root
+    assert service._orchestrator.models_root == original_root
+    assert service._orchestrator.registry_path == original_registry
+    assert not (target / ".karen-write-test").exists()

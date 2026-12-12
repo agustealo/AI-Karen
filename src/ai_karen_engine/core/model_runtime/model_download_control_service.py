@@ -30,6 +30,7 @@ from ai_karen_engine.core.runtime.platform_resource_service import (
 )
 from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import (
     DownloadRequest,
+    E_DISK,
     E_INVALID,
     E_COMPAT,
     E_NET,
