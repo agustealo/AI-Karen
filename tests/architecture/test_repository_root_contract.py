@@ -22,9 +22,7 @@ ROOT_DIRECTORIES = frozenset({
 # Existing migration debt, NOT authorization for new files or runtime owners.
 # Remove each exception in the same change that retires or relocates it.
 DEBT_FILES = frozenset({
-    "create_chat_runtime.sql", "create_core_tables.sql",
-    "create_memory_items.sql", "create_memory_tables.sql", "create_privacy.sql",
-    "create_rls_policies.sql", "create_first_admin.py", "model_registry.json",
+    "create_first_admin.py", "model_registry.json",
 })
 DEBT_DIRECTORIES = frozenset({"docker", "server", "tools"})
 
@@ -50,7 +48,7 @@ def _unexpected_roots(paths: list[str]) -> set[str]:
 
 def test_root_contract_rejects_unowned_entries_and_wrong_entry_types() -> None:
     assert _unexpected_roots([
-        "README.md", "docs/guide.md", "create_privacy.sql", "server/app.py",
+        "README.md", "docs/guide.md", "create_first_admin.py", "server/app.py",
     ]) == set()
     assert _unexpected_roots([
         "scratch.sql", "report.md", "new_package/module.py",
