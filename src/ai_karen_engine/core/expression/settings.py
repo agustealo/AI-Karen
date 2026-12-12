@@ -14,31 +14,30 @@ DEFAULT_EXECUTION_TIMEOUT_MS = 120000
 def validate_execution_timeout_ms(
     value: Any, *, fallback: int = DEFAULT_EXECUTION_TIMEOUT_MS
 ) -> int:
-    """Validate an execution timeout budget in milliseconds within safe bounds."""
-    if isinstance(value, bool):
-        logger.warning(
-            "Invalid boolean expression.policies.default_timeout_ms; using %dms",
-            fallback,
-        )
-        return fallback
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        logger.warning(
-            "Unparseable expression.policies.default_timeout_ms=%r; using %dms",
-            value,
-            fallback,
-        )
-        return fallback
+    """Accept bounded integer milliseconds without coercing arbitrary values."""
+    safe_fallback = (
+        fallback
+        if type(fallback) is int
+        and MIN_EXECUTION_TIMEOUT_MS <= fallback <= MAX_EXECUTION_TIMEOUT_MS
+        else DEFAULT_EXECUTION_TIMEOUT_MS
+    )
+    if type(value) is int:
+        parsed = value
+    elif type(value) is str:
+        digits = value.strip()
+        # Bound the conversion before parsing; reject signs, fractions,
+        # Unicode digits and non-decimal representations.
+        if not (1 <= len(digits) <= 6 and digits.isascii() and digits.isdecimal()):
+            logger.warning("Invalid execution timeout; using %dms", safe_fallback)
+            return safe_fallback
+        parsed = int(digits)
+    else:
+        logger.warning("Invalid execution timeout; using %dms", safe_fallback)
+        return safe_fallback
     if not MIN_EXECUTION_TIMEOUT_MS <= parsed <= MAX_EXECUTION_TIMEOUT_MS:
-        logger.warning(
-            "Out-of-bounds expression.policies.default_timeout_ms=%d (allowed %d..%d); using %dms",
-            parsed,
-            MIN_EXECUTION_TIMEOUT_MS,
-            MAX_EXECUTION_TIMEOUT_MS,
-            fallback,
-        )
-        return fallback
+        # Never log arbitrary configuration contents or unbounded integers.
+        logger.warning("Execution timeout outside allowed bounds; using %dms", safe_fallback)
+        return safe_fallback
     return parsed
 
 

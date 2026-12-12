@@ -228,7 +228,7 @@ jobs:
            pytest -q tests/core/runtime/test_chat_generation_budget.py tests/core/runtime/test_ksi_surface_planning.py
 
       - name: Prove atomic runtime budget reservations and monotonic expiry
-        run: pytest -q tests/core/runtime/test_execution_budget_meter_integrity.py
+        run: pytest -q tests/core/runtime/test_execution_budget_meter_integrity.py tests/core/runtime/test_kperf_kinfra_budget_and_failures.py
 
       - name: Burn empty and prematurely terminated chat SSE failures
         run: |

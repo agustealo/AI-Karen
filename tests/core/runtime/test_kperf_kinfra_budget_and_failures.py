@@ -148,3 +148,37 @@ async def test_kinfra01_memory_subsystem_probe_uses_canonical_gateway() -> None:
         unhealthy = await MemorySubsystemProbe().check()
         assert unhealthy.status == DependencyStatus.UNHEALTHY
         assert unhealthy.reason == "memory_runtime_unavailable"
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (5000, 5000), (300000, 300000), ("90000", 90000),
+        (" 90000 ", 90000), (90000.5, 120000), (90000.0, 120000),
+        (float("inf"), 120000), (float("-inf"), 120000), (float("nan"), 120000),
+        (True, 120000), (False, 120000), (None, 120000),
+        ("+90000", 120000), ("90_000", 120000), ("90000.0", 120000),
+        ("９００００", 120000), ("9" * 5000, 120000), (10**5000, 120000),
+        ([], 120000), ({}, 120000),
+    ],
+    ids=[f"case-{i}" for i in range(20)],
+)
+def test_kperf01a_timeout_rejects_noninteger_and_unbounded_inputs(value, expected):
+    assert validate_execution_timeout_ms(value) == expected
+
+
+@pytest.mark.parametrize("fallback", [True, 0, 300001, 90000.5, "90000", None])
+def test_kperf01a_timeout_fallback_cannot_escape_bounds(fallback):
+    assert validate_execution_timeout_ms(None, fallback=fallback) == DEFAULT_EXECUTION_TIMEOUT_MS
+
+
+def test_kperf01a_timeout_preserves_valid_fallback_and_redacts_invalid_value(caplog):
+    assert validate_execution_timeout_ms("private-config-secret", fallback=90000) == 90000
+    assert "private-config-secret" not in caplog.text
+
+
+def test_kperf01a_timeout_never_invokes_arbitrary_integer_conversion():
+    class Unexpected:
+        def __int__(self):
+            raise AssertionError("conversion must not be invoked")
+
+    assert validate_execution_timeout_ms(Unexpected()) == DEFAULT_EXECUTION_TIMEOUT_MS
