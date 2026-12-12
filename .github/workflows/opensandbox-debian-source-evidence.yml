@@ -12,8 +12,6 @@ jobs:
   acquire:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
-    env:
-      SOURCE_VERSION: "2.41.5-0+deb13u1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          SOURCE_VERSION="$(python -c 'import json; from pathlib import Path; print(json.loads(Path("scripts/ci/opensandbox-source-evidence/backport_plan.json").read_text())["source_version"])')"
           out="$RUNNER_TEMP/kws-debian-source"
           mkdir -p "$out"
           runtime="$(cat scripts/ci/opensandbox_debian_base.txt)"
@@ -66,7 +65,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: Test pinned Git replay
-        run: python scripts/ci/opensandbox-source-evidence/test_replay_backport.py -v
+        run: |
+          bash -n scripts/ci/opensandbox-source-evidence/builder_preflight.sh
+          python scripts/ci/opensandbox-source-evidence/test_replay_backport.py -v
       - name: Read reviewed upstream identity
         id: plan
         run: |
