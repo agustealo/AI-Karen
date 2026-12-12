@@ -1855,13 +1855,18 @@ async def get_ag_ui_chat_submission_status(
     thread_id: str,
     submission_id: str,
     user: Dict[str, Any] = Depends(bypass_user_context_func),
+    view: Optional[Literal["admission"]] = None,
 ):
     """Observe the exact original submission without starting another execution."""
-    return await _read_ag_ui_status(thread_id, submission_id, user, by_submission=True)
+    return await _read_ag_ui_status(
+        thread_id, submission_id, user, by_submission=True,
+        observe_absence=view == "admission",
+    )
 
 
 async def _read_ag_ui_status(
     thread_id: str, identity: str, user: Dict[str, Any], *, by_submission: bool,
+    observe_absence: bool = False,
 ):
     features = get_runtime_settings().features
     if (
@@ -1871,6 +1876,12 @@ async def _read_ag_ui_status(
         raise HTTPException(status_code=404, detail="Run status unavailable")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", identity):
         raise HTTPException(status_code=422, detail="Invalid run identity")
+    if observe_absence:
+        try:
+            if not by_submission or draft_revision_from_submission_id(identity) is None:
+                raise ValueError("invalid draft identity")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid run identity") from exc
     try:
         thread = str(uuid.UUID(thread_id))
     except (ValueError, TypeError) as exc:
@@ -1898,6 +1909,13 @@ async def _read_ag_ui_status(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="Invalid run identity") from exc
     if result is None:
+        if observe_absence:
+            # Only an authorized exact ledger read may attest absence.
+            # This is not a lease, retry grant or guarantee against a race.
+            return JSONResponse(
+                content={"submissionId": identity, "status": "not_admitted"},
+                headers={"Cache-Control": "private, no-store"},
+            )
         raise HTTPException(status_code=404, detail="Chat run unavailable")
     if (
         not isinstance(result, dict)
