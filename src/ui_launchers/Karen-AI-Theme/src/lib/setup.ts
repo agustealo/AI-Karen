@@ -34,53 +34,82 @@ export interface FirstAdminResponse {
 class SetupService {
   private readonly timeoutMs = 10000;
 
-  private async request(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  private async request<T>(
+    input: RequestInfo | URL,
+    read: (response: Response) => Promise<T>,
+    init?: RequestInit,
+  ): Promise<T> {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
-      return await fetch(input, {
+      const response = await fetch(input, {
         ...init,
         credentials: "include",
         cache: "no-store",
         signal: controller.signal,
       });
+      // Fetch resolves at headers, not at the end of the response body.
+      // Keep the same deadline active while consuming the body.
+      const result = await read(response);
+      if (controller.signal.aborted) {
+        throw new Error("Setup request timed out.");
+      }
+      return result;
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new Error("Setup request timed out.");
+      }
+      throw error;
     } finally {
       window.clearTimeout(timeout);
     }
   }
 
   async getFirstRunStatus(): Promise<FirstRunStatus> {
-    const response = await this.request("/api/auth/first-run");
-    if (!response.ok) {
-      throw new Error(`Setup status unavailable (${response.status})`);
-    }
-    return response.json();
+    return this.request("/api/auth/first-run", async (response) => {
+      if (!response.ok) {
+        throw new Error(`Setup status unavailable (${response.status})`);
+      }
+      const payload: unknown = await response.json();
+      if (
+        !payload ||
+        typeof payload !== "object" ||
+        Array.isArray(payload) ||
+        !("first_run_required" in payload) ||
+        typeof payload.first_run_required !== "boolean" ||
+        !("message" in payload) ||
+        typeof payload.message !== "string"
+      ) {
+        throw new Error("Invalid setup status response.");
+      }
+      return {
+        first_run_required: payload.first_run_required,
+        message: payload.message,
+      };
+    });
   }
 
   async getSystemReadiness(): Promise<SystemReadiness> {
     try {
-      const [healthResponse, authResponse] = await Promise.all([
-        this.request("/api/health"),
-        this.request("/api/auth/health"),
+      const [backendReady, authReady] = await Promise.all([
+        this.request("/api/health", async (response) => {
+          if (!response.ok) return false;
+          try {
+            const health: unknown = await response.json();
+            return (
+              typeof health === "object" &&
+              health !== null &&
+              !Array.isArray(health) &&
+              (health as Record<string, unknown>).status === "ok" &&
+              (health as Record<string, unknown>).backend_ready === true
+            );
+          } catch {
+            return false;
+          }
+        }),
+        this.request("/api/auth/health", async (response) => response.ok),
       ]);
-
-      let backendReady = false;
-      if (healthResponse.ok) {
-        try {
-          const health: unknown = await healthResponse.json();
-          backendReady =
-            typeof health === "object" &&
-            health !== null &&
-            !Array.isArray(health) &&
-            (health as Record<string, unknown>).status === "ok" &&
-            (health as Record<string, unknown>).backend_ready === true;
-        } catch {
-          backendReady = false;
-        }
-      }
-
-      const authReady = authResponse.ok;
 
       if (!backendReady || !authReady) {
         return {
@@ -107,18 +136,20 @@ class SetupService {
   }
 
   async createFirstAdmin(input: FirstAdminInput): Promise<FirstAdminResponse> {
-    const response = await this.request("/api/auth/first-run/setup", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(input),
-    });
-
-    if (!response.ok) {
-      throw new Error(await this.readErrorMessage(response));
-    }
-
-    const payload: FirstAdminResponse = await response.json();
-    this.adoptAuthenticatedSetup(payload);
+    const payload = await this.request<FirstAdminResponse>(
+      "/api/auth/first-run/setup",
+      async (response) => {
+        if (!response.ok) {
+          throw new Error(await this.readErrorMessage(response));
+        }
+        return response.json();
+      },
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      },
+    );
 
     const confirmedStatus = await this.getFirstRunStatus();
     if (confirmedStatus.first_run_required) {
@@ -127,6 +158,7 @@ class SetupService {
       );
     }
 
+    this.adoptAuthenticatedSetup(payload);
     return payload;
   }
 

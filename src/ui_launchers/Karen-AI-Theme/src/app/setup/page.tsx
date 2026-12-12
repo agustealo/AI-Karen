@@ -67,11 +67,12 @@ export default function SetupPage() {
   const servicesReady =
     readiness.api === "ready" &&
     readiness.auth === "ready" &&
-    readiness.database !== "unknown";
+    readiness.database === "ready";
 
   const runPreflight = async () => {
     setChecking(true);
     setError(null);
+    setReadiness(initialReadiness);
 
     try {
       const status = await setupService.getFirstRunStatus();

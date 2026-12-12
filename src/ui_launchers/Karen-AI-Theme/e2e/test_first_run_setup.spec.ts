@@ -17,13 +17,13 @@ test.describe('first-run setup', () => {
       });
     });
 
-    await page.route('**/health', async (route) => {
+    await page.route('**/api/health', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          status: 'healthy',
-          connections: { database: { status: 'healthy' } },
+          status: 'ok',
+          backend_ready: true,
         }),
       });
     });
@@ -103,13 +103,13 @@ test.describe('first-run setup', () => {
       });
     });
 
-    await page.route('**/health', async (route) => {
+    await page.route('**/api/health', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify({
-          status: 'healthy',
-          connections: { database: { status: 'healthy' } },
+          status: 'ok',
+          backend_ready: true,
         }),
       });
     });
@@ -145,6 +145,22 @@ test.describe('first-run setup', () => {
     await expect(page.getByRole('heading', { name: 'Create the installation owner' })).toBeVisible();
     await expect(page.getByText(/backend has not confirmed setup completion/i)).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Karen is ready' })).not.toBeVisible();
+  });
+
+  test('keeps setup blocked when the first-run response is not authoritative', async ({ page }) => {
+    await page.route('**/api/auth/first-run', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ message: 'Missing first-run decision' }),
+      });
+    });
+
+    await page.goto('/setup');
+    await expect(page.getByText('Invalid setup status response.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Continue' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Check again' })).toBeVisible();
+    await expect(page).toHaveURL(/\/setup/);
   });
 
   test('redirects configured installations away from setup', async ({ page }) => {
