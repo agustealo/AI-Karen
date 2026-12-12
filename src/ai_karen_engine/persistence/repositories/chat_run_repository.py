@@ -672,6 +672,31 @@ class SqlChatRunRepository:
                     status in {"failed", "cancelled", "orphaned"}
                     and row["terminal_at"] is not None
                 )
+            elif event_type == "TEXT_MESSAGE_END" and status in {"failed", "cancelled"}:
+                # A runtime failure is committed before its AG-UI terminal
+                # envelope is projected. Close only an already observed
+                # assistant message; this is not a transcript or success receipt.
+                allowed = (
+                    row["terminal_at"] is not None
+                    and row["lease_token"] is None
+                    and row["lease_expires_at"] is None
+                    and set(event) == {"type", "messageId"}
+                    and event["messageId"] == f"assistant-{lease.transport_run_id}"
+                )
+                if allowed:
+                    observed = await session.execute(text("""
+                        SELECT COUNT(*) FILTER (WHERE event_type = 'TEXT_MESSAGE_START'
+                                   AND event_payload::jsonb ->> 'role' = 'assistant') AS starts,
+                               COUNT(*) FILTER (WHERE event_type = 'TEXT_MESSAGE_END') AS ends
+                        FROM public.runtime_chat_run_events
+                        WHERE execution_id = CAST(:execution AS uuid)
+                          AND tenant_id = CAST(:tenant AS uuid)
+                          AND user_id = CAST(:owner AS uuid)
+                          AND conversation_id = CAST(:conversation AS uuid)
+                          AND event_payload::jsonb ->> 'messageId' = :message_id
+                    """), self._scope(lease, message_id=event["messageId"]))
+                    message = observed.mappings().one()
+                    allowed = int(message["starts"]) == 1 and int(message["ends"]) == 0
             elif status == "completed" and (
                 event_type == "TEXT_MESSAGE_END"
                 or (
