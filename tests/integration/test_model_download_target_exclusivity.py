@@ -1038,6 +1038,17 @@ async def test_removal_recovery_survives_process_death(
             _payload("mdl-crash-fence", str(source)), max_attempts=3,
         )
 
+async def _reserve_reference_fixture(repository: ModelDownloadRepository, **reference: Any):
+    # Repository conflict tests use a synthetic registry reader. Real registry
+    # and filesystem validation is exercised separately below.
+    async def current():
+        return reference["installation_receipt"]
+
+    return await repository.reserve_installation_reference(
+        **reference, read_current_receipt=current,
+    )
+
+
 def _reference_from_intent(intent: dict[str, Any]) -> dict[str, Any]:
     return {
         "reference_id": str(uuid.uuid4()),
@@ -1052,10 +1063,10 @@ async def test_retained_reference_replays_and_blocks_conflicting_mutations() -> 
     intent = _removal_intent()
     reference = _reference_from_intent(intent)
     repository = ModelDownloadRepository()
-    first = await repository.reserve_installation_reference(**reference)
+    first = await _reserve_reference_fixture(repository, **reference)
     restarted = ModelDownloadRepository()
-    assert await restarted.reserve_installation_reference(**reference) == first
-    second = await restarted.reserve_installation_reference(
+    assert await _reserve_reference_fixture(restarted, **reference) == first
+    second = await _reserve_reference_fixture(restarted, 
         **{**reference, "reference_id": str(uuid.uuid4()), "runtime_owner_id": str(uuid.uuid4())},
     )
     assert first["reference_id"] != second["reference_id"]
@@ -1080,7 +1091,7 @@ async def test_retained_reference_rejects_changed_identity(changed: str) -> None
     reference = _reference_from_intent(_removal_intent())
     reference["installation_receipt"]["numeric"] = 1
     repository = ModelDownloadRepository()
-    first = await repository.reserve_installation_reference(**reference)
+    first = await _reserve_reference_fixture(repository, **reference)
     altered = dict(reference)
     if changed == "owner":
         altered["runtime_owner_id"] = str(uuid.uuid4())
@@ -1093,8 +1104,8 @@ async def test_retained_reference_rejects_changed_identity(changed: str) -> None
             **reference["installation_receipt"], "install_path": altered["install_path"],
         }
     with pytest.raises(PermissionError, match="model_installation_reference_unavailable"):
-        await repository.reserve_installation_reference(**altered)
-    assert await repository.reserve_installation_reference(**reference) == first
+        await _reserve_reference_fixture(repository, **altered)
+    assert await _reserve_reference_fixture(repository, **reference) == first
 
 
 @pytest.mark.parametrize("existing", ["download", "removal"])
@@ -1106,7 +1117,7 @@ async def test_reference_admission_denied_by_existing_mutation(existing: str) ->
     else:
         await repository.prepare_removal_intent(**intent)
     with pytest.raises(PermissionError, match="model_installation_reference_unavailable"):
-        await repository.reserve_installation_reference(**_reference_from_intent(intent))
+        await _reserve_reference_fixture(repository, **_reference_from_intent(intent))
     assert DATABASE_URL is not None
     with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
         assert connection.execute("SELECT count(*) FROM public.model_installation_references").fetchone() == (0,)
@@ -1116,9 +1127,9 @@ async def test_reference_survives_cleanup_and_blocks_publication() -> None:
     intent = _removal_intent()
     reference = _reference_from_intent(intent)
     repository = ModelDownloadRepository()
-    first = await repository.reserve_installation_reference(**reference)
+    first = await _reserve_reference_fixture(repository, **reference)
     await repository.cleanup_finished_jobs(max_age_seconds=0)
-    assert await repository.reserve_installation_reference(**reference) == first
+    assert await _reserve_reference_fixture(repository, **reference) == first
     token = str(uuid.uuid4())
     assert DATABASE_URL is not None
     with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
@@ -1145,7 +1156,7 @@ async def test_reference_and_mutation_admission_are_mutually_exclusive(mutation:
 
     async def reserve():
         await gate.wait()
-        return await ModelDownloadRepository().reserve_installation_reference(**reference)
+        return await _reserve_reference_fixture(ModelDownloadRepository(), **reference)
 
     async def mutate():
         await gate.wait()
@@ -1169,3 +1180,135 @@ async def test_reference_and_mutation_admission_are_mutually_exclusive(mutation:
         else:
             mutations = connection.execute("SELECT count(*) FROM public.model_removal_operations").fetchone()[0]
     assert references + mutations == 1
+
+async def _native_reference_fixture(tmp_path):
+    from ai_karen_engine.core.model_runtime.model_download_control_service import ModelDownloadControlService
+
+    config = {
+        "models_root": str(tmp_path / "models"),
+        "registry_path": str(tmp_path / "installations.json"),
+        "runtime_registry_root": str(tmp_path / "runtime"),
+    }
+    repository = ModelDownloadRepository()
+    service = ModelDownloadControlService(config, repository=repository)
+    intent = _removal_intent()
+    source = service._build_install_path(
+        service._channels["core_runtime_transformers"], intent["model_id"], "main",
+    )
+    source.mkdir(parents=True)
+    (source / "weights.bin").write_bytes(b"original")
+    intent["install_path"] = str(source)
+    intent["prior_registry_entry"]["install_path"] = str(source)
+    await service._orchestrator.replace_registry_entry(
+        intent["model_id"], intent["prior_registry_entry"],
+    )
+    args = {
+        "reference_id": str(uuid.uuid4()), "runtime_owner_id": str(uuid.uuid4()),
+        "model_id": intent["model_id"], "selected_path": str(source),
+    }
+    return config, repository, service, intent, args, source
+
+
+async def test_native_reference_binds_current_installation_and_replays(tmp_path) -> None:
+    from ai_karen_engine.core.model_runtime.model_download_control_service import ModelDownloadControlService
+
+    config, repository, service, intent, args, source = await _native_reference_fixture(tmp_path)
+    first = await service._reserve_native_installation_reference(**args)
+    assert first["installation_receipt"] == intent["prior_registry_entry"]
+    restarted = ModelDownloadControlService(config, repository=ModelDownloadRepository())
+    assert await restarted._reserve_native_installation_reference(**args) == first
+    with pytest.raises(PermissionError, match="model_removal_target_unavailable"):
+        await repository.prepare_removal_intent(**intent)
+    assert (source / "weights.bin").read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("change", ["missing", "receipt", "boolean", "wrong_channel", "selected_alias", "missing_directory", "symlink"])
+async def test_native_reference_denies_unverified_current_installation(tmp_path, monkeypatch, change: str) -> None:
+    from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import ModelOrchestratorError
+
+    _, repository, service, intent, args, source = await _native_reference_fixture(tmp_path)
+    prior = intent["prior_registry_entry"]
+    prior["numeric"] = 1
+    await service._orchestrator.replace_registry_entry(intent["model_id"], prior)
+    original = service._orchestrator.snapshot_registry_entry
+    reads = 0
+
+    async def changed_snapshot(model_id):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            if change == "missing":
+                await service._orchestrator.replace_registry_entry(model_id, None)
+            elif change in ("receipt", "boolean", "wrong_channel"):
+                replacement = dict(prior)
+                if change == "receipt":
+                    replacement["revision"] = "new"
+                elif change == "boolean":
+                    replacement["numeric"] = True
+                else:
+                    replacement["storage_key"] = "spacy"
+                await service._orchestrator.replace_registry_entry(model_id, replacement)
+        return await original(model_id)
+
+    monkeypatch.setattr(service._orchestrator, "snapshot_registry_entry", changed_snapshot)
+    if change == "selected_alias":
+        args["selected_path"] = str(source.parent / "." / source.name) + "/"
+    elif change == "missing_directory":
+        source.rename(source.with_name("moved"))
+    elif change == "symlink":
+        moved = source.with_name("moved")
+        source.rename(moved)
+        source.symlink_to(moved, target_is_directory=True)
+    with pytest.raises((PermissionError, ModelOrchestratorError)):
+        await service._reserve_native_installation_reference(**args)
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        assert connection.execute("SELECT count(*) FROM public.model_installation_references").fetchone() == (0,)
+
+
+async def test_reference_revalidates_receipt_after_waiting_for_mutation_fence(tmp_path, monkeypatch) -> None:
+    _, repository, service, intent, args, source = await _native_reference_fixture(tmp_path)
+    original = service._orchestrator.snapshot_registry_entry
+    sampled = asyncio.Event()
+
+    async def observe_snapshot(model_id):
+        entry = await original(model_id)
+        sampled.set()
+        return entry
+
+    monkeypatch.setattr(service._orchestrator, "snapshot_registry_entry", observe_snapshot)
+    async with repository.removal_guard(
+        model_id=intent["model_id"], install_path=intent["install_path"],
+    ) as available:
+        assert available
+        pending = asyncio.create_task(service._reserve_native_installation_reference(**args))
+        try:
+            await asyncio.wait_for(sampled.wait(), timeout=5)
+            await service._orchestrator.replace_registry_entry(
+                intent["model_id"], {**intent["prior_registry_entry"], "revision": "changed"},
+            )
+            assert not pending.done()
+        except BaseException:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            raise
+    with pytest.raises(PermissionError, match="model_installation_reference_unavailable"):
+        await asyncio.wait_for(pending, timeout=10)
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        assert connection.execute("SELECT count(*) FROM public.model_installation_references").fetchone() == (0,)
+
+
+async def test_native_reference_replay_cannot_hide_changed_registry(tmp_path) -> None:
+    _, repository, service, intent, args, source = await _native_reference_fixture(tmp_path)
+    first = await service._reserve_native_installation_reference(**args)
+    await service._orchestrator.replace_registry_entry(
+        intent["model_id"], {**intent["prior_registry_entry"], "revision": "changed"},
+    )
+    with pytest.raises(PermissionError, match="model_installation_reference_unavailable"):
+        await service._reserve_native_installation_reference(**args)
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        assert connection.execute(
+            "SELECT installation_receipt FROM public.model_installation_references"
+        ).fetchone()[0] == first["installation_receipt"]

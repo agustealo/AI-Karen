@@ -355,5 +355,19 @@ def test_retained_installation_reference_shares_lifecycle_fence_without_release(
                    "prepare_removal_intent", "removal_recovery_guard", "import_legacy_jobs"):
         assert "_has_installation_reference(" in _method_body(repository, method)
     assert "DELETE FROM public.model_installation_references" not in repository
-    assert "reserve_installation_reference(" not in _read(SERVICE)
     assert "reserve_installation_reference(" not in _read(ROUTES)
+    service = _read(SERVICE)
+    binding = _method_body(service, "_reserve_native_installation_reference")
+    assert "read_current_receipt=read_current_receipt" in binding
+    assert "snapshot_registry_entry(model_id)" in binding
+    assert "self._validated_removal_target(model_id, entry)" in binding
+    assert reserve.index("await _lock_install_target(session, install_path)") < reserve.index(
+        "current = await read_current_receipt()"
+    ) < reserve.index("INSERT INTO public.model_installation_references")
+    assert "CAST(:current AS jsonb) = CAST(:expected AS jsonb)" in reserve
+    # Only the internal service binding may reserve. No loader activation.
+    assert service.count("self._repository.reserve_installation_reference(") == 1
+    assert "_reserve_native_installation_reference(" not in _read(ROUTES)
+    assert "_reserve_native_installation_reference(" not in _read(
+        ROOT / "src/ai_karen_engine/core/model_runtime/model_manager.py"
+    )

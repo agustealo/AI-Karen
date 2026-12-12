@@ -7,7 +7,7 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional, Sequence
 
 from sqlalchemy import text
 
@@ -1246,14 +1246,15 @@ class ModelDownloadRepository:
     async def reserve_installation_reference(
         self, *, reference_id: str, runtime_owner_id: str,
         model_id: str, install_path: str, installation_receipt: Mapping[str, Any],
+        read_current_receipt: Callable[[], Awaitable[Optional[Mapping[str, Any]]]],
     ) -> dict[str, Any]:
         """Reserve a retained installation identity before trusted runtime loading.
 
-        This primitive binds supplied evidence but does not read the canonical
-        registry. Before activation, integrate current receipt validation into
-        this same transaction and independently authorize execution. Never call
-        it from a separate transaction already holding the lifecycle fence.
-        It is not a loader grant or lease; retirement/release remain unwired.
+        The trusted service supplies a current-registry reader, invoked within
+        this transaction after acquiring the shared lifecycle/target locks.
+        A caller cannot use an earlier snapshot alone as admission evidence.
+        This contract is not authorization, a loader grant, or a lease.
+        Never nest another lifecycle transaction in the receipt reader.
         """
         try:
             reference = uuid.UUID(reference_id)
@@ -1286,6 +1287,21 @@ class ModelDownloadRepository:
                     session, model_id=model_id, install_path=install_path,
                 )
             ):
+                raise PermissionError("model_installation_reference_unavailable")
+            current = await read_current_receipt()
+            if current is None:
+                raise PermissionError("model_installation_reference_unavailable")
+            try:
+                current_receipt = json.dumps(dict(current), allow_nan=False)
+            except (ValueError, TypeError):
+                raise PermissionError("model_installation_reference_unavailable") from None
+            # JSONB equality preserves the database's exact evidence semantics
+            # (in particular booleans are not numbers). Verify on every replay.
+            observed = await session.execute(
+                text("SELECT CAST(:current AS jsonb) = CAST(:expected AS jsonb)"),
+                {"current": current_receipt, "expected": receipt},
+            )
+            if observed.scalar_one() is not True:
                 raise PermissionError("model_installation_reference_unavailable")
             result = await session.execute(
                 text("""

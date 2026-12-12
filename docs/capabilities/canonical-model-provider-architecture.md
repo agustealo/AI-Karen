@@ -371,3 +371,26 @@ Nine PostgreSQL cases cover replay, distinct owners, conflicts,
 cleanup/publication protection and concurrent admission. One architecture
 case verifies shared lifecycle fencing and absence of release/activation. No live database migration or inference
 activation in this slice.
+
+KROOT-01D.2B.5C.10 — Current installation receipt binding.
+The qualified migration 87 worker gate passed 259 tests, and broader Chat
+System Burn and Cognitive Proof recovered. The reference repository now
+requires a trusted current-receipt reader and invokes it after acquiring
+the existing global/target locks. It verifies JSONB equality before
+insertion or replay. The internal ModelDownloadControlService native
+binding selects the existing canonical installation entry, requires the
+Transformers storage channel and exact absolute selected path, verifies
+the current model namespace, real directory and registry overlap, then
+reads and validates the entry again within the repository transaction.
+No additional lifecycle transaction is acquired by the reader. This is
+a service admission prerequisite, not a production loader invocation or
+execution authorization. Ten integration cases cover actual registry and
+filesystem binding, missing/changed/type-substituted receipts, wrong
+channel, path aliases, missing directories, symlinks, contention and
+changed-evidence replay. The existing repository synthetic-reader tests
+remain focused on PostgreSQL conflict semantics. No release API or new
+migration. Library-root changes are currently not serialized by this
+fence; legacy/direct writers and retained scoped/raw objects remain
+unqualified. Do not activate loading or grant release based solely on
+local pipeline detachment. All writers, exact loader ownership and durable
+retirement evidence must be qualified first.

@@ -880,6 +880,59 @@ class ModelDownloadControlService:
             ) from exc
         return str(path)
 
+    async def _reserve_native_installation_reference(
+        self, *, reference_id: str, runtime_owner_id: str,
+        model_id: str, selected_path: str,
+    ) -> dict[str, Any]:
+        """Bind a native selection to the current governed installation.
+
+        Internal admission prerequisite only. RuntimePolicy must separately
+        authorize the exact target. Do not invoke from a live loader until
+        reference release and all installation writers are qualified.
+        """
+        if not isinstance(selected_path, str) or not selected_path:
+            raise ModelOrchestratorError(E_INVALID, "Native installation identity required")
+        expected_root = self.models_root
+        expected = await self._orchestrator.snapshot_registry_entry(model_id)
+        if expected is None:
+            raise ModelOrchestratorError(E_NOT_FOUND, "Model installation not found")
+
+        def validate(entry: Mapping[str, Any]) -> None:
+            if (
+                self.models_root != expected_root
+                or self._orchestrator.models_root != expected_root
+                or entry.get("storage_key") != self._channels["core_runtime_transformers"].storage_key
+                or entry.get("model_id", model_id) != model_id
+            ):
+                raise ModelOrchestratorError(E_COMPAT, "Native installation identity changed")
+            target = self._validated_removal_target(model_id, entry)
+            if selected_path != target:
+                raise ModelOrchestratorError(E_INVALID, "Native installation target cannot be verified")
+            path = Path(target)
+            try:
+                if path.resolve(strict=True) != path or not path.is_dir():
+                    raise ValueError("Native installation directory unavailable")
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise ModelOrchestratorError(
+                    E_INVALID, "Native installation directory unavailable",
+                ) from exc
+            self._orchestrator.validate_removal_artifact_path(model_id, path)
+
+        validate(expected)
+
+        async def read_current_receipt() -> Optional[Mapping[str, Any]]:
+            # The repository owns the cross-process mutation fence here.
+            current = await self._orchestrator.snapshot_registry_entry(model_id)
+            if current is not None:
+                validate(current)
+            return current
+
+        return await self._repository.reserve_installation_reference(
+            reference_id=reference_id, runtime_owner_id=runtime_owner_id,
+            model_id=model_id, install_path=selected_path,
+            installation_receipt=expected, read_current_receipt=read_current_receipt,
+        )
+
     async def remove_model(
         self, *, model_id: str, delete_files: bool = True,
     ) -> RemoveResult:
