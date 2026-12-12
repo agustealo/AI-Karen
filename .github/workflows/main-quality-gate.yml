@@ -290,6 +290,8 @@ jobs:
       - name: Runtime evidence authority proofs
         run: |
           pytest tests/core/runtime/test_context_evidence_contracts.py -q
+          # Execute the complete allowlist suite, including reserved host-only capabilities.
+          pytest tests/core/runtime/test_governed_execution_allowlists.py -v
           pytest tests/core/runtime/test_runtime_evidence_resolution.py -q
           pytest tests/core/runtime/test_persona_execution_snapshot.py -q
           pytest tests/core/runtime/test_conversation_runtime_gateway.py -q
