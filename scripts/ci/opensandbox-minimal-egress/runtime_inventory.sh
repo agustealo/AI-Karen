@@ -7,15 +7,16 @@ metadata="${3:?compiled file metadata probe}"
 test -f "$metadata" && test -x "$metadata"
 [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
 test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image"
-# Execute only inventory utilities from the already scanned native candidate.
-# No host mounts, credentials, network, writable root or elevated capabilities.
+# Execute inventory utilities from the scanned candidate and the one read-only
+# compiled metadata fixture. No other host mounts, credentials, network,
+# writable root or elevated capabilities.
 timeout 90s docker run --rm -i --network none --cap-drop ALL \
   --security-opt no-new-privileges --read-only --user 65534:65534 \
   -v "$metadata:/kws-file-metadata:ro" \
   --entrypoint /bin/sh "$image" -eu -s > "$output" <<'SH'
 export LC_ALL=C
 printf 'schema=kws.runtime-dependency-inventory.v1\n'
-printf 'scope=declared_roots_and_loader_resolution_not_runtime_reachability\n'
+printf 'scope=declared_roots_loader_resolution_and_targeted_file_metadata_not_runtime_reachability\n'
 owner() {
     # Debian usrmerge may register either spelling; do not pretend a lookup
     # miss is evidence that a file has no owning package.
