@@ -105,13 +105,14 @@ jobs:
           docker tag "$(cat "$out/image-id.txt")" karen-egress-lab:mount-free-baseline
           cp "$context/admission.json" "$out/reviewed-binary-admission.json"
           cp "$context/versions.tsv" "$context/SHA256SUMS" "$context/payload.tsv" "$out/"
-          cp scripts/ci/opensandbox-minimal-egress/admit_runtime.sh "$context/"
+          cp scripts/ci/opensandbox-minimal-egress/{admit_runtime,local_apt,test_local_apt}.sh "$context/"
           cat > "$context/Dockerfile" <<'DOCKER'
           FROM karen-egress-lab:mount-free-baseline
-          RUN --mount=type=bind,source=.,target=/kws-reviewed,ro sh /kws-reviewed/admit_runtime.sh /kws-reviewed
+          RUN --mount=type=bind,source=.,target=/kws-reviewed,ro sh /kws-reviewed/test_local_apt.sh && sh /kws-reviewed/admit_runtime.sh /kws-reviewed
           DOCKER
           docker build --network none --pull=false --progress=plain --platform "linux/$LAB_ARCH" \
             --tag karen-egress-lab:qualification "$context" 2>&1 | tee "$out/reviewed-upgrade.log"
+          grep -F offline_local_apt_fixture_upgrade_verified "$out/reviewed-upgrade.log"
           grep -F reviewed_runtime_eight_package_upgrade_verified "$out/reviewed-upgrade.log"
           docker image inspect --format '{{.Id}}' karen-egress-lab:qualification > "$out/image-id.txt"
           test "$(cat "$out/image-id.txt")" != "$(cat "$out/mount-free-baseline-image-id.txt")"

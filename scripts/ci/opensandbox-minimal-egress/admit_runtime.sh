@@ -51,6 +51,9 @@ arch="$(dpkg --print-architecture)"
 case "$arch" in amd64|arm64) ;; *) exit 1;; esac
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+chmod 755 "$work"
+. "$(dirname "$0")/local_apt.sh"
+init_local_apt "$work/apt"
 cd "$dir"
 test "$(wc -l < versions.tsv)" -eq 8
 test "$(wc -l < SHA256SUMS)" -eq 8
@@ -78,7 +81,7 @@ installed() {
 check_clean() {
     dpkg --audit > "$work/audit"
     test ! -s "$work/audit"
-    apt-get check
+    local_apt "$work/apt" check
     test ! -d /run/systemd/system
     test "$(dpkg-query -W -f='${db:Status-Status}' mount 2>/dev/null || true)" != installed
     for command in mount umount; do
@@ -121,10 +124,10 @@ awk -F '\t' '
 ' versions.tsv "$work/before" > "$work/expected"
 printf 'installed_before_begin\n'; cat "$work/before"; printf 'installed_before_end\n'
 printf 'configuration_before_begin\n'; config_evidence; printf 'configuration_before_end\n'
-apt-get --simulate --no-remove --no-auto-remove --no-download --no-install-recommends install "$@" > "$work/plan"
+local_apt "$work/apt" --simulate install "$@" > "$work/plan"
 cat "$work/plan"
 validate_plan versions.tsv "$arch" < "$work/plan"
-apt-get -y --no-remove --no-auto-remove --no-download --no-install-recommends install "$@"
+local_apt "$work/apt" -y install "$@"
 installed > "$work/after"
 cmp "$work/expected" "$work/after"
 check_clean
