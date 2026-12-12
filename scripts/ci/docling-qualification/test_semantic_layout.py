@@ -47,6 +47,29 @@ class SemanticScoringTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "stale annotation source"):
                     validate_semantic_annotations(changed_sha, changed_rows, proposal)
 
+    def test_title_boundary_changes_validate_heading_ancestry(self):
+        sha = "a" * 64
+        rows = [{"ref": "#/texts/0", "page": 1, "text": "Treatment", "role": "section_header", "level": 1},
+                {"ref": "#/texts/1", "page": 1, "text": "Introduction", "role": "text", "level": None},
+                {"ref": "#/texts/2", "page": 1, "text": "Screening", "role": "section_header", "level": 2}]
+        digest = source_annotation_digest(sha, rows)
+        title = {"ref": "#/texts/1", "role": "title", "level": None}
+        noop = {"ref": "#/texts/0", "role": "section_header", "level": 1}
+        for annotations in ([title], [title, noop]):
+            with self.subTest(annotations=annotations), self.assertRaisesRegex(RuntimeError, "unsupported annotation hierarchy"):
+                validate_semantic_annotations(sha, rows, {"source_digest": digest, "annotations": annotations})
+        root = {"ref": "#/texts/2", "role": "section_header", "level": 1}
+        valid = validate_semantic_annotations(sha, rows, {"source_digest": digest, "annotations": [title, root]})
+        self.assertEqual([row["role"] for row in valid], ["section_header", "title", "section_header"])
+        self.assertEqual(valid[-1]["level"], 1)
+        # Removing a title boundary must also validate the resulting sequence.
+        bad = [dict(rows[1], role="title"), dict(rows[2], level=3)]
+        bad_digest = source_annotation_digest(sha, bad)
+        self.assertEqual(validate_semantic_annotations(sha, bad, {"source_digest": bad_digest, "annotations": []}), bad)
+        with self.assertRaisesRegex(RuntimeError, "unsupported annotation hierarchy"):
+            validate_semantic_annotations(sha, bad, {"source_digest": bad_digest,
+                "annotations": [{"ref": "#/texts/1", "role": "text", "level": None}]})
+
     def test_source_bound_annotations_reject_invalid_proposals(self):
         sha = "a" * 64
         rows = [{"ref": "#/texts/0", "page": 1, "text": "Section A", "role": "text", "level": None},
