@@ -71,7 +71,7 @@ timeout 180s docker run --rm --network none --cap-drop ALL --security-opt no-new
     test "$(dpkg-parsechangelog -SVersion)" = "$2"
     dpkg-checkbuilddeps
     cc --version
-    dpkg-query -W -f="${binary:Package}\t${Version}\n"
+    dpkg-query -W -f="\${binary:Package}\t\${Version}\n"
     printf "native_debian_build_dependencies_verified\n"
 ' preflight "$arch" "$candidate_version" 2>&1 | tee "$output/preflight.txt"
 grep -qx native_debian_build_dependencies_verified "$output/preflight.txt"
