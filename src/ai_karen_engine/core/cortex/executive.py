@@ -30,6 +30,12 @@ from ai_karen_engine.core.runtime.execution_decision import (
 
 logger = logging.getLogger(__name__)
 
+
+def _requested_duration_ms(meta: Dict[str, Any], analysis: Dict[str, Any]) -> int:
+    """Keep a cognitive duration hint typed; malformed hints cannot widen time."""
+    value = meta.get("time_budget_ms", analysis.get("time_budget_ms", resolve_default_execution_budget_ms()))
+    return value if type(value) is int and value >= 0 else 0
+
 _FORCE_GRAPH_ENV = "KARI_RUNTIME_FORCE_GRAPH"
 _SOFT_REASONING_MAX_MODEL_CALLS = 30
 _ANALYTICAL_REASONING_CUES = (
@@ -221,12 +227,7 @@ class CortexExecutionDecider:
                 forbidden_capabilities=list(dict.fromkeys(forbidden)),
                 max_model_calls=min(1, int(meta.get("max_model_calls", 1))),
                 max_steps=int(meta.get("max_steps", analysis.get("max_steps", 10))),
-                time_budget_ms=int(
-                    meta.get(
-                        "time_budget_ms",
-                        analysis.get("time_budget_ms", resolve_default_execution_budget_ms()),
-                    )
-                ),
+                time_budget_ms=_requested_duration_ms(meta, analysis),
                 token_budget=int(meta.get("token_budget", analysis.get("token_budget", 4096))),
                 reason_codes=["explicit_owner_text_creation"],
                 policy_constraints={
@@ -377,12 +378,7 @@ class CortexExecutionDecider:
         memory_classes = list(analysis.get("memory_classes", []))
 
         max_steps = int(meta.get("max_steps", analysis.get("max_steps", 10)))
-        time_budget_ms = int(
-            meta.get(
-                "time_budget_ms",
-                analysis.get("time_budget_ms", resolve_default_execution_budget_ms()),
-            )
-        )
+        time_budget_ms = _requested_duration_ms(meta, analysis)
         token_budget = int(
             meta.get("token_budget", analysis.get("token_budget", 4096))
         )

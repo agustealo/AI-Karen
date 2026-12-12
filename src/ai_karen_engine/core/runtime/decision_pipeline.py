@@ -388,6 +388,7 @@ class RuntimeDecisionPipeline:
             forbidden_capabilities=list(cognitive.forbidden_capabilities),
             requested_reasoning_modes=list(cognitive.reasoning_modes),
             max_model_calls=cognitive.max_model_calls,
+            requested_duration_ms=cognitive.time_budget_ms,
             risk_signals=dict(
                 cognitive.policy_constraints.get("risk_signals", {}) or {}
             ),
@@ -503,6 +504,7 @@ class RuntimeDecisionPipeline:
             topology=topology,
             reasoning_modes=allowed_modes,
             memory_write_allowed=memory_write_allowed,
+            time_budget_ms=policy.authorized_duration_ms(),
             required_capabilities=allowed_capabilities,
             forbidden_capabilities=list(
                 dict.fromkeys(

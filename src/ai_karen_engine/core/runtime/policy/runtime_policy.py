@@ -147,6 +147,8 @@ class PolicyEvaluationRequest:
     # Explicit host-selected operation; never a capability or source grant by itself.
     document_operation: Optional[Dict[str, Any]] = field(default=None, repr=False)
     standalone_task_proposal_digest: Optional[str] = field(default=None, repr=False)
+    # Optional cognitive proposal; only the policy issuer determines the ceiling.
+    requested_duration_ms: Optional[int] = None
 
 
 @dataclass
@@ -178,6 +180,14 @@ class PolicyDecision:
     @forbidden_capabilities.setter
     def forbidden_capabilities(self, value: List[str]) -> None:
         self.denied_capabilities = list(value)
+
+    def authorized_duration_ms(self) -> int:
+        """Use the issued duration, or the existing independent resource limit."""
+        default = (
+            self.resource_constraints.max_wall_time_seconds * 1000
+            if self.resource_constraints is not None else ExecutionBudget().max_duration_ms
+        )
+        return self.runtime_constraints.get("max_duration_ms", default)
 
     def to_authorized_plan(self) -> AuthorizedExecutionPlan:
         """Convert policy truth to the canonical runtime execution plan."""
@@ -265,7 +275,7 @@ class PolicyDecision:
             memory_scope=str(self.runtime_constraints.get("memory_scope", "session")),
             resource_scope=plan_scope,
             budget=ExecutionBudget(
-                max_duration_ms=(resource.max_wall_time_seconds * 1000 if resource else 30000),
+                max_duration_ms=self.authorized_duration_ms(),
                 max_model_calls=int(self.runtime_constraints.get("max_model_calls", 10)),
                 max_tool_calls=self.runtime_constraints.get(
                     "max_tool_calls", ExecutionBudget().max_tool_calls,
@@ -844,6 +854,20 @@ class RuntimePolicyEnforcer:
         """
         decision = await self._evaluate_policy_request(request)
         if decision.allowed:
+            # Independent policy callers (including the existing live proof)
+            # retain their original duration unless a proposal was submitted.
+            ceiling = decision.authorized_duration_ms()
+            if request.requested_duration_ms is not None:
+                from ai_karen_engine.core.expression.settings import resolve_default_execution_budget_ms
+
+                proposed = request.requested_duration_ms
+                ceiling = (
+                    min(proposed, resolve_default_execution_budget_ms())
+                    if type(proposed) is int and proposed >= 0 else 0
+                )
+                if decision.resource_constraints is not None:
+                    ceiling = min(ceiling, decision.resource_constraints.max_wall_time_seconds * 1000)
+            decision.runtime_constraints["max_duration_ms"] = ceiling
             self._record_issued_model_decision(decision)
             if request.action == "plugin_execution" and request.plugin_id == "intelligent-search":
                 # Preserve the issuer's exact standalone grant, including budget,
@@ -866,6 +890,7 @@ class RuntimePolicyEnforcer:
             tuple(decision.allowed_reasoning_modes),
             tuple(decision.denied_reasoning_modes),
             deepcopy(decision.provider_constraints),
+            deepcopy(decision.resource_constraints),
         )
 
     def _record_issued_model_decision(self, decision: PolicyDecision) -> None:
@@ -1155,8 +1180,14 @@ class RuntimePolicyEnforcer:
             # external budget than the original issuer-derived plan grants.
             external_limit = decision.to_authorized_plan().budget.max_external_requests
             external_requests = plan.budget.max_external_requests
+            duration_limit = decision.authorized_duration_ms()
+            duration = plan.budget.max_duration_ms
             return (
-                type(quota) is int
+                type(duration_limit) is int
+                and duration_limit >= 0
+                and type(duration) is int
+                and 0 <= duration <= duration_limit
+                and type(quota) is int
                 and quota >= 0
                 and type(plan.budget.max_model_calls) is int
                 and 0 <= plan.budget.max_model_calls <= quota

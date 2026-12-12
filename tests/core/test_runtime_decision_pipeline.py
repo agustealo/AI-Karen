@@ -551,3 +551,79 @@ def test_chat_plan_uses_issuer_tool_quota_not_mutable_cognitive_hint() -> None:
         assert request.context.original_runtime_model_plan(meter) is plan
 
     asyncio.run(run())
+
+
+def test_policy_issues_duration_ceiling_and_rejects_initial_widening(monkeypatch) -> None:
+    from dataclasses import replace
+    import pytest
+    from ai_karen_engine.core.expression import settings
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+    monkeypatch.setattr(settings, "resolve_default_execution_budget_ms", lambda: 120000)
+
+    async def run() -> None:
+        for proposal, ceiling in ((30000, 30000), (120000, 120000), (999999, 120000), (0, 0)):
+            request = _request()
+            request.context.request_id = f"duration-{proposal}"
+            issuer = RuntimePolicyEnforcer()
+            pipeline = RuntimeDecisionPipeline(
+                cortex=FakeCortex(ExecutionDecision(
+                    topology=ExecutionTopology.DIRECT,
+                    max_model_calls=1,
+                    time_budget_ms=proposal,
+                )),
+                policy=issuer,
+                evidence_resolver=NoEvidenceResolver(),
+            )
+            decision = await pipeline.decide(request)
+            assert decision.time_budget_ms == ceiling
+            plan = object.__new__(ChatRuntime)._build_authorized_plan(request, decision)
+            assert plan.budget.max_duration_ms == ceiling
+            for invalid in (ceiling + 1, True, -1):
+                widened = replace(plan, budget=replace(plan.budget, max_duration_ms=invalid))
+                meter = ExecutionBudgetMeter(widened.budget)
+                with pytest.raises(PermissionError, match="authority_invalid"):
+                    request.context.bind_runtime_model_authority(widened, meter)
+                assert request.context.original_runtime_model_plan(meter) is None
+            issued = request.context.__dict__["_runtime_policy_issuance"][1]
+            issued.runtime_constraints["max_duration_ms"] = ceiling + 1
+            assert not issuer.verifies_chat_model_policy(context=request.context, plan=plan)
+            issued.runtime_constraints["max_duration_ms"] = ceiling
+            meter = ExecutionBudgetMeter(plan.budget)
+            request.context.bind_runtime_model_authority(plan, meter)
+            assert request.context.original_runtime_model_plan(meter) is plan
+            plan.budget.max_duration_ms = ceiling + 1
+            assert request.context.original_runtime_model_plan(meter) is None
+
+    asyncio.run(run())
+
+
+def test_independent_policy_duration_retains_existing_proof_limit(monkeypatch) -> None:
+    from ai_karen_engine.core.expression import settings
+    from ai_karen_engine.core.runtime.policy import PolicyEvaluationRequest
+
+    monkeypatch.setattr(settings, "resolve_default_execution_budget_ms", lambda: 120000)
+
+    async def run() -> None:
+        issuer = RuntimePolicyEnforcer()
+        for proposal, expected in ((None, 30000), (2500, 2500), (900000, 120000),
+                                   (True, 0), (-1, 0), (90000.5, 0), ("90000", 0)):
+            decision = await issuer.evaluate(PolicyEvaluationRequest(
+                user_id="user-1", tenant_id="tenant-1", max_model_calls=1,
+                requested_duration_ms=proposal,
+            ))
+            assert decision.allowed
+            assert decision.to_authorized_plan().budget.max_duration_ms == expected
+
+    asyncio.run(run())
+
+
+def test_cortex_duration_hint_does_not_coerce_malformed_values(monkeypatch) -> None:
+    from ai_karen_engine.core.cortex import executive
+
+    monkeypatch.setattr(executive, "resolve_default_execution_budget_ms", lambda: 120000)
+    assert executive._requested_duration_ms({}, {}) == 120000
+    assert executive._requested_duration_ms({}, {"time_budget_ms": 2500}) == 2500
+    for invalid in (True, -1, float("inf"), 90000.5, "90000", None):
+        assert executive._requested_duration_ms({"time_budget_ms": invalid}, {}) == 0
