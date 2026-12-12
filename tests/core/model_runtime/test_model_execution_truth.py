@@ -1262,3 +1262,146 @@ def test_native_cache_replacement_does_not_wait_for_another_resolver(monkeypatch
             manager.resolve_runtime(selection)
     assert runtime._pipeline is active
     assert len(built) == 1
+
+def test_native_generation_identity_is_nonowning_and_rejects_same_path_replacement(monkeypatch):
+    import gc
+    from ai_karen_engine.core.model_runtime.providers import transformers_runtime as module
+
+    class Component:
+        pass
+
+    monkeypatch.setattr(module, "_lazy_import_transformers", lambda: True)
+    monkeypatch.setattr(module.TransformersRuntime, "_native_retirement_hold", threading.Event())
+    runtime = module.TransformersRuntime(model_path="selected")
+    runtime._pipeline = SimpleNamespace(
+        model=Component(), tokenizer=Component(), device=SimpleNamespace(type="cpu"),
+    )
+    with runtime.borrow_generation_components("selected"):
+        identity = runtime.capture_generation_identity("selected")
+    with runtime.borrow_generation_components("selected", expected=identity):
+        pass
+    runtime.shutdown()
+    gc.collect()
+    assert identity.model() is None and identity.tokenizer() is None
+    runtime._pipeline = SimpleNamespace(
+        model=Component(), tokenizer=Component(), device=SimpleNamespace(type="cpu"),
+    )
+    with pytest.raises(ProviderNotAvailable, match="identity_drift"):
+        with runtime.borrow_generation_components("selected", expected=identity):
+            pytest.fail("expired model identity admitted")
+
+
+def test_native_generation_identity_requires_live_borrow(monkeypatch):
+    from ai_karen_engine.core.model_runtime.providers import transformers_runtime as module
+
+    monkeypatch.setattr(module, "_lazy_import_transformers", lambda: True)
+    runtime = module.TransformersRuntime(model_path="selected")
+    runtime._pipeline = SimpleNamespace(model=object(), tokenizer=object())
+    with pytest.raises(ProviderNotAvailable, match="identity_drift"):
+        runtime.capture_generation_identity("selected")
+    with runtime.borrow_generation_components("selected"):
+        with pytest.raises(ProviderNotAvailable, match="component_references_unverified"):
+            runtime.capture_generation_identity("selected")
+
+
+@pytest.mark.parametrize("component", ["model", "tokenizer"])
+def test_native_generation_identity_rejects_replaced_live_component(monkeypatch, component):
+    from ai_karen_engine.core.model_runtime.providers import transformers_runtime as module
+
+    class Component:
+        pass
+
+    monkeypatch.setattr(module, "_lazy_import_transformers", lambda: True)
+    runtime = module.TransformersRuntime(model_path="selected")
+    active = SimpleNamespace(model=Component(), tokenizer=Component())
+    runtime._pipeline = active
+    original = getattr(active, component)
+    with runtime.borrow_generation_components("selected"):
+        identity = runtime.capture_generation_identity("selected")
+    setattr(active, component, Component())
+    assert original is not getattr(active, component)
+    with pytest.raises(ProviderNotAvailable, match="identity_drift"):
+        with runtime.borrow_generation_components("selected", expected=identity):
+            pytest.fail("changed component admitted")
+
+
+@pytest.mark.parametrize("outcome", ["retired", "unscoped", "device_failure"])
+def test_native_retarget_retires_before_loading_next_model(monkeypatch, outcome):
+    import sys
+    from ai_karen_engine.core.model_runtime.providers import transformers_runtime as module
+    from ai_karen_engine.core.model_runtime.provider_contracts import NativeRetirementUnverified
+
+    monkeypatch.setattr(module, "_lazy_import_transformers", lambda: True)
+    monkeypatch.setattr(module.TransformersRuntime, "_native_retirement_hold", threading.Event())
+    runtime = module.TransformersRuntime(model_path="old")
+    old = SimpleNamespace(model=object(), tokenizer=object(), device=SimpleNamespace(type="cpu"))
+    runtime._pipeline = old
+    events = []
+
+    def synchronize(device):
+        assert runtime._pipeline is old
+        assert runtime._generation_lock._is_owned()
+        assert runtime._lock.locked()
+        assert device is old.device
+        events.append("retire")
+        if outcome == "device_failure":
+            raise RuntimeError("driver failure")
+
+    def load(path, **kwargs):
+        assert runtime._pipeline is None
+        assert path == "new"
+        assert kwargs["local_files_only"] is True
+        events.append("load")
+        return object()
+
+    def pipeline(*args, **kwargs):
+        events.append("publish")
+        return SimpleNamespace(
+            model=kwargs["model"], tokenizer=kwargs["tokenizer"],
+            device=SimpleNamespace(type="cpu"),
+        )
+
+    monkeypatch.setattr(runtime, "_synchronize_native_device", synchronize)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False),
+    ))
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=load),
+        AutoModelForCausalLM=SimpleNamespace(from_pretrained=load),
+        pipeline=pipeline,
+    ))
+    if outcome == "unscoped":
+        runtime.generation_components()
+        with pytest.raises(ProviderNotAvailable, match="component_references_unverified"):
+            runtime.warm("new", exact_only=True)
+        assert events == []
+    elif outcome == "device_failure":
+        with pytest.raises(NativeRetirementUnverified):
+            runtime.warm("new", exact_only=True)
+        assert events == ["retire"]
+    else:
+        assert runtime.warm("new", exact_only=True) is True
+        assert events == ["retire", "load", "load", "publish"]
+        assert runtime.model_path == "new"
+        assert runtime._pipeline is not old
+        return
+    assert runtime._pipeline is old and runtime.model_path == "old"
+
+
+@pytest.mark.parametrize("operation", ["warm", "shutdown", "retire"])
+def test_native_retirement_inside_borrow_rejects_lock_order_reversal(monkeypatch, operation):
+    from ai_karen_engine.core.model_runtime.providers import transformers_runtime as module
+
+    monkeypatch.setattr(module, "_lazy_import_transformers", lambda: True)
+    runtime = module.TransformersRuntime(model_path="selected")
+    active = SimpleNamespace(model=object(), tokenizer=object(), device=SimpleNamespace(type="cpu"))
+    runtime._pipeline = active
+    with runtime.borrow_generation_components("selected") as pair:
+        with pytest.raises(ProviderNotAvailable, match="native_runtime_cache_busy"):
+            if operation == "warm":
+                runtime.warm("other", exact_only=True)
+            elif operation == "shutdown":
+                runtime.shutdown()
+            else:
+                runtime.retire_generation_components("selected", expected=pair)
+    assert runtime._pipeline is active

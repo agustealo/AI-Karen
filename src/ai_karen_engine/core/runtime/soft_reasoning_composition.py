@@ -162,8 +162,10 @@ class RuntimeSoftReasoningComposer:
         if execution_admission is not None:
             if target is None or endpoint is None:
                 raise SoftReasoningCompositionUnavailable("native target unavailable")
-            with runtime.borrow_generation_components(target, checkpoint=preparation_checkpoint) as components:
-                pinned = components
+            with runtime.borrow_generation_components(target, checkpoint=preparation_checkpoint):
+                # The strategy outlives its preparation worker. Retain only
+                # non-owning identity; every later use must reborrow.
+                pinned = runtime.capture_generation_identity(target)
                 marker = self._tokens.ensure(runtime)
                 if preparation_checkpoint is not None:
                     preparation_checkpoint()

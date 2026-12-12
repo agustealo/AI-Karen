@@ -7,6 +7,8 @@ import hashlib
 import logging
 import os
 import threading
+import weakref
+from dataclasses import dataclass
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union
@@ -72,6 +74,22 @@ def generation_checkpoint_options(
             return False
 
     return {"stopping_criteria": StoppingCriteriaList([_CancellationCriteria()])}
+
+
+@dataclass(frozen=True)
+class NativeGenerationIdentity:
+    """Non-owning identity for exact reborrow, never an execution grant."""
+
+    model: weakref.ReferenceType[Any]
+    tokenizer: weakref.ReferenceType[Any]
+
+    def matches(self, model: Any, tokenizer: Any) -> bool:
+        original_model = self.model()
+        original_tokenizer = self.tokenizer()
+        return (
+            original_model is not None and original_tokenizer is not None
+            and original_model is model and original_tokenizer is tokenizer
+        )
 
 
 class TransformersRuntime(LLMProviderBase):
@@ -190,14 +208,25 @@ class TransformersRuntime(LLMProviderBase):
                 logger.warning("No local builtin transformers model available")
                 return False
 
+        # Acquiring loader ownership from a borrow reverses lock order.
+        # The reentrant generation lock alone cannot make that safe.
+        if getattr(self._borrow_scope, "depth", 0):
+            raise ProviderNotAvailable("native_runtime_cache_busy")
         with _checkpointed_lock(self._lock, checkpoint):
-            self._require_native_retirement_ready()
-            if self._pipeline:
-                if exact_only:
-                    if self.model_path and os.path.realpath(target_path) == os.path.realpath(self.model_path):
+            with _checkpointed_lock(self._generation_lock, checkpoint):
+                self._require_native_retirement_ready()
+                if self._pipeline is not None:
+                    if exact_only:
+                        if self.model_path and os.path.realpath(target_path) == os.path.realpath(self.model_path):
+                            return True
+                    elif not model_path or target_path == self.model_path:
                         return True
-                elif not model_path or target_path == self.model_path:
-                    return True
+                    # Never overwrite a live native pipeline while loading
+                    # another target. Compatibility escape cannot be drained
+                    # by the lock; preserve the current owner on denial.
+                    if self._unscoped_components_exposed:
+                        raise ProviderNotAvailable("native_runtime_component_references_unverified")
+                    self._retire_loaded_pipeline()
 
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
@@ -340,10 +369,30 @@ class TransformersRuntime(LLMProviderBase):
                 self._unscoped_components_exposed = True
             return active.model, active.tokenizer, self._generation_lock
 
+    def capture_generation_identity(self, required_model: str) -> NativeGenerationIdentity:
+        """Capture exact, non-owning identity only within an active borrow."""
+        with self._generation_lock:
+            self._require_native_retirement_ready()
+            active = self._pipeline
+            if (
+                not getattr(self._borrow_scope, "depth", 0)
+                or active is None or not self.model_path
+                or os.path.realpath(required_model) != os.path.realpath(self.model_path)
+            ):
+                raise ProviderNotAvailable("native_authorized_model_identity_drift")
+            try:
+                return NativeGenerationIdentity(
+                    weakref.ref(active.model), weakref.ref(active.tokenizer),
+                )
+            except TypeError as exc:
+                raise ProviderNotAvailable(
+                    "native_runtime_component_references_unverified",
+                ) from exc
+
     @contextmanager
     def borrow_generation_components(
         self, required_model: str, *,
-        expected: tuple[Any, Any] | None = None,
+        expected: NativeGenerationIdentity | tuple[Any, Any] | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> Iterator[tuple[Any, Any]]:
         """Borrow only the exact loaded model/tokenizer under the canonical lock.
@@ -358,7 +407,10 @@ class TransformersRuntime(LLMProviderBase):
             if (
                 active is None or not self.model_path
                 or os.path.realpath(required_model) != os.path.realpath(self.model_path)
-                or (expected is not None and (
+                or (isinstance(expected, NativeGenerationIdentity) and not expected.matches(
+                    active.model, active.tokenizer,
+                ))
+                or (expected is not None and not isinstance(expected, NativeGenerationIdentity) and (
                     active.model is not expected[0] or active.tokenizer is not expected[1]
                 ))
             ):
@@ -559,6 +611,8 @@ class TransformersRuntime(LLMProviderBase):
             raise ValueError("Native retirement target is required")
         if not isinstance(expected, tuple) or len(expected) != 2:
             raise ValueError("Native retirement component identity is required")
+        if getattr(self._borrow_scope, "depth", 0):
+            raise ProviderNotAvailable("native_runtime_cache_busy")
         with self._lock:
             with self._generation_lock:
                 self._require_native_retirement_ready()
@@ -612,6 +666,8 @@ class TransformersRuntime(LLMProviderBase):
         As with warm(), callers must run outside a generation-component borrow.
         This is a reloadable local cache shutdown, not a global retirement grant.
         """
+        if getattr(self._borrow_scope, "depth", 0):
+            raise ProviderNotAvailable("native_runtime_cache_busy")
         with self._lock:
             with self._generation_lock:
                 self._retire_loaded_pipeline()

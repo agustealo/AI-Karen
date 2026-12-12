@@ -221,7 +221,7 @@ jobs:
       - name: Prove exact native component retirement and shutdown fencing
         run: |
           pytest tests/core/model_runtime/test_model_execution_truth.py -q \
-            -k 'native_shutdown or native_component_retirement or native_cache_replacement or revalidates_registry_and_refreshes_endpoint_cache or credential_env_endpoints'
+            -k 'native_shutdown or native_component_retirement or native_cache_replacement or native_generation_identity or native_retarget or native_retirement_inside_borrow or revalidates_registry_and_refreshes_endpoint_cache or credential_env_endpoints'
 
       - name: Apply model download authority migrations
         run: |

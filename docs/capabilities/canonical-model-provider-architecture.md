@@ -417,3 +417,29 @@ post-replace I/O failure, concurrent noncooperating settings writers,
 independent explicit-root deployments, discovery projection failures and
 cross-process reload/boot recovery are not fully qualified. Do not
 activate destructive recovery or reference release on this evidence.
+
+KROOT-01D.2B.5C.12 — Native retention prerequisites.
+Previous library configuration gate passed 276 tests. Governed Soft
+Reasoning composition retained a strong model/tokenizer pair across
+preparation and exploration. NativeGenerationIdentity now captures
+weak component references only within an active exact borrow. Governed
+composition retains this non-owning identity, and later scopes reborrow
+under the same canonical generation lock. Dead or changed components
+(including replacements at the same path) cannot be admitted. This
+does not establish that external callers did not retain raw objects.
+Warm retargeting previously overwrote a live pipeline after loading the
+next model. It now drains existing loader/generation ownership, refuses
+unscoped exposures, verifies device cessation, and detaches the previous
+pipeline before loading a different target. A failed subsequent load can
+leave the instance unloaded; it must not certify stale generation.
+Warm, shutdown and targeted retirement reject calls within an active
+borrow rather than invert lock order. Ten new focused regressions cover
+non-owning exact identity, dead/replaced components, retarget order,
+failure/exposure denial and borrow lock-order protection.
+No durable release transition or production loader activation is granted.
+Weak references are not proof that tensor/storage/subobjects, external
+processes or independent embedding/helper owners have ceased. A future
+release must bind an actual admitted owner and qualified retirement
+evidence; never infer it from a detached pipeline, GC, lost connection
+or time. The existing logical quarantine also remains distinct from
+verified global retirement. Live Ollama acceptance is a separate gate.
