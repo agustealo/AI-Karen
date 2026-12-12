@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Disposable native builder dependency preflight. No candidate compilation,
-# package publication, runtime installation or host privilege changes.
+# Disposable native builder preflight followed by ordinary binary packaging.
+# No package publication, runtime installation or host privilege changes.
 set -euo pipefail
 arch="${1:?native architecture}"
 archive="${2:?authenticated source evidence}"
@@ -75,3 +75,5 @@ timeout 180s docker run --rm --network none --cap-drop ALL --security-opt no-new
     printf "native_debian_build_dependencies_verified\n"
 ' preflight "$arch" "$candidate_version" 2>&1 | tee "$output/preflight.txt"
 grep -qx native_debian_build_dependencies_verified "$output/preflight.txt"
+bash "$here/build_binary.sh" "$(cat "$output/builder-image-id.txt")" "$arch" \
+    "$candidate_version" "$output/binary-build"
