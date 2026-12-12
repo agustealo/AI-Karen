@@ -179,6 +179,8 @@ func descriptorKind(target string) string {
 		strings.HasPrefix(target, "ipc:["), strings.HasPrefix(target, "uts:["),
 		strings.HasPrefix(target, "time:["), strings.HasPrefix(target, "time_for_children:["):
 		return "namespace"
+	case target == "/sys/fs/cgroup/cpu.max":
+		return "cgroup_cpu_quota"
 	case target == "/sys/fs/cgroup" || strings.HasPrefix(target, "/sys/fs/cgroup/"):
 		return "cgroup_path"
 	case strings.HasPrefix(target, "/"):
@@ -188,7 +190,7 @@ func descriptorKind(target string) string {
 	}
 }
 
-func descriptorFlags(info string) (bool, error) {
+func descriptorFlags(info string) (uint64, error) {
 	count := 0
 	var flags uint64
 	for _, line := range strings.Split(info, "\n") {
@@ -199,14 +201,50 @@ func descriptorFlags(info string) (bool, error) {
 		count++
 		parsed, err := strconv.ParseUint(strings.TrimSpace(value), 8, 64)
 		if err != nil {
-			return false, errors.New("invalid descriptor flags")
+			return 0, errors.New("invalid descriptor flags")
 		}
 		flags = parsed
 	}
 	if count != 1 {
-		return false, errors.New("missing or duplicate descriptor flags")
+		return 0, errors.New("missing or duplicate descriptor flags")
 	}
-	return flags & uint64(syscall.O_CLOEXEC) != 0, nil
+	return flags, nil
+}
+
+// Go 1.26.11 keeps the scoped v2 cpu.max file open for container-aware
+// scheduling. No general cgroup exemption: verify exact identity and flags.
+func validateCPUQuotaFlags(flags uint64) error {
+	const oPath = 0x200000 // Linux O_PATH, identical on lab amd64 and arm64.
+	if flags&uint64(syscall.O_ACCMODE) != uint64(syscall.O_RDONLY) ||
+		flags&uint64(syscall.O_CLOEXEC) == 0 || flags&oPath != 0 {
+		return errors.New("CPU quota descriptor is not read-only close-on-exec")
+	}
+	return nil
+}
+
+func verifyCPUQuotaDescriptor(link string, flags uint64) error {
+	if err := validateCPUQuotaFlags(flags); err != nil {
+		return err
+	}
+	mountinfo, err := os.ReadFile("/proc/1/mountinfo")
+	if err != nil { return errors.New("egress cgroup mount evidence unavailable") }
+	membership, err := os.ReadFile("/proc/1/cgroup")
+	if err != nil { return errors.New("egress cgroup membership unavailable") }
+	if err = validateCgroupMount(string(mountinfo), string(membership)); err != nil {
+		return err
+	}
+	// Stat follows the proc magic link for metadata only; no FD duplication.
+	actual, err := os.Stat(link)
+	if err != nil { return errors.New("CPU quota descriptor identity unavailable") }
+	expected, err := os.Stat("/proc/1/root/sys/fs/cgroup/cpu.max")
+	if err != nil || !actual.Mode().IsRegular() || !os.SameFile(actual, expected) {
+		return errors.New("CPU quota descriptor identity mismatch")
+	}
+	var fs syscall.Statfs_t
+	if err = syscall.Statfs(link, &fs); err != nil || fs.Type != 0x63677270 {
+		return errors.New("CPU quota descriptor not on cgroup v2")
+	}
+	return nil
 }
 
 func egressDescriptorSnapshot() (map[int]observedDescriptor, error) {
@@ -237,11 +275,17 @@ func egressDescriptorSnapshot() (map[int]observedDescriptor, error) {
 		if err != nil || target != again {
 			return nil, errors.New("descriptor changed during readback")
 		}
-		cloexec, err := descriptorFlags(string(info))
+		flags, err := descriptorFlags(string(info))
 		if err != nil {
 			return nil, err
 		}
-		result[index] = observedDescriptor{descriptorKind(target), cloexec}
+		kind := descriptorKind(target)
+		if kind == "cgroup_cpu_quota" {
+			if err := verifyCPUQuotaDescriptor(link, flags); err != nil {
+				return nil, err
+			}
+		}
+		result[index] = observedDescriptor{kind, flags&uint64(syscall.O_CLOEXEC) != 0}
 	}
 	return result, nil
 }
@@ -264,7 +308,12 @@ func validateEgressDescriptors(snapshot map[int]observedDescriptor) error {
 			return errors.New("standard descriptor missing")
 		}
 	}
+	quotaCount := 0
 	for index, value := range snapshot {
+		if value.kind == "cgroup_cpu_quota" {
+			quotaCount++
+			if index <= 2 || !value.closeOnExec { return errors.New("unexpected CPU quota descriptor position or inheritance") }
+		}
 		if value.kind == "namespace" || value.kind == "cgroup_path" || value.kind == "other" {
 			return errors.New("unexpected descriptor category: " + value.kind)
 		}
@@ -272,6 +321,7 @@ func validateEgressDescriptors(snapshot map[int]observedDescriptor) error {
 			return errors.New("nonstandard descriptor lacks close-on-exec")
 		}
 	}
+	if quotaCount > 1 { return errors.New("multiple CPU quota descriptors") }
 	return nil
 }
 
@@ -300,7 +350,7 @@ func checkEgressDescriptors() error {
 		for _, value := range b {
 			counts[value.kind]++
 		}
-		for _, kind := range []string{"socket", "pipe", "anonymous", "filesystem_path"} {
+		for _, kind := range []string{"socket", "pipe", "anonymous", "filesystem_path", "cgroup_cpu_quota"} {
 			fmt.Printf("egress_descriptor_%s_count=%d\n", kind, counts[kind])
 		}
 		fmt.Println("egress_descriptor_snapshot_verified")
