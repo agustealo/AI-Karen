@@ -25,9 +25,9 @@ def load_model_download_settings() -> dict[str, Any]:
     legacy config_assets/settings.json path remains read-only compatibility
     input for older installations.
     """
-    from ai_karen_engine.config.config_manager import get_config_value
+    from ai_karen_engine.config.config_manager import read_config_snapshot
 
-    configured = get_config_value("model_download", default={})
+    configured = read_config_snapshot().get("model_download", {})
     if isinstance(configured, dict) and configured:
         return dict(configured)
 
@@ -152,4 +152,10 @@ def load_model_download_worker_settings() -> ModelDownloadWorkerSettings:
     ).validate()
 
 
-__all__ = ["ModelDownloadWorkerSettings", "load_model_download_worker_settings"]
+__all__ = [
+    "ModelDownloadWorkerSettings", "load_model_download_worker_settings",
+    "DEFAULT_DOWNLOAD_REGISTRY_NAME", "LEGACY_PROVIDER_REGISTRY_PATH",
+    "load_model_download_settings", "resolve_download_registry_path",
+    "registry_paths_alias", "legacy_registry_write_paths",
+    "installation_registry_reserved_paths",
+]

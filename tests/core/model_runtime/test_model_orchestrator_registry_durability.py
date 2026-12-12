@@ -397,3 +397,22 @@ def test_legacy_writer_rechecks_mutable_config_before_publication(tmp_path, monk
     with pytest.raises(legacy_module.RegistryValidationError):
         legacy.atomic_registry_update(lambda: None)
     assert legacy.registry_path.read_text(encoding="utf-8") == original
+
+
+def test_registry_settings_snapshot_has_no_config_publication_or_observers(tmp_path, monkeypatch):
+    from ai_karen_engine.config import config_manager
+    from ai_karen_engine.config.model_download import load_model_download_settings
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "config.json"
+    monkeypatch.setattr(config_manager, "CONFIG_PATH", path)
+    monkeypatch.setattr(config_manager, "notify_observers", lambda _: pytest.fail("observer called"))
+    monkeypatch.delenv("KARI_MODEL_DOWNLOAD", raising=False)
+    assert load_model_download_settings() == {}
+    assert not path.exists()
+
+    path.write_text(json.dumps({"model_download": {"registry_path": "first.json"}}), encoding="utf-8")
+    original = path.read_bytes()
+    monkeypatch.setenv("KARI_MODEL_DOWNLOAD", json.dumps({"registry_path": "override.json"}))
+    assert load_model_download_settings() == {"registry_path": "override.json"}
+    assert path.read_bytes() == original

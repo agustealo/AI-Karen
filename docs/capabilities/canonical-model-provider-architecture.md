@@ -92,3 +92,8 @@ The check is not a cross-process filesystem lock, cannot protect arbitrary
 independently passed constructor overrides that are not persisted, and
 does not resolve races with concurrent path replacement. Recovery and
 retirement of the legacy writer remain gated.
+
+The configuration owner exposes a non-publishing snapshot read that reuses
+its normalization and environment-override logic. Registry safety checks do
+not create configuration files, notify configuration observers or acquire the
+observer-publication lock. This avoids adding a registry/config lock inversion.
