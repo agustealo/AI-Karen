@@ -108,9 +108,12 @@ cmp "$work/expected" "$work/after"
 check_clean
 printf 'installed_after_begin\n'; cat "$work/after"; printf 'installed_after_end\n'
 printf 'configuration_after_begin\n'; config_evidence; printf 'configuration_after_end\n'
-for path in /usr/bin/nsenter /usr/bin/unshare /usr/bin/su /usr/bin/newgrp; do
+test "$(wc -l < payload.tsv)" -eq 5
+while IFS="$(printf '\t')" read -r path mode uid gid digest; do
     test -f "$path"
-    stat -c 'executable=%n mode=%a uid=%u gid=%g' "$path"
-    sha256sum "$path"
-done
+    test ! -L "$path"
+    test "$(stat -c '%a %u %g' "$path")" = "$mode $uid $gid"
+    printf '%s  %s\n' "$digest" "$path" | sha256sum -c -
+    stat -c 'executable_or_library=%n mode=%a uid=%u gid=%g' "$path"
+done < payload.tsv
 printf 'reviewed_runtime_eight_package_upgrade_verified\n'
