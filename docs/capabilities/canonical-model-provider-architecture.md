@@ -145,3 +145,29 @@ This is not durable removal intent or recovery: process death, DB commit
 failure, active inference admission, noncooperating writers and filesystem
 TOCTOU remain outside proof. Direct low-level callers are not globally
 fenced; retain historical evidence and do not certify irreversible removal.
+
+KROOT-01D.2B.5C.1 — Removal admission race containment.
+The shared registry fence now precedes target locks at job creation as well
+as removal/publication. Legacy import also takes this fence before its own
+import lock. Previously a removal could check for outstanding work and then
+race insertion of a different revision alias or overlapping target, because
+only its exact path lock was shared with new admissions. Real PostgreSQL
+regressions exercise new-revision, nested-path/different-model and legacy
+admission in both orderings. Downloads and staging remain parallel, but
+admission waits for governed filesystem mutation. No new lock identity or
+schema is introduced. This closes a transaction-window race only; it does
+not preserve the fence across process death or transaction termination.
+
+Durable removal design gate (not implemented): commit an authenticated,
+operation-bound removal intent before filesystem mutation; persist the
+exact target and prior installation receipt; deny overlapping admissions
+and publications while an unresolved intent exists even after restart;
+quarantine by validated same-filesystem rename with durable directory
+metadata; resolve registry detachment and outcome from committed evidence;
+restore only a proven matching quarantine when compensating; never purge
+on ambiguous transaction outcomes. Explicitly qualify inference-reference
+exclusion and tenant/actor authorization, recovery claim/replay, legacy
+import, partial failures, process death and commit uncertainty. The existing
+download publication journal is job/lease-bound and cannot be reused as
+removal authorization. Do not represent this design gate as executable
+recovery or retire prior registry assets on the strength of this change.

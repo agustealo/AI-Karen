@@ -400,6 +400,10 @@ class ModelDownloadRepository:
         }
         async with async_transaction_scope() as session:
             install_path = str(params["install_path"] or "").strip() or None
+            # Removal checks both model identity and overlapping path ranges.
+            # A target-only lock cannot prevent a new alias/child target from
+            # appearing after that check. Serialize admission with removal.
+            await _lock_publication_registry(session)
             await _lock_install_target(session, install_path)
             if install_path is not None:
                 existing_result = await session.execute(
@@ -1285,6 +1289,9 @@ class ModelDownloadRepository:
             return 0
         inserted = 0
         async with async_transaction_scope() as session:
+            # Legacy import can also introduce nonterminal jobs. Participate
+            # in the same admission fence before the import-specific lock.
+            await _lock_publication_registry(session)
             await session.execute(
                 text("SELECT pg_advisory_xact_lock(:lock_key)"),
                 {"lock_key": _MODEL_DOWNLOAD_IMPORT_LOCK},

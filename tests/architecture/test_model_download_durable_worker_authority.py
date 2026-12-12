@@ -284,3 +284,16 @@ def test_download_executor_stages_before_final_promotion() -> None:
     completion = execute.index("publication.complete", registry)
     assert staging < lease_check < publication_guard < journal < promotion < registry < completion
     assert "os.replace(staged_path, final_path)" in recovery
+
+def test_removal_and_all_job_admission_share_registry_fence() -> None:
+    repository = _read(REPOSITORY)
+    for method in ("create_job", "publication_guard", "removal_guard"):
+        body = _method_body(repository, method)
+        shared = body.index("await _lock_publication_registry(session)")
+        target = body.index("await _lock_install_target(session, install_path)")
+        assert shared < target
+    legacy_import = _method_body(repository, "import_legacy_jobs")
+    shared = legacy_import.index("await _lock_publication_registry(session)")
+    import_lock = legacy_import.index("_MODEL_DOWNLOAD_IMPORT_LOCK", shared)
+    insert = legacy_import.index("INSERT INTO public.model_download_jobs", import_lock)
+    assert shared < import_lock < insert

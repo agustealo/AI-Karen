@@ -531,3 +531,50 @@ async def test_removal_guard_rejects_nonterminal_target_and_blocks_new_same_targ
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+@pytest.mark.parametrize("admission", ["revision_alias", "nested_target", "legacy_import"])
+async def test_removal_fences_distinct_target_and_legacy_job_admission(admission: str) -> None:
+    repository = ModelDownloadRepository()
+    model_id = "test-owner/shared-target"
+    target = "/tmp/models/transformers/test-owner--shared-target/main"
+    alternate = (
+        target + "/nested"
+        if admission == "nested_target"
+        else "/tmp/models/transformers/test-owner--shared-target/alternate"
+    )
+    job_id = "mdl-removal-admission-" + admission
+    payload = _payload(job_id, alternate)
+    if admission == "nested_target":
+        # Exercise path overlap even when the model identity differs.
+        payload["model_id"] = "test-owner/other"
+    started = asyncio.Event()
+
+    async def admit():
+        started.set()
+        other = ModelDownloadRepository()
+        if admission == "legacy_import":
+            return await other.import_legacy_jobs([payload], max_attempts=3)
+        return await other.create_job(payload, max_attempts=3)
+
+    task = None
+    try:
+        async with repository.removal_guard(model_id=model_id, install_path=target) as available:
+            assert available
+            task = asyncio.create_task(admit())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.25)
+            assert await repository.get_job(job_id) is None
+        await asyncio.wait_for(task, timeout=10)
+        row = await repository.get_job(job_id)
+        assert row is not None
+        assert row["status"] == "queued"
+        assert row["install_path"] == alternate
+
+        # After admission commits, the reverse order must deny removal.
+        async with repository.removal_guard(model_id=model_id, install_path=target) as available:
+            assert not available
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
