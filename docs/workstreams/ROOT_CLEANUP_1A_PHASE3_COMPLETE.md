@@ -91,7 +91,7 @@ AI-Karen/
 │
 ├── LICENSE                     # License file
 ├── LICENSE-commercial.txt      # Commercial license
-├── model_registry.json         # Model registry configuration
+├── [former root flat registry] # Historical snapshot; now docs/archive/runtime-refactor/model_registry.json.txt
 ├── README.md                   # Main documentation
 ├── ROOT_CLEANUP_1A_REPORT.md   # Initial cleanup report
 └── ROOT_CLEANUP_1A_PHASE2_COMPLETE.md  # Phase 2 completion report
