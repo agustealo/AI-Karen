@@ -192,6 +192,7 @@ func transportFamily(protocol, target string) (string, error) {
 }
 
 func run(args []string) error {
+ if handled, err := runNamespaceEvidence(args); handled { return err }
  if len(args)==1 && args[0]=="socket-privilege" {return checkSocketPrivilege()}
  if len(args) == 2 && (args[0] == "dns-serve" || args[0] == "dns-serve6") {
   family := "4"

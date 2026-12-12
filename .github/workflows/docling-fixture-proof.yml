@@ -6,6 +6,9 @@ on:
     branches: [main]
     paths:
       - 'scripts/ci/docling-qualification/**'
+      - 'scripts/ci/retrieve_docling_calibration_handoff.py'
+      - 'scripts/ci/verify_deployment_revision.py'
+      - 'tests/ci/test_docling_calibration_host_retrieval.py'
       - '.github/workflows/docling-fixture-proof.yml'
   workflow_dispatch:
 
@@ -66,6 +69,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - name: Exercise host retrieval credential and evidence boundary offline
+        run: python3 -m unittest discover -s tests/ci -p test_docling_calibration_host_retrieval.py -v
       - name: Inventory tracked PDF and document-tool references
         run: |
           mkdir -p proof-evidence
