@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import uuid
 from dataclasses import replace
 from pathlib import Path
 
@@ -10,6 +12,7 @@ from ai_karen_engine.core.model_runtime.model_download_publication_recovery impo
     JOURNAL_NAME,
     MARKER_NAME,
     ModelDownloadPublicationRecoveryStore,
+    ModelRemovalQuarantineRecoveryRequired,
 )
 
 
@@ -250,3 +253,124 @@ def test_load_journal_rejects_non_uuid_source_lease(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="source lease token"):
         store.load_journal(stage_root)
+
+def _removal_fixture(tmp_path: Path):
+    root = tmp_path / "models"
+    source = root / "transformers" / "test-owner--test-model" / "main"
+    source.mkdir(parents=True)
+    (source / "weights.bin").write_bytes(b"original")
+    operation = {
+        "operation_id": str(uuid.uuid4()),
+        "model_id": "test-owner/test-model",
+        "install_path": str(source),
+        "delete_files": True,
+        "state": "prepared",
+        "prior_registry_entry": _base_registry_entry(source),
+    }
+    return root, source, operation
+
+
+def test_removal_quarantine_and_restore_are_replay_safe(tmp_path: Path) -> None:
+    root, source, operation = _removal_fixture(tmp_path)
+    store = ModelDownloadPublicationRecoveryStore()
+    quarantine = store.quarantine_removal_artifacts(operation=operation, models_root=root)
+    assert not source.exists()
+    assert (quarantine / "weights.bin").read_bytes() == b"original"
+    assert (quarantine.parent / "removal.json").is_file()
+    restarted = ModelDownloadPublicationRecoveryStore()
+    assert restarted.quarantine_removal_artifacts(operation=operation, models_root=root) == quarantine
+    restarted.restore_removal_artifacts(operation=operation, models_root=root)
+    assert (source / "weights.bin").read_bytes() == b"original"
+    assert not quarantine.exists()
+    restarted.restore_removal_artifacts(operation=operation, models_root=root)
+    assert (quarantine.parent / "removal.json").is_file()
+
+
+def test_removal_quarantine_preserves_evidence_on_rename_failure(tmp_path: Path, monkeypatch) -> None:
+    root, source, operation = _removal_fixture(tmp_path)
+    store = ModelDownloadPublicationRecoveryStore()
+    original_rename = os.rename
+
+    def interrupted(*_args, **_kwargs):
+        raise OSError("injected rename failure")
+
+    monkeypatch.setattr(os, "rename", interrupted)
+    with pytest.raises(ModelRemovalQuarantineRecoveryRequired):
+        store.quarantine_removal_artifacts(operation=operation, models_root=root)
+    assert (source / "weights.bin").read_bytes() == b"original"
+    directory = source.parent / (".karen-removal-" + uuid.UUID(operation["operation_id"]).hex)
+    assert (directory / "removal.json").is_file()
+    monkeypatch.setattr(os, "rename", original_rename)
+    quarantine = ModelDownloadPublicationRecoveryStore().quarantine_removal_artifacts(
+        operation=operation, models_root=root,
+    )
+    assert (quarantine / "weights.bin").read_bytes() == b"original"
+
+
+def test_removal_quarantine_replay_after_rename_durability_failure(tmp_path: Path, monkeypatch) -> None:
+    root, source, operation = _removal_fixture(tmp_path)
+    store = ModelDownloadPublicationRecoveryStore()
+    original_sync = store._sync_removal_directory
+
+    def interrupted(path):
+        if not source.exists():
+            raise OSError("injected post-rename fsync failure")
+        original_sync(path)
+
+    monkeypatch.setattr(store, "_sync_removal_directory", interrupted)
+    with pytest.raises(ModelRemovalQuarantineRecoveryRequired):
+        store.quarantine_removal_artifacts(operation=operation, models_root=root)
+    assert not source.exists()
+    restarted = ModelDownloadPublicationRecoveryStore()
+    quarantine = restarted.quarantine_removal_artifacts(operation=operation, models_root=root)
+    assert (quarantine / "weights.bin").read_bytes() == b"original"
+    restarted.restore_removal_artifacts(operation=operation, models_root=root)
+    assert (source / "weights.bin").read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("conflict", ["recreated_source", "foreign_quarantine", "changed_receipt"])
+def test_removal_restore_refuses_ambiguous_evidence(tmp_path: Path, conflict: str) -> None:
+    root, source, operation = _removal_fixture(tmp_path)
+    store = ModelDownloadPublicationRecoveryStore()
+    quarantine = store.quarantine_removal_artifacts(operation=operation, models_root=root)
+    if conflict == "recreated_source":
+        source.mkdir()
+        (source / "weights.bin").write_bytes(b"unrelated")
+    elif conflict == "foreign_quarantine":
+        quarantine.rename(quarantine.with_name("saved-original"))
+        quarantine.mkdir()
+        (quarantine / "weights.bin").write_bytes(b"unrelated")
+    else:
+        operation["prior_registry_entry"] = {**operation["prior_registry_entry"], "revision": "changed"}
+    with pytest.raises(ModelRemovalQuarantineRecoveryRequired):
+        store.restore_removal_artifacts(operation=operation, models_root=root)
+    assert quarantine.exists()
+    if conflict == "recreated_source":
+        assert (source / "weights.bin").read_bytes() == b"unrelated"
+        assert (quarantine / "weights.bin").read_bytes() == b"original"
+    elif conflict == "foreign_quarantine":
+        assert (quarantine.with_name("saved-original") / "weights.bin").read_bytes() == b"original"
+    else:
+        assert (quarantine / "weights.bin").read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("conflict", ["unbound_operation", "outside_root", "symlink", "occupied_quarantine"])
+def test_removal_quarantine_refuses_unverified_targets(tmp_path: Path, conflict: str) -> None:
+    root, source, operation = _removal_fixture(tmp_path)
+    store = ModelDownloadPublicationRecoveryStore()
+    if conflict == "unbound_operation":
+        operation["state"] = "completed"
+    elif conflict == "outside_root":
+        root = tmp_path / "other-root"
+        root.mkdir()
+    elif conflict == "symlink":
+        actual = source.with_name("original")
+        source.rename(actual)
+        source.symlink_to(actual, target_is_directory=True)
+    else:
+        directory = source.parent / (".karen-removal-" + uuid.UUID(operation["operation_id"]).hex)
+        directory.mkdir()
+        (directory / "unrelated").write_bytes(b"retain")
+    with pytest.raises(ModelRemovalQuarantineRecoveryRequired):
+        store.quarantine_removal_artifacts(operation=operation, models_root=root)
+    assert (source / "weights.bin").read_bytes() == b"original"

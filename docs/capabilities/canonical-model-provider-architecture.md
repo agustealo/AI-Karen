@@ -42,3 +42,276 @@ Outstanding: identify existing revision and evaluation persistence owners; prove
 - https://docs.ollama.com/api/openai-compatibility
 - https://docs.ollama.com/capabilities/structured-outputs
 - https://github.com/agustealo/AI-Karen/pull/1432
+
+
+## KROOT-01D.2B.1 — Default registry collision containment
+
+At `6bbdb9596df0cbd42c05ff4f8489788de1556557`, the legacy LLMRegistry provider writer and model-download
+installation ledger defaulted to the same file. Preserve the installation
+ledger path and its existing publication/recovery owner. The legacy
+compatibility cache instead defaults to the isolated path configured by
+`LEGACY_PROVIDER_REGISTRY_PATH` in the model-download configuration module.
+Provider registrations are rebuilt from configured adapters; do not import
+old health snapshots as readiness evidence. The old files remain intact.
+Legacy compatibility write and backup methods use the isolated instance path.
+The default paths are reserved against accidental reciprocal explicit aliases.
+The watcher now matches its instance path, not every same-named file.
+
+The installation loader recognizes historical provider-only snapshots as
+non-installation data, without rewriting the file during startup. Mixed
+provider/install records, malformed containers and ambiguous legacy lists
+fail with E_SCHEMA and require operator recovery. Existing installation
+maps and identifiable legacy installation lists retain their contents and
+pathname. This is containment, not a full installation schema migration.
+
+Limitations: arbitrary independently configured custom paths, concurrent
+cross-process writes, legacy model-entry compatibility consumers, the
+provider cache's own persistence/rollback semantics, and prior overwrite
+recovery still require audit and proof. Do not delete either tracked legacy
+snapshot or perform a production registry migration in this slice. The
+existing Model Download Durable Worker Gate executes the added regression
+cases, including both compatibility writers and restart preservation. No
+live production data or inference policy is modified. Exact-head CI and
+independent review are required.
+
+Follow-up: changed-file lint exposed the pre-existing missing E_DISK import in
+model-library root updates. Restore the typed disk failure and test that denied
+probe writes do not change the library or registry path. Apply installation
+identity and nonempty install-path validation consistently to mapping and list
+formats; conflicting identity or unidentified mapping records require recovery.
+This validates metadata shape, not physical artifact presence or admission.
+
+
+KROOT-01D.2B.3 extends the default containment to the persisted custom
+installation path and existing symlink/hard-link aliases. The existing
+model-download settings loader now lives in its configuration module and
+is reused by both callers. The legacy registry checks its primary, temporary
+and backup paths at construction and before persistence/rollback; the
+installation writer rejects the default compatibility cache and its sidecars.
+The check is not a cross-process filesystem lock, cannot protect arbitrary
+independently passed constructor overrides that are not persisted, and
+does not resolve races with concurrent path replacement. Recovery and
+retirement of the legacy writer remain gated.
+
+The configuration owner exposes a non-publishing snapshot read that reuses
+its normalization and environment-override logic. Registry safety checks do
+not create configuration files, notify configuration observers or acquire the
+observer-publication lock. This avoids adding a registry/config lock inversion.
+
+
+KROOT-01D.2B.4 — Governed shared-ledger publication fence. Distinct target
+paths previously held different PostgreSQL advisory locks but published
+the same registry document from per-instance snapshots. Extend the existing
+publication_guard with an installation-wide transaction-scoped advisory
+lock before its target and row locks; revalidate the lease after all locks.
+The download and staging phases stay parallel. Publication, compensation
+and interrupted recovery share that guard. Reload the durable registry in
+snapshot_registry_entry and replace_registry_entry to preserve changes from
+other canonical worker instances. Existing atomic replace/fsync and journal
+contracts remain unchanged. New regression cases cover independent registry
+instances and distinct-target PostgreSQL publication contention.
+
+Scope: this fences governed worker/recovery writes within the same PostgreSQL
+authority. Direct ModelOrchestratorService remove/download calls, direct
+private persistence, non-cooperating processes, rolling mixed-version
+workers, arbitrary path replacement and model-list freshness are not
+certified by this change. Direct model removal currently bypasses the
+publication guard; audit authorization, references and recovery before
+changing that path. Do not treat the advisory lock as a filesystem security
+boundary or claim all installation mutations are serialized.
+
+KROOT-01D.2B.5A — Removal failure containment, not governed removal.
+A recursive deletion failure now raises the existing typed disk error before
+registry replacement. The retained installation receipt supports diagnosis;
+it does not certify that partially deleted artifacts are usable. The existing
+missing-artifact and metadata-only detach semantics remain unchanged.
+A missing directory entry is distinguished from other lstat failures and
+dangling symlinks. This is a narrow outcome-integrity correction. The direct
+removal path still requires verified target ownership, active-use exclusion,
+shared publication fencing, durable removal intent, recoverable quarantine,
+crash/commit recovery and authorized terminal audit. Do not retire historical
+registry evidence or claim removal is crash-atomic on this basis.
+
+KROOT-01D.2B.5B — Administrative removal admission and coordination.
+The runtime-admin route delegates to the existing download control service.
+Validate the stored install alias against its channel namespace (not the
+resolved remote revision), reject unresolved/symlink targets, re-read the
+receipt after the shared registry and target locks, and deny outstanding
+download work for the model or overlapping path. The orchestrator refuses
+pinned, outside-root, registry-containing, hidden and overlapping registered
+artifact paths. Cancellation waits for recursive deletion to stop before
+unwinding the caller's fence. No synthetic download job grants removal.
+This is not durable removal intent or recovery: process death, DB commit
+failure, active inference admission, noncooperating writers and filesystem
+TOCTOU remain outside proof. Direct low-level callers are not globally
+fenced; retain historical evidence and do not certify irreversible removal.
+
+KROOT-01D.2B.5C.1 — Removal admission race containment.
+The shared registry fence now precedes target locks at job creation as well
+as removal/publication. Legacy import also takes this fence before its own
+import lock. Previously a removal could check for outstanding work and then
+race insertion of a different revision alias or overlapping target, because
+only its exact path lock was shared with new admissions. Real PostgreSQL
+regressions exercise new-revision, nested-path/different-model and legacy
+admission in both orderings. Downloads and staging remain parallel, but
+admission waits for governed filesystem mutation. No new lock identity or
+schema is introduced. This closes a transaction-window race only; it does
+not preserve the fence across process death or transaction termination.
+
+Durable removal design gate (not implemented): commit an authenticated,
+operation-bound removal intent before filesystem mutation; persist the
+exact target and prior installation receipt; deny overlapping admissions
+and publications while an unresolved intent exists even after restart;
+quarantine by validated same-filesystem rename with durable directory
+metadata; resolve registry detachment and outcome from committed evidence;
+restore only a proven matching quarantine when compensating; never purge
+on ambiguous transaction outcomes. Explicitly qualify inference-reference
+exclusion and tenant/actor authorization, recovery claim/replay, legacy
+import, partial failures, process death and commit uncertainty. The existing
+download publication journal is job/lease-bound and cannot be reused as
+removal authorization. Do not represent this design gate as executable
+recovery or retire prior registry assets on the strength of this change.
+
+KROOT-01D.2B.5C.2 prerequisite repair — the C.1 PostgreSQL legacy
+admission case exposed an existing asyncpg timestamp bind failure.
+Legacy JSON timestamp strings now normalize to timezone-aware UTC
+datetime objects before insertion. Explicit offsets and UTC-naive legacy
+values preserve their instant; missing values retain the import-time
+default. Malformed timestamps abort the entire import transaction, leaving
+the source available for reconciliation. New PostgreSQL regressions cover
+timestamp variants, completion timestamps, replay and batch rollback.
+This is a prerequisite repair, not a durable removal-intent implementation.
+
+KROOT-01D.2B.5C.3 — Persistent prepared-removal reservation.
+A new server-owned PostgreSQL relation in the canonical migration chain
+binds operation UUID, verified actor/tenant identity supplied by the trusted
+caller, model/target, deletion mode and exact prior installation receipt.
+It supports only immutable prepared state in this slice; identical replay
+returns the same record and mismatched replay is denied. Admission checks
+and inserts share the existing registry/target lock order. New jobs,
+nonterminal legacy imports, publication/recovery and direct administrative
+removal guard reject conflicting prepared intents across transaction release
+and independent repository instances. No download cleanup expires intents.
+RLS and explicit ACL revoke client access; no public API or filesystem
+mutation creates a reservation yet. Authentication, namespace/reference
+validation and proof of recovery are still service-layer prerequisites.
+No automatic clearing, destructive activation, quarantine, terminal outcome
+or process-crash recovery is claimed. Future migrations may introduce only
+evidence-backed transitions once that lifecycle is wired and qualified.
+
+KROOT-01D.2B.5C.4 review correction — the prepared-intent replay comparison
+uses PostgreSQL jsonb equality, not Python mapping equality (which equates
+JSON booleans and numbers). The shared registry fence already serializes
+preparation, so immutable replay requires no writable row lock or expanded
+service-role privileges. Metadata-only removal preserves historical receipts
+after a library-root change: the stored path stays fenced, exact JSON
+receipt comparison is required, and namespace validation remains mandatory
+for destructive removal. Tests exercise real JSON type substitution,
+root-change detach, destructive denial, contention and receipt changes.
+
+KROOT-01D.2B.5C.4 — Reversible removal filesystem primitive.
+The existing publication recovery store now owns operation-bound removal
+quarantine and restoration helpers. Given a trusted prepared receipt and
+validated library root, derive a private sibling directory from the
+operation UUID; persist a receipt binding the operation, model, path, prior
+registry digest and source directory device/inode before rename. Use
+same-filesystem directory rename, never recursive deletion, then strictly
+fsync both affected directories. Retry revalidates the evidence and
+directory identity; restoration never overwrites a recreated installation,
+accepts only the matching directory, and retains the receipt. Ambiguous
+locations, unverified targets, missing/tampered receipts and filesystem
+durability failures require reconciliation. The primitive assumes a trusted
+local filesystem and a caller holding the canonical lifecycle fence;
+directory identity is evidence, not content authentication, and hostile
+noncooperating filesystem races or unstable inode identity across storage
+migration are not certified. A crash before local receipt creation can
+leave an empty quarantine directory; fail closed without moving artifacts.
+No registry detachment, execution admission, database terminal transition,
+automatic compensation, API activation or purge is introduced here.
+The existing direct removal path is not upgraded to durable removal by
+this primitive. Recovery must choose the authorized direction from durable
+state before calling either helper, and must prove inference-reference
+exclusion. New filesystem regressions cover rename/fsync interruption,
+replay, restoration, conflicting artifacts and invalid targets.
+
+KROOT-01D.2B.5C.5 — Recovery milestones and registry compensation.
+Migration 86 permits only prepared -> quarantined -> restore_requested ->
+restored, preserves immutable receipt identity and grants the service role
+UPDATE on state only. All states still exclude conflicting lifecycle work.
+An internal, non-API reconciliation method reads the committed operation
+under existing global/target locks with original actor and tenant binding.
+Forward reconciliation quarantines verified artifacts and durably detaches
+the registry before recording quarantined. If the registry was already
+detached, verify existing quarantine rather than moving a new source.
+A restoration request persists its direction in a separate transaction;
+later reconciliation restores matching artifacts and original registry
+evidence before recording restored. Completed milestone replay verifies
+both locations without guessing or moving artifacts. Failure or ambiguous
+commit leaves durable exclusion; re-read committed state before acting.
+Shared path protection is reused by both removal paths, and cancellation
+waits for filesystem I/O before unwinding the fence. No operation is
+released, purged, automatically scheduled or exposed through an API.
+The trusted internal caller still requires authenticated reference
+admission before production activation. Tests cover actual database plus
+filesystem replay and compensation, illegal transitions and actor binding.
+Real process-kill, connection-loss/commit-uncertainty, storage migration,
+active inference and noncooperating writer proofs remain outstanding.
+
+KROOT-01D.2B.5C.6 — Process-death qualification and reference boundary.
+The canonical native Transformers runtime owns loaded components and its
+generation lock; borrow_generation_components enforces exact loaded path
+and component identity. GovernedToolModelAdmission owns policy, execution
+budget and deadline, and drains admitted native worker futures on
+cancellation; neither contract establishes installation-wide artifact
+reference exclusion. HTTP provider execution can target independently
+managed local/LAN/remote endpoints: transport cancellation does not prove
+remote retirement or filesystem ownership. Legacy ModelStore still contains
+SQLite metadata and a deletion method; its caller reachability and
+retirement remain separate audit gates. Local discovery scans configured
+roots and skips dot-prefixed immediate children; this is not an admission
+or persistent exclusion guarantee for aliases or other discovery paths.
+Do not wire removal into inference via a process-local counter, request
+deadline, provider/model name alone or an expiring lease that can outlive
+actual native work. Bind exact validated installation identity at actual
+load/borrow/dispatch ownership boundaries, account for retained components,
+drain/retire before release, and deny destructive admission when external
+ownership or active references cannot be proven. No inference exclusion
+implementation is certified here.
+
+Six new real PostgreSQL/subprocess integration cases kill a separate
+reconciliation process with SIGKILL after the actual milestone UPDATE but
+before transaction commit, or after the reconciliation transaction commits
+but before any caller receives its result. Exercise quarantine, separate
+restoration decision and restoration. Verify surviving artifact bytes,
+registry evidence including unrelated entries, committed database state,
+persistent admission denial and replay in the authorized direction.
+Before-commit connection termination must roll back SQL; after-commit
+response loss must preserve the milestone. These are bounded process-death
+and lost-acknowledgement cases, not arbitrary network partition, database
+crash/power loss or uncertain device retirement proof. No production
+activation, release or purge is introduced.
+
+KROOT-01D.2B.5C.7 — Local native retirement prerequisite.
+ModelManager.resolve_runtime owns endpoint-selected runtime caching;
+_execute_admitted_native resolves the concrete native target, reserves
+policy/budget, and runs generate_text_with_model under the owned worker
+deadline. TransformersRuntime.warm owns model/tokenizer load and
+placement under loader then generation lock. The existing component
+borrow binds the exact path and object identities. Previously shutdown
+only logged and did not retire the pipeline. Shutdown now drains loader
+and generation locks in the existing order, verifies actual device
+cessation, and detaches the local pipeline only on success. The exact
+component retirement operation additionally rejects a changed path/model/
+tokenizer. It shares the existing process-wide retirement hold and device
+fence; failed synchronization preserves the pipeline and blocks subsequent
+native work. Runtime construction and later authorized warming remain
+unchanged. The existing focused workflow now runs nine native retirement
+regressions covering stale identity, device order, failure and concurrent
+load/borrow exclusion. These are local ownership contracts, not proof
+of GPU memory release, cross-process reference retirement or artifact
+deletion eligibility. ModelManager cache replacement does not yet
+explicitly retire old instances. generation_components can expose raw
+objects outside its lock; embedding manager and core helper runtime
+independently load SentenceTransformer artifacts. Trace and govern
+these consumers before a durable reference-release contract. No new
+reference authority, removal activation or purge in this slice.

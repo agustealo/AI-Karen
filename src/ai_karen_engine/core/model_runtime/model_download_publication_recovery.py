@@ -7,9 +7,11 @@ job after process death or transaction-commit failure.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import stat
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,6 +22,10 @@ JOURNAL_SCHEMA_VERSION = 1
 JOURNAL_NAME = "publication.json"
 MARKER_NAME = ".karen-publication.json"
 REGISTRY_PROVENANCE_KEY = "_karen_publication"
+
+
+class ModelRemovalQuarantineRecoveryRequired(RuntimeError):
+    """Removal evidence is ambiguous; retain every surviving artifact."""
 
 
 class ModelDownloadPublicationRecoveryRequired(RuntimeError):
@@ -309,6 +315,222 @@ class ModelDownloadPublicationRecoveryStore:
         self._remove_path(stage_root)
 
     @staticmethod
+    def _removal_directory_identity(path: Path) -> Optional[tuple[int, int]]:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(info.st_mode):
+            raise ModelRemovalQuarantineRecoveryRequired(
+                "Removal target is not a real directory"
+            )
+        return info.st_dev, info.st_ino
+
+    @staticmethod
+    def _sync_removal_directory(path: Path) -> None:
+        # Unlike best-effort publication cleanup, removal evidence must
+        # surface directory durability failures before reporting success.
+        fd = os.open(
+            path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _removal_paths(
+        operation: Mapping[str, Any], models_root: Path,
+    ) -> tuple[Path, Path, dict[str, Any]]:
+        """Derive paths from a trusted prepared receipt, never journal paths.
+
+        The caller must hold the canonical lifecycle fence and establish
+        authorization, reference exclusion and namespace ownership. These
+        filesystem helpers grant none of those permissions.
+        """
+        try:
+            operation_id = uuid.UUID(str(operation["operation_id"]))
+            model_id = operation["model_id"]
+            source = Path(operation["install_path"])
+            prior = operation["prior_registry_entry"]
+            root = models_root.resolve(strict=True)
+            if (
+                not operation_id.int
+                or operation.get("state") not in (
+                    "prepared", "quarantined", "restore_requested", "restored",
+                )
+                or operation.get("delete_files") is not True
+                or not isinstance(model_id, str) or not model_id
+                or not isinstance(prior, Mapping)
+                or prior.get("install_path") != str(source)
+                or prior.get("model_id", model_id) != model_id
+                or prior.get("pinned")
+                or not source.is_absolute()
+                or source != source.resolve()
+                or source == root or not source.is_relative_to(root)
+                or any(part.startswith(".") for part in source.relative_to(root).parts)
+            ):
+                raise ValueError("Unverified removal target")
+            receipt_digest = hashlib.sha256(
+                json.dumps(dict(prior), sort_keys=True, separators=(",", ":"),
+                           allow_nan=False).encode("utf-8")
+            ).hexdigest()
+            directory = source.parent / (".karen-removal-" + operation_id.hex)
+            identity = {
+                "schema_version": 1,
+                "operation_id": str(operation_id),
+                "model_id": model_id,
+                "install_path": str(source),
+                "receipt_sha256": receipt_digest,
+            }
+            return source, directory, identity
+        except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+            raise ModelRemovalQuarantineRecoveryRequired(
+                "Removal target or operation evidence cannot be verified"
+            ) from exc
+
+    def _load_removal_identity(
+        self, directory: Path, expected: Mapping[str, Any],
+    ) -> tuple[int, int]:
+        if self._removal_directory_identity(directory) is None:
+            raise ModelRemovalQuarantineRecoveryRequired(
+                "Removal quarantine evidence is missing"
+            )
+        journal = directory / "removal.json"
+        try:
+            info = journal.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+                raise ValueError("Invalid quarantine receipt file")
+            raw = json.loads(journal.read_text(encoding="utf-8"))
+            if (
+                not isinstance(raw, dict)
+                or set(raw) != set(expected) | {"device", "inode"}
+                or type(raw.get("schema_version")) is not int
+                or any(raw.get(key) != value for key, value in expected.items())
+                or type(raw.get("device")) is not int
+                or type(raw.get("inode")) is not int
+                or raw["device"] < 0 or raw["inode"] <= 0
+            ):
+                raise ValueError("Quarantine receipt does not match operation")
+            return raw["device"], raw["inode"]
+        except (OSError, ValueError, TypeError) as exc:
+            raise ModelRemovalQuarantineRecoveryRequired(
+                "Removal quarantine evidence cannot be verified"
+            ) from exc
+
+    def _move_removal_artifacts(
+        self, *, source: Path, directory: Path, expected_identity: tuple[int, int],
+        restore: bool,
+    ) -> None:
+        quarantined = directory / "artifacts"
+        origin, destination = (quarantined, source) if restore else (source, quarantined)
+        origin_identity = self._removal_directory_identity(origin)
+        destination_identity = self._removal_directory_identity(destination)
+        if origin_identity == expected_identity and destination_identity is None:
+            # Both names are on the same filesystem; no copy or recursive
+            # deletion. The lifecycle fence excludes cooperating writers.
+            os.rename(origin, destination)
+        elif origin_identity is None and destination_identity == expected_identity:
+            # The rename already happened, possibly before a lost response
+            # or directory fsync failure. Revalidate and re-sync on replay.
+            pass
+        else:
+            raise ModelRemovalQuarantineRecoveryRequired(
+                "Removal artifact locations or identities are ambiguous"
+            )
+        if (
+            self._removal_directory_identity(origin) is not None
+            or self._removal_directory_identity(destination) != expected_identity
+        ):
+            raise ModelRemovalQuarantineRecoveryRequired(
+                "Removal artifact movement cannot be verified"
+            )
+        self._sync_removal_directory(directory)
+        self._sync_removal_directory(source.parent)
+
+    def quarantine_removal_artifacts(
+        self, *, operation: Mapping[str, Any], models_root: Path,
+    ) -> Path:
+        """Prepare durable local evidence and atomically quarantine a directory.
+
+        Does not detach the registry, mark a database outcome or purge data.
+        An interrupted operation retains its prepared database reservation.
+        Only use under an authorized lifecycle fence with trusted paths.
+        """
+        source, directory, expected = self._removal_paths(operation, models_root)
+        try:
+            if self._removal_directory_identity(directory) is None:
+                identity = self._removal_directory_identity(source)
+                if identity is None:
+                    raise ModelRemovalQuarantineRecoveryRequired(
+                        "Removal source directory is missing"
+                    )
+                directory.mkdir(mode=0o700)
+                self._sync_removal_directory(source.parent)
+                self._atomic_write_json(
+                    directory / "removal.json",
+                    {**expected, "device": identity[0], "inode": identity[1]},
+                )
+                self._sync_removal_directory(directory)
+            identity = self._load_removal_identity(directory, expected)
+            # Ensure the evidence is durable on retry before moving anything.
+            self._sync_removal_directory(directory)
+            self._sync_removal_directory(source.parent)
+            self._move_removal_artifacts(
+                source=source, directory=directory, expected_identity=identity,
+                restore=False,
+            )
+            return directory / "artifacts"
+        except OSError as exc:
+            raise ModelRemovalQuarantineRecoveryRequired(
+                "Removal quarantine interrupted; retain operation evidence"
+            ) from exc
+
+    def verify_removal_artifacts(
+        self, *, operation: Mapping[str, Any], models_root: Path, restored: bool,
+    ) -> None:
+        """Verify existing evidence without choosing a movement direction."""
+        source, directory, expected = self._removal_paths(operation, models_root)
+        try:
+            identity = self._load_removal_identity(directory, expected)
+            quarantined = directory / "artifacts"
+            origin, destination = (quarantined, source) if restored else (source, quarantined)
+            if (
+                self._removal_directory_identity(origin) is not None
+                or self._removal_directory_identity(destination) != identity
+            ):
+                raise ModelRemovalQuarantineRecoveryRequired(
+                    "Removal artifact evidence does not match committed direction"
+                )
+            self._sync_removal_directory(directory)
+            self._sync_removal_directory(source.parent)
+        except OSError as exc:
+            raise ModelRemovalQuarantineRecoveryRequired(
+                "Removal evidence durability could not be verified"
+            ) from exc
+
+    def restore_removal_artifacts(
+        self, *, operation: Mapping[str, Any], models_root: Path,
+    ) -> None:
+        """Restore only matching quarantined artifacts; retain journal evidence.
+
+        The caller must independently prove compensation is authorized by
+        committed lifecycle state. This helper never chooses rollback.
+        """
+        source, directory, expected = self._removal_paths(operation, models_root)
+        try:
+            identity = self._load_removal_identity(directory, expected)
+            self._move_removal_artifacts(
+                source=source, directory=directory, expected_identity=identity,
+                restore=True,
+            )
+        except OSError as exc:
+            raise ModelRemovalQuarantineRecoveryRequired(
+                "Removal restoration interrupted; retain operation evidence"
+            ) from exc
+
+    @staticmethod
     def _remove_path(path: Path) -> None:
         if not path.exists():
             return
@@ -343,4 +565,5 @@ __all__ = [
     "ModelDownloadPublicationJournal",
     "ModelDownloadPublicationRecoveryRequired",
     "ModelDownloadPublicationRecoveryStore",
+    "ModelRemovalQuarantineRecoveryRequired",
 ]

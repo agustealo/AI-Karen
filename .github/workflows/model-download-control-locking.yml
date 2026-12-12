@@ -218,6 +218,11 @@ jobs:
             tests/core/model_runtime/test_plugin_model_recommendation_tenant_truth.py \
             -q
 
+      - name: Prove exact native component retirement and shutdown fencing
+        run: |
+          pytest tests/core/model_runtime/test_model_execution_truth.py -q \
+            -k 'native_shutdown or native_component_retirement'
+
       - name: Apply model download authority migrations
         run: |
           psql "$MODEL_DOWNLOAD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 \
@@ -230,6 +235,10 @@ jobs:
             -f supabase/migrations/20261025010000_42_model_download_tenant_ownership.sql
           psql "$MODEL_DOWNLOAD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 \
             -f supabase/migrations/20261117193000_63_model_download_transport.sql
+          psql "$MODEL_DOWNLOAD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -f supabase/migrations/20261212010000_85_model_download_removal_intent.sql
+          psql "$MODEL_DOWNLOAD_TEST_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -f supabase/migrations/20261212020000_86_model_download_removal_recovery.sql
 
       - name: Prove requested-state lease accounting in PostgreSQL
         run: pytest tests/integration/test_model_download_requested_state_leases.py -q

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import signal
+import sys
 import uuid
-from typing import Any
+from typing import Any, Iterator
+from datetime import datetime, timezone
 
 import psycopg
 import pytest
@@ -50,10 +54,10 @@ def _payload(job_id: str, install_path: str) -> dict[str, Any]:
 
 
 @pytest.fixture(autouse=True)
-def reset_download_authority() -> None:
+def reset_download_authority() -> Iterator[None]:
     assert DATABASE_URL is not None
     with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
-        connection.execute("TRUNCATE TABLE public.model_download_jobs")
+        connection.execute("TRUNCATE TABLE public.model_download_jobs, public.model_removal_operations")
         connection.execute(
             """
             INSERT INTO public.model_download_runtime_settings (
@@ -63,6 +67,12 @@ def reset_download_authority() -> None:
             SET max_concurrent_downloads = EXCLUDED.max_concurrent_downloads
             """
         )
+
+    try:
+        yield
+    finally:
+        with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+            connection.execute("TRUNCATE TABLE public.model_removal_operations")
 
 
 async def test_concurrent_create_reuses_one_nonterminal_target_owner() -> None:
@@ -426,4 +436,604 @@ async def test_owned_single_job_lookup_isolated_by_tenant_and_user() -> None:
         await repository.get_owned_job(
             job_id="mdl-owned-one", tenant_id="default",
             user_id="integration-test",
+        )
+
+
+async def test_distinct_install_targets_serialize_shared_registry_publication(tmp_path) -> None:
+    from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import ModelOrchestratorService
+
+    assert DATABASE_URL is not None
+    model_ids = ("test-owner/shared-ledger-a", "test-owner/shared-ledger-b")
+    job_ids = ("mdl-shared-ledger-a", "mdl-shared-ledger-b")
+    tokens = (str(uuid.uuid4()), str(uuid.uuid4()))
+    targets = tuple(str(tmp_path / model_id.replace("/", "--")) for model_id in model_ids)
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        for job_id, model_id, token, target in zip(job_ids, model_ids, tokens, targets):
+            connection.execute(
+                """
+                INSERT INTO public.model_download_jobs (
+                    job_id, model_id, channel_id, storage_key, status, message,
+                    install_path, max_attempts, attempt_count, lease_owner, lease_token,
+                    lease_expires_at, heartbeat_at, started_at, created_at, available_at
+                ) VALUES (
+                    %s, %s, 'core_runtime_transformers', 'transformers', 'promoting',
+                    'Promoting staged artifacts', %s, 3, 1, 'worker', %s::uuid,
+                    clock_timestamp() + interval '30 seconds',
+                    now(), now(), now(), now()
+                )
+                """,
+                (job_id, model_id, target, token),
+            )
+
+    config = {"models_root": str(tmp_path), "registry_path": str(tmp_path / "installations.json")}
+    first = ModelOrchestratorService(config)
+    second = ModelOrchestratorService(config)
+    started = asyncio.Event()
+    entered = asyncio.Event()
+
+    def entry(index):
+        return {"model_id": model_ids[index], "revision": "fixture",
+                "storage_key": "transformers", "install_path": targets[index]}
+
+    async def publish_second():
+        started.set()
+        async with ModelDownloadRepository().publication_guard(
+            job_id=job_ids[1], lease_token=tokens[1], install_path=targets[1],
+        ) as publication:
+            assert publication is not None
+            entered.set()
+            assert await second.snapshot_registry_entry(model_ids[0]) == entry(0)
+            await second.replace_registry_entry(model_ids[1], entry(1))
+            await publication.complete({"install_path": targets[1]})
+
+    task = None
+    try:
+        async with ModelDownloadRepository().publication_guard(
+            job_id=job_ids[0], lease_token=tokens[0], install_path=targets[0],
+        ) as publication:
+            assert publication is not None
+            task = asyncio.create_task(publish_second())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(entered.wait(), timeout=0.25)
+            await first.replace_registry_entry(model_ids[0], entry(0))
+            await publication.complete({"install_path": targets[0]})
+        await asyncio.wait_for(task, timeout=10)
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    restarted = ModelOrchestratorService(config)
+    for index in range(2):
+        assert await restarted.snapshot_registry_entry(model_ids[index]) == entry(index)
+        row = await ModelDownloadRepository().get_job(job_ids[index])
+        assert row is not None and row["status"] == "completed"
+
+async def test_removal_guard_rejects_nonterminal_target_and_blocks_new_same_target() -> None:
+    repository = ModelDownloadRepository()
+    target = "/tmp/models/transformers/test-owner--shared-target/main"
+    model_id = "test-owner/shared-target"
+    job = await repository.create_job(_payload("mdl-removal-existing", target), max_attempts=3)
+    async with repository.removal_guard(model_id=model_id, install_path=target) as available:
+        assert not available
+    await repository.cancel_job(job["job_id"])
+
+    started = asyncio.Event()
+
+    async def create_again():
+        started.set()
+        return await ModelDownloadRepository().create_job(
+            _payload("mdl-removal-next", target), max_attempts=3,
+        )
+
+    task = None
+    try:
+        async with repository.removal_guard(model_id=model_id, install_path=target) as available:
+            assert available
+            task = asyncio.create_task(create_again())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.25)
+        row = await asyncio.wait_for(task, timeout=10)
+        assert row["job_id"] == "mdl-removal-next"
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+@pytest.mark.parametrize("admission", ["revision_alias", "nested_target", "legacy_import"])
+async def test_removal_fences_distinct_target_and_legacy_job_admission(admission: str) -> None:
+    repository = ModelDownloadRepository()
+    model_id = "test-owner/shared-target"
+    target = "/tmp/models/transformers/test-owner--shared-target/main"
+    alternate = (
+        target + "/nested"
+        if admission == "nested_target"
+        else "/tmp/models/transformers/test-owner--shared-target/alternate"
+    )
+    job_id = "mdl-removal-admission-" + admission
+    payload = _payload(job_id, alternate)
+    if admission == "nested_target":
+        # Exercise path overlap even when the model identity differs.
+        payload["model_id"] = "test-owner/other"
+    started = asyncio.Event()
+
+    async def admit():
+        started.set()
+        other = ModelDownloadRepository()
+        if admission == "legacy_import":
+            return await other.import_legacy_jobs([payload], max_attempts=3)
+        return await other.create_job(payload, max_attempts=3)
+
+    task = None
+    try:
+        async with repository.removal_guard(model_id=model_id, install_path=target) as available:
+            assert available
+            task = asyncio.create_task(admit())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.25)
+            assert await repository.get_job(job_id) is None
+        await asyncio.wait_for(task, timeout=10)
+        row = await repository.get_job(job_id)
+        assert row is not None
+        assert row["status"] == "queued"
+        assert row["install_path"] == alternate
+
+        # After admission commits, the reverse order must deny removal.
+        async with repository.removal_guard(model_id=model_id, install_path=target) as available:
+            assert not available
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+@pytest.mark.parametrize("timestamp", [
+    "2026-10-01T10:30:00+03:00",
+    "2026-10-01T07:30:00Z",
+    "2026-10-01T07:30:00",
+    datetime(2026, 10, 1, 7, 30, tzinfo=timezone.utc),
+])
+async def test_legacy_import_preserves_timestamp_instant_and_replay(timestamp: Any) -> None:
+    repository = ModelDownloadRepository()
+    payload = _payload("mdl-legacy-timestamp", "/tmp/models/legacy-timestamp")
+    payload.update(status="completed", created_at=timestamp, updated_at=timestamp)
+    assert await repository.import_legacy_jobs([payload], max_attempts=3) == 1
+    row = await repository.get_job(payload["job_id"])
+    expected = datetime(2026, 10, 1, 7, 30, tzinfo=timezone.utc)
+    assert row is not None
+    assert row["created_at"] == expected
+    assert row["updated_at"] == expected
+    assert row["completed_at"] == expected
+    assert row["status"] == "completed"
+    assert await repository.import_legacy_jobs([payload], max_attempts=3) == 0
+
+
+async def test_invalid_legacy_timestamp_rolls_back_import_batch() -> None:
+    repository = ModelDownloadRepository()
+    valid = _payload("mdl-valid-legacy", "/tmp/models/valid-legacy")
+    invalid = _payload("mdl-invalid-legacy", "/tmp/models/invalid-legacy")
+    invalid["updated_at"] = "not-a-timestamp"
+    with pytest.raises(ValueError, match="Invalid legacy model download timestamp"):
+        await repository.import_legacy_jobs([valid, invalid], max_attempts=3)
+    assert await repository.get_job(valid["job_id"]) is None
+    assert await repository.get_job(invalid["job_id"]) is None
+
+def _removal_intent() -> dict[str, Any]:
+    model_id = "test-owner/shared-target"
+    install_path = "/tmp/models/transformers/test-owner--shared-target/main"
+    return {
+        "operation_id": str(uuid.uuid4()),
+        "actor_id": str(uuid.uuid4()),
+        "tenant_id": str(uuid.uuid4()),
+        "model_id": model_id,
+        "install_path": install_path,
+        "delete_files": True,
+        "prior_registry_entry": {
+            "model_id": model_id, "install_path": install_path,
+            "storage_key": "transformers", "revision": "resolved",
+        },
+    }
+
+
+async def test_removal_intent_commits_and_replays_across_repository_instances() -> None:
+    intent = _removal_intent()
+    first = await ModelDownloadRepository().prepare_removal_intent(**intent)
+    replay = await ModelDownloadRepository().prepare_removal_intent(**intent)
+    assert first == replay
+    assert first["state"] == "prepared"
+    assert first["prior_registry_entry"] == intent["prior_registry_entry"]
+    assert str(first["operation_id"]) == intent["operation_id"]
+    assert str(first["actor_id"]) == intent["actor_id"]
+    assert str(first["tenant_id"]) == intent["tenant_id"]
+    # Persisted reservation, not a held transaction, prevents new operations.
+    async with ModelDownloadRepository().removal_guard(
+        model_id=intent["model_id"], install_path=intent["install_path"],
+    ) as available:
+        assert not available
+
+
+@pytest.mark.parametrize("changed", ["actor_id", "tenant_id", "delete_files", "prior_registry_entry"])
+async def test_removal_intent_replay_rejects_changed_identity_or_evidence(changed: str) -> None:
+    intent = _removal_intent()
+    repository = ModelDownloadRepository()
+    first = await repository.prepare_removal_intent(**intent)
+    changed_intent = dict(intent)
+    if changed in ("actor_id", "tenant_id"):
+        changed_intent[changed] = str(uuid.uuid4())
+    elif changed == "delete_files":
+        changed_intent[changed] = False
+    else:
+        changed_intent[changed] = {**intent[changed], "revision": "changed"}
+    with pytest.raises(PermissionError, match="model_removal_intent_unavailable"):
+        await ModelDownloadRepository().prepare_removal_intent(**changed_intent)
+    assert await repository.prepare_removal_intent(**intent) == first
+
+
+@pytest.mark.parametrize("admission", ["same_model", "nested", "ancestor", "legacy"])
+async def test_committed_removal_intent_blocks_conflicting_admissions(admission: str) -> None:
+    intent = _removal_intent()
+    await ModelDownloadRepository().prepare_removal_intent(**intent)
+    target = intent["install_path"]
+    if admission == "nested":
+        target += "/child"
+    elif admission == "ancestor":
+        target = target.rsplit("/", 1)[0]
+    else:
+        target += "-alternate"
+    payload = _payload("mdl-removal-reservation", target)
+    if admission in ("nested", "ancestor"):
+        payload["model_id"] = "other-owner/other-model"
+    repository = ModelDownloadRepository()
+    with pytest.raises(PermissionError, match="model_download_target_unavailable"):
+        if admission == "legacy":
+            await repository.import_legacy_jobs([payload], max_attempts=3)
+        else:
+            await repository.create_job(payload, max_attempts=3)
+    assert await repository.get_job(payload["job_id"]) is None
+    independent = _payload("mdl-unrelated", "/tmp/models/unrelated")
+    independent["model_id"] = "other-owner/unrelated"
+    assert (await repository.create_job(independent, max_attempts=3))["job_id"] == "mdl-unrelated"
+
+
+async def test_removal_intent_rejects_outstanding_download_and_competing_operation() -> None:
+    intent = _removal_intent()
+    repository = ModelDownloadRepository()
+    job = await repository.create_job(
+        _payload("mdl-pending-before-removal", intent["install_path"]), max_attempts=3,
+    )
+    with pytest.raises(PermissionError, match="model_removal_target_unavailable"):
+        await repository.prepare_removal_intent(**intent)
+    await repository.cancel_job(job["job_id"])
+    await repository.prepare_removal_intent(**intent)
+    competitor = {**intent, "operation_id": str(uuid.uuid4())}
+    with pytest.raises(PermissionError, match="model_removal_target_unavailable"):
+        await ModelDownloadRepository().prepare_removal_intent(**competitor)
+
+
+async def test_removal_intent_blocks_legacy_promotion_even_with_live_lease() -> None:
+    intent = _removal_intent()
+    await ModelDownloadRepository().prepare_removal_intent(**intent)
+    token = str(uuid.uuid4())
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        # A non-cooperating historical writer cannot gain publication authority.
+        connection.execute("""
+            INSERT INTO public.model_download_jobs (
+                job_id, model_id, channel_id, storage_key, status, message,
+                install_path, lease_owner, lease_token, lease_expires_at
+            ) VALUES (
+                'mdl-legacy-promotion', %s, 'core_runtime_transformers',
+                'transformers', 'promoting', 'fixture', %s, 'fixture', %s::uuid,
+                clock_timestamp() + interval '30 seconds'
+            )
+        """, (intent["model_id"], intent["install_path"], token))
+    async with ModelDownloadRepository().publication_guard(
+        job_id="mdl-legacy-promotion", lease_token=token,
+        install_path=intent["install_path"],
+    ) as publication:
+        assert publication is None
+
+
+async def test_removal_intent_schema_is_server_owned_and_not_download_cleanup() -> None:
+    intent = _removal_intent()
+    repository = ModelDownloadRepository()
+    first = await repository.prepare_removal_intent(**intent)
+    await repository.cleanup_finished_jobs(max_age_seconds=0)
+    assert await repository.prepare_removal_intent(**intent) == first
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        assert connection.execute("""
+            SELECT relrowsecurity FROM pg_class
+            WHERE oid = 'public.model_removal_operations'::regclass
+        """).fetchone() == (True,)
+        for role in ("anon", "authenticated"):
+            if connection.execute("SELECT to_regrole(%s)", (role,)).fetchone()[0] is not None:
+                assert connection.execute(
+                    "SELECT has_table_privilege(%s, 'public.model_removal_operations', 'SELECT, INSERT, UPDATE, DELETE')",
+                    (role,),
+                ).fetchone() == (False,)
+
+@pytest.mark.parametrize("original,changed", [
+    ({"count": 1}, {"count": True}),
+    ({"pinned": False}, {"pinned": 0}),
+    ({"nested": [False, {"count": 1}]}, {"nested": [0, {"count": True}]}),
+])
+async def test_removal_intent_replay_distinguishes_json_booleans_and_numbers(
+    original: dict[str, Any], changed: dict[str, Any],
+) -> None:
+    intent = _removal_intent()
+    intent["prior_registry_entry"].update(original)
+    repository = ModelDownloadRepository()
+    first = await repository.prepare_removal_intent(**intent)
+    altered = {
+        **intent,
+        "prior_registry_entry": {**intent["prior_registry_entry"], **changed},
+    }
+    with pytest.raises(PermissionError, match="model_removal_intent_unavailable"):
+        await ModelDownloadRepository().prepare_removal_intent(**altered)
+    assert await repository.prepare_removal_intent(**intent) == first
+    assert "receipt_matches" not in first
+
+async def test_removal_recovery_milestones_preserve_exclusion(tmp_path) -> None:
+    from ai_karen_engine.core.model_runtime.model_download_control_service import ModelDownloadControlService
+
+    repository = ModelDownloadRepository()
+    config = {"models_root": str(tmp_path / "models"),
+              "registry_path": str(tmp_path / "installations.json"),
+              "runtime_registry_root": str(tmp_path / "runtime")}
+    service = ModelDownloadControlService(config, repository=repository)
+    intent = _removal_intent()
+    channel = service._channels["core_runtime_transformers"]
+    source = service._build_install_path(channel, intent["model_id"], "main")
+    source.mkdir(parents=True)
+    (source / "weights.bin").write_bytes(b"original")
+    intent["install_path"] = str(source)
+    intent["prior_registry_entry"]["install_path"] = str(source)
+    await service._orchestrator.replace_registry_entry(intent["model_id"], intent["prior_registry_entry"])
+    await repository.prepare_removal_intent(**intent)
+    identity = {key: intent[key] for key in ("operation_id", "actor_id", "tenant_id")}
+    assert await service._reconcile_removal_operation(**identity) == "quarantined"
+    assert not source.exists()
+    assert await service._orchestrator.snapshot_registry_entry(intent["model_id"]) is None
+    restarted = ModelDownloadControlService(config, repository=ModelDownloadRepository())
+    assert await restarted._reconcile_removal_operation(**identity) == "quarantined"
+    assert await restarted._reconcile_removal_operation(**identity, request_restore=True) == "restore_requested"
+    assert not source.exists()
+    assert (await repository.prepare_removal_intent(**intent))["state"] == "restore_requested"
+    assert await restarted._reconcile_removal_operation(**identity) == "restored"
+    assert (source / "weights.bin").read_bytes() == b"original"
+    assert await restarted._orchestrator.snapshot_registry_entry(intent["model_id"]) == intent["prior_registry_entry"]
+    assert await restarted._reconcile_removal_operation(**identity) == "restored"
+    with pytest.raises(PermissionError, match="model_download_target_unavailable"):
+        await repository.create_job(_payload("mdl-restored-still-held", str(source)), max_attempts=3)
+
+
+async def test_removal_recovery_replays_after_registry_detach_failure(tmp_path, monkeypatch) -> None:
+    from ai_karen_engine.core.model_runtime.model_download_control_service import ModelDownloadControlService
+
+    repository = ModelDownloadRepository()
+    config = {"models_root": str(tmp_path / "models"),
+              "registry_path": str(tmp_path / "installations.json"),
+              "runtime_registry_root": str(tmp_path / "runtime")}
+    service = ModelDownloadControlService(config, repository=repository)
+    intent = _removal_intent()
+    source = service._build_install_path(
+        service._channels["core_runtime_transformers"], intent["model_id"], "main",
+    )
+    source.mkdir(parents=True)
+    (source / "weights.bin").write_bytes(b"original")
+    intent["install_path"] = str(source)
+    intent["prior_registry_entry"]["install_path"] = str(source)
+    await service._orchestrator.replace_registry_entry(intent["model_id"], intent["prior_registry_entry"])
+    await repository.prepare_removal_intent(**intent)
+    identity = {key: intent[key] for key in ("operation_id", "actor_id", "tenant_id")}
+    original = service._orchestrator.replace_registry_entry
+
+    async def interrupted(model_id, entry):
+        await original(model_id, entry)
+        raise RuntimeError("injected failure after registry detachment")
+
+    monkeypatch.setattr(service._orchestrator, "replace_registry_entry", interrupted)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        await service._reconcile_removal_operation(**identity)
+    assert not source.exists()
+    assert (await repository.prepare_removal_intent(**intent))["state"] == "prepared"
+    restarted = ModelDownloadControlService(config, repository=ModelDownloadRepository())
+    assert await restarted._reconcile_removal_operation(**identity) == "quarantined"
+    assert await restarted._reconcile_removal_operation(**identity, request_restore=True) == "restore_requested"
+    assert await restarted._reconcile_removal_operation(**identity) == "restored"
+    assert (source / "weights.bin").read_bytes() == b"original"
+
+
+async def test_removal_recovery_guard_binds_actor_and_rejects_illegal_transition() -> None:
+    repository = ModelDownloadRepository()
+    intent = _removal_intent()
+    await repository.prepare_removal_intent(**intent)
+    identity = {key: intent[key] for key in ("operation_id", "actor_id", "tenant_id")}
+    async with repository.removal_recovery_guard(
+        **{**identity, "actor_id": str(uuid.uuid4())},
+    ) as recovery:
+        assert recovery is None
+    async with repository.removal_recovery_guard(**identity) as recovery:
+        assert recovery is not None
+        with pytest.raises(ValueError, match="Invalid removal recovery transition"):
+            await recovery.advance("restored")
+    with pytest.raises(ValueError, match="Invalid removal recovery transition"):
+        await recovery.advance("quarantined")
+    assert (await repository.prepare_removal_intent(**intent))["state"] == "prepared"
+
+
+async def test_removal_transition_database_rejects_identity_mutation_and_state_skip() -> None:
+    intent = _removal_intent()
+    await ModelDownloadRepository().prepare_removal_intent(**intent)
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            connection.execute("""
+                UPDATE public.model_removal_operations SET state = 'restored'
+                WHERE operation_id = %s::uuid
+            """, (intent["operation_id"],))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            connection.execute("""
+                UPDATE public.model_removal_operations SET state = 'quarantined', model_id = 'other/model'
+                WHERE operation_id = %s::uuid
+            """, (intent["operation_id"],))
+    assert (await ModelDownloadRepository().prepare_removal_intent(**intent))["state"] == "prepared"
+
+# Kill an independent process at a real SQL/filesystem boundary. Unlike
+# throwing an exception in the parent, SIGKILL cannot execute its context
+# manager cleanup. PostgreSQL must retire the connection and transaction.
+_REMOVAL_CRASH_CHILD = """
+import asyncio
+import json
+import os
+import signal
+import sys
+
+from ai_karen_engine.core.model_runtime.model_download_control_service import (
+    ModelDownloadControlService,
+)
+from ai_karen_engine.persistence.repositories.model_download_repository import (
+    ModelDownloadRepository, _ModelRemovalRecovery,
+)
+
+config, identity, phase, boundary, expected = json.loads(sys.argv[1])
+
+def terminate():
+    print("REMOVAL_CRASH_BOUNDARY_REACHED", flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+async def main():
+    if boundary == "before_commit":
+        original = _ModelRemovalRecovery.advance
+
+        async def interrupt(self, state):
+            row = await original(self, state)
+            assert row["state"] == expected
+            terminate()
+
+        _ModelRemovalRecovery.advance = interrupt
+
+    service = ModelDownloadControlService(config, repository=ModelDownloadRepository())
+    result = await service._reconcile_removal_operation(
+        **identity, request_restore=phase == "request_restore",
+    )
+    assert result == expected
+    assert boundary == "after_commit"
+    terminate()
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGKILL process-death proof requires POSIX")
+@pytest.mark.parametrize("phase", ["quarantine", "request_restore", "restore"])
+@pytest.mark.parametrize("boundary", ["before_commit", "after_commit"])
+async def test_removal_recovery_survives_process_death(
+    tmp_path, phase: str, boundary: str,
+) -> None:
+    from ai_karen_engine.core.model_runtime.model_download_control_service import ModelDownloadControlService
+
+    assert DATABASE_URL is not None
+    repository = ModelDownloadRepository()
+    config = {
+        "models_root": str(tmp_path / "models"),
+        "registry_path": str(tmp_path / "installations.json"),
+        "runtime_registry_root": str(tmp_path / "runtime"),
+    }
+    service = ModelDownloadControlService(config, repository=repository)
+    intent = _removal_intent()
+    source = service._build_install_path(
+        service._channels["core_runtime_transformers"], intent["model_id"], "main",
+    )
+    source.mkdir(parents=True)
+    (source / "weights.bin").write_bytes(b"original")
+    intent["install_path"] = str(source)
+    intent["prior_registry_entry"]["install_path"] = str(source)
+    await service._orchestrator.replace_registry_entry(
+        intent["model_id"], intent["prior_registry_entry"],
+    )
+    unrelated_id = "other-owner/unrelated"
+    unrelated = {
+        "model_id": unrelated_id,
+        "storage_key": "transformers",
+        "install_path": str(tmp_path / "models" / "unrelated"),
+        "revision": "unchanged",
+    }
+    await service._orchestrator.replace_registry_entry(unrelated_id, unrelated)
+    await repository.prepare_removal_intent(**intent)
+    identity = {key: intent[key] for key in ("operation_id", "actor_id", "tenant_id")}
+    if phase in ("request_restore", "restore"):
+        assert await service._reconcile_removal_operation(**identity) == "quarantined"
+    if phase == "restore":
+        assert await service._reconcile_removal_operation(
+            **identity, request_restore=True,
+        ) == "restore_requested"
+
+    previous, expected = {
+        "quarantine": ("prepared", "quarantined"),
+        "request_restore": ("quarantined", "restore_requested"),
+        "restore": ("restore_requested", "restored"),
+    }[phase]
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", _REMOVAL_CRASH_CHILD,
+        json.dumps([config, identity, phase, boundary, expected]),
+        env={**os.environ, "DATABASE_URL": DATABASE_URL},
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert process.returncode == -signal.SIGKILL, stderr.decode(errors="replace")[-4000:]
+    assert b"REMOVAL_CRASH_BOUNDARY_REACHED" in stdout
+
+    # A separate repository must acquire the original database fence after
+    # process death. Before-commit SQL is rolled back; after-commit SQL survives.
+    restarted_repository = ModelDownloadRepository()
+    durable = await asyncio.wait_for(
+        restarted_repository.prepare_removal_intent(**intent), timeout=15,
+    )
+    assert durable["state"] == (previous if boundary == "before_commit" else expected)
+    restarted = ModelDownloadControlService(config, repository=restarted_repository)
+    current = await restarted._orchestrator.snapshot_registry_entry(intent["model_id"])
+    quarantine = source.parent / (
+        ".karen-removal-" + uuid.UUID(intent["operation_id"]).hex
+    ) / "artifacts"
+    if phase == "restore":
+        assert current == intent["prior_registry_entry"]
+        assert (source / "weights.bin").read_bytes() == b"original"
+        assert not quarantine.exists()
+    else:
+        assert current is None
+        assert not source.exists()
+        assert (quarantine / "weights.bin").read_bytes() == b"original"
+    assert await restarted._orchestrator.snapshot_registry_entry(unrelated_id) == unrelated
+    with pytest.raises(PermissionError, match="model_download_target_unavailable"):
+        await restarted_repository.create_job(
+            _payload("mdl-crash-fence", str(source)), max_attempts=3,
+        )
+
+    # Never reverse movement merely because the request's response was lost.
+    if phase == "quarantine":
+        assert await restarted._reconcile_removal_operation(**identity) == "quarantined"
+    if phase == "request_restore" and boundary == "before_commit":
+        assert await restarted._reconcile_removal_operation(**identity) == "quarantined"
+        assert not source.exists()
+    if phase != "restore":
+        assert await restarted._reconcile_removal_operation(
+            **identity, request_restore=True,
+        ) == "restore_requested"
+    assert await restarted._reconcile_removal_operation(**identity) == "restored"
+    assert (source / "weights.bin").read_bytes() == b"original"
+    assert not quarantine.exists()
+    assert await restarted._orchestrator.snapshot_registry_entry(intent["model_id"]) == intent["prior_registry_entry"]
+    assert await restarted._orchestrator.snapshot_registry_entry(unrelated_id) == unrelated
+    with pytest.raises(PermissionError, match="model_download_target_unavailable"):
+        await restarted_repository.create_job(
+            _payload("mdl-crash-fence", str(source)), max_attempts=3,
         )

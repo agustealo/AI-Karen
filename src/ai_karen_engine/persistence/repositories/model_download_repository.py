@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -16,6 +17,9 @@ from ai_karen_engine.persistence.postgres.transactions import async_transaction_
 # worker process observes one installation-wide concurrency ceiling.
 _MODEL_DOWNLOAD_CLAIM_LOCK = 0x4B4152454E4D444C
 _MODEL_DOWNLOAD_IMPORT_LOCK = 0x4B4152454E4D494D
+# Different targets share one installation ledger. Serialize only the final
+# governed publication/recovery window, not downloads or staging.
+_MODEL_DOWNLOAD_PUBLICATION_LOCK = 0x4B4152454E4D5055
 
 # The owned-job API may disclose a bounded retry category, never the stored
 # worker exception: it can contain filesystem paths, credential fragments, or
@@ -49,10 +53,41 @@ def _json(value: Any) -> Optional[str]:
     return None if value is None else json.dumps(value, separators=(",", ":"), default=str)
 
 
+def _legacy_timestamp(value: Any, *, fallback: datetime) -> datetime:
+    """Normalize historical JSON timestamps for the asyncpg timestamptz codec.
+
+    Legacy naive values are UTC, consistent with the former UTC timestamp
+    producer. Missing values retain the import-time default; malformed values
+    abort the import rather than silently rewrite historical evidence.
+    """
+    if value is None or value == "":
+        return fallback
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            raise ValueError("Invalid legacy model download timestamp") from None
+    else:
+        raise ValueError("Invalid legacy model download timestamp")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _mapping(row: Any) -> Optional[dict[str, Any]]:
     if row is None:
         return None
     return dict(row)
+
+
+async def _lock_publication_registry(session: Any) -> None:
+    """Serialize governed mutations of the shared installation registry."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_key)"),
+        {"lock_key": _MODEL_DOWNLOAD_PUBLICATION_LOCK},
+    )
 
 
 async def _lock_install_target(session: Any, install_path: Optional[str]) -> None:
@@ -63,6 +98,44 @@ async def _lock_install_target(session: Any, install_path: Optional[str]) -> Non
         text("SELECT pg_advisory_xact_lock(hashtextextended(:install_path, 0))"),
         {"install_path": install_path},
     )
+
+
+async def _has_removal_intent(
+    session: Any, *, model_id: str, install_path: Optional[str],
+) -> bool:
+    """All prepared receipts survive transaction release and process restart."""
+    result = await session.execute(
+        text("""
+            SELECT 1 FROM public.model_removal_operations
+            WHERE model_id = :model_id OR install_path = :install_path
+               OR starts_with(install_path, CAST(:install_path AS text) || '/')
+               OR starts_with(CAST(:install_path AS text), install_path || '/')
+            LIMIT 1
+        """),
+        {"model_id": model_id, "install_path": install_path},
+    )
+    return result.first() is not None
+
+
+async def _has_outstanding_download(
+    session: Any, *, model_id: str, install_path: str,
+) -> bool:
+    result = await session.execute(
+        text("""
+            SELECT 1 FROM public.model_download_jobs
+            WHERE status IN (
+                'queued', 'running', 'promoting', 'paused', 'pause_requested'
+            )
+            AND (
+                model_id = :model_id OR install_path = :install_path
+                OR starts_with(install_path, :install_path || '/')
+                OR starts_with(:install_path, install_path || '/')
+            )
+            LIMIT 1
+        """),
+        {"model_id": model_id, "install_path": install_path},
+    )
+    return result.first() is not None
 
 
 async def _global_capacity_available(session: Any) -> bool:
@@ -158,6 +231,46 @@ async def _fail_or_retry_in_session(
         },
     )
     return _mapping(result.mappings().first())
+
+
+class _ModelRemovalRecovery:
+    """Transaction-bound recovery owner; no release or purge transition."""
+
+    def __init__(self, session: Any, operation: Mapping[str, Any]) -> None:
+        self._session = session
+        self._operation = copy.deepcopy(dict(operation))
+        self._active = True
+
+    @property
+    def operation(self) -> dict[str, Any]:
+        return copy.deepcopy(self._operation)
+
+    def close(self) -> None:
+        self._active = False
+
+    async def advance(self, state: str) -> dict[str, Any]:
+        expected = {
+            "prepared": "quarantined",
+            "quarantined": "restore_requested",
+            "restore_requested": "restored",
+        }
+        if not self._active or expected.get(self._operation["state"]) != state:
+            raise ValueError("Invalid removal recovery transition")
+        result = await self._session.execute(
+            text("""
+                UPDATE public.model_removal_operations SET state = :state
+                WHERE operation_id = :operation_id AND state = :previous
+                RETURNING *
+            """),
+            {"state": state, "operation_id": self._operation["operation_id"],
+             "previous": self._operation["state"]},
+        )
+        row = result.mappings().first()
+        if row is None:
+            raise RuntimeError("Removal recovery authority changed")
+        self._operation = dict(row)
+        self._active = False
+        return copy.deepcopy(self._operation)
 
 
 class _ModelDownloadPublication:
@@ -389,7 +502,15 @@ class ModelDownloadRepository:
         }
         async with async_transaction_scope() as session:
             install_path = str(params["install_path"] or "").strip() or None
+            # Removal checks both model identity and overlapping path ranges.
+            # A target-only lock cannot prevent a new alias/child target from
+            # appearing after that check. Serialize admission with removal.
+            await _lock_publication_registry(session)
             await _lock_install_target(session, install_path)
+            if await _has_removal_intent(
+                session, model_id=params["model_id"], install_path=install_path,
+            ):
+                raise PermissionError("model_download_target_unavailable")
             if install_path is not None:
                 existing_result = await session.execute(
                     text(
@@ -1008,18 +1129,22 @@ class ModelDownloadRepository:
         """Hold durable ownership across final filesystem and registry publication.
 
         Publication authority must still have a live lease after this transaction
-        wins the target and job-row locks. That wall-clock check happens only after
+        wins the shared ledger, target and job-row locks. That wall-clock check happens only after
         the row is held so time spent waiting for either lock cannot resurrect an
         expired worker. Once validated, the short irreversible publication window
         remains owned by this transaction even if the lease later reaches its
         deadline; reclaim stays blocked until terminal durable state commits.
         """
         async with async_transaction_scope() as session:
+            # Different targets mutate the same installation registry. Hold the
+            # shared publication fence through commit or compensation. Lease
+            # revalidation below remains after every lock acquisition.
+            await _lock_publication_registry(session)
             await _lock_install_target(session, install_path)
             result = await session.execute(
                 text(
                     """
-                    SELECT job_id
+                    SELECT job_id, model_id
                     FROM public.model_download_jobs
                     WHERE job_id = :job_id
                       AND install_path = :install_path
@@ -1036,7 +1161,10 @@ class ModelDownloadRepository:
                     "install_path": install_path,
                 },
             )
-            if result.first() is None:
+            job = result.mappings().first()
+            if job is None or await _has_removal_intent(
+                session, model_id=job["model_id"], install_path=install_path,
+            ):
                 yield None
                 return
 
@@ -1061,6 +1189,151 @@ class ModelDownloadRepository:
                 lease_token=lease_token,
                 install_path=install_path,
             )
+
+    @asynccontextmanager
+    async def removal_guard(
+        self, *, model_id: str, install_path: str,
+    ) -> AsyncIterator[bool]:
+        """Fence administrative removal against governed publication and recovery.
+
+        This is coordination, not authorization or a durable removal receipt.
+        Do not hold it for an operation that has not passed target validation.
+        """
+        if not model_id or not install_path:
+            raise ValueError("Removal target identity required")
+        async with async_transaction_scope() as session:
+            await _lock_publication_registry(session)
+            await _lock_install_target(session, install_path)
+            yield not (
+                await _has_removal_intent(
+                    session, model_id=model_id, install_path=install_path,
+                )
+                or await _has_outstanding_download(
+                    session, model_id=model_id, install_path=install_path,
+                )
+            )
+
+    async def prepare_removal_intent(
+        self, *, operation_id: str, actor_id: str, tenant_id: str,
+        model_id: str, install_path: str, delete_files: bool,
+        prior_registry_entry: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist a reservation from the trusted, authorized lifecycle owner.
+
+        This repository binds identity and evidence; it does not authenticate
+        the actor, validate the filesystem namespace or authorize execution.
+        The API must not call this until reference admission and recovery are
+        wired. The prepared reservation has no expiry or generic clear path.
+        """
+        try:
+            operation = uuid.UUID(operation_id)
+            actor = uuid.UUID(actor_id)
+            tenant = uuid.UUID(tenant_id)
+            if not all(item.int for item in (operation, actor, tenant)):
+                raise ValueError("Missing removal identity")
+            if (
+                not isinstance(model_id, str) or not model_id.strip()
+                or not isinstance(install_path, str) or not install_path.strip()
+                or type(delete_files) is not bool
+                or prior_registry_entry.get("install_path") != install_path
+                or prior_registry_entry.get("model_id", model_id) != model_id
+                or prior_registry_entry.get("pinned")
+            ):
+                raise ValueError("Invalid removal evidence")
+            receipt = json.dumps(dict(prior_registry_entry), allow_nan=False)
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid removal intent identity or evidence") from None
+
+        async with async_transaction_scope() as session:
+            await _lock_publication_registry(session)
+            await _lock_install_target(session, install_path)
+            result = await session.execute(
+                text("""
+                    SELECT *,
+                           prior_registry_entry = CAST(:receipt AS jsonb) AS receipt_matches
+                    FROM public.model_removal_operations
+                    WHERE operation_id = :operation_id
+                """),
+                {"operation_id": operation, "receipt": receipt},
+            )
+            # The shared registry fence serializes preparation. Immutable
+            # receipts require only SELECT/INSERT, not a writable row lock.
+            existing = result.mappings().first()
+            if existing is not None:
+                if (
+                    str(existing["actor_id"]) != str(actor)
+                    or str(existing["tenant_id"]) != str(tenant)
+                    or existing["model_id"] != model_id
+                    or existing["install_path"] != install_path
+                    or existing["delete_files"] is not delete_files
+                    or existing["receipt_matches"] is not True
+                ):
+                    raise PermissionError("model_removal_intent_unavailable")
+                return {key: value for key, value in existing.items() if key != "receipt_matches"}
+            if (
+                await _has_removal_intent(
+                    session, model_id=model_id, install_path=install_path,
+                )
+                or await _has_outstanding_download(
+                    session, model_id=model_id, install_path=install_path,
+                )
+            ):
+                raise PermissionError("model_removal_target_unavailable")
+            inserted = await session.execute(
+                text("""
+                    INSERT INTO public.model_removal_operations (
+                        operation_id, actor_id, tenant_id, model_id, install_path,
+                        delete_files, prior_registry_entry
+                    ) VALUES (
+                        :operation_id, :actor_id, :tenant_id, :model_id, :install_path,
+                        :delete_files, CAST(:receipt AS jsonb)
+                    )
+                    RETURNING *
+                """),
+                {
+                    "operation_id": operation, "actor_id": actor, "tenant_id": tenant,
+                    "model_id": model_id, "install_path": install_path,
+                    "delete_files": delete_files, "receipt": receipt,
+                },
+            )
+            return dict(inserted.mappings().one())
+
+    @asynccontextmanager
+    async def removal_recovery_guard(
+        self, *, operation_id: str, actor_id: str, tenant_id: str,
+    ) -> AsyncIterator[Optional[_ModelRemovalRecovery]]:
+        """Trusted recovery coordination, bound to committed original identity."""
+        try:
+            operation, actor, tenant = (uuid.UUID(value) for value in (
+                operation_id, actor_id, tenant_id,
+            ))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid removal recovery identity") from None
+        async with async_transaction_scope() as session:
+            await _lock_publication_registry(session)
+            result = await session.execute(
+                text("""
+                    SELECT * FROM public.model_removal_operations
+                    WHERE operation_id = :operation_id
+                      AND actor_id = :actor_id AND tenant_id = :tenant_id
+                """),
+                {"operation_id": operation, "actor_id": actor, "tenant_id": tenant},
+            )
+            row = result.mappings().first()
+            if row is None:
+                yield None
+                return
+            await _lock_install_target(session, row["install_path"])
+            if await _has_outstanding_download(
+                session, model_id=row["model_id"], install_path=row["install_path"],
+            ):
+                yield None
+                return
+            recovery = _ModelRemovalRecovery(session, row)
+            try:
+                yield recovery
+            finally:
+                recovery.close()
 
     async def complete_job(
         self,
@@ -1239,6 +1512,9 @@ class ModelDownloadRepository:
             return 0
         inserted = 0
         async with async_transaction_scope() as session:
+            # Legacy import can also introduce nonterminal jobs. Participate
+            # in the same admission fence before the import-specific lock.
+            await _lock_publication_registry(session)
             await session.execute(
                 text("SELECT pg_advisory_xact_lock(:lock_key)"),
                 {"lock_key": _MODEL_DOWNLOAD_IMPORT_LOCK},
@@ -1257,6 +1533,13 @@ class ModelDownloadRepository:
                 else:
                     status = "queued"
                     message = "Recovered from unknown legacy state; queued"
+                if status not in ("completed", "failed", "cancelled") and await _has_removal_intent(
+                    session, model_id=source["model_id"], install_path=source.get("install_path"),
+                ):
+                    raise PermissionError("model_download_target_unavailable")
+                imported_at = datetime.now(timezone.utc)
+                created_at = _legacy_timestamp(source.get("created_at"), fallback=imported_at)
+                updated_at = _legacy_timestamp(source.get("updated_at"), fallback=imported_at)
                 result = await session.execute(
                     text(
                         """
@@ -1295,8 +1578,8 @@ class ModelDownloadRepository:
                         "message": message,
                         "error": source.get("error"),
                         "result_payload": _json(source.get("result")),
-                        "created_at": source.get("created_at") or datetime.now(timezone.utc).isoformat(),
-                        "updated_at": source.get("updated_at") or datetime.now(timezone.utc).isoformat(),
+                        "created_at": created_at,
+                        "updated_at": updated_at,
                         "requested_by": source.get("requested_by"),
                         "trust_remote_code": bool(source.get("trust_remote_code", False)),
                         "license_accepted": bool(source.get("license_accepted", False)),

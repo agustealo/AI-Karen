@@ -487,26 +487,39 @@ def validate_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return cfg
 
 
+def _resolve_config_values(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    # Normalize legacy/default structure before applying runtime overrides.
+    cfg = validate_config(cfg)
+    load_env_override(cfg)
+    return validate_config(cfg)
+
+
+def read_config_snapshot() -> Dict[str, Any]:
+    """Resolve the current atomically published config without writes or observers.
+
+    Persistence guards must not acquire LOCK while another thread may hold it
+    and notify a registry observer. A file replacement presents either complete
+    version; malformed or unreadable content propagates to the caller.
+    """
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        raw = copy.deepcopy(DEFAULT_CONFIG)
+    return _resolve_config_values(raw)
+
+
 def load_config() -> Dict[str, Any]:
     with LOCK:
         if not CONFIG_PATH.exists():
             persisted_cfg = copy.deepcopy(DEFAULT_CONFIG)
             atomic_write(CONFIG_PATH, persisted_cfg)
 
-            # Environment values are runtime authority but should not be
-            # materialized into the newly created config asset.
-            cfg = validate_config(copy.deepcopy(persisted_cfg))
-            load_env_override(cfg)
-            cfg = validate_config(cfg)
-            notify_observers(cfg)
-            return cfg
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-        # Normalize legacy/default structure before env application so a
-        # KARI_SEARCH override is honored even on pre-migration installs.
-        cfg = validate_config(cfg)
-        load_env_override(cfg)
-        cfg = validate_config(cfg)
+            # Runtime environment values are not materialized in the file.
+            cfg = _resolve_config_values(copy.deepcopy(persisted_cfg))
+        else:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = _resolve_config_values(json.load(f))
         notify_observers(cfg)
         return cfg
 
