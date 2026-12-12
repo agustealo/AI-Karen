@@ -1,9 +1,11 @@
 """Admit only the independently reviewed native binary artifact and runtime subset."""
 import argparse
 import hashlib
+import io
 import json
 import re
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
@@ -16,6 +18,32 @@ HERE = Path(__file__).resolve().parent
 def digest(path):
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def payload_rows(path, name, arch):
+    libdir = {"amd64": "x86_64-linux-gnu", "arm64": "aarch64-linux-gnu"}[arch]
+    expected = {
+        "libmount1": {f"/usr/lib/{libdir}/libmount.so.1.1.0": 0o644},
+        "login": {"/usr/bin/newgrp": 0o4755},
+        "util-linux": {"/usr/bin/nsenter": 0o755, "/usr/bin/unshare": 0o755,
+                       "/usr/bin/su": 0o4755},
+    }.get(name, {})
+    if not expected:
+        return []
+    data = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(path)])
+    rows = []
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        for target, mode in expected.items():
+            matches = [m for m in archive.getmembers() if m.name == "." + target]
+            if len(matches) != 1:
+                raise ValueError("missing or duplicate reviewed payload file")
+            member = matches[0]
+            if not member.isfile() or member.mode != mode or member.uid != 0 or member.gid != 0:
+                raise ValueError("reviewed payload metadata mismatch")
+            with archive.extractfile(member) as handle:
+                checksum = hashlib.file_digest(handle, "sha256").hexdigest()
+            rows.append((target, format(mode, "o"), "0", "0", checksum))
+    return rows
 
 
 def stage(archive, output, arch, admission, plan):
@@ -44,6 +72,7 @@ def stage(archive, output, arch, admission, plan):
             raise ValueError("incomplete runtime subset")
         output.mkdir()
         rows = []
+        payloads = []
         for item in selected:
             name = item["package"]
             if item["sha256"] != reviewed["packages"][name] or not item["file"].endswith(".deb"):
@@ -53,8 +82,12 @@ def stage(archive, output, arch, admission, plan):
             if old == item["version"]:
                 raise ValueError("invalid version transition")
             subprocess.run(["dpkg", "--compare-versions", item["version"], "gt", old], check=True)
+            payloads.extend(payload_rows(path, name, arch))
             (output / item["file"]).write_bytes(path.read_bytes())
             rows.append((name, old, item["version"], plan["source_version"], plan["candidate_version"]))
+        if len(payloads) != 5 or len({row[0] for row in payloads}) != 5:
+            raise ValueError("incomplete reviewed payload set")
+        (output / "payload.tsv").write_text("".join("\t".join(row) + "\n" for row in sorted(payloads)))
         (output / "versions.tsv").write_text("".join("\t".join(row) + "\n" for row in sorted(rows)))
         (output / "SHA256SUMS").write_text("".join(
             p["sha256"] + "  " + p["file"] + "\n" for p in sorted(selected, key=lambda x: x["file"])))
