@@ -5,6 +5,7 @@ from proof_semantic_layout import source_annotation_digest, validate_semantic_an
 from dataclasses import replace
 from unittest.mock import Mock
 from types import SimpleNamespace
+from docling.datamodel.base_models import ConversionStatus
 
 from proof_semantic_layout import (BASELINE, CELLS, TableSpec, fixture, source_oracle,
                                    measure_layout, score_aligned_content, score_text,
@@ -293,6 +294,58 @@ class SemanticScoringTest(unittest.TestCase):
             replace(BASELINE, table=replace(BASELINE.table, page=4))
         with self.assertRaisesRegex(RuntimeError, "expected passage"):
             replace(BASELINE, passages=((4, "Wrong page", "text"),))
+
+    def test_verified_extraction_capture_is_detached_and_source_bound(self):
+        raw = BASELINE.render()
+        rows = [{"page": 1, "text": "Observed only", "role": "text",
+                 "ref": "#/texts/0", "level": None}]
+        item = SimpleNamespace(text=rows[0]["text"], self_ref=rows[0]["ref"],
+                               label=SimpleNamespace(value="text"), level=None,
+                               prov=[SimpleNamespace(page_no=1)])
+        for failure, reason in (
+            (None, None),
+            ("incomplete", "conversion incomplete"),
+            ("digest", "extraction source identity mismatch"),
+            ("pages", "extraction source identity mismatch"),
+            ("mutated", "source mutated"),
+        ):
+            with self.subTest(failure=failure):
+                doc = SimpleNamespace(
+                    pages={n: object() for n in range(1, len(BASELINE.source_pages) + 1)},
+                    tables=[], iterate_items=lambda **kwargs: [(item, 0)],
+                )
+                result = SimpleNamespace(
+                    document=doc,
+                    status=object() if failure == "incomplete" else ConversionStatus.SUCCESS,
+                    input=SimpleNamespace(
+                        document_hash="0" * 64 if failure == "digest" else BASELINE.sha256,
+                        page_count=0 if failure == "pages" else len(BASELINE.source_pages),
+                    ),
+                )
+
+                def convert(path, **kwargs):
+                    if failure == "mutated":
+                        path.write_bytes(raw + b" ")
+                    return result
+
+                converter, record = Mock(), Mock()
+                converter.convert.side_effect = convert
+                captures = []
+
+                def capture(source, observed_rows):
+                    captures.append((source, deepcopy(observed_rows)))
+                    observed_rows[0]["text"] = "changed by capture callback"
+
+                if reason:
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        measure_layout(converter, record, capture_extraction=capture)
+                    self.assertEqual(captures, [])
+                else:
+                    receipt = measure_layout(converter, record, capture_extraction=capture)
+                    self.assertTrue(receipt["conversion_complete"])
+                    self.assertEqual(captures, [(raw, rows)])
+                    self.assertEqual(record.call_args.kwargs["observed"], rows)
+                    self.assertEqual(item.text, rows[0]["text"])
 
     def test_digest_failure_prevents_conversion(self):
         converter = Mock()

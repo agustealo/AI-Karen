@@ -536,7 +536,13 @@ def validate_semantic_annotations(source_sha256, observed, proposal):
 
 
 
-def measure_layout(converter, record, spec: FixtureSpec = BASELINE, *, observe_stages=False) -> dict:
+def measure_layout(converter, record, spec: FixtureSpec = BASELINE, *, observe_stages=False,
+                   capture_extraction: Callable[[bytes, list[dict]], None] | None = None) -> dict:
+    """Measure the existing oracle; optionally capture detached verified extraction.
+
+    This in-process hook is not model authorization. The corpus owner decides
+    which source identities may be used for annotation qualification.
+    """
     raw = spec.render()
     source_oracle(raw, spec)
     expected = spec.passages
@@ -577,6 +583,16 @@ def measure_layout(converter, record, spec: FixtureSpec = BASELINE, *, observe_s
                    "fixture_semantics_exact": exact,
                    "layout_classification_qualified": False,
                    "status": "measured" if complete else "conversion_failed"}
+        if capture_extraction is not None and complete:
+            # Require the SDK input identity as well as the on-disk source.
+            # Capture before diagnostic callbacks can mutate the row objects.
+            require(path.read_bytes() == raw, "semantic layout source mutated")
+            sdk_input = getattr(result, "input", None)
+            require(getattr(sdk_input, "document_hash", None) == receipt["fixture_sha256"]
+                    and type(getattr(sdk_input, "page_count", None)) is int
+                    and sdk_input.page_count == len(spec.source_pages),
+                    "semantic layout extraction source identity mismatch")
+            capture_extraction(raw, [dict(row) for row in observed])
         record("semantic_layout_measurement", receipt=receipt, observed=observed)
         if observe_stages:
             record("calibration_layout_stage_observation", fixture_id=spec.fixture_id,

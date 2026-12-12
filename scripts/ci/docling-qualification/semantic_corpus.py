@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Callable
 
 from proof_native_pdf import pdf, stream, require
 from proof_semantic_layout import (BASELINE, FixtureSpec, TableSpec, source_oracle, measure_layout,
@@ -231,18 +232,49 @@ def summarize_structure(receipts):
     }
 
 
-def measure_corpus(converter, record, entries=CORPUS):
-    """Run every admitted fixture, preserving raw denominators and partition identity."""
+@dataclass(frozen=True, slots=True)
+class CalibrationAnnotationInput:
+    """Immutable in-process handoff; no model completion or policy authority."""
+
+    fixture_id: str
+    source_sha256: str
+    payload: str
+
+
+def measure_corpus(
+    converter, record, entries=CORPUS, *,
+    capture_calibration_inputs: Callable[[tuple[CalibrationAnnotationInput, ...]], None] | None = None,
+):
+    """Run every admitted fixture, preserving raw denominators and partition identity.
+
+    Optional annotation inputs are captured only from the canonical calibration
+    partition and handed off after all measurements succeed. No inference or
+    persistence is performed here.
+    """
     entries = tuple(entries)
+    if capture_calibration_inputs is not None:
+        require(entries == CORPUS, "annotation capture requires canonical corpus")
     validate_corpus(entries)
+    captured = []
     partitions = {}
     for partition in ("calibration", "evaluation"):
         receipts = []
         for item in entries:
             if item.partition != partition:
                 continue
-            receipt = measure_layout(converter, record, item.spec,
-                                     observe_stages=partition == "calibration")
+            if capture_calibration_inputs is not None and partition == "calibration":
+                def capture(raw, rows, spec=item.spec):
+                    require(hashlib.sha256(raw).hexdigest() == spec.sha256,
+                            "calibration extraction source identity mismatch")
+                    captured.append(CalibrationAnnotationInput(
+                        spec.fixture_id, spec.sha256,
+                        prepare_calibration_annotation_input(raw, rows),
+                    ))
+                receipt = measure_layout(converter, record, item.spec,
+                                         observe_stages=True, capture_extraction=capture)
+            else:
+                receipt = measure_layout(converter, record, item.spec,
+                                         observe_stages=partition == "calibration")
             require(receipt["fixture_id"] == item.spec.fixture_id and
                     receipt["fixture_sha256"] == item.spec.sha256 and
                     receipt["status"] == "measured", "corpus receipt identity or status mismatch")
@@ -259,5 +291,11 @@ def measure_corpus(converter, record, entries=CORPUS):
             "exact_tables": sum(r["table_structure_exact"] for r in receipts),
             **summarize_structure(receipts),
         }
+    if capture_calibration_inputs is not None:
+        expected = tuple((item.spec.fixture_id, item.spec.sha256)
+                         for item in CORPUS if item.partition == "calibration")
+        require(tuple((item.fixture_id, item.source_sha256) for item in captured) == expected,
+                "incomplete or duplicate calibration extraction capture")
+        capture_calibration_inputs(tuple(captured))
     return {"scope": "authored_synthetic_partition_measurement", "status": "measured",
             "layout_classification_qualified": False, "partitions": partitions}

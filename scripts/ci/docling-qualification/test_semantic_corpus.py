@@ -128,10 +128,16 @@ class CorpusTest(unittest.TestCase):
         converter.convert.assert_not_called()
 
     def test_partition_receipts_preserve_failed_semantics_and_denominators(self):
-        def receipt(converter, record, spec, *, observe_stages=False):
+        rows = [{"page": 1, "text": "Observed without authored labels", "role": "text",
+                 "ref": "#/texts/0", "level": None}]
+
+        def receipt(converter, record, spec, *, observe_stages=False, capture_extraction=None):
             self.assertEqual(observe_stages, spec.fixture_id in {
                 item.spec.fixture_id for item in CORPUS if item.partition == "calibration"
             })
+            if capture_extraction is not None:
+                self.assertTrue(observe_stages)
+                capture_extraction(spec.render(), rows)
             return {"fixture_id": spec.fixture_id, "fixture_sha256": spec.sha256,
                     "status": "measured", "fixture_semantics_exact": False,
                     "aligned_content": {"correct_passages": 2, "expected_passages": 4},
@@ -144,6 +150,23 @@ class CorpusTest(unittest.TestCase):
         with patch("semantic_corpus.measure_layout", side_effect=receipt) as measure:
             result = measure_corpus(Mock(), Mock())
             self.assertEqual(measure.call_count, 8)
+            self.assertTrue(all("capture_extraction" not in call.kwargs
+                                for call in measure.call_args_list))
+            capture = Mock()
+            with_capture = measure_corpus(Mock(), Mock(), capture_calibration_inputs=capture)
+            self.assertEqual(measure.call_count, 16)
+            self.assertEqual(sum("capture_extraction" in call.kwargs
+                                 for call in measure.call_args_list[8:]), 4)
+            self.assertEqual(with_capture, result)
+        capture.assert_called_once()
+        captured = capture.call_args.args[0]
+        expected = [entry.spec for entry in CORPUS if entry.partition == "calibration"]
+        self.assertIsInstance(captured, tuple)
+        self.assertEqual([(entry.fixture_id, entry.source_sha256) for entry in captured],
+                         [(spec.fixture_id, spec.sha256) for spec in expected])
+        for entry, spec in zip(captured, expected):
+            self.assertEqual(entry.payload, prepare_calibration_annotation_input(spec.render(), rows))
+            self.assertEqual(json.loads(entry.payload)["rows"], rows)
         self.assertFalse(result["layout_classification_qualified"])
         for partition, group in result["partitions"].items():
             self.assertEqual(group["fixture_count"], 4)
@@ -161,12 +184,25 @@ class CorpusTest(unittest.TestCase):
             self.assertEqual([r["fixture_id"] for r in group["fixtures"]],
                              [e.spec.fixture_id for e in CORPUS if e.partition == partition])
 
+    def test_annotation_capture_rejects_noncanonical_inventory_before_conversion(self):
+        capture = Mock()
+        with patch("semantic_corpus.measure_layout") as measure:
+            with self.assertRaisesRegex(RuntimeError, "requires canonical corpus"):
+                measure_corpus(Mock(), Mock(), tuple(reversed(CORPUS)),
+                               capture_calibration_inputs=capture)
+            measure.assert_not_called()
+        capture.assert_not_called()
+
     def test_mismatched_receipt_rejected(self):
         with patch("semantic_corpus.measure_layout", return_value={
             "fixture_id": "wrong", "fixture_sha256": "0" * 64, "status": "measured"
         }):
             with self.assertRaisesRegex(RuntimeError, "receipt identity or status mismatch"):
                 measure_corpus(Mock(), Mock())
+            capture = Mock()
+            with self.assertRaisesRegex(RuntimeError, "receipt identity or status mismatch"):
+                measure_corpus(Mock(), Mock(), capture_calibration_inputs=capture)
+            capture.assert_not_called()
 
 
     def test_multicolumn_order_negative_controls(self):
