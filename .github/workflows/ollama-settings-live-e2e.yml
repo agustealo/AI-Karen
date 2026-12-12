@@ -3,6 +3,14 @@ name: Ollama Settings Live E2E
 on:
   workflow_dispatch:
     inputs:
+      reviewed_candidate_elicitation:
+        description: Condition the selected diagnostic on reviewed copying (not independent reasoning)
+        type: boolean
+        default: false
+      compact_comparison:
+        description: "Run isolated compact assessment comparison in addition to mandatory acceptance"
+        type: boolean
+        default: false
       formalization_comparison:
         description: "Run isolated original-generation formalization diagnostic in addition to mandatory acceptance"
         type: boolean
@@ -11,10 +19,19 @@ on:
         description: Run isolated scheduling and structured-cost native diagnostics
         type: boolean
         default: false
+      native_diagnostic_model:
+        description: Representative model for isolated native diagnostics only
+        type: choice
+        options: [reference, "llama3.2:3b", "gemma3:4b", "mistral:7b-instruct"]
+        default: reference
+      native_model_terms_reviewed:
+        description: Confirm selected nonreference model terms and runner capacity were reviewed
+        type: boolean
+        default: false
       native_diagnostic_mode:
         description: Select isolated native diagnostic comparison
         type: choice
-        options: [combined, envelope-cost]
+        options: [combined, scheduling, envelope-cost, semantic-compact, semantic-formalization, semantic-formalization-compact, semantic-transfer-compact, semantic-transfer-typed]
         default: combined
   pull_request:
     branches:
@@ -24,6 +41,9 @@ on:
       - "scripts/ci/ollama_live_cancellation_probe.py"
       - "scripts/ci/ollama_native_scheduling_comparison.sh"
       - "scripts/ci/verification_strategy_pair_live_proof.py"
+      - "scripts/ci/premise_calibration_inventory.py"
+      - "scripts/ci/reviewed_formalization.py"
+      - "scripts/ci/compare_native_transfer_evidence.py"
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
@@ -51,6 +71,9 @@ on:
       - "scripts/ci/ollama_live_cancellation_probe.py"
       - "scripts/ci/ollama_native_scheduling_comparison.sh"
       - "scripts/ci/verification_strategy_pair_live_proof.py"
+      - "scripts/ci/premise_calibration_inventory.py"
+      - "scripts/ci/reviewed_formalization.py"
+      - "scripts/ci/compare_native_transfer_evidence.py"
       - "scripts/ci/verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
@@ -235,6 +258,18 @@ jobs:
                 && github.event.pull_request.head.repo.full_name == github.repository
                 && contains(github.event.pull_request.labels.*.name, 'ci:formalization-comparison')))
               && 'true' || 'false' }}
+          KAREN_SMOKE_COMPACT_COMPARISON: >-
+            ${{ ((github.event_name == 'workflow_dispatch' && inputs.compact_comparison == true)
+              || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.labels.*.name, 'ci:compact-comparison')))
+              && 'true' || 'false' }}
+          KAREN_SMOKE_REVIEWED_CANDIDATE_ELICITATION: >-
+            ${{ ((github.event_name == 'workflow_dispatch' && inputs.reviewed_candidate_elicitation == true)
+              || (github.event_name == 'pull_request' && github.event.action == 'synchronize'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.labels.*.name, 'ci:reviewed-candidate-elicitation')))
+              && 'true' || 'false' }}
           KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF: "true"
           KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF: "true"
         run: |
@@ -333,11 +368,25 @@ jobs:
         shell: bash
         env:
           KAREN_CI_OLLAMA_SCHEDULING_PROOF: enabled
-          NATIVE_DIAGNOSTIC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_mode || 'envelope-cost' }}
+          NATIVE_DIAGNOSTIC_MODEL: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_model || 'reference' }}
+          NATIVE_MODEL_TERMS_REVIEWED: ${{ github.event_name == 'workflow_dispatch' && inputs.native_model_terms_reviewed == true && 'true' || 'false' }}
+          NATIVE_DIAGNOSTIC_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_diagnostic_mode || (contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-typed') && 'semantic-transfer-typed' || contains(github.event.pull_request.labels.*.name, 'ci:native-transfer-compact') && 'semantic-transfer-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-compact-semantic-isolation') && 'semantic-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-envelope-isolation') && 'envelope-cost' || contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-isolation') && 'scheduling' || contains(github.event.pull_request.labels.*.name, 'ci:native-compact-formalization') && 'semantic-formalization-compact' || contains(github.event.pull_request.labels.*.name, 'ci:native-formalization-calibration') && 'semantic-formalization' || contains(github.event.pull_request.labels.*.name, 'ci:native-semantic-calibration') && 'semantic-compact' || 'envelope-cost') }}
           PYTHONPATH: src
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # Nonreference selection is diagnostic-only, explicitly reviewed and bounded.
+          case "$NATIVE_DIAGNOSTIC_MODEL" in
+            reference) ;;
+            llama3.2:3b|gemma3:4b|mistral:7b-instruct)
+              if [[ "$NATIVE_MODEL_TERMS_REVIEWED" != true ]]; then
+                echo "Representative candidate requires model terms and capacity review" >&2
+                exit 1
+              fi
+              export OLLAMA_CI_MODEL="$NATIVE_DIAGNOSTIC_MODEL"
+              ;;
+            *) echo "Unsupported representative model" >&2; exit 1 ;;
+          esac
           bash -n scripts/ci/ollama_native_scheduling_comparison.sh
           bash scripts/ci/ollama_native_scheduling_comparison.sh "$NATIVE_DIAGNOSTIC_MODE"
 
