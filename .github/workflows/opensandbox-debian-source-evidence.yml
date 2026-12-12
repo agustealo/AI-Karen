@@ -1,0 +1,55 @@
+name: OpenSandbox authenticated Debian source evidence
+on:
+  pull_request:
+    paths:
+      - .github/workflows/opensandbox-debian-source-evidence.yml
+      - scripts/ci/opensandbox-source-evidence/**
+      - scripts/ci/opensandbox_debian_base.txt
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  acquire:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      SOURCE_VERSION: "2.41.5-0+deb13u1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify offline source manifest validation
+        run: |
+          sh -n scripts/ci/opensandbox-source-evidence/acquire.sh
+          python scripts/ci/opensandbox-source-evidence/test_verify_source.py -v
+      - name: Acquire exact source via signed Debian archive indices
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kws-debian-source"
+          mkdir -p "$out"
+          runtime="$(cat scripts/ci/opensandbox_debian_base.txt)"
+          [[ "$runtime" =~ ^debian@sha256:[a-f0-9]{64}$ ]]
+          docker pull --platform linux/amd64 "$runtime"
+          test "$(docker image inspect --format '{{.Architecture}}' "$runtime")" = amd64
+          printf '%s\n' "$runtime" > "$out/base-image.txt"
+          docker image inspect --format '{{.Id}}' "$runtime" > "$out/base-image-id.txt"
+          cid="$(docker create -i --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add SETUID --cap-add SETGID --security-opt no-new-privileges \
+            --entrypoint /bin/sh "$runtime" -eu -s -- "$SOURCE_VERSION")"
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          status=0
+          timeout 420s docker start -ai "$cid" < scripts/ci/opensandbox-source-evidence/acquire.sh || status=$?
+          docker cp "$cid:/evidence/." "$out/"
+          test "$status" -eq 0
+          python scripts/ci/opensandbox-source-evidence/verify_source.py "$out" "$SOURCE_VERSION"
+      - name: Preserve source bytes and archive authentication evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensandbox-debian-source-evidence
+          path: ${{ runner.temp }}/kws-debian-source/
+          if-no-files-found: error
+          retention-days: 14
