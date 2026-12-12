@@ -464,7 +464,10 @@ class ModelDownloadRepository:
                 raise RuntimeError("model download runtime settings are not initialized")
             return int(updated)
 
-    async def create_job(self, payload: Mapping[str, Any], *, max_attempts: int) -> dict[str, Any]:
+    async def create_job(
+        self, payload: Mapping[str, Any], *, max_attempts: int,
+        validate_target: Optional[Callable[[], None]] = None,
+    ) -> dict[str, Any]:
         """Create one durable job per canonical install target.
 
         Concurrent requests for a target already owned by nonterminal durable
@@ -523,6 +526,8 @@ class ModelDownloadRepository:
             # appearing after that check. Serialize admission with removal.
             await _lock_publication_registry(session)
             await _lock_install_target(session, install_path)
+            if validate_target is not None:
+                validate_target()
             if (
                 await _has_removal_intent(
                     session, model_id=params["model_id"], install_path=install_path,
@@ -1216,6 +1221,31 @@ class ModelDownloadRepository:
                 lease_token=lease_token,
                 install_path=install_path,
             )
+
+    @asynccontextmanager
+    async def library_configuration_guard(self) -> AsyncIterator[bool]:
+        """Fence library configuration changes against all governed owners.
+
+        This is not another configuration store. Hold the existing registry
+        fence through the caller's settings write and local state projection.
+        Never nest a lifecycle transaction inside this context.
+        """
+        async with async_transaction_scope() as session:
+            await _lock_publication_registry(session)
+            result = await session.execute(
+                text("""
+                    SELECT NOT (
+                        EXISTS (
+                            SELECT 1 FROM public.model_download_jobs
+                            WHERE status IN ('queued', 'running', 'promoting',
+                                             'paused', 'pause_requested')
+                        )
+                        OR EXISTS (SELECT 1 FROM public.model_removal_operations)
+                        OR EXISTS (SELECT 1 FROM public.model_installation_references)
+                    )
+                """),
+            )
+            yield result.scalar_one() is True
 
     @asynccontextmanager
     async def removal_guard(

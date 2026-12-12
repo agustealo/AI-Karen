@@ -371,3 +371,17 @@ def test_retained_installation_reference_shares_lifecycle_fence_without_release(
     assert "_reserve_native_installation_reference(" not in _read(
         ROOT / "src/ai_karen_engine/core/model_runtime/model_manager.py"
     )
+
+def test_library_root_changes_share_lifecycle_fence_without_bounded_history_scan():
+    repository = _read(REPOSITORY)
+    guard = _method_body(repository, "library_configuration_guard")
+    assert guard.index("await _lock_publication_registry(session)") < guard.index("SELECT NOT (")
+    for relation in ("model_download_jobs", "model_removal_operations", "model_installation_references"):
+        assert relation in guard
+    assert "LIMIT" not in guard
+    service = _method_body(_read(SERVICE), "update_models_root")
+    assert "list_jobs(" not in service
+    assert service.index("self._repository.library_configuration_guard()") < service.index("update_config(")
+    assert service.index("update_config(") < service.index("self.models_root = target")
+    create = _method_body(repository, "create_job")
+    assert create.index("await _lock_install_target(session, install_path)") < create.index("validate_target()")

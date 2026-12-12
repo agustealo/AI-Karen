@@ -394,3 +394,26 @@ fence; legacy/direct writers and retained scoped/raw objects remain
 unqualified. Do not activate loading or grant release based solely on
 local pipeline detachment. All writers, exact loader ownership and durable
 retirement evidence must be qualified first.
+
+KROOT-01D.2B.5C.11 — Library configuration fencing.
+The preceding exact-head gate passed 269 tests; 12/13 workflows and
+independent review were green, live Ollama failed. Replace the bounded
+200-job root eligibility scan with the existing PostgreSQL global
+publication lock and unbounded EXISTS checks for outstanding jobs,
+all removal milestones and retained installation references. Persist
+existing config-manager settings before projecting the new local root;
+preserve other model_download fields. Use a unique exclusive writable
+probe, not a shared fixed filename. Revalidate the planned download path
+after acquiring the lifecycle/target locks; default-service admissions
+compare the live persisted configuration snapshot to their local root,
+and native reference validation uses the same root check. Trusted
+explicit constructor root overrides retain their separate precedence.
+Five PostgreSQL cases, one unit case and one architecture case cover
+old jobs outside the prior history window, references, removals,
+waiting admissions, stale persisted configuration and settings-write
+failure. No new configuration store, migration, loader activation or
+reference release. Configuration persistence remains file-backed;
+post-replace I/O failure, concurrent noncooperating settings writers,
+independent explicit-root deployments, discovery projection failures and
+cross-process reload/boot recovery are not fully qualified. Do not
+activate destructive recovery or reference release on this evidence.

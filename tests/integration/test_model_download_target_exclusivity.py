@@ -1312,3 +1312,86 @@ async def test_native_reference_replay_cannot_hide_changed_registry(tmp_path) ->
         assert connection.execute(
             "SELECT installation_receipt FROM public.model_installation_references"
         ).fetchone()[0] == first["installation_receipt"]
+
+@pytest.mark.parametrize("blocker", ["old_download", "reference", "removal"])
+async def test_library_configuration_guard_denies_all_outstanding_owners(tmp_path, monkeypatch, blocker):
+    from ai_karen_engine.core.model_runtime import model_download_control_service as module
+    from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import ModelOrchestratorError
+
+    _, repository, service, intent, args, _ = await _native_reference_fixture(tmp_path)
+    if blocker == "old_download":
+        await repository.create_job(_payload("mdl-old-library-owner", intent["install_path"]), max_attempts=3)
+        assert DATABASE_URL is not None
+        with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+            connection.execute("""
+                UPDATE public.model_download_jobs SET created_at = clock_timestamp() - interval '1 day'
+                WHERE job_id = 'mdl-old-library-owner'
+            """)
+            connection.execute("""
+                INSERT INTO public.model_download_jobs (
+                    job_id, model_id, channel_id, storage_key, status, message
+                )
+                SELECT 'mdl-newer-' || n, 'fixture/model', 'core_runtime_transformers',
+                       'transformers', 'completed', 'fixture'
+                FROM generate_series(1, 205) AS n
+            """)
+    elif blocker == "reference":
+        await service._reserve_native_installation_reference(**args)
+    else:
+        await repository.prepare_removal_intent(**intent)
+    original = service.models_root
+    target = tmp_path / "new-library"
+    monkeypatch.setattr(module, "update_config", lambda _: pytest.fail("blocked settings write"))
+    with pytest.raises(ModelOrchestratorError, match="outstanding"):
+        await service.update_models_root(str(target))
+    assert service.models_root == original
+    assert not target.exists()
+
+
+async def test_library_configuration_guard_serializes_waiting_download_admission(tmp_path):
+    from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import ModelOrchestratorError
+
+    _, repository, service, intent, _, _ = await _native_reference_fixture(tmp_path)
+    expected = service.models_root
+    entered = asyncio.Event()
+
+    async def queue():
+        entered.set()
+        return await ModelDownloadRepository().create_job(
+            _payload("mdl-stale-library", intent["install_path"]), max_attempts=3,
+            validate_target=lambda: service._require_current_library_root(expected),
+        )
+
+    async with repository.library_configuration_guard() as available:
+        assert available
+        pending = asyncio.create_task(queue())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert not pending.done()
+            new_root = tmp_path / "new-root"
+            service.models_root = new_root
+            service._orchestrator.models_root = new_root
+        except BaseException:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            raise
+    with pytest.raises(ModelOrchestratorError, match="library changed"):
+        await asyncio.wait_for(pending, timeout=10)
+    assert await repository.get_job("mdl-stale-library") is None
+
+
+async def test_default_library_admission_rejects_stale_persisted_root(tmp_path, monkeypatch):
+    from ai_karen_engine.core.model_runtime import model_download_control_service as module
+    from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import ModelOrchestratorError
+
+    _, repository, service, intent, _, _ = await _native_reference_fixture(tmp_path)
+    service._explicit_models_root = False
+    monkeypatch.setattr(module, "_load_orchestrator_settings", lambda: {
+        "models_root": str(tmp_path / "changed-by-another-process"),
+    })
+    with pytest.raises(ModelOrchestratorError, match="configuration changed"):
+        await repository.create_job(
+            _payload("mdl-stale-config", intent["install_path"]), max_attempts=3,
+            validate_target=lambda: service._require_current_library_root(service.models_root),
+        )
+    assert await repository.get_job("mdl-stale-config") is None

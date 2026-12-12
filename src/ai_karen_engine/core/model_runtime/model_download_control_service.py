@@ -181,6 +181,9 @@ class ModelDownloadControlService:
         base_config = dict(config or {})
         discovery_config = dict(load_model_runtime_discovery_config() or {})
         orchestrator_config = _load_orchestrator_settings()
+        # Explicit constructor roots are trusted deployment/test overrides,
+        # not the mutable persisted root used by the default service.
+        self._explicit_models_root = bool(base_config.get("models_root"))
 
         self.models_root = self._resolve_root(
             base_config.get("models_root")
@@ -820,11 +823,17 @@ class ModelDownloadControlService:
         # recorded revision. Preserve legacy main-slot behavior only for
         # unreviewed requests that never supplied a revision.
         installation_revision = reviewed_revision or revision
+        expected_root = self.models_root
         install_path = self._build_install_path(
             install_channel,
             model_id,
             installation_revision,
         )
+
+        def validate_target() -> None:
+            self._require_current_library_root(expected_root)
+            if self._build_install_path(install_channel, model_id, installation_revision) != install_path:
+                raise ModelOrchestratorError(E_COMPAT, "Model installation target changed; retry download")
         job = ModelDownloadJob(
             job_id=f"mdl-{uuid.uuid4()}",
             model_id=model_id,
@@ -848,9 +857,26 @@ class ModelDownloadControlService:
         row = await self._repository.create_job(
             job.to_dict(),
             max_attempts=self._worker_settings.max_attempts,
+            validate_target=validate_target,
         )
         logger.info("model_download_job_queued job_id=%s model_id=%s", job.job_id, model_id)
         return self._job_payload(row)
+
+    def _require_current_library_root(self, expected_root: Path) -> None:
+        """Reject stale service configuration rather than silently retarget work."""
+        if self.models_root != expected_root or self._orchestrator.models_root != expected_root:
+            raise ModelOrchestratorError(E_COMPAT, "Model library changed; retry with current settings")
+        if not self._explicit_models_root:
+            configured = _load_orchestrator_settings()
+            root = Path(str(
+                configured.get("models_root") or os.getenv("KAREN_MODELS_ROOT") or "models"
+            ))
+            if not root.is_absolute():
+                root = Path.cwd() / root
+            if root != expected_root:
+                raise ModelOrchestratorError(
+                    E_COMPAT, "Model library configuration changed; reload runtime settings",
+                )
 
     def _validated_removal_target(
         self, model_id: str, entry: Mapping[str, Any],
@@ -898,10 +924,9 @@ class ModelDownloadControlService:
             raise ModelOrchestratorError(E_NOT_FOUND, "Model installation not found")
 
         def validate(entry: Mapping[str, Any]) -> None:
+            self._require_current_library_root(expected_root)
             if (
-                self.models_root != expected_root
-                or self._orchestrator.models_root != expected_root
-                or entry.get("storage_key") != self._channels["core_runtime_transformers"].storage_key
+                entry.get("storage_key") != self._channels["core_runtime_transformers"].storage_key
                 or entry.get("model_id", model_id) != model_id
             ):
                 raise ModelOrchestratorError(E_COMPAT, "Native installation identity changed")
@@ -1712,51 +1737,53 @@ class ModelDownloadControlService:
         if not value:
             raise ModelOrchestratorError(E_INVALID, "Model library folder is required")
 
-        active_jobs = await self._repository.list_jobs(limit=200)
-        active = [
-            row for row in active_jobs
-            if str(row.get("status") or "") in {
-                "queued", "running", "promoting", "paused", "pause_requested"
-            }
-        ]
-        if active:
-            raise ModelOrchestratorError(
-                E_PERM,
-                "Model library folder cannot change while downloads are active",
-                {"active_jobs": len(active)},
-            )
+        expected_root = self.models_root
+        async with self._repository.library_configuration_guard() as available:
+            if not available:
+                raise ModelOrchestratorError(
+                    E_PERM, "Model library folder cannot change while installation work or references are outstanding",
+                )
+            self._require_current_library_root(expected_root)
+            target = Path(value).expanduser().resolve()
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                # Do not overwrite or remove an existing file at a fixed
+                # probe name. A unique exclusive probe belongs to this call.
+                probe = target / f".karen-write-test-{uuid.uuid4().hex}"
+                with probe.open("x", encoding="utf-8") as handle:
+                    handle.write("ok")
+                probe.unlink()
+            except OSError as exc:
+                raise ModelOrchestratorError(
+                    E_DISK, "Model library folder is not writable",
+                    {"path": str(target), "error": str(exc)},
+                ) from exc
 
-        target = Path(value).expanduser()
-        if not target.is_absolute():
-            target = (Path.cwd() / target).resolve()
-        try:
-            target.mkdir(parents=True, exist_ok=True)
-            probe = target / ".karen-write-test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
-        except OSError as exc:
-            raise ModelOrchestratorError(
-                E_DISK,
-                "Model library folder is not writable",
-                {"path": str(target), "error": str(exc)},
-            ) from exc
-
-        self.models_root = target
-        self._orchestrator.models_root = target
-        if hasattr(self._discovery_service, "set_primary_root"):
-            self._discovery_service.set_primary_root(target)
-
-        update_config(
-            {
-                "model_download": {
-                    "models_root": str(target),
-                    "runtime_registry_root": str(self.runtime_registry_root),
-                    "registry_path": str(self._orchestrator.registry_path),
-                    "max_concurrent_downloads": self._policy.max_concurrent_downloads,
-                }
-            }
-        )
-        logger.info("model_download_root_updated models_root=%s", target)
+            # Persist before projecting the new path. A failed write must
+            # not advertise the requested root as the live local root.
+            # A post-replace failure remains ambiguous; stale defaults fail
+            # closed on their next admission via the persisted snapshot.
+            try:
+                update_config(
+                    {
+                        "model_download": {
+                            **_load_orchestrator_settings(),
+                            "models_root": str(target),
+                            "runtime_registry_root": str(self.runtime_registry_root),
+                            "registry_path": str(self._orchestrator.registry_path),
+                            "max_concurrent_downloads": self._policy.max_concurrent_downloads,
+                        }
+                    }
+                )
+            except Exception as exc:
+                raise ModelOrchestratorError(
+                    E_DISK, "Model library settings could not be persisted",
+                ) from exc
+            self.models_root = target
+            self._orchestrator.models_root = target
+            if hasattr(self._discovery_service, "set_primary_root"):
+                self._discovery_service.set_primary_root(target)
+            logger.info("model_download_root_updated models_root=%s", target)
         return await self.get_storage_settings()
 
     async def get_installed_models(self, force_refresh: bool = False) -> dict[str, Any]:
