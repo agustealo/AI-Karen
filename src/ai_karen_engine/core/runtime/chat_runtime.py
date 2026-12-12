@@ -2382,6 +2382,11 @@ class ChatRuntime:
                 sequence += 1
             else:
                 generation_error = exc
+                # Fallback may replace the original exception with a terminal
+                # authorization denial. Classify the actual final failure.
+                recovered_error_code, recovered_error_message = (
+                    ChatRuntime._classify_stream_generation_failure(exc)
+                )
                 provider_meta["generation_error"] = True
                 provider_meta["degraded_mode"] = True
                 provider_meta["degradation_reason"] = "all_execution_paths_failed"
