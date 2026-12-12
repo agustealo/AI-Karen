@@ -915,6 +915,91 @@ class ModelDownloadControlService:
                 model_id=model_id, delete_files=delete_files,
             )
 
+    async def _reconcile_removal_operation(
+        self, *, operation_id: str, actor_id: str, tenant_id: str,
+        request_restore: bool = False,
+    ) -> str:
+        """Internal recovery slice, not an API or inference admission grant.
+
+        Production activation requires separately qualified authorization and
+        active-reference exclusion. Every milestone retains its reservation.
+        A restoration decision commits before any reverse filesystem move.
+        """
+        async with self._repository.removal_recovery_guard(
+            operation_id=operation_id, actor_id=actor_id, tenant_id=tenant_id,
+        ) as recovery:
+            if recovery is None:
+                raise ModelOrchestratorError(E_COMPAT, "Removal recovery unavailable")
+            operation = recovery.operation
+            model_id = operation["model_id"]
+            prior = operation["prior_registry_entry"]
+            if operation["delete_files"] is not True:
+                raise ModelOrchestratorError(E_INVALID, "Artifact recovery requires destructive removal intent")
+            target = self._validated_removal_target(model_id, prior)
+            self._orchestrator.validate_removal_artifact_path(model_id, Path(target))
+            current = await self._orchestrator.snapshot_registry_entry(model_id)
+            matches = current is not None and (
+                json.dumps(current, sort_keys=True) == json.dumps(prior, sort_keys=True)
+            )
+            if current is not None and not matches:
+                raise ModelOrchestratorError(E_COMPAT, "Removal registry evidence changed")
+            state = operation["state"]
+            store = self._publication_recovery
+
+            async def filesystem(action, **kwargs):
+                # A cancelled await cannot release the database fence while
+                # the blocking filesystem operation is still running.
+                task = asyncio.create_task(asyncio.to_thread(
+                    action, operation=operation, models_root=self.models_root, **kwargs,
+                ))
+                cancelled = False
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                task.result()
+                if cancelled:
+                    raise asyncio.CancelledError
+
+            if request_restore:
+                if state not in ("quarantined", "restore_requested", "restored"):
+                    raise ModelOrchestratorError(E_COMPAT, "Removal is not ready for restoration")
+                if state == "quarantined":
+                    if current is not None:
+                        raise ModelOrchestratorError(E_COMPAT, "Removal registry is not detached")
+                    await filesystem(store.verify_removal_artifacts, restored=False)
+                    await recovery.advance("restore_requested")
+                    return "restore_requested"
+                # A lost response must not execute a new direction in the
+                # restoration-request transaction.
+                return state
+
+            if state == "prepared":
+                if current is None:
+                    # An absent receipt can only be a replay of detachment
+                    # after a proven quarantine. Never move a fresh source.
+                    await filesystem(store.verify_removal_artifacts, restored=False)
+                else:
+                    await filesystem(store.quarantine_removal_artifacts)
+                # Rewrite even when absent to settle a prior registry fsync
+                # error before recording the durable milestone.
+                await self._orchestrator.replace_registry_entry(model_id, None)
+                await recovery.advance("quarantined")
+                return "quarantined"
+            if state == "restore_requested":
+                await filesystem(store.restore_removal_artifacts)
+                await self._orchestrator.replace_registry_entry(model_id, prior)
+                await recovery.advance("restored")
+                return "restored"
+            if state == "quarantined" and current is None:
+                await filesystem(store.verify_removal_artifacts, restored=False)
+                return state
+            if state == "restored" and matches:
+                await filesystem(store.verify_removal_artifacts, restored=True)
+                return state
+            raise ModelOrchestratorError(E_COMPAT, "Removal recovery evidence is ambiguous")
+
     async def _require_mutable_job(self, job_id: str, action: str) -> dict[str, Any]:
         row = await self._repository.get_job(job_id)
         if row is None:

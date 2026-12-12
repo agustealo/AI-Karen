@@ -772,3 +772,109 @@ async def test_removal_intent_replay_distinguishes_json_booleans_and_numbers(
         await ModelDownloadRepository().prepare_removal_intent(**altered)
     assert await repository.prepare_removal_intent(**intent) == first
     assert "receipt_matches" not in first
+
+async def test_removal_recovery_milestones_preserve_exclusion(tmp_path) -> None:
+    from ai_karen_engine.core.model_runtime.model_download_control_service import ModelDownloadControlService
+
+    repository = ModelDownloadRepository()
+    config = {"models_root": str(tmp_path / "models"),
+              "registry_path": str(tmp_path / "installations.json"),
+              "runtime_registry_root": str(tmp_path / "runtime")}
+    service = ModelDownloadControlService(config, repository=repository)
+    intent = _removal_intent()
+    channel = service._channels["core_runtime_transformers"]
+    source = service._build_install_path(channel, intent["model_id"], "main")
+    source.mkdir(parents=True)
+    (source / "weights.bin").write_bytes(b"original")
+    intent["install_path"] = str(source)
+    intent["prior_registry_entry"]["install_path"] = str(source)
+    await service._orchestrator.replace_registry_entry(intent["model_id"], intent["prior_registry_entry"])
+    await repository.prepare_removal_intent(**intent)
+    identity = {key: intent[key] for key in ("operation_id", "actor_id", "tenant_id")}
+    assert await service._reconcile_removal_operation(**identity) == "quarantined"
+    assert not source.exists()
+    assert await service._orchestrator.snapshot_registry_entry(intent["model_id"]) is None
+    restarted = ModelDownloadControlService(config, repository=ModelDownloadRepository())
+    assert await restarted._reconcile_removal_operation(**identity) == "quarantined"
+    assert await restarted._reconcile_removal_operation(**identity, request_restore=True) == "restore_requested"
+    assert not source.exists()
+    assert (await repository.prepare_removal_intent(**intent))["state"] == "restore_requested"
+    assert await restarted._reconcile_removal_operation(**identity) == "restored"
+    assert (source / "weights.bin").read_bytes() == b"original"
+    assert await restarted._orchestrator.snapshot_registry_entry(intent["model_id"]) == intent["prior_registry_entry"]
+    assert await restarted._reconcile_removal_operation(**identity) == "restored"
+    with pytest.raises(PermissionError, match="model_download_target_unavailable"):
+        await repository.create_job(_payload("mdl-restored-still-held", str(source)), max_attempts=3)
+
+
+async def test_removal_recovery_replays_after_registry_detach_failure(tmp_path, monkeypatch) -> None:
+    from ai_karen_engine.core.model_runtime.model_download_control_service import ModelDownloadControlService
+
+    repository = ModelDownloadRepository()
+    config = {"models_root": str(tmp_path / "models"),
+              "registry_path": str(tmp_path / "installations.json"),
+              "runtime_registry_root": str(tmp_path / "runtime")}
+    service = ModelDownloadControlService(config, repository=repository)
+    intent = _removal_intent()
+    source = service._build_install_path(
+        service._channels["core_runtime_transformers"], intent["model_id"], "main",
+    )
+    source.mkdir(parents=True)
+    (source / "weights.bin").write_bytes(b"original")
+    intent["install_path"] = str(source)
+    intent["prior_registry_entry"]["install_path"] = str(source)
+    await service._orchestrator.replace_registry_entry(intent["model_id"], intent["prior_registry_entry"])
+    await repository.prepare_removal_intent(**intent)
+    identity = {key: intent[key] for key in ("operation_id", "actor_id", "tenant_id")}
+    original = service._orchestrator.replace_registry_entry
+
+    async def interrupted(model_id, entry):
+        await original(model_id, entry)
+        raise RuntimeError("injected failure after registry detachment")
+
+    monkeypatch.setattr(service._orchestrator, "replace_registry_entry", interrupted)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        await service._reconcile_removal_operation(**identity)
+    assert not source.exists()
+    assert (await repository.prepare_removal_intent(**intent))["state"] == "prepared"
+    restarted = ModelDownloadControlService(config, repository=ModelDownloadRepository())
+    assert await restarted._reconcile_removal_operation(**identity) == "quarantined"
+    assert await restarted._reconcile_removal_operation(**identity, request_restore=True) == "restore_requested"
+    assert await restarted._reconcile_removal_operation(**identity) == "restored"
+    assert (source / "weights.bin").read_bytes() == b"original"
+
+
+async def test_removal_recovery_guard_binds_actor_and_rejects_illegal_transition() -> None:
+    repository = ModelDownloadRepository()
+    intent = _removal_intent()
+    await repository.prepare_removal_intent(**intent)
+    identity = {key: intent[key] for key in ("operation_id", "actor_id", "tenant_id")}
+    async with repository.removal_recovery_guard(
+        **{**identity, "actor_id": str(uuid.uuid4())},
+    ) as recovery:
+        assert recovery is None
+    async with repository.removal_recovery_guard(**identity) as recovery:
+        assert recovery is not None
+        with pytest.raises(ValueError, match="Invalid removal recovery transition"):
+            await recovery.advance("restored")
+    with pytest.raises(ValueError, match="Invalid removal recovery transition"):
+        await recovery.advance("quarantined")
+    assert (await repository.prepare_removal_intent(**intent))["state"] == "prepared"
+
+
+async def test_removal_transition_database_rejects_identity_mutation_and_state_skip() -> None:
+    intent = _removal_intent()
+    await ModelDownloadRepository().prepare_removal_intent(**intent)
+    assert DATABASE_URL is not None
+    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            connection.execute("""
+                UPDATE public.model_removal_operations SET state = 'restored'
+                WHERE operation_id = %s::uuid
+            """, (intent["operation_id"],))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            connection.execute("""
+                UPDATE public.model_removal_operations SET state = 'quarantined', model_id = 'other/model'
+                WHERE operation_id = %s::uuid
+            """, (intent["operation_id"],))
+    assert (await ModelDownloadRepository().prepare_removal_intent(**intent))["state"] == "prepared"

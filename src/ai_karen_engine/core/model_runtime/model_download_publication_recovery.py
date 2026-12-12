@@ -357,7 +357,9 @@ class ModelDownloadPublicationRecoveryStore:
             root = models_root.resolve(strict=True)
             if (
                 not operation_id.int
-                or operation.get("state") != "prepared"
+                or operation.get("state") not in (
+                    "prepared", "quarantined", "restore_requested", "restored",
+                )
                 or operation.get("delete_files") is not True
                 or not isinstance(model_id, str) or not model_id
                 or not isinstance(prior, Mapping)
@@ -483,6 +485,29 @@ class ModelDownloadPublicationRecoveryStore:
         except OSError as exc:
             raise ModelRemovalQuarantineRecoveryRequired(
                 "Removal quarantine interrupted; retain operation evidence"
+            ) from exc
+
+    def verify_removal_artifacts(
+        self, *, operation: Mapping[str, Any], models_root: Path, restored: bool,
+    ) -> None:
+        """Verify existing evidence without choosing a movement direction."""
+        source, directory, expected = self._removal_paths(operation, models_root)
+        try:
+            identity = self._load_removal_identity(directory, expected)
+            quarantined = directory / "artifacts"
+            origin, destination = (quarantined, source) if restored else (source, quarantined)
+            if (
+                self._removal_directory_identity(origin) is not None
+                or self._removal_directory_identity(destination) != identity
+            ):
+                raise ModelRemovalQuarantineRecoveryRequired(
+                    "Removal artifact evidence does not match committed direction"
+                )
+            self._sync_removal_directory(directory)
+            self._sync_removal_directory(source.parent)
+        except OSError as exc:
+            raise ModelRemovalQuarantineRecoveryRequired(
+                "Removal evidence durability could not be verified"
             ) from exc
 
     def restore_removal_artifacts(

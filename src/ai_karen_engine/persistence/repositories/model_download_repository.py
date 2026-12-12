@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -230,6 +231,46 @@ async def _fail_or_retry_in_session(
         },
     )
     return _mapping(result.mappings().first())
+
+
+class _ModelRemovalRecovery:
+    """Transaction-bound recovery owner; no release or purge transition."""
+
+    def __init__(self, session: Any, operation: Mapping[str, Any]) -> None:
+        self._session = session
+        self._operation = copy.deepcopy(dict(operation))
+        self._active = True
+
+    @property
+    def operation(self) -> dict[str, Any]:
+        return copy.deepcopy(self._operation)
+
+    def close(self) -> None:
+        self._active = False
+
+    async def advance(self, state: str) -> dict[str, Any]:
+        expected = {
+            "prepared": "quarantined",
+            "quarantined": "restore_requested",
+            "restore_requested": "restored",
+        }
+        if not self._active or expected.get(self._operation["state"]) != state:
+            raise ValueError("Invalid removal recovery transition")
+        result = await self._session.execute(
+            text("""
+                UPDATE public.model_removal_operations SET state = :state
+                WHERE operation_id = :operation_id AND state = :previous
+                RETURNING *
+            """),
+            {"state": state, "operation_id": self._operation["operation_id"],
+             "previous": self._operation["state"]},
+        )
+        row = result.mappings().first()
+        if row is None:
+            raise RuntimeError("Removal recovery authority changed")
+        self._operation = dict(row)
+        self._active = False
+        return copy.deepcopy(self._operation)
 
 
 class _ModelDownloadPublication:
@@ -1256,6 +1297,43 @@ class ModelDownloadRepository:
                 },
             )
             return dict(inserted.mappings().one())
+
+    @asynccontextmanager
+    async def removal_recovery_guard(
+        self, *, operation_id: str, actor_id: str, tenant_id: str,
+    ) -> AsyncIterator[Optional[_ModelRemovalRecovery]]:
+        """Trusted recovery coordination, bound to committed original identity."""
+        try:
+            operation, actor, tenant = (uuid.UUID(value) for value in (
+                operation_id, actor_id, tenant_id,
+            ))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Invalid removal recovery identity") from None
+        async with async_transaction_scope() as session:
+            await _lock_publication_registry(session)
+            result = await session.execute(
+                text("""
+                    SELECT * FROM public.model_removal_operations
+                    WHERE operation_id = :operation_id
+                      AND actor_id = :actor_id AND tenant_id = :tenant_id
+                """),
+                {"operation_id": operation, "actor_id": actor, "tenant_id": tenant},
+            )
+            row = result.mappings().first()
+            if row is None:
+                yield None
+                return
+            await _lock_install_target(session, row["install_path"])
+            if await _has_outstanding_download(
+                session, model_id=row["model_id"], install_path=row["install_path"],
+            ):
+                yield None
+                return
+            recovery = _ModelRemovalRecovery(session, row)
+            try:
+                yield recovery
+            finally:
+                recovery.close()
 
     async def complete_job(
         self,

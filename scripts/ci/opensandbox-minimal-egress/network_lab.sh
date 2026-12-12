@@ -67,10 +67,12 @@ cleanup() {
 }
 trap cleanup EXIT
 cp "$(dirname "$0")/network_canary.go" "$tmp/main.go"
+cp "$(dirname "$0")"/namespace_evidence{,_test}.go "$tmp/"
 chmod 755 "$tmp"
 docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" -e CGO_ENABLED=0 -e GOCACHE=/tmp/go-cache -e GO111MODULE=off \
-  -v "$tmp:/fixture" -w /fixture "$builder" go build -o canary main.go
+  -v "$tmp:/fixture" -w /fixture "$builder" sh -eu -c \
+  'go test -v namespace_evidence.go namespace_evidence_test.go && go build -o canary main.go namespace_evidence.go'
 chmod 755 "$tmp/canary"
 network="$(docker network create --internal "$prefix")"
 test "$(docker network inspect -f '{{.Internal}}' "$network")" = true
@@ -487,6 +489,9 @@ PY_PRIVILEGE
 uname -r > "$evidence/lab-kernel-release.txt"
 record dns_socket_privilege_isolation
 record workload_egress_privilege_boundary_verified
+# Bounded local workload probe: never write cgroup files or pass actual egress FDs.
+timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" cgroup-descriptor | tee "$evidence/workload-cgroup-descriptor.txt"
+record workload_cgroup_and_fixture_descriptor_verified
 probe deny "$resolver"
 udp deny "$resolver"
 probe deny "$a"

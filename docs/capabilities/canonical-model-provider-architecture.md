@@ -233,3 +233,26 @@ this primitive. Recovery must choose the authorized direction from durable
 state before calling either helper, and must prove inference-reference
 exclusion. New filesystem regressions cover rename/fsync interruption,
 replay, restoration, conflicting artifacts and invalid targets.
+
+KROOT-01D.2B.5C.5 — Recovery milestones and registry compensation.
+Migration 86 permits only prepared -> quarantined -> restore_requested ->
+restored, preserves immutable receipt identity and grants the service role
+UPDATE on state only. All states still exclude conflicting lifecycle work.
+An internal, non-API reconciliation method reads the committed operation
+under existing global/target locks with original actor and tenant binding.
+Forward reconciliation quarantines verified artifacts and durably detaches
+the registry before recording quarantined. If the registry was already
+detached, verify existing quarantine rather than moving a new source.
+A restoration request persists its direction in a separate transaction;
+later reconciliation restores matching artifacts and original registry
+evidence before recording restored. Completed milestone replay verifies
+both locations without guessing or moving artifacts. Failure or ambiguous
+commit leaves durable exclusion; re-read committed state before acting.
+Shared path protection is reused by both removal paths, and cancellation
+waits for filesystem I/O before unwinding the fence. No operation is
+released, purged, automatically scheduled or exposed through an API.
+The trusted internal caller still requires authenticated reference
+admission before production activation. Tests cover actual database plus
+filesystem replay and compensation, illegal transitions and actor binding.
+Real process-kill, connection-loss/commit-uncertainty, storage migration,
+active inference and noncooperating writer proofs remain outstanding.

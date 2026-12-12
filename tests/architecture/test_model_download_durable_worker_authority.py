@@ -322,3 +322,23 @@ def test_prepared_removal_replay_uses_jsonb_equality_without_writable_row_lock()
     assert "prior_registry_entry = CAST(:receipt AS jsonb) AS receipt_matches" in prepare
     assert 'existing["receipt_matches"] is not True' in prepare
     assert "FOR UPDATE" not in prepare
+
+def test_removal_recovery_milestones_do_not_release_or_activate_removal():
+    repository = _read(REPOSITORY)
+    guard = _method_body(repository, "removal_recovery_guard")
+    assert guard.index("await _lock_publication_registry(session)") < guard.index(
+        "await _lock_install_target(session, row"
+    )
+    assert "actor_id = :actor_id AND tenant_id = :tenant_id" in guard
+    assert "recovery.close()" in guard
+    service = _read(SERVICE)
+    reconcile = _method_body(service, "_reconcile_removal_operation")
+    assert reconcile.index('await recovery.advance("restore_requested")') < reconcile.index(
+        "store.restore_removal_artifacts"
+    )
+    assert "await self._orchestrator.replace_registry_entry(model_id, prior)" in reconcile
+    assert "_reconcile_removal_operation(" not in _read(ROUTES)
+    migration = _read(ROOT / "supabase/migrations/20261212020000_86_model_download_removal_recovery.sql")
+    assert "GRANT UPDATE (state)" in migration
+    assert "Model removal identity is immutable" in migration
+    assert "DELETE FROM" not in migration

@@ -868,6 +868,31 @@ class ModelOrchestratorService:
             error_message=None,
         )
 
+    def validate_removal_artifact_path(self, model_id: str, model_dir: Path) -> None:
+        """Reject unsafe/shared paths for both removal implementations."""
+        try:
+            root = self.models_root.resolve()
+            target = model_dir.resolve()
+            registry = self.registry_path.resolve()
+            if (
+                not model_dir.is_absolute() or model_dir != target
+                or target == root or not target.is_relative_to(root)
+                or registry.is_relative_to(target)
+                or target.is_relative_to(registry)
+                or any(part.startswith(".") for part in target.relative_to(root).parts)
+            ):
+                raise ValueError("Unsafe removal target")
+            for other_id, other in self._load_registry().items():
+                if other_id == model_id:
+                    continue
+                other_path = Path(other["install_path"]).resolve()
+                if target.is_relative_to(other_path) or other_path.is_relative_to(target):
+                    raise ValueError("Shared removal target")
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise ModelOrchestratorError(
+                E_INVALID, "Model artifact target is unsafe or shared"
+            ) from exc
+
     async def remove_model(self, model_id: str, delete_files: bool = True, **_: Any) -> RemoveResult:
         entry = await self.snapshot_registry_entry(model_id)
         if entry is None:
@@ -882,28 +907,7 @@ class ModelOrchestratorService:
         install_path = entry.get("install_path")
         if delete_files and install_path:
             model_dir = Path(install_path)
-            try:
-                root = self.models_root.resolve()
-                target = model_dir.resolve()
-                registry = self.registry_path.resolve()
-                if (
-                    not model_dir.is_absolute() or model_dir != target
-                    or target == root or not target.is_relative_to(root)
-                    or registry.is_relative_to(target)
-                    or target.is_relative_to(registry)
-                    or any(part.startswith(".") for part in target.relative_to(root).parts)
-                ):
-                    raise ValueError("Unsafe removal target")
-                for other_id, other in self._load_registry().items():
-                    if other_id == model_id:
-                        continue
-                    other_path = Path(other["install_path"]).resolve()
-                    if target.is_relative_to(other_path) or other_path.is_relative_to(target):
-                        raise ValueError("Shared removal target")
-            except (ValueError, OSError, RuntimeError) as exc:
-                raise ModelOrchestratorError(
-                    E_INVALID, "Model artifact target is unsafe or shared"
-                ) from exc
+            self.validate_removal_artifact_path(model_id, model_dir)
             try:
                 try:
                     # lstat distinguishes a missing directory entry from a
