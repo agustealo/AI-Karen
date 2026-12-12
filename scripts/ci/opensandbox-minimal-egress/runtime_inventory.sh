@@ -89,9 +89,21 @@ for command in pkill pgrep ps sysctl vmstat top free uptime watch; do
     done
 done
 printf 'procps_package_and_selected_executables_absent\n'
-for command in nft ip; do
-    inspect_root candidate_network_tool "$(command -v "$command")"
+# The strict native profile must qualify without iproute2 utilities.
+iproute_status="$(dpkg-query -W -f='${db:Status-Status}\n' iproute2 2>/dev/null || true)"
+test "$iproute_status" != installed
+for command in ip ss tc bridge rtmon nstat lnstat rtacct routel ip-tunnel tipc devlink rdma vdpa; do
+    if command -v "$command" >/dev/null 2>&1; then
+        printf 'unexpected_iproute2_executable=%s\n' "$command" >&2
+        exit 1
+    fi
+    for prefix in /bin /sbin /usr/bin /usr/sbin; do
+        test ! -e "$prefix/$command"
+        test ! -L "$prefix/$command"
+    done
 done
+printf 'iproute2_package_and_selected_executables_absent\n'
+inspect_root candidate_network_tool "$(command -v nft)"
 inspect_root bundled_not_qualified /opt/opensandbox-egress/supervisor
 inspect_root bundled_not_qualified /opt/opensandbox-egress/egress-trace
 inspect_root lab_anchor /bin/sleep
