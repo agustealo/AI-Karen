@@ -1,5 +1,7 @@
 """Adversarial controls for the semantic measurement oracle."""
 import unittest
+from copy import deepcopy
+from proof_semantic_layout import source_annotation_digest, validate_semantic_annotations
 from dataclasses import replace
 from unittest.mock import Mock
 from types import SimpleNamespace
@@ -19,6 +21,55 @@ class SemanticScoringTest(unittest.TestCase):
                          (1, "First sentence.", "text"),
                          (1, "Second sentence.", "text"),
                          (2, "Final passage.", "text")]
+
+    def test_source_bound_annotation_overlay(self):
+        sha = "a" * 64
+        rows = [{"ref": "#/texts/0", "page": 1, "text": "Section A", "role": "text", "level": None},
+                {"ref": "#/texts/1", "page": 1, "text": "Subsection B", "role": "text", "level": None},
+                {"ref": "#/texts/2", "page": 1, "text": "Body text.", "role": "text", "level": None}]
+        original = deepcopy(rows)
+        proposal = {"source_digest": source_annotation_digest(sha, rows),
+                    "annotations": [{"ref": "#/texts/0", "role": "section_header", "level": 1},
+                                    {"ref": "#/texts/1", "role": "section_header", "level": 2}]}
+        overlay = validate_semantic_annotations(sha, rows, proposal)
+        self.assertEqual(rows, original)
+        self.assertEqual([row["level"] for row in overlay], [1, 2, None])
+        self.assertEqual([row["role"] for row in overlay], ["section_header", "section_header", "text"])
+        self.assertEqual([{k: v for k, v in row.items() if k not in {"role", "level"}} for row in overlay],
+                         [{k: v for k, v in row.items() if k not in {"role", "level"}} for row in original])
+        self.assertEqual(validate_semantic_annotations(sha, rows, dict(proposal, annotations=[])), rows)
+        overlay[0]["text"] = "mutated overlay"
+        self.assertEqual(rows, original)
+        for changed_sha, changed_rows in (("b" * 64, rows), (sha, list(reversed(rows))),
+                                          (sha, [dict(rows[0], text="Changed"), *rows[1:]]),
+                                          (sha, [dict(rows[0], page=2), *rows[1:]])):
+            with self.subTest(changed_sha=changed_sha, changed_rows=changed_rows):
+                with self.assertRaisesRegex(RuntimeError, "stale annotation source"):
+                    validate_semantic_annotations(changed_sha, changed_rows, proposal)
+
+    def test_source_bound_annotations_reject_invalid_proposals(self):
+        sha = "a" * 64
+        rows = [{"ref": "#/texts/0", "page": 1, "text": "Section A", "role": "text", "level": None},
+                {"ref": "#/texts/1", "page": 1, "text": "Table", "role": "table", "level": None}]
+        digest = source_annotation_digest(sha, rows)
+        good = {"ref": "#/texts/0", "role": "section_header", "level": 1}
+        cases = [
+            ([dict(good, text="invented")], "invalid annotation fields"),
+            ([dict(good, page=2)], "invalid annotation fields"),
+            ([dict(good, ref="#/texts/9")], "unknown or duplicate"),
+            ([good, good], "unknown or duplicate"),
+            ([dict(good, ref="#/texts/1")], "source role ineligible"),
+            ([dict(good, role="table", level=None)], "annotation role ineligible"),
+            ([dict(good, role="text")], "invalid annotation heading level"),
+            ([dict(good, level=2)], "unsupported annotation hierarchy"),
+        ]
+        cases.extend(([dict(good, level=value)], "invalid annotation heading level")
+                     for value in (True, 1.0, 0, -1, 7, None, "1"))
+        for annotations, reason in cases:
+            with self.subTest(annotations=annotations), self.assertRaisesRegex(RuntimeError, reason):
+                validate_semantic_annotations(sha, rows, {"source_digest": digest, "annotations": annotations})
+        with self.assertRaisesRegex(RuntimeError, "invalid or duplicate"):
+            source_annotation_digest(sha, [rows[0], rows[0]])
 
     def test_retained_layout_observation_preserves_scope_and_geometry(self):
         from docling_core.types.doc import DocItemLabel, BoundingBox, CoordOrigin
