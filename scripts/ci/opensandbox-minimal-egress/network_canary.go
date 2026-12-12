@@ -126,7 +126,7 @@ func dnsName(msg []byte, off int) (string, int, error) {
 // Verify kernel capability enforcement on fresh TCP and UDP sockets.
 // No packets are sent and no privileged mark value is needed for this check.
 func checkSocketPrivilege() error {
- if os.Geteuid()!=65534 { return fmt.Errorf("unexpected workload identity") }
+ if os.Getuid()!=65534 || os.Geteuid()!=65534 || os.Getgid()!=65534 || os.Getegid()!=65534 { return fmt.Errorf("unexpected workload identity") }
  for _, key := range []string{"OPENSANDBOX_EGRESS_TOKEN","FIXTURE_TOKEN"} {
   if _, ok := os.LookupEnv(key); ok { return fmt.Errorf("unexpected credential environment") }
  }
@@ -142,6 +142,15 @@ func checkSocketPrivilege() error {
   if fields[key]!="0000000000000000"{return fmt.Errorf("nonempty or missing %s",key)}
  }
  if fields["NoNewPrivs"]!="1"{return fmt.Errorf("no-new-privileges not enforced")}
+ if fields["Seccomp"]!="2"{return fmt.Errorf("seccomp filter not enforced")}
+ for _,key:=range []string{"Uid","Gid","CapInh","CapPrm","CapEff","CapBnd","CapAmb","NoNewPrivs","Seccomp"} {
+  fmt.Printf("%s=%s\n",key,fields[key])
+ }
+ for _,name:=range []string{"mnt","pid","net","user","cgroup"} {
+  identity,err:=os.Readlink("/proc/self/ns/"+name)
+  if err!=nil{return fmt.Errorf("workload namespace %s: %w",name,err)}
+  fmt.Printf("ns_%s=%s\n",name,identity)
+ }
  for _,kind:=range []int{syscall.SOCK_STREAM,syscall.SOCK_DGRAM}{
   fd,err:=syscall.Socket(syscall.AF_INET,kind|syscall.SOCK_CLOEXEC,0)
   if err!=nil{return err}
@@ -151,6 +160,23 @@ func checkSocketPrivilege() error {
   if closeErr!=nil{return closeErr}
  }
  fmt.Println("workload_socket_mark_denied")
+ // Valid, harmless operations scoped to this disposable container only.
+ // EPERM demonstrates the combined runtime boundary, not which control
+ // (capability, seccomp, LSM) rejected the call.
+ target,err:=os.Stat("/tmp")
+ if err!=nil{return err}
+ if !target.IsDir(){return fmt.Errorf("mount probe target is not a directory")}
+ mountErr:=syscall.Mount("tmpfs","/tmp","tmpfs",syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC,"size=4096")
+ if mountErr==nil {
+  cleanupErr:=syscall.Unmount("/tmp",0)
+  return fmt.Errorf("unexpected workload mount success; cleanup: %v",cleanupErr)
+ }
+ if !errors.Is(mountErr,syscall.EPERM){return fmt.Errorf("workload mount denial not established: %v",mountErr)}
+ fmt.Println("workload_mount_denied")
+ if err:=syscall.Unshare(syscall.CLONE_NEWNS); !errors.Is(err,syscall.EPERM) {
+  return fmt.Errorf("workload mount namespace denial not established: %v",err)
+ }
+ fmt.Println("workload_mount_namespace_denied")
  return nil
 }
 

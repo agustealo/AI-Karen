@@ -316,3 +316,9 @@ def test_persistent_removal_intent_is_database_owned_and_not_exposed_as_executio
     # No destructive activation or terminal transition until recovery is qualified.
     assert "prepare_removal_intent(" not in _read(SERVICE)
     assert "prepare_removal_intent(" not in _read(ROUTES)
+
+def test_prepared_removal_replay_uses_jsonb_equality_without_writable_row_lock() -> None:
+    prepare = _method_body(_read(REPOSITORY), "prepare_removal_intent")
+    assert "prior_registry_entry = CAST(:receipt AS jsonb) AS receipt_matches" in prepare
+    assert 'existing["receipt_matches"] is not True' in prepare
+    assert "FOR UPDATE" not in prepare

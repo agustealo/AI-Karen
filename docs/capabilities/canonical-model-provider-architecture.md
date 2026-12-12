@@ -198,3 +198,38 @@ validation and proof of recovery are still service-layer prerequisites.
 No automatic clearing, destructive activation, quarantine, terminal outcome
 or process-crash recovery is claimed. Future migrations may introduce only
 evidence-backed transitions once that lifecycle is wired and qualified.
+
+KROOT-01D.2B.5C.4 review correction — the prepared-intent replay comparison
+uses PostgreSQL jsonb equality, not Python mapping equality (which equates
+JSON booleans and numbers). The shared registry fence already serializes
+preparation, so immutable replay requires no writable row lock or expanded
+service-role privileges. Metadata-only removal preserves historical receipts
+after a library-root change: the stored path stays fenced, exact JSON
+receipt comparison is required, and namespace validation remains mandatory
+for destructive removal. Tests exercise real JSON type substitution,
+root-change detach, destructive denial, contention and receipt changes.
+
+KROOT-01D.2B.5C.4 — Reversible removal filesystem primitive.
+The existing publication recovery store now owns operation-bound removal
+quarantine and restoration helpers. Given a trusted prepared receipt and
+validated library root, derive a private sibling directory from the
+operation UUID; persist a receipt binding the operation, model, path, prior
+registry digest and source directory device/inode before rename. Use
+same-filesystem directory rename, never recursive deletion, then strictly
+fsync both affected directories. Retry revalidates the evidence and
+directory identity; restoration never overwrites a recreated installation,
+accepts only the matching directory, and retains the receipt. Ambiguous
+locations, unverified targets, missing/tampered receipts and filesystem
+durability failures require reconciliation. The primitive assumes a trusted
+local filesystem and a caller holding the canonical lifecycle fence;
+directory identity is evidence, not content authentication, and hostile
+noncooperating filesystem races or unstable inode identity across storage
+migration are not certified. A crash before local receipt creation can
+leave an empty quarantine directory; fail closed without moving artifacts.
+No registry detachment, execution admission, database terminal transition,
+automatic compensation, API activation or purge is introduced here.
+The existing direct removal path is not upgraded to durable removal by
+this primitive. Recovery must choose the authorized direction from durable
+state before calling either helper, and must prove inference-reference
+exclusion. New filesystem regressions cover rename/fsync interruption,
+replay, restoration, conflicting artifacts and invalid targets.

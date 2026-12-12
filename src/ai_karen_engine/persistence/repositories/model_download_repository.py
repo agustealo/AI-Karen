@@ -1200,7 +1200,6 @@ class ModelDownloadRepository:
             ):
                 raise ValueError("Invalid removal evidence")
             receipt = json.dumps(dict(prior_registry_entry), allow_nan=False)
-            expected = json.loads(receipt)
         except (ValueError, TypeError, AttributeError):
             raise ValueError("Invalid removal intent identity or evidence") from None
 
@@ -1209,12 +1208,15 @@ class ModelDownloadRepository:
             await _lock_install_target(session, install_path)
             result = await session.execute(
                 text("""
-                    SELECT * FROM public.model_removal_operations
+                    SELECT *,
+                           prior_registry_entry = CAST(:receipt AS jsonb) AS receipt_matches
+                    FROM public.model_removal_operations
                     WHERE operation_id = :operation_id
-                    FOR UPDATE
                 """),
-                {"operation_id": operation},
+                {"operation_id": operation, "receipt": receipt},
             )
+            # The shared registry fence serializes preparation. Immutable
+            # receipts require only SELECT/INSERT, not a writable row lock.
             existing = result.mappings().first()
             if existing is not None:
                 if (
@@ -1223,10 +1225,10 @@ class ModelDownloadRepository:
                     or existing["model_id"] != model_id
                     or existing["install_path"] != install_path
                     or existing["delete_files"] is not delete_files
-                    or existing["prior_registry_entry"] != expected
+                    or existing["receipt_matches"] is not True
                 ):
                     raise PermissionError("model_removal_intent_unavailable")
-                return dict(existing)
+                return {key: value for key, value in existing.items() if key != "receipt_matches"}
             if (
                 await _has_removal_intent(
                     session, model_id=model_id, install_path=install_path,

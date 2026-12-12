@@ -751,3 +751,24 @@ async def test_removal_intent_schema_is_server_owned_and_not_download_cleanup() 
                     "SELECT has_table_privilege(%s, 'public.model_removal_operations', 'SELECT, INSERT, UPDATE, DELETE')",
                     (role,),
                 ).fetchone() == (False,)
+
+@pytest.mark.parametrize("original,changed", [
+    ({"count": 1}, {"count": True}),
+    ({"pinned": False}, {"pinned": 0}),
+    ({"nested": [False, {"count": 1}]}, {"nested": [0, {"count": True}]}),
+])
+async def test_removal_intent_replay_distinguishes_json_booleans_and_numbers(
+    original: dict[str, Any], changed: dict[str, Any],
+) -> None:
+    intent = _removal_intent()
+    intent["prior_registry_entry"].update(original)
+    repository = ModelDownloadRepository()
+    first = await repository.prepare_removal_intent(**intent)
+    altered = {
+        **intent,
+        "prior_registry_entry": {**intent["prior_registry_entry"], **changed},
+    }
+    with pytest.raises(PermissionError, match="model_removal_intent_unavailable"):
+        await ModelDownloadRepository().prepare_removal_intent(**altered)
+    assert await repository.prepare_removal_intent(**intent) == first
+    assert "receipt_matches" not in first

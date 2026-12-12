@@ -1376,3 +1376,53 @@ async def test_control_removal_validates_alias_and_rechecks_under_fence(
         assert await service._orchestrator.snapshot_registry_entry(model_id) is not None
     assert calls == ([] if scenario == "foreign_namespace" else [(model_id, str(path))])
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["detach", "destructive", "busy", "changed_type"])
+async def test_removal_after_library_root_change_preserves_metadata_only_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
+) -> None:
+    from ai_karen_engine.core.model_runtime import model_download_control_service as module
+
+    repository = FakeModelDownloadRepository()
+    service = _service(tmp_path, repository)
+    model_id = "test-owner/test-model"
+    channel = service._channels["core_runtime_transformers"]
+    path = service._build_install_path(channel, model_id, "main")
+    path.mkdir(parents=True)
+    artifact = path / "weights.bin"
+    artifact.write_bytes(b"weights")
+    entry = {
+        "model_id": model_id, "revision": "main",
+        "storage_key": channel.storage_key, "install_path": str(path),
+        "total_size": 1,
+    }
+    await service._orchestrator.replace_registry_entry(model_id, entry)
+    # Root-change configuration is isolated to the temporary test fixture.
+    monkeypatch.setattr(module, "update_config", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(service._discovery_service, "set_primary_root", lambda _root: None, raising=False)
+    monkeypatch.setattr(service, "get_storage_settings", AsyncMock(return_value={}))
+    await service.update_models_root(str(tmp_path / "new-models"))
+    assert service.models_root != path
+    calls = []
+
+    @asynccontextmanager
+    async def guard(*, model_id: str, install_path: str):
+        calls.append((model_id, install_path))
+        if scenario == "changed_type":
+            await service._orchestrator.replace_registry_entry(
+                model_id, {**entry, "total_size": True},
+            )
+        yield scenario != "busy"
+
+    monkeypatch.setattr(repository, "removal_guard", guard, raising=False)
+    if scenario == "detach":
+        result = await service.remove_model(model_id=model_id, delete_files=False)
+        assert result.deleted_artifacts == []
+        assert await service._orchestrator.snapshot_registry_entry(model_id) is None
+    else:
+        with pytest.raises(ModelOrchestratorError) as captured:
+            await service.remove_model(model_id=model_id, delete_files=scenario == "destructive")
+        assert captured.value.code == ("E_INVALID" if scenario == "destructive" else "E_COMPAT")
+        assert await service._orchestrator.snapshot_registry_entry(model_id) is not None
+    assert artifact.read_bytes() == b"weights"
+    assert calls == ([] if scenario == "destructive" else [(model_id, str(path))])

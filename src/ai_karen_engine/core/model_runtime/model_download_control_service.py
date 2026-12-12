@@ -888,7 +888,13 @@ class ModelDownloadControlService:
         entry = await self._orchestrator.snapshot_registry_entry(model_id)
         if entry is None:
             raise ModelOrchestratorError(E_NOT_FOUND, "Model installation not found")
-        install_path = self._validated_removal_target(model_id, entry)
+        # Metadata-only detach is allowed for historical installation receipts
+        # even after a model-library change. It does not touch the filesystem.
+        # Keep the stored identity for the same durable lifecycle fence.
+        install_path = (
+            self._validated_removal_target(model_id, entry)
+            if delete_files else entry["install_path"]
+        )
         async with self._repository.removal_guard(
             model_id=model_id, install_path=install_path,
         ) as available:
@@ -897,11 +903,14 @@ class ModelDownloadControlService:
                     E_COMPAT, "Model installation has outstanding lifecycle work"
                 )
             current = await self._orchestrator.snapshot_registry_entry(model_id)
-            if current != entry:
+            # JSON encoding distinguishes booleans from numbers; Python
+            # mapping equality alone cannot bind the exact receipt.
+            if current is None or json.dumps(current, sort_keys=True) != json.dumps(entry, sort_keys=True):
                 raise ModelOrchestratorError(
                     E_COMPAT, "Model installation changed; retry removal"
                 )
-            self._validated_removal_target(model_id, current)
+            if delete_files:
+                self._validated_removal_target(model_id, current)
             return await self._orchestrator.remove_model(
                 model_id=model_id, delete_files=delete_files,
             )
