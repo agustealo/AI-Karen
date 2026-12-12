@@ -22,7 +22,7 @@ ROOT_DIRECTORIES = frozenset({
 # Existing migration debt, NOT authorization for new files or runtime owners.
 # Remove each exception in the same change that retires or relocates it.
 DEBT_FILES = frozenset({
-    "create_first_admin.py", "model_registry.json",
+    "create_first_admin.py",
 })
 DEBT_DIRECTORIES = frozenset({"docker", "server", "tools"})
 
