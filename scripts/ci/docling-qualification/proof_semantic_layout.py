@@ -518,8 +518,10 @@ def validate_semantic_annotations(source_sha256, observed, proposal):
         if row["ref"] in accepted:
             row["role"], row["level"] = accepted[row["ref"]]
     # Do not claim a valid hierarchy where an ancestor is absent. Only
-    # proposals introducing heading changes require a complete valid sequence.
+    # Proposals touching headings or changing title boundaries require a
+    # complete valid sequence. Empty proposals retain upstream predictions.
     if any(by_ref[ref]["role"] == "section_header" or role == "section_header"
+           or (by_ref[ref]["role"] == "title") != (role == "title")
            for ref, (role, _) in accepted.items()):
         previous = 0
         for row in overlay:
