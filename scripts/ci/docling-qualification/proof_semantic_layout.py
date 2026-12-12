@@ -463,6 +463,77 @@ def observe_retained_layout(result, expected_pages):
     return evidence
 
 
+def source_annotation_digest(source_sha256, observed):
+    """Bind annotation proposals to original bytes and the exact ordered extraction."""
+    import json
+    require(type(source_sha256) is str and len(source_sha256) == 64
+            and all(c in "0123456789abcdef" for c in source_sha256), "invalid source digest")
+    require(len(observed) <= 256, "annotation source limit")
+    refs = set()
+    for row in observed:
+        require(type(row["ref"]) is str and row["ref"].startswith("#/")
+                and len(row["ref"]) <= 128 and row["ref"] not in refs,
+                "invalid or duplicate annotation source reference")
+        require(type(row["page"]) is int and row["page"] > 0
+                and type(row["text"]) is str and 0 < len(row["text"]) <= 16384,
+                "invalid annotation source passage")
+        refs.add(row["ref"])
+    payload = json.dumps([source_sha256, observed], sort_keys=True, ensure_ascii=True,
+                         separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+def validate_semantic_annotations(source_sha256, observed, proposal):
+    """Qualification-only overlay: never mutate SDK items or accept new content.
+
+    A validated proposal is structurally admissible, not semantically true.
+    Unmentioned items retain their original predictions; explicit abstention
+    is represented by omission. No candidate receives ground truth here.
+    """
+    from copy import deepcopy
+    digest = source_annotation_digest(source_sha256, observed)
+    require(type(proposal) is dict and set(proposal) == {"source_digest", "annotations"},
+            "invalid annotation envelope")
+    require(proposal["source_digest"] == digest, "stale annotation source")
+    annotations = proposal["annotations"]
+    require(type(annotations) is list and len(annotations) <= len(observed),
+            "invalid annotation inventory")
+    by_ref = {row["ref"]: row for row in observed}
+    accepted = {}
+    for annotation in annotations:
+        require(type(annotation) is dict and set(annotation) == {"ref", "role", "level"},
+                "invalid annotation fields")
+        ref, role, level = annotation["ref"], annotation["role"], annotation["level"]
+        require(type(ref) is str and ref in by_ref and ref not in accepted,
+                "unknown or duplicate annotation reference")
+        require(by_ref[ref]["role"] in {"title", "section_header", "text"},
+                "annotation source role ineligible")
+        require(type(role) is str and role in {"title", "section_header", "text"},
+                "annotation role ineligible")
+        require((type(level) is int and 1 <= level <= 6) if role == "section_header"
+                else level is None, "invalid annotation heading level")
+        accepted[ref] = (role, level)
+    overlay = deepcopy(observed)
+    for row in overlay:
+        if row["ref"] in accepted:
+            row["role"], row["level"] = accepted[row["ref"]]
+    # Do not claim a valid hierarchy where an ancestor is absent. Only
+    # proposals introducing heading changes require a complete valid sequence.
+    if any(by_ref[ref]["role"] == "section_header" or role == "section_header"
+           for ref, (role, _) in accepted.items()):
+        previous = 0
+        for row in overlay:
+            if row["role"] == "title":
+                previous = 0
+            elif row["role"] == "section_header":
+                level = row.get("level")
+                require(type(level) is int and 1 <= level <= min(6, previous + 1),
+                        "unsupported annotation hierarchy")
+                previous = level
+    return overlay
+
+
+
 def measure_layout(converter, record, spec: FixtureSpec = BASELINE, *, observe_stages=False) -> dict:
     raw = spec.render()
     source_oracle(raw, spec)
