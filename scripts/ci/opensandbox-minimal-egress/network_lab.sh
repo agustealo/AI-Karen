@@ -1257,6 +1257,31 @@ for transition in graceful abrupt; do
   fi
   test "$(docker inspect -f '{{.State.Running}}' "$egress")" = false
   fence_read "dual_${transition}_stopped"
+  # Inspect the surviving namespace via the independent fence controller,
+  # not the stopped egress container or its best-effort cleanup exit status.
+  fence_nft -j list tables > "$evidence/tables-dual-${transition}-stopped.json"
+  python - "$evidence/tables-dual-${transition}-stopped.json" "$transition" <<'PY_TABLES'
+import json, sys
+with open(sys.argv[1]) as f:
+    tables = {(t["family"], t["name"]) for x in json.load(f)["nftables"]
+              if (t := x.get("table"))}
+redirects = {("ip", "opensandbox_dns_redirect"),
+             ("ip6", "opensandbox_dns_redirect")}
+assert ("inet", "karen_lab_fence") in tables, "independent fence missing"
+if sys.argv[2] == "graceful":
+    assert not redirects & tables, "native DNS redirect survived graceful stop"
+    assert ("inet", "opensandbox") not in tables, "enforcement survived graceful stop"
+else:
+    assert redirects <= tables, "abrupt stop unexpectedly removed native redirects"
+    assert ("inet", "opensandbox") in tables, "abrupt stop lost enforcement"
+PY_TABLES
+  if [[ "$transition" == graceful ]]; then
+    test "$(docker inspect -f '{{.State.ExitCode}}' "$egress")" = 0
+    record native_graceful_cleanup_kernel_verified
+  else
+    test "$(docker inspect -f '{{.State.ExitCode}}' "$egress")" = 137
+    record native_abrupt_stale_tables_verified
+  fi
   watch_progress "$before"
   for target in "$a6" "$b6" "$resolver6" "$v4"; do
     probe deny "$target"

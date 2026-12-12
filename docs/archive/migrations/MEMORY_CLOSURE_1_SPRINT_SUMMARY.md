@@ -26,7 +26,7 @@
 3. **memory-closure-1-webui-collapse** ✅
    - **Status:** Implementation plan complete
    - **Focus:** Collapse services/memory/conversation_service.py feature detection into single unified service path
-   - **Output:** WEBUI_COLLAPSE_PLAN.md with detailed refactoring approach
+   - **Output:** `docs/workstreams/WEBUI_COLLAPSE_PLAN.md` with detailed refactoring approach
 
 4. **memory-closure-1-tenant-isolation** ✅
    - **Status:** Verification plan complete
