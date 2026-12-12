@@ -5,14 +5,16 @@ import io
 import json
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
 
-from verify_binaries import verify
-
 HERE = Path(__file__).resolve().parent
+SOURCE_EVIDENCE = HERE.parent / "opensandbox-source-evidence"
+sys.path.insert(0, str(SOURCE_EVIDENCE))
+from verify_binaries import verify  # noqa: E402
 
 
 def digest(path):
@@ -107,7 +109,7 @@ def main():
     a = p.parse_args()
     stage(a.archive, a.output, a.arch,
           json.loads((HERE / "runtime_admission.json").read_text()),
-          json.loads((HERE / "backport_plan.json").read_text()))
+          json.loads((SOURCE_EVIDENCE / "backport_plan.json").read_text()))
 
 
 if __name__ == "__main__":

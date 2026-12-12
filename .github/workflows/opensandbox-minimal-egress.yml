@@ -69,8 +69,8 @@ jobs:
       - name: Test guarded APT plan validation
         if: inputs.reviewed_backport == true
         run: |
-          sh -n scripts/ci/opensandbox-source-evidence/admit_runtime.sh
-          python scripts/ci/opensandbox-source-evidence/test_runtime_admission.py -v
+          sh -n scripts/ci/opensandbox-minimal-egress/admit_runtime.sh
+          python scripts/ci/opensandbox-minimal-egress/test_runtime_admission.py -v
       - name: Verify and stage exact reviewed binary artifact
         if: inputs.reviewed_backport == true
         shell: bash
@@ -78,7 +78,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          plan=scripts/ci/opensandbox-source-evidence/runtime_admission.json
+          plan=scripts/ci/opensandbox-minimal-egress/runtime_admission.json
           run="$(jq -er '.run_id' "$plan")"
           head="$(jq -er '.build_head' "$plan")"
           id="$(jq -er --arg arch "$LAB_ARCH" '.architectures[$arch].artifact_id' "$plan")"
@@ -91,7 +91,7 @@ jobs:
           zip="$RUNNER_TEMP/kws-reviewed-binary.zip"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$zip"
           unset GH_TOKEN
-          python scripts/ci/opensandbox-source-evidence/stage_runtime.py "$LAB_ARCH" "$zip" "$RUNNER_TEMP/kws-runtime-input"
+          python scripts/ci/opensandbox-minimal-egress/stage_runtime.py "$LAB_ARCH" "$zip" "$RUNNER_TEMP/kws-runtime-input"
           rm "$zip"
       - name: Guarded offline upgrade of the mount-free candidate
         if: inputs.reviewed_backport == true
@@ -105,7 +105,7 @@ jobs:
           docker tag "$(cat "$out/image-id.txt")" karen-egress-lab:mount-free-baseline
           cp "$context/admission.json" "$out/reviewed-binary-admission.json"
           cp "$context/versions.tsv" "$context/SHA256SUMS" "$context/payload.tsv" "$out/"
-          cp scripts/ci/opensandbox-source-evidence/admit_runtime.sh "$context/"
+          cp scripts/ci/opensandbox-minimal-egress/admit_runtime.sh "$context/"
           cat > "$context/Dockerfile" <<'DOCKER'
           FROM karen-egress-lab:mount-free-baseline
           RUN --mount=type=bind,source=.,target=/kws-reviewed,ro sh /kws-reviewed/admit_runtime.sh /kws-reviewed
