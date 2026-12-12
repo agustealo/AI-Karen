@@ -3,16 +3,20 @@
 set -euo pipefail
 image="${1:?candidate image ID}"
 output="${2:?inventory output}"
+metadata="${3:?compiled file metadata probe}"
+test -f "$metadata" && test -x "$metadata"
 [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
 test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image"
-# Execute only inventory utilities from the already scanned native candidate.
-# No host mounts, credentials, network, writable root or elevated capabilities.
+# Execute inventory utilities from the scanned candidate and the one read-only
+# compiled metadata fixture. No other host mounts, credentials, network,
+# writable root or elevated capabilities.
 timeout 90s docker run --rm -i --network none --cap-drop ALL \
   --security-opt no-new-privileges --read-only --user 65534:65534 \
+  -v "$metadata:/kws-file-metadata:ro" \
   --entrypoint /bin/sh "$image" -eu -s > "$output" <<'SH'
 export LC_ALL=C
 printf 'schema=kws.runtime-dependency-inventory.v1\n'
-printf 'scope=declared_roots_and_loader_resolution_not_runtime_reachability\n'
+printf 'scope=declared_roots_loader_resolution_and_targeted_file_metadata_not_runtime_reachability\n'
 owner() {
     # Debian usrmerge may register either spelling; do not pretend a lookup
     # miss is evidence that a file has no owning package.
@@ -111,7 +115,67 @@ inspect_root lab_shell /bin/sh
 printf 'cleanup_script=present_not_execution_proven\n'
 test -f /opt/opensandbox-egress/cleanup.sh
 sha256sum /opt/opensandbox-egress/cleanup.sh
+# Record exact source-package inventory and actual relevant files. Package
+# labels are not evidence that all binaries contain affected code.
+printf 'util_linux_source_inventory_begin\n'
+package_records="$(dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n')"
+util_records="$(printf '%s\n' "$package_records" | awk -F '\t' '$1=="installed" && $4=="util-linux"')"
+test -n "$util_records"
+printf '%s\n' "$util_records"
+util_packages="$(printf '%s\n' "$util_records" | cut -f2)"
+inspect_metadata() (
+    candidate="$1"
+    if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+        printf 'path_not_observed=%s\n' "$candidate"
+        return
+    fi
+    if [ -L "$candidate" ]; then
+        printf 'symlink=%s target=%s\n' "$candidate" "$(readlink "$candidate")"
+    fi
+    resolved="$(readlink -f "$candidate")"
+    if [ -d "$resolved" ]; then return; fi
+    test -f "$resolved"
+    printf 'metadata_path=%s resolved=%s\n' "$candidate" "$resolved"
+    /kws-file-metadata "$resolved"
+    owner "$resolved"
+)
+for package in $util_packages; do
+    printf 'util_linux_manifest_package=%s\n' "$package"
+    manifest="$(dpkg-query -L "$package")"
+    test -n "$manifest"
+    while IFS= read -r candidate; do
+        case "$candidate" in
+            /bin/*|/sbin/*|/usr/bin/*|/usr/sbin/*|/lib/*|/usr/lib/*)
+                inspect_metadata "$candidate" ;;
+        esac
+    done <<EOF
+$manifest
+EOF
+done
+# Explicit path observations complement package manifests (including aliases
+# and files not registered to the source package). Not a global absence claim.
+for command in mount umount nsenter unshare findmnt mountpoint; do
+    if target="$(command -v "$command")"; then
+        printf 'advisory_command=%s path=%s\n' "$command" "$target"
+        inspect_metadata "$target"
+        inspect_root advisory_executable "$target"
+    else
+        printf 'advisory_command_not_on_path=%s\n' "$command"
+    fi
+    for prefix in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin; do
+        inspect_metadata "$prefix/$command"
+    done
+done
+for config in /etc/fstab /etc/fstab.d /etc/mtab /etc/mtab.d /etc/filesystems /etc/mount /etc/mount.conf; do
+    if [ -e "$config" ] || [ -L "$config" ]; then
+        stat -c 'mount_configuration=%n mode=%a uid=%u gid=%g type=%F' "$config"
+    else
+        printf 'mount_configuration_not_observed=%s\n' "$config"
+    fi
+done
+printf 'util_linux_source_inventory_complete\n'
 printf 'runtime_inventory_complete\n'
 SH
 grep -qx 'runtime_inventory_complete' "$output"
+grep -qx 'util_linux_source_inventory_complete' "$output"
 printf 'runtime_dependency_inventory_complete\n'

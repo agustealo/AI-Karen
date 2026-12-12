@@ -108,9 +108,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          chmod 755 "$fixture"
+          cp scripts/ci/opensandbox-minimal-egress/file_metadata{,_test}.go "$fixture/"
+          builder="$(sed -n 's/^builder=//p' "$RUNNER_TEMP/kws-evidence/base-identities.txt")"
+          [[ "$builder" =~ ^golang@sha256:[a-f0-9]{64}$ ]]
+          timeout 180s docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -e CGO_ENABLED=0 -e GOCACHE=/tmp/go-cache -e GO111MODULE=off \
+            -v "$fixture:/fixture" -w /fixture "$builder" sh -eu -c \
+            'go test file_metadata.go file_metadata_test.go && go build -o file-metadata file_metadata.go'
+          chmod 755 "$fixture/file-metadata"
           bash scripts/ci/opensandbox-minimal-egress/runtime_inventory.sh \
             "$(cat "$RUNNER_TEMP/kws-evidence/image-id.txt")" \
-            "$RUNNER_TEMP/kws-evidence/runtime-inventory.txt"
+            "$RUNNER_TEMP/kws-evidence/runtime-inventory.txt" "$fixture/file-metadata"
       - name: Test credential evidence publication gate
         run: python scripts/ci/opensandbox-minimal-egress/test_credential_evidence.py
       - name: Qualify authenticated dual-stack policy and kernel enforcement in internal Docker network
