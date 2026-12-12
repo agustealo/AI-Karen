@@ -59,7 +59,23 @@ printf 'installed_packages_begin\n'
 dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n'
 printf 'installed_packages_end\n'
 inspect_root candidate_entrypoint /opt/opensandbox-egress/egress
-for command in nft iptables ip; do
+# Require actual absence, not merely omission from the declared roots.
+# dpkg-query can report residual config entries, so inspect installed status.
+installed="$(dpkg-query -W -f='${db:Status-Status}\n' iptables 2>/dev/null || true)"
+test "$installed" != installed
+for command in iptables ip6tables iptables-save iptables-restore ip6tables-save ip6tables-restore \
+    iptables-nft ip6tables-nft iptables-legacy ip6tables-legacy xtables-nft-multi xtables-legacy-multi; do
+    if command -v "$command" >/dev/null 2>&1; then
+        printf 'unexpected_legacy_executable=%s\n' "$command" >&2
+        exit 1
+    fi
+    for prefix in /bin /sbin /usr/bin /usr/sbin; do
+        test ! -e "$prefix/$command"
+        test ! -L "$prefix/$command"
+    done
+done
+printf 'legacy_xtables_package_and_executables_absent\n'
+for command in nft ip; do
     inspect_root candidate_network_tool "$(command -v "$command")"
 done
 inspect_root bundled_not_qualified /opt/opensandbox-egress/supervisor

@@ -12,6 +12,7 @@ on:
       - main
     paths:
       - "Dockerfile"
+      - ".dockerignore"
       - "requirements.txt"
       - "src/ai_karen_engine/**"
       - "src/ui_launchers/Karen-AI-Theme/Dockerfile.production"
@@ -37,6 +38,7 @@ on:
       - main
     paths:
       - "Dockerfile"
+      - ".dockerignore"
       - "requirements.txt"
       - "src/ai_karen_engine/**"
       - "src/ui_launchers/Karen-AI-Theme/Dockerfile.production"
@@ -114,6 +116,30 @@ jobs:
             --build-arg KAREN_PYTHON_BASE_IMAGE="$KAREN_CI_PYTHON_BASE_IMAGE" \
             --build-arg KAREN_DEPLOYED_COMMIT_SHA="$GITHUB_SHA" \
             -t ai-karen-api:beta .
+
+      - name: Verify retired database assets are absent from production API image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none -i ai-karen-api:beta python - <<'PY'
+          from pathlib import Path
+
+          root = Path("/app")
+          retired = (
+              "docker/database",
+              "docker/migrations/milvus",
+              "docker/milvus.yaml",
+              "docker/etcd.conf.yml",
+          )
+          for relative in retired:
+              candidate = root / relative
+              if candidate.exists() or candidate.is_symlink():
+                  raise SystemExit(f"Retired database asset present in image: {relative}")
+          # Positive control: verify we inspected the actual application image.
+          if not (root / "src/ai_karen_engine/app.py").is_file():
+              raise SystemExit("Expected application source missing from image")
+          print("RETIRED DATABASE ASSET EXCLUSION PASSED")
+          PY
 
       - name: Verify retired MuPDF dependency absent from production API image
         shell: bash
