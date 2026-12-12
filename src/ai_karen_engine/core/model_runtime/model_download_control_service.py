@@ -20,6 +20,7 @@ from ai_karen_engine.config.config_asset_loaders import (
 from ai_karen_engine.config.config_manager import get_config_value, update_config
 from ai_karen_engine.core.model_runtime.model_download_lifecycle import project_model_download_lifecycle
 from ai_karen_engine.config.model_download import (
+    DEFAULT_DOWNLOAD_REGISTRY_NAME,
     ModelDownloadWorkerSettings,
     load_model_download_worker_settings,
 )
@@ -222,7 +223,7 @@ class ModelDownloadControlService:
                 "registry_path": str(
                     base_config.get("registry_path")
                     or orchestrator_config.get("registry_path")
-                    or (self.models_root / "llm_registry.json")
+                    or (self.models_root / DEFAULT_DOWNLOAD_REGISTRY_NAME)
                 ),
                 "max_concurrent_downloads": int(
                     base_config.get("max_concurrent_downloads")

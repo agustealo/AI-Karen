@@ -39,6 +39,10 @@ except ImportError:
     validate = None
     ValidationError = Exception
 
+from ai_karen_engine.config.model_download import (
+    DEFAULT_DOWNLOAD_REGISTRY_NAME,
+    LEGACY_PROVIDER_REGISTRY_PATH,
+)
 from ai_karen_engine.integrations.llm_utils import LLMProviderBase
 from importlib import import_module
 from ai_karen_engine.config.llm_provider_config import (
@@ -112,7 +116,10 @@ class RegistryWatcher(FileSystemEventHandler if WATCHDOG_AVAILABLE else object):
         """Handle registry file modifications."""
         if not WATCHDOG_AVAILABLE:
             return
-        if not event.is_directory and str(event.src_path).endswith("llm_registry.json"):
+        if (
+            not event.is_directory
+            and Path(event.src_path).resolve() == self.registry.registry_path.resolve()
+        ):
             self.logger.info(f"Registry file modified: {event.src_path}")
             try:
                 # Reload registry and update LLM settings
@@ -142,11 +149,13 @@ class LLMRegistry:
         Initialize LLM registry.
 
         Args:
-            registry_path: Path to registry JSON file (defaults to models/llm_registry.json)
+            registry_path: Compatibility registry path (defaults to the isolated legacy provider cache)
             schema_path: Path to registry schema file (defaults to models/registry.schema.json)
             llm_settings_path: Path to LLM settings file (defaults to llm_settings.json)
         """
-        self.registry_path = registry_path or Path("models/llm_registry.json")
+        self.registry_path = Path(registry_path) if registry_path is not None else LEGACY_PROVIDER_REGISTRY_PATH
+        if self.registry_path.resolve() == (Path("models") / DEFAULT_DOWNLOAD_REGISTRY_NAME).resolve():
+            raise RegistryValidationError("The default installation registry is reserved for ModelOrchestratorService")
         self.schema_path = schema_path or Path("models/registry.schema.json")
         self.llm_settings_path = llm_settings_path or Path("llm_settings.json")
         # Cache of provider instances keyed by name|model to allow multiple models per provider

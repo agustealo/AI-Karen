@@ -4,6 +4,13 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+
+# Separate persistence domains; the installed-model ledger keeps its historical
+# pathname so existing publication and recovery records remain reachable.
+DEFAULT_DOWNLOAD_REGISTRY_NAME = "llm_registry.json"
+LEGACY_PROVIDER_REGISTRY_PATH = Path("models/.runtime_registry/legacy_llm_registry.json")
 
 
 def _env_bool(name: str, default: bool) -> bool:

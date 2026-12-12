@@ -11,6 +11,7 @@ import pytest
 from ai_karen_engine.core.model_runtime.management import model_orchestrator_service as module
 from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import (
     E_DISK,
+    E_SCHEMA,
     ModelOrchestratorError,
     ModelOrchestratorService,
 )
@@ -245,3 +246,88 @@ async def test_remote_model_info_reads_canonical_huggingface_card_data(
     assert info.license == "apache-2.0"
     assert info.description == "canonical metadata"
     assert info.revision == "canonical-sha"
+
+
+def _provider_record() -> dict[str, object]:
+    return {"name": "fixture-provider", "provider_class": "FixtureProvider",
+            "description": "historical provider", "health_status": "unknown"}
+
+
+@pytest.mark.parametrize("shape", ["list", "mapping"])
+def test_provider_snapshot_is_not_installation_inventory(tmp_path: Path, shape: str) -> None:
+    service = _service(tmp_path)
+    record = _provider_record()
+    raw = [record] if shape == "list" else {"fixture-provider": record}
+    original = json.dumps(raw)
+    service.registry_path.write_text(original, encoding="utf-8")
+    restarted = _service(tmp_path)
+    assert restarted.get_available_models() == []
+    assert restarted.registry_path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("raw", [
+    [_provider_record(), _entry("v1")],
+    {"fixture-provider": _provider_record(), "test-owner/test-model": _entry("v1")},
+    [{**_provider_record(), "install_path": "/fixture/model"}],
+    [{**_provider_record(), "files": [{"path": "model.bin"}]}],
+    ["invalid"],
+    [dict(name="unknown")],
+    [_entry("v1"), _entry("v2")],
+    42,
+])
+def test_ambiguous_registry_requires_recovery_without_mutation(tmp_path: Path, raw) -> None:
+    service = _service(tmp_path)
+    original = json.dumps(raw)
+    service.registry_path.write_text(original, encoding="utf-8")
+    with pytest.raises(ModelOrchestratorError) as error:
+        _service(tmp_path)
+    assert error.value.code == E_SCHEMA
+    assert service.registry_path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("shape", ["list", "mapping"])
+@pytest.mark.asyncio
+async def test_legacy_installation_receipt_survives_restart(tmp_path: Path, shape: str) -> None:
+    service = _service(tmp_path)
+    entry = _entry("legacy")
+    raw = [entry] if shape == "list" else {"test-owner/test-model": entry}
+    original = json.dumps(raw)
+    service.registry_path.write_text(original, encoding="utf-8")
+    restarted = _service(tmp_path)
+    assert await restarted.snapshot_registry_entry("test-owner/test-model") == entry
+    assert restarted.registry_path.read_text(encoding="utf-8") == original
+
+
+def test_legacy_default_writes_cannot_replace_installation_receipt(tmp_path, monkeypatch):
+    from ai_karen_engine.integrations.llm_registry import (
+        LLMRegistry, ProviderRegistration, RegistryValidationError,
+    )
+    from ai_karen_engine.config.model_download import LEGACY_PROVIDER_REGISTRY_PATH
+
+    monkeypatch.chdir(tmp_path)
+    service = _service(tmp_path)
+    original = json.dumps({"test-owner/test-model": _entry("legacy")})
+    service.registry_path.write_text(original, encoding="utf-8")
+    # Isolate provider configuration/adapter initialization, not persistence methods.
+    monkeypatch.setattr(LLMRegistry, "_register_configured_providers", lambda self: None)
+    monkeypatch.setattr(LLMRegistry, "ensure_builtin_providers_registered", lambda self: None)
+    legacy = LLMRegistry()
+    assert legacy.registry_path == LEGACY_PROVIDER_REGISTRY_PATH
+    assert legacy.registry_path.resolve() != service.registry_path.resolve()
+    legacy._registrations["fixture-provider"] = ProviderRegistration(
+        name="fixture-provider", provider_class="FixtureProvider", description="fixture",
+    )
+    legacy._save_registry()
+    assert json.loads(legacy.registry_path.read_text(encoding="utf-8"))[0]["name"] == "fixture-provider"
+    legacy_entry = {"test-owner/test-model": _entry("compatibility")}
+    legacy._save_model_registry_data(legacy_entry)
+    assert json.loads(legacy.registry_path.read_text(encoding="utf-8")) == legacy_entry
+    assert service.registry_path.read_text(encoding="utf-8") == original
+    with pytest.raises(RegistryValidationError, match="reserved for ModelOrchestratorService"):
+        LLMRegistry(registry_path=service.registry_path)
+    with pytest.raises(ModelOrchestratorError) as error:
+        ModelOrchestratorService({
+            "models_root": str(tmp_path / "models"),
+            "registry_path": str(legacy.registry_path),
+        })
+    assert error.value.code == E_SCHEMA

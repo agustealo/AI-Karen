@@ -42,3 +42,34 @@ Outstanding: identify existing revision and evaluation persistence owners; prove
 - https://docs.ollama.com/api/openai-compatibility
 - https://docs.ollama.com/capabilities/structured-outputs
 - https://github.com/agustealo/AI-Karen/pull/1432
+
+
+## KROOT-01D.2B.1 — Default registry collision containment
+
+At `6bbdb9596df0cbd42c05ff4f8489788de1556557`, the legacy LLMRegistry provider writer and model-download
+installation ledger defaulted to the same file. Preserve the installation
+ledger path and its existing publication/recovery owner. The legacy
+compatibility cache instead defaults to the isolated path configured by
+`LEGACY_PROVIDER_REGISTRY_PATH` in the model-download configuration module.
+Provider registrations are rebuilt from configured adapters; do not import
+old health snapshots as readiness evidence. The old files remain intact.
+Legacy compatibility write and backup methods use the isolated instance path.
+The default paths are reserved against accidental reciprocal explicit aliases.
+The watcher now matches its instance path, not every same-named file.
+
+The installation loader recognizes historical provider-only snapshots as
+non-installation data, without rewriting the file during startup. Mixed
+provider/install records, malformed containers and ambiguous legacy lists
+fail with E_SCHEMA and require operator recovery. Existing installation
+maps and identifiable legacy installation lists retain their contents and
+pathname. This is containment, not a full installation schema migration.
+
+Limitations: arbitrary independently configured custom paths, concurrent
+cross-process writes, legacy model-entry compatibility consumers, the
+provider cache's own persistence/rollback semantics, and prior overwrite
+recovery still require audit and proof. Do not delete either tracked legacy
+snapshot or perform a production registry migration in this slice. The
+existing Model Download Durable Worker Gate executes the added regression
+cases, including both compatibility writers and restart preservation. No
+live production data or inference policy is modified. Exact-head CI and
+independent review are required.

@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
+from ai_karen_engine.config.model_download import LEGACY_PROVIDER_REGISTRY_PATH
+
 logger = logging.getLogger(__name__)
 
 
@@ -162,6 +164,10 @@ class ModelOrchestratorService:
             registry = self.models_root / "orchestrator_registry.json"
         if not registry.is_absolute():
             registry = Path.cwd() / registry
+        if registry.resolve() == LEGACY_PROVIDER_REGISTRY_PATH.resolve():
+            raise ModelOrchestratorError(
+                E_SCHEMA, "Legacy provider cache cannot be an installation registry",
+            )
         registry.parent.mkdir(parents=True, exist_ok=True)
         return registry
 
@@ -177,16 +183,48 @@ class ModelOrchestratorService:
                 {"registry_path": str(self.registry_path), "error": str(exc)},
             ) from exc
 
+        # A provider registration snapshot is not installation evidence.
+        # Preserve the old file until a governed installation publication occurs.
+        # A mixed or malformed file needs recovery, never a silent partial import.
+        if not isinstance(raw, (dict, list)):
+            raise ModelOrchestratorError(E_SCHEMA, "Invalid installation registry container")
+        records = list(raw.values()) if isinstance(raw, dict) else raw
+        if any(not isinstance(entry, dict) for entry in records):
+            raise ModelOrchestratorError(E_SCHEMA, "Invalid installation registry record")
+
+        provider_records = [entry for entry in records if "provider_class" in entry]
+        if provider_records:
+            if len(provider_records) == len(records) and all(
+                isinstance(entry.get("name"), str) and entry["name"].strip()
+                and isinstance(entry.get("provider_class"), str) and entry["provider_class"].strip()
+                and entry.keys() <= {
+                    "name", "provider_class", "description", "supports_streaming",
+                    "supports_embeddings", "requires_api_key", "default_model",
+                    "health_status", "last_health_check", "error_message",
+                }
+                for entry in provider_records
+            ):
+                logger.warning("Ignoring historical provider-only snapshot as installation evidence")
+                return {}
+            raise ModelOrchestratorError(
+                E_SCHEMA, "Mixed or ambiguous provider and installation registry; recovery required",
+            )
+
         if isinstance(raw, dict):
             return raw
-        if isinstance(raw, list):
-            converted: Dict[str, Dict[str, Any]] = {}
-            for entry in raw:
-                model_id = entry.get("model_id") or entry.get("name")
-                if model_id:
-                    converted[model_id] = dict(entry)
-            return converted
-        return {}
+        converted: Dict[str, Dict[str, Any]] = {}
+        for entry in raw:
+            model_id = entry.get("model_id") or entry.get("name")
+            if (
+                not isinstance(model_id, str) or not model_id.strip()
+                or model_id in converted
+                or not isinstance(entry.get("install_path"), str) or not entry["install_path"].strip()
+            ):
+                raise ModelOrchestratorError(
+                    E_SCHEMA, "Ambiguous legacy installation record; recovery required",
+                )
+            converted[model_id] = dict(entry)
+        return converted
 
     def _write_registry_unlocked(self, registry: Mapping[str, Mapping[str, Any]]) -> None:
         """Durably replace the registry file without exposing a partial candidate."""
