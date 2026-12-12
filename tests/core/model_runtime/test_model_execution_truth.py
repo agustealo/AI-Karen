@@ -669,6 +669,7 @@ def test_model_manager_revalidates_registry_and_refreshes_endpoint_cache() -> No
     manager.registry = SimpleNamespace(get_provider_endpoint=lambda _: state["endpoint"])
     manager._runtime_cache = {}
     manager._runtime_cache_endpoints = {}
+    manager._runtime_cache_lock = threading.Lock()
     built = []
 
     def build(selected_endpoint):
@@ -710,6 +711,7 @@ def test_credential_env_endpoints_are_rebuilt_instead_of_reusing_bearers() -> No
     manager.registry = SimpleNamespace(get_provider_endpoint=lambda _: endpoint)
     manager._runtime_cache = {}
     manager._runtime_cache_endpoints = {}
+    manager._runtime_cache_lock = threading.Lock()
     instances = []
     manager._build_runtime = lambda _: instances.append(object()) or instances[-1]
     selection = RuntimeSelection(
@@ -1139,3 +1141,124 @@ async def test_native_shutdown_waits_for_existing_runtime_owner(monkeypatch, own
             await asyncio.wait_for(retirement, timeout=5)
     assert observed.is_set()
     assert runtime._pipeline is None
+
+def _native_cache_fixture(monkeypatch):
+    from ai_karen_engine.core.model_runtime.providers import transformers_runtime as module
+
+    monkeypatch.setattr(module, "_lazy_import_transformers", lambda: True)
+    monkeypatch.setattr(module.TransformersRuntime, "_native_retirement_hold", threading.Event())
+    endpoint = ProviderEndpoint(
+        provider_id="native", display_name="Native",
+        endpoint_type=ProviderEndpointType.BUILTIN_TRANSFORMERS,
+        default_model="model-a",
+    )
+    state = {"endpoint": endpoint}
+    manager = object.__new__(ModelManager)
+    manager.registry = SimpleNamespace(get_provider_endpoint=lambda _: state["endpoint"])
+    manager._runtime_cache = {}
+    manager._runtime_cache_endpoints = {}
+    manager._runtime_cache_lock = threading.Lock()
+    built = []
+
+    def build(selected):
+        runtime = module.TransformersRuntime(model_path=selected.default_model)
+        built.append(runtime)
+        return runtime
+
+    manager._build_runtime = build
+    selection = RuntimeSelection(
+        provider_id="native", display_name="Native",
+        endpoint_type=ProviderEndpointType.BUILTIN_TRANSFORMERS, model="model-a",
+    )
+    runtime = manager.resolve_runtime(selection)
+    active = SimpleNamespace(model=object(), tokenizer=object(), device=SimpleNamespace(type="cpu"))
+    runtime._pipeline = active
+    state["endpoint"] = replace(endpoint, default_model="model-b")
+    return manager, runtime, active, replace(selection, model="model-b"), built
+
+
+def test_native_cache_replacement_disables_superseded_runtime(monkeypatch):
+    manager, runtime, active, selection, built = _native_cache_fixture(monkeypatch)
+    # A scoped specialist borrow is not an unscoped compatibility exposure.
+    with runtime.borrow_generation_components("model-a"):
+        assert runtime.generation_components()[:2] == (active.model, active.tokenizer)
+        with pytest.raises(ProviderNotAvailable, match="native_runtime_cache_busy"):
+            manager.resolve_runtime(selection)
+    replacement = manager.resolve_runtime(selection)
+    assert len(built) == 2 and replacement is not runtime
+    assert runtime._pipeline is None
+    assert manager.resolve_runtime(selection) is replacement
+    with pytest.raises(ProviderNotAvailable, match="native_runtime_cache_retired"):
+        runtime.warm("model-a", exact_only=True)
+    with pytest.raises(ProviderNotAvailable, match="native_runtime_cache_retired"):
+        runtime.generation_components()
+    with pytest.raises(ProviderNotAvailable, match="native_runtime_cache_retired"):
+        with runtime.borrow_generation_components("model-a"):
+            pytest.fail("retired runtime borrowed")
+
+
+def test_native_cache_replacement_denies_unscoped_component_exposure(monkeypatch):
+    manager, runtime, active, selection, built = _native_cache_fixture(monkeypatch)
+    assert runtime.generation_components()[:2] == (active.model, active.tokenizer)
+    with pytest.raises(ProviderNotAvailable, match="native_runtime_component_references_unverified"):
+        manager.resolve_runtime(selection)
+    assert runtime._pipeline is active
+    assert manager._runtime_cache["native"] is runtime
+    assert len(built) == 1
+
+
+def test_native_cache_replacement_preserves_owner_on_failed_retirement(monkeypatch):
+    from ai_karen_engine.core.model_runtime.provider_contracts import NativeRetirementUnverified
+
+    manager, runtime, active, selection, built = _native_cache_fixture(monkeypatch)
+
+    def fail(_device):
+        raise RuntimeError("device failure")
+
+    monkeypatch.setattr(runtime, "_synchronize_native_device", fail)
+    with pytest.raises(NativeRetirementUnverified):
+        manager.resolve_runtime(selection)
+    assert manager._runtime_cache["native"] is runtime
+    assert runtime._pipeline is active
+    assert len(built) == 1
+
+
+@pytest.mark.asyncio
+async def test_native_cache_replacement_never_synchronizes_cuda_on_event_loop(monkeypatch):
+    manager, runtime, active, selection, built = _native_cache_fixture(monkeypatch)
+    active.device = SimpleNamespace(type="cuda", index=2)
+    loop_thread = threading.get_ident()
+    observed = []
+
+    def synchronize(device):
+        assert device is active.device
+        observed.append(threading.get_ident())
+
+    monkeypatch.setattr(runtime, "_synchronize_native_device", synchronize)
+    with pytest.raises(ProviderNotAvailable, match="native_runtime_retirement_requires_worker"):
+        manager.resolve_runtime(selection)
+    assert not observed
+    assert runtime._pipeline is active
+    replacement = await asyncio.to_thread(manager.resolve_runtime, selection)
+    assert len(built) == 2 and replacement is not runtime
+    assert observed and observed[0] != loop_thread
+
+
+def test_native_cache_replacement_does_not_wait_for_loader(monkeypatch):
+    manager, runtime, active, selection, built = _native_cache_fixture(monkeypatch)
+    with runtime._lock:
+        with pytest.raises(ProviderNotAvailable, match="native_runtime_cache_busy"):
+            manager.resolve_runtime(selection)
+        assert manager._runtime_cache["native"] is runtime
+        assert runtime._pipeline is active
+        assert len(built) == 1
+    assert manager.resolve_runtime(selection) is not runtime
+
+
+def test_native_cache_replacement_does_not_wait_for_another_resolver(monkeypatch):
+    manager, runtime, active, selection, built = _native_cache_fixture(monkeypatch)
+    with manager._runtime_cache_lock:
+        with pytest.raises(ProviderNotAvailable, match="model_runtime_cache_busy"):
+            manager.resolve_runtime(selection)
+    assert runtime._pipeline is active
+    assert len(built) == 1

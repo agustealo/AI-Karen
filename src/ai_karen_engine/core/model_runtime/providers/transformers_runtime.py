@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Neutral local runtime backed by optional Transformers support."""
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -87,10 +88,11 @@ class TransformersRuntime(LLMProviderBase):
     # No automated reset: rebuilding a runtime does not prove device quiescence.
     _native_retirement_hold = threading.Event()
 
-    @staticmethod
-    def _require_native_retirement_ready() -> None:
+    def _require_native_retirement_ready(self) -> None:
         if TransformersRuntime._native_retirement_hold.is_set():
             raise ProviderNotAvailable("native_device_retirement_hold")
+        if self._cache_retired:
+            raise ProviderNotAvailable("native_runtime_cache_retired")
 
     @staticmethod
     def _synchronize_native_device(device: Any) -> None:
@@ -155,6 +157,9 @@ class TransformersRuntime(LLMProviderBase):
         self._pipeline = None
         self._lock = threading.Lock()
         self._generation_lock = threading.RLock()
+        self._cache_retired = False
+        self._borrow_scope = threading.local()
+        self._unscoped_components_exposed = False
 
         if not self._transformers_available:
             logger.info("Transformers not installed; runtime unavailable")
@@ -328,6 +333,11 @@ class TransformersRuntime(LLMProviderBase):
             active = self._pipeline
             if active is None:
                 raise ProviderNotAvailable("Transformers model is not warmed")
+            if not getattr(self._borrow_scope, "depth", 0):
+                # Compatibility callers can retain raw objects outside our
+                # lock. Their lifetime is not observable; never certify cache
+                # retirement after an unscoped exposure.
+                self._unscoped_components_exposed = True
             return active.model, active.tokenizer, self._generation_lock
 
     @contextmanager
@@ -357,8 +367,13 @@ class TransformersRuntime(LLMProviderBase):
                 self._native_device_scope(getattr(active, "device", None))
                 if checkpoint is not None else nullcontext()
             )
-            with retirement:
-                yield active.model, active.tokenizer
+            depth = getattr(self._borrow_scope, "depth", 0)
+            self._borrow_scope.depth = depth + 1
+            try:
+                with retirement:
+                    yield active.model, active.tokenizer
+            finally:
+                self._borrow_scope.depth = depth
 
     def quarantine_generation_components(self, expected: tuple[Any, Any]) -> bool:
         """Detach only the failed model/tokenizer pair from future dispatch.
@@ -557,6 +572,39 @@ class TransformersRuntime(LLMProviderBase):
                     return False
                 self._retire_loaded_pipeline()
                 return True
+
+    def retire_for_cache_replacement(self) -> None:
+        """Permanently disable this superseded instance without waiting on locks.
+
+        The synchronous resolver may run on the event loop. CUDA retirement
+        must be performed by its owned preparation worker, never that loop.
+        Unscoped component exposure cannot be qualified by local drainage.
+        """
+        if getattr(self._borrow_scope, "depth", 0) or not self._lock.acquire(blocking=False):
+            raise ProviderNotAvailable("native_runtime_cache_busy")
+        try:
+            if not self._generation_lock.acquire(blocking=False):
+                raise ProviderNotAvailable("native_runtime_cache_busy")
+            try:
+                if self._cache_retired:
+                    return
+                self._require_native_retirement_ready()
+                if self._unscoped_components_exposed:
+                    raise ProviderNotAvailable("native_runtime_component_references_unverified")
+                active = self._pipeline
+                if active is not None and getattr(getattr(active, "device", None), "type", None) != "cpu":
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise ProviderNotAvailable("native_runtime_retirement_requires_worker")
+                self._retire_loaded_pipeline()
+                self._cache_retired = True
+            finally:
+                self._generation_lock.release()
+        finally:
+            self._lock.release()
 
     def shutdown(self) -> None:
         """Drain this runtime's work and detach its pipeline, not its artifacts.

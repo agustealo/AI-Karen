@@ -315,3 +315,25 @@ objects outside its lock; embedding manager and core helper runtime
 independently load SentenceTransformer artifacts. Trace and govern
 these consumers before a durable reference-release contract. No new
 reference authority, removal activation or purge in this slice.
+
+KROOT-01D.2B.5C.8 — Native cache replacement containment.
+ModelManager owns a nonblocking per-manager cache lock and revalidates
+registry selection under it. Before replacing a cached native instance,
+the existing TransformersRuntime must retire under nonblocking loader and
+generation locks, synchronize the device, and permanently deny subsequent
+warm, borrow and generation on the retired instance. Failure leaves the
+old cache entry authoritative. CUDA retirement is denied on the event loop;
+governed native generation resolves the runtime on its existing admitted
+preparation worker. Credential-backed HTTP runtime behavior is preserved.
+Governed Soft Reasoning composition already uses a preparation worker and
+exact borrow scopes; generation_components records unscoped compatibility
+exposure, and cache eviction fails closed if such a reference may remain.
+Scoped borrows are still a trusted caller contract, not proof that no raw
+object escaped; the specialist composition retains pinned identities
+between scopes and must reborrow before use. Disabled/missing provider
+cleanup and raw-object lifetime, independent embedding consumers, runtime
+instances outside this manager and cross-process artifact admission remain
+unqualified. No database reference grant or removal activation is added.
+Six new regression cases cover superseded runtime denial, unscoped escape,
+failed device retirement, event-loop protection and lock contention; the
+existing focused gate also retains cache refresh and credential regressions.
