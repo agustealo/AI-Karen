@@ -35,7 +35,7 @@ from heron_label_compatibility import derive_assets, SOURCE_LABELS
 from proof_chunk_conservation import prove_chunks
 from proof_multipage import prove_multipage
 from proof_semantic_layout import measure_layout
-from semantic_corpus import measure_corpus
+from semantic_corpus import CalibrationAnnotationInput, build_calibration_handoff, measure_corpus
 from layout_stage_observation import ObservedLayoutPostprocessor
 
 ASSETS = Path("/assets")
@@ -123,6 +123,17 @@ def diagnostic(event: str, **payload: object) -> None:
     print(json.dumps({"scope": "synthetic_advanced_pdf_diagnostics",
                       "event": event, **payload}, ensure_ascii=True,
                      sort_keys=True), file=sys.stderr, flush=True)
+
+
+def record_calibration_annotation_inputs(inputs: tuple[CalibrationAnnotationInput, ...]) -> None:
+    """Record handoff identity, not the payload or an inference claim."""
+    for entry in inputs:
+        payload = entry.payload.encode("ascii")
+        diagnostic("calibration_annotation_input_captured",
+                   fixture_id=entry.fixture_id, fixture_sha256=entry.source_sha256,
+                   payload_sha256=hashlib.sha256(payload).hexdigest(),
+                   payload_bytes=len(payload), source_digest=json.loads(entry.payload)["source_digest"],
+                   inference_executed=False, layout_classification_qualified=False)
 
 
 def record_conversion(result, native_text: str, elapsed: float) -> str:
@@ -290,8 +301,18 @@ def execute(models: dict, view: Path, compatibility: dict, start: float,
             require(path.read_bytes() == raw, "source mutated during chunking")
     multipage_receipt = prove_multipage(diagnostic)
     semantic_receipt = measure_layout(converter, diagnostic)
-    corpus_receipt = measure_corpus(converter, diagnostic) if structural_error is None else None
+    captures: list[CalibrationAnnotationInput] = []
+
+    def capture_inputs(inputs: tuple[CalibrationAnnotationInput, ...]) -> None:
+        record_calibration_annotation_inputs(inputs)
+        captures.extend(inputs)
+
+    corpus_receipt = (measure_corpus(
+        converter, diagnostic, capture_calibration_inputs=capture_inputs,
+    ) if structural_error is None else None)
+    handoff = build_calibration_handoff(tuple(captures)) if structural_error is None else None
     print(json.dumps({
+        "calibration_annotation_handoff": handoff,
         "multipage_conservation": multipage_receipt,
         "semantic_layout_measurement": semantic_receipt,
         "semantic_corpus_measurement": corpus_receipt,

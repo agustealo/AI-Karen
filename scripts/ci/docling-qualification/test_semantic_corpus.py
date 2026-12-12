@@ -5,7 +5,8 @@ import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
-from semantic_corpus import (CORPUS, validate_corpus, measure_corpus,
+from semantic_corpus import (CORPUS, CalibrationAnnotationInput, build_calibration_handoff,
+                             validate_corpus, measure_corpus,
                              prepare_calibration_annotation_input,
                              validate_calibration_annotation_response)
 from proof_semantic_layout import (BASELINE, score_reading_order, source_oracle,
@@ -88,6 +89,58 @@ class CorpusTest(unittest.TestCase):
                 dict(rows[0], ref=f"#/texts/{i}", text="x" * 16384) for i in range(5)
             ])
 
+    def test_calibration_handoff_exports_exact_partition_and_payloads(self):
+        rows = [{"ref": "#/texts/0", "page": 1, "text": "Observed heading",
+                 "role": "text", "level": None}]
+        specs = tuple(entry.spec for entry in CORPUS if entry.partition == "calibration")
+        inputs = tuple(CalibrationAnnotationInput(
+            spec.fixture_id, spec.sha256,
+            prepare_calibration_annotation_input(spec.render(), rows),
+        ) for spec in specs)
+        packet = build_calibration_handoff(inputs)
+        self.assertEqual(set(packet), {"schema_version", "scope", "inputs"})
+        self.assertEqual(packet["schema_version"], 1)
+        self.assertEqual(packet["scope"], "synthetic_calibration_extraction_only")
+        self.assertEqual(len(packet["inputs"]), 4)
+        for record, entry in zip(packet["inputs"], inputs):
+            self.assertEqual(set(record), {"fixture_id", "source_sha256",
+                                           "payload_sha256", "payload"})
+            self.assertEqual(record["fixture_id"], entry.fixture_id)
+            self.assertEqual(record["source_sha256"], entry.source_sha256)
+            self.assertEqual(record["payload"], entry.payload)
+            self.assertEqual(record["payload_sha256"],
+                             hashlib.sha256(entry.payload.encode("ascii")).hexdigest())
+            self.assertEqual(json.loads(record["payload"])["rows"], rows)
+        packet["inputs"][0]["payload"] = "mutated packet"
+        self.assertEqual(build_calibration_handoff(inputs)["inputs"][0]["payload"], inputs[0].payload)
+
+    def test_calibration_handoff_rejects_substitution_and_noncanonical_payload(self):
+        rows = [{"ref": "#/texts/0", "page": 1, "text": "Observed heading",
+                 "role": "text", "level": None}]
+        specs = tuple(entry.spec for entry in CORPUS if entry.partition == "calibration")
+        inputs = tuple(CalibrationAnnotationInput(
+            spec.fixture_id, spec.sha256,
+            prepare_calibration_annotation_input(spec.render(), rows),
+        ) for spec in specs)
+        first = inputs[0]
+        evaluation = next(entry.spec for entry in CORPUS if entry.partition == "evaluation")
+        decoded = json.loads(first.payload)
+        for invalid in (
+            inputs[:-1], (*inputs, first), tuple(reversed(inputs)),
+            (inputs[1], *inputs[1:]),
+            (replace(first, fixture_id=evaluation.fixture_id, source_sha256=evaluation.sha256),
+             *inputs[1:]),
+            (replace(first, payload=inputs[1].payload), *inputs[1:]),
+            (replace(first, payload=first.payload + " "), *inputs[1:]),
+            (replace(first, payload=first.payload.replace('"rows":', '"rows":[],"rows":')),
+             *inputs[1:]),
+            (replace(first, payload=json.dumps(dict(decoded, expected_roles=[]))), *inputs[1:]),
+            (replace(first, payload="x" * (64 * 1024 + 1)), *inputs[1:]),
+            (replace(first, payload="[" * 2048 + "]" * 2048), *inputs[1:]),
+        ):
+            with self.subTest(kind=type(invalid).__name__), self.assertRaises(RuntimeError):
+                build_calibration_handoff(invalid)
+
     def test_duplicate_identity_across_partitions(self):
         duplicate = replace(CORPUS[0], partition="evaluation")
         with self.assertRaisesRegex(RuntimeError, "duplicate corpus fixture identity"):
@@ -128,10 +181,16 @@ class CorpusTest(unittest.TestCase):
         converter.convert.assert_not_called()
 
     def test_partition_receipts_preserve_failed_semantics_and_denominators(self):
-        def receipt(converter, record, spec, *, observe_stages=False):
+        rows = [{"page": 1, "text": "Observed without authored labels", "role": "text",
+                 "ref": "#/texts/0", "level": None}]
+
+        def receipt(converter, record, spec, *, observe_stages=False, capture_extraction=None):
             self.assertEqual(observe_stages, spec.fixture_id in {
                 item.spec.fixture_id for item in CORPUS if item.partition == "calibration"
             })
+            if capture_extraction is not None:
+                self.assertTrue(observe_stages)
+                capture_extraction(spec.render(), rows)
             return {"fixture_id": spec.fixture_id, "fixture_sha256": spec.sha256,
                     "status": "measured", "fixture_semantics_exact": False,
                     "aligned_content": {"correct_passages": 2, "expected_passages": 4},
@@ -144,6 +203,23 @@ class CorpusTest(unittest.TestCase):
         with patch("semantic_corpus.measure_layout", side_effect=receipt) as measure:
             result = measure_corpus(Mock(), Mock())
             self.assertEqual(measure.call_count, 8)
+            self.assertTrue(all("capture_extraction" not in call.kwargs
+                                for call in measure.call_args_list))
+            capture = Mock()
+            with_capture = measure_corpus(Mock(), Mock(), capture_calibration_inputs=capture)
+            self.assertEqual(measure.call_count, 16)
+            self.assertEqual(sum("capture_extraction" in call.kwargs
+                                 for call in measure.call_args_list[8:]), 4)
+            self.assertEqual(with_capture, result)
+        capture.assert_called_once()
+        captured = capture.call_args.args[0]
+        expected = [entry.spec for entry in CORPUS if entry.partition == "calibration"]
+        self.assertIsInstance(captured, tuple)
+        self.assertEqual([(entry.fixture_id, entry.source_sha256) for entry in captured],
+                         [(spec.fixture_id, spec.sha256) for spec in expected])
+        for entry, spec in zip(captured, expected):
+            self.assertEqual(entry.payload, prepare_calibration_annotation_input(spec.render(), rows))
+            self.assertEqual(json.loads(entry.payload)["rows"], rows)
         self.assertFalse(result["layout_classification_qualified"])
         for partition, group in result["partitions"].items():
             self.assertEqual(group["fixture_count"], 4)
@@ -161,12 +237,25 @@ class CorpusTest(unittest.TestCase):
             self.assertEqual([r["fixture_id"] for r in group["fixtures"]],
                              [e.spec.fixture_id for e in CORPUS if e.partition == partition])
 
+    def test_annotation_capture_rejects_noncanonical_inventory_before_conversion(self):
+        capture = Mock()
+        with patch("semantic_corpus.measure_layout") as measure:
+            with self.assertRaisesRegex(RuntimeError, "requires canonical corpus"):
+                measure_corpus(Mock(), Mock(), tuple(reversed(CORPUS)),
+                               capture_calibration_inputs=capture)
+            measure.assert_not_called()
+        capture.assert_not_called()
+
     def test_mismatched_receipt_rejected(self):
         with patch("semantic_corpus.measure_layout", return_value={
             "fixture_id": "wrong", "fixture_sha256": "0" * 64, "status": "measured"
         }):
             with self.assertRaisesRegex(RuntimeError, "receipt identity or status mismatch"):
                 measure_corpus(Mock(), Mock())
+            capture = Mock()
+            with self.assertRaisesRegex(RuntimeError, "receipt identity or status mismatch"):
+                measure_corpus(Mock(), Mock(), capture_calibration_inputs=capture)
+            capture.assert_not_called()
 
 
     def test_multicolumn_order_negative_controls(self):

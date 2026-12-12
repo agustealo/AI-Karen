@@ -6,6 +6,9 @@ on:
     branches: [main]
     paths:
       - 'scripts/ci/docling-qualification/**'
+      - 'scripts/ci/retrieve_docling_calibration_handoff.py'
+      - 'scripts/ci/verify_deployment_revision.py'
+      - 'tests/ci/test_docling_calibration_host_retrieval.py'
       - '.github/workflows/docling-fixture-proof.yml'
   workflow_dispatch:
 
@@ -66,6 +69,24 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - name: Exercise host retrieval credential and evidence boundary offline
+        run: python3 -m unittest discover -s tests/ci -p test_docling_calibration_host_retrieval.py -v
+      - name: Prove archive verification on a standard-library-only host
+        run: |
+          python3 -I -S - <<'PY'
+          import sys
+          import unittest
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path('scripts/ci/docling-qualification').resolve()))
+          suite = unittest.defaultTestLoader.loadTestsFromName('test_calibration_handoff_verification')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun == 0:
+              raise SystemExit('host archive verification failed')
+          forbidden = {'docling', 'docling_core', 'pypdfium2', 'torch'}
+          if forbidden.intersection(name.split('.')[0] for name in sys.modules):
+              raise SystemExit('host archive verifier imported conversion dependencies')
+          PY
       - name: Inventory tracked PDF and document-tool references
         run: |
           mkdir -p proof-evidence
@@ -221,6 +242,49 @@ jobs:
         run: |
           set -o pipefail
           timeout --signal=TERM --kill-after=30s 300s docker run --rm --name karen-docling-advanced-proof --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m --cap-drop ALL --security-opt no-new-privileges --memory 5g --cpus 2 --pids-limit 256 --mount "type=bind,source=$RUNNER_TEMP/docling-reviewed-assets,target=/assets,readonly" karen-docling-advanced-cpu:proof python /proof/proof_advanced_cpu.py --layout "$LAYOUT_PROFILE" 2>proof-evidence/fixture-diagnostics.log | tee proof-evidence/fixture-result.json
+      - name: Export isolated calibration handoff
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if checkout != os.environ["GITHUB_SHA"]:
+              raise SystemExit("calibration handoff checkout mismatch")
+          receipt = json.loads(Path("proof-evidence/fixture-result.json").read_text())
+          profile = os.environ["LAYOUT_PROFILE"]
+          if (receipt["status"] != "passed" or receipt["layout_profile"] != profile
+                  or receipt["layout_classification_qualified"] is not False):
+              raise SystemExit("calibration handoff requires successful isolated proof")
+          handoff = receipt["calibration_annotation_handoff"]
+          if (set(handoff) != {"schema_version", "scope", "inputs"}
+                  or handoff["schema_version"] != 1
+                  or handoff["scope"] != "synthetic_calibration_extraction_only"
+                  or len(handoff["inputs"]) != 4):
+              raise SystemExit("invalid calibration handoff envelope")
+          # These are producer identifiers, not self-issued provenance.
+          # The consuming host must verify run/job/artifact metadata and digest.
+          packet = {
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "checkout_sha": checkout,
+              "layout_profile": profile,
+              "model_revisions": receipt["model_revisions"],
+              "handoff": handoff,
+          }
+          path = Path("calibration-handoff.json")
+          with path.open("x", encoding="ascii") as output:
+              json.dump(packet, output, ensure_ascii=True, allow_nan=False, sort_keys=True)
+          PY
+      - name: Preserve calibration-only handoff
+        uses: actions/upload-artifact@v4
+        with:
+          name: docling-calibration-handoff-${{ matrix.profile }}
+          path: calibration-handoff.json
+          if-no-files-found: error
       - name: Print retained synthetic fixture diagnostics
         if: always()
         run: |
