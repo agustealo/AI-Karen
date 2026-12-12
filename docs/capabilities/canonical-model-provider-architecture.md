@@ -256,3 +256,37 @@ admission before production activation. Tests cover actual database plus
 filesystem replay and compensation, illegal transitions and actor binding.
 Real process-kill, connection-loss/commit-uncertainty, storage migration,
 active inference and noncooperating writer proofs remain outstanding.
+
+KROOT-01D.2B.5C.6 — Process-death qualification and reference boundary.
+The canonical native Transformers runtime owns loaded components and its
+generation lock; borrow_generation_components enforces exact loaded path
+and component identity. GovernedToolModelAdmission owns policy, execution
+budget and deadline, and drains admitted native worker futures on
+cancellation; neither contract establishes installation-wide artifact
+reference exclusion. HTTP provider execution can target independently
+managed local/LAN/remote endpoints: transport cancellation does not prove
+remote retirement or filesystem ownership. Legacy ModelStore still contains
+SQLite metadata and a deletion method; its caller reachability and
+retirement remain separate audit gates. Local discovery scans configured
+roots and skips dot-prefixed immediate children; this is not an admission
+or persistent exclusion guarantee for aliases or other discovery paths.
+Do not wire removal into inference via a process-local counter, request
+deadline, provider/model name alone or an expiring lease that can outlive
+actual native work. Bind exact validated installation identity at actual
+load/borrow/dispatch ownership boundaries, account for retained components,
+drain/retire before release, and deny destructive admission when external
+ownership or active references cannot be proven. No inference exclusion
+implementation is certified here.
+
+Six new real PostgreSQL/subprocess integration cases kill a separate
+reconciliation process with SIGKILL after the actual milestone UPDATE but
+before transaction commit, or after the reconciliation transaction commits
+but before any caller receives its result. Exercise quarantine, separate
+restoration decision and restoration. Verify surviving artifact bytes,
+registry evidence including unrelated entries, committed database state,
+persistent admission denial and replay in the authorized direction.
+Before-commit connection termination must roll back SQL; after-commit
+response loss must preserve the milestone. These are bounded process-death
+and lost-acknowledgement cases, not arbitrary network partition, database
+crash/power loss or uncertain device retirement proof. No production
+activation, release or purge is introduced.

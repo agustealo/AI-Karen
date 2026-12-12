@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import signal
+import sys
 import uuid
 from typing import Any, Iterator
 from datetime import datetime, timezone
@@ -878,3 +881,159 @@ async def test_removal_transition_database_rejects_identity_mutation_and_state_s
                 WHERE operation_id = %s::uuid
             """, (intent["operation_id"],))
     assert (await ModelDownloadRepository().prepare_removal_intent(**intent))["state"] == "prepared"
+
+# Kill an independent process at a real SQL/filesystem boundary. Unlike
+# throwing an exception in the parent, SIGKILL cannot execute its context
+# manager cleanup. PostgreSQL must retire the connection and transaction.
+_REMOVAL_CRASH_CHILD = """
+import asyncio
+import json
+import os
+import signal
+import sys
+
+from ai_karen_engine.core.model_runtime.model_download_control_service import (
+    ModelDownloadControlService,
+)
+from ai_karen_engine.persistence.repositories.model_download_repository import (
+    ModelDownloadRepository, _ModelRemovalRecovery,
+)
+
+config, identity, phase, boundary, expected = json.loads(sys.argv[1])
+
+def terminate():
+    print("REMOVAL_CRASH_BOUNDARY_REACHED", flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+async def main():
+    if boundary == "before_commit":
+        original = _ModelRemovalRecovery.advance
+
+        async def interrupt(self, state):
+            row = await original(self, state)
+            assert row["state"] == expected
+            terminate()
+
+        _ModelRemovalRecovery.advance = interrupt
+
+    service = ModelDownloadControlService(config, repository=ModelDownloadRepository())
+    result = await service._reconcile_removal_operation(
+        **identity, request_restore=phase == "request_restore",
+    )
+    assert result == expected
+    assert boundary == "after_commit"
+    terminate()
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGKILL process-death proof requires POSIX")
+@pytest.mark.parametrize("phase", ["quarantine", "request_restore", "restore"])
+@pytest.mark.parametrize("boundary", ["before_commit", "after_commit"])
+async def test_removal_recovery_survives_process_death(
+    tmp_path, phase: str, boundary: str,
+) -> None:
+    from ai_karen_engine.core.model_runtime.model_download_control_service import ModelDownloadControlService
+
+    assert DATABASE_URL is not None
+    repository = ModelDownloadRepository()
+    config = {
+        "models_root": str(tmp_path / "models"),
+        "registry_path": str(tmp_path / "installations.json"),
+        "runtime_registry_root": str(tmp_path / "runtime"),
+    }
+    service = ModelDownloadControlService(config, repository=repository)
+    intent = _removal_intent()
+    source = service._build_install_path(
+        service._channels["core_runtime_transformers"], intent["model_id"], "main",
+    )
+    source.mkdir(parents=True)
+    (source / "weights.bin").write_bytes(b"original")
+    intent["install_path"] = str(source)
+    intent["prior_registry_entry"]["install_path"] = str(source)
+    await service._orchestrator.replace_registry_entry(
+        intent["model_id"], intent["prior_registry_entry"],
+    )
+    unrelated_id = "other-owner/unrelated"
+    unrelated = {
+        "model_id": unrelated_id,
+        "storage_key": "transformers",
+        "install_path": str(tmp_path / "models" / "unrelated"),
+        "revision": "unchanged",
+    }
+    await service._orchestrator.replace_registry_entry(unrelated_id, unrelated)
+    await repository.prepare_removal_intent(**intent)
+    identity = {key: intent[key] for key in ("operation_id", "actor_id", "tenant_id")}
+    if phase in ("request_restore", "restore"):
+        assert await service._reconcile_removal_operation(**identity) == "quarantined"
+    if phase == "restore":
+        assert await service._reconcile_removal_operation(
+            **identity, request_restore=True,
+        ) == "restore_requested"
+
+    previous, expected = {
+        "quarantine": ("prepared", "quarantined"),
+        "request_restore": ("quarantined", "restore_requested"),
+        "restore": ("restore_requested", "restored"),
+    }[phase]
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", _REMOVAL_CRASH_CHILD,
+        json.dumps([config, identity, phase, boundary, expected]),
+        env={**os.environ, "DATABASE_URL": DATABASE_URL},
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert process.returncode == -signal.SIGKILL, stderr.decode(errors="replace")[-4000:]
+    assert b"REMOVAL_CRASH_BOUNDARY_REACHED" in stdout
+
+    # A separate repository must acquire the original database fence after
+    # process death. Before-commit SQL is rolled back; after-commit SQL survives.
+    restarted_repository = ModelDownloadRepository()
+    durable = await asyncio.wait_for(
+        restarted_repository.prepare_removal_intent(**intent), timeout=15,
+    )
+    assert durable["state"] == (previous if boundary == "before_commit" else expected)
+    restarted = ModelDownloadControlService(config, repository=restarted_repository)
+    current = await restarted._orchestrator.snapshot_registry_entry(intent["model_id"])
+    quarantine = source.parent / (
+        ".karen-removal-" + uuid.UUID(intent["operation_id"]).hex
+    ) / "artifacts"
+    if phase == "restore":
+        assert current == intent["prior_registry_entry"]
+        assert (source / "weights.bin").read_bytes() == b"original"
+        assert not quarantine.exists()
+    else:
+        assert current is None
+        assert not source.exists()
+        assert (quarantine / "weights.bin").read_bytes() == b"original"
+    assert await restarted._orchestrator.snapshot_registry_entry(unrelated_id) == unrelated
+    with pytest.raises(PermissionError, match="model_download_target_unavailable"):
+        await restarted_repository.create_job(
+            _payload("mdl-crash-fence", str(source)), max_attempts=3,
+        )
+
+    # Never reverse movement merely because the request's response was lost.
+    if phase == "quarantine":
+        assert await restarted._reconcile_removal_operation(**identity) == "quarantined"
+    if phase == "request_restore" and boundary == "before_commit":
+        assert await restarted._reconcile_removal_operation(**identity) == "quarantined"
+        assert not source.exists()
+    if phase != "restore":
+        assert await restarted._reconcile_removal_operation(
+            **identity, request_restore=True,
+        ) == "restore_requested"
+    assert await restarted._reconcile_removal_operation(**identity) == "restored"
+    assert (source / "weights.bin").read_bytes() == b"original"
+    assert not quarantine.exists()
+    assert await restarted._orchestrator.snapshot_registry_entry(intent["model_id"]) == intent["prior_registry_entry"]
+    assert await restarted._orchestrator.snapshot_registry_entry(unrelated_id) == unrelated
+    with pytest.raises(PermissionError, match="model_download_target_unavailable"):
+        await restarted_repository.create_job(
+            _payload("mdl-crash-fence", str(source)), max_attempts=3,
+        )
