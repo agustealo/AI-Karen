@@ -75,6 +75,20 @@ for command in iptables ip6tables iptables-save iptables-restore ip6tables-save 
     done
 done
 printf 'legacy_xtables_package_and_executables_absent\n'
+# procps is a dependency of the inactive supervisor cleanup hook, not a qualified runtime requirement.
+procps_status="$(dpkg-query -W -f='${db:Status-Status}\n' procps 2>/dev/null || true)"
+test "$procps_status" != installed
+for command in pkill pgrep ps sysctl vmstat top free uptime watch; do
+    if command -v "$command" >/dev/null 2>&1; then
+        printf 'unexpected_procps_executable=%s\n' "$command" >&2
+        exit 1
+    fi
+    for prefix in /bin /sbin /usr/bin /usr/sbin; do
+        test ! -e "$prefix/$command"
+        test ! -L "$prefix/$command"
+    done
+done
+printf 'procps_package_and_selected_executables_absent\n'
 for command in nft ip; do
     inspect_root candidate_network_tool "$(command -v "$command")"
 done

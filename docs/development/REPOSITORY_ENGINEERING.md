@@ -163,7 +163,6 @@ allowlisted pending qualification:
 
 | Existing entries | Owner / required retirement proof |
 | --- | --- |
-| Six standalone schema SQL files | Supabase migrations; compare DDL, RLS and callers, qualify fresh and upgrade databases before retirement |
 | create_first_admin.py | scripts/admin; trace bootstrap and administrative recovery contracts |
 | model_registry.json | Model Runtime; trace discovery/config consumers and compatibility |
 | docker/ | Deployment; trace mounts, image builds, local boot and recovery |
@@ -176,3 +175,10 @@ Any new root entry requires a reviewed ownership justification and contract upda
 No schema, runtime, security, model, or deployment behavior is changed in this
 documentation slice. Full checkout CI, review, and merge remain required; no
 release or production acceptance is implied.
+
+
+KROOT-01D.1 removes the six standalone SQL root-debt exceptions in the same
+change that archives the historical snapshots. The canonical database baseline
+contract owns the object census, reference audit, and disposable PostgreSQL
+qualification. The proposed combined root inventory is 33 tracked entries;
+existing legacy database upgrade safety remains separately qualified.
