@@ -327,11 +327,48 @@ describe("CopilotKit exact submission status is an authenticated read only", () 
         user_id: "user-owner", tenant_id: "tenant-A", is_active: true,
       });
       if (url === FLAGS) return Response.json({ enabled: true, governed_history: governed });
-      if (url === upstream) return reply();
+      if (url === upstream || url === upstream.replace("original-turn", "draft-v1-7") + "?view=admission") return reply();
       throw new Error("Unexpected request: " + url);
     }) as typeof fetch;
     return seen;
   }
+
+  const admissionPath = path.replace("original-turn", "draft-v1-7") + "?view=admission";
+  const admissionUpstream = upstream.replace("original-turn", "draft-v1-7") + "?view=admission";
+
+  it("relays only explicit owner-scoped absence for the exact admission view", async () => {
+    const absent = { status: "not_admitted", submissionId: "draft-v1-7" };
+    const seen = setup(() => Response.json(absent));
+    const response = await GET(read({ path: admissionPath }));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(await response.json()).toEqual(absent);
+    expect(seen).toEqual([AUTH, FLAGS, admissionUpstream]);
+  });
+
+  it.each([
+    { status: "not_admitted", submissionId: "wrong" },
+    { status: "not_admitted", submissionId: "draft-v1-7", runId: "forged" },
+    { status: "not_admitted" },
+  ])("rejects malformed absence: %j", async (receipt) => {
+    setup(() => Response.json(receipt));
+    expect((await GET(read({ path: admissionPath }))).status).toBe(503);
+  });
+
+  it.each([401, 403, 404])("never turns upstream denial %i into absence", async (status) => {
+    setup(() => Response.json({ detail: "private" }, { status }));
+    const result = await GET(read({ path: admissionPath }));
+    expect(result.status).toBe(404);
+    expect(await result.json()).toEqual({ detail: "Chat run unavailable" });
+  });
+
+  it("rejects the absence receipt outside the opt-in view and rejects extra query keys", async () => {
+    const seen = setup(() => Response.json({ status: "not_admitted", submissionId: "original-turn" }));
+    expect((await GET(read())).status).toBe(503);
+    seen.length = 0;
+    expect((await GET(read({ path: admissionPath + "&view=admission" }))).status).toBe(422);
+    expect(seen).toEqual([AUTH, FLAGS]);
+  });
 
   it("returns only the verified original identity and status", async () => {
     const seen = setup(() => Response.json({ ...valid, lease_token: "private" }));
