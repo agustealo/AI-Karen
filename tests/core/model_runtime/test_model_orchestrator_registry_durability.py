@@ -334,3 +334,66 @@ def test_legacy_default_writes_cannot_replace_installation_receipt(tmp_path, mon
             "registry_path": str(legacy.registry_path),
         })
     assert error.value.code == E_SCHEMA
+
+
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink", "temp", "backup"])
+def test_configured_installation_path_reserved_from_legacy_writers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: str,
+) -> None:
+    from ai_karen_engine.integrations import llm_registry as legacy_module
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(legacy_module.LLMRegistry, "_register_configured_providers", lambda self: None)
+    monkeypatch.setattr(legacy_module.LLMRegistry, "ensure_builtin_providers_registered", lambda self: None)
+    ledger = tmp_path / "custom-installations.json"
+    original = json.dumps({"test-owner/test-model": _entry("v1")})
+    ledger.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(legacy_module, "load_model_download_settings", lambda: {"registry_path": str(ledger)})
+    if alias == "direct":
+        candidate = ledger
+    elif alias == "symlink":
+        candidate = tmp_path / "alias.json"
+        candidate.symlink_to(ledger)
+    elif alias == "hardlink":
+        candidate = tmp_path / "alias.json"
+        os.link(ledger, candidate)
+    else:
+        candidate = tmp_path / "legacy.json"
+        sidecar = candidate.with_suffix(".tmp" if alias == "temp" else ".backup")
+        sidecar.symlink_to(ledger)
+    with pytest.raises(legacy_module.RegistryValidationError, match="reserved for ModelOrchestratorService"):
+        legacy_module.LLMRegistry(registry_path=candidate)
+    assert ledger.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("suffix", [".json", ".tmp", ".backup"])
+def test_installation_registry_rejects_legacy_sidecars(tmp_path, monkeypatch, suffix):
+    from ai_karen_engine.config.model_download import LEGACY_PROVIDER_REGISTRY_PATH
+
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ModelOrchestratorError) as error:
+        ModelOrchestratorService({
+            "models_root": str(tmp_path / "models"),
+            "registry_path": str(LEGACY_PROVIDER_REGISTRY_PATH.with_suffix(suffix)),
+        })
+    assert error.value.code == E_SCHEMA
+
+
+def test_legacy_writer_rechecks_mutable_config_before_publication(tmp_path, monkeypatch):
+    from ai_karen_engine.integrations import llm_registry as legacy_module
+
+    monkeypatch.chdir(tmp_path)
+    settings = {}
+    monkeypatch.setattr(legacy_module, "load_model_download_settings", lambda: settings)
+    monkeypatch.setattr(legacy_module.LLMRegistry, "_register_configured_providers", lambda self: None)
+    monkeypatch.setattr(legacy_module.LLMRegistry, "ensure_builtin_providers_registered", lambda self: None)
+    legacy = legacy_module.LLMRegistry(registry_path=tmp_path / "custom.json")
+    original = json.dumps({"test-owner/test-model": _entry("v1")})
+    legacy.registry_path.write_text(original, encoding="utf-8")
+    settings["registry_path"] = str(legacy.registry_path)
+    legacy._save_registry()
+    with pytest.raises(legacy_module.RegistryValidationError):
+        legacy._save_model_registry_data({})
+    with pytest.raises(legacy_module.RegistryValidationError):
+        legacy.atomic_registry_update(lambda: None)
+    assert legacy.registry_path.read_text(encoding="utf-8") == original

@@ -2,15 +2,83 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Mapping
+
+logger = logging.getLogger(__name__)
 
 
 # Separate persistence domains; the installed-model ledger keeps its historical
 # pathname so existing publication and recovery records remain reachable.
 DEFAULT_DOWNLOAD_REGISTRY_NAME = "llm_registry.json"
 LEGACY_PROVIDER_REGISTRY_PATH = Path("models/.runtime_registry/legacy_llm_registry.json")
+
+
+def load_model_download_settings() -> dict[str, Any]:
+    """Load canonical persisted model-download runtime settings.
+
+    The current config manager owns mutable installation-wide settings. The
+    legacy config_assets/settings.json path remains read-only compatibility
+    input for older installations.
+    """
+    from ai_karen_engine.config.config_manager import get_config_value
+
+    configured = get_config_value("model_download", default={})
+    if isinstance(configured, dict) and configured:
+        return dict(configured)
+
+    settings_path = Path("config_assets/settings.json")
+    if not settings_path.exists():
+        return {}
+    try:
+        raw = json.loads(settings_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # pragma: no cover - best effort config recovery
+        logger.warning("Failed to load model settings config: %s", exc)
+        return {}
+    plugins = raw.get("plugins") or {}
+    return dict(plugins.get("model_orchestrator") or {})
+
+
+def resolve_download_registry_path(
+    settings: Mapping[str, Any], overrides: Mapping[str, Any] | None = None,
+) -> Path:
+    """Resolve the installation ledger using the control-plane precedence."""
+    overrides = overrides or {}
+    root = Path(str(
+        overrides.get("models_root") or settings.get("models_root")
+        or os.getenv("KAREN_MODELS_ROOT") or "models"
+    ))
+    return Path(str(
+        overrides.get("registry_path") or settings.get("registry_path")
+        or root / DEFAULT_DOWNLOAD_REGISTRY_NAME
+    )).absolute()
+
+
+def registry_paths_alias(first: Path, second: Path) -> bool:
+    """Check lexical, symlink and existing hard-link aliases; propagate I/O errors."""
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        return False
+
+
+def legacy_registry_write_paths(path: Path) -> tuple[Path, ...]:
+    """Legacy persistence also touches its temporary and rollback paths."""
+    return path, path.with_suffix(".tmp"), path.with_suffix(".backup")
+
+
+def installation_registry_reserved_paths(settings: Mapping[str, Any]) -> tuple[Path, ...]:
+    return (
+        Path("models") / DEFAULT_DOWNLOAD_REGISTRY_NAME,
+        Path("models/orchestrator_registry.json"),
+        resolve_download_registry_path(settings),
+    )
 
 
 def _env_bool(name: str, default: bool) -> bool:

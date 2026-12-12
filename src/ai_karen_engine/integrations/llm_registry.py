@@ -40,8 +40,11 @@ except ImportError:
     ValidationError = Exception
 
 from ai_karen_engine.config.model_download import (
-    DEFAULT_DOWNLOAD_REGISTRY_NAME,
     LEGACY_PROVIDER_REGISTRY_PATH,
+    installation_registry_reserved_paths,
+    legacy_registry_write_paths,
+    load_model_download_settings,
+    registry_paths_alias,
 )
 from ai_karen_engine.integrations.llm_utils import LLMProviderBase
 from importlib import import_module
@@ -154,8 +157,7 @@ class LLMRegistry:
             llm_settings_path: Path to LLM settings file (defaults to llm_settings.json)
         """
         self.registry_path = Path(registry_path) if registry_path is not None else LEGACY_PROVIDER_REGISTRY_PATH
-        if self.registry_path.resolve() == (Path("models") / DEFAULT_DOWNLOAD_REGISTRY_NAME).resolve():
-            raise RegistryValidationError("The default installation registry is reserved for ModelOrchestratorService")
+        self._assert_registry_write_path()
         self.schema_path = schema_path or Path("models/registry.schema.json")
         self.llm_settings_path = llm_settings_path or Path("llm_settings.json")
         # Cache of provider instances keyed by name|model to allow multiple models per provider
@@ -187,6 +189,15 @@ class LLMRegistry:
 
         # Ensure critical built-ins remain available (race-condition hardening).
         self.ensure_builtin_providers_registered()
+
+    def _assert_registry_write_path(self) -> None:
+        """Refuse writes or backup operations against a configured installation ledger."""
+        reserved = installation_registry_reserved_paths(load_model_download_settings())
+        for target in legacy_registry_write_paths(self.registry_path):
+            if any(registry_paths_alias(target, owner) for owner in reserved):
+                raise RegistryValidationError(
+                    "Installation registry is reserved for ModelOrchestratorService"
+                )
 
     def _load_schema(self):
         """Load schema for validation."""
@@ -390,6 +401,7 @@ class LLMRegistry:
         Raises:
             Exception: If update fails and rollback is performed
         """
+        self._assert_registry_write_path()
         # Create backup
         backup_path = None
         if self.registry_path.exists():
@@ -409,6 +421,7 @@ class LLMRegistry:
         except Exception as ex:
             # Rollback on failure
             if backup_path and backup_path.exists():
+                self._assert_registry_write_path()
                 if self.registry_path.exists():
                     self.registry_path.unlink()
                 shutil.move(backup_path, self.registry_path)
@@ -498,6 +511,7 @@ class LLMRegistry:
 
     def _save_model_registry_data(self, data: Dict[str, Any]) -> None:
         """Save model registry data to file."""
+        self._assert_registry_write_path()
         # Ensure directory exists
         self.registry_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -625,6 +639,7 @@ class LLMRegistry:
     def _save_registry(self):
         """Save registry to JSON file."""
         try:
+            self._assert_registry_write_path()
             # Ensure directory exists
             self.registry_path.parent.mkdir(parents=True, exist_ok=True)
 

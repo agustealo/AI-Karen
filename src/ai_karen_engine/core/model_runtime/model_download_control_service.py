@@ -17,11 +17,12 @@ from ai_karen_engine.config.config_asset_loaders import (
     load_model_download_recommendations,
     load_model_runtime_discovery_config,
 )
-from ai_karen_engine.config.config_manager import get_config_value, update_config
+from ai_karen_engine.config.config_manager import update_config
 from ai_karen_engine.core.model_runtime.model_download_lifecycle import project_model_download_lifecycle
 from ai_karen_engine.config.model_download import (
-    DEFAULT_DOWNLOAD_REGISTRY_NAME,
     ModelDownloadWorkerSettings,
+    load_model_download_settings as _load_orchestrator_settings,
+    resolve_download_registry_path,
     load_model_download_worker_settings,
 )
 from ai_karen_engine.core.logging import get_logger
@@ -60,27 +61,6 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _load_orchestrator_settings() -> dict[str, Any]:
-    """Load canonical persisted model-download runtime settings.
-
-    The current config manager owns mutable installation-wide settings. The
-    legacy config_assets/settings.json path remains read-only compatibility
-    input for older installations.
-    """
-    configured = get_config_value("model_download", default={})
-    if isinstance(configured, dict) and configured:
-        return dict(configured)
-
-    settings_path = Path("config_assets/settings.json")
-    if not settings_path.exists():
-        return {}
-    try:
-        raw = json.loads(settings_path.read_text(encoding="utf-8"))
-    except Exception as exc:  # pragma: no cover - best effort config recovery
-        logger.warning("Failed to load model settings config: %s", exc)
-        return {}
-    plugins = raw.get("plugins") or {}
-    return dict(plugins.get("model_orchestrator") or {})
 
 
 @dataclass(frozen=True)
@@ -221,11 +201,9 @@ class ModelDownloadControlService:
         self._orchestrator = ModelOrchestratorService(
             {
                 "models_root": str(self.models_root),
-                "registry_path": str(
-                    base_config.get("registry_path")
-                    or orchestrator_config.get("registry_path")
-                    or (self.models_root / DEFAULT_DOWNLOAD_REGISTRY_NAME)
-                ),
+                "registry_path": str(resolve_download_registry_path(
+                    orchestrator_config, {**base_config, "models_root": self.models_root},
+                )),
                 "max_concurrent_downloads": int(
                     base_config.get("max_concurrent_downloads")
                     or orchestrator_config.get("max_concurrent_downloads")

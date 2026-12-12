@@ -80,3 +80,15 @@ probe writes do not change the library or registry path. Apply installation
 identity and nonempty install-path validation consistently to mapping and list
 formats; conflicting identity or unidentified mapping records require recovery.
 This validates metadata shape, not physical artifact presence or admission.
+
+
+KROOT-01D.2B.3 extends the default containment to the persisted custom
+installation path and existing symlink/hard-link aliases. The existing
+model-download settings loader now lives in its configuration module and
+is reused by both callers. The legacy registry checks its primary, temporary
+and backup paths at construction and before persistence/rollback; the
+installation writer rejects the default compatibility cache and its sidecars.
+The check is not a cross-process filesystem lock, cannot protect arbitrary
+independently passed constructor overrides that are not persisted, and
+does not resolve races with concurrent path replacement. Recovery and
+retirement of the legacy writer remain gated.

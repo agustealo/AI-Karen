@@ -19,7 +19,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
-from ai_karen_engine.config.model_download import LEGACY_PROVIDER_REGISTRY_PATH
+from ai_karen_engine.config.model_download import (
+    LEGACY_PROVIDER_REGISTRY_PATH,
+    legacy_registry_write_paths,
+    registry_paths_alias,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -164,12 +168,17 @@ class ModelOrchestratorService:
             registry = self.models_root / "orchestrator_registry.json"
         if not registry.is_absolute():
             registry = Path.cwd() / registry
-        if registry.resolve() == LEGACY_PROVIDER_REGISTRY_PATH.resolve():
+        self._assert_installation_registry_path(registry)
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        return registry
+
+    @staticmethod
+    def _assert_installation_registry_path(path: Path) -> None:
+        if any(registry_paths_alias(path, target) for target in
+               legacy_registry_write_paths(LEGACY_PROVIDER_REGISTRY_PATH)):
             raise ModelOrchestratorError(
                 E_SCHEMA, "Legacy provider cache cannot be an installation registry",
             )
-        registry.parent.mkdir(parents=True, exist_ok=True)
-        return registry
 
     def _load_registry(self) -> Dict[str, Dict[str, Any]]:
         if not self.registry_path.exists():
@@ -230,6 +239,7 @@ class ModelOrchestratorService:
 
     def _write_registry_unlocked(self, registry: Mapping[str, Mapping[str, Any]]) -> None:
         """Durably replace the registry file without exposing a partial candidate."""
+        self._assert_installation_registry_path(self.registry_path)
         payload = json.dumps(registry, indent=2, default=self._json_default)
         tmp = self.registry_path.with_name(
             f".{self.registry_path.name}.{os.getpid()}.{time.time_ns()}.tmp"
