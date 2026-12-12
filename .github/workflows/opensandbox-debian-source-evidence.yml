@@ -67,6 +67,8 @@ jobs:
       - name: Test pinned Git replay
         run: |
           bash -n scripts/ci/opensandbox-source-evidence/builder_preflight.sh
+          bash -n scripts/ci/opensandbox-source-evidence/build_binary.sh
+          python scripts/ci/opensandbox-source-evidence/test_verify_binaries.py -v
           python scripts/ci/opensandbox-source-evidence/test_replay_backport.py -v
       - name: Read reviewed upstream identity
         id: plan
@@ -108,7 +110,7 @@ jobs:
   builder-preflight:
     needs: replay
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
@@ -134,18 +136,18 @@ jobs:
         with:
           name: opensandbox-debian-backport-source
           path: ${{ runner.temp }}/kws-backport
-      - name: Qualify native Debian build dependencies without compiling source
+      - name: Preflight and build native Debian binary packages
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/ci/opensandbox-source-evidence/builder_preflight.sh \
             "$LAB_ARCH" "$RUNNER_TEMP/kws-debian-source" "$RUNNER_TEMP/kws-backport" \
             "$RUNNER_TEMP/kws-builder-preflight"
-      - name: Preserve native builder preflight evidence
+      - name: Preserve native builder and binary package evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: opensandbox-debian-builder-preflight-${{ matrix.arch }}
+          name: opensandbox-debian-binary-build-${{ matrix.arch }}
           path: ${{ runner.temp }}/kws-builder-preflight/
           if-no-files-found: error
           retention-days: 14
