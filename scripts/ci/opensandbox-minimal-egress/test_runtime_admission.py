@@ -61,5 +61,53 @@ class PlanTests(unittest.TestCase):
         self.check(self.plan + "Conf dash (2 local-deb [amd64])\n")
 
 
+class PackagePathTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.directory = self.root / "packages with space"
+        self.directory.mkdir()
+        for name in NAMES:
+            version = "1%3a2.41.5-0+deb13u1+karen1" if name == "bsdutils" else "2"
+            (self.directory / f"{name}_{version}_amd64.deb").touch()
+
+    def paths(self, directory):
+        return subprocess.run(
+            ["sh", str(HERE / "admit_runtime.sh"), "--package-paths", str(directory)],
+            cwd=self.root, text=True, capture_output=True, check=False)
+
+    def test_relative_directory_yields_absolute_arguments(self):
+        result = self.paths(self.directory.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), sorted(map(str, self.directory.glob("*.deb"))))
+
+    def test_absolute_directory_yields_identical_arguments(self):
+        self.assertEqual(self.paths(self.directory).stdout, self.paths(self.directory.name).stdout)
+        self.assertEqual(self.paths(self.directory).returncode, 0)
+
+    def test_missing_package(self):
+        next(self.directory.glob("*.deb")).unlink()
+        self.assertNotEqual(self.paths(self.directory).returncode, 0)
+
+    def test_extra_package(self):
+        (self.directory / "mount.deb").touch()
+        self.assertNotEqual(self.paths(self.directory).returncode, 0)
+
+    def test_symlink_rejected(self):
+        path = next(self.directory.glob("*.deb"))
+        path.unlink()
+        target = self.root / "outside.deb"
+        target.touch()
+        path.symlink_to(target)
+        self.assertNotEqual(self.paths(self.directory).returncode, 0)
+
+    def test_directory_rejected(self):
+        path = next(self.directory.glob("*.deb"))
+        path.unlink()
+        path.mkdir()
+        self.assertNotEqual(self.paths(self.directory).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

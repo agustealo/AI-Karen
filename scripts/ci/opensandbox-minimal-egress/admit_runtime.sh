@@ -26,8 +26,25 @@ if [ "$#" -eq 3 ] && [ "$1" = --validate-plan ]; then
     validate_plan "$2" "$3"
     exit
 fi
+# Nonmutating test mode shares the exact argument construction used by APT.
+mode=install
+if [ "$#" -eq 2 ] && [ "$1" = --package-paths ]; then
+    mode=paths
+    shift
+fi
 test "$#" -eq 1
-dir="$1"
+dir="$(cd "$1" && pwd -P)"
+case "$dir" in /*) ;; *) exit 1;; esac
+set -- "$dir"/*.deb
+test "$#" -eq 8
+for deb in "$@"; do
+    test -f "$deb"
+    test ! -L "$deb"
+done
+if [ "$mode" = paths ]; then
+    printf '%s\n' "$@"
+    exit
+fi
 test "$(id -u)" -eq 0
 test ! -d /run/systemd/system
 arch="$(dpkg --print-architecture)"
@@ -35,18 +52,23 @@ case "$arch" in amd64|arm64) ;; *) exit 1;; esac
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cd "$dir"
-sha256sum -c SHA256SUMS
 test "$(wc -l < versions.tsv)" -eq 8
 test "$(wc -l < SHA256SUMS)" -eq 8
-set -- ./*.deb
-test "$#" -eq 8
+# Bind the checksum manifest to every exact APT input filename.
+for deb in "$@"; do printf '%s\n' "${deb##*/}"; done > "$work/filenames"
+awk 'NF!=2 || length($1)!=64 || $1 !~ /^[0-9a-f]+$/ { bad=1 } {print $2} END {exit bad?1:0}' SHA256SUMS > "$work/checksum-names"
+sort "$work/filenames" > "$work/expected-names"
+sort "$work/checksum-names" > "$work/actual-names"
+cmp "$work/expected-names" "$work/actual-names"
+sha256sum -c SHA256SUMS
 # Validate the package identities independently of the staged filenames.
 for deb in "$@"; do
     name="$(dpkg-deb -f "$deb" Package)"
     version="$(dpkg-deb -f "$deb" Version)"
     test "$(dpkg-deb -f "$deb" Architecture)" = "$arch"
     printf '%s\t%s\n' "$name" "$version"
-done | sort > "$work/debs"
+done > "$work/debs-unsorted"
+sort "$work/debs-unsorted" > "$work/debs"
 cut -f1,3 versions.tsv | sort > "$work/targets"
 cmp "$work/debs" "$work/targets"
 installed() {
