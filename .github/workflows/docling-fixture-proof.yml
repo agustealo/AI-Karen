@@ -70,7 +70,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Exercise host retrieval credential and evidence boundary offline
-        run: python3 -m unittest discover -s tests/ci -p test_docling_calibration_host_retrieval.py -v
+        run: |
+          python3 -I -S - <<'PY'
+          import sys
+          import unittest
+          from pathlib import Path
+
+          suite = unittest.defaultTestLoader.discover(
+              str(Path('tests/ci').resolve()), pattern='test_docling_calibration_host_retrieval.py')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun == 0:
+              raise SystemExit('host retrieval verification failed')
+          if {'docling', 'docling_core', 'pypdfium2', 'torch'}.intersection(
+                  name.split('.')[0] for name in sys.modules):
+              raise SystemExit('host retrieval imported conversion dependencies')
+          PY
       - name: Prove archive verification on a standard-library-only host
         run: |
           python3 -I -S - <<'PY'

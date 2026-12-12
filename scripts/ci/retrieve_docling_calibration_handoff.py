@@ -3,7 +3,8 @@
 Run from a trusted checkout with read-only GitHub Actions/contents access.
 The operator selects the reviewed head, base, checkout, run, attempt, job
 and artifact IDs independently; neither a packet nor a PR request can supply
-authority. This retrieves evidence for the offline verifier, not a grant.
+authority. The host invokes the canonical offline verifier before publishing
+an evidence bundle. Verified evidence is not a model execution grant.
 Never pass the token to the Docling container or run this against untrusted
 PR code with credentials.
 """
@@ -15,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -22,47 +24,21 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from verify_deployment_revision import NoRedirects
 
-MAX_METADATA = 2 * 1024 * 1024
-MAX_ARCHIVE = 1024 * 1024
+# The existing qualification directory is intentionally not a Python package.
+# Resolve only from this trusted checkout; no installed SDK or caller path.
+_QUALIFICATION_DIR = str(Path(__file__).resolve().with_name("docling-qualification"))
+sys.path.insert(0, _QUALIFICATION_DIR)
+try:
+    from layout_profiles import require
+    from verify_calibration_handoff import (
+        MAX_ARCHIVE, MAX_METADATA, checked_expectation,
+        strict_object as object_json, verify_calibration_handoff_archive,
+    )
+finally:
+    sys.path.remove(_QUALIFICATION_DIR)
+
 MAX_LOG = 16 * 1024 * 1024
 TIMEOUT_SECONDS = 25
-IDENTITIES = ("repository_id", "pr_number", "run_id", "run_attempt", "job_id", "artifact_id")
-REVISIONS = ("head_sha", "base_sha", "checkout_sha")
-
-
-def require(ok: bool, reason: str) -> None:
-    if not ok:
-        raise RuntimeError(reason)
-
-
-def object_json(raw: bytes) -> dict:
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            require(key not in result, "duplicate metadata key")
-            result[key] = value
-        return result
-
-    def reject(_value):
-        raise ValueError("nonfinite metadata")
-
-    obj = json.loads(raw, object_pairs_hook=unique, parse_constant=reject)
-    require(type(obj) is dict, "metadata object required")
-    return obj
-
-
-def checked_expectation(expected: dict) -> None:
-    require(type(expected) is dict and set(expected) == {
-        "repository", "layout_profile", *IDENTITIES, *REVISIONS}, "invalid expected fields")
-    require(all(type(expected[k]) is int and expected[k] > 0 for k in IDENTITIES)
-            and all(type(expected[k]) is str and re.fullmatch("[0-9a-f]{40}", expected[k])
-                    for k in REVISIONS)
-            and type(expected["repository"]) is str
-            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", expected["repository"])
-            and all(p not in (".", "..") for p in expected["repository"].split("/"))
-            and type(expected["layout_profile"]) is str
-            and re.fullmatch("[a-z0-9-]{1,32}", expected["layout_profile"]),
-            "invalid expected identity")
 
 
 def storage_url(url: str) -> str:
@@ -209,6 +185,20 @@ def write_bundle(destination: Path, expected: dict, metadata: dict, archive: byt
         raise
 
 
+def retrieve_verified_bundle(expected: dict, reader: GitHubEvidenceReader,
+                             destination: Path) -> tuple:
+    """Publish evidence only after the existing full verifier accepts it.
+
+    The reader and expectation belong to the trusted operator host. No
+    serialized bundle or returned fixture is an issuer-bound runtime grant.
+    """
+    archive, metadata = retrieve(expected, reader)
+    inputs = verify_calibration_handoff_archive(archive, expected=expected, metadata=metadata)
+    # Reject malformed content before creating any output directory.
+    write_bundle(destination, expected, metadata, archive)
+    return inputs, hashlib.sha256(archive).hexdigest()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected", type=Path, required=True)
@@ -221,16 +211,16 @@ def main() -> int:
         expected = object_json(raw)
         checked_expectation(expected)
         reader = GitHubEvidenceReader(expected["repository"], os.environ.get("GH_TOKEN", ""))
-        archive, metadata = retrieve(expected, reader)
-        write_bundle(args.destination, expected, metadata, archive)
+        inputs, archive_digest = retrieve_verified_bundle(expected, reader, args.destination)
     except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, OSError, URLError,
             RecursionError):
         # Never emit signed storage URLs, credentials, metadata or raw logs.
         print(json.dumps({"status": "retrieval_rejected", "execution_authorized": False}))
         return 1
-    print(json.dumps({"status": "retrieved_pending_offline_verification",
+    print(json.dumps({"status": "retrieved_and_verified_evidence_only",
                       "artifact_id": expected["artifact_id"],
-                      "archive_sha256": hashlib.sha256(archive).hexdigest(),
+                      "archive_sha256": archive_digest,
+                      "fixture_count": len(inputs),
                       "execution_authorized": False}, sort_keys=True))
     return 0
 

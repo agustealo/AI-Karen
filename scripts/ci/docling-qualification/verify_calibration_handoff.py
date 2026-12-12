@@ -56,7 +56,7 @@ def timestamp(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def _verify(archive: bytes, expected: dict, metadata: dict) -> tuple[CalibrationAnnotationInput, ...]:
+def checked_expectation(expected: dict) -> None:
     identities = ("repository_id", "pr_number", "run_id", "run_attempt", "job_id", "artifact_id")
     revisions = ("head_sha", "base_sha", "checkout_sha")
     require(type(expected) is dict and set(expected) == {
@@ -66,7 +66,13 @@ def _verify(archive: bytes, expected: dict, metadata: dict) -> tuple[Calibration
                     for k in revisions)
             and type(expected["repository"]) is str
             and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", expected["repository"])
+            and all(part not in (".", "..") for part in expected["repository"].split("/"))
+            and type(expected["layout_profile"]) is str
             and expected["layout_profile"] in LAYOUT_PROFILES, "invalid expectation identity")
+
+
+def _verify(archive: bytes, expected: dict, metadata: dict) -> tuple[CalibrationAnnotationInput, ...]:
+    checked_expectation(expected)
     require(type(metadata) is dict and set(metadata) == {
         "run", "job", "artifact", "reviewed_commit", "checkout_commit"}, "invalid metadata fields")
     e = expected

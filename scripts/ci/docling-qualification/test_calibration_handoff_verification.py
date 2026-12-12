@@ -21,41 +21,47 @@ def zip_packet(packet, *, name="calibration-handoff.json", extra=False, raw=None
     return buffer.getvalue()
 
 
+def handoff_fixture():
+    """Canonical controlled metadata and packet shared by both host suites."""
+    e = expected = dict(repository="owner/repo", repository_id=11, pr_number=12,
+        head_sha="a"*40, base_sha="b"*40, checkout_sha="c"*40, run_id=13,
+        run_attempt=1, job_id=14, artifact_id=15, layout_profile="heron")
+    repo = dict(id=11, full_name="owner/repo")
+    metadata = {
+        "run": dict(id=13, run_attempt=1, head_sha=e["head_sha"],
+                    path=".github/workflows/docling-fixture-proof.yml", event="pull_request",
+                    status="completed", conclusion="success", repository=repo, head_repository=repo,
+                    pull_requests=[dict(number=12, head=dict(sha=e["head_sha"], repo=repo),
+                                        base=dict(sha=e["base_sha"], ref="main", repo=repo))]),
+        "job": dict(id=14, run_id=13, run_attempt=1, head_sha=e["head_sha"],
+                    name="advanced-pdf-cpu (heron, docling-advanced-cpu-fixture-evidence)",
+                    status="completed", conclusion="success",
+                    steps=[dict(name=n, status="completed", conclusion="success", number=i+1,
+                                started_at="2026-12-12T10:00:00Z",
+                                completed_at="2026-12-12T10:00:02Z")
+                           for i, n in enumerate(STEPS)]),
+        "artifact": dict(id=15, name="docling-calibration-handoff-heron", expired=False,
+                         created_at="2026-12-12T10:00:01Z",
+                         workflow_run=dict(id=13, head_sha=e["head_sha"],
+                                           repository_id=11, head_repository_id=11)),
+        "reviewed_commit": dict(sha=e["head_sha"], tree=dict(sha="d"*40)),
+        "checkout_commit": dict(sha=e["checkout_sha"], tree=dict(sha="d"*40),
+                                parents=[dict(sha=e["base_sha"]), dict(sha=e["head_sha"])]),
+    }
+    rows = [dict(ref="#/texts/0", page=1, text="Observed", role="text", level=None)]
+    inputs = tuple(CalibrationAnnotationInput(
+        x.spec.fixture_id, x.spec.sha256, prepare_calibration_annotation_input(x.spec.render(), rows))
+        for x in CORPUS if x.partition == "calibration")
+    packet = {k: e[k] for k in ("repository", "run_id", "run_attempt", "checkout_sha", "layout_profile")}
+    packet["model_revisions"] = {m["role"]: m["source_ref"] for m in
+                                      select_models(json.loads(MANIFEST.read_text()), "heron")}
+    packet["handoff"] = build_calibration_handoff(inputs)
+    return expected, metadata, inputs, packet
+
+
 class CalibrationHandoffVerificationTest(unittest.TestCase):
     def setUp(self):
-        e = self.expected = dict(repository="owner/repo", repository_id=11, pr_number=12,
-            head_sha="a"*40, base_sha="b"*40, checkout_sha="c"*40, run_id=13,
-            run_attempt=1, job_id=14, artifact_id=15, layout_profile="heron")
-        repo = dict(id=11, full_name="owner/repo")
-        self.metadata = {
-            "run": dict(id=13, run_attempt=1, head_sha=e["head_sha"],
-                        path=".github/workflows/docling-fixture-proof.yml", event="pull_request",
-                        status="completed", conclusion="success", repository=repo, head_repository=repo,
-                        pull_requests=[dict(number=12, head=dict(sha=e["head_sha"], repo=repo),
-                                            base=dict(sha=e["base_sha"], ref="main", repo=repo))]),
-            "job": dict(id=14, run_id=13, run_attempt=1, head_sha=e["head_sha"],
-                        name="advanced-pdf-cpu (heron, docling-advanced-cpu-fixture-evidence)",
-                        status="completed", conclusion="success",
-                        steps=[dict(name=n, status="completed", conclusion="success", number=i+1,
-                                    started_at="2026-12-12T10:00:00Z",
-                                    completed_at="2026-12-12T10:00:02Z")
-                               for i, n in enumerate(STEPS)]),
-            "artifact": dict(id=15, name="docling-calibration-handoff-heron", expired=False,
-                             created_at="2026-12-12T10:00:01Z",
-                             workflow_run=dict(id=13, head_sha=e["head_sha"],
-                                               repository_id=11, head_repository_id=11)),
-            "reviewed_commit": dict(sha=e["head_sha"], tree=dict(sha="d"*40)),
-            "checkout_commit": dict(sha=e["checkout_sha"], tree=dict(sha="d"*40),
-                                    parents=[dict(sha=e["base_sha"]), dict(sha=e["head_sha"])]),
-        }
-        rows = [dict(ref="#/texts/0", page=1, text="Observed", role="text", level=None)]
-        self.inputs = tuple(CalibrationAnnotationInput(
-            x.spec.fixture_id, x.spec.sha256, prepare_calibration_annotation_input(x.spec.render(), rows))
-            for x in CORPUS if x.partition == "calibration")
-        self.packet = {k: e[k] for k in ("repository", "run_id", "run_attempt", "checkout_sha", "layout_profile")}
-        self.packet["model_revisions"] = {m["role"]: m["source_ref"] for m in
-                                          select_models(json.loads(MANIFEST.read_text()), "heron")}
-        self.packet["handoff"] = build_calibration_handoff(self.inputs)
+        self.expected, self.metadata, self.inputs, self.packet = handoff_fixture()
 
     def verify(self, blob=None, metadata=None, bind=True):
         if blob is None:

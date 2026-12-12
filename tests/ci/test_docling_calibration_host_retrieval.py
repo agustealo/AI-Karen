@@ -1,4 +1,5 @@
 """Offline regressions for the host credential and evidence retrieval boundary."""
+import copy
 import hashlib
 import importlib.util
 import io
@@ -7,7 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/ci/retrieve_docling_calibration_handoff.py"
@@ -117,6 +118,70 @@ class HostRetrievalTests(unittest.TestCase):
         reader.archive.return_value = b"substituted"
         with self.assertRaisesRegex(RuntimeError, "archive identity mismatch"):
             v.retrieve(e, reader)
+
+    def test_retrieve_verified_bundle_uses_actual_canonical_verifier(self):
+        # Only the control-plane transport is simulated. The ZIP, canonical
+        # fixture serializer and full archive verifier all execute for real.
+        qualification = str(SCRIPT.with_name("docling-qualification"))
+        sys.path.insert(0, qualification)
+        try:
+            from test_calibration_handoff_verification import handoff_fixture, zip_packet
+        finally:
+            sys.path.remove(qualification)
+        expected, metadata, inputs, packet = handoff_fixture()
+
+        def reader_for(blob, supplied):
+            evidence = copy.deepcopy(supplied)
+            evidence["artifact"].update(
+                size_in_bytes=len(blob), digest="sha256:" + hashlib.sha256(blob).hexdigest())
+            reader = Mock()
+            reader.metadata.side_effect = [
+                evidence["run"], dict(total_count=1, jobs=[evidence["job"]]),
+                evidence["artifact"], evidence["reviewed_commit"],
+                evidence["checkout_commit"], evidence["run"],
+            ]
+            reader.upload_log.return_value = self.log
+            reader.archive.return_value = blob
+            return reader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "verified"
+            blob = zip_packet(packet)
+            verified, digest = v.retrieve_verified_bundle(
+                expected, reader_for(blob, metadata), destination)
+            self.assertEqual(verified, inputs)
+            self.assertEqual(digest, hashlib.sha256(blob).hexdigest())
+            self.assertEqual((destination / "artifact.zip").read_bytes(), blob)
+            self.assertEqual(set(p.name for p in destination.iterdir()),
+                             {"expected.json", "metadata.json", "artifact.zip"})
+            # Recomputed archive digest does not make altered content or an
+            # unqualified producer step admissible.
+            tampered = copy.deepcopy(packet)
+            tampered["handoff"]["inputs"][0]["payload_sha256"] = "0"*64
+            failed_step = copy.deepcopy(metadata)
+            failed_step["job"]["steps"][1]["conclusion"] = "failure"
+            for ordinal, (bad, evidence) in enumerate((
+                (zip_packet(tampered), metadata), (blob, failed_step),
+                (zip_packet(packet, extra=True), metadata),
+            )):
+                rejected = Path(tmp) / f"rejected-{ordinal}"
+                with self.subTest(case=ordinal), self.assertRaises(RuntimeError):
+                    v.retrieve_verified_bundle(expected, reader_for(bad, evidence), rejected)
+                self.assertFalse(rejected.exists())
+
+    def test_cli_does_not_report_success_or_publish_when_verification_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            expectation = Path(tmp) / "expectation.json"
+            expectation.write_text(json.dumps(self.expected))
+            destination = Path(tmp) / "rejected"
+            with patch.object(v, "GitHubEvidenceReader"), patch.object(
+                v, "retrieve_verified_bundle", side_effect=RuntimeError("private details")
+            ), patch.object(sys, "argv", ["retrieve", "--expected", str(expectation),
+                                           "--destination", str(destination)]), patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(v.main(), 1)
+                self.assertEqual(json.loads(output.getvalue()),
+                    {"status": "retrieval_rejected", "execution_authorized": False})
+            self.assertFalse(destination.exists())
 
     def test_invalid_expectation_and_private_output(self):
         for e in (dict(self.expected, run_id=True), dict(self.expected, repository="../repo"),
