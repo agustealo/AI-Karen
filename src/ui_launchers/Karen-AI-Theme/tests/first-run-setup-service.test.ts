@@ -34,6 +34,7 @@ describe("first-run setup transport and authority", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     localStorage.clear();
@@ -110,6 +111,8 @@ describe("first-run setup transport and authority", () => {
   });
 
   it("publishes existing authentication hints only after explicit confirmation", async () => {
+    const schedule = vi.spyOn(window, "setTimeout");
+    const clear = vi.spyOn(window, "clearTimeout");
     const payload = {
       access_token: "fixture-access",
       refresh_token: "fixture-refresh",
@@ -129,6 +132,14 @@ describe("first-run setup transport and authority", () => {
     await expect(setupService.createFirstAdmin(owner)).resolves.toEqual(payload);
     expect(localStorage.getItem("kari_session_expected")).toBe("true");
     expect(localStorage.getItem("access_token")).toBe("fixture-access");
-    expect(vi.getTimerCount()).toBe(0);
+    // Storage writes may schedule unrelated jsdom storage-event timers.
+    // Verify both service-owned request timers were actually cleared.
+    const deadlineHandles = schedule.mock.calls.flatMap((args, index) =>
+      args[1] === 10_000 ? [schedule.mock.results[index].value] : [],
+    );
+    expect(deadlineHandles).toHaveLength(2);
+    for (const handle of deadlineHandles) {
+      expect(clear).toHaveBeenCalledWith(handle);
+    }
   });
 });

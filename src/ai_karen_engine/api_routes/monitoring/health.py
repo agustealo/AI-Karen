@@ -364,7 +364,7 @@ async def _build_degraded_mode_status() -> Dict[str, Any]:
 
     # Redis check
     try:
-        from ai_karen_engine.core.memory.redis_connection_manager import get_redis_manager
+        from ai_karen_engine.platform.memory.redis.redis_connection_manager import get_redis_manager
 
         redis_manager = get_redis_manager()
         if redis_manager.is_degraded():

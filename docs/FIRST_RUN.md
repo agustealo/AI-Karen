@@ -45,7 +45,7 @@ Use **Check again** after repairing a dependency. The UI must re-query backend h
 
 ## Recovery behavior
 
-If owner creation returns an error, remain on the owner step and show the backend error when it is safe to display.
+If owner creation returns an error, remain on the owner step and show the backend error when it is safe to display. A failed or interrupted response does not establish that the backend mutation failed. Disable another bootstrap submission until the operator selects **Check installation state**, which runs the existing first-run and readiness checks. A configured installation routes to the canonical login flow; only an explicit fresh-installation decision plus verified service readiness permits another manual submission. Never automatically replay the POST or infer a browser session from configured installation state.
 
 If owner creation succeeds but `/api/auth/first-run` still reports `first_run_required: true`, remain on the owner step and report that backend completion has not been confirmed. Do not show the completion screen. Operators should inspect backend persistence/auth health before retrying.
 

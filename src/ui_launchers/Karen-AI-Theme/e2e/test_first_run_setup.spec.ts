@@ -145,6 +145,8 @@ test.describe('first-run setup', () => {
     await expect(page.getByRole('heading', { name: 'Create the installation owner' })).toBeVisible();
     await expect(page.getByText(/backend has not confirmed setup completion/i)).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Karen is ready' })).not.toBeVisible();
+    await expect(page.getByRole('button', { name: 'Create owner' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Check installation state' })).toBeVisible();
   });
 
   test('keeps setup blocked when the first-run response is not authoritative', async ({ page }) => {
@@ -161,6 +163,39 @@ test.describe('first-run setup', () => {
     await expect(page.getByRole('button', { name: 'Continue' })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Check again' })).toBeVisible();
     await expect(page).toHaveURL(/\/setup/);
+  });
+
+  test('recovers a committed owner creation with a lost response without replaying bootstrap', async ({ page }) => {
+    let configured = false;
+    let posts = 0;
+    await page.route('**/api/auth/first-run', (route) => route.fulfill({
+      status: 200,
+      json: { first_run_required: !configured, message: configured ? 'Configured' : 'Setup required' },
+    }));
+    await page.route('**/api/health', (route) => route.fulfill({
+      status: 200, json: { status: 'ok', backend_ready: true },
+    }));
+    await page.route('**/api/auth/health', (route) => route.fulfill({
+      status: 200, json: { status: 'healthy' },
+    }));
+    await page.route('**/api/auth/first-run/setup', async (route) => {
+      posts += 1;
+      configured = true;
+      await route.abort('failed');
+    });
+    await page.goto('/setup');
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByLabel('Full name').fill('Karen Owner');
+    await page.getByLabel('Email').fill('owner@example.com');
+    await page.getByLabel('Password', { exact: true }).fill('StrongOwner!2026');
+    await page.getByLabel('Confirm password').fill('StrongOwner!2026');
+    await page.getByRole('button', { name: 'Create owner' }).click();
+    await expect(page.getByRole('button', { name: 'Create owner' })).toBeDisabled();
+    await expect(page.getByRole('heading', { name: 'Karen is ready' })).not.toBeVisible();
+    await page.getByRole('button', { name: 'Check installation state' }).click();
+    await expect(page).toHaveURL(/\/login/);
+    expect(posts).toBe(1);
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('access_token'))).toBeNull();
   });
 
   test('redirects configured installations away from setup', async ({ page }) => {

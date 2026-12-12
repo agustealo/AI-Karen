@@ -164,7 +164,10 @@ async def get_communications_center_observability(
     alerts: List[Dict[str, Any]] = []
 
     try:
-        service = await get_service_registry().get_service("memory_service")
+        from ai_karen_engine.core.memory.runtime_gateway import resolve_memory_runtime
+
+        resolution = await resolve_memory_runtime()
+        service = resolution.service if resolution.available else None
         if service is not None and hasattr(service, "get_writeback_feedback_metrics"):
             # This canonical method enforces user/org filters at retrieval.
             metrics = await service.get_writeback_feedback_metrics(
