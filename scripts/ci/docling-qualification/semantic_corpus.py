@@ -4,10 +4,12 @@ No model-generated labels, tuning, or production qualification.
 """
 from dataclasses import dataclass
 import hashlib
+import json
 from collections import Counter
 
 from proof_native_pdf import pdf, stream, require
-from proof_semantic_layout import BASELINE, FixtureSpec, TableSpec, source_oracle, measure_layout
+from proof_semantic_layout import (BASELINE, FixtureSpec, TableSpec, source_oracle, measure_layout,
+                                   source_annotation_digest, validate_semantic_annotations)
 
 
 def render_document(rows, cells, columns=None):
@@ -118,6 +120,79 @@ def validate_corpus(entries=CORPUS):
         sources.add(signature)
         partitions.add(item.partition)
     require(partitions == {"calibration", "evaluation"}, "missing corpus partition")
+
+
+# Qualification-only limits. Never use this boundary as model admission.
+_ANNOTATION_SOURCE_BYTES = 1024 * 1024
+_ANNOTATION_INPUT_BYTES = 64 * 1024
+_ANNOTATION_OUTPUT_BYTES = 256 * 1024
+_ANNOTATION_ROW_FIELDS = frozenset({"ref", "page", "text", "role", "level"})
+
+
+def prepare_calibration_annotation_input(raw: bytes, observed: list[dict]) -> str:
+    """Serialize only extracted rows from a pinned calibration source.
+
+    The trusted caller owns extraction and governed inference. This is not
+    an authorization grant, and an accepted digest is not proof of extraction.
+    Never include authored roles, expected passages or evaluation examples.
+    """
+    require(type(raw) is bytes and 0 < len(raw) <= _ANNOTATION_SOURCE_BYTES,
+            "invalid calibration annotation source")
+    source_sha = hashlib.sha256(raw).hexdigest()
+    matches = [entry.spec for entry in CORPUS
+               if entry.partition == "calibration" and entry.spec.sha256 == source_sha]
+    require(len(matches) == 1, "annotation source is not pinned calibration")
+    require(type(observed) is list and len(observed) <= 256,
+            "invalid annotation row inventory")
+    for row in observed:
+        require(type(row) is dict and set(row) == _ANNOTATION_ROW_FIELDS,
+                "invalid annotation row fields")
+        require(type(row["page"]) is int and 1 <= row["page"] <= len(matches[0].source_pages),
+                "invalid annotation row page")
+        require(type(row["role"]) is str and 0 < len(row["role"]) <= 64
+                and (row["level"] is None or
+                     (type(row["level"]) is int and 1 <= row["level"] <= 6)),
+                "invalid annotation row role or level")
+    digest = source_annotation_digest(source_sha, observed)
+    payload = json.dumps({"source_digest": digest, "rows": observed},
+                         ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    require(len(payload) <= _ANNOTATION_INPUT_BYTES, "annotation input exceeds limit")
+    return payload
+
+
+def validate_calibration_annotation_response(raw: bytes, observed: list[dict],
+                                             response_text: str) -> list[dict]:
+    """Decode one bounded JSON proposal and reuse the non-mutating oracle.
+
+    Completion provenance, budget, policy and provider identity must already
+    have been verified by the governed runtime; this only validates content.
+    """
+    prepare_calibration_annotation_input(raw, observed)
+    require(type(response_text) is str and len(response_text) <= _ANNOTATION_OUTPUT_BYTES,
+            "invalid annotation response size")
+    try:
+        encoded = response_text.encode("utf-8")
+    except UnicodeError:
+        raise RuntimeError("invalid annotation response encoding") from None
+    require(len(encoded) <= _ANNOTATION_OUTPUT_BYTES, "invalid annotation response size")
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate object key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("nonfinite JSON constant")
+
+    try:
+        proposal = json.loads(response_text, object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        raise RuntimeError("invalid annotation response JSON") from None
+    return validate_semantic_annotations(hashlib.sha256(raw).hexdigest(), observed, proposal)
 
 
 def summarize_structure(receipts):
