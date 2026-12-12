@@ -9,9 +9,6 @@ from typing import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import pypdfium2
-from docling.datamodel.base_models import ConversionStatus
-from docling_core.types.doc import DocItemLabel
 from proof_native_pdf import pdf, stream, require
 
 # Ground truth is authored independently of model output. Each text role is
@@ -126,6 +123,8 @@ BASELINE = FixtureSpec(
 
 
 def source_oracle(raw: bytes, spec: FixtureSpec = BASELINE) -> None:
+    import pypdfium2
+
     require(hashlib.sha256(raw).hexdigest() == spec.sha256, "semantic fixture digest mismatch")
     document = pypdfium2.PdfDocument(raw)
     try:
@@ -372,6 +371,8 @@ def observe_retained_layout(result, expected_pages):
     Geometry is reported in its original coordinate system, never used to
     infer a gold label or claim a cluster-to-document-item correspondence.
     """
+    from docling_core.types.doc import DocItemLabel
+
     evidence = {"scope": "synthetic_calibration_retained_layout",
                 "raw_detector": {"status": "unavailable", "reason": "not_retained"},
                 "actual_model_input": {"status": "unavailable", "reason": "not_retained"},
@@ -543,6 +544,8 @@ def measure_layout(converter, record, spec: FixtureSpec = BASELINE, *, observe_s
     This in-process hook is not model authorization. The corpus owner decides
     which source identities may be used for annotation qualification.
     """
+    from docling.datamodel.base_models import ConversionStatus
+
     raw = spec.render()
     source_oracle(raw, spec)
     expected = spec.passages

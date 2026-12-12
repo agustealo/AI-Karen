@@ -10,11 +10,10 @@ import time
 from importlib.metadata import distributions, version
 from importlib.util import find_spec
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from docling.datamodel.base_models import ConversionStatus, InputFormat
-from docling.datamodel.pipeline_options import NativePdfPipelineOptions
-from docling.document_converter import DocumentConverter, NativePdfFormatOption
-from docling.exceptions import ConversionError
+if TYPE_CHECKING:
+    from docling.document_converter import DocumentConverter
 
 
 def require(condition: bool, message: str) -> None:
@@ -63,6 +62,8 @@ def image_fixture() -> bytes:
 
 
 def reject_limit(converter: DocumentConverter, path: Path, label: str, **limits: int) -> None:
+    from docling.exceptions import ConversionError
+
     try:
         converter.convert(path, **limits)
     except ConversionError as exc:
@@ -72,6 +73,12 @@ def reject_limit(converter: DocumentConverter, path: Path, label: str, **limits:
 
 
 def main() -> None:
+    # The PDF byte renderer is also used by the host-only archive verifier.
+    # Import the SDK only for actual conversion, never for fixture identity.
+    from docling.datamodel.base_models import ConversionStatus, InputFormat
+    from docling.datamodel.pipeline_options import NativePdfPipelineOptions
+    from docling.document_converter import DocumentConverter, NativePdfFormatOption
+
     start = time.monotonic()
     require(version("docling-slim") == "2.152.0", "unexpected candidate release")
     names = {re.sub(r"[-_.]+", "-", d.metadata["Name"]).lower() for d in distributions()}

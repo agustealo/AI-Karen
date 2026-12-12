@@ -71,6 +71,22 @@ jobs:
       - uses: actions/checkout@v4
       - name: Exercise host retrieval credential and evidence boundary offline
         run: python3 -m unittest discover -s tests/ci -p test_docling_calibration_host_retrieval.py -v
+      - name: Prove archive verification on a standard-library-only host
+        run: |
+          python3 -I -S - <<'PY'
+          import sys
+          import unittest
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path('scripts/ci/docling-qualification').resolve()))
+          suite = unittest.defaultTestLoader.loadTestsFromName('test_calibration_handoff_verification')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.testsRun == 0:
+              raise SystemExit('host archive verification failed')
+          forbidden = {'docling', 'docling_core', 'pypdfium2', 'torch'}
+          if forbidden.intersection(name.split('.')[0] for name in sys.modules):
+              raise SystemExit('host archive verifier imported conversion dependencies')
+          PY
       - name: Inventory tracked PDF and document-tool references
         run: |
           mkdir -p proof-evidence
