@@ -580,3 +580,58 @@ async def test_draft_retry_observation_validates_causal_receipt(monkeypatch, obs
         with pytest.raises(HTTPException) as caught:
             await ingress.get_ag_ui_draft_retry(THREAD, "draft-v1-7", user=user)
         assert caught.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome,expected", [
+    ("absent", 200), ("existing", 200), ("foreign", 404),
+    ("missing_conversation", 404), ("outage", 503), ("invalid_identity", 422),
+])
+async def test_admission_view_only_attests_authorized_exact_absence(monkeypatch, outcome, expected):
+    import json
+    from unittest.mock import AsyncMock
+
+    receipt = {
+        "runId": "original-run", "submissionId": "draft-v1-7",
+        "status": "failed", "cancel_requested": False, "cancellation_confirmed": False,
+    }
+    result = {
+        "absent": None, "existing": receipt, "foreign": PermissionError("private"),
+        "missing_conversation": RuntimeError("conversation_not_found"),
+        "outage": RuntimeError("private"), "invalid_identity": None,
+    }[outcome]
+    read = AsyncMock(
+        side_effect=result if isinstance(result, Exception) else None,
+        return_value=result,
+    )
+    monkeypatch.setattr(ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=True),
+    ))
+    monkeypatch.setattr(ingress, "get_chat_run_coordinator", lambda: SimpleNamespace(
+        read_submission_status=read,
+    ))
+    identity = "opaque" if outcome == "invalid_identity" else "draft-v1-7"
+    user = {"user_id": OWNER, "tenant_id": TENANT}
+    if expected == 200:
+        response = await ingress.get_ag_ui_chat_submission_status(
+            THREAD, identity, user=user, view="admission",
+        )
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+        assert json.loads(response.body) == (
+            {"submissionId": identity, "status": "not_admitted"} if result is None else receipt
+        )
+    else:
+        with pytest.raises(HTTPException) as caught:
+            await ingress.get_ag_ui_chat_submission_status(
+                THREAD, identity, user=user, view="admission",
+            )
+        assert caught.value.status_code == expected
+        assert "private" not in caught.value.detail
+    if outcome == "invalid_identity":
+        read.assert_not_awaited()
+    else:
+        read.assert_awaited_once()
+        args, kwargs = read.await_args
+        assert (args[0].tenant_id, args[0].user_id, args[0].conversation_id) == (TENANT, OWNER, THREAD)
+        assert kwargs == {"submission_id": identity}
