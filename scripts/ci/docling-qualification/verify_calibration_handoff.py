@@ -13,6 +13,7 @@ import json
 import re
 import stat
 import zipfile
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -164,7 +165,7 @@ def verify_calibration_handoff_archive(archive: bytes, *, expected: dict,
     try:
         return _verify(archive, expected, metadata)
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError,
-            OSError, zipfile.BadZipFile, NotImplementedError) as exc:
+            OSError, zipfile.BadZipFile, zlib.error, NotImplementedError) as exc:
         raise RuntimeError("invalid calibration evidence") from exc
 
 

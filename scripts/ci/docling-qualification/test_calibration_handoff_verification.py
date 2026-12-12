@@ -3,8 +3,10 @@ import copy
 import hashlib
 import io
 import json
+import struct
 import unittest
 import zipfile
+import zlib
 
 from layout_profiles import select_models
 from semantic_corpus import (CORPUS, CalibrationAnnotationInput, build_calibration_handoff,
@@ -104,6 +106,22 @@ class CalibrationHandoffVerificationTest(unittest.TestCase):
                     b"x"*(1024*1024+1)):
             with self.subTest(size=len(bad)), self.assertRaises(RuntimeError):
                 self.verify(bad)
+
+    def test_corrupt_deflate_is_normalized_even_with_new_digest(self):
+        blob = bytearray(zip_packet(self.packet))
+        # Keep valid ZIP framing but corrupt the compressed stream's first
+        # block type to the reserved DEFLATE value. CRC/outer digest alone
+        # cannot prevent a malformed compression stream reaching the reader.
+        filename_length, extra_length = struct.unpack_from("<HH", blob, 26)
+        payload_offset = 30 + filename_length + extra_length
+        blob[payload_offset] = (blob[payload_offset] & 0xf8) | 0x07
+        with zipfile.ZipFile(io.BytesIO(blob)) as zipped:
+            with self.assertRaises(zlib.error):
+                zipped.read("calibration-handoff.json")
+        # verify() deliberately recomputes outer size/digest, so the rejection
+        # exercises the actual decompression error rather than an early hash gate.
+        with self.assertRaisesRegex(RuntimeError, "invalid calibration evidence"):
+            self.verify(bytes(blob))
 
     def test_rejects_packet_substitution_even_with_new_digest(self):
         for key, value in (("run_attempt", 2), ("run_id", True), ("checkout_sha", "e"*40),
