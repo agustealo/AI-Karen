@@ -32,12 +32,28 @@ DPkg::Options { "--root=$work/root"; "--admindir=$work/root/var/lib/dpkg"; };
 CONF
 export APT_CONFIG="$work/apt.conf"
 init_local_apt "$work/apt"
-local_apt "$work/apt" -y install "$work/kws-fixture_1%3a1_$arch.deb"
-local_apt "$work/apt" --simulate install "$work/kws-fixture_1%3a2_$arch.deb" > "$work/plan"
+local_apt_check "$work/apt"
+local_apt_install "$work/apt" -y install "$work/kws-fixture_1%3a1_$arch.deb"
+local_apt_check "$work/apt"
+local_apt_install "$work/apt" --simulate install "$work/kws-fixture_1%3a2_$arch.deb" > "$work/plan"
 grep -F 'Inst kws-fixture [1:1] (1:2 ' "$work/plan"
-local_apt "$work/apt" -y install "$work/kws-fixture_1%3a2_$arch.deb"
+local_apt_install "$work/apt" -y install "$work/kws-fixture_1%3a2_$arch.deb"
+local_apt_check "$work/apt"
 test "$(dpkg-query --admindir="$work/root/var/lib/dpkg" -W -f='${Version}' kws-fixture)" = 1:2
 test "$(cat "$work/root/usr/share/kws-fixture/data")" = 2
+# Exercise real dependency-check failure in the disposable root, not the host.
+mkdir -p "$work/broken/DEBIAN"
+printf 'Package: kws-broken-fixture\nVersion: 1\nArchitecture: %s\nMaintainer: Fixture <fixture@example.invalid>\nDepends: kws-absent-fixture (= 9)\nDescription: inert missing-dependency fixture\n' "$arch" > "$work/broken/DEBIAN/control"
+dpkg-deb --build --root-owner-group "$work/broken" "$work/broken.deb"
+dpkg --root="$work/root" --admindir="$work/root/var/lib/dpkg" --unpack "$work/broken.deb"
+if local_apt_check "$work/apt" > "$work/broken-check.log" 2>&1; then
+    printf 'unexpected successful dependency check\n' >&2
+    exit 1
+fi
+grep -F 'kws-absent-fixture' "$work/broken-check.log"
+dpkg --root="$work/root" --admindir="$work/root/var/lib/dpkg" --remove kws-broken-fixture
+local_apt_check "$work/apt"
 sha256sum -c "$work/host-before"
 test ! -e /usr/share/kws-fixture/data
+printf 'offline_local_apt_dependency_checks_verified\n'
 printf 'offline_local_apt_fixture_upgrade_verified\n'

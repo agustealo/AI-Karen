@@ -12,6 +12,15 @@ local_apt() {
         -o "Dir::Etc::sourceparts=$local_state/sources" \
         -o "Dir::State::lists=$local_state/lists" \
         -o "Dir::Cache::archives=$local_state/archives" \
-        -o 'Dir::Cache::pkgcache=' -o 'Dir::Cache::srcpkgcache=' \
-        --no-remove --no-auto-remove --no-install-recommends "$@"
+        -o 'Dir::Cache::pkgcache=' -o 'Dir::Cache::srcpkgcache=' "$@"
+}
+# Install-only options are not accepted by apt-get check.
+local_apt_check() {
+    test "$#" -eq 1 || return 2
+    local_apt "$1" check
+}
+local_apt_install() {
+    local_state="$1"
+    shift
+    local_apt "$local_state" --no-remove --no-auto-remove --no-install-recommends "$@"
 }

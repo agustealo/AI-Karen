@@ -70,6 +70,8 @@ jobs:
         if: inputs.reviewed_backport == true
         run: |
           sh -n scripts/ci/opensandbox-minimal-egress/admit_runtime.sh
+          sh -n scripts/ci/opensandbox-minimal-egress/local_apt.sh
+          sh -n scripts/ci/opensandbox-minimal-egress/test_local_apt.sh
           python scripts/ci/opensandbox-minimal-egress/test_runtime_admission.py -v
       - name: Verify and stage exact reviewed binary artifact
         if: inputs.reviewed_backport == true
@@ -112,6 +114,7 @@ jobs:
           DOCKER
           docker build --network none --pull=false --progress=plain --platform "linux/$LAB_ARCH" \
             --tag karen-egress-lab:qualification "$context" 2>&1 | tee "$out/reviewed-upgrade.log"
+          grep -F offline_local_apt_dependency_checks_verified "$out/reviewed-upgrade.log"
           grep -F offline_local_apt_fixture_upgrade_verified "$out/reviewed-upgrade.log"
           grep -F reviewed_runtime_eight_package_upgrade_verified "$out/reviewed-upgrade.log"
           docker image inspect --format '{{.Id}}' karen-egress-lab:qualification > "$out/image-id.txt"

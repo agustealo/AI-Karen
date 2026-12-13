@@ -81,7 +81,7 @@ installed() {
 check_clean() {
     dpkg --audit > "$work/audit"
     test ! -s "$work/audit"
-    local_apt "$work/apt" check
+    local_apt_check "$work/apt"
     test ! -d /run/systemd/system
     test "$(dpkg-query -W -f='${db:Status-Status}' mount 2>/dev/null || true)" != installed
     for command in mount umount; do
@@ -124,10 +124,10 @@ awk -F '\t' '
 ' versions.tsv "$work/before" > "$work/expected"
 printf 'installed_before_begin\n'; cat "$work/before"; printf 'installed_before_end\n'
 printf 'configuration_before_begin\n'; config_evidence; printf 'configuration_before_end\n'
-local_apt "$work/apt" --simulate install "$@" > "$work/plan"
+local_apt_install "$work/apt" --simulate install "$@" > "$work/plan"
 cat "$work/plan"
 validate_plan versions.tsv "$arch" < "$work/plan"
-local_apt "$work/apt" -y install "$@"
+local_apt_install "$work/apt" -y install "$@"
 installed > "$work/after"
 cmp "$work/expected" "$work/after"
 check_clean
