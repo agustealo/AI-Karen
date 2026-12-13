@@ -1,4 +1,4 @@
-"""Advisory Ollama proof applicability; never authorizes a skipped gate."""
+"""Ollama proof applicability observation; never authorizes a skipped gate."""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +16,7 @@ INDEPENDENT_LAB = frozenset({
 })
 SHA = re.compile(r"[0-9a-f]{40}")
 RAW = re.compile(rb":(100644|100755) (100644|100755) ([0-9a-f]{40}) ([0-9a-f]{40}) M")
+REQUIRED_LIVE_SCOPES = ("settings-runtime", "semantic-durable")
 
 
 def decision(scope: str, reason: str, count: int = 0) -> dict[str, object]:
@@ -40,38 +41,77 @@ def classify(raw: bytes) -> dict[str, object]:
     return decision("independent_lab_candidate", "exact_lab_file_modifications", len(seen))
 
 
-def inspect(repo: Path, event: str, base: str, head: str, candidate: str) -> dict[str, object]:
-    if event != "pull_request":
-        return decision("full", "non_pr_event")
+def git(repo: Path, *args: str) -> bytes:
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", *args], cwd=repo,
+        stderr=subprocess.DEVNULL, timeout=15,
+    )
+
+
+def inspect_objects(repo: Path, base: str, head: str, candidate: str) -> dict[str, object]:
+    """Inspect commit objects only; never checkout or execute candidate files."""
     if not all(SHA.fullmatch(value) for value in (base, head, candidate)):
         return decision("full", "invalid_revision")
-
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(
-            ["git", "--no-replace-objects", *args], cwd=repo,
-            stderr=subprocess.DEVNULL, timeout=15,
-        )
-
     try:
-        if git("rev-parse", "HEAD").strip().decode("ascii") != candidate:
-            return decision("full", "checkout_mismatch")
-        parents = git("show", "-s", "--format=%P", candidate).decode("ascii").split()
+        parents = git(repo, "show", "-s", "--format=%P", candidate).decode("ascii").split()
         if parents != [base, head]:
             return decision("full", "merge_parent_mismatch")
-        raw = git("diff", "--raw", "-z", "--no-renames", "--no-abbrev",
-                  "--no-ext-diff", base, candidate, "--")
+        raw = git(repo, "diff", "--raw", "-z", "--no-renames", "--no-abbrev",
+                  "--no-ext-diff", "--no-textconv", base, candidate, "--")
         return classify(raw)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return decision("full", "revision_or_diff_unavailable")
 
 
+def inspect(repo: Path, event: str, base: str, head: str, candidate: str) -> dict[str, object]:
+    if event != "pull_request":
+        return decision("full", "non_pr_event")
+    if not all(SHA.fullmatch(value) for value in (base, head, candidate)):
+        return decision("full", "invalid_revision")
+    try:
+        if git(repo, "rev-parse", "HEAD").strip().decode("ascii") != candidate:
+            return decision("full", "checkout_mismatch")
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return decision("full", "revision_or_diff_unavailable")
+    return inspect_objects(repo, base, head, candidate)
+
+
+def base_owned_receipt(policy_repo: Path, objects: Path, event: str,
+                       base: str, head: str, candidate: str) -> dict[str, object]:
+    """Bind an observation to base policy and the fetched merge object.
+
+    Workflow provenance, not the JSON or this function's name, establishes trust.
+    No result grants an exemption, approval, or deploy permission.
+    """
+    report = decision("full", "unverified_policy_or_candidate")
+    if event == "pull_request_target" and all(SHA.fullmatch(x) for x in (base, head, candidate)):
+        try:
+            if (git(policy_repo, "rev-parse", "HEAD").strip().decode("ascii") == base
+                    and git(objects, "rev-parse", "--is-bare-repository").strip() == b"true"
+                    and git(objects, "rev-parse", "--verify", "refs/heads/candidate^{commit}").strip().decode("ascii") == candidate):
+                report = inspect_objects(objects, base, head, candidate)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            pass
+    return {**report, "receipt_schema_version": 1,
+            "policy_revision": base if SHA.fullmatch(base) else None,
+            "head_revision": head if SHA.fullmatch(head) else None,
+            "candidate_revision": candidate if SHA.fullmatch(candidate) else None,
+            "required_live_scopes": list(REQUIRED_LIVE_SCOPES),
+            "production_qualification": False}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
+    parser.add_argument("--object-store", type=Path)
     for field in ("event", "base", "head", "candidate"):
         parser.add_argument("--" + field, default="")
     args = parser.parse_args()
-    report = inspect(args.repo, args.event, args.base, args.head, args.candidate)
+    if args.object_store is None:
+        report = inspect(args.repo, args.event, args.base, args.head, args.candidate)
+    else:
+        report = base_owned_receipt(args.repo, args.object_store, args.event,
+                                    args.base, args.head, args.candidate)
     print(json.dumps(report, sort_keys=True))
     return 0
 

@@ -1,0 +1,67 @@
+name: Ollama Base-Owned Applicability
+
+# This event is deliberately separate from the candidate's live proof workflow.
+# Fetch candidate Git objects as data only; never checkout or execute PR code.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  base-owned-observation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PROOF_BASE: ${{ github.event.pull_request.base.sha }}
+      PROOF_HEAD: ${{ github.event.pull_request.head.sha }}
+      PROOF_PR: ${{ github.event.number }}
+      PROOF_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+          lfs: false
+
+      - name: Fetch the exact merge candidate as bare Git objects
+        shell: bash
+        env:
+          READ_TOKEN: ${{ github.token }}
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]
+          [[ "$PROOF_BASE_REPO" == "$GITHUB_REPOSITORY" ]]
+          [[ "$GITHUB_SHA" == "$PROOF_BASE" ]]
+          [[ "$PROOF_BASE" =~ ^[0-9a-f]{40}$ && "$PROOF_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PROOF_PR" =~ ^[1-9][0-9]{0,9}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$PROOF_BASE" ]]
+          store="$RUNNER_TEMP/ollama-proof-objects.git"
+          mkdir "$store"
+          git init --bare --template= "$store"
+          auth="$(printf 'x-access-token:%s' "$READ_TOKEN" | base64 -w0)"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git -C "$store" fetch --no-tags --no-recurse-submodules \
+              --no-auto-maintenance --no-write-fetch-head --depth=2 \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+              "refs/pull/$PROOF_PR/merge:refs/heads/candidate"
+
+      - name: Evaluate with the base-owned policy only
+        shell: bash
+        run: |
+          set -euo pipefail
+          store="$RUNNER_TEMP/ollama-proof-objects.git"
+          candidate="$(git -C "$store" rev-parse --verify 'refs/heads/candidate^{commit}')"
+          python -I scripts/ci/ollama_proof_applicability.py \
+            --repo "$GITHUB_WORKSPACE" --object-store "$store" \
+            --event "$GITHUB_EVENT_NAME" --base "$PROOF_BASE" \
+            --head "$PROOF_HEAD" --candidate "$candidate" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
