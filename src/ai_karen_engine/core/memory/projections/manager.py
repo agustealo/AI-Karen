@@ -92,8 +92,10 @@ class ProjectionManager:
                 results[store_name] = False
                 continue
 
-            results[store_name] = bool(value)
-            if not value:
+            # A projection worker's contract is an explicit boolean.
+            # Structured degradation/fallback payloads are not acknowledgments.
+            results[store_name] = value is True
+            if value is not True:
                 logger.warning(
                     "memory.projection.blocked_or_failed",
                     extra={"event_id": event_id, "target_store": store_name},

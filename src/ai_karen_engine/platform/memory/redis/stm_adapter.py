@@ -88,7 +88,19 @@ class RedisSTMAdapter(STMPort):
             raise ValueError("STM TTL must be positive")
         if slot is STMSlot.ACTIVE_EPISODE:
             return await self._write_ordered_episode(scope, value, payload, ttl)
-        return await self.redis.set(self._key(scope, slot), payload, ex=ttl)
+        manager = self.redis
+        key = self._key(scope, slot)
+        latest = value.get("latest")
+        if (
+            slot is STMSlot.RECENT_CONTEXT
+            and isinstance(latest, dict)
+            and latest.get("event_id")
+        ):
+            # An event-backed projection receipt must not certify a
+            # process-local fallback write as shared STM publication.
+            written = await manager.set(key, payload, ex=ttl, allow_fallback=False)
+            return written is True and self.redis is manager and not manager.is_degraded()
+        return await manager.set(key, payload, ex=ttl)
 
     async def put_episode_if_newer(
         self, *, scope: STMScope, value: dict[str, Any],

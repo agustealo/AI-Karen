@@ -160,3 +160,115 @@ async def test_live_memory_infrastructure_readiness_and_connection_failure():
         await client.aclose()
         redis._client = None
 
+
+
+
+@pytest.mark.parametrize("connected", [False, True], ids=["unavailable", "connected"])
+async def test_live_formation_reports_actual_stm_projection_outcome(connected):
+    """Real governed PostgreSQL formation; distinguish Redis publication from fallback."""
+    from redis.asyncio import Redis
+    from ai_karen_engine.core.memory.formation.service import MemoryFormationService
+    from ai_karen_engine.core.memory.projections import HotStateWorker, ProjectionManager
+    from ai_karen_engine.core.memory.stm import STMScope, STMSlot
+    from ai_karen_engine.platform.memory.postgres.ledger_models import (
+        MemoryAssertion, MemoryEpisode, ProjectionStatus,
+    )
+    from ai_karen_engine.platform.memory.postgres.vault import PostgresNeuroVault
+    from ai_karen_engine.platform.memory.redis.redis_connection_manager import RedisConnectionManager
+    from ai_karen_engine.platform.memory.redis.stm_adapter import RedisSTMAdapter
+
+    tenant, user = uuid.uuid4(), uuid.uuid4()
+    session_id, conversation_id = str(uuid.uuid4()), str(uuid.uuid4())
+    scope = STMScope(str(tenant), str(user), session_id)
+    name = "AureliaMemoryProof"
+    url = os.environ["REDIS_URL"]
+    redis = RedisConnectionManager(redis_url=url)
+    observer = RedisConnectionManager(redis_url=url)
+    client = Redis.from_url(url, decode_responses=True)
+    observer_client = Redis.from_url(url, decode_responses=True)
+    observer._client = observer_client
+    redis._client = client if connected else None
+    stm = RedisSTMAdapter(redis_manager=redis)
+    independent_stm = RedisSTMAdapter(redis_manager=observer)
+    projection = ProjectionManager({"stm": HotStateWorker(stm)})
+    formation = MemoryFormationService(
+        vault_factory=lambda _tenant: PostgresNeuroVault(
+            session_factory=lambda: async_transaction_scope(tenant_id=str(tenant)),
+        ),
+        derived_projector=PostgresDerivedMemoryProjector(projection),
+    )
+
+    try:
+        assert await client.ping() is True
+        assert await observer_client.ping() is True
+        result = await formation.process_interaction(
+            text=f"My name is {name}.",
+            tenant_id=str(tenant), user_id=str(user),
+            source_type="chat_user", source_ref=conversation_id,
+            session_id=session_id, conversation_id=conversation_id,
+            actor_id=str(user), request_id=str(uuid.uuid4()),
+            correlation_id=str(uuid.uuid4()),
+            policy_context={
+                "memory_write_authorized": True,
+                "allowed_capabilities": ["memory.write"],
+                "authorized_tenant_id": str(tenant),
+                "authorized_user_id": str(user),
+                "authorized_session_id": session_id,
+            },
+        )
+        assert result["persisted"] > 0, result
+        assert result["persistence_failures"] == 0, result
+        assert result["projection_failures"] == (0 if connected else result["persisted"]), result
+        if not connected:
+            assert result["status"] == "degraded"
+        assert all(receipt["projection_results"] == {"stm": connected}
+                   for receipt in result["receipts"])
+        event_ids = {uuid.UUID(receipt["event_id"]) for receipt in result["receipts"]}
+        async with async_transaction_scope(tenant_id=str(tenant)) as session:
+            rows = (await session.execute(select(ProjectionStatus).where(
+                ProjectionStatus.event_id.in_(event_ids),
+                ProjectionStatus.target_store == "stm",
+            ))).scalars().all()
+            assert {row.event_id for row in rows} == event_ids
+            assert all(row.status == ("completed" if connected else "failed") for row in rows)
+            assert all(row.last_error == (None if connected else "projection_returned_false")
+                       for row in rows)
+
+        # Independently connected observer, not the writer's local cache.
+        observed = await independent_stm.get_slot(scope=scope, slot=STMSlot.RECENT_CONTEXT)
+        if connected:
+            assert observed is not None
+            assert uuid.UUID(observed["latest"]["event_id"]) in event_ids
+        else:
+            assert observed is None
+            assert await stm.get_slot(scope=scope, slot=STMSlot.RECENT_CONTEXT) is None
+
+        # Durable SQL recall survives a failed shared STM projection.
+        retriever = PostgresProfileRecallRetriever()
+        query = SimpleNamespace(
+            text="What's my name?", tenant_id=str(tenant), user_id=str(user),
+            top_k=5, session_id=str(uuid.uuid4()), conversation_id=str(uuid.uuid4()),
+        )
+        assert any(item.content == f"preferred_name: {name}"
+                   for item in await retriever.recall(query))
+        query.user_id = str(uuid.uuid4())
+        assert await retriever.recall(query) == []
+        query.user_id = str(user)
+        query.tenant_id = str(uuid.uuid4())
+        assert await retriever.recall(query) == []
+    finally:
+        try:
+            await independent_stm.delete_slot(scope=scope, slot=STMSlot.RECENT_CONTEXT)
+        finally:
+            await client.aclose()
+            await observer_client.aclose()
+            redis._client = observer._client = None
+            async with async_transaction_scope(tenant_id=str(tenant)) as session:
+                event_ids = select(MemoryEvent.event_id).where(
+                    MemoryEvent.tenant_id == tenant, MemoryEvent.user_id == user,
+                )
+                for model in (ProfileFact, MemoryEpisode, ProjectionStatus, MemoryAssertion):
+                    await session.execute(delete(model).where(model.event_id.in_(event_ids)))
+                await session.execute(delete(MemoryEvent).where(
+                    MemoryEvent.tenant_id == tenant, MemoryEvent.user_id == user,
+                ))
