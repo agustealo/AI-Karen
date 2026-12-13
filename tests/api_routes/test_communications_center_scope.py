@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException
 
 from ai_karen_engine.api_routes.content import communications as route
+from ai_karen_engine.core.memory.runtime_gateway import MemoryRuntimeResolution
 
 
 NOW = datetime.now(timezone.utc)
@@ -60,13 +61,14 @@ class ScopedMemoryService:
         raise AssertionError("The global memory system metrics must not be read")
 
 
-class FakeRegistry:
-    def __init__(self, service):
-        self.service = service
-
-    async def get_service(self, name):
-        assert name == "memory_service"
-        return self.service
+def install_memory_resolution(monkeypatch, service):
+    async def resolve():
+        return MemoryRuntimeResolution(
+            available=service is not None,
+            service=service,
+            reason="ok" if service is not None else "memory_runtime_unavailable",
+        )
+    monkeypatch.setattr(route, "resolve_memory_runtime", resolve)
 
 
 @pytest.mark.asyncio
@@ -87,7 +89,7 @@ async def test_communications_never_exposes_another_tenant_or_user(monkeypatch):
     memory = ScopedMemoryService()
     monkeypatch.setattr(route, "get_audit_logger", lambda: audit)
     monkeypatch.setattr(route, "get_training_audit_logger", lambda: security)
-    monkeypatch.setattr(route, "get_service_registry", lambda: FakeRegistry(memory))
+    install_memory_resolution(monkeypatch, memory)
 
     result = await route.get_communications_center_observability(
         current_user={"tenant_id": "tenant-a", "user_id": "user-a"}
@@ -135,7 +137,7 @@ async def test_communications_never_projects_own_principal_freeform_error_text(m
     ])
     monkeypatch.setattr(route, "get_audit_logger", lambda: audit)
     monkeypatch.setattr(route, "get_training_audit_logger", lambda: training)
-    monkeypatch.setattr(route, "get_service_registry", lambda: FakeRegistry(None))
+    install_memory_resolution(monkeypatch, None)
 
     result = await route.get_communications_center_observability(
         current_user={"tenant_id": "tenant-a", "user_id": "user-a"}
@@ -159,7 +161,7 @@ async def test_communications_does_not_reflect_untrusted_event_type_or_subtype(m
     ])
     monkeypatch.setattr(route, "get_audit_logger", lambda: audit)
     monkeypatch.setattr(route, "get_training_audit_logger", lambda: FakeTrainingLogger([]))
-    monkeypatch.setattr(route, "get_service_registry", lambda: FakeRegistry(None))
+    install_memory_resolution(monkeypatch, None)
 
     result = await route.get_communications_center_observability(
         current_user={"tenant_id": "tenant-a", "user_id": "user-a"}
@@ -188,13 +190,12 @@ async def test_communications_requires_complete_authenticated_principal(principa
 
 @pytest.mark.asyncio
 async def test_communications_does_not_echo_backend_exception_details(monkeypatch):
-    class BrokenRegistry:
-        async def get_service(self, name):
-            raise RuntimeError("secret-token-from-internal-service")
+    async def broken_resolution():
+        raise RuntimeError("secret-token-from-internal-service")
 
     monkeypatch.setattr(route, "get_audit_logger", lambda: FakeAuditLogger([]))
     monkeypatch.setattr(route, "get_training_audit_logger", lambda: FakeTrainingLogger([]))
-    monkeypatch.setattr(route, "get_service_registry", lambda: BrokenRegistry())
+    monkeypatch.setattr(route, "resolve_memory_runtime", broken_resolution)
 
     result = await route.get_communications_center_observability(
         current_user={"tenant_id": "tenant-a", "user_id": "user-a"}
@@ -211,7 +212,7 @@ async def test_communications_unknown_global_memory_queue_is_not_reported_as_hea
     memory = ScopedMemoryService()
     monkeypatch.setattr(route, "get_audit_logger", lambda: FakeAuditLogger([]))
     monkeypatch.setattr(route, "get_training_audit_logger", lambda: FakeTrainingLogger([]))
-    monkeypatch.setattr(route, "get_service_registry", lambda: FakeRegistry(memory))
+    install_memory_resolution(monkeypatch, memory)
 
     result = await route.get_communications_center_observability(
         current_user={"tenant_id": "tenant-a", "user_id": "user-a"}
@@ -219,3 +220,18 @@ async def test_communications_unknown_global_memory_queue_is_not_reported_as_hea
     assert result["alerts"] == []
     assert result["memory"]["available"] is False
     assert result["memory"]["feedback_metrics"]["total_retrievals"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service", [None, object()])
+async def test_communications_reports_unavailable_scoped_feedback(monkeypatch, service):
+    monkeypatch.setattr(route, "get_audit_logger", lambda: FakeAuditLogger([]))
+    monkeypatch.setattr(route, "get_training_audit_logger", lambda: FakeTrainingLogger([]))
+    install_memory_resolution(monkeypatch, service)
+
+    result = await route.get_communications_center_observability(
+        current_user={"tenant_id": "tenant-a", "user_id": "user-a"}
+    )
+    assert result["memory"]["available"] is False
+    assert result["memory"]["feedback_metrics"] == {}
+    assert [alert["id"] for alert in result["alerts"]] == ["memory-feedback-unavailable"]
