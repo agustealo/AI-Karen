@@ -39,6 +39,52 @@ def workflow_shell():
 
 
 class OllamaRevisionWorkflowTests(unittest.TestCase):
+    def test_live_acceptance_scopes_are_mandatory_and_independent(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("fail-fast: false", workflow)
+        self.assertIn("scope: [settings-runtime, semantic-durable]", workflow)
+        self.assertIn("OLLAMA_PROOF_SCOPE: ${{ matrix.scope }}", workflow)
+        self.assertIn("needs: [ollama-proof]", workflow)
+        self.assertIn("if: always()", workflow.split("  ollama-settings-live-e2e:", 1)[1])
+        self.assertNotIn("continue-on-error:", workflow)
+        self.assertIn("OLLAMA_PROOF_RESULT: ${{ needs.ollama-proof.result }}", workflow)
+        step = workflow.split("      - name: Require both live proof scopes\n", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split(
+            "\n  native-scheduling-comparison:", 1,
+        )[0])
+        for status in ("success", "failure", "cancelled", "skipped", "", "unknown"):
+            with self.subTest(status=status):
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env=dict(os.environ, OLLAMA_PROOF_RESULT=status),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0 if status == "success" else 1)
+
+    def test_scope_projection_retains_full_proof_and_isolates_settings(self):
+        shell = workflow_shell()
+        script = shell.split("export KAREN_SMOKE_LIVE_MODEL_NAME=", 1)[0] + """
+printf '%s\\n' "$KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF" "$KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF" "$KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF" "$KAREN_SMOKE_FORMALIZATION_COMPARISON" "$KAREN_SMOKE_COMPACT_COMPARISON" "$KAREN_SMOKE_REVIEWED_CANDIDATE_ELICITATION"
+"""
+        for scope, expected in (
+            ("settings-runtime", ["false", "true", "false", "false", "false", "false"]),
+            ("semantic-durable", ["true", "true", "true", "true", "false", "true"]),
+            ("", None),
+            ("unknown", None),
+        ):
+            with self.subTest(scope=scope):
+                env = dict(os.environ, OLLAMA_PROOF_SCOPE=scope,
+                           KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF="true",
+                           KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF="true",
+                           KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF="true",
+                           KAREN_SMOKE_FORMALIZATION_COMPARISON="true",
+                           KAREN_SMOKE_COMPACT_COMPARISON="false",
+                           KAREN_SMOKE_REVIEWED_CANDIDATE_ELICITATION="true")
+                result = subprocess.run(["bash", "-c", script], env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0 if expected is not None else 1)
+                self.assertEqual(result.stdout.splitlines(), expected or [])
+
     def test_reasoning_authority_changes_trigger_live_acceptance(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         pull_request, push = workflow.split("\n  pull_request:\n", 1)[1].split(
@@ -152,6 +198,7 @@ exit "$SMOKE_STATUS"
                 target.chmod(0o755)
             env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
                        OLLAMA_CI_MODEL=MODEL, GITHUB_SHA="d" * 40,
+                       OLLAMA_PROOF_SCOPE="semantic-durable",
                        BEFORE_IDENTITY=before_identity or f"{CONTAINER} {IMAGE}",
                        AFTER_IDENTITY=after_identity or f"{CONTAINER} {IMAGE}",
                        SMOKE_STATUS=str(smoke_status), DIAGNOSTIC_STATUS=str(diagnostic_status))
