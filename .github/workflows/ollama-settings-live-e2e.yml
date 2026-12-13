@@ -48,6 +48,8 @@ on:
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
       - "tests/ci/test_ollama_revision_workflow.py"
+      - "scripts/ci/ollama_proof_applicability.py"
+      - "tests/ci/test_ollama_proof_applicability.py"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
@@ -78,6 +80,8 @@ on:
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
       - "tests/ci/test_ollama_revision_workflow.py"
+      - "scripts/ci/ollama_proof_applicability.py"
+      - "tests/ci/test_ollama_proof_applicability.py"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
@@ -115,6 +119,29 @@ env:
   OLLAMA_CI_IMAGE: ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
 
 jobs:
+  proof-applicability-observation:
+    # Candidate-controlled advisory report. Never a skip/admission authority
+    # or a dependency of the required live proofs/aggregate.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Exercise applicability contract
+        run: python -m unittest discover -s tests/ci -p test_ollama_proof_applicability.py
+      - name: Observe exact checked-out change scope
+        shell: bash
+        env:
+          PROOF_EVENT: ${{ github.event_name }}
+          PROOF_BASE: ${{ github.event.pull_request.base.sha }}
+          PROOF_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python scripts/ci/ollama_proof_applicability.py \
+            --event "$PROOF_EVENT" --base "$PROOF_BASE" --head "$PROOF_HEAD" \
+            --candidate "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
   ollama-proof:
     name: Ollama proof (${{ matrix.scope }})
     runs-on: ubuntu-latest
