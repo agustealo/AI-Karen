@@ -358,7 +358,7 @@ class RedisProbe:
     async def check(self) -> DependencyHealth:
         start = time.time()
         try:
-            from ai_karen_engine.core.memory.redis_connection_manager import (
+            from ai_karen_engine.platform.memory.redis.redis_connection_manager import (
                 get_redis_manager,
             )
 
@@ -433,15 +433,23 @@ class MemorySubsystemProbe:
     async def check(self) -> DependencyHealth:
         start = time.time()
         try:
-            from ai_karen_engine.core.services.service_registry import get_service_registry
+            from ai_karen_engine.core.memory.runtime_gateway import (
+                resolve_memory_runtime,
+            )
 
-            registry = get_service_registry()
-            svc = await registry.get_service("memory_service")
+            resolution = await resolve_memory_runtime()
+            svc = resolution.service if resolution.available else None
+            ready = bool(
+                svc is not None
+                and getattr(svc, "control_service", None) is not None
+                and getattr(svc, "_neuro_recall", None) is not None
+                and getattr(svc, "_formation_service", None) is not None
+            )
             elapsed = (time.time() - start) * 1000
             return DependencyHealth(
                 name=self.name,
-                status=DependencyStatus.HEALTHY if svc else DependencyStatus.UNHEALTHY,
-                reason=None if svc else "Memory service not found in registry",
+                status=DependencyStatus.HEALTHY if ready else DependencyStatus.UNHEALTHY,
+                reason=None if ready else (resolution.reason or "Memory runtime not ready"),
                 response_time_ms=elapsed,
             )
         except Exception as e:
