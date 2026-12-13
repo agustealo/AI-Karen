@@ -1,0 +1,66 @@
+name: OpenSandbox restricted-path source regression
+on:
+  pull_request:
+    paths:
+      - .github/workflows/opensandbox-restricted-path-regression.yml
+      - scripts/ci/opensandbox-advisory-regression/**
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  restricted-path:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      LAB_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retrieve exact reviewed source artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pin=scripts/ci/opensandbox-advisory-regression/source_artifact.json
+          admission=scripts/ci/opensandbox-minimal-egress/runtime_admission.json
+          id="$(jq -er '.artifact_id' "$pin")"
+          digest="$(jq -er '.sha256' "$pin")"
+          run="$(jq -er '.run_id' "$admission")"
+          head="$(jq -er '.build_head' "$admission")"
+          [[ "$id" =~ ^[0-9]+$ && "$run" =~ ^[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ && "$head" =~ ^[a-f0-9]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e --arg head "$head" \
+            '.head_sha == $head and .conclusion == "success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" | jq -e \
+            --arg digest "sha256:$digest" --argjson run "$run" \
+            '.expired == false and .digest == $digest and .workflow_run.id == $run and .name == "opensandbox-debian-backport-source"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kws-reviewed-source.zip"
+          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/kws-reviewed-source.zip" | sha256sum -c -
+      - name: Compile and exercise the real nonprivileged path helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          for command in gcc dpkg-source git setpriv python3; do command -v "$command"; done
+          timeout --kill-after=10s 6m setpriv --no-new-privs --inh-caps=-all --ambient-caps=-all \
+            python3 scripts/ci/opensandbox-advisory-regression/run_path_resolution.py \
+              "$LAB_ARCH" "$RUNNER_TEMP/kws-reviewed-source.zip" "$RUNNER_TEMP/kws-path-regression"
+          grep -qx restricted_path_helper_regression_verified "$RUNNER_TEMP/kws-path-regression/test.log"
+      - name: Preserve source-regression evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensandbox-restricted-path-regression-${{ matrix.arch }}
+          path: ${{ runner.temp }}/kws-path-regression/
+          if-no-files-found: warn
+          retention-days: 14
