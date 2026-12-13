@@ -51,6 +51,19 @@ class ExecutionBudget:
     max_memory_items: int = 20
     max_external_requests: int = 5
 
+    def allows_budget(self, proposed: ExecutionBudget) -> bool:
+        """Every proposed limit must be a nonnegative integer within this grant."""
+        if type(self) is not ExecutionBudget or type(proposed) is not ExecutionBudget:
+            return False
+        for item in fields(ExecutionBudget):
+            issued = getattr(self, item.name)
+            requested = getattr(proposed, item.name)
+            if type(issued) is not int or type(requested) is not int:
+                return False
+            if not 0 <= requested <= issued:
+                return False
+        return True
+
 
 class ExecutionBudgetMeter:
     """Thread-safe-in-event-loop accounting for one authorized execution budget.

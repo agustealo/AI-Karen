@@ -5076,6 +5076,10 @@ class ChatRuntime:
         manufactures its own authorization.
         """
         ctx = request.context
+        default_output_limit = ExecutionBudget().max_output_tokens
+        output_limit = (decision.policy_constraints or {}).get(
+            "max_output_tokens", default_output_limit,
+        )
         budget = ExecutionBudget(
             max_duration_ms=decision.time_budget_ms,
             max_model_calls=decision.max_model_calls,
@@ -5083,7 +5087,7 @@ class ChatRuntime:
                 "max_tool_calls", chat_tool_call_limit(decision.tool_requirements),
             ),
             max_reasoning_steps=decision.max_steps,
-            max_output_tokens=request.max_tokens or 4096,
+            max_output_tokens=min(request.max_tokens or default_output_limit, output_limit),
         )
         degradation = DegradationState(
             degraded=decision.execution_mode.value == "degraded",

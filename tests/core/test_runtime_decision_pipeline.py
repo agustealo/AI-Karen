@@ -627,3 +627,53 @@ def test_cortex_duration_hint_does_not_coerce_malformed_values(monkeypatch) -> N
     assert executive._requested_duration_ms({}, {"time_budget_ms": 2500}) == 2500
     for invalid in (True, -1, float("inf"), 90000.5, "90000", None):
         assert executive._requested_duration_ms({"time_budget_ms": invalid}, {}) == 0
+
+
+def test_chat_plan_uses_issuer_output_ceiling_and_preserves_zero_steps() -> None:
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+    async def run() -> None:
+        for requested_tokens in (128, 4096, 100000):
+            request = _request()
+            request.context.request_id = f"output-ceiling-{requested_tokens}"
+            request.max_tokens = requested_tokens
+            issuer = RuntimePolicyEnforcer()
+            pipeline = RuntimeDecisionPipeline(
+                cortex=FakeCortex(ExecutionDecision(
+                    topology=ExecutionTopology.DIRECT,
+                    max_model_calls=1,
+                    max_steps=0,
+                    policy_constraints={"max_output_tokens": 1000000},
+                )),
+                policy=issuer,
+                evidence_resolver=NoEvidenceResolver(),
+            )
+            decision = await pipeline.decide(request)
+            assert decision.max_steps == 0
+            assert decision.policy_constraints["max_output_tokens"] == 4096
+            plan = object.__new__(ChatRuntime)._build_authorized_plan(request, decision)
+            assert plan.budget.max_reasoning_steps == 0
+            assert plan.budget.max_output_tokens == min(requested_tokens, 4096)
+            meter = ExecutionBudgetMeter(plan.budget)
+            request.context.bind_runtime_model_authority(plan, meter)
+            assert request.context.original_runtime_model_plan(meter) is plan
+
+    asyncio.run(run())
+
+
+def test_policy_does_not_coerce_invalid_reasoning_step_proposals() -> None:
+    from ai_karen_engine.core.runtime.policy import PolicyEvaluationRequest
+
+    async def run() -> None:
+        issuer = RuntimePolicyEnforcer()
+        for steps in (0, 2, True, -1, 3.5, "3", None):
+            decision = await issuer.evaluate(PolicyEvaluationRequest(
+                user_id="user-1", tenant_id="tenant-1", max_model_calls=1,
+                execution_topology={"max_steps": steps},
+            ))
+            assert decision.allowed
+            expected = steps if type(steps) is int and steps >= 0 else 0
+            assert decision.authorized_budget().max_reasoning_steps == expected
+
+    asyncio.run(run())

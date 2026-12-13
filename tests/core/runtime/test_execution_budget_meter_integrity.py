@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import fields, replace
 from types import SimpleNamespace
 
 import pytest
@@ -268,3 +269,25 @@ async def test_evidence_time_does_not_restore_exhausted_execution_authority(monk
     clock["seconds"] = 101.0
     assert await meter.remaining_admitted_duration_ms() == 0.0
     assert not await meter.check_duration()
+
+
+@pytest.mark.parametrize("field_name", [item.name for item in fields(ExecutionBudget)])
+def test_all_budget_dimensions_are_bounded_and_strictly_typed(field_name):
+    issued = ExecutionBudget()
+    ceiling = getattr(issued, field_name)
+    assert issued.allows_budget(replace(issued))
+    assert issued.allows_budget(replace(issued, **{field_name: 0}))
+    assert issued.allows_budget(replace(issued, **{field_name: ceiling - 1}))
+    for invalid in (ceiling + 1, -1, True, False, 1.0, "1", None):
+        assert not issued.allows_budget(replace(issued, **{field_name: invalid}))
+    for invalid in (-1, True, 1.0, "1", None):
+        assert not replace(issued, **{field_name: invalid}).allows_budget(issued)
+
+
+def test_budget_comparison_does_not_accept_an_alternative_budget_type():
+    class DerivedBudget(ExecutionBudget):
+        pass
+
+    assert not ExecutionBudget().allows_budget(DerivedBudget())
+    assert not DerivedBudget().allows_budget(ExecutionBudget())
+    assert not ExecutionBudget().allows_budget(SimpleNamespace())
