@@ -1584,7 +1584,7 @@ run_mandatory_pair_with_optional_diagnostic
 
         clean_env = {k: v for k, v in os.environ.items()
                      if k not in {"GITHUB_ACTIONS", "CI", "RUNNER_ENVIRONMENT",
-                                  "KAREN_CI_OLLAMA_SCHEDULING_PROOF",
+                                  "KAREN_CI_OLLAMA_SCHEDULING_PROOF", "KAREN_CI_OLLAMA_LATENCY_PROOF",
                                   "KAREN_LOCAL_OLLAMA_DIAGNOSTIC"}}
 
         # Fails closed without explicit local opt-in.
@@ -1653,6 +1653,8 @@ if args and args[0].endswith("ollama_live_cancellation_probe.py"):
     manifest = args[args.index("--expected-manifest") + 1]
     mode = args[args.index("--structured-cost-mode") + 1]
     case = args[args.index("--semantic-case") + 1]
+    from scripts.ci.premise_calibration_inventory import semantic_calibration_inventory_sha256, native_compact_calibration_case
+    label = native_compact_calibration_case(case)[3]
     report = {{
         "scope": "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance",
         "execution_environment": "local_laboratory_not_ci_acceptance",
@@ -1668,7 +1670,8 @@ if args and args[0].endswith("ollama_live_cancellation_probe.py"):
         "structured_fixture_version": "closed_quantity_v2",
         "structured_cost_mode": mode,
         "semantic_case_id": case,
-        "semantic_expected_label": "supported",
+        "semantic_expected_label": label,
+        "semantic_inventory_sha256": semantic_calibration_inventory_sha256(),
         "representative_resident": {{"status": "not_run"}},
         "structured_resident": {{
             "status": "observed",
@@ -1678,7 +1681,7 @@ if args and args[0].endswith("ollama_live_cancellation_probe.py"):
             "eval_duration_ms": 700.0,
             "prompt_tokens": 340,
             "generated_tokens": 24,
-            "observed_label": "supported",
+            "observed_label": label,
             "synthetic_expected_label_matched": True,
         }},
     }}
@@ -1741,21 +1744,46 @@ os.execv({sys.executable!r}, [{sys.executable!r}, *args])
             self.assertEqual(experiment["loopback_port"], 18435)
             summary = json.loads((out_dir / "semantic-compact" / "summary.json").read_text())
             self.assertEqual(len(summary["trials"]), 4)
+            # Reusing a report directory must not dispatch any new daemon/probe.
+            before = (root / "calls.jsonl").read_bytes()
+            repeated = subprocess.run(["bash", str(script), "semantic-compact"], cwd=ROOT,
+                                      env=env, text=True, capture_output=True, timeout=5)
+            self.assertNotEqual(repeated.returncode, 0)
+            self.assertIn("output directory must be new", repeated.stderr)
+            self.assertEqual((root / "calls.jsonl").read_bytes(), before)
 
             # Also verify native isolated ollama serve backend on a custom loopback port.
             fake_ollama = f"""#!{sys.executable}
 import os, sys, time
+from pathlib import Path
 if sys.argv[1:] == ["--version"]:
     print("ollama version is 0.12.3-fixture")
     sys.exit(0)
 if sys.argv[1:2] == ["serve"]:
     assert os.environ.get("OLLAMA_HOST") == "127.0.0.1:18436"
     assert os.environ.get("OLLAMA_MODELS")
+    (Path(os.environ["FIXTURE_ROOT"]) / "native-pid").write_text(str(os.getpid()))
     time.sleep(60)
 """
             ollama_bin = bindir / "ollama"
             ollama_bin.write_text(fake_ollama)
             ollama_bin.chmod(0o700)
+            fake_lsof = f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+p = Path(os.environ["FIXTURE_ROOT"]) / "native-pid"
+if not p.exists():
+    sys.exit(1)
+pid = int(p.read_text())
+try:
+    os.kill(pid, 0)
+except OSError:
+    sys.exit(1)
+print("p" + str(pid))
+print("n127.0.0.1:18436")
+"""
+            (bindir / "lsof").write_text(fake_lsof)
+            (bindir / "lsof").chmod(0o700)
             native_out = root / "out-native"
             native_env = {
                 **clean_env,

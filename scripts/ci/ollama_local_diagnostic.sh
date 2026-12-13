@@ -11,6 +11,7 @@
 # Never runs in GitHub Actions and never replaces hosted CI integration proof
 # or governed runtime acceptance.
 set -euo pipefail
+umask 077
 
 if [[ "${GITHUB_ACTIONS:-}" == true || "${CI:-}" == true || "${KAREN_CI_OLLAMA_SCHEDULING_PROOF:-}" == enabled ]]; then
   echo "local laboratory diagnostic prohibited in CI environment" >&2
@@ -104,6 +105,13 @@ run_tag="${KAREN_LOCAL_DIAG_RUN_TAG:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 out_root="${KAREN_LOCAL_DIAG_OUT:-build/ollama-local-diagnostic/$run_tag}"
 disposable_volume="${KAREN_LOCAL_OLLAMA_DISPOSABLE_VOLUME:-false}"
 
+# Never mix evidence from prior runs, including partial or interrupted runs.
+mkdir -p "$(dirname "$out_root")"
+if ! mkdir "$out_root"; then
+  echo "diagnostic output directory must be new: $out_root" >&2
+  exit 1
+fi
+
 export PYTHONPATH="src:."
 trial_id=""
 trial_pid=""
@@ -169,6 +177,10 @@ else
     echo "native backend requires ollama binary in PATH or KAREN_LOCAL_OLLAMA_BIN" >&2
     exit 1
   fi
+  if ! command -v lsof >/dev/null 2>&1; then
+    echo "native diagnostic requires lsof for loopback listener ownership" >&2
+    exit 1
+  fi
   daemon_version="$("$ollama_bin" --version 2>&1 | head -n 1 | tr -d '\r')"
   if [[ "$disposable_volume" == true ]]; then
     models_dir="$(mktemp -d "${TMPDIR:-/tmp}/karen-local-ollama-models.XXXXXX")"
@@ -177,10 +189,32 @@ else
   else
     models_dir="${KAREN_LOCAL_OLLAMA_MODELS_DIR:-$HOME/.cache/karen-local-ollama-diag-models}"
     mkdir -p "$models_dir"
-    volume_scope="reusable_local_models_dir_fresh_daemon_per_trial"
+    if [[ -n "${KAREN_LOCAL_OLLAMA_MODELS_DIR:-}" ]]; then
+      volume_scope="explicit_existing_model_store_fresh_daemon_per_trial"
+    else
+      volume_scope="reusable_local_models_dir_fresh_daemon_per_trial"
+    fi
   fi
   daemon_backend_label="native_local_ollama_serve"
 fi
+
+# The port availability preflight is not a lease. Check the actual listener
+# before contacting it; a failed child startup must never authorize unload/pull
+# against a different daemon. This is boundary evidence, not an atomic socket lease.
+native_listener_owned() {
+  [[ "$backend" == native ]] || return 0
+  [[ "$trial_pid" =~ ^[0-9]+$ ]] && kill -0 "$trial_pid" 2>/dev/null || return 1
+  local listeners
+  listeners="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fp -Fn 2>/dev/null)" || return 1
+  [[ "$listeners" == "$(printf 'p%s\nn127.0.0.1:%s' "$trial_pid" "$port")" ]]
+}
+
+require_native_listener() {
+  if ! native_listener_owned; then
+    echo "native diagnostic loopback listener ownership unverified" >&2
+    return 1
+  fi
+}
 
 snapshot_host() {
   "$python_bin" - "$1" "$backend" "$trial_id" "$port" <<'PY'
@@ -490,7 +524,11 @@ PY
 
     ready=false
     for attempt in $(seq 1 30); do
-      if curl --fail --silent --max-time 3 --max-filesize 4194304 \
+      if [[ "$backend" == native ]] && ! kill -0 "$trial_pid" 2>/dev/null; then
+        echo "native diagnostic daemon exited before readiness" >&2
+        exit 1
+      fi
+      if native_listener_owned && curl --noproxy "*" --fail --silent --max-time 3 --max-filesize 4194304 \
         "http://127.0.0.1:$port/api/tags" >/dev/null; then
         ready=true
         break
@@ -498,15 +536,22 @@ PY
       sleep 1
     done
     [[ "$ready" == true ]]
+    require_native_listener
 
     if ! model_installed; then
-      echo "Pulling model $OLLAMA_CI_MODEL into isolated store..."
+      if [[ "$backend" == native && "$volume_scope" == explicit_existing_model_store_fresh_daemon_per_trial ]]; then
+        echo "model missing from explicit existing model store; refusing to pull into it" >&2
+        exit 1
+      fi
+      require_native_listener
+      echo "Pulling model $OLLAMA_CI_MODEL into laboratory store..."
       if [[ "$backend" == docker ]]; then
         docker exec "$trial_id" ollama pull "$OLLAMA_CI_MODEL"
       else
         OLLAMA_HOST="127.0.0.1:$port" "$ollama_bin" pull "$OLLAMA_CI_MODEL"
       fi
     fi
+    require_native_listener
     if [[ -z "$expected_manifest" ]]; then
       expected_manifest="$(capture_manifest)"
       [[ "$expected_manifest" =~ ^[0-9a-f]{64}$ ]]
@@ -535,12 +580,15 @@ else:
 Path(path).write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")
 PY
 
+    require_native_listener
     snapshot_host "$arm/host-before.json"
+    require_native_listener
     KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled \
       "$python_bin" scripts/ci/ollama_live_cancellation_probe.py \
         --diagnose-latency --base-url "http://127.0.0.1:$port/v1" \
         --model "$OLLAMA_CI_MODEL" --timeout-seconds 30 \
         --expected-manifest "$expected_manifest" --report "$arm/latency.json" "${cost_args[@]}" >/dev/null
+    require_native_listener
     snapshot_host "$arm/host-after.json"
 
     "$python_bin" - "$arm/latency.json" "$expected_manifest" "${cost_args[@]}" <<'PY'
@@ -566,10 +614,14 @@ if len(sys.argv) > 3:
     assert report["structured_cost_mode"] == sys.argv[4]
     assert report["representative_resident"]["status"] == "not_run"
     if experiment["experiment_mode"].startswith("semantic-"):
+        assert sys.argv[5] == "--semantic-case"
+        assert report["semantic_case_id"] == sys.argv[6]
+        assert report["semantic_inventory_sha256"] == experiment["semantic_inventory_sha256"]
         assert report["governed_execution_proven"] is False
         assert report["production_qualification"] is False
 PY
 
+    require_native_listener
     [[ "$(capture_manifest)" == "$expected_manifest" ]]
     if [[ "$backend" == docker ]]; then
       docker rm -f "$trial_id" >/dev/null

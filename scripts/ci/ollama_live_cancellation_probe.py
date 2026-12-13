@@ -1047,9 +1047,9 @@ def _authorize_latency_diagnostic(
     ci_scheduling_env = os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") == "enabled"
     local_lab = os.environ.get("KAREN_LOCAL_OLLAMA_DIAGNOSTIC") == "enabled"
 
-    if local_lab and github_actions:
+    if local_lab and (github_actions or os.environ.get("CI") == "true"):
         raise LiveInferenceProofError("local_laboratory_diagnostic_prohibited_in_ci")
-    if local_lab and ci_scheduling_env:
+    if local_lab and (ci_scheduling_env or ci_latency):
         raise LiveInferenceProofError("ambiguous_diagnostic_execution_environment")
     if (
         not (ci_latency or local_lab)
