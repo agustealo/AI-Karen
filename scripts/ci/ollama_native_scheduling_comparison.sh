@@ -513,7 +513,8 @@ PY
   docker rm -f "$trial_id" >/dev/null
   trial_id=""
   if [[ "$mode" == semantic-transfer-compact || "$mode" == semantic-transfer-typed ]]; then
-    python -m scripts.ci.native_transfer_progress "$out" "$arm"  fi
+    python -m scripts.ci.native_transfer_progress "$out" "$arm"
+  fi
 done
 if [[ "$mode" == semantic-transfer-compact || "$mode" == semantic-transfer-typed ]]; then
   python - "$out/transfer-coverage.json" <<'PY'
