@@ -28,7 +28,9 @@ static void ordinary(int fd, const char *message)
 {
     char value = 0;
     require(fd >= 0, message);
-    require(fcntl(fd, F_GETFD) & FD_CLOEXEC, "close-on-exec missing");
+    int descriptor_flags = fcntl(fd, F_GETFD);
+    require(descriptor_flags >= 0, "descriptor flags query failed");
+    require((descriptor_flags & FD_CLOEXEC) != 0, "close-on-exec missing");
     require(read(fd, &value, 1) == 1 && value == 'x', "wrong fixture content");
     require(close(fd) == 0, "close failed");
 }
