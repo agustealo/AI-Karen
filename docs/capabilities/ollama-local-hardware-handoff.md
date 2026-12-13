@@ -14,7 +14,7 @@ Job 144587296952 completed authenticated ordinary inference (17.960s HTTP, 17.21
 
 ## KPERF-CI-03A — current operator hardware handoff (2026-12-13)
 
-**Actual reference-model hardware run: NOT_RUN.** The earlier baseline below is historical. The current laboratory adapter is available on the independently reviewed candidate PR #1543, not on main. Use exact head `6bd2a5060d1e9ac13bccc8c7dd4ee18a155bc69a` for this comparison; do not substitute the acceptance staging branch (it does not contain the adapter). The most recent governed hosted failure is run 49104172327/job 151048859377: `direct_support`, 30.01732 s, one charged call, meter not exhausted, response headers not received. The local 1.5B measurements cannot settle this reference-model failure.
+**Actual reference-model hardware run: NOT_RUN.** The earlier baseline below is historical. The current laboratory adapter is available on the existing unmerged candidate PR #1543, not on main. Use exact head `6bd2a5060d1e9ac13bccc8c7dd4ee18a155bc69a` for this comparison; do not substitute the acceptance staging branch (it does not contain the adapter). The most recent governed hosted failure is run 49104172327/job 151048859377: `direct_support`, 30.01732 s, one charged call, meter not exhausted, response headers not received. The local 1.5B measurements cannot settle this reference-model failure.
 
 ### 1. Prepare an isolated exact worktree
 
@@ -54,10 +54,13 @@ PYTHON_BIN="$(command -v python3)"
 [[ "$PYTHON_BIN" == /* && -x "$PYTHON_BIN" ]]
 "$PYTHON_BIN" -c 'import httpx, jsonschema'
 command -v docker >/dev/null
-docker context show
-docker context inspect --format '{{.Endpoints.docker.Host}}' "$(docker context show)"
-# Stop here if the endpoint is not local; never use a remote Docker host.
-docker info >/dev/null
+docker_local() { env -i HOME="$HOME" PATH="$PATH" docker "$@"; }
+DOCKER_CONTEXT_NAME="$(docker_local context show)"
+DOCKER_ENDPOINT="$(docker_local context inspect --format '{{.Endpoints.docker.Host}}' "$DOCKER_CONTEXT_NAME")"
+[[ "$DOCKER_ENDPOINT" == unix:///* ]]
+[[ -S "${DOCKER_ENDPOINT#unix://}" ]]
+# Local socket presence is a preflight, not proof that a daemon cannot proxy remotely.
+docker_local info >/dev/null
 umask 077
 EVIDENCE="$(mktemp -d "${TMPDIR:-/tmp}/karen-reference-proof.XXXXXXXX")"
 run_reference() {
