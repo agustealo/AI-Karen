@@ -2244,18 +2244,25 @@ class ChatRuntime:
                             },
                         )
             recovered_error_type = type(exc).__name__
+            recovered_error_code, recovered_error_message = (
+                ChatRuntime._classify_stream_generation_failure(exc)
+            )
             logger.error(
-                "ChatRuntime stream execution failed; attempting canonical fallback",
+                "ChatRuntime stream execution failed (error_type=%s, error_code=%s, correlation_id=%s); attempting canonical fallback",
+                recovered_error_type,
+                recovered_error_code,
+                ctx.correlation_id,
                 extra={
                     "correlation_id": ctx.correlation_id,
                     "error_type": recovered_error_type,
+                    "error_code": recovered_error_code,
                 },
             )
             self._emitter.emit(
                 RuntimeEventType.REQUEST_FAILED,
                 error_type=recovered_error_type,
                 status="error",
-                metadata={"error_code": "CHAT_STREAM_EXECUTION_FAILED"},
+                metadata={"error_code": recovered_error_code},
             )
 
             fallback: Optional[ChatExecutionResult] = None
@@ -2382,13 +2389,13 @@ class ChatRuntime:
                     yield self._enrich_chunk(
                         ChatStreamChunk(
                             type="error",
-                            content="Unable to complete the response.",
+                            content=recovered_error_message,
                             correlation_id=ctx.correlation_id,
                             metadata={
                                 "error_code": "CHAT_GENERATION_FAILED",
                                 **(
-                                    {"error_code": "CHAT_MEMORY_SOURCE_REVOKED"}
-                                    if str(exc) == "memory_source_revoked_or_unverifiable"
+                                    {"error_code": recovered_error_code}
+                                    if recovered_error_code != "CHAT_GENERATION_FAILED"
                                     else {}
                                 ),
                                 "error_type": (
@@ -5031,6 +5038,34 @@ class ChatRuntime:
             )
 
         return _authorize
+
+    @staticmethod
+    def _classify_stream_generation_failure(exc: BaseException) -> tuple[str, str]:
+        """Map typed runtime/provider failures to canonical safe diagnostic codes."""
+        from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
+
+        detail = str(exc).lower()
+        if str(exc) == "memory_source_revoked_or_unverifiable":
+            return ("CHAT_MEMORY_SOURCE_REVOKED", "Unable to complete the response.")
+        if isinstance(exc, ExecutionDeadlineExceeded) or "execution_budget_exhausted_duration" in detail:
+            return (
+                "CHAT_EXECUTION_DEADLINE_EXCEEDED",
+                "Karen reached the authorized execution time limit before completing the response.",
+            )
+        if isinstance(exc, TimeoutError) or "deadline_exceeded" in detail or "timeout" in detail:
+            return (
+                "CHAT_PROVIDER_TIMEOUT",
+                "The selected model provider timed out before completing the response.",
+            )
+        if any(
+            token in detail
+            for token in ("context_length", "context_limit", "max_context", "too many tokens")
+        ):
+            return (
+                "CHAT_CONTEXT_LIMIT_EXCEEDED",
+                "The request exceeded the selected model context limit.",
+            )
+        return ("CHAT_GENERATION_FAILED", "Unable to complete the response.")
 
     def _build_authorized_plan(
         self, request: ChatExecutionRequest, decision: ExecutionDecision

@@ -61,32 +61,40 @@ class SetupService {
   async getSystemReadiness(): Promise<SystemReadiness> {
     try {
       const [healthResponse, authResponse] = await Promise.all([
-        this.request("/health"),
+        this.request("/api/health"),
         this.request("/api/auth/health"),
       ]);
 
-      if (!healthResponse.ok || !authResponse.ok) {
+      let backendReady = false;
+      if (healthResponse.ok) {
+        try {
+          const health: unknown = await healthResponse.json();
+          backendReady =
+            typeof health === "object" &&
+            health !== null &&
+            !Array.isArray(health) &&
+            (health as Record<string, unknown>).status === "ok" &&
+            (health as Record<string, unknown>).backend_ready === true;
+        } catch {
+          backendReady = false;
+        }
+      }
+
+      const authReady = authResponse.ok;
+
+      if (!backendReady || !authReady) {
         return {
-          api: healthResponse.ok ? "ready" : "error",
-          auth: authResponse.ok ? "ready" : "error",
-          database: "unknown",
+          api: backendReady ? "ready" : "error",
+          auth: authReady ? "ready" : "error",
+          database: backendReady ? "ready" : "unknown",
           message: "One or more required services are unavailable.",
         };
       }
 
-      const health = await healthResponse.json();
-      const databaseStatus =
-        health?.connections?.database?.status ?? health?.connections?.database ?? "unknown";
-
       return {
         api: "ready",
         auth: "ready",
-        database:
-          databaseStatus === "healthy"
-            ? "ready"
-            : databaseStatus === "degraded"
-              ? "degraded"
-              : "unknown",
+        database: "ready",
       };
     } catch (error) {
       return {

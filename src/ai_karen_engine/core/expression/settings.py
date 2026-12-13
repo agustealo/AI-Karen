@@ -6,6 +6,41 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
+MIN_EXECUTION_TIMEOUT_MS = 5000
+MAX_EXECUTION_TIMEOUT_MS = 300000
+DEFAULT_EXECUTION_TIMEOUT_MS = 120000
+
+
+def validate_execution_timeout_ms(
+    value: Any, *, fallback: int = DEFAULT_EXECUTION_TIMEOUT_MS
+) -> int:
+    """Validate an execution timeout budget in milliseconds within safe bounds."""
+    if isinstance(value, bool):
+        logger.warning(
+            "Invalid boolean expression.policies.default_timeout_ms; using %dms",
+            fallback,
+        )
+        return fallback
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        logger.warning(
+            "Unparseable expression.policies.default_timeout_ms=%r; using %dms",
+            value,
+            fallback,
+        )
+        return fallback
+    if not MIN_EXECUTION_TIMEOUT_MS <= parsed <= MAX_EXECUTION_TIMEOUT_MS:
+        logger.warning(
+            "Out-of-bounds expression.policies.default_timeout_ms=%d (allowed %d..%d); using %dms",
+            parsed,
+            MIN_EXECUTION_TIMEOUT_MS,
+            MAX_EXECUTION_TIMEOUT_MS,
+            fallback,
+        )
+        return fallback
+    return parsed
+
 
 @dataclass(slots=True)
 class EngineConfig:
@@ -22,7 +57,7 @@ class ExpressionPolicyConfig:
     allow_third_party_engines: bool = True
     allow_external_engines: bool = False
     require_admin_for_external: bool = True
-    default_timeout_ms: int = 30000
+    default_timeout_ms: int = DEFAULT_EXECUTION_TIMEOUT_MS
 
 
 @dataclass(slots=True)
@@ -158,11 +193,12 @@ class ExpressionSettings:
                 "require_admin_for_external",
                 settings.policies.require_admin_for_external,
             )
-            settings.policies.default_timeout_ms = int(
+            settings.policies.default_timeout_ms = validate_execution_timeout_ms(
                 policy_cfg.get(
                     "default_timeout_ms",
                     settings.policies.default_timeout_ms,
-                )
+                ),
+                fallback=settings.policies.default_timeout_ms,
             )
             return settings
         except Exception:
@@ -179,6 +215,14 @@ def get_expression_settings() -> ExpressionSettings:
     if _expression_settings_instance is None:
         _expression_settings_instance = ExpressionSettings.load_from_config()
     return _expression_settings_instance
+
+
+def resolve_default_execution_budget_ms(
+    settings: ExpressionSettings | None = None,
+) -> int:
+    """Return the validated default execution budget from expression policies."""
+    resolved = settings if settings is not None else get_expression_settings()
+    return validate_execution_timeout_ms(resolved.policies.default_timeout_ms)
 
 
 def reload_expression_settings() -> ExpressionSettings:

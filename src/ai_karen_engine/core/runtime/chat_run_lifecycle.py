@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any, Optional
@@ -32,6 +33,16 @@ from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
 )
 
 logger = logging.getLogger(__name__)
+
+_TERMINAL_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
+
+
+def _validated_terminal_error_code(chunk: ChatStreamChunk) -> str:
+    meta = chunk.metadata if isinstance(chunk.metadata, dict) else {}
+    raw = meta.get("error_code")
+    if isinstance(raw, str) and _TERMINAL_ERROR_CODE_RE.fullmatch(raw):
+        return raw
+    return "CHAT_RUNTIME_ERROR"
 
 
 def _heartbeat_seconds() -> int:
@@ -342,8 +353,9 @@ class ChatRunCoordinator:
 
                 if chunk.type == ChatStreamEventType.ERROR:
                     await close_upstream(strict=True)
+                    terminal_error_code = _validated_terminal_error_code(chunk)
                     if not await self._repository.finish(
-                        lease, status="failed", error_code="CHAT_RUNTIME_ERROR"
+                        lease, status="failed", error_code=terminal_error_code
                     ):
                         if await self._repository.cancel_requested(lease):
                             raise ChatRunCancellationRequested("chat_run_cancel_requested")

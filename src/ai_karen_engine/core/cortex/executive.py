@@ -4,6 +4,9 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
+from ai_karen_engine.core.expression.settings import (
+    resolve_default_execution_budget_ms,
+)
 from ai_karen_engine.core.intelligence import get_intelligence_runtime
 from ai_karen_engine.core.cortex.routing_intents import (
     GENERATED_TEXT_ARTIFACT_CAPABILITY,
@@ -218,7 +221,12 @@ class CortexExecutionDecider:
                 forbidden_capabilities=list(dict.fromkeys(forbidden)),
                 max_model_calls=min(1, int(meta.get("max_model_calls", 1))),
                 max_steps=int(meta.get("max_steps", analysis.get("max_steps", 10))),
-                time_budget_ms=int(meta.get("time_budget_ms", analysis.get("time_budget_ms", 30000))),
+                time_budget_ms=int(
+                    meta.get(
+                        "time_budget_ms",
+                        analysis.get("time_budget_ms", resolve_default_execution_budget_ms()),
+                    )
+                ),
                 token_budget=int(meta.get("token_budget", analysis.get("token_budget", 4096))),
                 reason_codes=["explicit_owner_text_creation"],
                 policy_constraints={
@@ -370,7 +378,10 @@ class CortexExecutionDecider:
 
         max_steps = int(meta.get("max_steps", analysis.get("max_steps", 10)))
         time_budget_ms = int(
-            meta.get("time_budget_ms", analysis.get("time_budget_ms", 30000))
+            meta.get(
+                "time_budget_ms",
+                analysis.get("time_budget_ms", resolve_default_execution_budget_ms()),
+            )
         )
         token_budget = int(
             meta.get("token_budget", analysis.get("token_budget", 4096))
@@ -719,7 +730,9 @@ class CortexExecutionDecider:
                 "max_model_calls": topology.get(
                     "max_model_calls", topology.get("max_steps", 10)
                 ),
-                "time_budget_ms": topology.get("time_budget_ms", 30000),
+                "time_budget_ms": topology.get(
+                    "time_budget_ms", resolve_default_execution_budget_ms()
+                ),
                 "token_budget": topology.get("token_budget", 4096),
                 "reasoning_depth": topology.get("reasoning_depth", "standard"),
                 "workflow_required": workflow.get("required", False),
@@ -843,7 +856,7 @@ class CortexExecutionDecider:
             "agent_delegation": False,
             "max_steps": 10,
             "max_model_calls": 10,
-            "time_budget_ms": 30000,
+            "time_budget_ms": resolve_default_execution_budget_ms(),
             "token_budget": 4096,
             "reasoning_depth": "standard",
             "workflow_required": False,
@@ -898,7 +911,7 @@ class CortexExecutionDecider:
             "agent_delegation": False,
             "max_steps": 10,
             "max_model_calls": 10,
-            "time_budget_ms": 30000,
+            "time_budget_ms": resolve_default_execution_budget_ms(),
             "token_budget": 4096,
             "reasoning_depth": "standard",
         }
