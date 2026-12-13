@@ -47,7 +47,7 @@
       "allow_third_party_engines": true,
       "allow_external_engines": false,
       "require_admin_for_external": true,
-      "default_timeout_ms": 30000
+      "default_timeout_ms": 120000
     },
     "local_first_mode": true
   },

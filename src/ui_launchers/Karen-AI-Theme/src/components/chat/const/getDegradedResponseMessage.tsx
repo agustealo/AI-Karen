@@ -257,6 +257,14 @@ const RUN_FAILURE_GUIDANCE: Readonly<Record<string, string>> = {
     'The chat runtime failed during generation. Check runtime logs, the selected model and provider availability, then inspect history before retrying.',
   CHAT_RUNTIME_ERROR:
     'Karen reported a chat runtime failure. Check runtime logs and available models, then inspect history before retrying.',
+  CHAT_EXECUTION_DEADLINE_EXCEEDED:
+    'Karen reached the authorized execution time limit before completing this response. Your message remains saved as a draft; check history and the configured local model budget before retrying.',
+  CHAT_PROVIDER_TIMEOUT:
+    'The selected model provider timed out before completing this response. Check provider readiness and verified history before retrying.',
+  CHAT_PROVIDER_UNAVAILABLE:
+    'The selected model provider could not execute this request. Verify provider availability and selected model before retrying.',
+  CHAT_CONTEXT_LIMIT_EXCEEDED:
+    'This prompt exceeded the selected model context limit. Shorten the message or select a model with a larger context window before retrying.',
   CHAT_GENERATION_FAILED:
     'The selected model or generation runtime could not complete this answer. Check the available provider and backend logs, then verified history before retrying.',
   CHAT_EXECUTION_FAILED:

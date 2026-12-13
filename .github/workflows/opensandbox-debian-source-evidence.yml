@@ -12,8 +12,6 @@ jobs:
   acquire:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
-    env:
-      SOURCE_VERSION: "2.41.5-0+deb13u1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          SOURCE_VERSION="$(python -c 'import json; from pathlib import Path; print(json.loads(Path("scripts/ci/opensandbox-source-evidence/backport_plan.json").read_text())["source_version"])')"
           out="$RUNNER_TEMP/kws-debian-source"
           mkdir -p "$out"
           runtime="$(cat scripts/ci/opensandbox_debian_base.txt)"
@@ -51,5 +50,104 @@ jobs:
         with:
           name: opensandbox-debian-source-evidence
           path: ${{ runner.temp }}/kws-debian-source/
+          if-no-files-found: error
+          retention-days: 14
+
+  replay:
+    needs: acquire
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Test pinned Git replay
+        run: |
+          bash -n scripts/ci/opensandbox-source-evidence/builder_preflight.sh
+          bash -n scripts/ci/opensandbox-source-evidence/build_binary.sh
+          python scripts/ci/opensandbox-source-evidence/test_verify_binaries.py -v
+          python scripts/ci/opensandbox-source-evidence/test_replay_backport.py -v
+      - name: Read reviewed upstream identity
+        id: plan
+        run: |
+          python - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          plan = json.loads(Path("scripts/ci/opensandbox-source-evidence/backport_plan.json").read_text())
+          assert plan["upstream_repository"] == "util-linux/util-linux"
+          assert re.fullmatch(r"[a-f0-9]{40}", plan["upstream_ref"])
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("upstream_ref=" + plan["upstream_ref"], file=output)
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: util-linux/util-linux
+          ref: ${{ steps.plan.outputs.upstream_ref }}
+          fetch-depth: 64
+          path: upstream-util-linux
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: opensandbox-debian-source-evidence
+          path: ${{ runner.temp }}/kws-debian-source
+      - name: Replay exact Git objects and roundtrip Debian quilt source package
+        run: |
+          set -euo pipefail
+          python scripts/ci/opensandbox-source-evidence/replay_backport.py \
+            "$RUNNER_TEMP/kws-debian-source" upstream-util-linux "$RUNNER_TEMP/kws-backport"
+          python scripts/ci/opensandbox-source-evidence/verify_candidate.py \
+            "$RUNNER_TEMP/kws-backport" scripts/ci/opensandbox-source-evidence/backport_plan.json
+      - name: Preserve verified source-only candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensandbox-debian-backport-source
+          path: ${{ runner.temp }}/kws-backport/
+          if-no-files-found: error
+          retention-days: 14
+  builder-preflight:
+    needs: replay
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      LAB_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: opensandbox-debian-source-evidence
+          path: ${{ runner.temp }}/kws-debian-source
+      - uses: actions/download-artifact@v4
+        with:
+          name: opensandbox-debian-backport-source
+          path: ${{ runner.temp }}/kws-backport
+      - name: Preflight and build native Debian binary packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/opensandbox-source-evidence/builder_preflight.sh \
+            "$LAB_ARCH" "$RUNNER_TEMP/kws-debian-source" "$RUNNER_TEMP/kws-backport" \
+            "$RUNNER_TEMP/kws-builder-preflight"
+      - name: Preserve native builder and binary package evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensandbox-debian-binary-build-${{ matrix.arch }}
+          path: ${{ runner.temp }}/kws-builder-preflight/
           if-no-files-found: error
           retention-days: 14

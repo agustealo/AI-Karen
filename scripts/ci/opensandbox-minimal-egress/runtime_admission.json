@@ -1,0 +1,35 @@
+{
+  "schema": "kws.reviewed-runtime-admission.v1",
+  "build_head": "2d9d36458220733a7ef42b4d8d5f6469c81944ea",
+  "run_id": 48992733455,
+  "architectures": {
+    "amd64": {
+      "artifact_id": 16625330312,
+      "sha256": "cc4723c86518fcf7a3781961eeed9ee9992330d674c017b0d8d8b5dffd6d925c",
+      "packages": {
+        "bsdutils": "68569517367943b5f5490735fb8413914703b9f5eac668f66b924581d51137a5",
+        "libblkid1": "fe75432010c3e2d680199b4a7e31c86d7606278f8e026f8162c47cd6cd54b6a9",
+        "liblastlog2-2": "e2105649e3f4d462691facbb804282bb29501d3b4585d65dfdfd060593c470ca",
+        "libmount1": "3be079f91b3f37a13d00d4b84584f5ce4e99d3fa32099564860ca76b5d86f4ca",
+        "libsmartcols1": "6b4e5d2759db2e04fdba37ad1f3f362a90e26a6addb3ef385e44bb3fc7bae07d",
+        "libuuid1": "4737e756ad627f2b236b23d95fa46b846d6f16d2266fd64f533aa3ceb373e004",
+        "login": "918874bc55e5e5bc4c7dc65572d1d82bfd4e6c025970fd7417a9dfa31f49b868",
+        "util-linux": "d705f372210ced3d4b184bef539746fbb1e743e0fb8ea2cabe3c742af5515943"
+      }
+    },
+    "arm64": {
+      "artifact_id": 16624363890,
+      "sha256": "d60bfb142a498e0f2e22b8ce674d699d1f7fecae268d476b9de89f6234172af8",
+      "packages": {
+        "bsdutils": "a8996ea9e79babdd50ace9953eb5da70291f2aa197f5f60a4cb89d3e6efb4cfe",
+        "libblkid1": "93eddb989f6d5903e1565edd31a7f7d345d416224b389b6fb4cf7ef15118843e",
+        "liblastlog2-2": "57920dabd99ab2793ed67b69f2fa32b1b4036ac8b2e8a9737cc6267c1c7bc35f",
+        "libmount1": "c2406c154da2636c764efc3e8a953d37c3015780754d41ac6af3f17b6a69d91d",
+        "libsmartcols1": "3f58257753e9a60567b46de7ca1f1a40fbe875d7f621d67547a4341df543c5bf",
+        "libuuid1": "85f4719e664d778418645e0d5cee775aaeae553ba16bcb28ed6e8d5c22074eba",
+        "login": "5a17a925be60f03cc8805b3c19a526cde0b9155017ac4646934effc786bb9abe",
+        "util-linux": "82b9672e5ee7da3405e4173fc5f695c99a9105f17c02c1549798b1000b58ecff"
+      }
+    }
+  }
+}

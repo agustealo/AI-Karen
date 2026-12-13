@@ -1,0 +1,20 @@
+name: OpenSandbox reviewed backport runtime lab
+on:
+  pull_request:
+    paths:
+      - .github/workflows/opensandbox-reviewed-backport.yml
+      - scripts/ci/opensandbox-minimal-egress/runtime_admission.json
+      - scripts/ci/opensandbox-minimal-egress/stage_runtime.py
+      - scripts/ci/opensandbox-minimal-egress/admit_runtime.sh
+      - scripts/ci/opensandbox-minimal-egress/local_apt.sh
+      - scripts/ci/opensandbox-minimal-egress/test_local_apt.sh
+      - scripts/ci/opensandbox-minimal-egress/test_runtime_admission.py
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reviewed-runtime:
+    uses: ./.github/workflows/opensandbox-minimal-egress.yml
+    with:
+      reviewed_backport: true
