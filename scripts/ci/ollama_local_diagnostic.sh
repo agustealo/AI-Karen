@@ -600,6 +600,7 @@ PY
       [[ "${#semantic_cases[@]}" -eq 12 ]]
     else
       [[ "${#semantic_cases[@]}" -eq 11 ]]
+      "$python_bin" -m scripts.ci.native_transfer_progress "$out"
     fi
     trial_slots=()
     for semantic_case in "${semantic_cases[@]}"; do trial_slots+=(2); done
@@ -770,6 +771,22 @@ if len(sys.argv) > 3:
         assert report["semantic_inventory_sha256"] == experiment["semantic_inventory_sha256"]
         assert report["governed_execution_proven"] is False
         assert report["production_qualification"] is False
+        if experiment["experiment_mode"] in {"semantic-transfer-compact", "semantic-transfer-typed"}:
+            from scripts.ci.reviewed_formalization import (
+                formalization_comparison_inventory_sha256, reviewed_native_formalization_case,
+                reviewed_native_transfer_case_ids,
+            )
+            assert experiment["semantic_case_order"] == list(reviewed_native_transfer_case_ids())
+            assert report["reviewed_inventory_sha256"] == experiment["reviewed_inventory_sha256"] == formalization_comparison_inventory_sha256()
+            assert report["executed_model_revision_proven"] is False
+            gold = reviewed_native_formalization_case(report["semantic_case_id"])[1]
+            assert report["semantic_expected_label"] == gold.expected_label
+            observation = report["structured_resident"]
+            assert observation["status"] in {"observed", "deadline_exceeded", "unavailable", "not_run"}
+            if observation["status"] == "observed":
+                assert observation["formalization_status"] in {"proposed", "abstained", "rejected", "incomplete"}
+                if observation["formalization_status"] != "incomplete":
+                    assert observation["expected_abstention"] is (gold.formal_candidate is None)
 PY
 
     require_endpoint_ownership
@@ -786,7 +803,25 @@ PY
       fi
       trial_pid=""
     fi
+    if [[ "$phase_mode" == semantic-transfer-compact || "$phase_mode" == semantic-transfer-typed ]]; then
+      # Record only after the original checks and daemon retirement succeed.
+      "$python_bin" -m scripts.ci.native_transfer_progress "$out" "$arm"
+    fi
   done
+
+  if [[ "$phase_mode" == semantic-transfer-compact || "$phase_mode" == semantic-transfer-typed ]]; then
+    "$python_bin" - "$out/transfer-coverage.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+summary = json.loads(Path(sys.argv[1]).read_text())
+assert summary["coverage_complete"] is True
+assert summary["recorded"] == summary["planned"] == 11
+assert summary["production_qualification"] is False
+print(json.dumps(summary, sort_keys=True))
+PY
+    return 0
+  fi
 
   "$python_bin" - "$out" <<'PY'
 import json

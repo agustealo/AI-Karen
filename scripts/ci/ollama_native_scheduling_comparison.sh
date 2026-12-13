@@ -308,8 +308,8 @@ if [[ "$mode" == semantic-transfer-compact || "$mode" == semantic-transfer-typed
 import json
 from pathlib import Path
 import sys
-from scripts.ci.reviewed_formalization import summarize_native_transfer_evidence
-Path(sys.argv[1]).write_text(json.dumps(summarize_native_transfer_evidence([]), sort_keys=True) + "\n")
+from scripts.ci.native_transfer_progress import persist
+persist(Path(sys.argv[1]).parent)
 PY
   trial_slots=()
   for semantic_case in "${semantic_cases[@]}"; do trial_slots+=(2); done
@@ -513,27 +513,7 @@ PY
   docker rm -f "$trial_id" >/dev/null
   trial_id=""
   if [[ "$mode" == semantic-transfer-compact || "$mode" == semantic-transfer-typed ]]; then
-    python - "$out" "$arm" <<'PY'
-import json
-from pathlib import Path
-import sys
-from scripts.ci.reviewed_formalization import summarize_native_transfer_evidence
-
-out, arm = map(Path, sys.argv[1:])
-report = json.loads((arm / "latency.json").read_text())
-# This marker is written only after per-arm validation, manifest recheck
-# and successful retirement of the disposable daemon.
-marker = arm / "verified-transfer.json"
-with marker.open("x") as stream:
-    json.dump({"case_id": report["semantic_case_id"],
-               "observation": report["structured_resident"]}, stream, sort_keys=True)
-rows = [json.loads(path.read_text()) for path in sorted(out.glob("trial-*/verified-transfer.json"))]
-summary = summarize_native_transfer_evidence(rows)
-temporary = out / "transfer-coverage.tmp"
-temporary.write_text(json.dumps(summary, sort_keys=True) + "\n")
-temporary.replace(out / "transfer-coverage.json")
-PY
-  fi
+    python -m scripts.ci.native_transfer_progress "$out" "$arm"  fi
 done
 if [[ "$mode" == semantic-transfer-compact || "$mode" == semantic-transfer-typed ]]; then
   python - "$out/transfer-coverage.json" <<'PY'
