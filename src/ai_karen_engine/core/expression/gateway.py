@@ -231,8 +231,9 @@ class ExpressionGateway:
         # the first delta has reached the consumer. After that, the response
         # belongs to one model and must end as an explicit incomplete stream.
         task.stream_started = False
-        # ChatRuntime has already reserved the initial model call on this task.
-        # Charge each additional *executed* engine against the same meter.
+        # Legacy host tasks may precharge an initial model call. For them,
+        # reserve each additional attempted engine using the existing callback.
+        # Governed tasks reserve only at their selected transport boundary.
         # Disabled and circuit-open entries are not actual engine attempts.
         attempted_model_engines = 0
 

@@ -7255,10 +7255,19 @@ class ChatRuntime:
             snapshot = await self._freeze_persona_snapshot(request)
             if snapshot.status not in {"none", "ready"} or snapshot.memory_filter_required:
                 raise PermissionError("generated_artifact_persona_scope_denied")
-        if not await meter.consume_model_call():
-            raise RuntimeError("Execution budget exhausted: max_model_calls")
+        from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
 
         ctx = request.context
+        # The original plan and meter are bound by RuntimePolicy before this
+        # method is entered. Charge each selected HTTP transport there, not
+        # a speculative initial engine or a second gateway fallback charge.
+        admission = GovernedToolModelAdmission(
+            plan=plan, meter=meter, user_id=ctx.user_id,
+            tenant_id=ctx.tenant_id, session_id=ctx.session_id,
+            policy_decision_id=plan.policy_decision_id,
+            request_id=ctx.request_id or "", correlation_id=ctx.correlation_id,
+            authenticated_context=ctx,
+        )
         gateway = self._composition.expression_gateway
         prompt_messages, prompt_telemetry = await self._assemble_prompt_with_telemetry(
             request,
@@ -7291,7 +7300,7 @@ class ChatRuntime:
             preferred_model=request.preferred_model,
             max_tokens=self._resolve_chat_generation_max_tokens(request, plan),
             temperature=request.temperature,
-            timeout_ms=decision.time_budget_ms,
+            timeout_ms=plan.budget.max_duration_ms,
             correlation_id=ctx.correlation_id,
             request_id=ctx.request_id,
             metadata={
@@ -7314,7 +7323,7 @@ class ChatRuntime:
                 or local_only_mode_enabled()
             ),
             authorize_private_evidence_attempt=authorize_private_evidence,
-            reserve_additional_model_call=meter.consume_model_call,
+            execution_admission=admission,
             remaining_execution_ms=lambda: meter.remaining_duration_ms(),
             authorize_external_engine_attempt=ChatRuntime._external_engine_attempt_guard(self, request, plan),
         )

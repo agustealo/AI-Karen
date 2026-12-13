@@ -785,6 +785,13 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         async def generate_original(task):
             assert task.task_id == candidate.task_id
             assert task.request_id == request.context.request_id
+            assert task.execution_admission.plan is plan
+            assert task.execution_admission.meter is meter
+            assert task.execution_admission.authenticated_context is request.context
+            # The controlled gateway stands in for the transport boundary;
+            # ChatRuntime itself must not have charged the initial call.
+            assert meter.model_calls == 0
+            assert await meter.reserve_model_execution(output_token_limit=task.max_tokens)
             assert meter.model_calls == 1
             return candidate
 
