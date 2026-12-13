@@ -461,3 +461,62 @@ def test_retired_manual_admin_entrypoints_cannot_mutate_accounts(tmp_path) -> No
         assert "No account changes were made." in result.stderr
         assert "/api/auth/first-run/setup" in result.stderr
         assert not list(tmp_path.iterdir()), relative
+
+
+def test_first_run_browser_report_requires_exact_single_execution() -> None:
+    """The real-browser runner must not certify empty, skipped or retried reports."""
+    import copy
+    import importlib.util
+    import pytest
+
+    path = ROOT / "scripts/ci/first_run_browser_smoke.py"
+    spec = importlib.util.spec_from_file_location("first_run_browser_smoke", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    good = {
+        "errors": [],
+        "stats": {"expected": 1, "unexpected": 0, "skipped": 0, "flaky": 0},
+        "suites": [{"specs": [{"title": module.TITLE, "tests": [{
+            "status": "expected", "expectedStatus": "passed",
+            "projectName": "chromium", "results": [{"status": "passed"}],
+        }]}]}],
+    }
+    module.verify_report(good)
+    for key, value in (("expected", 0), ("unexpected", 1), ("skipped", 1), ("flaky", 1)):
+        bad = copy.deepcopy(good)
+        bad["stats"][key] = value
+        with pytest.raises(RuntimeError):
+            module.verify_report(bad)
+    for key, value in (
+        ("projectName", "webkit"), ("expectedStatus", "failed"),
+        ("results", [{"status": "failed"}, {"status": "passed"}]),
+    ):
+        bad = copy.deepcopy(good)
+        bad["suites"][0]["specs"][0]["tests"][0][key] = value
+        with pytest.raises(RuntimeError):
+            module.verify_report(bad)
+    bad = copy.deepcopy(good)
+    bad["suites"] = []
+    with pytest.raises(RuntimeError):
+        module.verify_report(bad)
+
+
+def test_first_run_browser_recovery_preserves_default_http_bootstrap() -> None:
+    smoke = _read(SMOKE)
+    runner = _read(ROOT / "scripts/ci/first_run_browser_smoke.py")
+    config = _read(ROOT / "src/ui_launchers/Karen-AI-Theme/e2e/playwright.config.ts")
+    browser = _read(ROOT / "src/ui_launchers/Karen-AI-Theme/e2e/first-run-recovery-live.spec.ts")
+    assert 'FIRST_RUN_BROWSER_PROOF="${KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF:-false}"' in smoke
+    assert 'First-run browser recovery requires its own disposable smoke invocation' in smoke
+    assert smoke.index("scripts/ci/first_run_browser_smoke.py") < smoke.index("proving bootstrap is one-time")
+    assert 'expected exactly one durable bootstrap user' in smoke
+    assert 'completed first-run state survive restart' in smoke
+    assert 'org.opencontainers.image.revision' in runner
+    assert 'TemporaryDirectory' in runner and '"--retries=0"' in runner
+    assert 'firstRunBrowserAcceptance' in config
+    assert 'playwright.request.newContext' in browser
+    assert 'upstream.status() === 201' in browser
+    assert "route.abort('failed')" in browser
+    assert "context.request.get('/api/auth/me'" in browser
+    assert "cookie.httpOnly" in browser

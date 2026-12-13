@@ -57,6 +57,28 @@ The current browser setup path may adopt authentication data returned by the boo
 
 Any future removal of local token compatibility must be coordinated with the canonical login/session implementation rather than changed only inside first-run setup.
 
+## Disposable real-browser recovery qualification
+
+Keep the default HTTP production first-boot smoke mandatory. On a separate fresh
+smoke invocation, with the same checked-out revision and corresponding production
+API and web images, install the existing Playwright dependencies and run:
+
+```bash
+KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF=true bash scripts/ci/production-first-boot-smoke.sh
+```
+
+This opt-in run requires local Docker, the existing `ai-karen-web:beta` image,
+and Chromium. It uses the existing disposable migration/Redis/API stack and
+refuses concurrent live-model, Communications or standalone-task proof modes.
+The browser intercepts exactly one bootstrap submission and forwards its original
+body through the real web proxy in a separate cookie jar. A real 201 is required
+before withholding the response. Browser recovery must then observe configured
+state, return to login, and prove cookie-authenticated identity. The unchanged
+smoke assertions then check duplicate rejection, owner count and restart
+continuity. No production database, credentials or model is used. Browser
+reports are private and ephemeral; no screenshots, traces or response bodies
+are retained. This test must not be counted as passing until executed.
+
 ## Headless setup
 
 Automation and headless deployments may use the authentication setup API directly. This is an advanced path and must preserve the same first-run checks, audit behavior, RBAC bootstrap rules, persistence guarantees, and concurrency protections as the browser flow.
