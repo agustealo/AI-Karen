@@ -51,6 +51,8 @@ on:
       - "scripts/ci/ollama_proof_applicability.py"
       - "tests/ci/test_ollama_proof_applicability.py"
       - "tests/ci/test_ollama_base_owned_applicability.py"
+      - "scripts/ci/ollama_candidate_acceptance.py"
+      - "tests/ci/test_ollama_candidate_acceptance.py"
       - ".github/workflows/ollama-proof-applicability.yml"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
@@ -85,6 +87,8 @@ on:
       - "scripts/ci/ollama_proof_applicability.py"
       - "tests/ci/test_ollama_proof_applicability.py"
       - "tests/ci/test_ollama_base_owned_applicability.py"
+      - "scripts/ci/ollama_candidate_acceptance.py"
+      - "tests/ci/test_ollama_candidate_acceptance.py"
       - ".github/workflows/ollama-proof-applicability.yml"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
@@ -131,6 +135,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Exercise applicability contract
         run: python -m unittest discover -s tests/ci -p 'test_ollama_*applicability.py'
+      - name: Exercise candidate acceptance evidence contract
+        run: python -m unittest discover -s tests/ci -p test_ollama_candidate_acceptance.py
 
   ollama-proof:
     name: Ollama proof (${{ matrix.scope }})
