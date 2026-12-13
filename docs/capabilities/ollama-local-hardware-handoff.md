@@ -1,6 +1,6 @@
 # MRS-08N: Local hardware qualification handoff
 
-Status: NOT RUN on operator hardware. GitHub acceptance remains mandatory and unchanged.
+Status: Current reference-model operator qualification NOT_RUN. GitHub acceptance remains mandatory and unchanged. See KPERF-CI-03A below for the current candidate; historical instructions are retained for evidence.
 Source baseline: PR #1476, published revision `69b6aeaf5e25421d9f05e7f485e45eef494398c2`.
 Purpose: reproduce the existing real authenticated inference/semantic/durable proof on the operator's machine, without replacing their normal Karen installation. This is a qualification harness, not a second runtime or deployment method.
 
@@ -12,7 +12,87 @@ GitHub job 144587297284 (run 47199620613, artifact 15771889116) executed the pre
 
 Job 144587296952 completed authenticated ordinary inference (17.960s HTTP, 17.219s gateway, 0.21ms assembly, 776/34 reported tokens). All 12 semantic calibration cases completed with valid provider contracts; raw provider 6/12, effective BeliefEngine/provider 9/12. Raw errors: missing_information, chain_conflict, reverse_inference, quantity_conflict, conditional_conflict, conditional_unknown. BeliefEngine reconciled the first three; final three remained wrong. Gate failed semantic_calibration_failed, not deadline. Follow-up isolated ordinary/structured native requests completed 14.795s/21.370s, the latter with stop and 260 observed bytes but canonical schema conformance not inspected in that native mode. Hardware acceptance cannot repair semantic errors; formal reasoning PR #1478 owns the separate general reasoning enhancement. Preserve raw AND effective calibration gates. Do not use fixture-specific corrections or label bias.
 
-## Operator runbook (Linux Docker Engine)
+## KPERF-CI-03A — current operator hardware handoff (2026-12-13)
+
+**Actual reference-model hardware run: NOT_RUN.** The earlier baseline below is historical. The current laboratory adapter is available on the independently reviewed candidate PR #1543, not on main. Use exact head `6bd2a5060d1e9ac13bccc8c7dd4ee18a155bc69a` for this comparison; do not substitute the acceptance staging branch (it does not contain the adapter). The most recent governed hosted failure is run 49104172327/job 151048859377: `direct_support`, 30.01732 s, one charged call, meter not exhausted, response headers not received. The local 1.5B measurements cannot settle this reference-model failure.
+
+### 1. Prepare an isolated exact worktree
+
+From the normal clone, fetch the existing stabilization branch. The new directory must not exist. No checkout, service, or database belonging to the normal installation is changed. Run the following commands in Bash, not an interactive shell with unknown startup state.
+
+```bash
+git fetch origin fix/kperf-kinfra-stabilization
+REV=6bd2a5060d1e9ac13bccc8c7dd4ee18a155bc69a
+git cat-file -e "$REV^{commit}"
+git worktree add --detach "../karen-hardware-${REV:0:12}" "$REV"
+cd "../karen-hardware-${REV:0:12}"
+```
+
+Run the following guard and subsequent commands together in the same Bash process. The fixed identity is deliberate. Do not change the manifest to match a newly pulled tag. A mismatch is a new candidate requiring review.
+
+```bash
+set -euo pipefail
+REV=6bd2a5060d1e9ac13bccc8c7dd4ee18a155bc69a
+MODEL=qwen3:4b-instruct
+MANIFEST=0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0
+OLLAMA_IMAGE=ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
+[[ "${GITHUB_ACTIONS:-}" != true && "${CI:-}" != true ]]
+[[ "$(git rev-parse HEAD)" == "$REV" ]]
+[[ -z "$(git status --porcelain --untracked-files=all)" ]]
+[[ -f scripts/ci/ollama_local_diagnostic.sh ]]
+[[ -f scripts/ci/production-first-boot-smoke.sh ]]
+[[ -f scripts/ci/ollama_live_cancellation_probe.py ]]
+printf 'Reference checkout and clean worktree verified.\n'
+```
+
+### 2. Run the existing native laboratory adapter
+
+Prerequisites: absolute Python interpreter path with `httpx` and `jsonschema`, local Docker Engine or Docker Desktop and an unused loopback port 11435. For Docker, inspect the context and ensure it is local, not an SSH/TCP remote host. Use native only when the installed Ollama binary and `lsof` are available. Native daemon version and Docker daemon image are different experimental environments. Prefer the pinned Docker backend for reference comparison; no automatic GPU selection or acceleration claim is made. Do not stop the user's Ollama service or use port 11434. Use a fresh disposable diagnostic-owned model store; downloading the pinned reference tag requires network and adequate disk.
+
+```bash
+PYTHON_BIN="$(command -v python3)"
+[[ "$PYTHON_BIN" == /* && -x "$PYTHON_BIN" ]]
+"$PYTHON_BIN" -c 'import httpx, jsonschema'
+command -v docker >/dev/null
+docker context show
+docker context inspect --format '{{.Endpoints.docker.Host}}' "$(docker context show)"
+# Stop here if the endpoint is not local; never use a remote Docker host.
+docker info >/dev/null
+umask 077
+EVIDENCE="$(mktemp -d "${TMPDIR:-/tmp}/karen-reference-proof.XXXXXXXX")"
+run_reference() {
+  local mode="$1"
+  env -i HOME="$HOME" PATH="$PATH" \
+    KAREN_LOCAL_PYTHON="$PYTHON_BIN" \
+    KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled \
+    KAREN_LOCAL_OLLAMA_BACKEND=docker \
+    KAREN_LOCAL_OLLAMA_PORT=11435 \
+    KAREN_LOCAL_OLLAMA_DISPOSABLE_VOLUME=true \
+    KAREN_LOCAL_EXPECTED_MANIFEST="$MANIFEST" \
+    OLLAMA_CI_MODEL="$MODEL" OLLAMA_CI_IMAGE="$OLLAMA_IMAGE" \
+    KAREN_LOCAL_DIAG_OUT="$EVIDENCE/$mode" \
+    bash scripts/ci/ollama_local_diagnostic.sh "$mode"
+}
+printf 'Private evidence directory: %s\n' "$EVIDENCE"
+run_reference scheduling
+```
+
+After reviewing the scheduling evidence, run `run_reference structured-cost` in the same prepared shell for the schema/unconstrained control; then `run_reference semantic-transfer-typed` for the reviewed 11-case transfer diagnostic. Each mode must have a fresh evidence directory. A failed run must be retained; do not reuse its directory or silently rerun only successful arms. For a separately labeled native Mac comparison, use `KAREN_LOCAL_OLLAMA_BACKEND=native` in the same adapter invocation, with the `lsof` and native Ollama prerequisites and a separate evidence root. Never treat the native version or an unmeasured GPU as equivalent to the pinned container.
+
+### 3. Evidence required before advancing
+
+- Preserve each experiment.json, trial identity.json, host-before/after.json and latency.json, plus all failure outcomes. Share only reviewed sanitized evidence; exclude daemon logs, credentials, machine-identifying paths and user data.
+- Compare the four scheduling arms in their declared ABBA order; record all timeout and missing observations. The 30-second and 512-token bounds stay unchanged. Capture ordinary completion, first content, structured terminal status and actual model-manifest consistency. Compare against hosted evidence only where workload and model identities match; distinct daemon versions and host resource constraints remain confounders.
+- The 11-case transfer suite measures representational fidelity independently of speed. Even 11 timely responses do not prove semantic correctness. Native diagnostic results cannot certify authenticated ChatRuntime, durable lineage, production cancellation, or CI.
+- Follow with the existing production-first-boot smoke owner on a dedicated disposable Linux Docker host after the target stack/network isolation has been verified. The older example below is not approved as a current execution recipe: its CI-only latency diagnostic flag is incompatible with the current local-laboratory guard, and its bridge publication requires isolation review. Do not run it unchanged or expose an unauthenticated daemon to a shared network. The full authenticated semantic and durable proof remains required and NOT_RUN.
+
+### Current execution record
+
+The current agent container is Linux x86_64 without Docker or Ollama; github.com name resolution is unavailable. Therefore no daemon, GPU or operator machine was accessed, no live reference inference was attempted, and no local runtime qualification is claimed. The exact checkout guard was syntax-checked and tested in a disposable Git fixture (with only the expected SHA replaced by the fixture commit): 7/7 cases passed, covering clean exact checkout, wrong revision, CI/GitHub Actions, untracked and modified files, and missing source. Remaining commands are source-reviewed, not executed. Production HOLD.
+
+---
+
+## Historical operator runbook (Linux Docker Engine; superseded, do not execute unchanged)
 
 Prerequisites: existing AI-Karen git clone, Bash, Git, Docker Engine with permission to run disposable containers, curl, Python 3, free disk for images and the 4B model. Ports 11435 and 18001 must be unused. If Docker is remote or rootless, or bridge publication is unsupported, stop at preflight and report the connectivity issue. For an NVIDIA GPU, select the optional GPU argument ONLY after verifying NVIDIA Container Toolkit; otherwise CPU results describe CPU only. Do not expose Ollama on a public interface.
 
