@@ -5080,6 +5080,11 @@ class ChatRuntime:
         output_limit = (decision.policy_constraints or {}).get(
             "max_output_tokens", default_output_limit,
         )
+        if type(output_limit) is not int or output_limit < 0:
+            raise ValueError("Invalid authorized aggregate output token budget")
+        # The issuer owns aggregate output capacity. A client's max_tokens
+        # limits individual chat generation tasks, not the entire execution.
+        # Initial authority binding still verifies the plan against the issuer.
         budget = ExecutionBudget(
             max_duration_ms=decision.time_budget_ms,
             max_model_calls=decision.max_model_calls,
@@ -5087,7 +5092,7 @@ class ChatRuntime:
                 "max_tool_calls", chat_tool_call_limit(decision.tool_requirements),
             ),
             max_reasoning_steps=decision.max_steps,
-            max_output_tokens=min(request.max_tokens or default_output_limit, output_limit),
+            max_output_tokens=output_limit,
         )
         degradation = DegradationState(
             degraded=decision.execution_mode.value == "degraded",
@@ -6908,9 +6913,10 @@ class ChatRuntime:
     ) -> int:
         """Resolve direct-chat completion budget independently of prompt context.
 
-        Explicit client limits remain subject to the configured provider ceiling
-        and the authorized per-execution output budget. CORTEX's token_budget
-        remains an input/prompt assembly constraint, never a generation default.
+        The client limit is per generation, subject to the configured provider
+        ceiling and the issuer's aggregate output budget. Resolving this cap
+        is not a reservation. CORTEX's token_budget remains an input/prompt
+        assembly constraint, never a generation default.
         """
         from ai_karen_engine.config.runtime import get_runtime_settings
 

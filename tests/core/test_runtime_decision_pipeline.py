@@ -654,7 +654,9 @@ def test_chat_plan_uses_issuer_output_ceiling_and_preserves_zero_steps() -> None
             assert decision.policy_constraints["max_output_tokens"] == 4096
             plan = object.__new__(ChatRuntime)._build_authorized_plan(request, decision)
             assert plan.budget.max_reasoning_steps == 0
-            assert plan.budget.max_output_tokens == min(requested_tokens, 4096)
+            assert plan.budget.max_output_tokens == 4096
+            # The API limit is not an alternate aggregate grant.
+            assert request.max_tokens == requested_tokens
             meter = ExecutionBudgetMeter(plan.budget)
             request.context.bind_runtime_model_authority(plan, meter)
             assert request.context.original_runtime_model_plan(meter) is plan
@@ -677,3 +679,71 @@ def test_policy_does_not_coerce_invalid_reasoning_step_proposals() -> None:
             assert decision.authorized_budget().max_reasoning_steps == expected
 
     asyncio.run(run())
+
+
+def test_consumer_plan_reserves_two_generation_caps_within_one_issuer_budget(monkeypatch) -> None:
+    import pytest
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+    monkeypatch.setattr(
+        "ai_karen_engine.config.runtime.get_runtime_settings",
+        lambda: SimpleNamespace(llm=SimpleNamespace(
+            max_tokens=2048, chat_default_max_output_tokens=1536,
+        )),
+    )
+
+    async def run() -> None:
+        for requested in (128, 512, 1536, 2048, 100000, None):
+            request = _request()
+            request.max_tokens = requested
+            issuer = RuntimePolicyEnforcer()
+            pipeline = RuntimeDecisionPipeline(
+                cortex=FakeCortex(ExecutionDecision(
+                    topology=ExecutionTopology.REASONING,
+                    reasoning_modes=["verification"],
+                    max_model_calls=2,
+                )),
+                policy=issuer,
+                evidence_resolver=NoEvidenceResolver(),
+            )
+            decision = await pipeline.decide(request)
+            assert decision.reasoning_modes == ["verification"]
+            plan = object.__new__(ChatRuntime)._build_authorized_plan(request, decision)
+            assert plan.budget.max_output_tokens == 4096
+            assert plan.budget.max_model_calls == 2
+            widened = replace(plan, budget=replace(plan.budget, max_output_tokens=4097))
+            with pytest.raises(PermissionError, match="authority_invalid"):
+                request.context.bind_runtime_model_authority(widened, ExecutionBudgetMeter(widened.budget))
+            meter = ExecutionBudgetMeter(plan.budget)
+            request.context.bind_runtime_model_authority(plan, meter)
+            limit = ChatRuntime._resolve_chat_generation_max_tokens(request, plan)
+            assert limit == min(requested if requested is not None else 1536, 2048)
+            assert await meter.reserve_model_execution(output_token_limit=limit)
+            assert await meter.reserve_model_execution(output_token_limit=limit)
+            assert meter.reserved_output_tokens == 2 * limit <= plan.budget.max_output_tokens
+            assert meter.output_tokens == 0
+            assert not await meter.reserve_model_execution(output_token_limit=1)
+            assert meter.model_calls == 2
+
+    asyncio.run(run())
+
+
+def test_aggregate_ceiling_does_not_inherit_client_limit_or_coerce_policy_values() -> None:
+    import pytest
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+
+    runtime = object.__new__(ChatRuntime)
+    request = _request()
+    request.max_tokens = 512
+    for ceiling in (0, 128, 4096):
+        decision = ExecutionDecision(policy_constraints={"max_output_tokens": ceiling})
+        plan = runtime._build_authorized_plan(request, decision)
+        assert plan.budget.max_output_tokens == ceiling
+    for malformed in (True, -1, 3.5, "4096", None):
+        decision = ExecutionDecision(policy_constraints={"max_output_tokens": malformed})
+        with pytest.raises(ValueError, match="Invalid authorized aggregate"):
+            runtime._build_authorized_plan(request, decision)

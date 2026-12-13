@@ -47,6 +47,8 @@ class ExecutionBudget:
     max_agent_turns: int = 5
     max_parallelism: int = 4
     max_input_tokens: int = 8192
+    # Aggregate output capacity for the original execution, not the client
+    # request's per-generation max_tokens limit.
     max_output_tokens: int = 4096
     max_memory_items: int = 20
     max_external_requests: int = 5

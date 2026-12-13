@@ -133,7 +133,10 @@ class ChatRequest(BaseModel):
         description="Deprecated compatibility alias for preferred_model.",
     )
     temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
-    max_tokens: Optional[int] = Field(default=None, ge=1)
+    max_tokens: Optional[int] = Field(
+        default=None, ge=1,
+        description="Maximum output tokens per chat generation, subject to provider and execution limits.",
+    )
     approval_id: Optional[str] = Field(default=None, max_length=64)
     # Only a client-held per-action key may authorize retry-safe planner writes.
     planner_idempotency_key: Optional[uuid.UUID] = None
@@ -210,7 +213,10 @@ class ChatStreamRequest(BaseModel):
     preferred_llm_provider: Optional[str] = Field(default=None, max_length=100)
     preferred_model: Optional[str] = Field(default=None, max_length=200)
     temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
-    max_tokens: Optional[int] = Field(default=None, ge=1)
+    max_tokens: Optional[int] = Field(
+        default=None, ge=1,
+        description="Maximum output tokens per chat generation, subject to provider and execution limits.",
+    )
     approval_id: Optional[str] = Field(default=None, max_length=64)
     planner_idempotency_key: Optional[uuid.UUID] = None
     timezone: Optional[str] = Field(default=None, max_length=100)
