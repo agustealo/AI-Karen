@@ -50,6 +50,12 @@ on:
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
       - "tests/ci/test_ollama_revision_workflow.py"
+      - "scripts/ci/ollama_proof_applicability.py"
+      - "tests/ci/test_ollama_proof_applicability.py"
+      - "tests/ci/test_ollama_base_owned_applicability.py"
+      - "scripts/ci/ollama_candidate_acceptance.py"
+      - "tests/ci/test_ollama_candidate_acceptance.py"
+      - ".github/workflows/ollama-proof-applicability.yml"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
@@ -82,6 +88,12 @@ on:
       - "tests/core/runtime/test_verification_strategy_durable_live_proof.py"
       - "tests/core/runtime/test_verification_strategy_pair_live_proof.py"
       - "tests/ci/test_ollama_revision_workflow.py"
+      - "scripts/ci/ollama_proof_applicability.py"
+      - "tests/ci/test_ollama_proof_applicability.py"
+      - "tests/ci/test_ollama_base_owned_applicability.py"
+      - "scripts/ci/ollama_candidate_acceptance.py"
+      - "tests/ci/test_ollama_candidate_acceptance.py"
+      - ".github/workflows/ollama-proof-applicability.yml"
       - "scripts/ci/production-first-boot-smoke.sh"
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
@@ -119,9 +131,25 @@ env:
   OLLAMA_CI_IMAGE: ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
 
 jobs:
-  ollama-settings-live-e2e:
+  proof-applicability-contract:
+    # Exercise candidate tests; trusted observation has a separate base-owned event.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise applicability contract
+        run: python -m unittest discover -s tests/ci -p 'test_ollama_*applicability.py'
+      - name: Exercise candidate acceptance evidence contract
+        run: python -m unittest discover -s tests/ci -p test_ollama_candidate_acceptance.py
+
+  ollama-proof:
+    name: Ollama proof (${{ matrix.scope }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [settings-runtime, semantic-durable]
 
     steps:
       - uses: actions/checkout@v4
@@ -235,7 +263,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kchat-sec-04-real-ollama-host
+          name: ${{ matrix.scope == 'semantic-durable' && 'kchat-sec-04-real-ollama-host' || 'kchat-sec-04-real-ollama-host-settings-runtime' }}
           path: build/kchat-sec-04-real-ollama-cancellation.json
           if-no-files-found: warn
           retention-days: 14
@@ -249,6 +277,7 @@ jobs:
       - name: Prove production Settings discovery, save and unforced inference
         shell: bash
         env:
+          OLLAMA_PROOF_SCOPE: ${{ matrix.scope }}
           KAREN_SMOKE_API_IMAGE: ai-karen-api:ollama-live
           KAREN_SMOKE_LIVE_MODEL_BASE_URL: http://127.0.0.1:11434/v1
           KAREN_SMOKE_LIVE_MODEL_PROVIDER: ollama-local
@@ -279,6 +308,25 @@ jobs:
           KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF: "true"
         run: |
           set -euo pipefail
+          # Preserve the original full acceptance arm unchanged. The independent
+          # settings/runtime arm also reads back the original durable transcript.
+          # No semantic diagnostic can run or stand in for acceptance in that arm.
+          case "$OLLAMA_PROOF_SCOPE" in
+            settings-runtime)
+              export KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF=false
+              export KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF=false
+              export KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF=true
+              export KAREN_SMOKE_FORMALIZATION_COMPARISON=false
+              export KAREN_SMOKE_COMPACT_COMPARISON=false
+              export KAREN_SMOKE_REVIEWED_CANDIDATE_ELICITATION=false
+              ;;
+            semantic-durable)
+              export KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF=true
+              export KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF=true
+              export KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF=true
+              ;;
+            *) echo "Invalid Ollama proof scope" >&2; exit 1 ;;
+          esac
           export KAREN_SMOKE_LIVE_MODEL_NAME="$OLLAMA_CI_MODEL"
           mkdir -p build
           # Observe the actual image and native manifest on both sides of
@@ -347,12 +395,33 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ollama-live-revision-observations
+          name: ${{ matrix.scope == 'semantic-durable' && 'ollama-live-revision-observations' || 'ollama-live-revision-observations-settings-runtime' }}
           path: |
             build/ollama-revision-*.json
             build/ollama-native-latency.json
           if-no-files-found: warn
           retention-days: 14
+
+  ollama-settings-live-e2e:
+    # Preserve the existing required check name. Matrix failure, cancellation
+    # or a missing/skipped proof is not acceptance. Native diagnostics are not
+    # an input to this decision.
+    if: always()
+    needs: [ollama-proof]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require both live proof scopes
+        shell: bash
+        env:
+          OLLAMA_PROOF_RESULT: ${{ needs.ollama-proof.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$OLLAMA_PROOF_RESULT" != "success" ]]; then
+            echo "Ollama live acceptance incomplete: settings/runtime and semantic/durable both required" >&2
+            exit 1
+          fi
+          echo "Both Ollama live proof scopes passed"
 
   native-scheduling-comparison:
     # Diagnostic only. Never replace the ordinary acceptance or cancellation job.
