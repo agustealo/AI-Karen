@@ -149,7 +149,9 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                         response_schema=task.response_schema, governed_task=task,
                     )
                 else:
-                    await admission.reserve_transport(endpoint, model=effective_model)
+                    await admission.reserve_transport(
+                        endpoint, model=effective_model, max_tokens=task.max_tokens,
+                    )
                     async with admission.admitted_execution_deadline():
                         await task.require_remaining_execution_ms()
                         transport_entered = True

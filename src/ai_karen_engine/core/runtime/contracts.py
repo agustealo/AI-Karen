@@ -93,6 +93,7 @@ class ExecutionBudgetMeter:
         self._external_requests = 0
         self._input_tokens = 0
         self._output_tokens = 0
+        self._reserved_output_tokens = 0
         self._start_ms: float | None = None
         self._exhausted = False
         self._lock = asyncio.Lock()
@@ -183,35 +184,53 @@ class ExecutionBudgetMeter:
             if not self._within_deadline():
                 return False
             used = getattr(self, field)
-            if used + amount > limit:
+            # Explicitly accounted output and conservative reservations
+            # share one ceiling; a reservation is not observed usage.
+            reserved = self._reserved_output_tokens if field == "_output_tokens" else 0
+            if used + reserved + amount > limit:
                 self._exhausted = True
                 return False
             setattr(self, field, used + amount)
             return True
 
-    async def reserve_model_execution(self, *, external: bool = False) -> bool:
-        """Atomically reserve an actual model transport and external request.
+    async def reserve_model_execution(
+        self, *, external: bool = False, output_token_limit: int | None = None,
+    ) -> bool:
+        """Atomically reserve one model call and any HTTP completion allowance.
 
-        Both counters belong to the original execution meter. A rejected
-        reservation never partially consumes either quota, and concurrently
-        executing child agents cannot outrun the shared model limit.
+        The requested completion limit is a conservative, nonrefundable
+        capacity charge, not actual provider-reported token usage. Unknown,
+        failed or cancelled attempts cannot refund it. Non-generation callers
+        retain their existing call-only reservation contract.
         """
         if type(external) is not bool:
             raise ValueError("external model execution must be a boolean")
+        if output_token_limit is not None and (
+            type(output_token_limit) is not int or output_token_limit <= 0
+        ):
+            raise ValueError("model output token limit must be a positive integer")
         async with self._lock:
             if not self._within_deadline():
                 return False
-            limits = [("_model_calls", self._authorized_limits["max_model_calls"])]
+            limits = [("_model_calls", self._authorized_limits["max_model_calls"], 1)]
             if external:
-                limits.append(("_external_requests", self._authorized_limits["max_external_requests"]))
-            for field_name, limit in limits:
+                limits.append(("_external_requests", self._authorized_limits["max_external_requests"], 1))
+            if output_token_limit is not None:
+                output_ceiling = self._authorized_limits["max_output_tokens"]
+                if type(output_ceiling) is not int or output_ceiling < 0:
+                    raise ValueError("execution budget limit must be a nonnegative integer")
+                limits.append((
+                    "_reserved_output_tokens", output_ceiling - self._output_tokens,
+                    output_token_limit,
+                ))
+            for field_name, limit, amount in limits:
                 if type(limit) is not int or limit < 0:
                     raise ValueError("execution budget limit must be a nonnegative integer")
-                if getattr(self, field_name) + 1 > limit:
+                if getattr(self, field_name) + amount > limit:
                     self._exhausted = True
                     return False
-            for field_name, _ in limits:
-                setattr(self, field_name, getattr(self, field_name) + 1)
+            for field_name, _, amount in limits:
+                setattr(self, field_name, getattr(self, field_name) + amount)
             return True
 
     async def reserve_model_call(self) -> bool:
@@ -285,7 +304,13 @@ class ExecutionBudgetMeter:
 
     @property
     def output_tokens(self) -> int:
+        """Explicit output-token accounting, not reserved HTTP capacity."""
         return self._output_tokens
+
+    @property
+    def reserved_output_tokens(self) -> int:
+        """Cumulative requested HTTP output capacity, not observed usage."""
+        return self._reserved_output_tokens
 
 
 @dataclass(slots=True)

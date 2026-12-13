@@ -369,7 +369,9 @@ class ModelManager:
                     for message in messages
                 ):
                     raise ProviderNotAvailable("governed_model_messages_invalid")
-                await execution_admission.reserve_transport(endpoint, model=selection.model)
+                await execution_admission.reserve_transport(
+                    endpoint, model=selection.model, max_tokens=max_tokens,
+                )
                 return await self._execute_admitted_http(
                     endpoint, execution_admission, messages=messages,
                     model=selection.model, max_tokens=max_tokens,

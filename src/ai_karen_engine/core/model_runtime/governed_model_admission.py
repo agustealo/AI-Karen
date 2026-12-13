@@ -292,8 +292,12 @@ class GovernedToolModelAdmission:
             endpoint.provider_id, model, external=external,
         )
 
-    async def reserve_transport(self, endpoint: ProviderEndpoint, *, model: str | None = None) -> None:
-        """Validate first; reserve one model call, not evidence of dispatch."""
+    async def reserve_transport(
+        self, endpoint: ProviderEndpoint, *, model: str | None = None, max_tokens: int,
+    ) -> None:
+        """Reserve the HTTP attempt and its output cap, not evidence of dispatch."""
+        if type(max_tokens) is not int or max_tokens <= 0:
+            raise PermissionError("governed_model_output_token_limit_invalid")
         if not isinstance(endpoint, ProviderEndpoint):
             raise PermissionError("governed_model_endpoint_not_eligible")
         external = provider_endpoint_requires_external_permission(endpoint)
@@ -308,7 +312,9 @@ class GovernedToolModelAdmission:
                 expression_policies=get_expression_settings().policies,
             ):
                 raise PermissionError("governed_external_model_execution_denied")
-        if not await self.meter.reserve_model_execution(external=external):
+        if not await self.meter.reserve_model_execution(
+            external=external, output_token_limit=max_tokens,
+        ):
             raise ModelAdmissionBudgetExhausted("governed_model_execution_budget_exhausted")
 
     @asynccontextmanager

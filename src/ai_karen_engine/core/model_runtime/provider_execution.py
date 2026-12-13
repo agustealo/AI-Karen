@@ -1108,7 +1108,7 @@ async def execute_provider_endpoint(
         raise PermissionError("governed_structured_completion_already_active_or_issued")
     object.__setattr__(admission, "_structured_transport_active", True)
     try:
-        await admission.reserve_transport(endpoint, model=model)
+        await admission.reserve_transport(endpoint, model=model, max_tokens=max_tokens)
         async with admission.admitted_execution_deadline():
             result, observation, completed_monotonic = await execute()
             if not (

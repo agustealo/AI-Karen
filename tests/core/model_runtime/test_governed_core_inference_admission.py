@@ -2485,6 +2485,8 @@ async def test_expression_admitted_deadline_discards_late_transport_result(monke
     assert entered == ["ollama-local"]
     assert attempts == []
     assert admission.meter.model_calls == 1
+    assert admission.meter.reserved_output_tokens == 12
+    assert admission.meter.output_tokens == 0
 
 
 @pytest.mark.asyncio
@@ -3000,9 +3002,13 @@ async def test_governed_structured_transport_issues_only_observed_completion(mon
         with pytest.raises(PermissionError, match="already_active_or_issued"):
             await invoke()
         assert len(requests) == admission.meter.model_calls == 1
+        assert admission.meter.reserved_output_tokens == 64
+        assert admission.meter.output_tokens == 0
         return
     assert admission.structured_transport_completion is None
     assert admission._structured_transport_active is False
+    assert admission.meter.reserved_output_tokens == (0 if case in {"foreign_request", "foreign_endpoint"} else 64)
+    assert admission.meter.output_tokens == 0
 
 
 @pytest.mark.asyncio
@@ -3049,3 +3055,24 @@ async def test_initial_budget_dimensions_are_bounded_by_real_issuer(field_name):
     assert context.original_runtime_model_plan(meter) is None
     setattr(plan.budget, field_name, narrowed)
     assert context.original_runtime_model_plan(meter) is plan
+
+
+@pytest.mark.asyncio
+async def test_governed_http_repeated_requests_cannot_exceed_output_capacity(monkeypatch):
+    _, attempts, _ = _local_manager(monkeypatch)
+    admission = _scope(calls=3)
+    request = InferenceRequest(
+        messages=[{"role": "user", "content": "bounded output"}],
+        max_tokens=3000, execution_admission=admission,
+    )
+    result = await ModelManagerInferencePort().generate(request)
+    assert result.text == "actual observed output"
+    assert admission.meter.reserved_output_tokens == 3000
+    # The mock wire response carries no usage: a capacity reservation must
+    # not be presented as measured provider consumption or refunded.
+    assert admission.meter.output_tokens == 0
+    with pytest.raises(RuntimeError, match="budget_exhausted"):
+        await ModelManagerInferencePort().generate(request)
+    assert len(attempts) == 1
+    assert admission.meter.model_calls == 1
+    assert admission.meter.reserved_output_tokens == 3000
