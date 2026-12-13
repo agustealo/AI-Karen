@@ -442,6 +442,13 @@ PY
 
 echo "[smoke] creating and authenticating first durable owner"
 if [[ "${FIRST_RUN_BROWSER_PROOF}" == "true" ]]; then
+  initial_owner_count="$(docker exec "${POSTGRES_CONTAINER}" \
+    psql -At -U "${DB_USER}" -d "${DB_NAME}" \
+    -c "SELECT COUNT(*) FROM auth_users;")"
+  if [[ "${initial_owner_count}" != "0" ]]; then
+    echo "First-run browser proof requires exactly zero durable users" >&2
+    exit 1
+  fi
   KAREN_FIRST_RUN_EMAIL="${ADMIN_EMAIL}" KAREN_FIRST_RUN_PASSWORD="${ADMIN_PASSWORD}" \
     KAREN_FIRST_RUN_NAME="${ADMIN_NAME}" KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF=true \
     "${PYTHON_BIN}" scripts/ci/first_run_browser_smoke.py \

@@ -67,6 +67,12 @@ API and web images, install the existing Playwright dependencies and run:
 KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF=true bash scripts/ci/production-first-boot-smoke.sh
 ```
 
+CI can request the same additional run through the existing Production First-Boot
+workflow's `first_run_browser` dispatch input or the `ci:first-run-browser` label
+on a ready same-repository PR that also requests `ci:merge-gate`. The standard
+HTTP smoke runs first and remains mandatory. The optional run has its own fresh
+database and proves zero durable users before the browser submission.
+
 This opt-in run requires local Docker, the existing `ai-karen-web:beta` image,
 and Chromium. It uses the existing disposable migration/Redis/API stack and
 refuses concurrent live-model, Communications or standalone-task proof modes.
