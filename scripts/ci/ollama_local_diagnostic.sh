@@ -13,7 +13,7 @@
 set -euo pipefail
 umask 077
 
-if [[ "${GITHUB_ACTIONS:-}" == true || "${CI:-}" == true || "${KAREN_CI_OLLAMA_SCHEDULING_PROOF:-}" == enabled ]]; then
+if [[ "${GITHUB_ACTIONS:-}" == true || "${CI:-}" == true || "${KAREN_CI_OLLAMA_SCHEDULING_PROOF:-}" == enabled || "${KAREN_CI_OLLAMA_LATENCY_PROOF:-}" == enabled ]]; then
   echo "local laboratory diagnostic prohibited in CI environment" >&2
   exit 1
 fi
@@ -188,10 +188,11 @@ else
     volume_scope="disposable_per_run_models_dir_fresh_daemon_per_trial"
   else
     models_dir="${KAREN_LOCAL_OLLAMA_MODELS_DIR:-$HOME/.cache/karen-local-ollama-diag-models}"
-    mkdir -p "$models_dir"
     if [[ -n "${KAREN_LOCAL_OLLAMA_MODELS_DIR:-}" ]]; then
+      [[ -d "$models_dir" ]] || { echo "explicit model store must already exist" >&2; exit 1; }
       volume_scope="explicit_existing_model_store_fresh_daemon_per_trial"
     else
+      mkdir -p "$models_dir"
       volume_scope="reusable_local_models_dir_fresh_daemon_per_trial"
     fi
   fi
@@ -204,9 +205,17 @@ fi
 native_listener_owned() {
   [[ "$backend" == native ]] || return 0
   [[ "$trial_pid" =~ ^[0-9]+$ ]] && kill -0 "$trial_pid" 2>/dev/null || return 1
-  local listeners
-  listeners="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fp -Fn 2>/dev/null)" || return 1
-  [[ "$listeners" == "$(printf 'p%s\nn127.0.0.1:%s' "$trial_pid" "$port")" ]]
+  local listeners line owners=0 sockets=0
+  listeners="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fpn 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      "p$trial_pid") owners=$((owners + 1)) ;;
+      "n127.0.0.1:$port") sockets=$((sockets + 1)) ;;
+      f[0-9]*) [[ "$line" =~ ^f[0-9]+$ ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+  done <<< "$listeners"
+  [[ "$owners" -eq 1 && "$sockets" -eq 1 ]]
 }
 
 require_native_listener() {
