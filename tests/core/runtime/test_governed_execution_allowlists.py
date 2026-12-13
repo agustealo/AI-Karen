@@ -17,7 +17,11 @@ from ai_karen_engine.core.runtime.execution_decision import (
     ExecutionTopology,
     RuntimeExecutionMode,
 )
-from ai_karen_engine.core.runtime.policy import RuntimePolicyEnforcer
+from ai_karen_engine.core.runtime.policy import (
+    PolicyEvaluationRequest,
+    RuntimePolicyEnforcer,
+)
+from ai_karen_engine.core.runtime.policy.runtime_policy import PolicyReasonCode, ProviderConstraints
 
 
 def _request() -> ChatExecutionRequest:
@@ -136,3 +140,69 @@ async def test_cortex_delegation_topology_remains_unauthorized(
     assert decision.policy_version == ""
     assert decision.policy_reason_codes == []
     assert decision.memory_write_allowed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["action", "capability", "mixed"])
+@pytest.mark.parametrize("claim", [
+    "knowledge.calibration.annotation",
+    "knowledge.calibration.annotation.execute",
+    "knowledge.calibration.annotation.future",
+    " KNOWLEDGE.CALIBRATION.ANNOTATION.EXECUTE ",
+])
+async def test_generic_policy_cannot_mint_calibration_annotation_authority(
+    surface: str, claim: str,
+) -> None:
+    policy = RuntimePolicyEnforcer()
+    request = PolicyEvaluationRequest(
+        user_id="user-a", tenant_id="tenant-a",
+        session_id="session-a", correlation_id="correlation-a",
+        action=claim if surface == "action" else "general_assist",
+        requested_capabilities=(
+            [] if surface == "action" else [claim] if surface == "capability"
+            else ["data:read", claim]
+        ),
+        roles=["admin"], permissions=["admin", claim, "data:read"],
+        environment="test", max_model_calls=1,
+        provider_constraints=ProviderConstraints(
+            eligible_providers=["ollama-local"], local_only=True, external_allowed=False,
+        ),
+    )
+
+    decision = await policy.evaluate(request)
+
+    assert decision.allowed is False
+    assert decision.reason_codes == [PolicyReasonCode.INSUFFICIENT_PERMISSION]
+    assert decision.denied_capabilities == ["knowledge.calibration.annotation"]
+    assert decision.allowed_capabilities == []
+    assert decision.to_authorized_plan().allowed_capabilities == []
+
+
+@pytest.mark.asyncio
+async def test_calibration_reservation_preserves_ordinary_policy_capabilities() -> None:
+    decision = await RuntimePolicyEnforcer().evaluate(PolicyEvaluationRequest(
+        user_id="user-a", tenant_id="tenant-a",
+        requested_capabilities=["data:read"],
+    ))
+    assert decision.allowed is True
+    assert decision.allowed_capabilities == ["data:read"]
+
+
+@pytest.mark.asyncio
+async def test_cortex_calibration_annotation_hint_cannot_grant_authority() -> None:
+    pipeline = RuntimeDecisionPipeline.__new__(RuntimeDecisionPipeline)
+    pipeline._policy = RuntimePolicyEnforcer()
+    cognitive = _cognitive()
+    cognitive.required_capabilities = ["knowledge.calibration.annotation.execute"]
+
+    policy = await pipeline._evaluate_execution_policy(_request(), cognitive)
+    denied = pipeline._apply_execution_policy(cognitive, policy)
+
+    assert policy.allowed is False
+    assert policy.allowed_capabilities == []
+    assert policy.reason_codes == [PolicyReasonCode.INSUFFICIENT_PERMISSION]
+    assert denied.required_capabilities == []
+    assert denied.max_model_calls == 0
+    assert denied.tool_requirements == []
+    assert denied.plugin_candidates == []
+    assert denied.memory_write_allowed is False

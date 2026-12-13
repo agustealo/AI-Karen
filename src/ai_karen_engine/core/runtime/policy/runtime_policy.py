@@ -45,6 +45,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# Reserved for a future host-owned, source-bound qualification admission.
+# A capability name is not a grant and no positive issuer exists yet.
+_CALIBRATION_ANNOTATION_NAMESPACE = "knowledge.calibration.annotation"
+
+
+def _is_calibration_annotation_claim(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    normalized = value.strip().lower()
+    return (normalized == _CALIBRATION_ANNOTATION_NAMESPACE
+            or normalized.startswith(_CALIBRATION_ANNOTATION_NAMESPACE + "."))
+
+
 def chat_tool_call_limit(tool_requirements: list[str]) -> int:
     """Preserve the existing chat allowance for declared tools and retries."""
     return len(tool_requirements) + 5
@@ -1254,6 +1267,25 @@ class RuntimePolicyEnforcer:
                 reason_codes=[PolicyReasonCode.MISSING_IDENTITY],
                 denied_capabilities=["all"],
                 denied_reasoning_modes=list(request.requested_reasoning_modes),
+                evaluated_at=evaluated_at,
+            )
+
+        # KKNOW-01B.25D.3R: Generic policy evaluation cannot establish a
+        # trusted calibration extraction, pinned prompt, or source-bound grant.
+        # Reserve the complete namespace before ordinary capability admission,
+        # including admin claims and mixed requests. No positive grant path
+        # is available until the isolated qualification handoff is proven.
+        if (_is_calibration_annotation_claim(request.action)
+                or any(_is_calibration_annotation_claim(capability)
+                       for capability in request.requested_capabilities)):
+            return PolicyDecision(
+                decision_id=decision_id,
+                policy_version=policy_version,
+                allowed=False,
+                reason_codes=[PolicyReasonCode.INSUFFICIENT_PERMISSION],
+                denied_capabilities=[_CALIBRATION_ANNOTATION_NAMESPACE],
+                denied_reasoning_modes=list(request.requested_reasoning_modes),
+                risk_level="high",
                 evaluated_at=evaluated_at,
             )
 
