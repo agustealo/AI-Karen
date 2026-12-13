@@ -125,7 +125,7 @@ describe("first-run setup transport and authority", () => {
     { ...createdOwner, user: { ...createdOwner.user, preferences: [] } },
     { ...createdOwner, permissions: [null] },
     { ...createdOwner, message: "" },
-  ])("rejects malformed owner creation response %# before publishing hints", async (payload) => {
+  ].map(payload => ({ payload })))("rejects malformed owner creation response %# before publishing hints", async ({ payload }) => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response(payload, 201))
       .mockResolvedValueOnce(response({ first_run_required: false, message: "Configured" }));

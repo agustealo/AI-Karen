@@ -206,7 +206,6 @@ test.describe('first-run setup', () => {
       expect(posts).toBe(1);
       await expect.poll(() => page.evaluate(() => localStorage.getItem('access_token'))).toBeNull();
     });
-
   }
 
   test('redirects configured installations away from setup', async ({ page }) => {
