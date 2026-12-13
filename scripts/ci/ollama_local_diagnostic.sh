@@ -600,7 +600,7 @@ PY
       [[ "${#semantic_cases[@]}" -eq 12 ]]
     else
       [[ "${#semantic_cases[@]}" -eq 11 ]]
-      "$python_bin" -m scripts.ci.native_transfer_progress "$out"
+      (cd "$exec_root" && "$python_bin" -m scripts.ci.native_transfer_progress "$out")
     fi
     trial_slots=()
     for semantic_case in "${semantic_cases[@]}"; do trial_slots+=(2); done
@@ -805,7 +805,7 @@ PY
     fi
     if [[ "$phase_mode" == semantic-transfer-compact || "$phase_mode" == semantic-transfer-typed ]]; then
       # Record only after the original checks and daemon retirement succeed.
-      "$python_bin" -m scripts.ci.native_transfer_progress "$out" "$arm"
+      (cd "$exec_root" && "$python_bin" -m scripts.ci.native_transfer_progress "$out" "$arm")
     fi
   done
 
