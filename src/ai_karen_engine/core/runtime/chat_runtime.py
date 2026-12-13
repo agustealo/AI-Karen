@@ -8083,7 +8083,10 @@ class ChatRuntime:
         )
 
         reasoning_started = time.perf_counter()
-        result = await activation.executor.execute(canonical_request, plan, context)
+        steps_before = meter.reasoning_steps
+        result = await activation.executor.execute(
+            canonical_request, plan, context, execution_meter=meter,
+        )
         reasoning_duration_ms = (time.perf_counter() - reasoning_started) * 1000.0
 
         reserved_model_calls = getattr(activation, "reserved_model_calls", None)
@@ -8098,12 +8101,15 @@ class ChatRuntime:
             for _ in range(consumed_model_calls):
                 if not await meter.consume_model_call():
                     raise RuntimeError("Execution budget exhausted: max_model_calls")
-        consumed_steps = int(result.diagnostics.get("steps", 0) or 0)
-        for _ in range(consumed_steps):
-            if not await meter.consume_reasoning_step():
-                raise RuntimeError("Execution budget exhausted: max_reasoning_steps")
+        # The canonical executor reserves each attempted strategy before
+        # dispatch. Never double-charge or trust strategy diagnostic counts.
+        consumed_steps = meter.reasoning_steps - steps_before
         if not await meter.check_duration():
-            raise RuntimeError("Execution budget exhausted: max_duration_ms")
+            if await meter.remaining_admitted_duration_ms() <= 0:
+                from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
+
+                raise ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
+            raise RuntimeError("Execution budget exhausted: shared_resource_limit")
 
         text = result.summary or ""
         if not text and result.hypotheses:

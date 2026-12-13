@@ -27,13 +27,26 @@ def test_chat_runtime_reasoning_request_uses_activation_modes_not_capabilities()
     assert "reasoning_modes=list(decision.required_capabilities)" not in source
 
 
-def test_chat_runtime_charges_reasoning_execution_back_to_runtime_budget_meter() -> None:
-    source = _chat_runtime_source()
+def test_chat_runtime_uses_pre_dispatch_reasoning_step_accounting() -> None:
+    import ast
 
-    assert 'result.diagnostics.get("model_calls", 0)' in source
-    assert "await meter.consume_model_call()" in source
-    assert 'result.diagnostics.get("steps", 0)' in source
-    assert "await meter.consume_reasoning_step()" in source
+    source = _chat_runtime_source()
+    runtime = next(
+        node for node in ast.parse(source).body
+        if isinstance(node, ast.ClassDef) and node.name == "ChatRuntime"
+    )
+    method = next(
+        node for node in runtime.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_run_reasoning"
+    )
+    body = ast.get_source_segment(source, method)
+    assert body is not None
+    assert 'result.diagnostics.get("model_calls", 0)' in body
+    assert "await meter.consume_model_call()" in body
+    assert "canonical_request, plan, context, execution_meter=meter" in body
+    assert "consumed_steps = meter.reasoning_steps - steps_before" in body
+    assert 'result.diagnostics.get("steps", 0)' not in body
+    assert "await meter.consume_reasoning_step()" not in body
 
 
 def test_reasoning_strategy_cannot_override_observed_model_receipt() -> None:

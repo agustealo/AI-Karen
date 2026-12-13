@@ -7,6 +7,7 @@ creates fallback behavior.
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from typing import Any, List, Optional, Sequence
@@ -29,6 +30,7 @@ from ai_karen_engine.core.reasoning.strategy import ReasoningStrategyEngine
 from ai_karen_engine.core.runtime.contracts import (
     AuthorizedExecutionPlan,
     ExecutionBudget,
+    ExecutionBudgetMeter,
     ExecutionContext,
     ExecutionTopology,
 )
@@ -76,6 +78,69 @@ class ReasoningExecutor:
         request: ReasoningRequest,
         plan: AuthorizedExecutionPlan,
         context: ExecutionContext,
+        *,
+        execution_meter: ExecutionBudgetMeter | None = None,
+    ) -> ReasoningResult:
+        """Use the original shared meter on the governed Runtime path.
+
+        Independent executor consumers retain their existing local budget.
+        This method does not issue or replace a RuntimePolicy grant.
+        """
+        if execution_meter is None:
+            return await self._execute(request, plan, context)
+        started_at = time.perf_counter()
+        reasoning_id = f"reasoning-{uuid.uuid4().hex[:12]}"
+        if (
+            not isinstance(execution_meter, ExecutionBudgetMeter)
+            or execution_meter.budget is not plan.budget
+            or context.budget is not plan.budget
+            or not execution_meter.retains_initial_budget_limits()
+        ):
+            return self._failed_result(
+                reasoning_id, "reasoning_meter_scope_invalid",
+                ReasoningErrorCode.INVALID_REQUEST, started_at,
+            )
+        if type(request.budget.max_duration_ms) is not int or request.budget.max_duration_ms < 0:
+            return self._failed_result(
+                reasoning_id, "reasoning_duration_invalid",
+                ReasoningErrorCode.INVALID_REQUEST, started_at,
+            )
+
+        loop = asyncio.get_running_loop()
+        sampled_at = loop.time()
+        remaining_ms = await execution_meter.remaining_duration_ms()
+        duration_ms = min(
+            remaining_ms, request.budget.max_duration_ms, plan.budget.max_duration_ms,
+        )
+        if duration_ms <= 0:
+            return self._budget_exhausted_result(reasoning_id, started_at)
+        deadline = sampled_at + duration_ms / 1000
+        if loop.time() >= deadline:
+            return self._budget_exhausted_result(reasoning_id, started_at)
+        scope = asyncio.timeout_at(deadline)
+        try:
+            async with scope:
+                result = await self._execute(
+                    request, plan, context, execution_meter=execution_meter, deadline=deadline,
+                )
+        except TimeoutError:
+            if not scope.expired():
+                raise
+            return self._budget_exhausted_result(reasoning_id, started_at)
+        # A strategy may swallow cancellation and return a late result.
+        # Do not certify it, or renew the original meter's clock.
+        if scope.expired() or loop.time() >= deadline:
+            return self._budget_exhausted_result(reasoning_id, started_at)
+        return result
+
+    async def _execute(
+        self,
+        request: ReasoningRequest,
+        plan: AuthorizedExecutionPlan,
+        context: ExecutionContext,
+        *,
+        execution_meter: ExecutionBudgetMeter | None = None,
+        deadline: float | None = None,
     ) -> ReasoningResult:
         started_at = time.perf_counter()
         reasoning_id = f"reasoning-{uuid.uuid4().hex[:12]}"
@@ -104,6 +169,8 @@ class ReasoningExecutor:
                 budget=budget,
                 context=context,
                 started_at=started_at,
+                execution_meter=execution_meter,
+                deadline=deadline,
             )
             result.reasoning_id = reasoning_id
             result.trajectory_ref = context.correlation_id
@@ -330,6 +397,8 @@ class ReasoningExecutor:
         budget: ReasoningBudget,
         context: ExecutionContext,
         started_at: float,
+        execution_meter: ExecutionBudgetMeter | None = None,
+        deadline: float | None = None,
     ) -> ReasoningResult:
         all_hypotheses: List[Any] = []
         all_contradictions: List[Any] = []
@@ -346,7 +415,11 @@ class ReasoningExecutor:
         failed_strategy: str | None = None
 
         for strategy in strategies:
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                raise BudgetExhaustedError()
             if steps >= budget.max_reasoning_steps:
+                if execution_meter is not None and steps == 0:
+                    raise BudgetExhaustedError()
                 break
             elapsed_ms = (time.perf_counter() - started_at) * 1000
             if elapsed_ms >= budget.max_duration_ms:
@@ -366,6 +439,20 @@ class ReasoningExecutor:
                 tool_requests=tool_requests,
                 elapsed_ms=elapsed_ms,
             )
+            if execution_meter is not None:
+                # Charge the attempted dispatch before any strategy work.
+                # Failed, cancelled and escalated attempts are not refunded.
+                if not await execution_meter.reserve_reasoning_step():
+                    raise BudgetExhaustedError()
+                shared_ms = await execution_meter.remaining_admitted_duration_ms()
+                remaining.max_duration_ms = min(
+                    remaining.max_duration_ms, int(shared_ms),
+                    int((deadline - asyncio.get_running_loop().time()) * 1000)
+                    if deadline is not None else remaining.max_duration_ms,
+                )
+                if remaining.max_duration_ms <= 0:
+                    raise BudgetExhaustedError()
+            steps += 1
             try:
                 result = await strategy.execute(request, context, evidence, remaining)
             except NativeRetirementUnverified:
@@ -375,10 +462,8 @@ class ReasoningExecutor:
                 # or continue into a different strategy after a failed run.
                 logger.error("Strategy %s failed (%s)", strategy.strategy_id, type(exc).__name__)
                 failed_strategy = strategy.strategy_id
-                steps += 1
                 break
 
-            steps += 1
             executed.append(strategy.strategy_id)
             diagnostics = result.diagnostics or {}
             if strategy.supports_model_calls:
