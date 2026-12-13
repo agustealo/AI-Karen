@@ -31,6 +31,56 @@ export interface FirstAdminResponse {
   message: string;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonemptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(isNonemptyString);
+}
+
+function parseFirstAdminResponse(payload: unknown): FirstAdminResponse {
+  if (!isRecord(payload)) {
+    throw new Error("Invalid owner creation response.");
+  }
+  const user = payload.user;
+  if (
+    !isNonemptyString(payload.access_token) ||
+    !isNonemptyString(payload.refresh_token) ||
+    payload.token_type !== "bearer" ||
+    typeof payload.expires_in !== "number" ||
+    !Number.isSafeInteger(payload.expires_in) ||
+    payload.expires_in <= 0 ||
+    !isRecord(user) ||
+    !isNonemptyString(user.user_id) ||
+    !isNonemptyString(user.tenant_id) ||
+    !isNonemptyString(user.email) ||
+    !isNonemptyString(user.full_name) ||
+    user.is_active !== true ||
+    !isStringArray(user.roles) ||
+    !user.roles.includes("admin") ||
+    !isRecord(user.preferences) ||
+    !isStringArray(payload.permissions) ||
+    !isNonemptyString(payload.message)
+  ) {
+    throw new Error("Invalid owner creation response.");
+  }
+  // Shape validation only; the backend still owns session authentication.
+  return {
+    access_token: payload.access_token,
+    refresh_token: payload.refresh_token,
+    token_type: payload.token_type,
+    expires_in: payload.expires_in,
+    user,
+    permissions: payload.permissions,
+    message: payload.message,
+  };
+}
+
 class SetupService {
   private readonly timeoutMs = 10000;
 
@@ -142,7 +192,10 @@ class SetupService {
         if (!response.ok) {
           throw new Error(await this.readErrorMessage(response));
         }
-        return response.json();
+        if (response.status !== 201) {
+          throw new Error("Invalid owner creation response.");
+        }
+        return parseFirstAdminResponse(await response.json());
       },
       {
         method: "POST",
@@ -154,7 +207,7 @@ class SetupService {
     const confirmedStatus = await this.getFirstRunStatus();
     if (confirmedStatus.first_run_required) {
       throw new Error(
-        "The owner was created, but the backend has not confirmed setup completion. Check the installation state and try again.",
+        "The backend has not confirmed setup completion. Check the installation state before trying again.",
       );
     }
 

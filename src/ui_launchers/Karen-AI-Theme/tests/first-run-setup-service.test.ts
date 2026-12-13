@@ -8,6 +8,24 @@ const owner: FirstAdminInput = {
   confirm_password: "FixturePass!123",
 };
 
+const createdOwner = {
+  access_token: "fixture-access",
+  refresh_token: "fixture-refresh",
+  token_type: "bearer",
+  expires_in: 3600,
+  user: {
+    user_id: "fixture-owner",
+    tenant_id: "fixture-tenant",
+    email: owner.email,
+    full_name: owner.full_name,
+    is_active: true,
+    roles: ["admin", "user"],
+    preferences: {},
+  },
+  permissions: [],
+  message: "Created",
+};
+
 function response(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
@@ -90,16 +108,47 @@ describe("first-run setup transport and authority", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([
+    null, [], {}, { ...createdOwner, access_token: "" },
+    { ...createdOwner, refresh_token: null },
+    { ...createdOwner, token_type: "invalid" },
+    { ...createdOwner, expires_in: 0 },
+    { ...createdOwner, expires_in: 1.5 },
+    { ...createdOwner, expires_in: "3600" },
+    { ...createdOwner, expires_in: Infinity },
+    { ...createdOwner, user: [] },
+    { ...createdOwner, user: { ...createdOwner.user, user_id: "" } },
+    { ...createdOwner, user: { ...createdOwner.user, tenant_id: null } },
+    { ...createdOwner, user: { ...createdOwner.user, is_active: false } },
+    { ...createdOwner, user: { ...createdOwner.user, roles: ["user"] } },
+    { ...createdOwner, user: { ...createdOwner.user, roles: ["admin", 1] } },
+    { ...createdOwner, user: { ...createdOwner.user, preferences: [] } },
+    { ...createdOwner, permissions: [null] },
+    { ...createdOwner, message: "" },
+  ])("rejects malformed owner creation response %# before publishing hints", async (payload) => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response(payload, 201))
+      .mockResolvedValueOnce(response({ first_run_required: false, message: "Configured" }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(setupService.createFirstAdmin(owner)).rejects.toThrow("Invalid owner creation response.");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("access_token")).toBeNull();
+    expect(localStorage.getItem("refresh_token")).toBeNull();
+    expect(localStorage.getItem("user_data")).toBeNull();
+    expect(localStorage.getItem("kari_session_expected")).toBeNull();
+    expect(localStorage.getItem("kari_login_success_at")).toBeNull();
+  });
+
+  it("rejects an unexpected successful HTTP status without adopting a session", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(response(createdOwner, 200));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(setupService.createFirstAdmin(owner)).rejects.toThrow("Invalid owner creation response.");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("kari_session_expected")).toBeNull();
+  });
+
   it("does not publish client authentication hints before backend setup confirmation", async () => {
-    const payload = {
-      access_token: "fixture-access",
-      refresh_token: "fixture-refresh",
-      token_type: "bearer",
-      expires_in: 3600,
-      user: { user_id: "fixture-owner" },
-      permissions: [],
-      message: "Created",
-    };
+    const payload = createdOwner;
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response(payload, 201))
       .mockResolvedValueOnce(response({ message: "Missing decision" }));
@@ -113,15 +162,7 @@ describe("first-run setup transport and authority", () => {
   it("publishes existing authentication hints only after explicit confirmation", async () => {
     const schedule = vi.spyOn(window, "setTimeout");
     const clear = vi.spyOn(window, "clearTimeout");
-    const payload = {
-      access_token: "fixture-access",
-      refresh_token: "fixture-refresh",
-      token_type: "bearer",
-      expires_in: 3600,
-      user: { user_id: "fixture-owner" },
-      permissions: [],
-      message: "Created",
-    };
+    const payload = createdOwner;
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(response(payload, 201))
       .mockImplementationOnce(async () => {
