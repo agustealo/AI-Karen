@@ -13,14 +13,9 @@ from datetime import datetime, timezone
 from ai_karen_engine.auth.session import get_current_user
 from ai_karen_engine.config.llm_provider_config import OPENAI_COMPATIBLE_PROVIDER_DEFAULTS
 from ai_karen_engine.api_routes.models.settings import (
+    _discovery_url_key,
     get_model_settings,
     get_provider_models,
-)
-from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
-    resolve_ollama_inventory_endpoint,
-)
-from ai_karen_engine.integrations.providers.ollama_provider import (
-    discover_installed_ollama_models,
 )
 from ai_karen_engine.utils.dependency_checks import import_fastapi, import_pydantic
 
@@ -168,32 +163,34 @@ async def get_runtime_provider_catalog(
             raw_models = provider.get("models") or []
             discovery_error = None
             if provider_id == "ollama":
-                # The runtime inventory is shared by Chat and Application
-                # Settings. Both project native /api/tags, never saved IDs.
-                try:
-                    target_url = resolve_ollama_inventory_endpoint(
-                        saved_base_url=provider.get("base_url"),
-                        configured_base_url=provider.get("default_base_url"),
-                        runtime_source=provider.get("runtime_source"),
-                        runtime_options=provider.get("runtime_options") or [],
-                    )
-                    names = await discover_installed_ollama_models(target_url or "")
-                    raw_models = [
-                        {
-                            "id": name,
-                            "name": name,
-                            "is_installed": True,
-                            "source": "ollama_native",
-                        }
-                        for name in names
-                    ]
-                except Exception as exc:
-                    raw_models = []
-                    discovery_error = "Ollama installed-model inventory unavailable"
-                    logger.warning(
-                        "runtime_catalog_ollama_inventory_failed",
-                        extra={"provider_id": provider_id, "error_type": type(exc).__name__},
-                    )
+                # Reuse the authenticated Settings inventory admission path.
+                # A stale projection cannot authorize an alternate destination
+                # or certify inventory observed against another endpoint.
+                raw_models = []
+                if provider.get("enabled", True) is True:
+                    try:
+                        expected = provider.get("default_base_url")
+                        if not expected:
+                            raise ValueError("Missing configured inventory endpoint")
+                        live_inventory = await get_provider_models(
+                            provider_id, current_user=current_user,
+                        )
+                        actual = live_inventory.get("base_url")
+                        if (
+                            not actual
+                            or _discovery_url_key(actual, ollama=True)
+                            != _discovery_url_key(expected, ollama=True)
+                            or live_inventory.get("inventory_source") != "ollama_native"
+                            or live_inventory.get("live_discovery_failed") is True
+                        ):
+                            raise ValueError("Ollama inventory projection superseded")
+                        raw_models = live_inventory.get("models") or []
+                    except Exception as exc:
+                        discovery_error = "Ollama installed-model inventory unavailable"
+                        logger.warning(
+                            "runtime_catalog_ollama_inventory_failed",
+                            extra={"provider_id": provider_id, "error_type": type(exc).__name__},
+                        )
             # Chat availability is grounded in both a healthy configured
             # provider and an actual model inventory, not a static catalog.
             # Reuse the same live discovery implementation as Settings.

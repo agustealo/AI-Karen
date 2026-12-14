@@ -55,9 +55,6 @@ from ai_karen_engine.config.llm_provider_config import (
 from ai_karen_engine.core.model_runtime.model_discovery_service import (
     get_model_discovery_service,
 )
-from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
-    resolve_ollama_inventory_endpoint,
-)
 from ai_karen_engine.integrations.providers.ollama_provider import (
     discover_installed_ollama_models,
 )
@@ -1148,37 +1145,47 @@ async def get_provider_models(
     if not provider.enabled:
         raise HTTPException(status_code=409, detail="Model provider is disabled")
 
+    # Legacy JSON aliases are compatibility evidence, never independent
+    # destination authority. Only the provider owner and the existing
+    # backend-owned Ollama preview options authorize discovery destinations.
     override = _get_provider_override(normalized_id)
     saved_endpoint = override.get("base_url")
     configured_endpoint = provider.endpoint.base_url if provider.endpoint else None
-    allowed_endpoints = {
-        value for value in (saved_endpoint, configured_endpoint) if value
-    }
-    ollama_options = []
-    if normalized_id == "ollama":
-        ollama_options = await _get_ollama_runtime_options()
-        allowed_endpoints.update(option.base_url for option in ollama_options)
-
-    target_url = base_url or (
-        resolve_ollama_inventory_endpoint(
-            saved_base_url=saved_endpoint,
-            configured_base_url=configured_endpoint,
-            runtime_source=override.get("runtime_source"),
-            runtime_options=ollama_options,
-        ) if normalized_id == "ollama" else saved_endpoint or configured_endpoint
-    )
+    is_ollama = normalized_id == "ollama"
     governed_vendor = OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.get(normalized_id)
+    target_url = base_url or configured_endpoint
     if governed_vendor:
         approved = governed_vendor["base_url"]
         if (
             not target_url or not configured_endpoint
             or _discovery_url_key(target_url) != _discovery_url_key(approved)
             or _discovery_url_key(configured_endpoint) != _discovery_url_key(approved)
+            or (
+                saved_endpoint
+                and _discovery_url_key(saved_endpoint) != _discovery_url_key(approved)
+            )
         ):
             raise HTTPException(
                 status_code=403,
                 detail="Vendor model discovery requires the approved endpoint",
             )
+    elif not base_url and saved_endpoint and (
+        not configured_endpoint
+        or _discovery_url_key(saved_endpoint, ollama=is_ollama)
+        != _discovery_url_key(configured_endpoint, ollama=is_ollama)
+    ):
+        # Do not silently switch the default inventory while a legacy
+        # consumer may still use the conflicting endpoint.
+        raise HTTPException(
+            status_code=409,
+            detail="Provider connection settings disagree. Refresh settings before discovery.",
+        )
+
+    allowed_endpoints = {configured_endpoint} if configured_endpoint else set()
+    if is_ollama and base_url:
+        ollama_options = await _get_ollama_runtime_options()
+        allowed_endpoints.update(option.base_url for option in ollama_options)
+
     if base_url:
         requested_key = _discovery_url_key(base_url, ollama=normalized_id == "ollama")
         authorized_keys = {
@@ -1210,6 +1217,20 @@ async def get_provider_models(
     if normalized_id == "ollama":
         if not target_url:
             raise HTTPException(status_code=503, detail="Ollama endpoint is not configured")
+        def require_current_inventory_config() -> None:
+            current = provider_manager.get_provider(normalized_id)
+            current_url = current.endpoint.base_url if current and current.endpoint else None
+            if (
+                current is not provider or not current.enabled
+                or current_url != configured_endpoint
+                or (
+                    not base_url
+                    and _get_provider_override(normalized_id).get("base_url") != saved_endpoint
+                )
+            ):
+                raise HTTPException(status_code=409, detail="Provider configuration changed during discovery")
+
+        require_current_inventory_config()
         try:
             names = await discover_installed_ollama_models(target_url)
         except Exception as exc:
@@ -1217,6 +1238,7 @@ async def get_provider_models(
             raise HTTPException(
                 status_code=503, detail="Unable to retrieve installed Ollama models"
             ) from exc
+        require_current_inventory_config()
         # Optional native residency is collected only during this existing
         # authenticated, authorized discovery journey. No hot-path chat probe.
         try:
@@ -1239,6 +1261,7 @@ async def get_provider_models(
                 "ollama_workload_residency_unavailable",
                 extra={"error_type": type(exc).__name__},
             )
+        require_current_inventory_config()
         # A provider's configured default must not masquerade as an installed
         # model when its native API reports no matching model.
         by_id = {
@@ -1516,8 +1539,9 @@ async def build_model_settings_payload(
                     source="local_runtime",
                 ))
 
-        # Endpoint settings from storage
-        override = _get_provider_override(provider.name)
+        # Project connection fields from the provider owner, not obsolete aliases.
+        legacy_override = _get_provider_override(provider.name)
+        override = _project_provider_settings(provider, legacy_override)
         
         # Capture the actual inference destination and registry generation before
         # the asynchronous runtime-option probes. A configured alias alone is
@@ -1547,18 +1571,30 @@ async def build_model_settings_payload(
                 except Exception:
                     logger.warning("ollama_probe_registration_unavailable")
             runtime_options = await _get_ollama_runtime_options()
-            selected_source = override.get("runtime_source") or OLLAMA_HOST_RUNTIME
-            selected_option = next(
-                (option for option in runtime_options if option.source == selected_source),
-                None,
-            )
+            selected_option = _match_ollama_runtime_option(override.get("base_url"), runtime_options)
+            selected_source = selected_option.source if selected_option is not None else None
+            override["runtime_source"] = selected_source
             try:
-                current_override = _get_provider_override(provider.name)
+                current_provider = provider_manager.get_provider(provider.name)
+                current_legacy_override = _get_provider_override(provider.name)
+                current_override = (
+                    _project_provider_settings(current_provider, current_legacy_override)
+                    if current_provider is not None else {}
+                )
                 if (
                     endpoint is not None and registration is not None
                     and wire_url and selected_option is not None
-                    and current_override.get("runtime_source") == override.get("runtime_source")
+                    and current_provider is not None and current_provider.enabled
                     and current_override.get("base_url") == override.get("base_url")
+                    # Until remaining alias consumers migrate, disagreement is
+                    # not evidence that the selected execution target is healthy.
+                    and current_legacy_override.get("base_url") == legacy_override.get("base_url")
+                    and current_legacy_override.get("runtime_source") == legacy_override.get("runtime_source")
+                    and (
+                        not legacy_override.get("base_url")
+                        or _discovery_url_key(legacy_override["base_url"], ollama=True)
+                        == _discovery_url_key(wire_url, ollama=True)
+                    )
                     and _resolve_base_url(endpoint) == wire_url
                     and _discovery_url_key(selected_option.base_url, ollama=True)
                     == _discovery_url_key(wire_url, ollama=True)
@@ -1711,6 +1747,33 @@ def _normalize_provider_id(pid: Any) -> str:
     """Keep registered provider IDs intact, including hyphenated IDs."""
     identifier = str(pid or "").strip().lower().replace(" ", "_")
     return resolve_provider_name(identifier)
+
+
+def _project_provider_settings(provider: ProviderConfig, aliases: Dict[str, Any]) -> Dict[str, Any]:
+    """Read provider-owned fields without trusting companion connection aliases."""
+    projected = dict(aliases)
+    endpoint = provider.endpoint
+    auth = provider.authentication
+    projected["base_url"] = endpoint.base_url if endpoint else None
+    projected["api_key_header"] = auth.api_key_header if auth else "Authorization"
+    projected["api_key_prefix"] = auth.api_key_prefix if auth else "Bearer"
+    # Do not expand the existing consumer contract to expose config-only headers.
+    # A stale header alias is not current configuration and must not be returned.
+    if not auth or projected.get("custom_headers") != auth.custom_headers:
+        projected.pop("custom_headers", None)
+    return projected
+
+
+def _match_ollama_runtime_option(base_url: Optional[str], options: List[RuntimeOptionPayload]) -> Optional[RuntimeOptionPayload]:
+    """Identify the configured installation by endpoint, not stale source alias."""
+    if not base_url:
+        return None
+    try:
+        target = _discovery_url_key(base_url, ollama=True)
+        matches = [option for option in options if _discovery_url_key(option.base_url, ollama=True) == target]
+        return matches[0] if len(matches) == 1 else None
+    except (HTTPException, ValueError):
+        return None
 
 
 def _get_provider_override(provider_name: str) -> Dict[str, Any]:
