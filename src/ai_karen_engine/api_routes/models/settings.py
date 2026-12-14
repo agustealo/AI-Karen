@@ -1138,6 +1138,8 @@ async def update_provider_chat_access(
     Publication is distinct from provider health, credentials, available
     inventory, and RuntimePolicy. No secret material enters this endpoint.
     """
+    tenant_id = _require_model_settings_tenant_uuid(current_user)
+    tenant_settings = await _load_tenant_model_settings(tenant_id)
     normalized_id = _normalize_provider_id(provider_id)
     manager = get_provider_config_manager()
     provider = manager.get_provider(normalized_id)
@@ -1199,7 +1201,7 @@ async def update_provider_chat_access(
         get_registry().invalidate_provider_cache(normalized_id)
     except Exception:
         logger.warning("Provider cache invalidation unavailable for %s", normalized_id)
-    return await build_model_settings_payload()
+    return await _build_payload_for_tenant(tenant_settings)
 
 
 @router.get("/providers/{provider_id}/models", response_model=ProviderModelsResponse)

@@ -1122,8 +1122,12 @@ def test_admin_cannot_override_explicit_environment_disable(
 
 @pytest.mark.asyncio
 async def test_admin_chat_visibility_endpoint_has_audited_backend_save(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tenant_model_settings_store,
 ) -> None:
+    tenant_model_settings_store.update({
+        "provider": "ollama", "model": "tenant-specific:latest",
+        "provider_models": {"ollama": "tenant-specific:latest"},
+    })
     current = SimpleNamespace(
         name="zai", enabled=False, chat_enabled=True, chat_model_visibility={},
         provider_type=ProviderType.EXTERNAL, models=[SimpleNamespace(id="glm-4.5")],
@@ -1149,17 +1153,24 @@ async def test_admin_chat_visibility_endpoint_has_audited_backend_save(
     monkeypatch.setattr(settings_routes, "get_registry", lambda: SimpleNamespace(
         invalidate_provider_cache=lambda provider: None
     ))
-    async def confirmed():
-        return {"providers": [{"id": "zai", "enabled": current.enabled, "chat_enabled": current.chat_enabled}]}
+    async def confirmed(tenant_model_settings=None):
+        assert tenant_model_settings == tenant_model_settings_store
+        return {
+            "selected_provider": tenant_model_settings["provider"],
+            "selected_model": tenant_model_settings["model"],
+            "providers": [{"id": "zai", "enabled": current.enabled, "chat_enabled": current.chat_enabled}],
+        }
 
     monkeypatch.setattr(settings_routes, "build_model_settings_payload", confirmed)
     result = await settings_routes.update_provider_chat_access(
         "zai",
         settings_routes.ProviderChatAccessRequest(provider_enabled=True, chat_enabled=False),
-        current_user={"user_id": "administrator", "roles": ["admin"]},
+        current_user={"user_id": "administrator", "roles": ["admin"], "tenant_id": TEST_TENANT_ID},
     )
     assert result["providers"][0]["enabled"] is True
     assert result["providers"][0]["chat_enabled"] is False
+    assert result["selected_provider"] == "ollama"
+    assert result["selected_model"] == "tenant-specific:latest"
     assert writes[0]["provider_enabled"] is True
     assert audit[0]["operator_id"] == "administrator"
 
@@ -1173,7 +1184,7 @@ async def test_admin_chat_visibility_endpoint_has_audited_backend_save(
             settings_routes.ProviderChatAccessRequest(
                 model_id="injected-unlisted-model", model_enabled=True
             ),
-            current_user={"user_id": "administrator", "roles": ["admin"]},
+            current_user={"user_id": "administrator", "roles": ["admin"], "tenant_id": TEST_TENANT_ID},
         )
     assert exc.value.status_code == 422
 
