@@ -49,9 +49,6 @@ from ai_karen_engine.config.llm_provider_config import (
 from ai_karen_engine.core.model_runtime.model_discovery_service import (
     get_model_discovery_service,
 )
-from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
-    resolve_ollama_inventory_endpoint,
-)
 from ai_karen_engine.integrations.providers.ollama_provider import (
     discover_installed_ollama_models,
 )
@@ -1099,37 +1096,47 @@ async def get_provider_models(
     if not provider.enabled:
         raise HTTPException(status_code=409, detail="Model provider is disabled")
 
+    # Legacy JSON aliases are compatibility evidence, never independent
+    # destination authority. Only the provider owner and the existing
+    # backend-owned Ollama preview options authorize discovery destinations.
     override = _get_provider_override(normalized_id)
     saved_endpoint = override.get("base_url")
     configured_endpoint = provider.endpoint.base_url if provider.endpoint else None
-    allowed_endpoints = {
-        value for value in (saved_endpoint, configured_endpoint) if value
-    }
-    ollama_options = []
-    if normalized_id == "ollama":
-        ollama_options = await _get_ollama_runtime_options()
-        allowed_endpoints.update(option.base_url for option in ollama_options)
-
-    target_url = base_url or (
-        resolve_ollama_inventory_endpoint(
-            saved_base_url=saved_endpoint,
-            configured_base_url=configured_endpoint,
-            runtime_source=override.get("runtime_source"),
-            runtime_options=ollama_options,
-        ) if normalized_id == "ollama" else saved_endpoint or configured_endpoint
-    )
+    is_ollama = normalized_id == "ollama"
     governed_vendor = OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.get(normalized_id)
+    target_url = base_url or configured_endpoint
     if governed_vendor:
         approved = governed_vendor["base_url"]
         if (
             not target_url or not configured_endpoint
             or _discovery_url_key(target_url) != _discovery_url_key(approved)
             or _discovery_url_key(configured_endpoint) != _discovery_url_key(approved)
+            or (
+                saved_endpoint
+                and _discovery_url_key(saved_endpoint) != _discovery_url_key(approved)
+            )
         ):
             raise HTTPException(
                 status_code=403,
                 detail="Vendor model discovery requires the approved endpoint",
             )
+    elif not base_url and saved_endpoint and (
+        not configured_endpoint
+        or _discovery_url_key(saved_endpoint, ollama=is_ollama)
+        != _discovery_url_key(configured_endpoint, ollama=is_ollama)
+    ):
+        # Do not silently switch the default inventory while a legacy
+        # consumer may still use the conflicting endpoint.
+        raise HTTPException(
+            status_code=409,
+            detail="Provider connection settings disagree. Refresh settings before discovery.",
+        )
+
+    allowed_endpoints = {configured_endpoint} if configured_endpoint else set()
+    if is_ollama and base_url:
+        ollama_options = await _get_ollama_runtime_options()
+        allowed_endpoints.update(option.base_url for option in ollama_options)
+
     if base_url:
         requested_key = _discovery_url_key(base_url, ollama=normalized_id == "ollama")
         authorized_keys = {

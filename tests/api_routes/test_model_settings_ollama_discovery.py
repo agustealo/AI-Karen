@@ -1818,3 +1818,97 @@ async def test_partial_provider_commit_projects_new_endpoint_after_companion_fai
     assert aliases["base_url"] == "http://host.docker.internal:11434"
     assert settings_routes._project_provider_settings(provider, aliases)["base_url"] == "http://ollama:11434"
     assert invalidated and set(invalidated) == {"ollama"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_id,provider_type,configured,stale", [
+    ("ollama", ProviderType.LOCAL, "http://host.docker.internal:11434", "http://other.local:11434"),
+    ("custom-fixture", ProviderType.CUSTOM, "https://configured.example/v1", "https://stale.example/v1"),
+])
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_legacy_endpoint_alias_cannot_authorize_discovery(
+    monkeypatch, provider_id, provider_type, configured, stale, explicit,
+):
+    provider = SimpleNamespace(
+        name=provider_id, enabled=True, provider_type=provider_type,
+        endpoint=SimpleNamespace(base_url=configured), models=[],
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Untrusted alias reached credentials or discovery")
+
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: provider, get_api_key=forbidden,
+    ))
+    monkeypatch.setattr(settings_routes, "_get_provider_override", lambda name: {"base_url": stale})
+    monkeypatch.setattr(settings_routes, "discover_installed_ollama_models", forbidden)
+    monkeypatch.setattr(settings_routes, "get_model_discovery_service", forbidden)
+
+    async def options():
+        return []
+
+    monkeypatch.setattr(settings_routes, "_get_ollama_runtime_options", options)
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.get_provider_models(
+            provider_id, base_url=stale if explicit else None,
+            current_user={"roles": ["admin"]},
+        )
+    assert denied.value.status_code == (403 if explicit else 409)
+
+
+@pytest.mark.asyncio
+async def test_default_ollama_inventory_uses_provider_endpoint_not_legacy_runtime_source(monkeypatch):
+    configured = "http://ollama:11434/v1"
+    provider = SimpleNamespace(
+        name="ollama", enabled=True, provider_type=ProviderType.LOCAL,
+        endpoint=SimpleNamespace(base_url=configured), models=[],
+    )
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: provider,
+    ))
+    monkeypatch.setattr(settings_routes, "_get_provider_override", lambda name: {"runtime_source": "host"})
+
+    async def inventory(url):
+        assert url == configured
+        return ["fixture:latest"]
+
+    async def forbidden():
+        pytest.fail("Default discovery must not probe alternative installations")
+
+    monkeypatch.setattr(settings_routes, "discover_installed_ollama_models", inventory)
+    monkeypatch.setattr(settings_routes, "_get_ollama_runtime_options", forbidden)
+    result = await settings_routes.get_provider_models("ollama", current_user={"roles": ["admin"]})
+    assert result["base_url"] == configured
+    assert [model.id for model in result["models"]] == ["fixture:latest"]
+
+
+@pytest.mark.asyncio
+async def test_explicit_backend_owned_ollama_preview_remains_authorized(monkeypatch):
+    configured = "http://host.docker.internal:11434"
+    preview = "http://ollama:11434/v1"
+    provider = SimpleNamespace(
+        name="ollama", enabled=True, provider_type=ProviderType.LOCAL,
+        endpoint=SimpleNamespace(base_url=configured), models=[],
+    )
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: provider,
+    ))
+    monkeypatch.setattr(settings_routes, "_get_provider_override", lambda name: {})
+
+    async def options():
+        return [settings_routes.RuntimeOptionPayload(
+            source="container", label="Container", available=True, base_url=preview,
+            status="Online", message="Available",
+        )]
+
+    async def inventory(url):
+        assert url == preview
+        return ["preview:latest"]
+
+    monkeypatch.setattr(settings_routes, "_get_ollama_runtime_options", options)
+    monkeypatch.setattr(settings_routes, "discover_installed_ollama_models", inventory)
+    result = await settings_routes.get_provider_models(
+        "ollama", base_url=preview, current_user={"roles": ["admin"]},
+    )
+    assert result["base_url"] == preview
+    assert provider.endpoint.base_url == configured
