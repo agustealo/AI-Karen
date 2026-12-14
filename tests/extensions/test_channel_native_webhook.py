@@ -252,7 +252,7 @@ def test_global_auth_allows_only_exact_native_post_without_session(monkeypatch, 
     ingress, repo, _ = gateway()
     authentication = AsyncMock(side_effect=AuthenticationError("No valid JWT"))
     fake_auth = SimpleNamespace(
-        is_public_endpoint=lambda path: False,
+        is_public_endpoint=lambda path, method: False,
         authenticate_request=authentication,
     )
     monkeypatch.setattr(canonical_routers, "get_auth_middleware", lambda: fake_auth)

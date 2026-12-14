@@ -43,3 +43,8 @@ cache owners remain unverified. Aggregate provider-health read contract,
 rate-limit configuration, middleware correlation identity, and direct tool
 execution context require separate audit. No public V1 certification.
 Exact-head CI/review pending.
+
+CI recovery: initial mounted router test collection failed because quality.txt
+omitted the already declared production dependency slowapi. Add that dependency
+to the existing focused quality requirements; no test or threshold removed.
+Reconciled onto main after #1563 merged at 3803abaa014961a092df59f536f77e02f8d82d44. Fresh CI/review required.

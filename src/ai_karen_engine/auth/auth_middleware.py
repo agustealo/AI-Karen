@@ -338,46 +338,42 @@ class SecureAuthMiddleware:
         except Exception:
             return None
 
-    def is_public_endpoint(self, path: str) -> bool:
-        public_patterns = [
-            "/health",
-            "/api/health",
-            "/metrics",
-            "/docs",
-            "/redoc",
-            "/openapi.json",
-            "/api/auth/validate-session",
-            "/api/auth/health",
-            "/api/auth/login",
-            "/api/auth/register",
-            "/api/auth/refresh",
-            "/api/auth/forgot-password",
-            "/api/auth/reset-password",
-            "/api/auth/first-run",
-            "/api/auth/first-run/setup",
-            "/api/public",
-            "/ws",
-        ]
-        allow_public_copilot = os.getenv("ALLOW_PUBLIC_COPILOT", "false").lower() in (
-            "1",
-            "true",
-            "yes",
-        )
-        if allow_public_copilot:
-            public_patterns.extend(
-                [
-                    "/api/copilot",
-                    "/api/conversations/ensure-session",
-                    "/api/conversations/by-session",
-                    "/api/auth/me",
-                ]
-            )
-        # The canonical operational readiness probe is intentionally public:
-        # container and web startup checks have no user session. Keep this an
-        # exact match so /ready/admin or other paths never gain an auth bypass.
-        return path == "/ready" or any(
-            path.startswith(pattern) for pattern in public_patterns
-        )
+    def is_public_endpoint(self, path: str, method: str = "GET") -> bool:
+        """Exact HTTP session exemptions; public does not grant action authority.
+
+        The GET default preserves path-only diagnostic callers. Request
+        admission and session resolution supply the actual method.
+        """
+        if method == "GET":
+            return path in {
+                "/health/live",
+                "/ready",
+                "/api/health",
+                "/metrics",
+                "/docs",
+                "/docs/oauth2-redirect",
+                "/redoc",
+                "/openapi.json",
+                "/api/auth/validate-session",
+                "/api/auth/health",
+                "/api/auth/first-run",
+                "/api/public/system/info",
+                "/api/public/providers/basic",
+                "/api/public/health",
+                "/api/public/providers/discovery",
+                "/api/public/providers/local/gguf/models",
+                "/api/public/providers/local/transformers/models",
+                "/api/public/providers/local/spacy/pipelines",
+                "/api/public/plugins",
+                "/api/public/plugins/",
+            }
+        if method == "POST":
+            return path in {
+                "/api/auth/login",
+                "/api/auth/refresh",
+                "/api/auth/first-run/setup",
+            }
+        return False
 
     async def validate_token(
         self, token: str, *, _witness_sink: Optional[Callable[[Any], None]] = None,
@@ -520,7 +516,7 @@ class SecureAuthMiddleware:
         self, request: Request, *, issue_witness: bool = False,
     ) -> Dict[str, Any]:
         path = request.url.path
-        is_public = self.is_public_endpoint(path)
+        is_public = self.is_public_endpoint(path, request.method)
         try:
             token = self._extract_token_from_request(request)
             if token:

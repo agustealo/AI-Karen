@@ -15,6 +15,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 
 from ai_karen_engine.api_routes.monitoring.probes import router as probe_router
@@ -50,6 +51,7 @@ def _canonical_auth_configuration(rejecting_auth):
         "Request": Request,
         "HTTPException": HTTPException,
         "JSONResponse": JSONResponse,
+        "CORSMiddleware": CORSMiddleware,
         "get_auth_middleware": lambda: rejecting_auth,
         "auth_config": SimpleNamespace(should_bypass_auth=lambda: False),
         "AuthenticationError": AuthenticationError,
@@ -76,8 +78,8 @@ def test_exact_readiness_is_public_but_adjacent_paths_are_private() -> None:
 
 def test_auth_boundary_allows_anonymous_readiness_not_private_routes(monkeypatch) -> None:
     class RejectingAuth:
-        def is_public_endpoint(self, path: str) -> bool:
-            return SecureAuthMiddleware.is_public_endpoint(self, path)
+        def is_public_endpoint(self, path: str, method: str = "GET") -> bool:
+            return SecureAuthMiddleware.is_public_endpoint(self, path, method)
 
         async def authenticate_request(self, request: Request):
             raise HTTPException(status_code=401, detail="Authentication required")
@@ -142,7 +144,7 @@ def test_communications_wait_admission_and_dependency_rejections_are_no_store():
     class ControlledAuth:
         failure = None
 
-        def is_public_endpoint(self, path: str) -> bool:
+        def is_public_endpoint(self, path: str, method: str = "GET") -> bool:
             return False
 
         async def authenticate_request(self, request: Request):
@@ -203,3 +205,144 @@ def test_communications_wait_admission_and_dependency_rejections_are_no_store():
         assert response.json() == {"changed": False}
         assert len(handler_calls) == 1
         assert "cache-control" not in client.get("/unrelated").headers
+
+
+def test_session_exemptions_are_exact_and_method_bound(monkeypatch):
+    auth = object.__new__(SecureAuthMiddleware)
+    monkeypatch.setenv("ALLOW_PUBLIC_COPILOT", "true")
+    allowed = {
+        "GET": (
+            "/health/live",
+            "/ready",
+            "/api/health",
+            "/metrics",
+            "/docs",
+            "/docs/oauth2-redirect",
+            "/redoc",
+            "/openapi.json",
+            "/api/auth/validate-session",
+            "/api/auth/health",
+            "/api/auth/first-run",
+            "/api/public/system/info",
+            "/api/public/providers/basic",
+            "/api/public/health",
+            "/api/public/providers/discovery",
+            "/api/public/providers/local/gguf/models",
+            "/api/public/providers/local/transformers/models",
+            "/api/public/providers/local/spacy/pipelines",
+            "/api/public/plugins",
+            "/api/public/plugins/",
+        ),
+        "POST": (
+            "/api/auth/login",
+            "/api/auth/refresh",
+            "/api/auth/first-run/setup",
+        ),
+    }
+    for method, paths in allowed.items():
+        for path in paths:
+            assert auth.is_public_endpoint(path, method)
+            other = "POST" if method == "GET" else "GET"
+            assert not auth.is_public_endpoint(path, other)
+            for forbidden in ("PUT", "PATCH", "DELETE"):
+                assert not auth.is_public_endpoint(path, forbidden)
+            assert not auth.is_public_endpoint(path + "/private", method)
+            assert not auth.is_public_endpoint(path + "-private", method)
+    for path in (
+        "/api/health/extensions", "/api/health/nlp-assets",
+        "/api/health/nlp-assets/install", "/api/health/degraded-mode",
+        "/health/private", "/metrics/private", "/api/public/private",
+        "/api/auth/register", "/api/auth/reset-password",
+        "/api/copilot/assist", "/api/copilot/start",
+        "/api/conversations/ensure-session/example",
+        "/api/conversations/by-session/example", "/api/auth/me",
+        "/ws/private", "/api/ws/stats",
+    ):
+        for method in ("GET", "POST"):
+            assert not auth.is_public_endpoint(path, method)
+
+
+def test_canonical_boundary_does_not_reintroduce_prefix_exemptions():
+    class RejectingAuth:
+        def is_public_endpoint(self, path, method):
+            return SecureAuthMiddleware.is_public_endpoint(self, path, method)
+
+        async def authenticate_request(self, request):
+            raise AuthenticationError("Authentication required", 401)
+
+    app = FastAPI()
+    _canonical_auth_configuration(RejectingAuth())(app)
+    calls = []
+
+    async def handler(request: Request):
+        calls.append((request.method, request.url.path))
+        return {"admitted": True}
+
+    paths = (
+        "/health/live", "/ready", "/metrics", "/api/health",
+        "/api/auth/login", "/api/auth/first-run/setup",
+        "/api/public/providers/discovery",
+        "/health/private", "/api/health/extensions",
+        "/api/health/nlp-assets/install", "/metrics/private",
+        "/api/auth/login-extra", "/api/public/private",
+    )
+    for path in paths:
+        for method in ("GET", "POST"):
+            app.add_api_route(path, handler, methods=[method])
+
+    allowed = {
+        ("GET", "/health/live"), ("GET", "/ready"), ("GET", "/metrics"),
+        ("GET", "/api/health"), ("POST", "/api/auth/login"),
+        ("POST", "/api/auth/first-run/setup"),
+        ("GET", "/api/public/providers/discovery"),
+    }
+    with TestClient(app) as client:
+        for path in paths:
+            for method in ("GET", "POST"):
+                response = client.request(method, path)
+                assert response.status_code == (200 if (method, path) in allowed else 401)
+    assert set(calls) == allowed
+
+
+def test_cors_preflight_is_terminated_by_transport_not_anonymous_handlers():
+    class RejectingAuth:
+        def is_public_endpoint(self, path, method):
+            return SecureAuthMiddleware.is_public_endpoint(self, path, method)
+
+        async def authenticate_request(self, request):
+            raise AuthenticationError("Authentication required", 401)
+
+    calls = []
+
+    async def handler():
+        calls.append(True)
+        return {"executed": True}
+
+    for with_cors in (True, False):
+        app = FastAPI()
+        if with_cors:
+            app.add_middleware(
+                CORSMiddleware, allow_origins=["https://workspace.example"],
+                allow_methods=["GET", "POST"], allow_headers=["content-type"],
+                allow_credentials=True,
+            )
+        _canonical_auth_configuration(RejectingAuth())(app)
+        app.add_api_route("/api/auth/login", handler, methods=["POST", "OPTIONS"])
+        app.add_api_route("/private", handler, methods=["POST", "OPTIONS"])
+        headers = {
+            "Origin": "https://workspace.example",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        }
+        with TestClient(app) as client:
+            for path in ("/api/auth/login", "/private"):
+                response = client.options(path, headers=headers)
+                assert response.status_code == (200 if with_cors else 401)
+                if with_cors:
+                    assert response.headers["access-control-allow-origin"] == headers["Origin"]
+                denied = client.options(path, headers={**headers, "Origin": "https://denied.example"})
+                assert denied.status_code == (400 if with_cors else 401)
+                assert client.options(path).status_code == 401
+                assert client.options(path, headers={"Origin": headers["Origin"]}).status_code == 401
+            assert client.post("/private", headers={"Origin": headers["Origin"]}).status_code == 401
+        assert not calls
