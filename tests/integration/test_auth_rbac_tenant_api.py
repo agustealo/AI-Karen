@@ -195,3 +195,33 @@ async def test_password_change_cannot_target_a_different_user() -> None:
     assert service.password_calls == [
         ("principal-user", "Original1!", "Replacement2!")
     ]
+
+
+@pytest.mark.parametrize("actor_role", ["admin", "super_admin"])
+@pytest.mark.parametrize("requested_roles", [
+    ["super_admin"],
+    ["user", "super_admin"],
+    ["SUPER_ADMIN"],
+    [" super_admin "],
+    ["unknown_role"],
+    [{"role": "super_admin"}],
+    [42],
+])
+async def test_legacy_create_user_rejects_roles_outside_canonical_account_inventory(
+    actor_role, requested_roles,
+) -> None:
+    service = _AuthServiceProbe()
+    response = await _request(
+        _principal(roles=[actor_role], tenant_id="tenant-a"),
+        service,
+        "POST",
+        "/auth/create-user",
+        json={
+            "email": "created@example.test",
+            "password": "StrongPassword1!",
+            "full_name": "Created User",
+            "roles": requested_roles,
+        },
+    )
+    assert response.status_code == 422
+    assert service.create_calls == []
