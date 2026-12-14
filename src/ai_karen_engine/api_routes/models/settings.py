@@ -1035,7 +1035,8 @@ async def update_model_settings(
         except LookupError:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail="Active tenant not found",
+                detail=("Active tenant not found. Shared provider changes may already be committed; refresh before retrying."
+                        if mutates_global_infra else "Active tenant not found"),
             ) from None
         except ValueError as exc:
             raise HTTPException(
@@ -1056,7 +1057,6 @@ async def update_model_settings(
     # Final global invalidation to be sure
     if request.provider:
         try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
             get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
         except: pass
 
@@ -1919,8 +1919,12 @@ async def add_custom_openai_provider(
         capabilities={"custom_endpoint"},
     )
 
-    provider_manager.add_provider(provider)
-    
+    try:
+        provider_manager.add_provider(provider)
+    except Exception:
+        logger.warning("custom_provider_registration_persistence_unavailable")
+        raise HTTPException(status_code=503, detail="Provider registration persistence unavailable") from None
+
     # Invalidate registry cache for the new provider
     try:
         from ai_karen_engine.integrations.llm_registry import get_registry

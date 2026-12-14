@@ -1831,6 +1831,7 @@ async def test_mixed_settings_reports_failed_boundary_without_shared_staging(
     endpoint = SimpleNamespace(base_url="http://host.docker.internal:11434")
     provider = SimpleNamespace(endpoint=endpoint, authentication=None)
     committed = []
+    invalidated = []
 
     def update(name, fields):
         assert endpoint.base_url == "http://host.docker.internal:11434"
@@ -1859,7 +1860,7 @@ async def test_mixed_settings_reports_failed_boundary_without_shared_staging(
         apply_settings=apply,
         set_setting=lambda *args, **kwargs: pytest.fail("Shared staging is prohibited"),
     ))
-    monkeypatch.setattr(settings_routes, "get_registry", lambda: SimpleNamespace(invalidate_provider_cache=lambda name: None))
+    monkeypatch.setattr(settings_routes, "get_registry", lambda: SimpleNamespace(invalidate_provider_cache=invalidated.append))
     monkeypatch.setattr(tenant_manager, "save_tenant_workspace_model_settings", save)
     with pytest.raises(HTTPException) as denied:
         await settings_routes.update_model_settings(
@@ -1872,5 +1873,6 @@ async def test_mixed_settings_reports_failed_boundary_without_shared_staging(
     assert tenant_model_settings_store == {}
     assert committed == {"provider": [], "companion": ["provider"], "tenant": ["provider", "companion"]}[boundary]
     assert endpoint.base_url == "http://host.docker.internal:11434"
+    assert invalidated == ([] if boundary == "provider" else ["ollama"])
     if boundary != "provider":
         assert "already be committed" in denied.value.detail
