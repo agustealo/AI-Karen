@@ -514,62 +514,23 @@ async def _require_platform_optimization_admin(
 
 @router.get("/optimization/status")
 async def get_optimization_status():
-    """Get current performance optimization status."""
+    """Get current performance optimization status from canonical runtime owners."""
     try:
-        from ai_karen_engine.server.optimized_startup import (
-            get_lifecycle_manager, get_resource_monitor, get_performance_metrics,
-            get_lazy_controller, get_task_orchestrator, get_gpu_offloader
-        )
         from ai_karen_engine.config.performance_config import get_performance_config
-        
-        # Get optimization components
-        lifecycle_manager = get_lifecycle_manager()
-        resource_monitor = get_resource_monitor()
-        performance_metrics = get_performance_metrics()
-        lazy_controller = get_lazy_controller()
-        task_orchestrator = get_task_orchestrator()
-        gpu_offloader = get_gpu_offloader()
-        
-        # Get configuration
+
         config = get_performance_config()
-        
-        status = {
+        monitoring_available = get_performance_monitoring_system() is not None
+
+        return {
             "optimization_enabled": config.enable_performance_optimization if config else False,
             "deployment_mode": config.deployment_mode if config else "unknown",
             "components": {
-                "lifecycle_manager": lifecycle_manager is not None,
-                "resource_monitor": resource_monitor is not None,
-                "performance_metrics": performance_metrics is not None,
-                "lazy_controller": lazy_controller is not None,
-                "task_orchestrator": task_orchestrator is not None,
-                "gpu_offloader": gpu_offloader is not None
+                "performance_config": config is not None,
+                "performance_monitoring": monitoring_available,
             },
-            "configuration": config.to_dict() if config else {}
+            "configuration": config.to_dict() if config else {},
         }
-        
-        # Add runtime status if components are available
-        if resource_monitor:
-            try:
-                if resource_monitor:
-                    try:
-                        metrics = resource_monitor.get_current_metrics()
-                        status["resource_usage"] = metrics if not asyncio.iscoroutine(metrics) else await metrics
-                    except Exception as e:
-                        status["resource_usage"] = {"error": _PERFORMANCE_ERROR_DETAIL}
-                else:
-                    status["resource_usage"] = {"error": "Resource monitor not available"}
-            except Exception as e:
-                status["resource_usage"] = {"error": _PERFORMANCE_ERROR_DETAIL}
-        
-        if performance_metrics:
-            try:
-                # PerformanceMetrics doesn't have get_summary method, use placeholder
-                status["performance_summary"] = {"status": "placeholder", "message": "Performance summary not available"}
-            except Exception as e:
-                status["performance_summary"] = {"error": _PERFORMANCE_ERROR_DETAIL}
-        
-        return status
-        
+
     except Exception as e:
         logger.error("Failed to get optimization status", extra={"error_type": type(e).__name__})
         return {"error": _PERFORMANCE_ERROR_DETAIL, "optimization_enabled": False}
@@ -610,122 +571,6 @@ async def run_performance_audit():
     except Exception as e:
         logger.error("Performance audit failed", extra={"error_type": type(e).__name__})
         return {"success": False, "error": _PERFORMANCE_ERROR_DETAIL}
-
-
-@router.post(
-    "/optimization/trigger",
-    dependencies=[Depends(_require_platform_optimization_admin)],
-)
-async def trigger_optimization():
-    """Trigger performance optimization actions."""
-    try:
-        from ai_karen_engine.server.optimized_startup import get_lifecycle_manager
-        
-        lifecycle_manager = get_lifecycle_manager()
-        if not lifecycle_manager:
-            raise HTTPException(
-                status_code=503,
-                detail="Performance optimization not enabled or not available"
-            )
-        
-        # Trigger various optimization actions
-        optimization_results = {}
-        
-        # Service consolidation
-        try:
-            # Get consolidation opportunities first
-            opportunities = lifecycle_manager.identify_consolidation_opportunities()
-            if opportunities:
-                # Use the first available consolidation group
-                first_group = list(opportunities.values())[0]
-                consolidation_report = await lifecycle_manager.consolidate_services(group=first_group)
-            else:
-                consolidation_report = {"message": "No consolidation opportunities available", "status": "none"}
-            optimization_results["service_consolidation"] = consolidation_report
-        except Exception as e:
-            optimization_results["service_consolidation"] = {"error": _PERFORMANCE_ERROR_DETAIL}
-        
-        # Resource optimization
-        try:
-            # optimize_resource_usage method doesn't exist, use a placeholder
-            resource_report = {"message": "Resource optimization not implemented", "status": "placeholder"}
-            optimization_results["resource_optimization"] = resource_report
-        except Exception as e:
-            optimization_results["resource_optimization"] = {"error": _PERFORMANCE_ERROR_DETAIL}
-        
-        # Idle service cleanup
-        try:
-            # cleanup_idle_services method doesn't exist, use a placeholder
-            cleanup_report = {"message": "Idle cleanup not implemented", "status": "placeholder"}
-            optimization_results["idle_cleanup"] = cleanup_report
-        except Exception as e:
-            optimization_results["idle_cleanup"] = {"error": _PERFORMANCE_ERROR_DETAIL}
-        
-        return {
-            "success": True,
-            "timestamp": datetime.now().isoformat(),
-            "optimization_results": optimization_results
-        }
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("Performance optimization failed", extra={"error_type": type(e).__name__})
-        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
-
-
-@router.get("/optimization/services")
-async def get_service_status():
-    """Get detailed service status and classification."""
-    try:
-        from ai_karen_engine.server.optimized_startup import get_classified_registry
-        
-        registry = get_classified_registry()
-        if not registry:
-            raise HTTPException(
-                status_code=503,
-                detail="Classified service registry not available"
-            )
-        
-        # Get service information by classification
-        services_by_classification = {}
-        for classification in ["essential", "optional", "background"]:
-            try:
-                services = await registry.get_services_by_classification(classification)
-                services_by_classification[classification] = {
-                    name: {
-                        "status": getattr(config, 'status', 'unknown'),
-                        "startup_priority": getattr(config, 'startup_priority', 100),
-                        "resource_requirements": getattr(config, 'resource_requirements', {}),
-                        "dependencies": getattr(config, 'dependencies', []),
-                        "idle_timeout": getattr(config, 'idle_timeout', None)
-                    }
-                    for name, config in services.items()
-                }
-            except Exception as e:
-                services_by_classification[classification] = {"error": _PERFORMANCE_ERROR_DETAIL}
-        
-        # Get overall statistics
-        total_services = sum(
-            len(services) if isinstance(services, dict) else 0
-            for services in services_by_classification.values()
-        )
-        
-        return {
-            "services_by_classification": services_by_classification,
-            "summary": {
-                "total_services": total_services,
-                "essential_services": len(services_by_classification.get("essential", {})),
-                "optional_services": len(services_by_classification.get("optional", {})),
-                "background_services": len(services_by_classification.get("background", {}))
-            }
-        }
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("Failed to get service status", extra={"error_type": type(e).__name__})
-        raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
 @router.post(

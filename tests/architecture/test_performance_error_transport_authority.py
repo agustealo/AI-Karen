@@ -95,58 +95,44 @@ async def test_performance_http_errors_redact_sql(
     _assert_no_secret(result, caplog)
 
 
-def _optimized_module(monkeypatch: pytest.MonkeyPatch, **values: object) -> None:
-    module = ModuleType("ai_karen_engine.server.optimized_startup")
-    for key in (
-        "get_lifecycle_manager",
-        "get_resource_monitor",
-        "get_performance_metrics",
-        "get_lazy_controller",
-        "get_task_orchestrator",
-        "get_gpu_offloader",
-        "get_classified_registry",
-    ):
-        setattr(module, key, values.get(key, lambda: None))
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-
-
 @pytest.mark.asyncio
-async def test_optimization_status_preserves_partial_failure_without_raw_error(
+async def test_optimization_status_reports_canonical_components(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from ai_karen_engine.api_routes.monitoring import performance
     from ai_karen_engine.config import performance_config
 
-    _optimized_module(monkeypatch, get_resource_monitor=lambda: SimpleNamespace(
-        get_current_metrics=lambda: (_ for _ in ()).throw(_private_error())
-    ))
     config = SimpleNamespace(
         enable_performance_optimization=True,
         deployment_mode="production",
-        to_dict=lambda: {"enabled": True},
+        to_dict=lambda: {"enable_performance_optimization": True},
     )
     monkeypatch.setattr(performance_config, "get_performance_config", lambda: config)
-    with caplog.at_level(logging.ERROR):
-        async with AsyncClient(
-            transport=ASGITransport(app=_app(), raise_app_exceptions=False),
-            base_url="http://testserver",
-        ) as client:
-            result = await client.get("/api/performance/optimization/status")
+    monkeypatch.setattr(performance, "get_performance_monitoring_system", lambda: object())
+    async with AsyncClient(
+        transport=ASGITransport(app=_app(), raise_app_exceptions=False),
+        base_url="http://testserver",
+    ) as client:
+        result = await client.get("/api/performance/optimization/status")
     assert result.status_code == 200
     body = result.json()
     assert body["optimization_enabled"] is True
-    assert body["resource_usage"] == {"error": "Performance operation unavailable"}
-    _assert_no_secret(result, caplog)
+    assert body["components"] == {
+        "performance_config": True,
+        "performance_monitoring": True,
+    }
 
 
 @pytest.mark.asyncio
 async def test_optimization_status_outer_failure_reports_unavailability_without_private_details(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from ai_karen_engine.config import performance_config
+
     def raise_sql():
         raise _private_error()
-    _optimized_module(monkeypatch, get_lifecycle_manager=raise_sql)
+
+    monkeypatch.setattr(performance_config, "get_performance_config", raise_sql)
     with caplog.at_level(logging.ERROR):
         async with AsyncClient(
             transport=ASGITransport(app=_app(), raise_app_exceptions=False),
@@ -162,57 +148,31 @@ async def test_optimization_status_outer_failure_reports_unavailability_without_
 
 
 @pytest.mark.asyncio
-async def test_partial_optimization_service_failure_does_not_leak_sql(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    class Registry:
-        async def get_services_by_classification(self, classification: str):
-            if classification == "optional":
-                raise _private_error()
-            return {"worker": SimpleNamespace(status="ready")}
-
-    _optimized_module(monkeypatch, get_classified_registry=lambda: Registry())
-    with caplog.at_level(logging.ERROR):
-        async with AsyncClient(
-            transport=ASGITransport(app=_app(), raise_app_exceptions=False),
-            base_url="http://testserver",
-        ) as client:
-            response = await client.get("/api/performance/optimization/services")
-    assert response.status_code == 200
-    assert response.json()["services_by_classification"]["optional"] == {
-        "error": "Performance operation unavailable"
-    }
-    _assert_no_secret(response, caplog)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("endpoint", "expected_status", "expected_detail"),
-    [
-        ("/api/performance/optimization/config", 503, "Performance configuration not loaded"),
-        ("/api/performance/optimization/trigger", 503, "Performance optimization not enabled or not available"),
-        ("/api/performance/optimization/services", 503, "Classified service registry not available"),
-    ],
-)
-async def test_expected_unavailable_conditions_keep_http_503(
-    monkeypatch: pytest.MonkeyPatch,
-    endpoint: str,
-    expected_status: int,
-    expected_detail: str,
-) -> None:
-    from ai_karen_engine.config import performance_config
-
-    _optimized_module(monkeypatch)
-    monkeypatch.setattr(performance_config, "get_performance_config", lambda: None)
-    method = "POST" if endpoint.endswith("/trigger") else "GET"
+async def test_placeholder_optimization_routes_are_retired() -> None:
     async with AsyncClient(
         transport=ASGITransport(app=_app(), raise_app_exceptions=False),
         base_url="http://testserver",
     ) as client:
-        result = await client.request(method, endpoint)
-    assert result.status_code == expected_status
-    assert result.json()["detail"] == expected_detail
+        trigger_res = await client.post("/api/performance/optimization/trigger")
+        services_res = await client.get("/api/performance/optimization/services")
+    assert trigger_res.status_code == 404
+    assert services_res.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_expected_unavailable_config_keeps_http_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ai_karen_engine.config import performance_config
+
+    monkeypatch.setattr(performance_config, "get_performance_config", lambda: None)
+    async with AsyncClient(
+        transport=ASGITransport(app=_app(), raise_app_exceptions=False),
+        base_url="http://testserver",
+    ) as client:
+        result = await client.get("/api/performance/optimization/config")
+    assert result.status_code == 503
+    assert result.json()["detail"] == "Performance configuration not loaded"
 
 
 @pytest.mark.asyncio
@@ -251,7 +211,7 @@ def test_performance_ingress_contains_no_exception_string_transport() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("role", "expected"), [(None, 401), ("user", 403), ("admin", 403)])
-@pytest.mark.parametrize("operation", ["audit", "trigger", "config"])
+@pytest.mark.parametrize("operation", ["audit", "config"])
 async def test_platform_optimization_denied_before_operation(
     monkeypatch: pytest.MonkeyPatch,
     role: str | None,
@@ -266,7 +226,6 @@ async def test_platform_optimization_denied_before_operation(
         calls.append("resolved")
         raise AssertionError("Denied request resolved an optimization component")
 
-    _optimized_module(monkeypatch, get_lifecycle_manager=unexpected)
     monkeypatch.setattr(performance_config, "get_performance_config_manager", unexpected)
     auditor_module = ModuleType("tools.performance_auditor")
     auditor_module.PerformanceAuditor = unexpected

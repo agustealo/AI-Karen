@@ -180,12 +180,17 @@ def test_infra_legacy_cache_backends_retired() -> None:
     )
 
 
-def test_canonical_cache_system_exists() -> None:
-    """Canonical cache system must exist in services/database/cache/."""
-    canonical = SRC_ROOT / "services" / "database" / "cache" / "integrated_cache_system.py"
-    assert canonical.exists(), (
-        "Canonical cache system must exist at services/database/cache/"
-    )
+def test_legacy_integrated_cache_and_optimization_retired() -> None:
+    """KAPI-01B.3G: obsolete integrated cache and optimization wrappers are retired."""
+    retired_paths = [
+        SRC_ROOT / "services" / "database" / "cache" / "integrated_cache_system.py",
+        SRC_ROOT / "services" / "optimization" / "integration_orchestrator.py",
+        SRC_ROOT / "api_routes" / "optimization" / "integration.py",
+        SRC_ROOT / "services" / "orchestration" / "reasoning_preservation_layer.py",
+        SRC_ROOT / "api_routes" / "models" / "intelligent_model.py",
+    ]
+    for path in retired_paths:
+        assert not path.exists(), f"Retired legacy module must not exist: {path}"
 
 
 # ---------------------------------------------------------------------------
