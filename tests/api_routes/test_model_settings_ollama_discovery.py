@@ -1165,7 +1165,7 @@ async def test_admin_chat_visibility_endpoint_has_audited_backend_save(
     result = await settings_routes.update_provider_chat_access(
         "zai",
         settings_routes.ProviderChatAccessRequest(provider_enabled=True, chat_enabled=False),
-        current_user={"user_id": "administrator", "roles": ["admin"], "tenant_id": TEST_TENANT_ID},
+        current_user={"user_id": "administrator", "roles": ["super_admin"], "tenant_id": TEST_TENANT_ID},
     )
     assert result["providers"][0]["enabled"] is True
     assert result["providers"][0]["chat_enabled"] is False
@@ -1184,7 +1184,7 @@ async def test_admin_chat_visibility_endpoint_has_audited_backend_save(
             settings_routes.ProviderChatAccessRequest(
                 model_id="injected-unlisted-model", model_enabled=True
             ),
-            current_user={"user_id": "administrator", "roles": ["admin"], "tenant_id": TEST_TENANT_ID},
+            current_user={"user_id": "administrator", "roles": ["super_admin"], "tenant_id": TEST_TENANT_ID},
         )
     assert exc.value.status_code == 422
 
@@ -1697,3 +1697,47 @@ async def test_custom_registration_rejects_unsafe_identifier_or_url(
             current_user={"roles": ["super_admin"], "tenant_id": TEST_TENANT_ID},
         )
     assert denied.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("roles,environment,count,tenant_id", [
+    (["user"], "development", 1, TEST_TENANT_ID),
+    (["admin"], "production", 1, TEST_TENANT_ID),
+    (["admin"], "development", 2, TEST_TENANT_ID),
+    (["admin"], "development", 0, TEST_TENANT_ID),
+    (["super_admin"], "production", 1, "invalid"),
+])
+async def test_all_shared_provider_switches_deny_before_registry_access(
+    monkeypatch, roles, environment, count, tenant_id,
+):
+    from ai_karen_engine.api_routes.admin import providers as admin_routes
+    from ai_karen_engine.api_routes.models import providers as legacy_routes
+    from ai_karen_engine.core.model_runtime import provider_registry_service
+    from ai_karen_engine.database import tenant_manager
+
+    async def active():
+        return count
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Denied shared-provider switch reached provider state")
+
+    monkeypatch.setenv("ENVIRONMENT", environment)
+    monkeypatch.setattr(tenant_manager, "count_active_tenants", active)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
+    monkeypatch.setattr(legacy_routes, "get_llm_registry", forbidden)
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", forbidden)
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", forbidden)
+    actor = {"roles": roles, "tenant_id": tenant_id}
+    for operation in (
+        lambda: settings_routes.update_provider_chat_access(
+            "ollama", settings_routes.ProviderChatAccessRequest(provider_enabled=False),
+            current_user=actor,
+        ),
+        lambda: admin_routes.enable_admin_provider("ollama", current_user=actor),
+        lambda: admin_routes.disable_admin_provider("ollama", current_user=actor),
+        lambda: legacy_routes.enable_provider("ollama", current_user=actor),
+        lambda: legacy_routes.disable_provider("ollama", current_user=actor),
+    ):
+        with pytest.raises(HTTPException) as denied:
+            await operation()
+        assert denied.value.status_code == 403

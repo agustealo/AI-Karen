@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 import os
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional, Set, Union
 
@@ -746,6 +747,57 @@ def check_admin_access(
     }
     required = requirements.get(level, {Permission.ADMIN_READ})
     return get_rbac_manager().has_any_permission(user, required)
+
+
+def require_provider_tenant_uuid(current_user: Any) -> str:
+    """Reject missing or malformed scope before any tenant or global settings access."""
+    raw = (
+        current_user.get("tenant_id")
+        if isinstance(current_user, dict)
+        else getattr(current_user, "tenant_id", None)
+    )
+    resolved = str(raw or "").strip()
+    try:
+        parsed = uuid.UUID(resolved)
+        if parsed.int == 0:
+            raise ValueError("Nil tenant UUID")
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit valid tenant UUID is required for model settings",
+        ) from None
+    return str(parsed)
+
+
+async def is_shared_provider_deployment() -> bool:
+    """Return True unless a non-production deployment has exactly one active tenant.
+
+    Fails closed (returns True) if PostgreSQL tenant count cannot be verified so
+    a tenant-local admin can never escalate to shared host-infrastructure mutation.
+    """
+    env = (os.getenv("ENVIRONMENT") or os.getenv("KARI_ENV") or "development").strip().lower()
+    if env == "production":
+        return True
+    try:
+        from ai_karen_engine.database.tenant_manager import count_active_tenants
+
+        return (await count_active_tenants()) != 1
+    except Exception:
+        logger.warning("multi_tenant_deployment_check_failed_closed")
+        return True
+
+
+async def require_shared_provider_mutation(current_user: Any) -> str:
+    """Apply the existing deployment-wide provider authority before mutation."""
+    tenant_id = require_provider_tenant_uuid(current_user)
+    roles = (current_user.get("roles", []) if isinstance(current_user, dict) else getattr(current_user, "roles", [])) or []
+    if "super_admin" not in roles:
+        if "admin" not in roles or await is_shared_provider_deployment():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Platform administrator privileges required for shared provider changes",
+            )
+    return tenant_id
 
 
 def require_permission(permission: Union[Permission, str]) -> Callable:

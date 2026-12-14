@@ -23,7 +23,13 @@ from urllib.parse import urlparse, urlunparse
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from ai_karen_engine.auth.rbac_middleware import Permission, require_permission
+from ai_karen_engine.auth.rbac_middleware import (
+    Permission,
+    require_permission,
+    require_provider_tenant_uuid as _require_model_settings_tenant_uuid,
+    is_shared_provider_deployment as _is_multi_tenant_deployment,
+    require_shared_provider_mutation as _require_shared_provider_mutation,
+)
 from ai_karen_engine.services.admin.admin_provider_service import AdminProviderService
 
 from ai_karen_engine.auth.session import get_current_user
@@ -815,57 +821,6 @@ async def delete_consumer_model_key(
     return {"locally_deleted": True, "provider_revocation_verified": False}
 
 
-def _require_model_settings_tenant_uuid(current_user: Any) -> str:
-    """Reject missing or malformed scope before any tenant or global settings access."""
-    raw = (
-        current_user.get("tenant_id")
-        if isinstance(current_user, dict)
-        else getattr(current_user, "tenant_id", None)
-    )
-    resolved = str(raw or "").strip()
-    try:
-        parsed = uuid.UUID(resolved)
-        if parsed.int == 0:
-            raise ValueError("Nil tenant UUID")
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Explicit valid tenant UUID is required for model settings",
-        ) from None
-    return str(parsed)
-
-
-async def _is_multi_tenant_deployment() -> bool:
-    """Return True unless a non-production deployment has exactly one active tenant.
-
-    Fails closed (returns True) if PostgreSQL tenant count cannot be verified so
-    a tenant-local admin can never escalate to shared host-infrastructure mutation.
-    """
-    env = (os.getenv("ENVIRONMENT") or os.getenv("KARI_ENV") or "development").strip().lower()
-    if env == "production":
-        return True
-    try:
-        from ai_karen_engine.database.tenant_manager import count_active_tenants
-
-        return (await count_active_tenants()) != 1
-    except Exception:
-        logger.warning("multi_tenant_deployment_check_failed_closed")
-        return True
-
-
-async def _require_shared_provider_mutation(current_user: Any) -> str:
-    """Apply the existing deployment-wide provider authority before mutation."""
-    tenant_id = _require_model_settings_tenant_uuid(current_user)
-    roles = (current_user.get("roles", []) if isinstance(current_user, dict) else getattr(current_user, "roles", [])) or []
-    if "super_admin" not in roles:
-        if "admin" not in roles or await _is_multi_tenant_deployment():
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Platform administrator privileges required for shared provider changes",
-            )
-    return tenant_id
-
-
 async def _load_tenant_model_settings(tenant_id: str) -> Dict[str, Any]:
     from ai_karen_engine.database.tenant_manager import load_tenant_workspace_model_settings
 
@@ -1147,7 +1102,7 @@ async def update_provider_chat_access(
     Publication is distinct from provider health, credentials, available
     inventory, and RuntimePolicy. No secret material enters this endpoint.
     """
-    tenant_id = _require_model_settings_tenant_uuid(current_user)
+    tenant_id = await _require_shared_provider_mutation(current_user)
     tenant_settings = await _load_tenant_model_settings(tenant_id)
     normalized_id = _normalize_provider_id(provider_id)
     manager = get_provider_config_manager()

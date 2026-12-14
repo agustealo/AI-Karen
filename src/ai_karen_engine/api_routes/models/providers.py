@@ -12,6 +12,9 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ai_karen_engine.auth.rbac_middleware import (
+    Permission, require_permission, require_shared_provider_mutation,
+)
 from ai_karen_engine.core.errors.handlers import handle_api_exception
 from ai_karen_engine.integrations.registry import get_registry
 from ai_karen_engine.core.model_runtime.provider_registry_service import (
@@ -1123,8 +1126,13 @@ async def check_provider_health(
 
 
 @router.post("/{provider_name}/disable")
-async def disable_provider(provider_name: str, registry=Depends(get_llm_registry)):
+async def disable_provider(
+    provider_name: str,
+    current_user=Depends(require_permission(Permission.ADMIN_PROVIDERS_MANAGE)),
+):
     """Disable a provider without unregistering it."""
+    await require_shared_provider_mutation(current_user)
+    registry = get_llm_registry()
     try:
         ok = registry.disable_provider(provider_name)
         if not ok:
@@ -1138,8 +1146,13 @@ async def disable_provider(provider_name: str, registry=Depends(get_llm_registry
 
 
 @router.post("/{provider_name}/enable")
-async def enable_provider(provider_name: str, registry=Depends(get_llm_registry)):
+async def enable_provider(
+    provider_name: str,
+    current_user=Depends(require_permission(Permission.ADMIN_PROVIDERS_MANAGE)),
+):
     """Enable a previously disabled provider."""
+    await require_shared_provider_mutation(current_user)
+    registry = get_llm_registry()
     try:
         ok = registry.enable_provider(provider_name)
         if not ok:

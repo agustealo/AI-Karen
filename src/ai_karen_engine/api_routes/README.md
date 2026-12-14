@@ -32,8 +32,9 @@ api_routes/
 
 - Route modules are thin API surfaces that delegate to services, core systems, and helpers.
 - Shared schemas and middleware live under `shared/`.
-- `core/gateway/routing.py` now discovers `api_routes` recursively, so nested packages are mounted automatically.
-- `server/routers.py` still wires the major app surfaces explicitly where custom prefixes or fallback handling are needed.
+- `ai_karen_engine.app:create_app` composes the canonical application. `server/routers.py` explicitly mounts core, conditional and optional routers; `server/admin_endpoints.py` mounts the administrative group. The factory also mounts operational probes, metrics and unavailable-capability compatibility routes. A file's existence does not make its routes reachable.
+- Register a route group once. Admin training (including its nested verification-review routes) belongs to the administrative group, not both groups.
+- Run the read-only mounted-contract census in a disposable, normally configured runtime: `python -m ai_karen_engine.server.route_inventory`. Use `--check` to fail on detected route collisions, duplicate operation IDs, or unexpanded routing boundaries. It does not start the ASGI lifespan or certify authorization. Keep deferred route wiring disabled.
 
 ## Migration Rule
 

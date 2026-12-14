@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from ai_karen_engine.auth.rbac_middleware import (
     Permission,
     require_permission,
+    require_shared_provider_mutation,
 )
 from ai_karen_engine.services.admin.admin_provider_service import AdminProviderService
 
@@ -103,6 +104,7 @@ async def enable_admin_provider(
     current_user: Dict[str, Any] = Depends(require_permission(Permission.ADMIN_PROVIDERS_MANAGE)),
 ):
     """Enable a provider (admin manage)."""
+    await require_shared_provider_mutation(current_user)
     try:
         from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
         registry = get_provider_registry_service()
@@ -123,6 +125,7 @@ async def disable_admin_provider(
     current_user: Dict[str, Any] = Depends(require_permission(Permission.ADMIN_PROVIDERS_MANAGE)),
 ):
     """Disable a provider (admin manage)."""
+    await require_shared_provider_mutation(current_user)
     try:
         from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
         registry = get_provider_registry_service()
