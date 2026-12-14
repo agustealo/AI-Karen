@@ -47,7 +47,6 @@ describe("KUX-03 mobile composer, landmarks, and Card Studio fail-closed contrac
         selection={null}
         onSelectionChange={vi.fn()}
         disabled={false}
-        compact
       />,
     );
     const btn = screen.getByRole("button", { name: "Model settings: Automatic" });
