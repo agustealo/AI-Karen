@@ -126,6 +126,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements/ci/quality.txt
 
+      - name: Mounted API contract census fixtures
+        run: pytest tests/architecture/test_api_route_inventory.py -q
+
       - name: Tool route precedence and diagnostic authorization
         run: pytest tests/architecture/test_tool_route_dispatch.py -q
 

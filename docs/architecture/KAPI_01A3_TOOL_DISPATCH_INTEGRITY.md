@@ -1,7 +1,7 @@
 # KAPI-01A.3 — Tool dispatch integrity
 
 Candidate based on `1cd6a7bf6b9da7d9ccb7618ba71d28c3fd4235cd`. PRODUCTION_HOLD stays true.
-Independent of the pending mounted census PR #1558 and schema policy draft #1559.
+Reconciled onto main at 9a55374d37e65b0faafebb1b4bc3c513faf02cfe after #1558 merged. Both mounted-census and tool-dispatch test gates are retained. Schema policy draft #1559 remains separate.
 
 ## Findings and scoped repair
 

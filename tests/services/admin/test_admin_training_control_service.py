@@ -63,19 +63,40 @@ def test_training_control_plane_requires_shadow_governance(tmp_path):
 
 
 def test_admin_training_routes_are_mounted_by_canonical_router_registry():
-    """The Admin UI must not receive 404 for a defined but unmounted endpoint."""
-    from ai_karen_engine.api_routes.admin.training import router as training_router
-    from ai_karen_engine.server.routers import CORE_ROUTERS
+    """Verify the actual composed core/admin mounts, not only a router tuple."""
+    from fastapi import FastAPI
+    from fastapi.routing import APIRoute
 
-    mounts = [
-        spec for spec in CORE_ROUTERS
-        if spec.router is training_router and spec.prefix == "/api"
-    ]
-    assert len(mounts) == 1
-    paths = {route.path for route in training_router.routes}
-    assert "/admin/training/control-plane" in paths
-    assert "/admin/training/advanced/catalog" in paths
-    assert "/admin/training/advanced/jobs" in paths
+    from ai_karen_engine.api_routes.admin.training import router as training_router
+    from ai_karen_engine.server.admin_endpoints import register_admin_endpoints
+    from ai_karen_engine.server.routers import CORE_ROUTERS, _include_specs
+
+    app = FastAPI()
+    _include_specs(app, CORE_ROUTERS)
+    register_admin_endpoints(app)
+
+    paths = {route.path for route in app.routes if isinstance(route, APIRoute)}
+    assert "/api/admin/training/control-plane" in paths
+    assert "/api/admin/training/advanced/catalog" in paths
+    assert "/api/admin/training/advanced/jobs" in paths
+
+    for source in training_router.routes:
+        if not isinstance(source, APIRoute):
+            continue
+        for method in source.methods:
+            mounts = [
+                route for route in app.routes
+                if isinstance(route, APIRoute)
+                and route.path == "/api" + source.path
+                and method in route.methods
+            ]
+            assert len(mounts) == 1, (method, source.path)
+            mounted = mounts[0]
+            assert mounted.endpoint is source.endpoint
+            assert mounted.response_model is source.response_model
+            assert [item.call for item in mounted.dependant.dependencies] == [
+                item.call for item in source.dependant.dependencies
+            ]
 
 
 def test_training_dataset_routes_are_mandatory_in_canonical_registry():

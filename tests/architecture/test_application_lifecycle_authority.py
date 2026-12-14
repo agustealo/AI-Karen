@@ -117,3 +117,16 @@ def test_independent_pool_owners_reuse_canonical_checkout_guard() -> None:
     assert "attach_recovery_checkout_guard(self.engines[service_type])" in isolated
     assert "attach_recovery_checkout_guard(self.async_engines[service_type].sync_engine)" in isolated
     assert "@contextmanager\n    def get_session_scope" in isolated
+
+
+
+def test_admin_training_has_one_registration_owner() -> None:
+    """The canonical factory invokes both groups; only admin owns training."""
+    routers = (REPO_ROOT / "src/ai_karen_engine/server/routers.py").read_text(
+        encoding="utf-8"
+    )
+    admin = (REPO_ROOT / "src/ai_karen_engine/server/admin_endpoints.py").read_text(
+        encoding="utf-8"
+    )
+    assert "admin_training_router" not in routers
+    assert admin.count('app.include_router(admin_training_router, prefix="/api"') == 1
