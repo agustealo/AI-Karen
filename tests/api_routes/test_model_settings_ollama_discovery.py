@@ -1774,3 +1774,47 @@ def test_provider_projection_uses_committed_connection_not_rolled_back_aliases()
         status="Online", message="Available",
     ) for source, url in (("host", "http://host.docker.internal:11434"), ("container", "http://ollama:11434"))]
     assert settings_routes._match_ollama_runtime_option(projected["base_url"], options).source == "container"
+
+
+@pytest.mark.asyncio
+async def test_partial_provider_commit_projects_new_endpoint_after_companion_failure(monkeypatch, tmp_path):
+    from ai_karen_engine.services.formatting import settings_manager as module
+
+    path = tmp_path / "settings.json"
+    path.write_text('{"model":"old","model_providers":{"ollama":{"base_url":"http://host.docker.internal:11434"}}}', encoding="utf-8")
+    monkeypatch.setattr(module, "get_secret_manager", lambda: object())
+    manager = module.SettingsManager(settings_path=path)
+    provider = SimpleNamespace(
+        endpoint=SimpleNamespace(base_url="http://host.docker.internal:11434"),
+        authentication=None,
+    )
+    invalidated = []
+
+    def commit_provider(name, updates):
+        assert name == "ollama"
+        provider.endpoint = updates["endpoint"]
+        return provider
+
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: provider, update_provider=commit_provider,
+    ))
+    monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: manager)
+    monkeypatch.setattr(settings_routes, "get_registry", lambda: SimpleNamespace(
+        invalidate_provider_cache=invalidated.append,
+    ))
+
+    def fail_replace(*args):
+        raise OSError("fixture replacement failure")
+
+    monkeypatch.setattr(module.os, "replace", fail_replace)
+    with pytest.raises(HTTPException) as error:
+        await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(provider="ollama", model="rejected", base_url="http://ollama:11434"),
+            current_user={"roles": ["admin"]},
+        )
+    assert error.value.status_code == 503
+    assert manager.get_setting("model") == "old"
+    aliases = manager.get_setting("model_providers.ollama")
+    assert aliases["base_url"] == "http://host.docker.internal:11434"
+    assert settings_routes._project_provider_settings(provider, aliases)["base_url"] == "http://ollama:11434"
+    assert invalidated and set(invalidated) == {"ollama"}

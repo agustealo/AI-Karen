@@ -916,6 +916,11 @@ async def update_model_settings(
                     setattr(authentication, field, value)
                 updates["authentication"] = authentication
             provider_manager.update_provider(provider_id, updates)
+            # The provider commit survives any later credential or companion failure.
+            try:
+                get_registry().invalidate_provider_cache(provider_id)
+            except Exception:
+                logger.warning("Provider cache invalidation unavailable")
         except ProviderConfigurationWriteConflict:
             raise _provider_write_conflict(provider_manager, provider_id) from None
         except ValueError:
@@ -952,7 +957,6 @@ async def update_model_settings(
             
             # CRITICAL: Invalidate the registry cache so the new key is picked up immediately
             try:
-                from ai_karen_engine.integrations.llm_registry import get_registry
                 get_registry().invalidate_provider_cache(provider_id)
                 logger.info(f"Invalidated provider cache for {provider_id} due to API key update")
             except Exception as e:
@@ -993,7 +997,6 @@ async def update_model_settings(
     # Final global invalidation to be sure
     if request.provider:
         try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
             get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
         except: pass
 
