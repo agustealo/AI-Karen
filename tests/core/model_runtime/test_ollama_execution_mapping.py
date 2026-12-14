@@ -418,3 +418,109 @@ def test_invalid_committed_config_cannot_reuse_enabled_worker_cache(
         assert get_bound_provider_enablement(identity) is False
         with pytest.raises(ProviderExecutionError, match="^provider_configuration_disabled$"):
             require_bound_provider_enablement(identity)
+
+
+def test_stale_manager_cannot_overwrite_committed_ollama_disablement(
+    provider_manager, tmp_path, monkeypatch,
+):
+    from copy import deepcopy
+
+    provider_manager.set_chat_controls("ollama", provider_enabled=True)
+    stale = provider_config.LLMProviderConfigManager(config_dir=tmp_path)
+    before = stale.get_provider("ollama")
+    provider_manager.set_chat_controls("ollama", provider_enabled=False)
+    committed = (tmp_path / "ollama.json").read_bytes()
+    notices = []
+    stale.add_change_listener(lambda *args: notices.append(args))
+    with pytest.raises(RuntimeError, match="^provider_configuration_write_conflict$"):
+        stale.set_chat_controls("ollama", chat_enabled=False)
+    with pytest.raises(RuntimeError, match="^provider_configuration_write_conflict$"):
+        stale.update_provider("ollama", {"priority": 42})
+    with pytest.raises(RuntimeError, match="^provider_configuration_write_conflict$"):
+        stale.add_provider(deepcopy(before))
+    with pytest.raises(RuntimeError, match="^provider_configuration_write_conflict$"):
+        stale.remove_provider("ollama")
+    assert stale.get_provider("ollama") is before
+    assert notices == []
+    # Bulk save handles individual failures but must not overwrite this record.
+    stale.save_all_configs()
+    assert (tmp_path / "ollama.json").read_bytes() == committed
+    assert stale.read_persisted_provider("ollama").enabled is False
+    assert stale.reload_provider_config("ollama")
+    updated = stale.update_provider("ollama", {"priority": 42})
+    assert updated.enabled is False and updated.priority == 42
+    assert provider_manager.read_persisted_provider("ollama").enabled is False
+    assert provider_manager.read_persisted_provider("ollama").priority == 42
+
+
+def test_cross_process_stale_writer_is_rejected_after_disable(
+    provider_manager, tmp_path,
+):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    provider_manager.set_chat_controls("ollama", provider_enabled=True)
+    source = Path(__file__).resolve().parents[3] / "src"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+        [str(source), os.environ.get("PYTHONPATH", "")]
+    )}
+    script = """
+import sys
+from pathlib import Path
+from ai_karen_engine.config.llm_provider_config import LLMProviderConfigManager
+manager = LLMProviderConfigManager(config_dir=Path(sys.argv[1]))
+print("ready", flush=True)
+assert sys.stdin.readline().strip() == "commit"
+try:
+    manager.update_provider("ollama", {"priority": 42})
+except RuntimeError as exc:
+    assert str(exc) == "provider_configuration_write_conflict"
+    print("conflict", flush=True)
+else:
+    raise AssertionError("stale write succeeded")
+"""
+    # Communicate through files with a bounded readiness deadline, avoiding
+    # an unbounded blocking read if child initialization fails.
+    import time
+    ready = tmp_path / "writer.ready"
+    script = script.replace(
+        'print("ready", flush=True)', 'Path(sys.argv[2]).touch()'
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(tmp_path), str(ready)],
+        env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True,
+    ) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready.exists()
+            provider_manager.set_chat_controls("ollama", provider_enabled=False)
+            out, err = child.communicate("commit\n", timeout=15)
+            assert child.returncode == 0, err
+            assert out.strip() == "conflict"
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+    assert provider_manager.read_persisted_provider("ollama").enabled is False
+
+
+def test_failed_ollama_write_does_not_publish_mutation(provider_manager, monkeypatch):
+    original = provider_manager.get_provider("ollama")
+    committed = (provider_manager.config_dir / "ollama.json").read_bytes()
+    notices = []
+    provider_manager.add_change_listener(lambda *args: notices.append(args))
+
+    def fail(*args):
+        raise OSError("fixture write failed")
+
+    monkeypatch.setattr(provider_manager, "_write_provider_config", fail)
+    with pytest.raises(OSError):
+        provider_manager.update_provider("ollama", {"enabled": not original.enabled})
+    assert provider_manager.get_provider("ollama") is original
+    assert (provider_manager.config_dir / "ollama.json").read_bytes() == committed
+    assert notices == []
