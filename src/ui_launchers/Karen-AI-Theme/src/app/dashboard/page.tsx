@@ -561,9 +561,9 @@ function DashboardWorkspace() {
               />
             </Sidebar>
 
-            <SidebarInset className="karen-workspace-grid flex min-h-0 flex-1 flex-col bg-transparent">
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-2 md:p-3">
-                <div className="karen-surface flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl">
+            <SidebarInset className="karen-workspace-grid flex min-h-0 min-w-0 flex-1 flex-col bg-transparent">
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-2 md:p-3">
+                <div className="karen-surface flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl">
                   <div
                     id="persistent-karen-panel"
                     ref={karenPanelRef}
@@ -607,7 +607,7 @@ function DashboardWorkspace() {
                     className={
                       activeMainView === "chat" && backendStatus === "ready"
                         ? "hidden"
-                        : "min-h-0 flex-1 overflow-y-auto overscroll-contain"
+                        : "min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain"
                     }
                   >
                     {backendGate ?? (activeMainView === "chat" ? null : currentViewContent)}
