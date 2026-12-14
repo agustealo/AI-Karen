@@ -9,7 +9,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { AudioLines, RefreshCw, Settings2, ShieldCheck } from "lucide-react";
+import { RefreshCw, Settings2, ShieldCheck } from "lucide-react";
 
 import { KarenBrowserDictationCapture } from "../KarenBrowserDictationCapture";
 import { KarenLocalDictationCapture } from "../KarenLocalDictationCapture";
@@ -199,15 +199,11 @@ export function KarenCopilotVoiceDock({
       aria-label="Copilot voice controls"
       className="shrink-0 min-w-0 px-2 py-1.5 sm:px-3"
     >
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2">
         {personaControls && <div data-testid="karen-copilot-persona-footer" className="min-w-0 max-w-full">
           {personaControls}
         </div>}
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="inline-flex items-center gap-1.5 text-sm font-semibold">
-            <AudioLines className="h-4 w-4 text-primary" aria-hidden="true" />
-            Voice
-          </span>
+        <div className={open ? "flex min-w-0 flex-1 items-center" : "sr-only"}>
           <span data-testid="karen-copilot-voice-listening"
             className="sr-only">
             Listen: {disabled ? "Dictation paused" :
@@ -220,7 +216,7 @@ export function KarenCopilotVoiceDock({
             Speak: {outputLabel}
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5 sm:gap-2">
           {!disabled && (
             <KarenLocalDictationCapture key={listenCycle}
               port={port} onAvailabilityChange={onListeningAvailability} />
@@ -241,6 +237,8 @@ export function KarenCopilotVoiceDock({
             </div>
           )}
           <button type="button"
+            aria-label={open ? "Hide voice options" : "Voice options"}
+            title={open ? "Hide voice options" : "Voice options"}
             aria-expanded={open}
             aria-controls="karen-copilot-voice-options"
             onClick={() => {
@@ -251,9 +249,9 @@ export function KarenCopilotVoiceDock({
                 void refresh(++epoch.current);
               }
             }}
-            className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-input px-3 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring">
-            <Settings2 className="h-4 w-4" aria-hidden="true" />
-            {open ? "Hide voice options" : "Voice options"}
+            className="inline-flex min-h-11 min-w-11 items-center justify-center gap-2 rounded-xl border border-input px-2.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring sm:px-3">
+            <Settings2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="hidden sm:inline">{open ? "Hide voice options" : "Voice options"}</span>
           </button>
         </div>
       </div>
