@@ -56,6 +56,7 @@ from ai_karen_engine.config.llm_provider_config import (
 )
 from ai_karen_engine.config.provider_execution_resolver import (
     ProviderExecutionSpec,
+    get_bound_provider_enablement,
     resolve_provider_execution,
 )
 
@@ -726,6 +727,13 @@ class LLMRegistry:
         if not registration:
             return False
 
+        if name in {"ollama", "ollama-local"}:
+            try:
+                if get_bound_provider_enablement(name) is not True:
+                    return False
+            except Exception:
+                return False
+
         if not registration.requires_api_key:
             return True
 
@@ -858,7 +866,11 @@ class LLMRegistry:
                     )
 
                     if spec.adapter_class in {"OpenAIProvider", "OpenAICompatibleProvider"}:
-                        init_kwargs.setdefault("provider_name", resolved_name)
+                        if resolved_name in {"ollama", "ollama-local"}:
+                            init_kwargs["provider_name"] = resolved_name
+                            init_kwargs.setdefault("base_url", spec.base_url)
+                        else:
+                            init_kwargs.setdefault("provider_name", resolved_name)
 
                     if spec.requires_base_url and not init_kwargs.get("base_url"):
                         logger.debug(
