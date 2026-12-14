@@ -18,6 +18,22 @@ class MemoryRelevancePredictor(BasePredictor):
     cues accumulate more conservatively.
     """
 
+    # Shared with prompt continuity selection; these questions refer to open work,
+    # unlike the personal-fact cues in the broader direct recall inventory.
+    DIRECT_CONTINUITY_QUESTION_CUES = (
+        "what did i leave unfinished",
+        "what did we leave unfinished",
+        "what is left",
+        "what's left",
+        "what should i do next",
+        "what should we do next",
+        "next step",
+        "next steps",
+        "still need",
+        "follow up",
+        "unfinished",
+    )
+
     DIRECT_RECALL_CUES = (
         "my name",
         "what is my name",
@@ -34,17 +50,7 @@ class MemoryRelevancePredictor(BasePredictor):
         "upcoming interview",
         "coming up",
         "what do you know about me",
-        "what did i leave unfinished",
-        "what did we leave unfinished",
-        "what is left",
-        "what's left",
-        "what should i do next",
-        "what should we do next",
-        "next step",
-        "next steps",
-        "still need",
-        "follow up",
-        "unfinished",
+        *DIRECT_CONTINUITY_QUESTION_CUES,
         "my wife",
         "my husband",
         "my partner",

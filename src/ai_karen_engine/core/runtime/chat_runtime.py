@@ -8531,7 +8531,12 @@ class ChatRuntime:
             if msg.get("role") == "user":
                 latest_user_text = str(msg.get("content") or "").strip().casefold()
                 break
+        from ai_karen_engine.core.intelligence.ml.predictors.memory_relevance import (
+            MemoryRelevancePredictor,
+        )
+
         explicit_cues = (
+            *MemoryRelevancePredictor.DIRECT_CONTINUITY_QUESTION_CUES,
             "continue",
             "resume",
             "pick up",
@@ -8541,13 +8546,10 @@ class ChatRuntime:
             "what should i do",
             "my tasks",
             "open loop",
-            "unfinished",
-            "next step",
             "agenda",
             "todo",
             "to-do",
             "pending",
-            "follow up",
             "follow-up",
             "remind",
         )

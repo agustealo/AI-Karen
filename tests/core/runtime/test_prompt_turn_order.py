@@ -524,3 +524,24 @@ def test_adaptive_continuity_selection_omits_unrelated_and_keeps_relevant_or_res
         [unrelated_item, matched_item],
     )
     assert [c["id"] for c in resumed] == ["loop-1", "loop-2"]
+
+
+@pytest.mark.parametrize("question", [
+    "What should we do next?", "What is left?", "What's left?",
+    "What do we still need to finish?", "What did we leave unfinished?",
+])
+def test_recognized_continuity_questions_keep_unmatched_resume_evidence(question):
+    from ai_karen_engine.core.intelligence.ml.predictors.memory_relevance import MemoryRelevancePredictor
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+
+    candidate = {
+        "id": "loop-estimate", "subject": "finish the client estimate",
+        "urgency": "normal", "reason_codes": ["unfinished_work", "resume_primary"],
+    }
+    assert MemoryRelevancePredictor.heuristic_score(question) >= 0.75
+    assert ChatRuntime._select_prompt_continuity_items(
+        [{"role": "user", "content": question}], [candidate],
+    ) == [candidate]
+    assert ChatRuntime._select_prompt_continuity_items(
+        [{"role": "user", "content": "What is my name?"}], [candidate],
+    ) == []
