@@ -394,7 +394,7 @@ async def test_refresh_rotation_and_audit_require_database_commit(fail_commit):
 
 def middleware():
     instance = object.__new__(SecureAuthMiddleware)
-    instance.is_public_endpoint = lambda path: path.startswith("/api/auth/login")
+    instance.is_public_endpoint = lambda path, method: method == "POST" and path == "/api/auth/login"
     instance._extract_token_from_request = lambda request: "signed-token"
     instance._extract_session_token_from_request = lambda request: None
     instance._verify_access_token = lambda value: {
@@ -416,7 +416,7 @@ async def test_middleware_uses_backend_roles_not_stale_jwt_claims(monkeypatch):
 
     monkeypatch.setattr(auth_facade, "get_auth_service", auth_svc)
     result = await middleware().get_current_user(
-        SimpleNamespace(url=SimpleNamespace(path="/api/auth/me"))
+        SimpleNamespace(method="GET", url=SimpleNamespace(path="/api/auth/me"))
     )
     assert result["user_id"] == USER_ID
     assert result["tenant_id"] == TENANT_ID
@@ -435,7 +435,7 @@ async def test_middleware_refuses_revoked_or_rotated_token(monkeypatch):
 
     with pytest.raises(AuthenticationError, match="Session expired or revoked") as exc:
         await middleware().get_current_user(
-            SimpleNamespace(url=SimpleNamespace(path="/api/auth/me"))
+            SimpleNamespace(method="GET", url=SimpleNamespace(path="/api/auth/me"))
         )
     assert exc.value.status_code == 401
 
@@ -450,7 +450,7 @@ async def test_middleware_refuses_cross_tenant_active_session(monkeypatch):
     monkeypatch.setattr(auth_facade, "get_auth_service", auth_svc)
     with pytest.raises(AuthenticationError, match="identity or tenant mismatch") as exc:
         await middleware().get_current_user(
-            SimpleNamespace(url=SimpleNamespace(path="/api/auth/me"))
+            SimpleNamespace(method="GET", url=SimpleNamespace(path="/api/auth/me"))
         )
     assert exc.value.status_code == 401
 
@@ -463,7 +463,7 @@ async def test_middleware_fails_closed_when_database_unavailable(monkeypatch):
     monkeypatch.setattr(auth_facade, "get_auth_service", auth_svc)
     with pytest.raises(AuthenticationError, match="Session verification unavailable") as exc:
         await middleware().get_current_user(
-            SimpleNamespace(url=SimpleNamespace(path="/api/auth/me"))
+            SimpleNamespace(method="GET", url=SimpleNamespace(path="/api/auth/me"))
         )
     assert exc.value.status_code == 503
     assert "private" not in str(exc.value)
@@ -476,7 +476,7 @@ async def test_public_login_remains_unauthenticated_without_valid_session(monkey
 
     monkeypatch.setattr(auth_facade, "get_auth_service", auth_svc)
     result = await middleware().get_current_user(
-        SimpleNamespace(url=SimpleNamespace(path="/api/auth/login"))
+        SimpleNamespace(method="POST", url=SimpleNamespace(path="/api/auth/login"))
     )
     assert result["authenticated"] is False
     assert result["tenant_id"] is None

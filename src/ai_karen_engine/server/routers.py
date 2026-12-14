@@ -16,6 +16,7 @@ from typing import Any, Iterable
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 
 from ai_karen_engine.api_routes.training.data import router as training_data_router
 from ai_karen_engine.api_routes.agents.runtime import router as agent_runtime_router
@@ -220,9 +221,20 @@ def _http_error(exc: HTTPException) -> JSONResponse:
 def configure_authentication_middleware(app: FastAPI) -> None:
     """Install the fail-closed global authenticated-request boundary."""
     auth_middleware = get_auth_middleware()
+    # Only delegate preflights when an actual inner CORS middleware will
+    # terminate them. Never grant a session exemption to an OPTIONS handler.
+    cors_installed = any(item.cls is CORSMiddleware for item in app.user_middleware)
 
     async def authenticate_and_dispatch(request: Request, call_next):
         path = request.url.path
+
+        if (
+            cors_installed
+            and request.method == "OPTIONS"
+            and "origin" in request.headers
+            and "access-control-request-method" in request.headers
+        ):
+            return await call_next(request)
 
         if auth_config.should_bypass_auth():
             try:

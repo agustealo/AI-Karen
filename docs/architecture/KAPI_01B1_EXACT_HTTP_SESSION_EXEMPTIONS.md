@@ -31,3 +31,11 @@ dispatch tests with controlled rejecting authentication. Update native
 webhook test double signature without changing webhook assertions.
 Exact-head CI, independent review, first-boot and signed-in local proof
 remain required. No gate weakened.
+
+Independent review follow-up: preserve credential-free CORS preflights only
+when actual inner CORSMiddleware is installed and the request has its
+preflight headers. CORS terminates the request, not an OPTIONS handler.
+No anonymous action authorization is granted. Regression covers allowed
+and denied origins, ordinary OPTIONS and protected POST, including no-CORS
+composition. Update durable-session and personal pairing fixture signatures
+without weakening existing session assertions.

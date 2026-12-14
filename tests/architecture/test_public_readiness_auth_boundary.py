@@ -15,6 +15,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 
 from ai_karen_engine.api_routes.monitoring.probes import router as probe_router
@@ -50,6 +51,7 @@ def _canonical_auth_configuration(rejecting_auth):
         "Request": Request,
         "HTTPException": HTTPException,
         "JSONResponse": JSONResponse,
+        "CORSMiddleware": CORSMiddleware,
         "get_auth_middleware": lambda: rejecting_auth,
         "auth_config": SimpleNamespace(should_bypass_auth=lambda: False),
         "AuthenticationError": AuthenticationError,
@@ -300,3 +302,47 @@ def test_canonical_boundary_does_not_reintroduce_prefix_exemptions():
                 response = client.request(method, path)
                 assert response.status_code == (200 if (method, path) in allowed else 401)
     assert set(calls) == allowed
+
+
+def test_cors_preflight_is_terminated_by_transport_not_anonymous_handlers():
+    class RejectingAuth:
+        def is_public_endpoint(self, path, method):
+            return SecureAuthMiddleware.is_public_endpoint(self, path, method)
+
+        async def authenticate_request(self, request):
+            raise AuthenticationError("Authentication required", 401)
+
+    calls = []
+
+    async def handler():
+        calls.append(True)
+        return {"executed": True}
+
+    for with_cors in (True, False):
+        app = FastAPI()
+        if with_cors:
+            app.add_middleware(
+                CORSMiddleware, allow_origins=["https://workspace.example"],
+                allow_methods=["GET", "POST"], allow_headers=["content-type"],
+                allow_credentials=True,
+            )
+        _canonical_auth_configuration(RejectingAuth())(app)
+        app.add_api_route("/api/auth/login", handler, methods=["POST", "OPTIONS"])
+        app.add_api_route("/private", handler, methods=["POST", "OPTIONS"])
+        headers = {
+            "Origin": "https://workspace.example",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        }
+        with TestClient(app) as client:
+            for path in ("/api/auth/login", "/private"):
+                response = client.options(path, headers=headers)
+                assert response.status_code == (200 if with_cors else 401)
+                if with_cors:
+                    assert response.headers["access-control-allow-origin"] == headers["Origin"]
+                denied = client.options(path, headers={**headers, "Origin": "https://denied.example"})
+                assert denied.status_code == (400 if with_cors else 401)
+                assert client.options(path).status_code == 401
+                assert client.options(path, headers={"Origin": headers["Origin"]}).status_code == 401
+            assert client.post("/private", headers={"Origin": headers["Origin"]}).status_code == 401
+        assert not calls
