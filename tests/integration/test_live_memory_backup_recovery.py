@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ai_karen_engine.core.memory.protocols import VaultContext
 from ai_karen_engine.core.memory.types import MemoryEntry, MemoryMetadata
 from ai_karen_engine.platform.memory.postgres.ledger_models import (
-    Base, ConsentScope, MemoryAssertion, MemoryEvent, RetentionPolicy,
+    Base, ConsentScope, MemoryAssertion, MemoryEvent, ProfileFact, RetentionPolicy,
 )
 from ai_karen_engine.platform.memory.postgres.vault import (
     NeuroVaultAuthorizationError, PostgresNeuroVault,
@@ -156,7 +156,7 @@ async def test_live_backup_restore_rewinds_revocation_and_refuses_populated_targ
             await conn.run_sync(
                 Base.metadata.create_all,
                 tables=[model.__table__ for model in (
-                    MemoryEvent, MemoryAssertion, ConsentScope, RetentionPolicy,
+                    MemoryEvent, MemoryAssertion, ProfileFact, ConsentScope, RetentionPolicy,
                 )],
             )
         source_sessions = async_sessionmaker(source, expire_on_commit=False)
