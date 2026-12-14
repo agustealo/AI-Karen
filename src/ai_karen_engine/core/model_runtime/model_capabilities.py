@@ -47,9 +47,13 @@ class ModelCapabilityQualification:
             return False
         if self.passed_cases < 0 or self.passed_cases > self.total_cases:
             return False
-        if expected_digest is not None:
-            if not self.model_digest or self.model_digest != expected_digest:
-                return False
+        # A mutable model tag is not evidence of the evaluated revision.
+        # Callers must attest the executed digest; absent or blank identity
+        # cannot be qualified, even when the stored status says QUALIFIED.
+        if not isinstance(expected_digest, str) or not expected_digest.strip():
+            return False
+        if not self.model_digest or self.model_digest != expected_digest:
+            return False
         return True
 
 

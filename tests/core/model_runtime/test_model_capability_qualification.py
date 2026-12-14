@@ -71,3 +71,34 @@ def test_qualified_capability_requires_valid_evidence_and_digest_match() -> None
         )
     }
     assert is_model_qualified_for_capability(bad, ModelCapability.SEMANTIC_ASSESSMENT) is False
+
+
+def test_qualification_without_executed_model_digest_fails_closed() -> None:
+    qualified = ModelCapabilityQualification(
+        model_id="candidate-model:latest",
+        capability=ModelCapability.SEMANTIC_ASSESSMENT,
+        status=CapabilityQualificationStatus.QUALIFIED,
+        model_digest="sha256:aaa111",
+        evidence_version="premise_calibration_v2",
+        passed_cases=12,
+        total_cases=12,
+    )
+    records = {ModelCapability.SEMANTIC_ASSESSMENT: qualified}
+    assert qualified.is_eligible() is False
+    for unverified in (None, "", "  "):
+        assert is_model_qualified_for_capability(
+            records, ModelCapability.SEMANTIC_ASSESSMENT,
+            expected_digest=unverified,
+        ) is False
+
+    missing_recorded_digest = ModelCapabilityQualification(
+        model_id=qualified.model_id,
+        capability=qualified.capability,
+        status=qualified.status,
+        model_digest=None,
+        evidence_version=qualified.evidence_version,
+        passed_cases=qualified.passed_cases,
+        total_cases=qualified.total_cases,
+    )
+    assert missing_recorded_digest.is_eligible(expected_digest="sha256:aaa111") is False
+    assert qualified.is_eligible(expected_digest="sha256:aaa111") is True
