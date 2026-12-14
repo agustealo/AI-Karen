@@ -409,3 +409,61 @@ async def test_registered_default_chat_omits_inert_real_execution_decision(tmp_p
     shape = result.metadata["consumer_token_telemetry"]["assembled_shape"]
     assert shape["messages"] == 2 and shape["other_prefix_chars"] == 0
     assert shape["content_chars"] == len(_EVIDENCE_FIRST_INSTRUCTION) + len(active["content"])
+
+
+def test_static_evidence_contract_precedes_dynamic_turn_context_for_prefix_caching():
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import _EVIDENCE_FIRST_INSTRUCTION
+
+    assembler = PromptAssembler(registry=None)
+    turn_a = assembler.assemble_snapshot(
+        PromptAssemblyRequest(
+            system_policy="Follow platform safety rules.",
+            tenant_policy="Tenant A policy.",
+            profile={"preferred_name": "Aria"},
+            cortex_intent="explain",
+            memory_items=[{"id": "m-1", "content": "Lives in Portland", "source": "profile"}],
+            continuity_items=[
+                {
+                    "id": "c-1",
+                    "subject": "finish draft",
+                    "urgency": "normal",
+                    "confidence": 0.9,
+                    "reason_codes": ["unfinished_work"],
+                }
+            ],
+            messages=[{"role": "user", "content": "Compare RAM and SSD."}],
+        )
+    )
+    turn_b = assembler.assemble_snapshot(
+        PromptAssemblyRequest(
+            system_policy="Follow platform safety rules.",
+            tenant_policy="Tenant A policy.",
+            profile={"preferred_name": "Marcus"},
+            cortex_intent="summarize",
+            memory_items=[{"id": "m-2", "content": "Uses Rust", "source": "profile"}],
+            continuity_items=[
+                {
+                    "id": "c-2",
+                    "subject": "review deployment",
+                    "urgency": "high",
+                    "confidence": 0.85,
+                    "reason_codes": ["pending_task"],
+                }
+            ],
+            messages=[{"role": "user", "content": "Compare HTTP and HTTPS."}],
+        )
+    )
+
+    sources_a = [m.get("source") for m in turn_a.messages]
+    assert sources_a[:3] == [
+        "system_policy",
+        "tenant_policy",
+        "evidence_first_conversation_contract",
+    ]
+    contract_idx = sources_a.index("evidence_first_conversation_contract")
+    for dynamic_source in ("profile", "cortex_intent", "memory_0", "proactive_continuity_0"):
+        assert contract_idx < sources_a.index(dynamic_source)
+    assert turn_a.messages[:3] == turn_b.messages[:3]
+    assert turn_a.messages[contract_idx]["content"] == _EVIDENCE_FIRST_INSTRUCTION
+    assert turn_a.messages[-1]["content"] == "Compare RAM and SSD."
+    assert turn_b.messages[-1]["content"] == "Compare HTTP and HTTPS."

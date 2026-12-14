@@ -10,7 +10,10 @@ import logging
 from ai_karen_engine.config.user_profiles import UserProfilesManager
 from ai_karen_engine.config.config_manager import get_config
 from ai_karen_engine.core.runtime.degraded_mode import get_degraded_mode_manager
-from ai_karen_engine.services.formatting.settings_manager import SettingsManager
+from ai_karen_engine.services.formatting.settings_manager import (
+    SettingsManager,
+    get_settings_manager,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -30,11 +33,10 @@ class UserPrefs:
     profile_assignments: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
-@lru_cache(maxsize=1)
 def _get_settings_manager() -> SettingsManager:
-    """Return a cached SettingsManager instance."""
+    """Return the canonical shared SettingsManager instance without stale caching."""
 
-    return SettingsManager()
+    return get_settings_manager()
 
 
 @lru_cache(maxsize=1)

@@ -7,6 +7,7 @@ provider selection, encrypted API key storage, and local model discovery.
 
 from __future__ import annotations
 
+import inspect
 import re
 import asyncio
 import uuid
@@ -814,11 +815,44 @@ async def delete_consumer_model_key(
     return {"locally_deleted": True, "provider_revocation_verified": False}
 
 
+def _extract_settings_tenant_id(current_user: Any) -> Optional[str]:
+    """Return an explicit non-default tenant_id when present on the authenticated principal."""
+    raw = (
+        current_user.get("tenant_id")
+        if isinstance(current_user, dict)
+        else getattr(current_user, "tenant_id", None)
+    )
+    resolved = str(raw or "").strip()
+    if not resolved or resolved.lower() == "default":
+        return None
+    return resolved
+
+
+def _read_scoped_setting(
+    settings: Any, tenant_id: Optional[str], key: str, default: Any = None
+) -> Any:
+    if tenant_id and hasattr(settings, "get_tenant_setting"):
+        return settings.get_tenant_setting(tenant_id, key, default)
+    return settings.get_setting(key, default)
+
+
+def _write_scoped_setting(
+    settings: Any, tenant_id: Optional[str], key: str, value: Any, *, save: bool = False
+) -> None:
+    if tenant_id and hasattr(settings, "set_tenant_setting"):
+        settings.set_tenant_setting(tenant_id, key, value, save=save)
+    else:
+        settings.set_setting(key, value, save=save)
+
+
 @router.get("", response_model=ModelSettingsResponse)
 async def get_model_settings(
     current_user: Any = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get all model settings including provider details."""
+    tenant_id = _extract_settings_tenant_id(current_user)
+    if tenant_id and "tenant_id" in inspect.signature(build_model_settings_payload).parameters:
+        return await build_model_settings_payload(tenant_id=tenant_id)
     return await build_model_settings_payload()
 
 
@@ -835,6 +869,25 @@ async def update_model_settings(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin privileges required to update model settings",
+        )
+
+    tenant_id = _extract_settings_tenant_id(current_user)
+    mutates_global_infra = any(
+        value is not None
+        for value in (
+            request.base_url,
+            request.runtime_source,
+            request.api_key,
+            request.api_key_header,
+            request.api_key_prefix,
+            request.custom_headers,
+        )
+    ) or bool(request.clear_api_key)
+    env = (os.getenv("ENVIRONMENT") or os.getenv("KARI_ENV") or "development").strip().lower()
+    if mutates_global_infra and env == "production" and "super_admin" not in roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super-admin privileges required to mutate shared provider infrastructure in production",
         )
 
     settings = get_settings_manager()
@@ -870,23 +923,27 @@ async def update_model_settings(
 
     # Connection edits identify their target provider but must not silently
     # replace the workspace's default model. Only a complete model choice
-    # requests a new default.
+    # requests a new default. Workspace defaults are tenant-scoped whenever an
+    # authenticated tenant_id is present so one tenant's admin cannot mutate
+    # another tenant's default model or chat response mode.
     if request.provider and request.model:
         normalized_provider = _normalize_provider_id(request.provider)
-        settings.set_setting("provider", normalized_provider, save=False)
+        _write_scoped_setting(settings, tenant_id, "provider", normalized_provider, save=False)
 
     if request.runtime_source is not None:
         settings.set_setting("model_providers.ollama.runtime_source", request.runtime_source, save=False)
 
     if request.chat_response_mode is not None:
-        settings.set_setting("chat_response_mode", request.chat_response_mode, save=False)
+        _write_scoped_setting(settings, tenant_id, "chat_response_mode", request.chat_response_mode, save=False)
 
     if request.model:
-        settings.set_setting("model", request.model, save=False)
-        settings.set_setting("last_selected_model", request.model, save=False)
+        _write_scoped_setting(settings, tenant_id, "model", request.model, save=False)
+        _write_scoped_setting(settings, tenant_id, "last_selected_model", request.model, save=False)
 
     if request.provider and request.model:
-        settings.set_setting(
+        _write_scoped_setting(
+            settings,
+            tenant_id,
             f"model_providers.{_normalize_provider_id(request.provider)}.last_model",
             request.model,
             save=False,
@@ -1013,6 +1070,8 @@ async def update_model_settings(
             get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
         except: pass
 
+    if tenant_id and "tenant_id" in inspect.signature(build_model_settings_payload).parameters:
+        return await build_model_settings_payload(tenant_id=tenant_id)
     return await build_model_settings_payload()
 
 
@@ -1410,7 +1469,9 @@ async def validate_provider_settings(
         return unverified
 
 
-async def build_model_settings_payload() -> Dict[str, Any]:
+async def build_model_settings_payload(
+    tenant_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Build the canonical ModelSettingsResponse dictionary."""
     settings = get_settings_manager()
     provider_manager = get_provider_config_manager()
@@ -1426,8 +1487,8 @@ async def build_model_settings_payload() -> Dict[str, Any]:
     health_monitor = canonical_registry.health_monitor
 
     all_providers = provider_manager.list_providers()
-    active_provider_id = _normalize_provider_id(settings.get_setting("provider"))
-    active_model = settings.get_setting("model")
+    active_provider_id = _normalize_provider_id(_read_scoped_setting(settings, tenant_id, "provider"))
+    active_model = _read_scoped_setting(settings, tenant_id, "model")
 
     providers_payload = []
     for provider in all_providers:
@@ -1606,7 +1667,12 @@ async def build_model_settings_payload() -> Dict[str, Any]:
             api_key_configured=api_key_status == "configured",
             api_key_env_var=provider.authentication.api_key_env_var if provider.authentication else None,
             models=p_models,
-            selected_model=_normalize_selected_model_for_provider(provider.name, override.get("last_model") or provider.default_model),
+            selected_model=_normalize_selected_model_for_provider(
+                provider.name,
+                _read_scoped_setting(settings, tenant_id, f"model_providers.{provider.name}.last_model")
+                or override.get("last_model")
+                or provider.default_model,
+            ),
             base_url=override.get("base_url"),
             api_key_header=str(override.get("api_key_header", provider.authentication.api_key_header if provider.authentication else "Authorization")),
             api_key_prefix=str(override.get("api_key_prefix", provider.authentication.api_key_prefix if provider.authentication else "Bearer")),
@@ -1650,7 +1716,7 @@ async def build_model_settings_payload() -> Dict[str, Any]:
         "fallback_hierarchy": list(settings.get_setting("llm_providers.fallback_hierarchy") or [
             "builtin_transformers", "fallback", "openai", "gemini"
         ]),
-        "chat_response_mode": settings.get_setting("chat_response_mode", "streaming_first"),
+        "chat_response_mode": _read_scoped_setting(settings, tenant_id, "chat_response_mode", "streaming_first"),
     }
 
 

@@ -873,14 +873,20 @@ class ChatRuntime:
             )
 
             settings = get_settings_manager()
-            provider = str(settings.get_setting("provider") or "").strip()
-            model = str(settings.get_setting("model") or "").strip()
+            tenant_id = getattr(getattr(request, "context", None), "tenant_id", None)
+            def _read_setting(key: str) -> Any:
+                if tenant_id and hasattr(settings, "get_tenant_setting"):
+                    return settings.get_tenant_setting(tenant_id, key)
+                return settings.get_setting(key)
+
+            provider = str(_read_setting("provider") or "").strip()
+            model = str(_read_setting("model") or "").strip()
             if not provider or not model or model == "auto":
                 return
             # A per-provider last_model is written only when the administrator
             # actually saves a provider/model choice. The historical default
             # settings.json values must never become forced model requests.
-            if settings.get_setting(f"model_providers.{provider}.last_model") != model:
+            if _read_setting(f"model_providers.{provider}.last_model") != model:
                 return
 
             registry = get_provider_registry_service()
