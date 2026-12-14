@@ -26,7 +26,6 @@ from ai_karen_engine.core.model_runtime.provider_health_monitor import (
 from ai_karen_engine.core.model_runtime.provider_registry_service import (
     get_provider_registry_service,
 )
-from ai_karen_engine.services.cache import get_response_cache
 from ai_karen_engine.services.audit.audit_logging import get_audit_logger
 
 logger = logging.getLogger(__name__)
@@ -167,8 +166,6 @@ class ErrorResponseService:
     def __init__(self):
         self.classification_rules = self._initialize_classification_rules()
         self._provider_health_cache: Dict[str, ProviderHealthInfo] = {}
-        self._cache_ttl = 300  # 5 minutes
-        self._response_cache = get_response_cache()
         self.logger = logging.getLogger(__name__)
         self._audit_logger = get_audit_logger()
 
@@ -180,9 +177,11 @@ class ErrorResponseService:
         provider_name: Optional[str] = None,
         additional_context: Optional[Dict[str, Any]] = None,
         use_ai_analysis: bool = True,
+        *,
+        include_provider_health: bool = True,
     ) -> IntelligentErrorResponse:
         """
-        Analyze an error and generate a response with caching
+        Analyze an error without sharing response content across requests
 
         Args:
             error_message: The error message to analyze
@@ -191,26 +190,11 @@ class ErrorResponseService:
             provider_name: Optional provider name that caused the error
             additional_context: Optional additional context data
             use_ai_analysis: Ignored (AI analysis was retired)
+            include_provider_health: Allow trusted internal provider diagnostics
 
         Returns:
             IntelligentErrorResponse with analysis and guidance
         """
-        # Check cache first for common error patterns
-        cached_response = self._response_cache.get_cached_response(
-            error_message, error_type, provider_name
-        )
-        if cached_response:
-            logger.debug("Serving cached error response")
-
-            # Audit log cache hit
-            self._audit_logger.log_response_cache_event(
-                cache_hit=True,
-                error_category=cached_response.get("category"),
-                additional_context=additional_context,
-            )
-
-            return IntelligentErrorResponse(**cached_response)
-
         context = ErrorContext(
             error_message=error_message,
             error_type=error_type,
@@ -227,7 +211,7 @@ class ErrorResponseService:
                 response_data = rule.format_response(context)
 
                 # Add provider health information if available
-                if provider_name:
+                if include_provider_health and provider_name:
                     provider_health = self._get_provider_health(provider_name)
                     if provider_health:
                         health_dict = self._format_provider_health_dict(provider_health, provider_name)
@@ -250,9 +234,9 @@ class ErrorResponseService:
                 self._audit_logger.log_error_response_generated(
                     error_category=response.category.value,
                     error_severity=response.severity.value,
-                    provider_name=provider_name,
+                    provider_name=provider_name if include_provider_health else None,
                     ai_analysis_used=False,
-                    response_cached=True,
+                    response_cached=False,
                     user_id=additional_context.get("user_id")
                     if additional_context
                     else None,
@@ -264,21 +248,19 @@ class ErrorResponseService:
                     else None,
                 )
 
-                # Cache rule-based response
-                self._cache_response_if_cacheable(
-                    response, error_message, error_type, provider_name
-                )
                 return response
 
         # Fallback for unclassified errors using local classification
-        logger.info(f"Using rule-based fallback for error: {error_message}")
-        fallback_response = self._create_fallback_response(context)
+        logger.info("Using rule-based error fallback")
+        fallback_response = self._create_fallback_response(
+            context, include_provider_health=include_provider_health,
+        )
 
         # Audit log fallback response
         self._audit_logger.log_error_response_generated(
             error_category=fallback_response.category.value,
             error_severity=fallback_response.severity.value,
-            provider_name=provider_name,
+            provider_name=provider_name if include_provider_health else None,
             ai_analysis_used=False,
             response_cached=False,
             user_id=additional_context.get("user_id") if additional_context else None,
@@ -289,12 +271,6 @@ class ErrorResponseService:
             if additional_context
             else None,
         )
-
-        # Cache fallback responses only if they're category-specific (not UNKNOWN)
-        if fallback_response.category != ErrorCategory.UNKNOWN:
-            self._cache_response_if_cacheable(
-                fallback_response, error_message, error_type, provider_name
-            )
 
         return fallback_response
 
@@ -507,7 +483,7 @@ class ErrorResponseService:
         return ErrorCategory.UNKNOWN
 
     def _create_fallback_response(
-        self, context: ErrorContext
+        self, context: ErrorContext, *, include_provider_health: bool = True
     ) -> IntelligentErrorResponse:
         """Create a fallback response for unclassified errors using local classification"""
         # Try to classify the error locally first
@@ -527,11 +503,11 @@ class ErrorResponseService:
             "contact_admin": fallback_data.get("contact_admin", False),
             "retry_after": fallback_data.get("retry_after"),
             "help_url": fallback_data.get("help_url"),
-            "technical_details": f"Error: {context.error_message}",
+            "technical_details": None,
         }
 
         # Add provider health information if available
-        if context.provider_name:
+        if include_provider_health and context.provider_name:
             provider_health = self._get_provider_health(context.provider_name)
             if provider_health:
                 health_dict = self._format_provider_health_dict(provider_health, context.provider_name)
@@ -586,77 +562,6 @@ class ErrorResponseService:
         """Get cached provider health status"""
         health_monitor = get_health_monitor()
         return health_monitor.get_provider_health(provider_name)
-
-    def _cache_response_if_cacheable(
-        self,
-        response: IntelligentErrorResponse,
-        error_message: str,
-        error_type: Optional[str] = None,
-        provider_name: Optional[str] = None,
-    ) -> None:
-        """Cache response if it's a cacheable error type to prevent repeated failures"""
-        # Cache responses for stable error categories
-        cacheable_categories = [
-            ErrorCategory.API_KEY_MISSING,
-            ErrorCategory.API_KEY_INVALID,
-            ErrorCategory.AUTHENTICATION,
-            ErrorCategory.AUTHORIZATION,
-            ErrorCategory.VALIDATION_ERROR,
-            ErrorCategory.RATE_LIMIT,
-            ErrorCategory.DATABASE_ERROR,
-            ErrorCategory.SYSTEM_ERROR,
-        ]
-
-        if response.category in cacheable_categories:
-            response_dict = {
-                "title": response.title,
-                "summary": response.summary,
-                "category": response.category,
-                "severity": response.severity,
-                "next_steps": response.next_steps,
-                "provider_health": response.provider_health,
-                "contact_admin": response.contact_admin,
-                "retry_after": response.retry_after,
-                "help_url": response.help_url,
-                "technical_details": response.technical_details,
-            }
-
-            # Set cache TTL based on error category
-            cache_ttl = self._get_cache_ttl_for_category(response.category)
-
-            self._response_cache.cache_response(
-                error_message,
-                response_dict,
-                error_type,
-                provider_name,
-                custom_ttl=cache_ttl,
-            )
-            logger.debug(
-                f"Cached response for error category: {response.category} (TTL: {cache_ttl}s)"
-            )
-
-            # Audit log response caching
-            self._audit_logger.log_response_cache_event(
-                cache_hit=False, error_category=response.category.value
-            )
-
-    def _get_cache_ttl_for_category(self, category: ErrorCategory) -> int:
-        """Get appropriate cache TTL based on error category"""
-        # Different categories have different cache durations
-        cache_ttls = {
-            ErrorCategory.API_KEY_MISSING: 3600,  # 1 hour - stable until config changes
-            ErrorCategory.API_KEY_INVALID: 1800,  # 30 minutes - may be fixed quickly
-            ErrorCategory.AUTHENTICATION: 300,  # 5 minutes - session issues change frequently
-            ErrorCategory.AUTHORIZATION: 1800,  # 30 minutes - permissions change less frequently
-            ErrorCategory.VALIDATION_ERROR: 600,  # 10 minutes - input validation is stable
-            ErrorCategory.RATE_LIMIT: 900,  # 15 minutes - rate limits reset periodically
-            ErrorCategory.DATABASE_ERROR: 180,  # 3 minutes - database issues may be transient
-            ErrorCategory.SYSTEM_ERROR: 300,  # 5 minutes - system errors may be transient
-            ErrorCategory.PROVIDER_DOWN: 120,  # 2 minutes - provider status changes quickly
-            ErrorCategory.NETWORK_ERROR: 60,  # 1 minute - network issues are often transient
-        }
-
-        return cache_ttls.get(category, self._cache_ttl)  # Default to 5 minutes
 
     def _initialize_classification_rules(self) -> List[ErrorClassificationRule]:
         """Initialize error classification rules"""
