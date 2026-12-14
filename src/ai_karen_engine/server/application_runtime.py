@@ -154,6 +154,40 @@ async def initialize_application_channel_host(app: FastAPI) -> None:
     )
 
 
+async def _warm_postgres_connection_pool(
+    *, concurrency: int = 4, timeout_seconds: float = 5.0
+) -> bool:
+    """Establish bounded initial asyncpg connections on the canonical PostgresEngine.
+
+    Prevents cold-pool first-request NeuroRecall 300ms cancellation storms after
+    process restart without relaxing recall budgets or adding a second pool.
+    Never performs model inference or blocks application startup on DB outage.
+    """
+    import asyncio
+    from sqlalchemy import text
+    from ai_karen_engine.persistence.postgres import get_postgres_engine
+
+    async def _ping() -> None:
+        engine = get_postgres_engine()
+        async with engine.get_async_session() as session:
+            await session.execute(text("SELECT 1"))
+
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            await asyncio.gather(*(_ping() for _ in range(max(1, concurrency))))
+        logger.info(
+            "postgres_pool_warmup_ready",
+            extra={"connections": max(1, concurrency)},
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "postgres_pool_warmup_degraded",
+            extra={"error_type": type(exc).__name__},
+        )
+        return False
+
+
 async def initialize_application_runtime(app: FastAPI) -> None:
     """Attach canonical Runtime services to the application lifecycle."""
     if getattr(app.state, _RUNTIME_ATTACHED_STATE_KEY, False) and not getattr(
@@ -183,6 +217,7 @@ async def initialize_application_runtime(app: FastAPI) -> None:
     control_plane = await get_chat_runtime_control_plane()
     if not getattr(control_plane, "_initialized", False):
         await control_plane.initialize()
+    await _warm_postgres_connection_pool()
     chat_runtime = get_chat_runtime()
 
     model_download_service = get_model_download_control_service()
