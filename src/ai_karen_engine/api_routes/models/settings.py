@@ -1168,6 +1168,20 @@ async def get_provider_models(
     if normalized_id == "ollama":
         if not target_url:
             raise HTTPException(status_code=503, detail="Ollama endpoint is not configured")
+        def require_current_inventory_config() -> None:
+            current = provider_manager.get_provider(normalized_id)
+            current_url = current.endpoint.base_url if current and current.endpoint else None
+            if (
+                current is not provider or not current.enabled
+                or current_url != configured_endpoint
+                or (
+                    not base_url
+                    and _get_provider_override(normalized_id).get("base_url") != saved_endpoint
+                )
+            ):
+                raise HTTPException(status_code=409, detail="Provider configuration changed during discovery")
+
+        require_current_inventory_config()
         try:
             names = await discover_installed_ollama_models(target_url)
         except Exception as exc:
@@ -1175,6 +1189,7 @@ async def get_provider_models(
             raise HTTPException(
                 status_code=503, detail="Unable to retrieve installed Ollama models"
             ) from exc
+        require_current_inventory_config()
         # Optional native residency is collected only during this existing
         # authenticated, authorized discovery journey. No hot-path chat probe.
         try:
@@ -1197,6 +1212,7 @@ async def get_provider_models(
                 "ollama_workload_residency_unavailable",
                 extra={"error_type": type(exc).__name__},
             )
+        require_current_inventory_config()
         # A provider's configured default must not masquerade as an installed
         # model when its native API reports no matching model.
         by_id = {

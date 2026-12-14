@@ -901,8 +901,9 @@ async def test_provider_validation_success_requires_authenticated_probe_receipt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("header,prefix", [("Authorization", "Bearer"), ("X-API-Key", "")])
 async def test_provider_auth_manager_probes_candidate_without_persistence_or_redirect(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, header, prefix,
 ) -> None:
     """The existing auth adapter must use the submitted key, not a stored key."""
     import sys
@@ -922,7 +923,7 @@ async def test_provider_auth_manager_probes_candidate_without_persistence_or_red
         name="openai",
         display_name="OpenAI",
         endpoint=ProviderEndpoint(base_url="https://api.openai.com/v1"),
-        authentication=ProviderAuthentication(type=AuthenticationType.API_KEY),
+        authentication=ProviderAuthentication(type=AuthenticationType.API_KEY, api_key_header=header, api_key_prefix=prefix),
     )
     manager = object.__new__(ProviderAuthenticationManager)
     manager.config_manager = SimpleNamespace(get_provider=lambda name: config)
@@ -965,7 +966,7 @@ async def test_provider_auth_manager_probes_candidate_without_persistence_or_red
     assert result.status == AuthenticationStatus.VALID
     assert captured == [(
         "https://api.openai.com/v1/models",
-        {"User-Agent": "Kari-AI/1.0", "Authorization": "Bearer candidate-only"},
+        {"User-Agent": "Kari-AI/1.0", header: f"{prefix} candidate-only" if prefix else "candidate-only"},
         False,
     )]
     assert manager.config_manager.get_provider("openai") is config
@@ -1912,3 +1913,52 @@ async def test_explicit_backend_owned_ollama_preview_remains_authorized(monkeypa
     )
     assert result["base_url"] == preview
     assert provider.endpoint.base_url == configured
+
+
+@pytest.mark.parametrize("prefix", ["", "Bearer"])
+def test_compatibility_registry_preserves_explicit_auth_prefix(monkeypatch, prefix):
+    from ai_karen_engine.config import llm_provider_config
+    from ai_karen_engine.integrations.llm_registry import LLMRegistry
+
+    config = SimpleNamespace(
+        endpoint=None,
+        authentication=SimpleNamespace(
+            api_key_header="X-API-Key", api_key_prefix=prefix, custom_headers={},
+        ),
+    )
+    monkeypatch.setattr(llm_provider_config, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: config,
+    ))
+    registry = object.__new__(LLMRegistry)
+    registry._registrations = {}
+    resolved = registry._apply_saved_provider_settings("fixture", {"api_key": "test-key"})
+    assert resolved["api_key_prefix"] == prefix
+    assert resolved["api_key_header"] == "X-API-Key"
+    assert registry._apply_saved_provider_settings("fixture", {"api_key": "test-key", "api_key_prefix": "Token"})["api_key_prefix"] == "Token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["disable", "replace"])
+async def test_ollama_inventory_rejects_inflight_provider_change(monkeypatch, change):
+    provider = SimpleNamespace(
+        name="ollama", enabled=True, provider_type=ProviderType.LOCAL,
+        endpoint=SimpleNamespace(base_url="http://ollama:11434"), models=[],
+    )
+    current = provider
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: current,
+    ))
+    monkeypatch.setattr(settings_routes, "_get_provider_override", lambda name: {})
+
+    async def native(url):
+        nonlocal current
+        if change == "disable":
+            provider.enabled = False
+        else:
+            current = SimpleNamespace(**{**vars(provider), "endpoint": SimpleNamespace(base_url="http://other.local:11434")})
+        return ["superseded:latest"]
+
+    monkeypatch.setattr(settings_routes, "discover_installed_ollama_models", native)
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.get_provider_models("ollama", current_user={"roles": ["admin"]})
+    assert denied.value.status_code == 409

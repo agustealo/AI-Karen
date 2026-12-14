@@ -1015,7 +1015,7 @@ class LLMRegistry:
         if provider_config.authentication:
             if "api_key_header" not in resolved and provider_config.authentication.api_key_header:
                 resolved["api_key_header"] = provider_config.authentication.api_key_header
-            if "api_key_prefix" not in resolved and provider_config.authentication.api_key_prefix:
+            if "api_key_prefix" not in resolved and provider_config.authentication.api_key_prefix is not None:
                 resolved["api_key_prefix"] = provider_config.authentication.api_key_prefix
             if "custom_headers" not in resolved and provider_config.authentication.custom_headers:
                 resolved["custom_headers"] = provider_config.authentication.custom_headers

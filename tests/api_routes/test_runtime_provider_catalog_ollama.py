@@ -18,6 +18,7 @@ def _settings_payload() -> dict[str, object]:
             "is_configured": True,
             "healthy": True,
             "selected_model": "goekdenizguelmez/JOSIEFIED-Qwen3:8b",
+            "default_base_url": "http://host.docker.internal:11434/v1",
             "runtime_source": "host",
             "runtime_options": [{
                 "source": "host",
@@ -38,6 +39,24 @@ def _settings_payload() -> dict[str, object]:
     }
 
 
+def _mock_settings_inventory(monkeypatch, native_inventory):
+    async def discover(provider_id, *, current_user):
+        assert provider_id == "ollama"
+        assert current_user is not None
+        url = "http://host.docker.internal:11434/v1"
+        names = await native_inventory(url)
+        return {
+            "base_url": url,
+            "inventory_source": "ollama_native",
+            "live_discovery_failed": False,
+            "models": [
+                {"id": name, "name": name, "is_installed": True, "source": "ollama_native"}
+                for name in names
+            ],
+        }
+    monkeypatch.setattr(runtime_api, "get_provider_models", discover)
+
+
 @pytest.mark.asyncio
 async def test_chat_catalog_lists_live_installed_ollama_models(
     monkeypatch: pytest.MonkeyPatch,
@@ -53,7 +72,7 @@ async def test_chat_catalog_lists_live_installed_ollama_models(
         return [selected, alt]
 
     monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
-    monkeypatch.setattr(runtime_api, "discover_installed_ollama_models", inventory)
+    _mock_settings_inventory(monkeypatch, inventory)
     current_user = SimpleNamespace(user_id="user-1", tenant_id="tenant-1")
     catalog = await runtime_api.get_runtime_provider_catalog(current_user=current_user)
 
@@ -77,7 +96,7 @@ async def test_chat_catalog_fails_closed_when_ollama_discovery_is_unavailable(
         raise ConnectionError("Native Ollama unavailable")
 
     monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
-    monkeypatch.setattr(runtime_api, "discover_installed_ollama_models", unavailable)
+    _mock_settings_inventory(monkeypatch, unavailable)
 
     catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
     ollama = next(provider for provider in catalog.providers if provider.id == "ollama")
@@ -608,7 +627,7 @@ async def test_admin_hidden_provider_never_advertises_chat_models(
         return ["qwen2.5:7b"]
 
     monkeypatch.setattr(runtime_api, "build_model_settings_payload", settings)
-    monkeypatch.setattr(runtime_api, "discover_installed_ollama_models", inventory)
+    _mock_settings_inventory(monkeypatch, inventory)
     catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["user"]})
     provider = catalog.providers[0]
     assert provider.enabled is True
@@ -634,7 +653,7 @@ async def test_admin_hidden_model_is_excluded_without_disabling_other_live_model
         return ["goekdenizguelmez/JOSIEFIED-Qwen3:8b", "qwen2.5:7b"]
 
     monkeypatch.setattr(runtime_api, "build_model_settings_payload", settings)
-    monkeypatch.setattr(runtime_api, "discover_installed_ollama_models", inventory)
+    _mock_settings_inventory(monkeypatch, inventory)
     catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["user"]})
     provider = catalog.providers[0]
     assert {m.id: m.available for m in provider.models} == {
@@ -712,7 +731,7 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
     async def live_inventory(_url: str) -> list[str]:
         return ["qwen3:4b"]
 
-    monkeypatch.setattr(runtime_api, "discover_installed_ollama_models", live_inventory)
+    monkeypatch.setattr(model_settings, "discover_installed_ollama_models", live_inventory)
 
 
     probe_available = True
@@ -749,9 +768,14 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
     )
     item = next(provider for provider in catalog.providers if provider.id == "ollama")
     if scenario != "normal":
-        assert item.health.status == "unknown"
+        if scenario in {"saved_mismatch", "provider_changed", "provider_disabled", "provider_removed"}:
+            # The shared inventory owner now rejects stale admission as well.
+            assert item.health.status == "degraded"
+            assert item.models == []
+        else:
+            assert item.health.status == "unknown"
+            assert item.models[0].available is False
         assert item.healthy is False
-        assert item.models[0].available is False
         assert catalog.default_model == "auto"
         assert monitor.get_provider_health("ollama").health_status == HealthStatus.UNKNOWN
         return
@@ -795,3 +819,36 @@ async def test_cloud_inventory_requires_request_scoped_observation(monkeypatch, 
     assert provider.models[0].available is verified
     assert catalog.default_model == ("live" if verified else "auto")
     assert provider.health.source == ("workspace_inventory" if verified else "registry")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["disabled", "missing_endpoint", "changed_endpoint", "unverified_inventory"])
+async def test_ollama_catalog_never_promotes_unadmitted_inventory(monkeypatch, scenario):
+    payload = _settings_payload()
+    provider = payload["providers"][0]
+    if scenario == "disabled":
+        provider["enabled"] = False
+    elif scenario == "missing_endpoint":
+        provider.pop("default_base_url")
+    calls = []
+
+    async def settings():
+        return payload
+
+    async def discover(provider_id, *, current_user):
+        calls.append((provider_id, current_user))
+        return {
+            "base_url": "http://other.local:11434" if scenario == "changed_endpoint" else provider["default_base_url"],
+            "inventory_source": "configured_catalog" if scenario == "unverified_inventory" else "ollama_native",
+            "models": [{"id": "fixture:latest", "is_installed": True, "source": "ollama_native"}],
+        }
+
+    actor = {"roles": ["user"]}
+    monkeypatch.setattr(runtime_api, "build_model_settings_payload", settings)
+    monkeypatch.setattr(runtime_api, "get_provider_models", discover)
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user=actor)
+    item = catalog.providers[0]
+    assert item.models == []
+    assert item.healthy is False
+    assert catalog.default_model == "auto"
+    assert calls == ([] if scenario in {"disabled", "missing_endpoint"} else [("ollama", actor)])

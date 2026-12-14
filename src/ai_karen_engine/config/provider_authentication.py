@@ -641,7 +641,8 @@ class ProviderAuthenticationManager:
                 if candidate_api_key is not None:
                     headers["x-goog-api-key"] = api_key
             else:
-                headers[config.authentication.api_key_header] = f"{config.authentication.api_key_prefix} {api_key}"
+                prefix = config.authentication.api_key_prefix
+                headers[config.authentication.api_key_header] = f"{prefix} {api_key}" if prefix else api_key
             
             # Build validation URL
             if config.authentication.validation_endpoint:
