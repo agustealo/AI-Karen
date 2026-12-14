@@ -9,7 +9,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { AudioLines, RefreshCw, Settings2, ShieldCheck } from "lucide-react";
+import { RefreshCw, Settings2, ShieldCheck } from "lucide-react";
 
 import { KarenBrowserDictationCapture } from "../KarenBrowserDictationCapture";
 import { KarenLocalDictationCapture } from "../KarenLocalDictationCapture";
@@ -203,11 +203,7 @@ export function KarenCopilotVoiceDock({
         {personaControls && <div data-testid="karen-copilot-persona-footer" className="min-w-0 max-w-full">
           {personaControls}
         </div>}
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="inline-flex items-center gap-1.5 text-sm font-semibold">
-            <AudioLines className="h-4 w-4 text-primary" aria-hidden="true" />
-            Voice
-          </span>
+        <div className={open ? "flex min-w-0 flex-1 items-center" : "sr-only"}>
           <span data-testid="karen-copilot-voice-listening"
             className="sr-only">
             Listen: {disabled ? "Dictation paused" :
@@ -242,6 +238,8 @@ export function KarenCopilotVoiceDock({
           )}
           <button type="button"
             aria-expanded={open}
+            aria-label={open ? "Hide voice options" : "Voice options"}
+            title={open ? "Hide voice options" : "Voice options"}
             aria-controls="karen-copilot-voice-options"
             onClick={() => {
               const opening = !open;
@@ -251,9 +249,8 @@ export function KarenCopilotVoiceDock({
                 void refresh(++epoch.current);
               }
             }}
-            className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-input px-3 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring">
-            <Settings2 className="h-4 w-4" aria-hidden="true" />
-            {open ? "Hide voice options" : "Voice options"}
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring">
+            <Settings2 className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
       </div>
