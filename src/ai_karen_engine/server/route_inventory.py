@@ -43,6 +43,28 @@ def _schema_refs(value: Any) -> list[str]:
     return sorted(refs)
 
 
+def _reachable_refs(operation: dict[str, Any], spec: dict[str, Any]) -> list[str]:
+    """Resolve local component references transitively, including cycles."""
+    seen: set[str] = set()
+    pending = _schema_refs(operation)
+    while pending:
+        ref = pending.pop()
+        if ref in seen:
+            continue
+        seen.add(ref)
+        if not ref.startswith("#/"):
+            continue
+        target: Any = spec
+        for token in ref[2:].split("/"):
+            key = token.replace("~1", "/").replace("~0", "~")
+            if not isinstance(target, dict) or key not in target:
+                break
+            target = target[key]
+        else:
+            pending.extend(_schema_refs(target))
+    return sorted(seen)
+
+
 def build_inventory(app: FastAPI) -> dict[str, Any]:
     """Inspect a fully wired app without invoking endpoint handlers.
 
@@ -121,7 +143,7 @@ def build_inventory(app: FastAPI) -> dict[str, Any]:
                 row["schema_mapping"] = "missing"
             else:
                 row["schema_mapping"] = "mapped"
-                row["schema_refs"] = _schema_refs(operation)
+                row["schema_refs"] = _reachable_refs(operation, spec)
                 row["published_operation_id"] = operation.get("operationId")
 
     schemas = spec.get("components", {}).get("schemas", {})

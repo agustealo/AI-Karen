@@ -28,10 +28,11 @@ PRODUCTION_HOLD remains true.
   boundaries are reported, not silently omitted. No second route registry.
 - Existing Main Quality Gate runs
   `tests/architecture/test_application_lifecycle_authority.py`.
-  Add a registration-ownership regression and synthetic FastAPI census
-  fixtures there to exercise duplicate mounts, websocket routes,
-  distinct schema titles, hidden endpoints, equivalent route matchers and
-  unexpanded mounts without importing the full inference stack.
+  Keep the registration-ownership regression there. Move the synthetic
+  FastAPI fixtures to test_api_route_inventory.py, explicitly executed by
+  Main Quality Gate after installing quality/runtime dependencies. The first
+  candidate failed Context Authority because that focused job has no FastAPI;
+  keep its dependency-free contract intact and do not skip the new tests.
 - No new dependencies, v1 routes, production settings or deployment changes.
   FastAPI route traversal follows the existing flattened-route dependency
   contract; framework changes that introduce unknown route entries must
@@ -45,7 +46,7 @@ dependencies and deferred routing disabled:
 ```sh
 PYTHONPATH=src python -m ai_karen_engine.server.route_inventory > route-inventory.json
 PYTHONPATH=src python -m ai_karen_engine.server.route_inventory --check
-PYTHONPATH=src pytest tests/architecture/test_application_lifecycle_authority.py -q
+PYTHONPATH=src pytest tests/architecture/test_application_lifecycle_authority.py tests/architecture/test_api_route_inventory.py -q
 ```
 
 Do not publish internal route inventories to the public API. Inspect actual
