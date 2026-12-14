@@ -118,6 +118,9 @@ jobs:
           cache: pip
           cache-dependency-path: requirements/ci/*.txt
 
+      - name: Capture tracked cache reference candidates
+        run: bash scripts/ci/kapi_cache_reference_census.sh HEAD
+
       - name: Verify presentation activation contract
         run: python scripts/ci/verify_presentation_assets.py --require-assets
 
