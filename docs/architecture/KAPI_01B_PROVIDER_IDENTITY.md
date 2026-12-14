@@ -1,0 +1,9 @@
+# KAPI provider identity — Ollama configuration/endpoint convergence
+
+Source baseline `56ece3a3694c7a1733efb7e181d574e74d22d0c5`. Production HOLD unchanged. This slice is independent of #1564 transport snapshot enforcement and #1551 mutation authorization.
+
+The persistent provider config defines `ollama`; the canonical runtime endpoint is `ollama-local`. The execution resolver previously looked up each identity literally, then defaulted unconfigured local endpoints to enabled. Consequently the endpoint identity could bypass the persisted disabled flag at resolver acquisition. Retain both external/runtime IDs; bind the existing local execution spec to the `ollama` config identity. Reuse that mapping for config reads and configured-state projection. Explicitly config-bound identities fail closed when the record is absent; separately configured aliases fail closed rather than silently choosing an authority. Unmapped host-only local endpoints retain existing registration behavior.
+
+Acceptance candidate: `pytest tests/core/model_runtime/test_ollama_execution_mapping.py -q` (already included in Main Quality Gate). Tests exercise persisted enable/disable/re-enable and manager restart, missing record, conflicting alias, and preserved runtime IDs. Tests authored; no local execution or live inference claim.
+
+Outstanding: registry endpoint objects and already acquired adapters may retain stale state; this is resolver metadata, not a fresh wire admission grant. Reuse the mapping in subsequent current-configuration eligibility checks, trace legacy adapter acquisition, fallback and all canonical transports. Cross-process durable reload, alias registration reservation, cancellation, and real enable/disable inference journeys are not established. No new registry, policy or persistence owner.
