@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import json
+import hashlib
 import os
 import re
 from typing import Any
@@ -43,26 +44,128 @@ def _schema_refs(value: Any) -> list[str]:
     return sorted(refs)
 
 
-def _reachable_refs(operation: dict[str, Any], spec: dict[str, Any]) -> list[str]:
-    """Resolve local component references transitively, including cycles."""
+def _canonical_sha256(value: Any) -> str:
+    """Hash deterministic JSON, not a claim of semantic compatibility."""
+    encoded = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _pointer_token(value: str) -> str:
+    return value.replace("~", "~0").replace("/", "~1")
+
+
+def _resolve_ref(spec: dict[str, Any], ref: str) -> tuple[bool, Any]:
+    """Resolve local JSON pointers only; never fetch external references."""
+    from urllib.parse import unquote
+
+    if not ref.startswith("#/"):
+        return False, None
+    target: Any = spec
+    for token in unquote(ref[2:]).split("/"):
+        key = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict) and key in target:
+            target = target[key]
+        elif isinstance(target, list) and re.fullmatch(r"0|[1-9][0-9]*", key):
+            if len(key) > 12 or int(key) >= len(target):
+                return False, None
+            target = target[int(key)]
+        else:
+            return False, None
+    return True, target
+
+
+def _reachable_refs(value: Any, spec: dict[str, Any]) -> list[str]:
+    """Resolve local references transitively, including cycles."""
     seen: set[str] = set()
-    pending = _schema_refs(operation)
+    pending = _schema_refs(value)
     while pending:
         ref = pending.pop()
         if ref in seen:
             continue
         seen.add(ref)
-        if not ref.startswith("#/"):
-            continue
-        target: Any = spec
-        for token in ref[2:].split("/"):
-            key = token.replace("~1", "/").replace("~0", "~")
-            if not isinstance(target, dict) or key not in target:
-                break
-            target = target[key]
-        else:
+        resolved, target = _resolve_ref(spec, ref)
+        if resolved:
             pending.extend(_schema_refs(target))
     return sorted(seen)
+
+
+def _fingerprint(value: Any, spec: dict[str, Any]) -> dict[str, Any]:
+    refs = _reachable_refs(value, spec)
+    targets: dict[str, Any] = {}
+    unresolved = []
+    for ref in refs:
+        found, target = _resolve_ref(spec, ref)
+        if found:
+            targets[ref] = target
+        else:
+            unresolved.append(ref)
+    return {
+        "sha256": _canonical_sha256(value),
+        "closure_sha256": _canonical_sha256({"value": value, "references": targets,
+                                             "unresolved": unresolved}),
+        "refs": refs,
+        "unresolved_refs": unresolved,
+        "reference_closure_complete": not unresolved,
+    }
+
+
+def _component_id(ref: str) -> str | None:
+    """Identify the component owning a local pointer, including subpaths."""
+    from urllib.parse import unquote
+
+    if not ref.startswith("#/"):
+        return None
+    parts = unquote(ref[2:]).split("/")
+    if len(parts) < 3 or parts[:2] != ["components", "schemas"]:
+        return None
+    return parts[2].replace("~1", "/").replace("~0", "~")
+
+
+def _operation_contract(
+    path_item: dict[str, Any], operation: dict[str, Any], spec: dict[str, Any]
+) -> dict[str, Any]:
+    """Include path-level parameters and inherited security in the digest.
+
+    Preserve their raw definitions rather than pretending to resolve all
+    OpenAPI override semantics. Include security scheme definitions explicitly:
+    Security Requirement Objects name schemes without a JSON reference.
+    """
+    security = operation.get("security", spec.get("security", []))
+    schemes = spec.get("components", {}).get("securitySchemes", {})
+    names = {
+        name for requirement in security if isinstance(requirement, dict)
+        for name in requirement
+    } if isinstance(security, list) else set()
+    return {
+        "operation": operation,
+        "path_parameters": path_item.get("parameters", []),
+        "effective_security": security,
+        "security_schemes": {name: schemes[name] for name in sorted(names)
+                             if name in schemes},
+        "undefined_security_schemes": sorted(names.difference(schemes)),
+        "servers": operation.get("servers", path_item.get("servers", spec.get("servers", []))),
+    }
+
+
+def _component_usage(
+    path_item: dict[str, Any], operation: dict[str, Any], spec: dict[str, Any]
+) -> dict[str, list[str]]:
+    sections = {
+        "request": operation.get("requestBody"),
+        "response": operation.get("responses"),
+        "parameters": [path_item.get("parameters"), operation.get("parameters")],
+        "callbacks": operation.get("callbacks"),
+    }
+    usage: dict[str, set[str]] = defaultdict(set)
+    for role, value in sections.items():
+        for ref in _reachable_refs(value, spec):
+            component = _component_id(ref)
+            if component is not None:
+                usage[component].add(role)
+    return {component: sorted(roles) for component, roles in sorted(usage.items())}
 
 
 def build_inventory(app: FastAPI) -> dict[str, Any]:
@@ -133,8 +236,10 @@ def build_inventory(app: FastAPI) -> dict[str, Any]:
     # examples, request values, credentials or runtime configuration.
     spec = app.openapi()
     paths = spec.get("paths", {})
+    component_uses: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for (path, method), indices in schema_paths.items():
-        operation = paths.get(path, {}).get(method)
+        path_item = paths.get(path, {})
+        operation = path_item.get(method)
         for index in indices:
             row = rows[index]
             if len(indices) != 1:
@@ -143,8 +248,23 @@ def build_inventory(app: FastAPI) -> dict[str, Any]:
                 row["schema_mapping"] = "missing"
             else:
                 row["schema_mapping"] = "mapped"
-                row["schema_refs"] = _reachable_refs(operation, spec)
+                contract = _operation_contract(path_item, operation, spec)
+                fingerprint = _fingerprint(contract, spec)
+                row["schema_refs"] = fingerprint["refs"]
+                row["contract_fingerprint"] = fingerprint
                 row["published_operation_id"] = operation.get("operationId")
+                row["undefined_security_schemes"] = contract["undefined_security_schemes"]
+                usage = _component_usage(path_item, operation, spec)
+                for component in sorted({c for ref in fingerprint["refs"]
+                                         if (c := _component_id(ref)) is not None}):
+                    component_uses[component].append({
+                        "route_index": index,
+                        "method": row["method"],
+                        "path": row["path"],
+                        "operation_id": row["published_operation_id"],
+                        "handler": row["endpoint"],
+                        "roles": usage.get(component, ["other"]),
+                    })
 
     schemas = spec.get("components", {}).get("schemas", {})
     titles: dict[str, list[str]] = defaultdict(list)
@@ -153,7 +273,32 @@ def build_inventory(app: FastAPI) -> dict[str, Any]:
         if isinstance(title, str):
             titles[title].append(component_id)
 
+    lineage = []
+    for component_id, schema in sorted(schemas.items()):
+        fingerprint = _fingerprint(schema, spec)
+        lineage.append({
+            "component_id": component_id,
+            "title": schema.get("title") if isinstance(schema, dict) else None,
+            "ref": "#/components/schemas/" + _pointer_token(component_id),
+            "fingerprint": fingerprint,
+            "mounted_operation_uses": component_uses.get(component_id, []),
+            "consumer_evidence": "not_assessed",
+            "definition_owner_evidence": "not_assessed",
+        })
+
     return {
+        "inventory_format_version": 2,
+        "openapi_sha256": _canonical_sha256(spec),
+        "schema_lineage": lineage,
+        "unresolved_reference_routes": [
+            index for index, row in enumerate(rows)
+            if row.get("contract_fingerprint", {}).get("unresolved_refs")
+            or row.get("undefined_security_schemes")
+        ],
+        "unresolved_reference_components": [
+            item["component_id"] for item in lineage
+            if item["fingerprint"]["unresolved_refs"]
+        ],
         "openapi_version": spec.get("openapi"),
         "application_version": spec.get("info", {}).get("version"),
         "route_method_count": len(rows),
@@ -187,6 +332,8 @@ def has_contract_conflicts(report: dict[str, Any]) -> bool:
         "duplicate_operation_ids",
         "ambiguous_or_missing_schema_routes",
         "unexpanded_boundaries",
+        "unresolved_reference_routes",
+        "unresolved_reference_components",
     ))
 
 
