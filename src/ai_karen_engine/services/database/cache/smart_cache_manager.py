@@ -14,8 +14,6 @@ from typing import Dict, List, Optional, Any, Set, Tuple
 from datetime import datetime, timedelta
 import logging
 from collections import defaultdict
-import pickle
-import zlib
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -113,9 +111,8 @@ class SmartCacheManager:
             average_response_time=0.0
         )
         
-        # Persistent storage
+        # Legacy path retained for compatibility; never opened by this cache.
         self.cache_dir = Path(cache_dir) if cache_dir else Path("data/cache")
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
         
         # Background tasks
         self._cleanup_task: Optional[asyncio.Task] = None
@@ -271,73 +268,12 @@ class SmartCacheManager:
             logger.error(f"Error in intelligent invalidation: {e}")
             return 0
 
-    async def warm_cache_based_on_patterns(self, 
-                                         usage_patterns: Optional[List[UsagePattern]] = None) -> int:
-        """
-        Warm cache proactively based on usage patterns and predictive analysis.
-        
-        Args:
-            usage_patterns: Optional specific patterns to warm, uses stored patterns if None
-            
-        Returns:
-            Number of cache entries warmed
-        """
-        try:
-            patterns_to_use = usage_patterns or self.usage_patterns
-            warmed_count = 0
-            successful_warms = 0
-            
-            current_hour = datetime.now().strftime("%H:%M")
-            
-            for pattern in patterns_to_use:
-                # Check if current time matches pattern
-                if current_hour in pattern.time_patterns:
-                    # Check prediction confidence
-                    if pattern.prediction_confidence >= 0.7:
-                        try:
-                            # Generate cache key for pattern
-                            cache_key = self._generate_pattern_cache_key(pattern)
-                            
-                            # Check if already cached
-                            if cache_key not in self.cache:
-                                # Simulate response generation for warming
-                                # In real implementation, this would call the actual response generation
-                                warmed_response = await self._generate_predicted_response(pattern)
-                                
-                                if warmed_response:
-                                    # Create cache entry
-                                    entry = CacheEntry(
-                                        key=cache_key,
-                                        content=warmed_response,
-                                        timestamp=datetime.now(),
-                                        access_count=0,
-                                        last_accessed=datetime.now(),
-                                        context_hash=self._hash_context({}),
-                                        query_hash=self._hash_query(pattern.query_pattern),
-                                        relevance_score=pattern.prediction_confidence,
-                                        size_bytes=len(str(warmed_response)),
-                                        tags=["warmed", "predicted"]
-                                    )
-                                    
-                                    self.cache[cache_key] = entry
-                                    successful_warms += 1
-                                    logger.debug(f"Warmed cache for pattern: {pattern.query_pattern}")
-                            
-                            warmed_count += 1
-                            
-                        except Exception as e:
-                            logger.error(f"Error warming cache for pattern {pattern.query_pattern}: {e}")
-            
-            # Update warming success rate
-            if warmed_count > 0:
-                self.metrics.warming_success_rate = successful_warms / warmed_count
-            
-            logger.info(f"Cache warming completed: {successful_warms}/{warmed_count} successful")
-            return successful_warms
-            
-        except Exception as e:
-            logger.error(f"Error in cache warming: {e}")
-            return 0
+    async def warm_cache_based_on_patterns(
+        self, usage_patterns: Optional[List[UsagePattern]] = None
+    ) -> int:
+        """Disabled: predicted placeholders are not execution evidence."""
+        logger.warning("Legacy predicted response warming is disabled")
+        return 0
 
     async def optimize_cache_memory_usage(self) -> Dict[str, Any]:
         """
@@ -654,25 +590,6 @@ class SmartCacheManager:
         pattern_str = f"{pattern.query_pattern}:{':'.join(pattern.context_patterns)}"
         return hashlib.sha256(pattern_str.encode()).hexdigest()[:16]
     
-    async def _generate_predicted_response(self, pattern: UsagePattern) -> Optional[Any]:
-        """Generate predicted response for cache warming."""
-        # Placeholder implementation - in production, this would call the actual response generation
-        # with the pattern's query and context
-        
-        if pattern.prediction_confidence < 0.7:
-            return None
-        
-        # Simulate response generation
-        predicted_response = {
-            'type': 'predicted',
-            'pattern': pattern.query_pattern,
-            'confidence': pattern.prediction_confidence,
-            'generated_at': datetime.now().isoformat(),
-            'content': f"Predicted response for pattern: {pattern.query_pattern}"
-        }
-        
-        return predicted_response
-    
     def _extract_query_pattern(self, query: str) -> str:
         """Extract pattern from query for usage tracking."""
         # Simple pattern extraction - remove specific details, keep structure
@@ -693,30 +610,9 @@ class SmartCacheManager:
         return " ".join(pattern_words[:10])  # Limit pattern length
     
     async def _compress_large_entries(self) -> int:
-        """Compress large cache entries to save memory."""
-        compressed_count = 0
-        
-        for entry in self.cache.values():
-            if entry.size_bytes > 10000:  # Compress entries larger than 10KB
-                try:
-                    # Compress content
-                    original_content = entry.content
-                    compressed_content = zlib.compress(pickle.dumps(original_content))
-                    
-                    # Update entry with compressed content
-                    entry.content = {
-                        'compressed': True,
-                        'data': compressed_content,
-                        'original_size': entry.size_bytes
-                    }
-                    entry.size_bytes = len(compressed_content)
-                    compressed_count += 1
-                    
-                except Exception as e:
-                    logger.error(f"Error compressing cache entry: {e}")
-        
-        return compressed_count
-    
+        """Do not replace response values with executable serialized objects."""
+        return 0
+
     async def _intelligent_eviction(self) -> int:
         """Perform intelligent cache eviction based on access patterns and relevance."""
         if len(self.cache) <= self.max_entries * 0.8:  # Only evict if over 80% capacity
@@ -808,48 +704,11 @@ class SmartCacheManager:
                 logger.error(f"Error in periodic warming: {e}")
 
     async def save_cache_to_disk(self) -> bool:
-        """Save cache to persistent storage."""
-        try:
-            cache_file = self.cache_dir / "smart_cache.pkl"
-            patterns_file = self.cache_dir / "usage_patterns.json"
-            
-            # Save cache entries
-            with open(cache_file, 'wb') as f:
-                pickle.dump(dict(self.cache), f)
-            
-            # Save usage patterns
-            patterns_data = [asdict(pattern) for pattern in self.usage_patterns]
-            with open(patterns_file, 'w') as f:
-                json.dump(patterns_data, f, indent=2, default=str)
-            
-            logger.info("Cache saved to disk successfully")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error saving cache to disk: {e}")
-            return False
-    
+        """Legacy disk persistence is quarantined; no cache files are written."""
+        logger.warning("Legacy smart-cache disk persistence is disabled")
+        return False
+
     async def load_cache_from_disk(self) -> bool:
-        """Load cache from persistent storage."""
-        try:
-            cache_file = self.cache_dir / "smart_cache.pkl"
-            patterns_file = self.cache_dir / "usage_patterns.json"
-            
-            # Load cache entries
-            if cache_file.exists():
-                with open(cache_file, 'rb') as f:
-                    loaded_cache = pickle.load(f)
-                    self.cache = loaded_cache
-            
-            # Load usage patterns
-            if patterns_file.exists():
-                with open(patterns_file, 'r') as f:
-                    patterns_data = json.load(f)
-                    self.usage_patterns = [UsagePattern(**pattern) for pattern in patterns_data]
-            
-            logger.info("Cache loaded from disk successfully")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error loading cache from disk: {e}")
-            return False
+        """Do not open or deserialize legacy cache files, including symlinks."""
+        logger.warning("Legacy smart-cache disk restore is disabled")
+        return False
