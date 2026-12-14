@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Mapping, Optional
+
+
+_SHA256_DIGEST = re.compile(r"(?:sha256:)?[0-9a-f]{64}", re.ASCII)
 
 
 class ModelCapability(str, Enum):
@@ -29,7 +33,12 @@ class CapabilityQualificationStatus(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class ModelCapabilityQualification:
-    """Evidence-bound qualification record for one model revision and capability."""
+    """Qualification record for one model revision and capability.
+
+    Counts cover the required acceptance cases, not a diagnostic sample.
+    This value object validates record shape; it does not attest execution
+    provenance, issue qualification, or authorize model dispatch.
+    """
 
     model_id: str
     capability: ModelCapability
@@ -43,18 +52,24 @@ class ModelCapabilityQualification:
         """Fail closed unless explicitly QUALIFIED with valid evidence and matching digest."""
         if self.status is not CapabilityQualificationStatus.QUALIFIED:
             return False
-        if not self.evidence_version or self.total_cases <= 0:
+        if (
+            not isinstance(self.capability, ModelCapability)
+            or type(self.model_id) is not str or not self.model_id.strip()
+            or type(self.evidence_version) is not str or not self.evidence_version.strip()
+            or type(self.total_cases) is not int or type(self.passed_cases) is not int
+            or self.total_cases <= 0 or self.passed_cases != self.total_cases
+        ):
             return False
-        if self.passed_cases < 0 or self.passed_cases > self.total_cases:
+        # A tag, abbreviated digest, or installed-manifest observation is
+        # not executed-revision attestation. The caller owns that provenance.
+        if (
+            type(expected_digest) is not str
+            or not _SHA256_DIGEST.fullmatch(expected_digest)
+            or type(self.model_digest) is not str
+            or not _SHA256_DIGEST.fullmatch(self.model_digest)
+        ):
             return False
-        # A mutable model tag is not evidence of the evaluated revision.
-        # Callers must attest the executed digest; absent or blank identity
-        # cannot be qualified, even when the stored status says QUALIFIED.
-        if not isinstance(expected_digest, str) or not expected_digest.strip():
-            return False
-        if not self.model_digest or self.model_digest != expected_digest:
-            return False
-        return True
+        return self.model_digest.removeprefix("sha256:") == expected_digest.removeprefix("sha256:")
 
 
 def is_model_qualified_for_capability(
@@ -65,7 +80,7 @@ def is_model_qualified_for_capability(
 ) -> bool:
     """Availability never implies qualification; missing records fail closed."""
     record = qualifications.get(capability)
-    if record is None or record.capability is not capability:
+    if type(record) is not ModelCapabilityQualification or record.capability is not capability:
         return False
     return record.is_eligible(expected_digest=expected_digest)
 
