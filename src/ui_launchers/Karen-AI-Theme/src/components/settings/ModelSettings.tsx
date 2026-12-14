@@ -645,7 +645,10 @@ export default function ModelSettings() {
       setApiKeyValidationState('invalid');
       setApiKeyValidationMessage(message);
       setIsEditingApiKey(true);
-      toast({ title: 'Save failed', description: message, variant: 'destructive' });
+      toast({ title: 'Save not confirmed', description: message, variant: 'destructive' });
+      // A failed multi-store request may have committed some changes. Read
+      // the backend again instead of claiming either success or rollback.
+      await loadSettings();
     } finally {
       setIsSaving(false);
     }
@@ -691,10 +694,11 @@ export default function ModelSettings() {
       });
     } catch (error) {
       toast({
-        title: 'Chat access was not changed',
+        title: 'Chat access update not confirmed',
         description: formatErrorMessage(error, 'Karen could not save chat availability.'),
         variant: 'destructive',
       });
+      await loadSettings();
     } finally {
       setIsUpdatingChatAccess(false);
     }

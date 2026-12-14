@@ -7,3 +7,6 @@ langchain-core
 croniter
 tzdata
 psutil
+
+# Existing production error-analysis HTTP router dependency.
+slowapi

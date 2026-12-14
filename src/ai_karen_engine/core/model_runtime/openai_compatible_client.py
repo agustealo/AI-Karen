@@ -23,7 +23,9 @@ from ai_karen_engine.core.model_runtime.provider_endpoint import (
 )
 from ai_karen_engine.core.model_runtime.provider_execution import (
     _open_provider_request,
+    ProviderExecutionError,
     provider_endpoint_requires_external_permission,
+    require_bound_provider_enablement,
 )
 
 
@@ -63,6 +65,10 @@ class OpenAICompatibleRuntimeClient:
             raise ProviderNotAvailable(
                 "ungoverned_external_compatibility_transport_denied"
             )
+        try:
+            require_bound_provider_enablement(self.provider_name)
+        except ProviderExecutionError as exc:
+            raise ProviderNotAvailable(str(exc)) from None
 
     def _request(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         self._require_local_compatibility_transport()

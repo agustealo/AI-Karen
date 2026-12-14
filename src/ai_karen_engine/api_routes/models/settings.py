@@ -15,6 +15,7 @@ import logging
 import os
 import time
 from dataclasses import replace
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse, urlunparse
@@ -35,6 +36,7 @@ from ai_karen_engine.config.llm_provider_config import (
     OPENAI_COMPATIBLE_PROVIDER_DEFAULTS,
     ProviderAuthentication,
     ProviderConfig,
+    ProviderConfigurationWriteConflict,
     ProviderEndpoint,
     ProviderLimits,
     ProviderModel,
@@ -46,9 +48,6 @@ from ai_karen_engine.config.llm_provider_config import (
 )
 from ai_karen_engine.core.model_runtime.model_discovery_service import (
     get_model_discovery_service,
-)
-from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
-    resolve_ollama_inventory_endpoint,
 )
 from ai_karen_engine.integrations.providers.ollama_provider import (
     discover_installed_ollama_models,
@@ -822,6 +821,19 @@ async def get_model_settings(
     return await build_model_settings_payload()
 
 
+def _provider_write_conflict(manager: Any, provider_id: str) -> HTTPException:
+    # Refresh the manager for the next read; never silently retry a mutation
+    # based on a different revision from the one originally submitted.
+    try:
+        manager.reload_provider_config(provider_id)
+    except Exception:
+        logger.warning("Provider configuration refresh unavailable")
+    return HTTPException(
+        status_code=409,
+        detail="Provider configuration changed. Refresh settings and review before retrying.",
+    )
+
+
 @router.put("", response_model=ModelSettingsResponse)
 async def update_model_settings(
     request: ModelSettingsUpdateRequest,
@@ -868,48 +880,55 @@ async def update_model_settings(
         if _discovery_url_key(effective_base_url, ollama=True) != _discovery_url_key(option.base_url, ollama=True):
             raise HTTPException(status_code=400, detail="Runtime source and endpoint do not match")
 
-    # Connection edits identify their target provider but must not silently
-    # replace the workspace's default model. Only a complete model choice
-    # requests a new default.
-    if request.provider and request.model:
-        normalized_provider = _normalize_provider_id(request.provider)
-        settings.set_setting("provider", normalized_provider, save=False)
-
-    if request.runtime_source is not None:
-        settings.set_setting("model_providers.ollama.runtime_source", request.runtime_source, save=False)
-
-    if request.chat_response_mode is not None:
-        settings.set_setting("chat_response_mode", request.chat_response_mode, save=False)
-
-    if request.model:
-        settings.set_setting("model", request.model, save=False)
-        settings.set_setting("last_selected_model", request.model, save=False)
-
-    if request.provider and request.model:
-        settings.set_setting(
-            f"model_providers.{_normalize_provider_id(request.provider)}.last_model",
-            request.model,
-            save=False,
-        )
-
-    if effective_base_url is not None:
-        if request.provider:
-            provider_id = _normalize_provider_id(request.provider)
-            settings.set_setting(
-                f"model_providers.{provider_id}.base_url",
-                effective_base_url,
-                save=False,
-            )
-            # Also update the ProviderConfigManager for persistence across reloads
+    # Validate provider-owned connection changes before publishing settings
+    # aliases or touching credentials. A provider write must not be swallowed.
+    auth_changes = {
+        field: value for field, value in (
+            ("api_key_header", request.api_key_header),
+            ("api_key_prefix", request.api_key_prefix),
+            ("custom_headers", request.custom_headers),
+        ) if value is not None
+    }
+    if (effective_base_url is not None or auth_changes or
+            request.api_key is not None or request.clear_api_key) and not request.provider:
+        raise HTTPException(status_code=400, detail="Provider ID is required for connection settings")
+    if request.provider and (effective_base_url is not None or auth_changes):
+        provider_id = _normalize_provider_id(request.provider)
+        try:
+            provider_config = provider_manager.get_provider(provider_id)
+            if provider_config is None:
+                raise HTTPException(status_code=404, detail="Unknown model provider")
+            updates = {}
+            if effective_base_url is not None:
+                if provider_config.endpoint is None:
+                    raise HTTPException(status_code=422, detail="Provider has no configurable endpoint")
+                endpoint = deepcopy(provider_config.endpoint)
+                endpoint.base_url = effective_base_url
+                updates["endpoint"] = endpoint
+            if auth_changes:
+                if provider_config.authentication is None:
+                    raise HTTPException(status_code=422, detail="Provider has no configurable authentication")
+                authentication = deepcopy(provider_config.authentication)
+                for field, value in auth_changes.items():
+                    setattr(authentication, field, value)
+                updates["authentication"] = authentication
+            provider_manager.update_provider(provider_id, updates)
+            # The provider commit survives any later credential or companion failure.
             try:
-                provider_config = provider_manager.get_provider(provider_id)
-                if provider_config and provider_config.endpoint:
-                    # Update the dataclass field
-                    provider_config.endpoint.base_url = effective_base_url
-                    provider_manager.update_provider(provider_id, {"endpoint": provider_config.endpoint})
-            except Exception as e:
-                logger.warning(f"Failed to update provider config for {provider_id}: {e}")
+                get_registry().invalidate_provider_cache(provider_id)
+            except Exception:
+                logger.warning("Provider cache invalidation unavailable")
+        except ProviderConfigurationWriteConflict:
+            raise _provider_write_conflict(provider_manager, provider_id) from None
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid provider configuration") from None
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Provider connection persistence unavailable")
+            raise HTTPException(status_code=503, detail="Provider connection persistence unavailable") from None
 
+    # Finish credential persistence before staging any companion settings.
     if request.api_key is not None or request.clear_api_key:
         if not request.provider:
             raise HTTPException(
@@ -935,81 +954,46 @@ async def update_model_settings(
             
             # CRITICAL: Invalidate the registry cache so the new key is picked up immediately
             try:
-                from ai_karen_engine.integrations.llm_registry import get_registry
                 get_registry().invalidate_provider_cache(provider_id)
                 logger.info(f"Invalidated provider cache for {provider_id} due to API key update")
             except Exception as e:
                 logger.warning(f"Failed to invalidate provider cache for {provider_id}: {e}")
 
-    if request.api_key_header is not None:
+    # All companion updates are request-local until the existing owner commits.
+    companion_updates: Dict[str, Any] = {}
+    if request.provider and request.model:
+        normalized_provider = _normalize_provider_id(request.provider)
+        companion_updates["provider"] = normalized_provider
+        companion_updates[f"model_providers.{normalized_provider}.last_model"] = request.model
+    if request.model:
+        companion_updates["model"] = request.model
+        companion_updates["last_selected_model"] = request.model
+    if request.chat_response_mode is not None:
+        companion_updates["chat_response_mode"] = request.chat_response_mode
+    if request.runtime_source is not None:
+        companion_updates["model_providers.ollama.runtime_source"] = request.runtime_source
+    if request.provider:
         provider_id = _normalize_provider_id(request.provider)
-        settings.set_setting(
-            f"model_providers.{provider_id}.api_key_header",
-            request.api_key_header,
-            save=False,
+        if effective_base_url is not None:
+            companion_updates[f"model_providers.{provider_id}.base_url"] = effective_base_url
+        for field, value in auth_changes.items():
+            companion_updates[f"model_providers.{provider_id}.{field}"] = value
+
+    # Other stores may already have committed; invalidate even on failure.
+    if companion_updates and not settings.apply_settings(companion_updates):
+        if request.provider:
+            try:
+                get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
+            except Exception:
+                logger.warning("Provider cache invalidation unavailable")
+        raise HTTPException(
+            status_code=503,
+            detail="Settings persistence unavailable. Some provider changes may already be committed; refresh before retrying.",
         )
-        # Persist to ProviderConfigManager
-        try:
-            provider_config = provider_manager.get_provider(provider_id)
-            if provider_config and provider_config.authentication:
-                provider_config.authentication.api_key_header = request.api_key_header
-                provider_manager.update_provider(provider_id, {"authentication": provider_config.authentication})
-        except: pass
-        
-        # Trigger cache invalidation for header changes too
-        try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
-            get_registry().invalidate_provider_cache(provider_id)
-        except: pass
 
-    if request.api_key_prefix is not None:
-        provider_id = _normalize_provider_id(request.provider)
-        settings.set_setting(
-            f"model_providers.{provider_id}.api_key_prefix",
-            request.api_key_prefix,
-            save=False,
-        )
-        # Persist to ProviderConfigManager
-        try:
-            provider_config = provider_manager.get_provider(provider_id)
-            if provider_config and provider_config.authentication:
-                provider_config.authentication.api_key_prefix = request.api_key_prefix
-                provider_manager.update_provider(provider_id, {"authentication": provider_config.authentication})
-        except: pass
-
-        # Trigger cache invalidation for prefix changes
-        try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
-            get_registry().invalidate_provider_cache(provider_id)
-        except: pass
-
-    if request.custom_headers is not None:
-        provider_id = _normalize_provider_id(request.provider)
-        settings.set_setting(
-            f"model_providers.{provider_id}.custom_headers",
-            request.custom_headers,
-            save=False,
-        )
-        # Persist to ProviderConfigManager
-        try:
-            provider_config = provider_manager.get_provider(provider_id)
-            if provider_config and provider_config.authentication:
-                provider_config.authentication.custom_headers = request.custom_headers
-                provider_manager.update_provider(provider_id, {"authentication": provider_config.authentication})
-        except: pass
-
-        # Trigger cache invalidation for custom header changes
-        try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
-            get_registry().invalidate_provider_cache(provider_id)
-        except: pass
-
-    settings._save_settings()
-    
     # Final global invalidation to be sure
     if request.provider:
         try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
             get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
         except: pass
 
@@ -1063,6 +1047,8 @@ async def update_provider_chat_access(
             model_id=request.model_id,
             model_enabled=request.model_enabled,
         )
+    except ProviderConfigurationWriteConflict:
+        raise _provider_write_conflict(manager, normalized_id) from None
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (OSError, RuntimeError) as exc:
@@ -1110,37 +1096,47 @@ async def get_provider_models(
     if not provider.enabled:
         raise HTTPException(status_code=409, detail="Model provider is disabled")
 
+    # Legacy JSON aliases are compatibility evidence, never independent
+    # destination authority. Only the provider owner and the existing
+    # backend-owned Ollama preview options authorize discovery destinations.
     override = _get_provider_override(normalized_id)
     saved_endpoint = override.get("base_url")
     configured_endpoint = provider.endpoint.base_url if provider.endpoint else None
-    allowed_endpoints = {
-        value for value in (saved_endpoint, configured_endpoint) if value
-    }
-    ollama_options = []
-    if normalized_id == "ollama":
-        ollama_options = await _get_ollama_runtime_options()
-        allowed_endpoints.update(option.base_url for option in ollama_options)
-
-    target_url = base_url or (
-        resolve_ollama_inventory_endpoint(
-            saved_base_url=saved_endpoint,
-            configured_base_url=configured_endpoint,
-            runtime_source=override.get("runtime_source"),
-            runtime_options=ollama_options,
-        ) if normalized_id == "ollama" else saved_endpoint or configured_endpoint
-    )
+    is_ollama = normalized_id == "ollama"
     governed_vendor = OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.get(normalized_id)
+    target_url = base_url or configured_endpoint
     if governed_vendor:
         approved = governed_vendor["base_url"]
         if (
             not target_url or not configured_endpoint
             or _discovery_url_key(target_url) != _discovery_url_key(approved)
             or _discovery_url_key(configured_endpoint) != _discovery_url_key(approved)
+            or (
+                saved_endpoint
+                and _discovery_url_key(saved_endpoint) != _discovery_url_key(approved)
+            )
         ):
             raise HTTPException(
                 status_code=403,
                 detail="Vendor model discovery requires the approved endpoint",
             )
+    elif not base_url and saved_endpoint and (
+        not configured_endpoint
+        or _discovery_url_key(saved_endpoint, ollama=is_ollama)
+        != _discovery_url_key(configured_endpoint, ollama=is_ollama)
+    ):
+        # Do not silently switch the default inventory while a legacy
+        # consumer may still use the conflicting endpoint.
+        raise HTTPException(
+            status_code=409,
+            detail="Provider connection settings disagree. Refresh settings before discovery.",
+        )
+
+    allowed_endpoints = {configured_endpoint} if configured_endpoint else set()
+    if is_ollama and base_url:
+        ollama_options = await _get_ollama_runtime_options()
+        allowed_endpoints.update(option.base_url for option in ollama_options)
+
     if base_url:
         requested_key = _discovery_url_key(base_url, ollama=normalized_id == "ollama")
         authorized_keys = {
@@ -1172,6 +1168,20 @@ async def get_provider_models(
     if normalized_id == "ollama":
         if not target_url:
             raise HTTPException(status_code=503, detail="Ollama endpoint is not configured")
+        def require_current_inventory_config() -> None:
+            current = provider_manager.get_provider(normalized_id)
+            current_url = current.endpoint.base_url if current and current.endpoint else None
+            if (
+                current is not provider or not current.enabled
+                or current_url != configured_endpoint
+                or (
+                    not base_url
+                    and _get_provider_override(normalized_id).get("base_url") != saved_endpoint
+                )
+            ):
+                raise HTTPException(status_code=409, detail="Provider configuration changed during discovery")
+
+        require_current_inventory_config()
         try:
             names = await discover_installed_ollama_models(target_url)
         except Exception as exc:
@@ -1179,6 +1189,7 @@ async def get_provider_models(
             raise HTTPException(
                 status_code=503, detail="Unable to retrieve installed Ollama models"
             ) from exc
+        require_current_inventory_config()
         # Optional native residency is collected only during this existing
         # authenticated, authorized discovery journey. No hot-path chat probe.
         try:
@@ -1201,6 +1212,7 @@ async def get_provider_models(
                 "ollama_workload_residency_unavailable",
                 extra={"error_type": type(exc).__name__},
             )
+        require_current_inventory_config()
         # A provider's configured default must not masquerade as an installed
         # model when its native API reports no matching model.
         by_id = {
@@ -1468,8 +1480,9 @@ async def build_model_settings_payload() -> Dict[str, Any]:
                     source="local_runtime",
                 ))
 
-        # Endpoint settings from storage
-        override = _get_provider_override(provider.name)
+        # Project connection fields from the provider owner, not obsolete aliases.
+        legacy_override = _get_provider_override(provider.name)
+        override = _project_provider_settings(provider, legacy_override)
         
         # Capture the actual inference destination and registry generation before
         # the asynchronous runtime-option probes. A configured alias alone is
@@ -1499,18 +1512,30 @@ async def build_model_settings_payload() -> Dict[str, Any]:
                 except Exception:
                     logger.warning("ollama_probe_registration_unavailable")
             runtime_options = await _get_ollama_runtime_options()
-            selected_source = override.get("runtime_source") or OLLAMA_HOST_RUNTIME
-            selected_option = next(
-                (option for option in runtime_options if option.source == selected_source),
-                None,
-            )
+            selected_option = _match_ollama_runtime_option(override.get("base_url"), runtime_options)
+            selected_source = selected_option.source if selected_option is not None else None
+            override["runtime_source"] = selected_source
             try:
-                current_override = _get_provider_override(provider.name)
+                current_provider = provider_manager.get_provider(provider.name)
+                current_legacy_override = _get_provider_override(provider.name)
+                current_override = (
+                    _project_provider_settings(current_provider, current_legacy_override)
+                    if current_provider is not None else {}
+                )
                 if (
                     endpoint is not None and registration is not None
                     and wire_url and selected_option is not None
-                    and current_override.get("runtime_source") == override.get("runtime_source")
+                    and current_provider is not None and current_provider.enabled
                     and current_override.get("base_url") == override.get("base_url")
+                    # Until remaining alias consumers migrate, disagreement is
+                    # not evidence that the selected execution target is healthy.
+                    and current_legacy_override.get("base_url") == legacy_override.get("base_url")
+                    and current_legacy_override.get("runtime_source") == legacy_override.get("runtime_source")
+                    and (
+                        not legacy_override.get("base_url")
+                        or _discovery_url_key(legacy_override["base_url"], ollama=True)
+                        == _discovery_url_key(wire_url, ollama=True)
+                    )
                     and _resolve_base_url(endpoint) == wire_url
                     and _discovery_url_key(selected_option.base_url, ollama=True)
                     == _discovery_url_key(wire_url, ollama=True)
@@ -1658,6 +1683,33 @@ def _normalize_provider_id(pid: Any) -> str:
     """Keep registered provider IDs intact, including hyphenated IDs."""
     identifier = str(pid or "").strip().lower().replace(" ", "_")
     return resolve_provider_name(identifier)
+
+
+def _project_provider_settings(provider: ProviderConfig, aliases: Dict[str, Any]) -> Dict[str, Any]:
+    """Read provider-owned fields without trusting companion connection aliases."""
+    projected = dict(aliases)
+    endpoint = provider.endpoint
+    auth = provider.authentication
+    projected["base_url"] = endpoint.base_url if endpoint else None
+    projected["api_key_header"] = auth.api_key_header if auth else "Authorization"
+    projected["api_key_prefix"] = auth.api_key_prefix if auth else "Bearer"
+    # Do not expand the existing consumer contract to expose config-only headers.
+    # A stale header alias is not current configuration and must not be returned.
+    if not auth or projected.get("custom_headers") != auth.custom_headers:
+        projected.pop("custom_headers", None)
+    return projected
+
+
+def _match_ollama_runtime_option(base_url: Optional[str], options: List[RuntimeOptionPayload]) -> Optional[RuntimeOptionPayload]:
+    """Identify the configured installation by endpoint, not stale source alias."""
+    if not base_url:
+        return None
+    try:
+        target = _discovery_url_key(base_url, ollama=True)
+        matches = [option for option in options if _discovery_url_key(option.base_url, ollama=True) == target]
+        return matches[0] if len(matches) == 1 else None
+    except (HTTPException, ValueError):
+        return None
 
 
 def _get_provider_override(provider_name: str) -> Dict[str, Any]:
@@ -1868,15 +1920,15 @@ async def add_custom_openai_provider(
         get_registry().invalidate_provider_cache(normalized_name)
     except: pass
 
-    settings.set_setting("provider", provider.name, save=False)
-    settings.set_setting("model", model_id, save=False)
-    settings.set_setting(f"model_providers.{provider.name}.base_url", base_url, save=False)
-    # Save auth metadata to general settings as well for UI display consistency
-    settings.set_setting(f"model_providers.{provider.name}.api_key_header", provider.authentication.api_key_header, save=False)
-    settings.set_setting(f"model_providers.{provider.name}.api_key_prefix", provider.authentication.api_key_prefix, save=False)
-    
-    settings._save_settings()
-    
+    if not settings.apply_settings({
+        "provider": provider.name,
+        "model": model_id,
+        f"model_providers.{provider.name}.base_url": base_url,
+        f"model_providers.{provider.name}.api_key_header": provider.authentication.api_key_header,
+        f"model_providers.{provider.name}.api_key_prefix": provider.authentication.api_key_prefix,
+    }):
+        raise HTTPException(status_code=503, detail="Provider may be registered; settings persistence unavailable. Refresh before retrying.")
+
     return await build_model_settings_payload()
 
 

@@ -176,11 +176,19 @@ class OpenAIProvider(LLMProviderBase):
             return "https://api.z.ai/api/paas/v4"
         return normalized
 
+    def _require_bound_enablement(self) -> None:
+        from ai_karen_engine.core.model_runtime.provider_execution import (
+            require_bound_provider_enablement,
+        )
+        require_bound_provider_enablement(self.provider_name)
+
     def _retry_with_backoff(self, func, *args, **kwargs):
         """Execute function with exponential backoff retry logic and rate limit handling."""
         last_exception = None
 
         for attempt in range(self.max_retries):
+            # Administrative denials are not upstream retry failures.
+            self._require_bound_enablement()
             try:
                 return func(*args, **kwargs)
             except Exception as ex:
@@ -579,6 +587,13 @@ class OpenAIProvider(LLMProviderBase):
 
     def health_check(self) -> Dict[str, Any]:
         """Perform comprehensive health check on OpenAI API."""
+        from ai_karen_engine.core.model_runtime.provider_execution import ProviderExecutionError
+
+        try:
+            self._require_bound_enablement()
+        except ProviderExecutionError as exc:
+            return {"status": "unhealthy", "provider": self.provider_name,
+                    "error": str(exc)}
         if self.provider_name == "builtin_vllm":
             base_url = (self.base_url or "").rstrip("/")
             health_url = (
@@ -748,7 +763,8 @@ class OpenAIProvider(LLMProviderBase):
         try:
             start_time = time.time()
 
-            # Test API connectivity with minimal request
+            # Recheck before the legacy inference-based connectivity probe.
+            self._require_bound_enablement()
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": "Hello"}],

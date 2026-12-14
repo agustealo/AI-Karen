@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import builtins
+import importlib.util
 from pathlib import Path
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -117,3 +121,113 @@ def test_independent_pool_owners_reuse_canonical_checkout_guard() -> None:
     assert "attach_recovery_checkout_guard(self.engines[service_type])" in isolated
     assert "attach_recovery_checkout_guard(self.async_engines[service_type].sync_engine)" in isolated
     assert "@contextmanager\n    def get_session_scope" in isolated
+
+
+
+def test_admin_training_has_one_registration_owner() -> None:
+    """The canonical factory invokes both groups; only admin owns training."""
+    routers = (REPO_ROOT / "src/ai_karen_engine/server/routers.py").read_text(
+        encoding="utf-8"
+    )
+    admin = (REPO_ROOT / "src/ai_karen_engine/server/admin_endpoints.py").read_text(
+        encoding="utf-8"
+    )
+    assert "admin_training_router" not in routers
+    assert admin.count('app.include_router(admin_training_router, prefix="/api"') == 1
+
+
+_OPTIMIZATION_STARTUP = STARTUP.with_name("optimized_startup.py")
+_OPTIMIZATION_IMPORTS = {
+    "ai_karen_engine.core.services.service_lifecycle_manager",
+    "ai_karen_engine.core.runtime.lazy_loading_controller",
+    "ai_karen_engine.core.runtime.async_task_orchestrator",
+    "ai_karen_engine.core.runtime.gpu_compute_offloader",
+    "ai_karen_engine.core.runtime.resource_monitor",
+    "ai_karen_engine.core.observability.performance_metrics",
+    "ai_karen_engine.core.services.classified_service_registry",
+    "tools.performance_auditor",
+    "ai_karen_engine.config.deployment_config_manager",
+}
+_REQUIRED_OPTIMIZATION_IMPLEMENTATIONS = (
+    "ServiceLifecycleManager",
+    "LazyLoadingController",
+    "AsyncTaskOrchestrator",
+    "GPUComputeOffloader",
+    "ResourceMonitor",
+    "PerformanceMetrics",
+    "ClassifiedServiceRegistry",
+    "DeploymentConfigManager",
+)
+_OPTIMIZATION_GETTERS = (
+    "get_lifecycle_manager",
+    "get_lazy_controller",
+    "get_task_orchestrator",
+    "get_gpu_offloader",
+    "get_resource_monitor",
+    "get_performance_metrics",
+    "get_classified_registry",
+    "get_deployment_config",
+)
+
+
+@pytest.fixture
+def optimization_module_without_dependencies(monkeypatch):
+    """Exercise actual module initialization with unavailable dependencies."""
+    original_import = builtins.__import__
+
+    def unavailable_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "fastapi" or name.startswith("fastapi."):
+            raise AssertionError("Optimization component assembly must not import the HTTP framework")
+        if name in _OPTIMIZATION_IMPORTS:
+            raise ImportError("fixture: dependency unavailable")
+        return original_import(name, globals, locals, fromlist, level)
+
+    spec = importlib.util.spec_from_file_location(
+        "_optimization_startup_regression", _OPTIMIZATION_STARTUP
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", unavailable_import)
+        spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.asyncio
+async def test_missing_optimization_imports_never_create_fake_components(
+    optimization_module_without_dependencies,
+):
+    module = optimization_module_without_dependencies
+    for name in (*_REQUIRED_OPTIMIZATION_IMPLEMENTATIONS, "PerformanceAuditor"):
+        assert getattr(module, name) is None
+
+    with pytest.raises(RuntimeError, match="Required optimization components unavailable"):
+        await module.initialize_optimization_components({})
+
+    for name in _OPTIMIZATION_GETTERS:
+        assert getattr(module, name)() is None
+
+    assert await module.run_startup_audit({}) == {"error": "Performance audit unavailable"}
+    await module.cleanup_optimization_components()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", _REQUIRED_OPTIMIZATION_IMPLEMENTATIONS)
+async def test_optimization_assembly_checks_all_dependencies_before_allocation(
+    optimization_module_without_dependencies, monkeypatch, missing,
+):
+    module = optimization_module_without_dependencies
+    allocations = []
+
+    def unexpected_constructor(*args, **kwargs):
+        allocations.append(True)
+        raise AssertionError("Incomplete assembly must not allocate components")
+
+    for name in _REQUIRED_OPTIMIZATION_IMPLEMENTATIONS:
+        monkeypatch.setattr(module, name, None if name == missing else unexpected_constructor)
+
+    with pytest.raises(RuntimeError, match="Required optimization components unavailable"):
+        await module.initialize_optimization_components({})
+
+    assert allocations == []
+    assert all(getattr(module, name)() is None for name in _OPTIMIZATION_GETTERS)

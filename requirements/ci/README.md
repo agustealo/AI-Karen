@@ -16,6 +16,7 @@ Profiles:
 
 - `base.txt`: minimal test/config contract dependencies.
 - `classifier-lite.txt`: lightweight classifier matrix proof.
+- `ollama-probe.txt`: native host transport and bound provider configuration proof.
 - `runtime-contract.txt`: focused runtime/auth/memory contract surface.
 - `quality.txt`: Main Quality static and architecture proof overlay.
 - `chat.txt`: chat authority proof overlay.

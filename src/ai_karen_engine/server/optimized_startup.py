@@ -6,6 +6,8 @@ codebase to provide optimized service lifecycle management, lazy loading,
 async processing, and resource monitoring.
 """
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
@@ -13,78 +15,50 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI
-
 try:
     from ai_karen_engine.core.services.service_lifecycle_manager import ServiceLifecycleManager
 except ImportError:
-    class ServiceLifecycleManager:
-        def __init__(self, **kwargs): pass
-        async def initialize(self): pass
-        async def start_essential_services(self): return []
-        async def start_background_services(self): return []
-        async def shutdown_all_services(self): pass
+    ServiceLifecycleManager = None
 
 try:
     from ai_karen_engine.core.runtime.lazy_loading_controller import LazyLoadingController
 except ImportError:
-    class LazyLoadingController:
-        def __init__(self, **kwargs): pass
-        async def initialize(self): pass
-        async def register_lazy_service(self, *args, **kwargs): pass
+    LazyLoadingController = None
 
 try:
     from ai_karen_engine.core.runtime.async_task_orchestrator import AsyncTaskOrchestrator
 except ImportError:
-    class AsyncTaskOrchestrator:
-        def __init__(self, **kwargs): pass
-        async def initialize(self): pass
+    AsyncTaskOrchestrator = None
 
 try:
     from ai_karen_engine.core.runtime.gpu_compute_offloader import GPUComputeOffloader
 except ImportError:
-    class GPUComputeOffloader:
-        def __init__(self, **kwargs): pass
-        async def initialize(self): return False
+    GPUComputeOffloader = None
 
 try:
     from ai_karen_engine.core.runtime.resource_monitor import ResourceMonitor
 except ImportError:
-    class ResourceMonitor:
-        def __init__(self, **kwargs): pass
-        async def initialize(self): pass
-        async def start_monitoring(self): pass
-        async def configure_thresholds(self, *args, **kwargs): pass
+    ResourceMonitor = None
 
 try:
     from ai_karen_engine.core.observability.performance_metrics import PerformanceMetrics
 except ImportError:
-    class PerformanceMetrics:
-        def __init__(self, **kwargs): pass
-        async def initialize(self): pass
-        async def start_collection(self): pass
-        async def record_metric(self, *args, **kwargs): pass
+    PerformanceMetrics = None
 
 try:
     from ai_karen_engine.core.services.classified_service_registry import ClassifiedServiceRegistry
 except ImportError:
-    class ClassifiedServiceRegistry:
-        def __init__(self, **kwargs): pass
-        async def load_service_config(self): pass
-        async def get_services_by_classification(self, classification: str): return {}
+    ClassifiedServiceRegistry = None
 
 try:
     from tools.performance_auditor import PerformanceAuditor
 except ImportError:
-    class PerformanceAuditor:
-        def __init__(self, **kwargs): pass
+    PerformanceAuditor = None
 
 try:
     from ai_karen_engine.config.deployment_config_manager import DeploymentConfigManager
 except ImportError:
-    class DeploymentConfigManager:
-        def __init__(self, **kwargs): pass
-        async def initialize(self): pass
+    DeploymentConfigManager = None
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +79,23 @@ async def initialize_optimization_components(settings: Any) -> Dict[str, Any]:
     global _gpu_offloader, _resource_monitor, _performance_metrics
     global _classified_registry, _deployment_config
     
+    # A missing implementation is unavailable, not an initialized service.
+    # Check the entire assembly before allocating any process-wide component.
+    required = {
+        "service_lifecycle_manager": ServiceLifecycleManager,
+        "lazy_loading_controller": LazyLoadingController,
+        "async_task_orchestrator": AsyncTaskOrchestrator,
+        "gpu_compute_offloader": GPUComputeOffloader,
+        "resource_monitor": ResourceMonitor,
+        "performance_metrics": PerformanceMetrics,
+        "classified_service_registry": ClassifiedServiceRegistry,
+        "deployment_config_manager": DeploymentConfigManager,
+    }
+    unavailable = sorted(name for name, implementation in required.items() if implementation is None)
+    if unavailable:
+        logger.warning("Optimization assembly unavailable: %s", ", ".join(unavailable))
+        raise RuntimeError("Required optimization components unavailable")
+
     logger.info("🚀 Initializing performance optimization components...")
     start_time = time.time()
     
@@ -288,6 +279,8 @@ async def integrate_with_existing_logging(settings: Any) -> None:
 
 async def run_startup_audit(settings: Any) -> Dict[str, Any]:
     """Run performance audit during startup to establish baseline."""
+    if PerformanceAuditor is None:
+        return {"error": "Performance audit unavailable"}
     try:
         auditor = PerformanceAuditor()
         await auditor.initialize()

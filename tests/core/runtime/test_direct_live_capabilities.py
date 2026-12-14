@@ -433,24 +433,29 @@ async def test_web_search_tool_forwards_runtime_scope_and_plan() -> None:
 
 
 def test_tool_cache_key_is_scoped_by_tenant_user_and_session() -> None:
-    service = ToolService()
+    from ai_karen_engine.tools.text_processing_tool import TextProcessingTool
 
-    first = ToolInput(
-        tool_name="web_search",
-        parameters={"query": "weather Detroit", "mode": "weather"},
+    service = ToolService()
+    tool = TextProcessingTool()
+    original = ToolInput(
+        tool_name=tool.metadata.name,
+        parameters={"operation": "stats", "text": "sample"},
         user_context={"tenant_id": "tenant-a"},
         user_id="user-a",
         session_id="session-a",
     )
-    second = ToolInput(
-        tool_name="web_search",
-        parameters={"query": "weather Detroit", "mode": "weather"},
-        user_context={"tenant_id": "tenant-b"},
-        user_id="user-b",
-        session_id="session-b",
-    )
-
-    assert service._generate_cache_key(first) != service._generate_cache_key(second)
+    key = service._generate_cache_key(original, tool)
+    assert key is not None
+    assert key == service._generate_cache_key(original.model_copy(deep=True), tool)
+    # Change each dimension independently, rather than all at once.
+    for update in (
+        {"user_context": {"tenant_id": "tenant-b"}},
+        {"user_id": "user-b"},
+        {"session_id": "session-b"},
+    ):
+        changed = service._generate_cache_key(original.model_copy(update=update), tool)
+        assert changed is not None
+        assert changed != key
 
 
 async def _weather_decision():
