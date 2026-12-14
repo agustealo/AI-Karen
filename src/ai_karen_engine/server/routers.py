@@ -234,13 +234,9 @@ def configure_authentication_middleware(app: FastAPI) -> None:
             return await call_next(request)
 
         if (
-            auth_middleware.is_public_endpoint(path)
+            auth_middleware.is_public_endpoint(path, request.method)
             or is_native_channel_webhook_path(path, request.method)
             or is_personal_pairing_callback_path(path, request.method)
-            or path.startswith("/metrics")
-            or path.startswith("/health")
-            or path.startswith("/api/health")
-            or path == "/api/auth/validate-session"
         ):
             return await call_next(request)
 
