@@ -56,6 +56,7 @@ from ai_karen_engine.config.llm_provider_config import (
 )
 from ai_karen_engine.config.provider_execution_resolver import (
     ProviderExecutionSpec,
+    get_bound_provider_enablement,
     resolve_provider_execution,
 )
 
@@ -726,6 +727,13 @@ class LLMRegistry:
         if not registration:
             return False
 
+        if name in {"ollama", "ollama-local"}:
+            try:
+                if get_bound_provider_enablement(name) is not True:
+                    return False
+            except Exception:
+                return False
+
         if not registration.requires_api_key:
             return True
 
@@ -858,7 +866,11 @@ class LLMRegistry:
                     )
 
                     if spec.adapter_class in {"OpenAIProvider", "OpenAICompatibleProvider"}:
-                        init_kwargs.setdefault("provider_name", resolved_name)
+                        if resolved_name in {"ollama", "ollama-local"}:
+                            init_kwargs["provider_name"] = resolved_name
+                            init_kwargs.setdefault("base_url", spec.base_url)
+                        else:
+                            init_kwargs.setdefault("provider_name", resolved_name)
 
                     if spec.requires_base_url and not init_kwargs.get("base_url"):
                         logger.debug(
@@ -1003,7 +1015,7 @@ class LLMRegistry:
         if provider_config.authentication:
             if "api_key_header" not in resolved and provider_config.authentication.api_key_header:
                 resolved["api_key_header"] = provider_config.authentication.api_key_header
-            if "api_key_prefix" not in resolved and provider_config.authentication.api_key_prefix:
+            if "api_key_prefix" not in resolved and provider_config.authentication.api_key_prefix is not None:
                 resolved["api_key_prefix"] = provider_config.authentication.api_key_prefix
             if "custom_headers" not in resolved and provider_config.authentication.custom_headers:
                 resolved["custom_headers"] = provider_config.authentication.custom_headers

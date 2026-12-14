@@ -14,10 +14,11 @@ import json
 import logging
 import threading
 from copy import deepcopy
+from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union, Callable
+from typing import Any, Dict, Iterator, List, Optional, Set, Union, Callable
 from datetime import datetime
 
 try:
@@ -451,6 +452,13 @@ class ProviderConfig:
         return cls(**data)
 
 
+class ProviderConfigurationWriteConflict(RuntimeError):
+    """The provider record changed since the manager acquired its write baseline."""
+
+    def __init__(self) -> None:
+        super().__init__("provider_configuration_write_conflict")
+
+
 class LLMProviderConfigManager:
     """
     Manager for LLM provider configurations with comprehensive features:
@@ -467,6 +475,8 @@ class LLMProviderConfigManager:
 
         self._providers: Dict[str, ProviderConfig] = {}
         self._config_lock = threading.RLock()
+        # Optimistic write baseline, not an admission cache or a second store.
+        self._ollama_committed_bytes: Optional[bytes] = None
         self._change_listeners: List[Callable[[str, ProviderConfig], None]] = []
 
         # Load existing configurations
@@ -489,11 +499,9 @@ class LLMProviderConfigManager:
             # Apply environment variable overrides
             self._apply_env_overrides(config)
 
-            # Store configuration
-            self._providers[config.name] = config
-
-            # Save to disk
+            # Save before publishing, including optimistic write conflicts.
             self._save_provider_config(config)
+            self._providers[config.name] = config
 
             # Notify listeners
             self._notify_change_listeners(config.name, config)
@@ -506,7 +514,12 @@ class LLMProviderConfigManager:
             if name not in self._providers:
                 raise ValueError(f"Provider {name} not found")
 
-            config = self._providers[name]
+            config = deepcopy(self._providers[name])
+            if name == "ollama" and (
+                updates.get("name", name) != name
+                or updates.get("provider_type", config.provider_type) == ProviderType.BUILTIN
+            ):
+                raise ValueError("Bound Ollama configuration identity cannot be changed")
 
             # Re-apply environment variable overrides first to ensure we have a baseline
             self._apply_env_overrides(config)
@@ -521,8 +534,9 @@ class LLMProviderConfigManager:
             # Re-validate configuration
             self._validate_provider_config(config)
 
-            # Save to disk
+            # Save before publication. A stale mutation is not a success.
             self._save_provider_config(config)
+            self._providers[name] = config
 
             # Notify listeners
             self._notify_change_listeners(name, config)
@@ -608,15 +622,15 @@ class LLMProviderConfigManager:
             if name not in self._providers:
                 return False
 
-            config = self._providers[name]
-
-            # Remove from memory
-            del self._providers[name]
-
-            # Remove from disk
             config_file = self.config_dir / f"{name}.json"
-            if config_file.exists():
+            if name == "ollama":
+                with self._ollama_write_guard():
+                    config_file.unlink(missing_ok=True)
+                    self._ollama_committed_bytes = None
+            elif config_file.exists():
                 config_file.unlink()
+            # Only publish removal after the disk operation succeeds.
+            del self._providers[name]
 
             logger.info(f"Removed LLM provider configuration: {name}")
             return True
@@ -624,6 +638,34 @@ class LLMProviderConfigManager:
     def get_provider(self, name: str) -> Optional[ProviderConfig]:
         """Get a provider configuration"""
         return self._providers.get(name)
+
+    def read_persisted_provider(self, name: str) -> Optional[ProviderConfig]:
+        """Read one committed provider record, without reusing a worker cache.
+
+        Atomic replacement is owned by _save_provider_config. Missing records
+        stay missing; malformed records fail closed. This read neither creates
+        defaults nor publishes a change notification.
+        """
+        if not name or Path(name).name != name or name in {".", ".."} or "\\" in name:
+            raise ValueError("invalid_provider_configuration_identity")
+        with self._config_lock:
+            try:
+                with (self.config_dir / f"{name}.json").open("r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except FileNotFoundError:
+                return None
+            if (
+                type(data) is not dict
+                or data.get("name") != name
+                or type(data.get("enabled")) is not bool
+            ):
+                raise ValueError("invalid_persisted_provider_configuration")
+            config = ProviderConfig.from_dict(data)
+            self._apply_env_overrides(config)
+            self._validate_provider_config(config)
+            if not config.is_valid:
+                raise ValueError("invalid_persisted_provider_configuration")
+            return config
 
     def _normalize_default_model(
         self, provider_name: str, model_name: Optional[str], model_ids: List[str]
@@ -1005,14 +1047,19 @@ class LLMProviderConfigManager:
                 return False
 
             try:
-                with open(config_file, "r") as f:
-                    data = json.load(f)
-
+                raw = config_file.read_bytes()
+                data = json.loads(raw)
+                if name == "ollama":
+                    self._validate_ollama_record(data)
                 config = ProviderConfig.from_dict(data)
 
                 # Validate and apply environment overrides
                 self._validate_provider_config(config)
                 self._apply_env_overrides(config)
+                if name == "ollama":
+                    if not config.is_valid:
+                        raise ValueError("invalid_persisted_provider_configuration")
+                    self._ollama_committed_bytes = raw
 
                 # Update in memory
                 self._providers[name] = config
@@ -1073,14 +1120,21 @@ class LLMProviderConfigManager:
 
         for config_file in self.config_dir.glob("*.json"):
             try:
-                with open(config_file, "r") as f:
-                    data = json.load(f)
-
+                raw = config_file.read_bytes()
+                data = json.loads(raw)
+                if config_file.stem == "ollama":
+                    self._validate_ollama_record(data)
                 config = ProviderConfig.from_dict(data)
+                if config.name == "ollama" and config_file.stem != "ollama":
+                    raise ValueError("invalid_persisted_provider_configuration")
 
                 # Validate and apply environment overrides
                 self._validate_provider_config(config)
                 self._apply_env_overrides(config)
+                if config.name == "ollama":
+                    if not config.is_valid:
+                        raise ValueError("invalid_persisted_provider_configuration")
+                    self._ollama_committed_bytes = raw
                 normalized_default_model = self._normalize_default_model(
                     config.name,
                     config.default_model,
@@ -1098,11 +1152,59 @@ class LLMProviderConfigManager:
 
         logger.info(f"Loaded {len(self._providers)} provider configurations")
 
+    @staticmethod
+    def _validate_ollama_record(data: Any) -> None:
+        if (
+            type(data) is not dict
+            or data.get("name") != "ollama"
+            or type(data.get("enabled")) is not bool
+        ):
+            raise ValueError("invalid_persisted_provider_configuration")
+
+    @contextmanager
+    def _ollama_write_guard(self) -> Iterator[None]:
+        """Serialize cooperating writers and reject an obsolete write baseline.
+
+        The lock file contains no configuration. Keep its inode stable: never
+        unlink it on release. Unsupported host locking fails closed.
+        """
+        try:
+            import fcntl
+        except ImportError:
+            raise RuntimeError("provider_configuration_lock_unavailable") from None
+        with self._config_lock:
+            lock_path = self.config_dir / ".ollama.write.lock"
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            with os.fdopen(descriptor, "rb+") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    try:
+                        current = (self.config_dir / "ollama.json").read_bytes()
+                    except FileNotFoundError:
+                        current = None
+                    if current != self._ollama_committed_bytes:
+                        raise ProviderConfigurationWriteConflict()
+                    yield
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
     def _save_provider_config(self, config: ProviderConfig) -> None:
         """Atomically persist provider settings; a failed save is never success."""
+        if config.name == "ollama":
+            if config.provider_type == ProviderType.BUILTIN or type(config.enabled) is not bool:
+                raise ValueError("invalid_persisted_provider_configuration")
+            with self._ollama_write_guard():
+                self._write_provider_config(config)
+                self._ollama_committed_bytes = (
+                    self.config_dir / "ollama.json"
+                ).read_bytes()
+            return
         if config.provider_type == ProviderType.BUILTIN or config.name == "fallback":
             return
+        self._write_provider_config(config)
 
+    def _write_provider_config(self, config: ProviderConfig) -> None:
+        """Write through the existing atomic replacement mechanism."""
         config_file = self.config_dir / f"{config.name}.json"
         temporary_file = self.config_dir / f".{config.name}.{os.getpid()}.tmp"
         try:
@@ -1121,12 +1223,15 @@ class LLMProviderConfigManager:
         """Save all provider configurations to disk"""
         saved_count = 0
 
-        for config in self._providers.values():
-            try:
-                self._save_provider_config(config)
-                saved_count += 1
-            except Exception as e:
-                logger.error(f"Failed to save config for {config.name}: {e}")
+        # Candidate selection and the optimistic baseline must belong to the
+        # same mutation critical section, even within one manager.
+        with self._config_lock:
+            for config in self._providers.values():
+                try:
+                    self._save_provider_config(config)
+                    saved_count += 1
+                except Exception as e:
+                    logger.error(f"Failed to save config for {config.name}: {e}")
 
         logger.info(f"Saved {saved_count} provider configurations")
         return saved_count
@@ -2390,8 +2495,9 @@ class LLMProviderConfigManager:
                 existing = self._providers[config.name]
                 if not existing.models and config.models:
                     logger.info("Restoring default models for existing provider: %s", config.name)
-                    existing.models = config.models
-                    self.add_provider(existing)
+                    candidate = deepcopy(existing)
+                    candidate.models = config.models
+                    self.add_provider(candidate)
                     updated += 1
                 continue
             self.add_provider(config)

@@ -443,3 +443,12 @@ release must bind an actual admitted owner and qualified retirement
 evidence; never infer it from a detached pipeline, GC, lost connection
 or time. The existing logical quarantine also remains distinct from
 verified global retirement. Live Ollama acceptance is a separate gate.
+
+
+## KAPI-01B.1A — Explicit disabled endpoint transport precondition
+
+Source baseline `56ece3a3694c7a1733efb7e181d574e74d22d0c5`: ordinary text and JSON-schema generation did not check the endpoint snapshot enablement before transport; structured tools and SSE had mode-specific checks. Reuse the canonical HTTP transport owner for a shared explicit-disabled rejection before destination, credentials, or HTTP client. Preserve existing structured and SSE denial codes. The common JSON wire boundary also refuses disabled snapshots. A local denial must not become a shared provider health failure.
+
+Proof candidate: existing Main Quality Gate runs `tests/core/model_runtime/test_provider_execution.py`, which now exercises ordinary text, schema generation, structured tools, SSE, supplied personal grant sentinels, and direct JSON transport with fail-if-called credential/network probes. Authored regressions, not locally executed proof. No inference, policy, registry, or store is added.
+
+Outstanding: explicit registration snapshots can remain enabled when persistent configuration changes. In particular the config owner uses `ollama` while the endpoint registry uses `ollama-local`; resolver and registry mappings differ. This slice does not reconcile that identity, re-read durable cross-worker state, change fallback eligibility, or cancel admitted in-flight work. Follow-on must trace config publication/endpoint projection and actual admission before declaring universal disable enforcement. Production HOLD unchanged.

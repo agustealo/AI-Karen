@@ -23,7 +23,6 @@ from typing import (
     ClassVar,
 )
 from dataclasses import dataclass, field
-from ai_karen_engine.services.caching.production_cache_service import get_cache_service
 from ai_karen_engine.integrations.memory.unified_memory_service import (
     MemoryCommitRequest,
     MemoryQueryRequest,

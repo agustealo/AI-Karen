@@ -906,15 +906,42 @@ class ProviderRegistryService:
             )
             return None
 
+    def _project_bound_local_endpoint(self, endpoint: ProviderEndpoint) -> ProviderEndpoint:
+        """Project current enablement without rewriting the registration.
+
+        Called under the registry lock. An observed denial retires existing
+        health evidence; re-enablement obtains a new registration identity.
+        """
+        if endpoint.provider_id not in {"ollama", "ollama-local"}:
+            return endpoint
+        try:
+            from ai_karen_engine.config.provider_execution_resolver import (
+                get_bound_provider_enablement,
+            )
+
+            enabled = get_bound_provider_enablement(endpoint.provider_id) is True
+        except Exception:
+            enabled = False
+        if not enabled:
+            if self._health_registrations.pop(endpoint.provider_id, None) is not None:
+                self.health_monitor.invalidate_provider(endpoint.provider_id)
+                self._provider_status_cache.pop(endpoint.provider_id, None)
+            return replace(endpoint, enabled=False)
+        if endpoint.enabled and endpoint.provider_id not in self._health_registrations:
+            self._health_registrations[endpoint.provider_id] = object()
+        return endpoint
+
     def get_provider_endpoint(self, provider_id: str) -> Optional[ProviderEndpoint]:
-        """Return a registered endpoint, reconciling governed cloud settings."""
+        """Return registered endpoints with current governed enablement."""
         with self._lock:
             existing = self._provider_endpoints.get(provider_id)
             if existing is not None and existing.metadata.get(
                 "configuration_owner"
             ) != "llm_provider_config":
-                self.refresh_endpoint_health_identity(provider_id)
-                return existing
+                projected = self._project_bound_local_endpoint(existing)
+                if projected.enabled:
+                    self.refresh_endpoint_health_identity(provider_id)
+                return projected
 
             try:
                 configured = self._configured_external_endpoint(provider_id)
@@ -940,8 +967,10 @@ class ProviderRegistryService:
             return configured
 
     def list_provider_endpoints(self) -> List[ProviderEndpoint]:
-        """List all canonical endpoints."""
-        return list(self._provider_endpoints.values())
+        """List canonical endpoints with current bound-local enablement."""
+        with self._lock:
+            return [self._project_bound_local_endpoint(endpoint)
+                    for endpoint in self._provider_endpoints.values()]
 
     def get_all_provider_names(self) -> List[str]:
         """Returns all known provider names (both endpoints and registrations)."""
@@ -1145,6 +1174,12 @@ class ProviderRegistryService:
     def get_provider_status(self, name: str) -> Optional[ProviderStatus]:
         """Get current status of a provider"""
         with self._lock:
+            # Compatibility registration cannot override canonical disablement.
+            canonical = self.canonicalize_provider_id(name)
+            if canonical == "ollama-local" and name != canonical:
+                bound = self.get_provider_endpoint(canonical)
+                if bound is not None and not bound.enabled:
+                    return replace(self._build_endpoint_status(bound), name=name)
             endpoint = self.get_provider_endpoint(name)
             if endpoint is not None:
                 status = self._provider_status_cache.get(name)

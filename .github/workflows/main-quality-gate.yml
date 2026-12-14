@@ -118,6 +118,9 @@ jobs:
           cache: pip
           cache-dependency-path: requirements/ci/*.txt
 
+      - name: Capture tracked cache reference candidates
+        run: bash scripts/ci/kapi_cache_reference_census.sh HEAD
+
       - name: Verify presentation activation contract
         run: python scripts/ci/verify_presentation_assets.py --require-assets
 
@@ -125,6 +128,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements/ci/quality.txt
+
+      - name: Mounted API contract census fixtures
+        run: pytest tests/architecture/test_api_route_inventory.py tests/architecture/test_openapi_baseline.py -q
+
+      - name: Legacy cache quarantine regression
+        run: pytest tests/architecture/test_legacy_cache_quarantine.py -q
+
+      - name: Tool route precedence and diagnostic authorization
+        run: pytest tests/architecture/test_tool_route_dispatch.py tests/services/test_governed_tool_cache_contract.py -q
 
       - name: Compile Python sources
         run: python -m compileall -q src server scripts
@@ -253,6 +265,7 @@ jobs:
           # Production /ready must actively check canonical Redis connectivity,
           # accept only secured targets, and match the frontend health contract.
           pytest tests/architecture/test_operational_health_authority.py tests/architecture/test_health_error_transport_authority.py tests/architecture/test_performance_error_transport_authority.py -q
+          pytest tests/architecture/test_performance_config_validation.py -q
           # Readiness is anonymously reachable, but real DB gating and all
           # private-route auth remain mandatory for consumer boot.
           pytest tests/architecture/test_public_readiness_auth_boundary.py -q
@@ -263,6 +276,7 @@ jobs:
           pytest tests/platform/memory/test_redis_connection_health.py -q
           pytest tests/architecture/test_vercel_deployment_attestation.py -q
           pytest tests/architecture/test_http_transport_authority.py -q
+          pytest tests/architecture/test_error_analysis_identity_boundary.py -q
           pytest tests/architecture/test_rate_limit_identity_authority.py -q
           # Probes must remain observable through Redis DNS failures;
           # private rate-limited requests continue to fail closed.

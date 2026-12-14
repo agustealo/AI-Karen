@@ -3,15 +3,19 @@ FastAPI routes for Tool service integration.
 """
 
 from datetime import datetime
+import logging
 from typing import Any, Dict, List, Optional
 
+from ai_karen_engine.auth.rbac_middleware import (
+    Permission, get_rbac_manager, require_permission,
+)
 from ai_karen_engine.core.services.dependencies import (
     get_current_tenant_id,
     bypass_user_context_func,
     get_tool_service,
 )
 from ai_karen_engine.core.errors.handlers import handle_api_exception
-from ai_karen_engine.services.tooling.tool_service import BaseTool, ToolInput, ToolService
+from ai_karen_engine.services.tooling.tool_service import BaseTool, ToolInput, ToolService, ToolStatus
 from ai_karen_engine.utils.dependency_checks import import_fastapi, import_pydantic
 
 APIRouter, Depends, HTTPException, Query = import_fastapi(
@@ -20,6 +24,16 @@ APIRouter, Depends, HTTPException, Query = import_fastapi(
 BaseModel, Field = import_pydantic("BaseModel", "Field")
 
 router = APIRouter(tags=["tools"])
+logger = logging.getLogger(__name__)
+
+
+async def _require_platform_tool_diagnostics(
+    user=Depends(require_permission(Permission.ADMIN_RUNTIME_READ)),
+):
+    """Process-wide tool state is not tenant-scoped."""
+    if not user.get("user_id") or not get_rbac_manager().has_super_admin_role(user):
+        raise HTTPException(status_code=403, detail="Platform administrator required")
+    return user
 
 
 # Alias core dependencies for convenience
@@ -36,7 +50,7 @@ class ExecuteToolRequest(BaseModel):
         default_factory=dict, description="Tool parameters"
     )
     user_context: Optional[Dict[str, Any]] = Field(
-        None, description="User context data"
+        None, description="Deprecated client context; server supplies tool identity"
     )
 
 
@@ -120,27 +134,11 @@ async def list_tools(
             tools=tools, total_count=len(tools), categories=sorted(list(categories))
         )
 
-    except Exception as e:
-        return handle_api_exception(e, "Failed to list tools")
-
-
-@router.get("/{tool_name}", response_model=ToolInfoResponse)
-async def get_tool_info(
-    tool_name: str, tool_service: ToolService = Depends(get_tool_service)
-):
-    """Get detailed information about a specific tool."""
-    try:
-        tool_info = await _get_tool_info(tool_service, tool_name)
-
-        if not tool_info:
-            raise HTTPException(status_code=404, detail=f"Tool {tool_name} not found")
-
-        return tool_info
-
     except HTTPException:
         raise
-    except Exception as e:
-        return handle_api_exception(e, "Failed to get tool info")
+    except Exception as exc:
+        logger.warning("tool.catalog_unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Tool catalog unavailable") from None
 
 
 @router.post("/{tool_name}/execute", response_model=ToolExecutionResponse)
@@ -153,21 +151,19 @@ async def execute_tool(
 ):
     """Execute a tool with given parameters."""
     try:
-        # Add user context
-        user_context = request.user_context or {}
-        user_context.update(
-            {
-                "user_id": current_user["user_id"],
-                "tenant_id": tenant_id,
-                "roles": current_user.get("roles", []),
-            }
-        )
-
-        # Create tool input
+        # Never derive tool identity or session from caller-supplied context.
+        # This compatibility route has no verified execution-session binding,
+        # so its ToolInput deliberately remains ineligible for result caching.
+        actor = current_user["user_id"]
         tool_input = ToolInput(
             tool_name=tool_name,
             parameters=request.parameters,
-            user_context=user_context,
+            user_id=actor,
+            user_context={
+                "user_id": actor,
+                "tenant_id": tenant_id,
+                "roles": list(current_user.get("roles", [])),
+            },
         )
 
         # Execute the tool
@@ -226,46 +222,41 @@ async def get_tool_schema(
 
 @router.get("/categories")
 async def get_tool_categories(tool_service: ToolService = Depends(get_tool_service)):
-    """Get list of tool categories."""
+    """Return counts of registered tools by authoritative metadata category."""
     try:
-        tool_names = tool_service.list_tools()
-        categories = {}
-
-        for tool_name in tool_names:
-            tool_info = await _get_tool_info(tool_service, tool_name)
-            if tool_info:
-                category = tool_info.category
-                categories[category] = categories.get(category, 0) + 1
+        categories: Dict[str, int] = {}
+        for tool_name in tool_service.list_tools():
+            metadata = tool_service.get_tool_metadata(tool_name)
+            if metadata is None:
+                raise HTTPException(status_code=503, detail="Tool catalog changed; retry")
+            category = metadata.category.value
+            categories[category] = categories.get(category, 0) + 1
 
         return {
-            "categories": list(categories.keys()),
+            "categories": sorted(categories),
             "category_counts": categories,
             "total_categories": len(categories),
         }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("tool.catalog_unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Tool catalog unavailable") from None
 
-    except Exception as e:
-        return handle_api_exception(e, "Failed to get categories")
 
-
-@router.get("/metrics", response_model=ToolMetricsResponse)
-async def get_tool_metrics(tool_service: ToolService = Depends(get_tool_service)):
-    """Get tool execution metrics."""
-    try:
-        metrics = tool_service.get_metrics()
-
-        return ToolMetricsResponse(
-            total_tools=metrics.get("total_tools", 0),
-            total_executions=metrics.get("total_executions", 0),
-            successful_executions=metrics.get("successful_executions", 0),
-            failed_executions=metrics.get("failed_executions", 0),
-            average_execution_time=metrics.get("average_execution_time", 0.0),
-            tools_by_category=metrics.get("tools_by_category", {}),
-            most_used_tools=metrics.get("most_used_tools", []),
-            recent_executions=metrics.get("recent_executions", []),
-        )
-
-    except Exception as e:
-        return handle_api_exception(e, "Failed to get metrics")
+@router.get(
+    "/metrics",
+    response_model=ToolMetricsResponse,
+    responses={503: {"description": "Complete tool metrics are unavailable"}},
+)
+async def get_tool_metrics(
+    _user=Depends(_require_platform_tool_diagnostics),
+):
+    """Fail closed until the legacy metrics projection has a real history source."""
+    # ToolService exposes get_service_stats(), not get_metrics(). The legacy
+    # response requires recent execution history and most-used projections;
+    # service counters alone cannot truthfully satisfy that contract.
+    raise HTTPException(status_code=503, detail="Complete tool metrics unavailable")
 
 
 @router.post("/register")
@@ -297,61 +288,71 @@ async def register_tool(
 
 
 @router.get("/health")
-async def health_check(tool_service: ToolService = Depends(get_tool_service)):
-    """Health check for tool service."""
+async def health_check(
+    _user=Depends(_require_platform_tool_diagnostics),
+    tool_service: ToolService = Depends(get_tool_service),
+):
+    """Return the existing service's observed health, not fabricated readiness."""
     try:
-        if hasattr(tool_service, "health_check"):
-            health_result = await tool_service.health_check()
-            return health_result
-        else:
-            return {
-                "status": "healthy",
-                "service": "tool_service",
-                "timestamp": datetime.utcnow().isoformat(),
-                "tools_available": len(tool_service.list_tools()),
-            }
-    except Exception as e:
-        return handle_api_exception(e, "Tool service unhealthy")
+        health = await tool_service.health_check()
+        if health.get("status") == "unhealthy" or "error" in health:
+            raise HTTPException(status_code=503, detail="Tool service unhealthy")
+        return health
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("tool.health_unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Tool service health unavailable") from None
+
+
+# Literal GET routes must precede the single-segment dynamic detail route.
+# The explicit /info form preserves access to tools named like static routes.
+@router.get("/{tool_name}", response_model=ToolInfoResponse)
+@router.get("/{tool_name}/info", response_model=ToolInfoResponse)
+async def get_tool_info(
+    tool_name: str, tool_service: ToolService = Depends(get_tool_service)
+):
+    """Get detailed information about a specific tool."""
+    try:
+        tool_info = await _get_tool_info(tool_service, tool_name)
+
+        if not tool_info:
+            raise HTTPException(status_code=404, detail=f"Tool {tool_name} not found")
+
+        return tool_info
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("tool.catalog_unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Tool catalog unavailable") from None
 
 
 # Helper functions
 async def _get_tool_info(
     tool_service: ToolService, tool_name: str
 ) -> Optional[ToolInfoResponse]:
-    """Get tool information."""
-    try:
-        if tool_name not in tool_service.list_tools():
-            return None
-
-        tool_instance = tool_service.tools.get(tool_name)
-        if not tool_instance:
-            return None
-
-        # Extract tool information
-        description = getattr(tool_instance, "__doc__", f"Tool: {tool_name}")
-        category = getattr(tool_instance, "category", "general")
-        parameters = _get_tool_input_schema(tool_instance)
-        return_type = _get_tool_return_type(tool_instance)
-        examples = _get_tool_examples(tool_instance)
-        tags = getattr(tool_instance, "tags", [])
-        version = getattr(tool_instance, "version", "1.0.0")
-        author = getattr(tool_instance, "author", "AI Karen")
-
-        return ToolInfoResponse(
-            name=tool_name,
-            description=description,
-            category=category,
-            parameters=parameters,
-            return_type=return_type,
-            examples=examples,
-            tags=tags,
-            version=version,
-            author=author,
-            enabled=True,
-        )
-
-    except Exception:
+    """Project actual registry metadata; registration is not policy eligibility."""
+    if tool_name not in tool_service.list_tools():
         return None
+    metadata = tool_service.get_tool_metadata(tool_name)
+    if metadata is None:
+        raise HTTPException(status_code=503, detail="Tool catalog changed; retry")
+    parameters = tool_service.get_tool_schema(tool_name)
+    if parameters is None:
+        raise HTTPException(status_code=503, detail="Tool schema unavailable")
+    return ToolInfoResponse(
+        name=metadata.name,
+        description=metadata.description,
+        category=metadata.category.value,
+        parameters=parameters,
+        return_type=getattr(metadata.return_type, "__name__", str(metadata.return_type)),
+        examples=metadata.examples,
+        tags=metadata.tags,
+        version=metadata.version,
+        author=metadata.author,
+        enabled=metadata.status == ToolStatus.AVAILABLE,
+    )
 
 
 def _get_tool_input_schema(tool_instance: BaseTool) -> Dict[str, Any]:

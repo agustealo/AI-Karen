@@ -5,10 +5,9 @@ This module provides API endpoints for generating intelligent error responses
 using Karen's core LLM capabilities and provider health monitoring.
 """
 
-import hashlib
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -21,6 +20,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
 from ai_karen_engine.core.services.dependencies import bypass_user_context_func
+from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
 from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.services.error_response_service import (
     ErrorResponseService,
@@ -39,10 +39,6 @@ limiter = Limiter(key_func=get_remote_address)
 
 # Global service instance
 _error_response_service: Optional[ErrorResponseService] = None
-
-# Response cache for common errors
-_response_cache: Dict[str, Dict[str, Any]] = {}
-_cache_ttl = 300  # 5 minutes
 
 
 def get_error_response_service() -> ErrorResponseService:
@@ -68,10 +64,10 @@ class ErrorAnalysisRequest(BaseModel):
         None, description="Optional request path where error occurred"
     )
     user_context: Optional[Dict[str, Any]] = Field(
-        None, description="Optional user context data"
+        None, description="Deprecated client context; ignored for analysis and authorization"
     )
     use_ai_analysis: bool = Field(
-        True, description="Whether to use AI-powered analysis"
+        True, description="Deprecated compatibility field; analysis is deterministic"
     )
 
     model_config = ConfigDict(
@@ -157,35 +153,13 @@ class ProviderHealthResponse(BaseModel):
     last_updated: str = Field(..., description="Last update timestamp")
 
 
-def _generate_cache_key(request: ErrorAnalysisRequest) -> str:
-    """Generate cache key for error analysis request"""
-    key_data = f"{request.error_message}:{request.error_type}:{request.status_code}:{request.provider_name}"
-    return hashlib.md5(key_data.encode()).hexdigest()
-
-
-def _get_cached_response(cache_key: str) -> Optional[Dict[str, Any]]:
-    """Get cached response if available and not expired"""
-    if cache_key in _response_cache:
-        cached_data = _response_cache[cache_key]
-        cache_time = cached_data.get("timestamp", 0)
-
-        if time.time() - cache_time < _cache_ttl:
-            logger.debug(f"Serving cached response for key: {cache_key}")
-            response_data = cached_data["response"].copy()
-            response_data["cached"] = True
-            return response_data
-        else:
-            # Remove expired cache entry
-            del _response_cache[cache_key]
-            logger.debug(f"Removed expired cache entry for key: {cache_key}")
-
-    return None
-
-
-def _cache_response(cache_key: str, response: Dict[str, Any]) -> None:
-    """Cache response for future use"""
-    _response_cache[cache_key] = {"response": response, "timestamp": time.time()}
-    logger.debug(f"Cached response for key: {cache_key}")
+def _require_platform_cache_access(user: Optional[Dict[str, Any]], permission: Permission) -> None:
+    """Global cache maintenance is installation-wide, not tenant-local."""
+    if not user or not user.get("user_id"):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    rbac = get_rbac_manager()
+    if not rbac.has_super_admin_role(user) or not rbac.has_permission(user, permission):
+        raise HTTPException(status_code=403, detail="Platform administrator required")
 
 
 @router.post("/analyze", response_model=ErrorAnalysisResponse)
@@ -195,122 +169,38 @@ async def analyze_error(
     request: Request,
     user_context: Optional[Dict[str, Any]] = Depends(bypass_user_context_func),
 ) -> ErrorAnalysisResponse:
+    """Classify a reported error using only server-derived identity.
+
+    Client context is accepted for legacy request compatibility but never
+    forwarded. Error classification is deterministic and not cached.
     """
-    Analyze an error and generate intelligent, actionable response
-
-    This endpoint analyzes error messages using rule-based classification
-    and AI-powered response generation to provide users with specific,
-    actionable guidance for resolving issues.
-
-    **Rate Limiting**: 30 requests per minute per IP address
-    **Caching**: Common error patterns are cached for 5 minutes
-
-    Args:
-        request: Error analysis request with error details
-        http_request: FastAPI request object for rate limiting
-        user_context: Current user context from authentication
-
-    Returns:
-        ErrorAnalysisResponse with intelligent analysis and guidance
-
-    Raises:
-        HTTPException: 429 if rate limit exceeded, 500 for service errors
-    """
-    start_time = time.time()
+    start_time = time.monotonic()
+    actor = str(user_context.get("user_id") or "").strip() if user_context else ""
+    tenant = str(user_context.get("tenant_id") or "").strip() if user_context else ""
+    if not actor or actor == "anonymous" or not tenant or tenant == "default":
+        raise HTTPException(status_code=401, detail="Authenticated identity required")
 
     try:
-        # Generate cache key for this request
-        cache_key = _generate_cache_key(error_request)
-
-        # Check cache first
-        cached_response = _get_cached_response(cache_key)
-        if cached_response:
-            cached_response["response_time_ms"] = (time.time() - start_time) * 1000
-            return ErrorAnalysisResponse(**cached_response)
-
-        # Get error response service
         service = get_error_response_service()
-
-        # Build additional context
-        additional_context = {
-            "user_id": user_context.get("user_id") if user_context else None,
-            "tenant_id": user_context.get("tenant_id") if user_context else None,
-            "request_path": error_request.request_path,
-            "user_agent": request.headers.get("user-agent"),
-            "timestamp": datetime.utcnow().isoformat(),
-        }
-
-        # Add user-provided context
-        if error_request.user_context:
-            additional_context.update(error_request.user_context)
-
-        # Analyze the error
-        logger.info(f"Analyzing error: {error_request.error_message[:100]}...")
-
         intelligent_response = service.analyze_error(
             error_message=error_request.error_message,
             error_type=error_request.error_type,
             status_code=error_request.status_code,
             provider_name=error_request.provider_name,
-            additional_context=additional_context,
-            use_ai_analysis=error_request.use_ai_analysis,
+            additional_context={"user_id": actor, "tenant_id": tenant},
+            use_ai_analysis=False,
+            include_provider_health=False,
         )
-
-        # Calculate response time
-        response_time_ms = (time.time() - start_time) * 1000
-
-        # Convert to response model
-        response_data = {
-            "title": intelligent_response.title,
-            "summary": intelligent_response.summary,
-            "category": intelligent_response.category,
-            "severity": intelligent_response.severity,
-            "next_steps": intelligent_response.next_steps,
-            "provider_health": intelligent_response.provider_health,
-            "contact_admin": intelligent_response.contact_admin,
-            "retry_after": intelligent_response.retry_after,
-            "help_url": intelligent_response.help_url,
-            "technical_details": intelligent_response.technical_details,
-            "cached": False,
-            "response_time_ms": response_time_ms,
-        }
-
-        # Cache the response for common errors
-        if intelligent_response.category in [
-            ErrorCategory.API_KEY_MISSING,
-            ErrorCategory.API_KEY_INVALID,
-            ErrorCategory.RATE_LIMIT,
-            ErrorCategory.PROVIDER_DOWN,
-            ErrorCategory.AUTHENTICATION,
-        ]:
-            _cache_response(cache_key, response_data)
-
-        logger.info(f"Generated error response in {response_time_ms:.1f}ms")
-
+        response_data = intelligent_response.model_dump()
+        # No raw exception detail or installation-wide provider telemetry.
+        response_data["technical_details"] = None
+        response_data["provider_health"] = None
+        response_data["cached"] = False
+        response_data["response_time_ms"] = (time.monotonic() - start_time) * 1000
         return ErrorAnalysisResponse(**response_data)
-
-    except Exception as e:
-        logger.error(f"Error analysis failed: {e}", exc_info=True)
-
-        # Return a fallback response
-        response_time_ms = (time.time() - start_time) * 1000
-
-        fallback_response = ErrorAnalysisResponse(
-            title="Analysis Error",
-            summary="Unable to analyze the error at this time.",
-            category=ErrorCategory.SYSTEM_ERROR,
-            severity=ErrorSeverity.MEDIUM,
-            next_steps=[
-                "Try again in a moment",
-                "Contact admin if the problem persists",
-            ],
-            contact_admin=True,
-            technical_details=f"Analysis service error: {str(e)}",
-            cached=False,
-            response_time_ms=response_time_ms,
-        )
-
-        return fallback_response
+    except Exception as exc:
+        logger.error("error.analysis_unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Error analysis unavailable") from None
 
 
 @router.get("/provider-health", response_model=ProviderHealthResponse)
@@ -373,7 +263,7 @@ async def get_provider_health(
         )
 
     except Exception as e:
-        logger.error(f"Failed to get provider health: {e}", exc_info=True)
+        logger.error("error.provider_health_unavailable", extra={"error_type": type(e).__name__})
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to retrieve provider health status",
@@ -386,58 +276,23 @@ async def clear_response_cache(
     request: Request,
     user_context: Optional[Dict[str, Any]] = Depends(bypass_user_context_func),
 ) -> Dict[str, Any]:
-    """
-    Clear the error response cache
-
-    This endpoint clears the cached error responses, forcing fresh analysis
-    for all subsequent requests. Useful for testing or when provider status
-    has changed significantly.
-
-    **Rate Limiting**: 10 requests per minute per IP address
-    **Authentication**: Requires valid user session
-
-    Args:
-        request: FastAPI request object for rate limiting
-        user_context: Current user context from authentication
-
-    Returns:
-        Dictionary with cache clear status and statistics
-    """
+    """Compatibility maintenance endpoint for the existing provider health cache."""
+    _require_platform_cache_access(user_context, Permission.ADMIN_RUNTIME_MANAGE)
     try:
-        global _response_cache
-
-        # Get cache statistics before clearing
-        cache_stats = {
-            "entries_cleared": len(_response_cache),
-            "cache_size_bytes": sum(
-                len(str(entry)) for entry in _response_cache.values()
-            ),
-            "cleared_at": datetime.utcnow().isoformat(),
-        }
-
-        # Clear the cache
-        _response_cache.clear()
-
-        # Also clear provider health cache
-        health_monitor = get_health_monitor()
-        health_monitor.clear_cache()
-
-        logger.info(
-            f"Error response cache cleared by user: {user_context.get('user_id', 'unknown')}"
-        )
-
+        get_health_monitor().clear_cache()
         return {
             "success": True,
-            "message": "Error response cache cleared successfully",
-            "statistics": cache_stats,
+            "message": "Provider health cache cleared; error response caching is disabled",
+            "statistics": {
+                "entries_cleared": 0,
+                "cache_size_bytes": 0,
+                "cleared_at": datetime.utcnow().isoformat(),
+                "error_response_cache_enabled": False,
+            },
         }
-
-    except Exception as e:
-        logger.error(f"Failed to clear cache: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to clear error response cache",
-        )
+    except Exception as exc:
+        logger.error("error.cache_clear_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Cache maintenance unavailable") from None
 
 
 @router.get("/cache/stats")
@@ -446,59 +301,24 @@ async def get_cache_stats(
     request: Request,
     user_context: Optional[Dict[str, Any]] = Depends(bypass_user_context_func),
 ) -> Dict[str, Any]:
-    """
-    Get error response cache statistics
-
-    This endpoint returns statistics about the error response cache,
-    including hit rates, cache size, and provider health cache status.
-
-    **Rate Limiting**: 60 requests per minute per IP address
-
-    Args:
-        request: FastAPI request object for rate limiting
-        user_context: Current user context from authentication
-
-    Returns:
-        Dictionary with cache statistics and health information
-    """
+    """Report the retired analysis cache and actual provider health cache."""
+    _require_platform_cache_access(user_context, Permission.ADMIN_RUNTIME_READ)
     try:
-        # Get response cache stats
-        current_time = time.time()
-        valid_entries = 0
-        expired_entries = 0
-        total_size = 0
-
-        for cache_key, cache_data in _response_cache.items():
-            cache_time = cache_data.get("timestamp", 0)
-            total_size += len(str(cache_data))
-
-            if current_time - cache_time < _cache_ttl:
-                valid_entries += 1
-            else:
-                expired_entries += 1
-
-        # Get provider health cache stats
-        health_monitor = get_health_monitor()
-        health_stats = health_monitor.get_cache_stats()
-
         return {
             "response_cache": {
-                "total_entries": len(_response_cache),
-                "valid_entries": valid_entries,
-                "expired_entries": expired_entries,
-                "cache_size_bytes": total_size,
-                "cache_ttl_seconds": _cache_ttl,
+                "total_entries": 0,
+                "valid_entries": 0,
+                "expired_entries": 0,
+                "cache_size_bytes": 0,
+                "cache_ttl_seconds": 0,
+                "enabled": False,
             },
-            "provider_health_cache": health_stats,
+            "provider_health_cache": get_health_monitor().get_cache_stats(),
             "last_updated": datetime.utcnow().isoformat(),
         }
-
-    except Exception as e:
-        logger.error(f"Failed to get cache stats: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to retrieve cache statistics",
-        )
+    except Exception as exc:
+        logger.error("error.cache_stats_unavailable", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Cache statistics unavailable") from None
 
 
 """
