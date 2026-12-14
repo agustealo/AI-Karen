@@ -20,6 +20,11 @@ from urllib.parse import quote, urlsplit, urlunsplit
 class LiveProofError(RuntimeError):
     """A real integration assertion failed."""
 
+    def __init__(self, message: str, *, http_status: str | None = None, curl_returncode: int | None = None):
+        super().__init__(message)
+        self.http_status = http_status
+        self.curl_returncode = curl_returncode
+
 
 def native_ollama_root(base_url: str) -> str:
     """Map an Ollama inference URL to the native API root without guessing a host."""
@@ -393,7 +398,8 @@ def _request(
     if completed.returncode:
         raise LiveProofError(
             f"Live endpoint request failed: {method} {urlsplit(url).path} "
-            f"(curl exit {completed.returncode}; HTTP {http_status})"
+            f"(curl exit {completed.returncode}; HTTP {http_status})",
+            http_status=http_status, curl_returncode=completed.returncode,
         )
     if http_status == "unknown" or not 200 <= int(http_status) <= 299:
         raise LiveProofError("Live endpoint returned an unverified HTTP success status")
@@ -412,6 +418,7 @@ def run(
     ollama_url: str,
     backend_ollama_url: str,
     cookie_file: str,
+    platform_cookie_file: str,
     configured_model: str,
     timeout: int,
     session_id: str | None = None,
@@ -429,6 +436,19 @@ def run(
         raise LiveProofError("Configured Ollama smoke model is not installed")
     selected = configured_model or sorted(native)[0]
 
+    if cookie_file == platform_cookie_file:
+        raise LiveProofError("Distinct tenant and platform sessions required")
+    tenant_actor = _request(f"{api}/api/auth/me", timeout=timeout, cookies=cookie_file)
+    platform_actor = _request(f"{api}/api/auth/me", timeout=timeout, cookies=platform_cookie_file)
+    if not (
+        tenant_actor.get("user_id") and platform_actor.get("user_id")
+        and tenant_actor["user_id"] != platform_actor["user_id"]
+        and tenant_actor.get("tenant_id") and tenant_actor["tenant_id"] == platform_actor.get("tenant_id")
+        and set(tenant_actor.get("roles") or []) == {"admin", "user"}
+        and set(platform_actor.get("roles") or []) == {"super_admin", "user"}
+        and tenant_actor.get("is_active") is True and platform_actor.get("is_active") is True
+    ):
+        raise LiveProofError("Distinct authenticated authority roles were not verified")
     before = _request(f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file)
     ollama = next((p for p in before.get("providers", []) if p.get("id") == "ollama"), None)
     if not ollama or ollama.get("enabled") is not True:
@@ -448,13 +468,47 @@ def run(
     discovered = _request(discovery_url, timeout=timeout, cookies=cookie_file)
     assert_inventory_matches(native, discovered)
 
-    update = {
-        "provider": "ollama",
-        "model": selected,
-        "base_url": backend_ollama_url,
-        "runtime_source": "host",
-        "chat_response_mode": "non_streaming",
+    infrastructure = {
+        "provider": "ollama", "base_url": backend_ollama_url, "runtime_source": "host",
     }
+    update = {
+        "provider": "ollama", "model": selected, "chat_response_mode": "non_streaming",
+    }
+
+    def workspace_snapshot(payload):
+        return tuple(payload.get(key) for key in ("selected_provider", "selected_model", "chat_response_mode"))
+
+    def connection_snapshot(payload):
+        row = next((p for p in payload.get("providers", []) if p.get("id") == "ollama"), None)
+        if row is None:
+            raise LiveProofError("Ollama connection state unavailable")
+        return row.get("base_url"), row.get("runtime_source"), row.get("selected_model")
+
+    # Preserve the original mixed payload as a negative real-session proof.
+    try:
+        _request(f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file,
+                 method="PUT", body={**infrastructure, **update})
+    except LiveProofError as exc:
+        if exc.http_status != "403" or exc.curl_returncode != 22:
+            raise
+    else:
+        raise LiveProofError("Tenant administrator unexpectedly changed shared infrastructure")
+    denied = _request(f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file)
+    if workspace_snapshot(denied) != workspace_snapshot(before) or connection_snapshot(denied) != connection_snapshot(before):
+        raise LiveProofError("Denied mixed settings request changed observed state")
+
+    # The separate platform actor must positively persist the original
+    # infrastructure fields; tenant selection still uses the original owner.
+    connection = _request(f"{api}/api/settings/model", timeout=timeout,
+                          cookies=platform_cookie_file, method="PUT", body=infrastructure)
+    if connection_snapshot(connection)[:2] != (backend_ollama_url, "host"):
+        raise LiveProofError("Platform connection settings did not round-trip")
+    connected = _request(f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file)
+    if (connection_snapshot(connected)[:2] != (backend_ollama_url, "host")
+            or workspace_snapshot(connected) != workspace_snapshot(before)
+            or connection_snapshot(connected)[2] != connection_snapshot(before)[2]):
+        raise LiveProofError("Platform connection update changed workspace defaults or failed persistence")
+
     saved = _request(
         f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file,
         method="PUT", body=update,
@@ -507,6 +561,8 @@ def run(
     return {
         "status": "passed",
         "verification": "authenticated_ollama_settings_to_default_chat_runtime",
+        "tenant_infrastructure_denial_verified": True,
+        "platform_infrastructure_save_verified": True,
         "installed_model_count": len(native),
         "chat_catalog_model_count": len(native),
         "selected_model": selected,
@@ -547,6 +603,7 @@ def run_switching(
     ollama_url: str,
     backend_ollama_url: str,
     cookie_file: str,
+    platform_cookie_file: str,
     configured_model: str,
     switch_model: str,
     timeout: int,
@@ -568,7 +625,7 @@ def run_switching(
         result = run(
             api_url=api_url, ollama_url=ollama_url,
             backend_ollama_url=backend_ollama_url, cookie_file=cookie_file,
-            configured_model=model, timeout=timeout, require_switch_terminal=True,
+            platform_cookie_file=platform_cookie_file, configured_model=model, timeout=timeout, require_switch_terminal=True,
         )
         if _switch_inventory(ollama_url, models=models, timeout=timeout) != initial:
             raise LiveProofError("Installed model manifest changed during switching")
@@ -595,6 +652,7 @@ def main() -> int:
     parser.add_argument("--ollama-url", required=True)
     parser.add_argument("--backend-ollama-url", required=True)
     parser.add_argument("--cookie-file", required=True)
+    parser.add_argument("--platform-cookie-file", required=True)
     parser.add_argument("--model", default="")
     parser.add_argument("--timeout", type=int, default=90)
     parser.add_argument("--session-id", default=None)
@@ -610,14 +668,16 @@ def main() -> int:
             result = run_switching(
                 api_url=args.api_url, ollama_url=args.ollama_url,
                 backend_ollama_url=args.backend_ollama_url,
-                cookie_file=args.cookie_file, configured_model=args.model.strip(),
+                cookie_file=args.cookie_file, platform_cookie_file=args.platform_cookie_file,
+                configured_model=args.model.strip(),
                 switch_model=args.switch_model.strip(), timeout=args.timeout,
             )
         else:
             result = run(
                 api_url=args.api_url, ollama_url=args.ollama_url,
                 backend_ollama_url=args.backend_ollama_url,
-                cookie_file=args.cookie_file, configured_model=args.model.strip(),
+                cookie_file=args.cookie_file, platform_cookie_file=args.platform_cookie_file,
+                configured_model=args.model.strip(),
                 timeout=args.timeout, session_id=args.session_id,
             )
     except (LiveProofError, ValueError) as exc:

@@ -415,16 +415,28 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
             if fault != "missing":
                 rows.append({"name": b, "model": b, "digest": second_digest})
             return {"models": rows}
-        assert cookies == "cookie-jar"
+        if path == "/api/auth/me":
+            assert cookies in {"cookie-jar", "platform-cookie"}
+            return {"user_id": cookies, "tenant_id": "same-tenant", "is_active": True,
+                    "roles": ["admin", "user"] if cookies == "cookie-jar" else ["super_admin", "user"]}
+        assert cookies in {"cookie-jar", "platform-cookie"}
         if path == "/api/settings/model":
             if method == "PUT":
-                assert body == {
-                    "provider": "ollama", "model": body["model"],
-                    "base_url": endpoint, "runtime_source": "host",
-                    "chat_response_mode": "non_streaming",
-                }
-                selected = body["model"]
-                saved_models.append(selected)
+                if "base_url" in body:
+                    if cookies == "cookie-jar":
+                        assert body == {
+                            "provider": "ollama", "model": body["model"],
+                            "base_url": endpoint, "runtime_source": "host",
+                            "chat_response_mode": "non_streaming",
+                        }
+                        raise proof.LiveProofError("denied", http_status="403", curl_returncode=22)
+                    assert body == {"provider": "ollama", "base_url": endpoint, "runtime_source": "host"}
+                else:
+                    assert cookies == "cookie-jar"
+                    assert body == {"provider": "ollama", "model": body["model"],
+                                    "chat_response_mode": "non_streaming"}
+                    selected = body["model"]
+                    saved_models.append(selected)
             else:
                 assert method == "GET" and body is None
             return {
@@ -444,6 +456,7 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
                     "providers": [{"id": "ollama", "selected_model": selected,
                                    "models": [{"id": model, "available": True}
                                               for model in (a, b)]}]}
+        assert cookies == "cookie-jar"
         assert path == "/api/chat" and method == "POST"
         assert set(body) == {"messages", "session_id", "max_tokens", "temperature", "stream"}
         assert body["max_tokens"] == 512 and body["stream"] is False
@@ -470,7 +483,7 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
     monkeypatch.setattr(proof, "_request", request)
     kwargs = dict(api_url="http://127.0.0.1:18000", ollama_url="http://127.0.0.1:11434",
                   backend_ollama_url=endpoint, cookie_file="cookie-jar",
-                  configured_model=a, switch_model=b, timeout=120)
+                  platform_cookie_file="platform-cookie", configured_model=a, switch_model=b, timeout=120)
     if fault is None:
         report = proof.run_switching(**kwargs)
         assert report["status"] == "passed"
