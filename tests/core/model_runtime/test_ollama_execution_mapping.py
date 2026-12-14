@@ -52,8 +52,8 @@ def test_ollama_identities_share_persisted_enablement_across_restart(provider_ma
 
 @pytest.mark.parametrize("identity", ["ollama", "ollama-local"])
 def test_missing_ollama_configuration_cannot_default_enabled(provider_manager, monkeypatch, identity):
-    original = provider_manager.get_provider
-    monkeypatch.setattr(provider_manager, "get_provider", lambda name: None if name == "ollama" else original(name))
+    (provider_manager.config_dir / "ollama.json").unlink()
+    assert provider_manager.get_provider("ollama") is not None
     spec = resolve_provider_execution(identity)
     assert spec is not None
     assert spec.enabled is False
@@ -68,7 +68,7 @@ def test_conflicting_ollama_alias_registration_is_not_an_execution_spec(provider
     alias.name = "ollama-local"
     alias.enabled = True
     provider_manager.set_chat_controls("ollama", provider_enabled=False)
-    monkeypatch.setattr(provider_manager, "get_provider", lambda name: alias if name == alias.name else original(name))
+    provider_manager.add_provider(alias)
     assert resolve_provider_execution("ollama-local") is None
     spec = resolve_provider_execution("ollama")
     assert spec is not None
@@ -341,3 +341,80 @@ def test_legacy_registry_default_chain_respects_bound_config_without_credentials
     provider_manager.set_chat_controls("ollama", provider_enabled=False)
     assert registry.default_chain() == ["lmstudio-desktop"]
     assert registry.default_chain(healthy_only=True) == ["lmstudio-desktop"]
+
+
+def test_bound_admission_reads_other_process_commit_without_worker_restart(
+    provider_manager, tmp_path, monkeypatch,
+):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from ai_karen_engine.config.provider_execution_resolver import get_bound_provider_enablement
+    from ai_karen_engine.core.model_runtime.provider_execution import (
+        ProviderExecutionError, require_bound_provider_enablement,
+    )
+
+    provider_manager.set_chat_controls("ollama", provider_enabled=True)
+    original = provider_manager.get_provider("ollama")
+    source = Path(__file__).resolve().parents[3] / "src"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+        [str(source), os.environ.get("PYTHONPATH", "")]
+    )}
+    script = (
+        "import sys; from pathlib import Path; "
+        "from ai_karen_engine.config.llm_provider_config import LLMProviderConfigManager; "
+        "manager = LLMProviderConfigManager(config_dir=Path(sys.argv[1])); "
+        "manager.set_chat_controls('ollama', provider_enabled=sys.argv[2] == 'true')"
+    )
+
+    def commit_in_other_process(enabled):
+        subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path), str(enabled).lower()],
+            env=env, check=True, capture_output=True, timeout=30,
+        )
+
+    require_bound_provider_enablement("ollama-local")
+    commit_in_other_process(False)
+    # Neither the process singleton nor the acquired object was reloaded.
+    assert provider_manager.get_provider("ollama") is original
+    assert original.enabled is True
+    for identity in ("ollama", "ollama-local"):
+        assert get_bound_provider_enablement(identity) is False
+        spec = resolve_provider_execution(identity)
+        assert spec is not None and not spec.enabled and not spec.configured
+        with pytest.raises(ProviderExecutionError, match="^provider_configuration_disabled$"):
+            require_bound_provider_enablement(identity)
+
+    commit_in_other_process(True)
+    for identity in ("ollama", "ollama-local"):
+        assert get_bound_provider_enablement(identity) is True
+        require_bound_provider_enablement(identity)
+
+
+@pytest.mark.parametrize("malformation", ["invalid_json", "string_enabled", "wrong_identity"])
+def test_invalid_committed_config_cannot_reuse_enabled_worker_cache(
+    provider_manager, malformation,
+):
+    import json
+    from ai_karen_engine.config.provider_execution_resolver import get_bound_provider_enablement
+    from ai_karen_engine.core.model_runtime.provider_execution import (
+        ProviderExecutionError, require_bound_provider_enablement,
+    )
+
+    provider_manager.set_chat_controls("ollama", provider_enabled=True)
+    path = provider_manager.config_dir / "ollama.json"
+    if malformation == "invalid_json":
+        path.write_text("{broken", encoding="utf-8")
+    else:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if malformation == "string_enabled":
+            data["enabled"] = "false"
+        else:
+            data["name"] = "not-ollama"
+        path.write_text(json.dumps(data), encoding="utf-8")
+    assert provider_manager.get_provider("ollama").enabled is True
+    for identity in ("ollama", "ollama-local"):
+        assert get_bound_provider_enablement(identity) is False
+        with pytest.raises(ProviderExecutionError, match="^provider_configuration_disabled$"):
+            require_bound_provider_enablement(identity)

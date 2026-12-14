@@ -215,11 +215,22 @@ def resolve_provider_execution(provider_id: str) -> Optional[ProviderExecutionSp
     canonical_id = resolve_provider_name(provider_id)
     configuration_id = resolve_provider_configuration_id(canonical_id)
     manager = get_provider_config_manager()
-    # A separately configured alias is ambiguous. Do not reinterpret it as
-    # either the host endpoint or an independently authorized provider.
-    if configuration_id != canonical_id and manager.get_provider(canonical_id) is not None:
-        return None
-    config = manager.get_provider(configuration_id)
+    local_spec = _local_endpoint_spec(canonical_id)
+    bound = local_spec is not None and "configuration_id" in local_spec
+    if bound:
+        # Read the same committed record in every worker. A previously loaded
+        # enabled object cannot authorize a new execution after disablement.
+        try:
+            if (
+                configuration_id != canonical_id
+                and manager.read_persisted_provider(canonical_id) is not None
+            ):
+                return None
+            config = manager.read_persisted_provider(configuration_id)
+        except Exception:
+            return None
+    else:
+        config = manager.get_provider(configuration_id)
 
     # Check spec mappings first for endpoints that may not be in config manager
     if canonical_id in BUILTIN_RUNTIME_SPECS:
@@ -296,7 +307,14 @@ def resolve_provider_execution(provider_id: str) -> Optional[ProviderExecutionSp
         notes = "Local OpenAI-compatible endpoint."
         requires_api_key = _provider_requires_api_key(config) if config else False
         api_key_env_var = _provider_api_key_env_var(config) if config else None
-        configured = manager.is_provider_configured(configuration_id) if config else False
+        if bound:
+            # Do not mix the committed enablement decision with another
+            # worker-local configuration snapshot.
+            configured = bool(config and config.enabled) and (
+                not requires_api_key or manager.has_api_key(configuration_id)
+            )
+        else:
+            configured = manager.is_provider_configured(configuration_id) if config else False
         base_url = _provider_base_url(config) if config else None
         return ProviderExecutionSpec(
             provider_id=canonical_id,

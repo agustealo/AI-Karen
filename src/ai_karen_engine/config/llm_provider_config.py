@@ -625,6 +625,34 @@ class LLMProviderConfigManager:
         """Get a provider configuration"""
         return self._providers.get(name)
 
+    def read_persisted_provider(self, name: str) -> Optional[ProviderConfig]:
+        """Read one committed provider record, without reusing a worker cache.
+
+        Atomic replacement is owned by _save_provider_config. Missing records
+        stay missing; malformed records fail closed. This read neither creates
+        defaults nor publishes a change notification.
+        """
+        if not name or Path(name).name != name or name in {".", ".."} or "\\" in name:
+            raise ValueError("invalid_provider_configuration_identity")
+        with self._config_lock:
+            try:
+                with (self.config_dir / f"{name}.json").open("r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except FileNotFoundError:
+                return None
+            if (
+                type(data) is not dict
+                or data.get("name") != name
+                or type(data.get("enabled")) is not bool
+            ):
+                raise ValueError("invalid_persisted_provider_configuration")
+            config = ProviderConfig.from_dict(data)
+            self._apply_env_overrides(config)
+            self._validate_provider_config(config)
+            if not config.is_valid:
+                raise ValueError("invalid_persisted_provider_configuration")
+            return config
+
     def _normalize_default_model(
         self, provider_name: str, model_name: Optional[str], model_ids: List[str]
     ) -> Optional[str]:
