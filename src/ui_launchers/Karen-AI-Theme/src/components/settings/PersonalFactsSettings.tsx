@@ -589,7 +589,7 @@ export default function PersonalFactsSettings() {
 
       try {
         const suggestion = suggestions.find((item) => item.id === id);
-        if (status === 'dismissed') {
+        if (status === 'ignored') {
           setSuggestions((current) => current.filter((item) => item.id !== id));
           toast({
             title: 'Hidden From Current View',
