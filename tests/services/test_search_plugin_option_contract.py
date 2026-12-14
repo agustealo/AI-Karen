@@ -446,11 +446,13 @@ async def test_unbound_search_cannot_use_generic_tool_ingress_or_cache(monkeypat
     )
     # Simulate a previously populated compatibility cache entry. Even its
     # presence cannot bypass admission of the resolved registered tool.
-    service._cache_result(request, ToolOutput(
+    stale_key = "legacy-search-entry"
+    service._cache_result(stale_key, tool, ToolOutput(
         success=True, result={"sources": [{"url": "https://example.org"}]},
         execution_time=0.0, request_id=request.request_id,
     ))
-    assert service._get_cached_result(request) is not None
+    assert service._get_cached_result(stale_key, tool, request) is not None
+    assert service._generate_cache_key(request, tool) is None
     denied = await service.execute_tool(request)
     assert denied.success is False
     assert denied.result is None

@@ -39,3 +39,9 @@ Only the existing deterministic text processing implementation opts into the
 new metadata eligibility flag; other local-compute tools remain uncached.
 No new caching dependency or store. Existing persona isolation and governed
 execution contracts retained. Exact-head CI and independent review pending.
+
+Independent review/CI recovery: existing direct-live-capability and search
+admission fixtures used old cache helper signatures. Use an explicitly
+eligible real text tool and vary actor, tenant and session independently.
+Seed a legacy entry with the new storage helper and verify search remains
+ineligible; retain denial and no-acquisition assertions. No gates weakened.
