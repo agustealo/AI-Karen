@@ -123,6 +123,19 @@ function normalizeChatResponseMode(value: unknown): ChatResponseMode {
     : 'streaming_first';
 }
 
+/** Tenant-scoped default choice. Never include shared provider infrastructure here. */
+export function buildWorkspaceDefaultSavePayload(params: {
+  provider: string;
+  model: string;
+  chatResponseMode: ChatResponseMode;
+}) {
+  return {
+    provider: params.provider,
+    model: params.model.trim(),
+    chat_response_mode: params.chatResponseMode,
+  };
+}
+
 function normalizeDisplayBaseUrl(address?: string | null): string {
   return (address || '').trim().replace(/\/api\/?$/, '').replace(/\/$/, '');
 }
@@ -611,16 +624,27 @@ export default function ModelSettings() {
 
       // Connection edits never send a model identifier: the existing API
       // preserves the saved global choice until "Set as default" is explicit.
-      const response = await apiClient.put<ModelSettingsResponse>('/api/settings/model', {
-        provider: selectedProvider,
-        model: setWorkspaceDefault ? selectedModel.trim() : undefined,
-        base_url: selectedProviderDetails.supports_base_url_override ? baseUrl.trim() : undefined,
-        runtime_source: usesRuntimeOptions ? runtimeSource : undefined,
-        api_key: submittedApiKey || undefined,
-        api_key_header: selectedProviderDetails.supports_custom_auth ? apiKeyHeader.trim() : undefined,
-        api_key_prefix: selectedProviderDetails.supports_custom_auth ? apiKeyPrefix : undefined,
-        chat_response_mode: chatResponseMode,
-      });
+      const response = await apiClient.put<ModelSettingsResponse>(
+        '/api/settings/model',
+        setWorkspaceDefault
+          ? buildWorkspaceDefaultSavePayload({
+              provider: selectedProvider,
+              model: selectedModel,
+              chatResponseMode,
+            })
+          : {
+              // Infrastructure edits are a separate super-admin-gated action
+              // in multi-tenant deployments. Do not attach these fields to
+              // a tenant-local workspace-default update.
+              provider: selectedProvider,
+              base_url: selectedProviderDetails.supports_base_url_override ? baseUrl.trim() : undefined,
+              runtime_source: usesRuntimeOptions ? runtimeSource : undefined,
+              api_key: submittedApiKey || undefined,
+              api_key_header: selectedProviderDetails.supports_custom_auth ? apiKeyHeader.trim() : undefined,
+              api_key_prefix: selectedProviderDetails.supports_custom_auth ? apiKeyPrefix : undefined,
+              chat_response_mode: chatResponseMode,
+            },
+      );
       if (setWorkspaceDefault) {
         applyNormalizedSettings(response);
       } else {
