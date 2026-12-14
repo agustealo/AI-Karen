@@ -122,8 +122,7 @@ async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
     stored: dict[str, object] = {}
     saved: list[bool] = []
     settings = SimpleNamespace(
-        set_setting=lambda key, value, save=False: stored.__setitem__(key, value),
-        _save_settings=lambda: saved.append(True),
+        apply_settings=lambda updates: (stored.update(updates), saved.append(True), True)[-1],
     )
     monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: settings)
     monkeypatch.setattr(
@@ -189,8 +188,7 @@ async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
     monkeypatch.setattr(
         settings_routes, "get_settings_manager",
         lambda: SimpleNamespace(
-            set_setting=lambda key, value, save=False: stored.__setitem__(key, value),
-            _save_settings=lambda: saves.append(dict(stored)),
+            apply_settings=lambda updates: (stored.update(updates), saves.append(dict(stored)), True)[-1],
         ),
     )
     monkeypatch.setattr(
@@ -293,8 +291,7 @@ async def test_connection_settings_save_never_switches_workspace_model(
         settings_routes,
         "get_settings_manager",
         lambda: SimpleNamespace(
-            set_setting=lambda key, value, save=False: writes.__setitem__(key, value),
-            _save_settings=lambda: commits.append(True),
+            apply_settings=lambda updates: (writes.update(updates), commits.append(True), True)[-1],
         ),
     )
     monkeypatch.setattr(
@@ -378,8 +375,7 @@ async def test_hyphenated_provider_selection_persists_under_canonical_id(
         settings_routes,
         "get_settings_manager",
         lambda: SimpleNamespace(
-            set_setting=lambda key, value, save=False: stored.__setitem__(key, value),
-            _save_settings=lambda: saved.append(True),
+            apply_settings=lambda updates: (stored.update(updates), saved.append(True), True)[-1],
         ),
     )
     monkeypatch.setattr(
@@ -1565,8 +1561,7 @@ async def test_provider_persistence_failure_is_not_success(monkeypatch, route, c
     )
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
     monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
-        set_setting=lambda *a, **kw: pytest.fail("Settings mutated before provider commit"),
-        _save_settings=lambda: pytest.fail("Unexpected settings save"),
+        apply_settings=lambda updates: pytest.fail("Settings mutated before provider commit"),
     ))
     monkeypatch.setattr(settings_routes, "build_model_settings_payload",
                         lambda: pytest.fail("Unexpected success payload"))
@@ -1594,7 +1589,7 @@ async def test_provider_persistence_failure_is_not_success(monkeypatch, route, c
 @pytest.mark.asyncio
 async def test_settings_save_failure_never_returns_confirmation(monkeypatch):
     monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
-        set_setting=lambda *a, **kw: None, _save_settings=lambda: False,
+        apply_settings=lambda updates: False,
     ))
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace())
     monkeypatch.setattr(settings_routes, "build_model_settings_payload",
@@ -1699,3 +1694,83 @@ def test_failed_settings_import_does_not_publish_or_report_success(monkeypatch, 
     assert manager.import_settings({"settings": {"model": "rejected"}}) is False
     assert manager.get_setting("model") == "old"
     assert path.read_text(encoding="utf-8") == '{"model":"old"}'
+
+
+
+def test_isolated_settings_candidate_not_visible_before_commit(monkeypatch, tmp_path):
+    import json
+    from ai_karen_engine.services.formatting import settings_manager as module
+
+    path = tmp_path / "settings.json"
+    path.write_text('{"model":"old","nested":{"old":true}}', encoding="utf-8")
+    monkeypatch.setattr(module, "get_secret_manager", lambda: object())
+    manager = module.SettingsManager(settings_path=path)
+    replace = module.os.replace
+
+    def observe_before_commit(source, destination):
+        assert manager.get_setting("model") == "old"
+        assert manager.get_setting("nested") == {"old": True}
+        replace(source, destination)
+
+    monkeypatch.setattr(module.os, "replace", observe_before_commit)
+    incoming = {"value": [1]}
+    assert manager.apply_settings({"model": "new", "nested.new": incoming})
+    incoming["value"].append(2)
+    assert manager.get_setting("nested.new") == {"value": [1]}
+    returned = manager.get_setting("nested")
+    returned["new"]["value"].append(3)
+    assert manager.get_setting("nested.new") == {"value": [1]}
+    assert json.loads(path.read_text()) == manager.settings
+
+
+def test_isolated_settings_concurrent_disjoint_updates(monkeypatch, tmp_path):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from ai_karen_engine.services.formatting import settings_manager as module
+
+    path = tmp_path / "settings.json"
+    path.write_text('{"model":"old"}', encoding="utf-8")
+    monkeypatch.setattr(module, "get_secret_manager", lambda: object())
+    manager = module.SettingsManager(settings_path=path)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        receipts = list(pool.map(lambda i: manager.apply_settings({f"flags.k{i}": i}), range(12)))
+    assert all(receipts)
+    assert json.loads(path.read_text())["flags"] == {f"k{i}": i for i in range(12)}
+
+
+def test_isolated_settings_never_adopts_legacy_staging(monkeypatch, tmp_path):
+    from ai_karen_engine.services.formatting import settings_manager as module
+
+    path = tmp_path / "settings.json"
+    path.write_text('{"model":"old"}', encoding="utf-8")
+    monkeypatch.setattr(module, "get_secret_manager", lambda: object())
+    manager = module.SettingsManager(settings_path=path)
+    manager.set_setting("model", "other-request", save=False)
+    assert manager.apply_settings({"chat_response_mode": "auto"}) is False
+    assert path.read_text() == '{"model":"old"}'
+    assert manager.get_setting("model") == "other-request"
+
+
+def test_provider_projection_uses_committed_connection_not_rolled_back_aliases():
+    provider = SimpleNamespace(
+        endpoint=SimpleNamespace(base_url="http://ollama:11434/v1"),
+        authentication=SimpleNamespace(
+            api_key_header="X-API-Key", api_key_prefix="", custom_headers={"X-Private": "new"},
+        ),
+    )
+    aliases = {"base_url": "http://host.docker.internal:11434",
+               "api_key_header": "Authorization", "api_key_prefix": "Bearer",
+               "custom_headers": {"X-Private": "old"}, "last_model": "old-model"}
+    projected = settings_routes._project_provider_settings(provider, aliases)
+    assert projected["base_url"] == "http://ollama:11434/v1"
+    assert projected["api_key_header"] == "X-API-Key"
+    assert projected["api_key_prefix"] == ""
+    assert "custom_headers" not in projected
+    assert projected["last_model"] == "old-model"
+    assert aliases["base_url"] == "http://host.docker.internal:11434"
+    options = [settings_routes.RuntimeOptionPayload(
+        source=source, label=source, available=True, base_url=url,
+        status="Online", message="Available",
+    ) for source, url in (("host", "http://host.docker.internal:11434"), ("container", "http://ollama:11434"))]
+    assert settings_routes._match_ollama_runtime_option(projected["base_url"], options).source == "container"

@@ -958,87 +958,33 @@ async def update_model_settings(
             except Exception as e:
                 logger.warning(f"Failed to invalidate provider cache for {provider_id}: {e}")
 
-    # Connection edits identify their target provider but must not silently
-    # replace the workspace's default model. Only a complete model choice
-    # requests a new default.
+    # All companion updates are request-local until the existing owner commits.
+    companion_updates: Dict[str, Any] = {}
     if request.provider and request.model:
         normalized_provider = _normalize_provider_id(request.provider)
-        settings.set_setting("provider", normalized_provider, save=False)
-
-    if request.runtime_source is not None:
-        settings.set_setting("model_providers.ollama.runtime_source", request.runtime_source, save=False)
-
-    if request.chat_response_mode is not None:
-        settings.set_setting("chat_response_mode", request.chat_response_mode, save=False)
-
+        companion_updates["provider"] = normalized_provider
+        companion_updates[f"model_providers.{normalized_provider}.last_model"] = request.model
     if request.model:
-        settings.set_setting("model", request.model, save=False)
-        settings.set_setting("last_selected_model", request.model, save=False)
+        companion_updates["model"] = request.model
+        companion_updates["last_selected_model"] = request.model
+    if request.chat_response_mode is not None:
+        companion_updates["chat_response_mode"] = request.chat_response_mode
+    if request.runtime_source is not None:
+        companion_updates["model_providers.ollama.runtime_source"] = request.runtime_source
+    if request.provider:
+        provider_id = _normalize_provider_id(request.provider)
+        if effective_base_url is not None:
+            companion_updates[f"model_providers.{provider_id}.base_url"] = effective_base_url
+        for field, value in auth_changes.items():
+            companion_updates[f"model_providers.{provider_id}.{field}"] = value
 
-    if request.provider and request.model:
-        settings.set_setting(
-            f"model_providers.{_normalize_provider_id(request.provider)}.last_model",
-            request.model,
-            save=False,
-        )
-
-    if effective_base_url is not None:
+    # Other stores may already have committed; invalidate even on failure.
+    if companion_updates and not settings.apply_settings(companion_updates):
         if request.provider:
-            provider_id = _normalize_provider_id(request.provider)
-            settings.set_setting(
-                f"model_providers.{provider_id}.base_url",
-                effective_base_url,
-                save=False,
-            )
-
-    if request.api_key_header is not None:
-        provider_id = _normalize_provider_id(request.provider)
-        settings.set_setting(
-            f"model_providers.{provider_id}.api_key_header",
-            request.api_key_header,
-            save=False,
-        )
-
-        
-        # Trigger cache invalidation for header changes too
-        try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
-            get_registry().invalidate_provider_cache(provider_id)
-        except: pass
-
-    if request.api_key_prefix is not None:
-        provider_id = _normalize_provider_id(request.provider)
-        settings.set_setting(
-            f"model_providers.{provider_id}.api_key_prefix",
-            request.api_key_prefix,
-            save=False,
-        )
-
-
-        # Trigger cache invalidation for prefix changes
-        try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
-            get_registry().invalidate_provider_cache(provider_id)
-        except: pass
-
-    if request.custom_headers is not None:
-        provider_id = _normalize_provider_id(request.provider)
-        settings.set_setting(
-            f"model_providers.{provider_id}.custom_headers",
-            request.custom_headers,
-            save=False,
-        )
-
-
-        # Trigger cache invalidation for custom header changes
-        try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
-            get_registry().invalidate_provider_cache(provider_id)
-        except: pass
-
-    # A successful provider write does not establish that the companion
-    # settings record was saved. Surface failure rather than report success.
-    if settings._save_settings() is False:
+            try:
+                get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
+            except Exception:
+                logger.warning("Provider cache invalidation unavailable")
         raise HTTPException(
             status_code=503,
             detail="Settings persistence unavailable. Some provider changes may already be committed; refresh before retrying.",
@@ -1508,8 +1454,8 @@ async def build_model_settings_payload() -> Dict[str, Any]:
                     source="local_runtime",
                 ))
 
-        # Endpoint settings from storage
-        override = _get_provider_override(provider.name)
+        # Project connection fields from the provider owner, not obsolete aliases.
+        override = _project_provider_settings(provider, _get_provider_override(provider.name))
         
         # Capture the actual inference destination and registry generation before
         # the asynchronous runtime-option probes. A configured alias alone is
@@ -1539,17 +1485,15 @@ async def build_model_settings_payload() -> Dict[str, Any]:
                 except Exception:
                     logger.warning("ollama_probe_registration_unavailable")
             runtime_options = await _get_ollama_runtime_options()
-            selected_source = override.get("runtime_source") or OLLAMA_HOST_RUNTIME
-            selected_option = next(
-                (option for option in runtime_options if option.source == selected_source),
-                None,
-            )
+            selected_option = _match_ollama_runtime_option(override.get("base_url"), runtime_options)
+            selected_source = selected_option.source if selected_option is not None else None
+            override["runtime_source"] = selected_source
             try:
-                current_override = _get_provider_override(provider.name)
+                current_provider = provider_manager.get_provider(provider.name)
+                current_override = _project_provider_settings(current_provider, _get_provider_override(provider.name)) if current_provider is not None else {}
                 if (
                     endpoint is not None and registration is not None
                     and wire_url and selected_option is not None
-                    and current_override.get("runtime_source") == override.get("runtime_source")
                     and current_override.get("base_url") == override.get("base_url")
                     and _resolve_base_url(endpoint) == wire_url
                     and _discovery_url_key(selected_option.base_url, ollama=True)
@@ -1698,6 +1642,33 @@ def _normalize_provider_id(pid: Any) -> str:
     """Keep registered provider IDs intact, including hyphenated IDs."""
     identifier = str(pid or "").strip().lower().replace(" ", "_")
     return resolve_provider_name(identifier)
+
+
+def _project_provider_settings(provider: ProviderConfig, aliases: Dict[str, Any]) -> Dict[str, Any]:
+    """Read provider-owned fields without trusting companion connection aliases."""
+    projected = dict(aliases)
+    endpoint = provider.endpoint
+    auth = provider.authentication
+    projected["base_url"] = endpoint.base_url if endpoint else None
+    projected["api_key_header"] = auth.api_key_header if auth else "Authorization"
+    projected["api_key_prefix"] = auth.api_key_prefix if auth else "Bearer"
+    # Do not expand the existing consumer contract to expose config-only headers.
+    # A stale header alias is not current configuration and must not be returned.
+    if not auth or projected.get("custom_headers") != auth.custom_headers:
+        projected.pop("custom_headers", None)
+    return projected
+
+
+def _match_ollama_runtime_option(base_url: Optional[str], options: List[RuntimeOptionPayload]) -> Optional[RuntimeOptionPayload]:
+    """Identify the configured installation by endpoint, not stale source alias."""
+    if not base_url:
+        return None
+    try:
+        target = _discovery_url_key(base_url, ollama=True)
+        matches = [option for option in options if _discovery_url_key(option.base_url, ollama=True) == target]
+        return matches[0] if len(matches) == 1 else None
+    except (HTTPException, ValueError):
+        return None
 
 
 def _get_provider_override(provider_name: str) -> Dict[str, Any]:
@@ -1908,15 +1879,15 @@ async def add_custom_openai_provider(
         get_registry().invalidate_provider_cache(normalized_name)
     except: pass
 
-    settings.set_setting("provider", provider.name, save=False)
-    settings.set_setting("model", model_id, save=False)
-    settings.set_setting(f"model_providers.{provider.name}.base_url", base_url, save=False)
-    # Save auth metadata to general settings as well for UI display consistency
-    settings.set_setting(f"model_providers.{provider.name}.api_key_header", provider.authentication.api_key_header, save=False)
-    settings.set_setting(f"model_providers.{provider.name}.api_key_prefix", provider.authentication.api_key_prefix, save=False)
-    
-    settings._save_settings()
-    
+    if not settings.apply_settings({
+        "provider": provider.name,
+        "model": model_id,
+        f"model_providers.{provider.name}.base_url": base_url,
+        f"model_providers.{provider.name}.api_key_header": provider.authentication.api_key_header,
+        f"model_providers.{provider.name}.api_key_prefix": provider.authentication.api_key_prefix,
+    }):
+        raise HTTPException(status_code=503, detail="Provider may be registered; settings persistence unavailable. Refresh before retrying.")
+
     return await build_model_settings_payload()
 
 
