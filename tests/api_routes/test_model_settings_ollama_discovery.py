@@ -12,9 +12,33 @@ from ai_karen_engine.config.llm_provider_config import ProviderType
 from ai_karen_engine.integrations.providers.ollama_provider import OllamaProvider
 
 
+TEST_TENANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+
+@pytest.fixture
+def tenant_model_settings_store(monkeypatch: pytest.MonkeyPatch) -> dict:
+    from ai_karen_engine.database import tenant_manager
+
+    state: dict = {}
+
+    async def load(tenant_id):
+        assert tenant_id == TEST_TENANT_ID
+        return dict(state)
+
+    async def save(tenant_id, updates):
+        assert tenant_id == TEST_TENANT_ID
+        state.update(updates)
+        return dict(state)
+
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", load)
+    monkeypatch.setattr(tenant_manager, "save_tenant_workspace_model_settings", save)
+    return state
+
+
 @pytest.fixture(params=["admin", "super_admin"])
 def authorized_infrastructure_actor(
     monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+    tenant_model_settings_store: dict,
 ) -> dict:
     """Exercise both verified single-tenant admin and production super-admin."""
     if request.param == "admin":
@@ -27,7 +51,7 @@ def authorized_infrastructure_actor(
         monkeypatch.setattr(tenant_manager, "count_active_tenants", single_active_tenant)
     else:
         monkeypatch.setenv("ENVIRONMENT", "production")
-    return {"roles": [request.param]}
+    return {"roles": [request.param], "tenant_id": TEST_TENANT_ID}
 
 
 @pytest.fixture
@@ -128,6 +152,7 @@ async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
     ollama_endpoint: None,
     monkeypatch: pytest.MonkeyPatch,
     authorized_infrastructure_actor,
+    tenant_model_settings_store,
 ) -> None:
     stored: dict[str, object] = {}
     saved: list[bool] = []
@@ -168,11 +193,14 @@ async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
     )
 
     assert result == {"saved": True}
-    assert stored["provider"] == "ollama"
-    assert stored["model"] == "qwen2.5:7b"
+    assert tenant_model_settings_store["provider"] == "ollama"
+    assert tenant_model_settings_store["model"] == "qwen2.5:7b"
+    assert tenant_model_settings_store["provider_models"] == {"ollama": "qwen2.5:7b"}
+    assert "provider" not in stored and "model" not in stored
     assert stored["model_providers.ollama.runtime_source"] == "host"
     assert stored["model_providers.ollama.base_url"] == "http://host.docker.internal:11434"
-    assert stored["chat_response_mode"] == "non_streaming"
+    assert tenant_model_settings_store["chat_response_mode"] == "non_streaming"
+    assert "chat_response_mode" not in stored
     assert saved == [True]
 
 
@@ -291,6 +319,7 @@ async def test_runtime_switch_rejects_invalid_endpoint_before_any_write(
 @pytest.mark.asyncio
 async def test_connection_settings_save_never_switches_workspace_model(
     monkeypatch: pytest.MonkeyPatch,
+    tenant_model_settings_store,
 ) -> None:
     """Configuring an individual provider is not a request to change routing."""
     writes: dict[str, object] = {}
@@ -317,11 +346,12 @@ async def test_connection_settings_save_never_switches_workspace_model(
         settings_routes.ModelSettingsUpdateRequest(
             provider="openai", chat_response_mode="auto"
         ),
-        current_user={"roles": ["admin"]},
+        current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID},
     )
     assert result == {"selected_provider": "ollama", "selected_model": "qwen3:4b"}
-    assert writes == {"chat_response_mode": "auto"}
-    assert commits == [True]
+    assert tenant_model_settings_store == {"chat_response_mode": "auto"}
+    assert writes == {}
+    assert commits == []
 
 
 @pytest.mark.asyncio
@@ -378,6 +408,7 @@ def test_provider_ids_preserve_registered_names(provided: str, expected: str) ->
 @pytest.mark.asyncio
 async def test_hyphenated_provider_selection_persists_under_canonical_id(
     monkeypatch: pytest.MonkeyPatch,
+    tenant_model_settings_store,
 ) -> None:
     stored: dict[str, object] = {}
     saved: list[bool] = []
@@ -408,13 +439,15 @@ async def test_hyphenated_provider_selection_persists_under_canonical_id(
         settings_routes.ModelSettingsUpdateRequest(
             provider="gmi-cloud", model="meta-llama/Llama-3.1-70B-Instruct",
         ),
-        current_user={"roles": ["admin"]},
+        current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID},
     )
 
     assert result == {"saved": True}
-    assert stored["provider"] == "gmi-cloud"
-    assert stored["model_providers.gmi-cloud.last_model"] == "meta-llama/Llama-3.1-70B-Instruct"
-    assert saved == [True]
+    assert tenant_model_settings_store["provider"] == "gmi-cloud"
+    assert tenant_model_settings_store["model"] == "meta-llama/Llama-3.1-70B-Instruct"
+    assert tenant_model_settings_store["provider_models"] == {"gmi-cloud": "meta-llama/Llama-3.1-70B-Instruct"}
+    assert stored == {}
+    assert saved == []
 
 
 @pytest.mark.asyncio
@@ -477,6 +510,7 @@ async def test_remote_provider_discovery_tracks_live_and_configured_model_source
 @pytest.mark.asyncio
 async def test_nous_endpoint_override_is_denied_before_settings_change(
     monkeypatch: pytest.MonkeyPatch,
+    authorized_infrastructure_actor,
 ) -> None:
     writes: list[str] = []
     monkeypatch.setattr(
@@ -500,7 +534,7 @@ async def test_nous_endpoint_override_is_denied_before_settings_change(
                     provider="nous",
                     base_url=url,
                 ),
-                current_user={"roles": ["admin"]},
+                current_user=authorized_infrastructure_actor,
             )
         assert exc.value.status_code in (400, 403)
     assert writes == []

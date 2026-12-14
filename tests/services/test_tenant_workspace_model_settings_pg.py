@@ -206,3 +206,55 @@ def test_atomic_settings_manager_and_live_user_prefs_singleton(
         "model": "qwen2.5-coder:1.5b",
     }
     assert user_prefs._get_settings_manager() is sm_mod.get_settings_manager()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["admin", "super_admin"])
+@pytest.mark.parametrize("tenant_id", [None, "", "default", "legacy-tenant", "00000000-0000-0000-0000-000000000000"])
+async def test_invalid_model_settings_scope_cannot_read_or_mutate_any_store(
+    monkeypatch: pytest.MonkeyPatch, role, tenant_id,
+):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Invalid scope reached a settings or provider store")
+
+    monkeypatch.setattr(settings_routes, "get_settings_manager", forbidden)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
+    monkeypatch.setattr(tm_mod, "load_tenant_workspace_model_settings", forbidden)
+    monkeypatch.setattr(tm_mod, "save_tenant_workspace_model_settings", forbidden)
+    actor = {"roles": [role]}
+    if tenant_id is not None:
+        actor["tenant_id"] = tenant_id
+    with pytest.raises(HTTPException) as read:
+        await settings_routes.get_model_settings(current_user=actor)
+    assert read.value.status_code == 403
+    for payload in (
+        settings_routes.ModelSettingsUpdateRequest(provider="ollama", model="example:latest"),
+        settings_routes.ModelSettingsUpdateRequest(chat_response_mode="auto"),
+        settings_routes.ModelSettingsUpdateRequest(provider="ollama", base_url="http://ollama:11434"),
+    ):
+        with pytest.raises(HTTPException) as write:
+            await settings_routes.update_model_settings(payload, current_user=actor)
+        assert write.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_session_resolved_non_uuid_tenant_cannot_write_global_default(monkeypatch):
+    from ai_karen_engine.auth import session
+    from starlette.requests import Request
+
+    async def authenticated(_request):
+        return {"user_id": "fixture-admin", "tenant_id": "legacy-tenant", "roles": ["admin"]}
+
+    monkeypatch.setattr(session, "_authenticate_request", authenticated)
+    actor = await session.get_current_user(Request({"type": "http", "headers": []}), None)
+    assert actor.tenant_id == "legacy-tenant"
+    monkeypatch.setattr(
+        settings_routes, "get_settings_manager",
+        lambda: pytest.fail("Session with malformed tenant scope reached global settings"),
+    )
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(provider="ollama", model="example:latest"),
+            current_user=actor,
+        )
+    assert denied.value.status_code == 403

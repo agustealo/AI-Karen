@@ -815,22 +815,23 @@ async def delete_consumer_model_key(
     return {"locally_deleted": True, "provider_revocation_verified": False}
 
 
-def _extract_valid_tenant_uuid(current_user: Any) -> Optional[str]:
-    """Return canonical tenant UUID string when present on the authenticated principal."""
+def _require_model_settings_tenant_uuid(current_user: Any) -> str:
+    """Reject missing or malformed scope before any tenant or global settings access."""
     raw = (
         current_user.get("tenant_id")
         if isinstance(current_user, dict)
         else getattr(current_user, "tenant_id", None)
     )
     resolved = str(raw or "").strip()
-    if not resolved or resolved.lower() == "default":
-        return None
     try:
         parsed = uuid.UUID(resolved)
+        if parsed.int == 0:
+            raise ValueError("Nil tenant UUID")
     except ValueError:
-        return None
-    if parsed.int == 0:
-        return None
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit valid tenant UUID is required for model settings",
+        ) from None
     return str(parsed)
 
 
@@ -852,9 +853,7 @@ async def _is_multi_tenant_deployment() -> bool:
         return True
 
 
-async def _load_tenant_model_settings(tenant_id: Optional[str]) -> Dict[str, Any]:
-    if not tenant_id:
-        return {}
+async def _load_tenant_model_settings(tenant_id: str) -> Dict[str, Any]:
     from ai_karen_engine.database.tenant_manager import load_tenant_workspace_model_settings
 
     try:
@@ -884,7 +883,7 @@ async def get_model_settings(
     current_user: Any = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get all model settings including provider details."""
-    tenant_id = _extract_valid_tenant_uuid(current_user)
+    tenant_id = _require_model_settings_tenant_uuid(current_user)
     tenant_settings = await _load_tenant_model_settings(tenant_id)
     return await _build_payload_for_tenant(tenant_settings)
 
@@ -904,7 +903,7 @@ async def update_model_settings(
             detail="Admin privileges required to update model settings",
         )
 
-    tenant_id = _extract_valid_tenant_uuid(current_user)
+    tenant_id = _require_model_settings_tenant_uuid(current_user)
     mutates_global_infra = any(
         value is not None
         for value in (
@@ -957,40 +956,18 @@ async def update_model_settings(
         if _discovery_url_key(effective_base_url, ollama=True) != _discovery_url_key(option.base_url, ollama=True):
             raise HTTPException(status_code=400, detail="Runtime source and endpoint do not match")
 
-    # Connection edits identify their target provider but must not silently
-    # replace the workspace's default model. Only a complete model choice
-    # requests a new default. When an authenticated tenant UUID is present,
-    # workspace defaults are stored durably in PostgreSQL public.tenants.settings
-    # under row lock (never mutating global settings.json across tenants).
+    # Workspace defaults are always tenant-owned. A settings request cannot
+    # fall back to deployment-global preferences when identity is malformed.
     tenant_updates: Dict[str, Any] = {}
-    if tenant_id is not None:
-        if request.provider and request.model:
-            normalized_provider = _normalize_provider_id(request.provider)
-            tenant_updates["provider"] = normalized_provider
-            tenant_updates["provider_models"] = {normalized_provider: request.model}
-        if request.chat_response_mode is not None:
-            tenant_updates["chat_response_mode"] = request.chat_response_mode
-        if request.model:
-            tenant_updates["model"] = request.model
-            tenant_updates["last_selected_model"] = request.model
-    else:
-        if request.provider and request.model:
-            normalized_provider = _normalize_provider_id(request.provider)
-            settings.set_setting("provider", normalized_provider, save=False)
-
-        if request.chat_response_mode is not None:
-            settings.set_setting("chat_response_mode", request.chat_response_mode, save=False)
-
-        if request.model:
-            settings.set_setting("model", request.model, save=False)
-            settings.set_setting("last_selected_model", request.model, save=False)
-
-        if request.provider and request.model:
-            settings.set_setting(
-                f"model_providers.{_normalize_provider_id(request.provider)}.last_model",
-                request.model,
-                save=False,
-            )
+    if request.provider and request.model:
+        normalized_provider = _normalize_provider_id(request.provider)
+        tenant_updates["provider"] = normalized_provider
+        tenant_updates["provider_models"] = {normalized_provider: request.model}
+    if request.chat_response_mode is not None:
+        tenant_updates["chat_response_mode"] = request.chat_response_mode
+    if request.model:
+        tenant_updates["model"] = request.model
+        tenant_updates["last_selected_model"] = request.model
 
     if request.runtime_source is not None:
         settings.set_setting("model_providers.ollama.runtime_source", request.runtime_source, save=False)
@@ -1108,7 +1085,7 @@ async def update_model_settings(
         except: pass
 
     persisted_tenant_settings: Optional[Dict[str, Any]] = None
-    if tenant_id is not None and tenant_updates:
+    if tenant_updates:
         from ai_karen_engine.database.tenant_manager import save_tenant_workspace_model_settings
 
         try:
@@ -1135,7 +1112,7 @@ async def update_model_settings(
                 detail="Tenant model settings persistence unavailable",
             ) from None
 
-    if tenant_id is None or mutates_global_infra:
+    if mutates_global_infra:
         settings._save_settings()
 
     # Final global invalidation to be sure
@@ -1145,7 +1122,7 @@ async def update_model_settings(
             get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
         except: pass
 
-    if tenant_id is not None and persisted_tenant_settings is None:
+    if persisted_tenant_settings is None:
         persisted_tenant_settings = await _load_tenant_model_settings(tenant_id)
     return await _build_payload_for_tenant(persisted_tenant_settings)
 
