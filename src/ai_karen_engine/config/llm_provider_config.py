@@ -452,6 +452,13 @@ class ProviderConfig:
         return cls(**data)
 
 
+class ProviderConfigurationWriteConflict(RuntimeError):
+    """The provider record changed since the manager acquired its write baseline."""
+
+    def __init__(self) -> None:
+        super().__init__("provider_configuration_write_conflict")
+
+
 class LLMProviderConfigManager:
     """
     Manager for LLM provider configurations with comprehensive features:
@@ -1176,7 +1183,7 @@ class LLMProviderConfigManager:
                     except FileNotFoundError:
                         current = None
                     if current != self._ollama_committed_bytes:
-                        raise RuntimeError("provider_configuration_write_conflict")
+                        raise ProviderConfigurationWriteConflict()
                     yield
                 finally:
                     fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -1216,12 +1223,15 @@ class LLMProviderConfigManager:
         """Save all provider configurations to disk"""
         saved_count = 0
 
-        for config in self._providers.values():
-            try:
-                self._save_provider_config(config)
-                saved_count += 1
-            except Exception as e:
-                logger.error(f"Failed to save config for {config.name}: {e}")
+        # Candidate selection and the optimistic baseline must belong to the
+        # same mutation critical section, even within one manager.
+        with self._config_lock:
+            for config in self._providers.values():
+                try:
+                    self._save_provider_config(config)
+                    saved_count += 1
+                except Exception as e:
+                    logger.error(f"Failed to save config for {config.name}: {e}")
 
         logger.info(f"Saved {saved_count} provider configurations")
         return saved_count

@@ -524,3 +524,44 @@ def test_failed_ollama_write_does_not_publish_mutation(provider_manager, monkeyp
     assert provider_manager.get_provider("ollama") is original
     assert (provider_manager.config_dir / "ollama.json").read_bytes() == committed
     assert notices == []
+
+
+def test_bulk_save_cannot_capture_candidate_before_same_manager_mutation(
+    provider_manager, monkeypatch,
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    manager = provider_manager
+    manager.set_chat_controls("ollama", provider_enabled=True)
+    captured = threading.Event()
+    release = threading.Event()
+    update_started = threading.Event()
+    original_save = manager._save_provider_config
+
+    def pause_bulk(config):
+        if config.name == "ollama" and threading.current_thread().name.startswith("bulk"):
+            captured.set()
+            assert release.wait(10), "bulk fixture not released"
+        return original_save(config)
+
+    monkeypatch.setattr(manager, "_save_provider_config", pause_bulk)
+
+    def disable():
+        update_started.set()
+        return manager.set_chat_controls("ollama", provider_enabled=False)
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bulk") as bulk, ThreadPoolExecutor(max_workers=1) as writer:
+        saved = bulk.submit(manager.save_all_configs)
+        try:
+            assert captured.wait(10)
+            mutation = writer.submit(disable)
+            assert update_started.wait(10)
+            # The bulk thread holds the manager lock while selecting and saving.
+            assert not mutation.done()
+        finally:
+            release.set()
+        saved.result(timeout=10)
+        assert mutation.result(timeout=10).enabled is False
+    assert manager.get_provider("ollama").enabled is False
+    assert manager.read_persisted_provider("ollama").enabled is False
