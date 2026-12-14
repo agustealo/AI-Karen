@@ -108,7 +108,7 @@ def test_global_auth_exempts_only_signed_provider_callback(monkeypatch):
     monkeypatch.setattr(
         canonical_routers, "get_auth_middleware",
         lambda: SimpleNamespace(
-            is_public_endpoint=lambda path: False,
+            is_public_endpoint=lambda path, method: False,
             authenticate_request=authentication,
         ),
     )

@@ -117,3 +117,32 @@ def test_health_failure_does_not_echo_internal_error(setup_router, monkeypatch):
     response = client.get("/api/tools/health")
     assert response.status_code == 503
     assert "private-diagnostic-sentinel" not in response.text
+
+
+def test_direct_execution_does_not_forward_forged_context(setup_router, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    client, _, _, service = setup_router
+
+    async def principal():
+        return UserData(user_id="real-actor", tenant_id="real-tenant", roles=["user"])
+
+    client.app.dependency_overrides[routes.get_current_user] = principal
+    execute = AsyncMock(return_value=tooling.ToolOutput(
+        success=True, result={"ok": True}, execution_time=0, request_id="test",
+    ))
+    monkeypatch.setattr(service, "execute_tool", execute)
+    response = client.post("/api/tools/ordinary/execute", json={
+        "tool_name": "ordinary",
+        "parameters": {},
+        "user_context": {"user_id": "forged", "tenant_id": "forged",
+                         "roles": ["super_admin"], "permissions": ["*"],
+                         "session_id": "forged-session"},
+    })
+    assert response.status_code == 200
+    request = execute.call_args.args[0]
+    assert request.user_id == "real-actor"
+    assert request.session_id is None
+    assert request.user_context == {
+        "user_id": "real-actor", "tenant_id": "real-tenant", "roles": ["user"],
+    }

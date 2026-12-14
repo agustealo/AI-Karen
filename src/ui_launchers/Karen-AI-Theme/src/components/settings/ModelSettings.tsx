@@ -658,9 +658,12 @@ export default function ModelSettings() {
         selectedProviderLabel || selectedProviderDetails.display_name,
         formatErrorMessage(error, 'Karen could not save configuration.'),
       );
+      setApiKeyValidationState('invalid');
+      setApiKeyValidationMessage(message);
+      setIsEditingApiKey(true);
       toast({ title: 'Save not confirmed', description: message, variant: 'destructive' });
-      // A partial commit is possible; only a new authoritative read can
-      // establish the current provider and tenant configuration.
+      // A failed multi-store request may have committed some changes. Read
+      // the backend again instead of claiming either success or rollback.
       await loadSettings();
     } finally {
       setIsSaving(false);

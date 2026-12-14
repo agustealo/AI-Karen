@@ -50,7 +50,7 @@ class ExecuteToolRequest(BaseModel):
         default_factory=dict, description="Tool parameters"
     )
     user_context: Optional[Dict[str, Any]] = Field(
-        None, description="User context data"
+        None, description="Deprecated client context; server supplies tool identity"
     )
 
 
@@ -151,21 +151,19 @@ async def execute_tool(
 ):
     """Execute a tool with given parameters."""
     try:
-        # Add user context
-        user_context = request.user_context or {}
-        user_context.update(
-            {
-                "user_id": current_user["user_id"],
-                "tenant_id": tenant_id,
-                "roles": current_user.get("roles", []),
-            }
-        )
-
-        # Create tool input
+        # Never derive tool identity or session from caller-supplied context.
+        # This compatibility route has no verified execution-session binding,
+        # so its ToolInput deliberately remains ineligible for result caching.
+        actor = current_user["user_id"]
         tool_input = ToolInput(
             tool_name=tool_name,
             parameters=request.parameters,
-            user_context=user_context,
+            user_id=actor,
+            user_context={
+                "user_id": actor,
+                "tenant_id": tenant_id,
+                "roles": list(current_user.get("roles", [])),
+            },
         )
 
         # Execute the tool

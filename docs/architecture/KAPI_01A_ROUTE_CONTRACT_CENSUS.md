@@ -64,3 +64,12 @@ profiles and resolve remaining collisions before making the full-app census
 a required CI gate. Exact-head CI, independent review, live census, signed-in
 authorization regression and production first-boot evidence are pending.
 No deployment, merge or certification authorized by this entry.
+
+
+## KAPI-01A.4 follow-up
+
+See [Schema lineage and contract fingerprints](KAPI_01A4_SCHEMA_LINEAGE.md).
+PR #1558 merged at `9a55374d37e65b0faafebb1b4bc3c513faf02cfe` after
+exact-head Main Quality, First-Boot, Context Authority and DEV_FAST passed
+and Codex review completed without findings. Full configured census remains
+an outstanding evidence gate, not implied by merge.

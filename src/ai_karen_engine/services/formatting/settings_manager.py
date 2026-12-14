@@ -15,6 +15,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from datetime import datetime
+from copy import deepcopy
 
 from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
 
@@ -71,6 +72,7 @@ class SettingsManager:
                 else:
                     logger.warning(f"Settings file not found: {self.settings_path}")
                     self.settings = self._get_default_settings()
+                    # Preserve the existing bootstrap fallback if the initial write fails.
                     self._committed_settings = deepcopy(self.settings)
                     self._save_settings()
             except Exception as e:
@@ -174,16 +176,13 @@ class SettingsManager:
         Get a setting value using dot notation.
         """
         with self._lock:
-            keys = key.split('.')
             value = self.settings
-
-            for k in keys:
-                if isinstance(value, dict) and k in value:
-                    value = value[k]
+            for part in key.split("."):
+                if isinstance(value, dict) and part in value:
+                    value = value[part]
                 else:
                     return default
-
-            return copy.deepcopy(value) if isinstance(value, (dict, list)) else value
+            return deepcopy(value)
 
     def set_setting(self, key: str, value: Any, save: bool = True) -> None:
         """

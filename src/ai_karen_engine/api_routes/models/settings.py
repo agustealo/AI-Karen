@@ -43,6 +43,7 @@ from ai_karen_engine.config.llm_provider_config import (
     OPENAI_COMPATIBLE_PROVIDER_DEFAULTS,
     ProviderAuthentication,
     ProviderConfig,
+    ProviderConfigurationWriteConflict,
     ProviderEndpoint,
     ProviderLimits,
     ProviderModel,
@@ -862,6 +863,19 @@ async def get_model_settings(
     return await _build_payload_for_tenant(tenant_settings)
 
 
+def _provider_write_conflict(manager: Any, provider_id: str) -> HTTPException:
+    # Refresh the manager for the next read; never silently retry a mutation
+    # based on a different revision from the one originally submitted.
+    try:
+        manager.reload_provider_config(provider_id)
+    except Exception:
+        logger.warning("Provider configuration refresh unavailable")
+    return HTTPException(
+        status_code=409,
+        detail="Provider configuration changed. Refresh settings and review before retrying.",
+    )
+
+
 @router.put("", response_model=ModelSettingsResponse)
 async def update_model_settings(
     request: ModelSettingsUpdateRequest,
@@ -942,6 +956,8 @@ async def update_model_settings(
         tenant_updates["model"] = request.model
         tenant_updates["last_selected_model"] = request.model
 
+    # Validate provider-owned connection changes before publishing settings
+    # aliases or touching credentials. A provider write must not be swallowed.
     # Shared configuration is committed only through its existing owners.
     # Construct companion aliases locally; never expose staged values across
     # the awaited PostgreSQL mutation below.
@@ -983,6 +999,8 @@ async def update_model_settings(
         if provider_updates:
             try:
                 provider_manager.update_provider(provider_id, provider_updates)
+            except ProviderConfigurationWriteConflict:
+                raise _provider_write_conflict(provider_manager, provider_id) from None
             except ValueError:
                 raise HTTPException(status_code=422, detail="Invalid provider configuration") from None
             except Exception:
@@ -1050,7 +1068,6 @@ async def update_model_settings(
                 detail=("Tenant model settings persistence unavailable. Shared provider changes may already be committed; refresh before retrying."
                         if mutates_global_infra else "Tenant model settings persistence unavailable"),
             ) from None
-
     # Final global invalidation to be sure
     if request.provider:
         try:
@@ -1117,6 +1134,8 @@ async def update_provider_chat_access(
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="Unknown model provider") from exc
+    except ProviderConfigurationWriteConflict:
+        raise _provider_write_conflict(manager, normalized_id) from None
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (OSError, RuntimeError) as exc:

@@ -1,0 +1,7 @@
+-r base.txt
+
+# Native Ollama probe uses the canonical HTTP transport and provider config.
+httpx==0.28.1
+jsonschema
+PyYAML
+python-dotenv

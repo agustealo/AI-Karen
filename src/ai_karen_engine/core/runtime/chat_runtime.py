@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict,
 
 from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.core.logging import get_logger
+from ai_karen_engine.core.contracts.continuity import DIRECT_CONTINUITY_QUESTION_CUES
 from ai_karen_engine.core.cortex.routing_intents import ATTACHED_DOCUMENT_INTENT
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
@@ -3431,12 +3432,54 @@ class ChatRuntime:
         ).strip()
         if decision.intent != "memory.recall":
             return None
+        raw_cognitive_meta = getattr(decision.cognitive_context, "metadata", None)
+        cognitive_meta = (
+            raw_cognitive_meta if isinstance(raw_cognitive_meta, dict) else {}
+        )
+        memory_degraded = bool(cognitive_meta.get("memory_degraded", False))
+        memory_degradation_reason = str(
+            cognitive_meta.get("memory_degradation_reason") or "memory_retrieval_degraded"
+        )
+        has_saved_memory_evidence = bool(
+            decision.cognitive_context is not None
+            and any(
+                getattr(item.source, "value", str(item.source)) == "memory"
+                for item in decision.cognitive_context.evidence
+            )
+        )
         if (
             not attribute
             and decision.policy_constraints.get(
                 "personal_evidence_identity_summary_requested"
             ) is not True
         ):
+            # Only CORTEX-attested explicit personal recall is intercepted.
+            # An ML memory.recall label on a volunteered fact or ordinary
+            # follow-up must still reach the normal conversation path.
+            # For explicit compound recall without a single predicate, do not
+            # fall through to unconstrained personal-fact generation.
+            if (
+                memory_degraded
+                and not has_saved_memory_evidence
+                and "explicit_personal_memory_recall" in decision.reason_codes
+            ):
+                return (
+                    "I couldn't retrieve your saved memories right now because "
+                    "memory retrieval was temporarily unavailable, so I can't "
+                    "verify those personal details. Please try again in a moment "
+                    "or share them here."
+                ), {
+                    "evidence_sufficiency": "ambiguous",
+                    "evidence_reason": memory_degradation_reason,
+                    "evidence_count": 0,
+                    "memory_degraded": True,
+                    "memory_degradation_reason": memory_degradation_reason,
+                    "degraded_mode": True,
+                    "degradation_reason": memory_degradation_reason,
+                    "response_source": "governed_memory_degraded_disclosure",
+                    "actual_provider": None,
+                    "actual_model": None,
+                }
             # The intent model can label "Anything else?" or a volunteered
             # preference as memory.recall. An ML label alone cannot turn that
             # turn into another hardcoded identity summary. Route it through
@@ -8565,6 +8608,67 @@ class ChatRuntime:
                 break
         return items
 
+    @staticmethod
+    def _select_prompt_continuity_items(
+        prompt_messages: List[Dict[str, Any]],
+        continuity_items: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Include continuity candidates only when relevant to the turn or urgent.
+
+        Uses existing CORTEX reason_codes/urgency metadata and explicit
+        resumption cues so unrelated ordinary queries do not pay ~380 uncached
+        prompt tokens for irrelevant continuity scaffolding while keeping
+        request/terminal metadata and learning lineage complete.
+        """
+        if not continuity_items:
+            return []
+        latest_user_text = ""
+        for msg in reversed(prompt_messages):
+            if msg.get("role") == "user":
+                latest_user_text = str(msg.get("content") or "").strip().casefold()
+                break
+        explicit_cues = (
+            *DIRECT_CONTINUITY_QUESTION_CUES,
+            "continue",
+            "resume",
+            "pick up",
+            "where were we",
+            "left off",
+            "what next",
+            "what should i do",
+            "my tasks",
+            "open loop",
+            "agenda",
+            "todo",
+            "to-do",
+            "pending",
+            "follow-up",
+            "remind",
+        )
+        if any(cue in latest_user_text for cue in explicit_cues):
+            return list(continuity_items)
+
+        selected: List[Dict[str, Any]] = []
+        for item in continuity_items:
+            reason_codes = {
+                str(code).strip().casefold()
+                for code in (item.get("reason_codes") or [])
+                if code
+            }
+            urgency = str(item.get("urgency") or "normal").strip().casefold()
+            if (
+                "current_request_match" in reason_codes
+                or "overdue" in reason_codes
+                or "due_soon" in reason_codes
+                or "goal_at_risk" in reason_codes
+                or "due_within_day" in reason_codes
+                # The canonical continuity ranker emits "high" for an at-risk
+                # goal or a due-within-day task. Never drop that evidence.
+                or urgency in {"high", "urgent", "critical", "overdue"}
+            ):
+                selected.append(item)
+        return selected
+
     async def _assemble_prompt_with_telemetry(
         self,
         request: ChatExecutionRequest,
@@ -8623,6 +8727,25 @@ class ChatRuntime:
         discourse_guidance_parts: List[str] = []
         suppress_continuity = False
         if not generated_text:
+            cognitive_meta = (
+                decision.cognitive_context.metadata
+                if decision.cognitive_context is not None
+                and isinstance(decision.cognitive_context.metadata, dict)
+                else {}
+            )
+            if decision.memory_recall_required and bool(
+                cognitive_meta.get("memory_degraded", False)
+            ):
+                discourse_guidance_parts.append(
+                    "Memory retrieval degraded: Authorized saved-memory retrieval is "
+                    "temporarily unavailable for this turn. Do NOT guess, invent, or "
+                    "fabricate any personal details about the user (such as name, "
+                    "location, employer, preferences, or project names) that are not "
+                    "explicitly stated in the current conversation. If the user asks "
+                    "about previously saved personal information, honestly tell them "
+                    "that saved memory retrieval is temporarily unavailable right now "
+                    "and invite them to retry or share the detail."
+                )
             if decision.policy_constraints.get("personal_evidence_expansion_requested"):
                 suppress_continuity = True
                 discourse_guidance_parts.append(
@@ -8652,7 +8775,9 @@ class ChatRuntime:
                 []
                 if suppress_continuity
                 else (
-                    list(continuity_items)
+                    ChatRuntime._select_prompt_continuity_items(
+                        prompt_messages, list(continuity_items)
+                    )
                     if decision.memory_recall_required
                     else []
                 )

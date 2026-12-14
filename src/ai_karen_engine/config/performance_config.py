@@ -6,9 +6,10 @@ configuration management system.
 """
 
 import logging
+import math
 import os
 from typing import Dict, Any, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -141,6 +142,34 @@ class PerformanceConfig:
     def validate(self) -> bool:
         """Validate configuration settings."""
         issues = []
+
+        # Validate types before comparing values. In particular, bool is an
+        # int subclass and JSON may supply non-finite numeric values.
+        for definition in fields(self):
+            value = getattr(self, definition.name)
+            expected = definition.type
+            if expected == Optional[int]:
+                valid = value is None or type(value) is int
+            elif expected is float:
+                try:
+                    valid = type(value) in (int, float) and math.isfinite(value)
+                except OverflowError:
+                    valid = False
+            else:
+                valid = type(value) is expected
+            if not valid:
+                issues.append(f"{definition.name} has an invalid type or numeric value")
+
+        if issues:
+            for issue in issues:
+                logger.error("Performance configuration: %s", issue)
+            return False
+
+        if self.deployment_mode not in ("minimal", "development", "production", "testing"):
+            issues.append("deployment_mode is unsupported")
+
+        if self.max_restart_attempts < 0:
+            issues.append("max_restart_attempts must be nonnegative")
 
         # Validate thresholds
         if not 0 < self.cpu_threshold <= 100:
@@ -336,32 +365,37 @@ class PerformanceConfigManager:
         return default
 
     async def update_config(self, updates: Dict[str, Any]) -> bool:
-        """Update configuration settings."""
-        if not self.config:
-            await self.load_config()
+        """Validate a complete candidate before publishing process-local state.
 
-        try:
-            # Apply updates
-            for key, value in updates.items():
-                if hasattr(self.config, key):
-                    setattr(self.config, key, value)
-                    logger.info(f"Updated performance setting: {key} = {value}")
-                else:
-                    logger.warning(f"Unknown performance setting: {key}")
-
-            # Validate updated configuration
-            if not self.config.validate():
-                logger.error("Configuration validation failed after update")
-                return False
-
-            # Update cache
-            self._config_cache = self.config.to_dict()
-
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to update performance configuration: {e}")
+        A configuration update is not a restart, durable save or runtime
+        reconfiguration receipt. Startup remains responsible for loading it.
+        """
+        if self.config is None:
+            logger.warning("Performance configuration has not been loaded")
             return False
+
+        if not isinstance(updates, dict) or not updates:
+            return False
+
+        allowed = {definition.name for definition in fields(PerformanceConfig)}
+        if not updates.keys() <= allowed:
+            logger.warning("Performance update contains unsupported fields")
+            return False
+
+        # No awaits between reading, validating and publishing the snapshot.
+        # Rejected updates cannot mutate the active object or cached projection.
+        try:
+            candidate = replace(self.config, **updates)
+            if not candidate.validate():
+                return False
+            projection = candidate.to_dict()
+        except (TypeError, ValueError, OverflowError):
+            logger.warning("Invalid performance configuration update")
+            return False
+
+        self.config = candidate
+        self._config_cache = projection
+        return True
 
     async def save_config(self) -> bool:
         """Save current configuration to file."""

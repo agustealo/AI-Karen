@@ -73,6 +73,7 @@ LOCAL_ENDPOINT_SPECS: Dict[str, Dict[str, str]] = {
         "execution_family": "openai_compatible",
     },
     "ollama-local": {
+        "configuration_id": "ollama",
         "runtime_engine": "ollama",
         "adapter_class": "OpenAICompatibleProvider",
         "adapter_module": "ai_karen_engine.integrations.providers.openai_compatible_provider",
@@ -173,6 +174,36 @@ def _resolve_adapter_module(adapter_class: str, fallback_module: str = "") -> st
     return get_provider_class_module(adapter_class) or fallback_module
 
 
+def _local_endpoint_spec(provider_id: str) -> Optional[Dict[str, str]]:
+    """Resolve a local execution identity or its explicit configuration owner."""
+    return LOCAL_ENDPOINT_SPECS.get(provider_id) or next(
+        (spec for spec in LOCAL_ENDPOINT_SPECS.values()
+         if spec.get("configuration_id") == provider_id),
+        None,
+    )
+
+
+def resolve_provider_configuration_id(provider_id: str) -> str:
+    """Return the existing configuration identity, not a runtime registration ID."""
+    canonical_id = resolve_provider_name(provider_id)
+    spec = _local_endpoint_spec(canonical_id)
+    return spec.get("configuration_id", canonical_id) if spec else canonical_id
+
+
+def get_bound_provider_enablement(provider_id: str) -> Optional[bool]:
+    """Read the current config-bound local endpoint decision.
+
+    None means no explicit binding, not an execution grant. A missing or
+    ambiguous bound configuration is disabled. Do not cache the result.
+    """
+    canonical_id = resolve_provider_name(provider_id)
+    spec = _local_endpoint_spec(canonical_id)
+    if spec is None or "configuration_id" not in spec:
+        return None
+    resolved = resolve_provider_execution(canonical_id)
+    return resolved is not None and resolved.enabled
+
+
 def resolve_provider_execution(provider_id: str) -> Optional[ProviderExecutionSpec]:
     """
     Resolve a provider_id to the execution class/module Karen should use.
@@ -182,8 +213,24 @@ def resolve_provider_execution(provider_id: str) -> Optional[ProviderExecutionSp
     mapping is this resolver.
     """
     canonical_id = resolve_provider_name(provider_id)
+    configuration_id = resolve_provider_configuration_id(canonical_id)
     manager = get_provider_config_manager()
-    config = manager.get_provider(canonical_id)
+    local_spec = _local_endpoint_spec(canonical_id)
+    bound = local_spec is not None and "configuration_id" in local_spec
+    if bound:
+        # Read the same committed record in every worker. A previously loaded
+        # enabled object cannot authorize a new execution after disablement.
+        try:
+            if (
+                configuration_id != canonical_id
+                and manager.read_persisted_provider(canonical_id) is not None
+            ):
+                return None
+            config = manager.read_persisted_provider(configuration_id)
+        except Exception:
+            return None
+    else:
+        config = manager.get_provider(configuration_id)
 
     # Check spec mappings first for endpoints that may not be in config manager
     if canonical_id in BUILTIN_RUNTIME_SPECS:
@@ -248,11 +295,11 @@ def resolve_provider_execution(provider_id: str) -> Optional[ProviderExecutionSp
             notes=notes,
         )
 
-    # Settings persist "ollama"; the endpoint registry historically uses
-    # "ollama-local". Both identify the same execution implementation.
-    endpoint_spec_id = "ollama-local" if canonical_id == "ollama" else canonical_id
-    if endpoint_spec_id in LOCAL_ENDPOINT_SPECS:
-        spec = LOCAL_ENDPOINT_SPECS[endpoint_spec_id]
+    # Preserve the caller-facing execution ID while reading the explicitly
+    # mapped configuration owner. Host-only endpoints retain their existing
+    # registration-based behavior when no provider configuration is present.
+    spec = _local_endpoint_spec(canonical_id)
+    if spec is not None:
         adapter_class = spec["adapter_class"]
         adapter_module = spec["adapter_module"]
         execution_family = spec["execution_family"]
@@ -260,7 +307,14 @@ def resolve_provider_execution(provider_id: str) -> Optional[ProviderExecutionSp
         notes = "Local OpenAI-compatible endpoint."
         requires_api_key = _provider_requires_api_key(config) if config else False
         api_key_env_var = _provider_api_key_env_var(config) if config else None
-        configured = manager.is_provider_configured(canonical_id) if config else False
+        if bound:
+            # Do not mix the committed enablement decision with another
+            # worker-local configuration snapshot.
+            configured = bool(config and config.enabled) and (
+                not requires_api_key or manager.has_api_key(configuration_id)
+            )
+        else:
+            configured = manager.is_provider_configured(configuration_id) if config else False
         base_url = _provider_base_url(config) if config else None
         return ProviderExecutionSpec(
             provider_id=canonical_id,
@@ -271,7 +325,7 @@ def resolve_provider_execution(provider_id: str) -> Optional[ProviderExecutionSp
             adapter_module=adapter_module,
             execution_family=execution_family,
             configured=configured,
-            enabled=bool(config.enabled) if config else True,
+            enabled=bool(config.enabled) if config else "configuration_id" not in spec,
             requires_api_key=requires_api_key,
             api_key_env_var=api_key_env_var,
             requires_base_url=True,

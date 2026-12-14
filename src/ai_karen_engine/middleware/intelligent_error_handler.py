@@ -136,6 +136,7 @@ class IntelligentErrorHandlerMiddleware(BaseHTTPMiddleware):
                     **request_meta,
                     "traceback": None,
                 },
+                include_provider_health=False,
             )
 
             error_payload: Dict[str, object] = {

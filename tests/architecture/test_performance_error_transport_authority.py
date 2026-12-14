@@ -27,11 +27,20 @@ def _private_error() -> StatementError:
     )
 
 
-def _app() -> FastAPI:
+def _app(role: str | None = "super_admin") -> FastAPI:
     from ai_karen_engine.api_routes.monitoring import performance
+    from ai_karen_engine.auth import rbac_middleware as rbac
+    from ai_karen_engine.auth.models import UserData
+    from fastapi import HTTPException
+
+    async def authenticated_principal():
+        if role is None:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        return UserData(user_id="fixture-actor", tenant_id="fixture-tenant", roles=[role])
 
     app = FastAPI()
     app.include_router(performance.router)
+    app.dependency_overrides[rbac.resolve_current_user] = authenticated_principal
     return app
 
 
@@ -238,3 +247,59 @@ def test_performance_ingress_contains_no_exception_string_transport() -> None:
     assert '"error": str(e)' not in source
     assert 'logger.error(f"' not in source
     assert "traceback.format_exc" not in source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("role", "expected"), [(None, 401), ("user", 403), ("admin", 403)])
+@pytest.mark.parametrize("operation", ["audit", "trigger", "config"])
+async def test_platform_optimization_denied_before_operation(
+    monkeypatch: pytest.MonkeyPatch,
+    role: str | None,
+    expected: int,
+    operation: str,
+) -> None:
+    from ai_karen_engine.config import performance_config
+
+    calls = []
+
+    def unexpected():
+        calls.append("resolved")
+        raise AssertionError("Denied request resolved an optimization component")
+
+    _optimized_module(monkeypatch, get_lifecycle_manager=unexpected)
+    monkeypatch.setattr(performance_config, "get_performance_config_manager", unexpected)
+    auditor_module = ModuleType("tools.performance_auditor")
+    auditor_module.PerformanceAuditor = unexpected
+    monkeypatch.setitem(sys.modules, auditor_module.__name__, auditor_module)
+    async with AsyncClient(
+        transport=ASGITransport(app=_app(role), raise_app_exceptions=False),
+        base_url="http://testserver",
+    ) as client:
+        result = await client.post(
+            f"/api/performance/optimization/{operation}",
+            json={"enable_performance_optimization": False} if operation == "config" else None,
+        )
+    assert result.status_code == expected
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_platform_optimization_config_authorized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ai_karen_engine.config import performance_config
+
+    updates = {"enable_performance_optimization": False}
+    manager = SimpleNamespace(
+        update_config=AsyncMock(return_value=True),
+        get_config=lambda: SimpleNamespace(to_dict=lambda: updates),
+    )
+    monkeypatch.setattr(performance_config, "get_performance_config_manager", lambda: manager)
+    async with AsyncClient(
+        transport=ASGITransport(app=_app("super_admin"), raise_app_exceptions=False),
+        base_url="http://testserver",
+    ) as client:
+        result = await client.post("/api/performance/optimization/config", json=updates)
+    assert result.status_code == 200
+    assert result.json()["updated_config"] == updates
+    manager.update_config.assert_awaited_once_with(updates)

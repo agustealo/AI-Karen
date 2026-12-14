@@ -56,6 +56,20 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
                 with self.subTest(event=event, path=path):
                     self.assertEqual(paths.count(f'      - "{path}"'), 1)
 
+    def test_probe_installs_canonical_configuration_dependencies(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        profile = ROOT / "requirements/ci/ollama-probe.txt"
+        requirements = profile.read_text(encoding="utf-8").splitlines()
+        for requirement in ("-r base.txt", "httpx==0.28.1", "jsonschema", "PyYAML", "python-dotenv"):
+            self.assertIn(requirement, requirements)
+        self.assertEqual(workflow.count("python -m pip install -r requirements/ci/ollama-probe.txt"), 2)
+        self.assertIn('get_bound_provider_enablement("ollama-local") is True', workflow)
+        pull_request, push = workflow.split("\n  pull_request:\n", 1)[1].split("\n  push:\n", 1)
+        for section in (pull_request, push.split("\npermissions:\n", 1)[0]):
+            self.assertIn('      - "src/ai_karen_engine/config/provider_execution_resolver.py"', section)
+            self.assertIn('      - "src/ai_karen_engine/config/llm_provider_config.py"', section)
+            self.assertIn('      - "requirements/ci/ollama-probe.txt"', section)
+
     def test_smoke_transport_diagnostics_emit_only_allowlisted_fields(self):
         # Exercise the exact extraction pipeline used on ordinary chat failure.
         lines = [

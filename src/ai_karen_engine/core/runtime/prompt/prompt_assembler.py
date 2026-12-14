@@ -145,10 +145,23 @@ class PromptAssembler:
             definition_metadata.update(metadata)
             metadata = definition_metadata
         else:
-            messages = self._build_system_messages_from_request(
+            messages = self._build_static_system_messages_from_request(
                 request,
                 persona_result.data,
             )
+
+        # Keep the immutable evidence-first conversation contract in the static
+        # prefix ahead of dynamic per-turn profile, intent, memory, and
+        # continuity messages so local inference engines can reuse KV-cache
+        # prefixes across turns without altering any grounding or policy text.
+        messages.append({
+            "role": "system",
+            "content": _EVIDENCE_FIRST_INSTRUCTION,
+            "source": "evidence_first_conversation_contract",
+        })
+
+        if not prompt_definition:
+            messages.extend(self._build_dynamic_system_messages_from_request(request))
 
         if request.memory_items:
             messages.extend(self._build_memory_messages(request.memory_items))
@@ -166,11 +179,6 @@ class PromptAssembler:
                 if item.get("id")
             ]
 
-        messages.append({
-            "role": "system",
-            "content": _EVIDENCE_FIRST_INSTRUCTION,
-            "source": "evidence_first_conversation_contract",
-        })
         if request.tool_contracts and not included_tool_contracts:
             messages.extend(self._build_tool_contract_messages(request.tool_contracts))
             included_tool_contracts = [
@@ -259,7 +267,7 @@ class PromptAssembler:
             if value
         ]
 
-    def _build_system_messages_from_request(
+    def _build_static_system_messages_from_request(
         self,
         request: PromptAssemblyRequest,
         persona: Dict[str, Any],
@@ -276,6 +284,13 @@ class PromptAssembler:
         if persona_message:
             messages.append(persona_message)
 
+        return messages
+
+    @staticmethod
+    def _build_dynamic_system_messages_from_request(
+        request: PromptAssemblyRequest,
+    ) -> List[Dict[str, Any]]:
+        messages: List[Dict[str, Any]] = []
         trailing_components = (
             (request.profile, "Profile", "profile"),
             (request.cortex_intent, "Intent", "cortex_intent"),
@@ -291,6 +306,16 @@ class PromptAssembler:
                 }
             )
         return messages
+
+    def _build_system_messages_from_request(
+        self,
+        request: PromptAssemblyRequest,
+        persona: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        return (
+            self._build_static_system_messages_from_request(request, persona)
+            + self._build_dynamic_system_messages_from_request(request)
+        )
 
     @staticmethod
     def _build_persona_message(persona: Dict[str, Any]) -> Optional[Dict[str, Any]]:

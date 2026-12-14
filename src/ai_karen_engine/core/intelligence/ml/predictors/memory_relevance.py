@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from ai_karen_engine.core.contracts.continuity import DIRECT_CONTINUITY_QUESTION_CUES
 from ai_karen_engine.core.intelligence.features import IntelligenceFeatures
 from ai_karen_engine.core.intelligence.ml.contracts import Prediction, PredictionTask
 from ai_karen_engine.core.intelligence.ml.predictors.base import BasePredictor
@@ -34,17 +35,7 @@ class MemoryRelevancePredictor(BasePredictor):
         "upcoming interview",
         "coming up",
         "what do you know about me",
-        "what did i leave unfinished",
-        "what did we leave unfinished",
-        "what is left",
-        "what's left",
-        "what should i do next",
-        "what should we do next",
-        "next step",
-        "next steps",
-        "still need",
-        "follow up",
-        "unfinished",
+        *DIRECT_CONTINUITY_QUESTION_CUES,
         "my wife",
         "my husband",
         "my partner",

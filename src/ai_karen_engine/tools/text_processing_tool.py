@@ -101,6 +101,7 @@ class TextProcessingTool(BaseTool):
             ],
             tags=["text", "nlp", "processing", "analysis"],
             workflow_local_compute=True,
+            cacheable_local_compute=True,
             timeout=30
         )
 
