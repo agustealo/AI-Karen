@@ -4195,50 +4195,59 @@ class ChatRuntime:
                 )
             if not history.success and persona_scope_id:
                 raise PermissionError("conversation_history_scope_unavailable")
-            if history.success and history.messages:
-                ordered = sorted(
-                    history.messages, key=lambda message: message.created_at
-                )
-                prior = [
-                    {
-                        "role": message.role,
-                        "content": message.content,
-                        "metadata": dict(getattr(message, "metadata", {}) or {}),
-                    }
-                    for message in ordered
-                    if str(message.role).lower() in {"assistant", "user"}
-                    and str(message.content or "").strip()
-                ]
-                if prior:
-                    request.messages = [*prior, current]
-                    # Only the standalone mutation confirmation requires
-                    # an exact completed-run attestation. Owned rows alone
-                    # can include imported/caller-authored assistant messages.
-                    pending = (prior[-1].get("metadata") or {}).get("pending_clarification")
-                    if (
-                        len(prior) >= 2 and isinstance(pending, dict)
-                        and pending.get("slot") == "standalone_task.confirm"
-                    ):
-                        from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
-                            verify_owned_standalone_proposal_turn,
-                        )
+            if history.success:
+                if history.messages:
+                    ordered = sorted(
+                        history.messages, key=lambda message: message.created_at
+                    )
+                    prior = [
+                        {
+                            "role": message.role,
+                            "content": message.content,
+                            "metadata": dict(getattr(message, "metadata", {}) or {}),
+                        }
+                        for message in ordered
+                        if str(message.role).lower() in {"assistant", "user"}
+                        and str(message.content or "").strip()
+                    ]
+                    if prior:
+                        request.messages = [*prior, current]
+                        # Only the standalone mutation confirmation requires
+                        # an exact completed-run attestation. Owned rows alone
+                        # can include imported/caller-authored assistant messages.
+                        pending = (prior[-1].get("metadata") or {}).get("pending_clarification")
+                        if (
+                            len(prior) >= 2 and isinstance(pending, dict)
+                            and pending.get("slot") == "standalone_task.confirm"
+                        ):
+                            from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
+                                verify_owned_standalone_proposal_turn,
+                            )
 
-                        canonical_history_verified = await verify_owned_standalone_proposal_turn(
-                            request.context, gateway=gateway,
-                            user_turn=prior[-2], assistant_turn=prior[-1],
-                            persona_scope_id=persona_scope_id,
-                        )
-                    request.metadata["conversation_history_source"] = "canonical_repository"
-                    request.metadata["conversation_history_materialized"] = True
-                    request.metadata["conversation_history_status"] = "materialized"
-                    request.metadata["history_message_count"] = len(prior)
-                    self._resolve_research_paper_continuation(request, prior)
+                            canonical_history_verified = await verify_owned_standalone_proposal_turn(
+                                request.context, gateway=gateway,
+                                user_turn=prior[-2], assistant_turn=prior[-1],
+                                persona_scope_id=persona_scope_id,
+                            )
+                        request.metadata["conversation_history_source"] = "canonical_repository"
+                        request.metadata["conversation_history_materialized"] = True
+                        request.metadata["conversation_history_status"] = "materialized"
+                        request.metadata["history_message_count"] = len(prior)
+                        self._resolve_research_paper_continuation(request, prior)
+                    else:
+                        request.metadata["conversation_history_status"] = "empty"
+                        request.metadata["history_message_count"] = 0
                 else:
                     request.metadata["conversation_history_status"] = "empty"
                     request.metadata["history_message_count"] = 0
             else:
-                request.metadata.setdefault("conversation_history_status", "empty")
-                request.metadata.setdefault("history_message_count", 0)
+                request.metadata["conversation_history_status"] = "unavailable"
+                request.metadata["conversation_history_reason"] = str(
+                    getattr(history, "reason", None)
+                    or getattr(history, "status", None)
+                    or "history_load_failed"
+                )
+                request.metadata["history_message_count"] = 0
         except PermissionError:
             # Never fall through to an unscoped continuity or provider path.
             raise
@@ -8733,6 +8742,14 @@ class ChatRuntime:
                 and isinstance(decision.cognitive_context.metadata, dict)
                 else {}
             )
+            if (request.metadata or {}).get("conversation_history_status") == "unavailable":
+                discourse_guidance_parts.append(
+                    "Conversation history unavailable: Earlier turns from this conversation "
+                    "could not be loaded right now. Do NOT claim this is a brand-new "
+                    "conversation or fabricate prior turns. If the user refers to something "
+                    "from earlier in this thread, honestly explain that prior conversation "
+                    "history is temporarily unavailable."
+                )
             if decision.memory_recall_required and bool(
                 cognitive_meta.get("memory_degraded", False)
             ):

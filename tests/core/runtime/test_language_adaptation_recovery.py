@@ -398,6 +398,43 @@ class TestChatRuntimeHistoryContinuation:
             assert request.messages[2]["content"] == "Translate?"
 
     @pytest.mark.asyncio
+    async def test_lang_13_failed_history_retrieval_is_unavailable_never_empty(self):
+        """KPERSONAL-01B: an unsuccessful history gateway result must record 'unavailable', never 'empty'."""
+        runtime = ChatRuntime()
+        context = ExecutionContext(
+            request_id="req-fail-hist",
+            tenant_id="tenant-123",
+            user_id="user-456",
+            session_id="session-789",
+            correlation_id="corr-fail-hist",
+        )
+        request = ChatExecutionRequest(
+            context=context,
+            messages=[{"role": "user", "content": "Where am I right now?"}],
+            metadata={},
+        )
+
+        mock_gateway = AsyncMock()
+        mock_history = MagicMock()
+        mock_history.status = "failed"
+        mock_history.success = False
+        mock_history.reason = "database_timeout"
+        mock_history.messages = []
+        mock_gateway.load_history.return_value = mock_history
+        runtime._conversation_gateway = mock_gateway
+
+        with patch.object(runtime, "_freeze_persona_snapshot") as mock_snap:
+            mock_snapshot = MagicMock()
+            mock_snapshot.status = "ready"
+            mock_snapshot.memory_filter_required = False
+            mock_snap.return_value = mock_snapshot
+
+            await runtime._prepare_conversation_continuation(request)
+            assert request.metadata["conversation_history_status"] == "unavailable"
+            assert request.metadata["conversation_history_reason"] == "database_timeout"
+            assert request.metadata["history_message_count"] == 0
+
+    @pytest.mark.asyncio
     async def test_lang_22_cortex_prevents_reasoning_misroute_on_short_dialect_turns(self):
         """Uncalibrated ML 'complex' labels on short greetings/dialects must not escalate to ExecutionTopology.REASONING."""
         from ai_karen_engine.core.cortex.executive import CortexExecutionDecider
