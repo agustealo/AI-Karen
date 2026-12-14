@@ -502,6 +502,22 @@ def test_adaptive_continuity_selection_omits_unrelated_and_keeps_relevant_or_res
     )
     assert [c["id"] for c in kept] == ["loop-2", "loop-3"]
 
+    # Canonical proactive ranker emits high (goal_at_risk / due_within_day).
+    # These must survive filtering even without a current-request match.
+    high_ranker_item = {
+        "id": "loop-high", "subject": "at-risk project goal",
+        "urgency": "high", "reason_codes": ["goal_at_risk"],
+    }
+    due_soon_item = {
+        "id": "loop-due", "subject": "payment due today",
+        "urgency": "normal", "reason_codes": ["due_within_day"],
+    }
+    kept_high = ChatRuntime._select_prompt_continuity_items(
+        [{"role": "user", "content": "Explain why RAM is volatile."}],
+        [unrelated_item, high_ranker_item, due_soon_item],
+    )
+    assert [c["id"] for c in kept_high] == ["loop-high", "loop-due"]
+
     # Explicit resume/agenda cue keeps all ranked candidates
     resumed = ChatRuntime._select_prompt_continuity_items(
         [{"role": "user", "content": "What should I do next? Let's continue."}],

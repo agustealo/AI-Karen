@@ -8566,7 +8566,11 @@ class ChatRuntime:
                 "current_request_match" in reason_codes
                 or "overdue" in reason_codes
                 or "due_soon" in reason_codes
-                or urgency in {"urgent", "critical", "overdue"}
+                or "goal_at_risk" in reason_codes
+                or "due_within_day" in reason_codes
+                # The canonical continuity ranker emits "high" for an at-risk
+                # goal or a due-within-day task. Never drop that evidence.
+                or urgency in {"high", "urgent", "critical", "overdue"}
             ):
                 selected.append(item)
         return selected
