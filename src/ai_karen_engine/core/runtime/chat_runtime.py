@@ -3378,11 +3378,9 @@ class ChatRuntime:
         ).strip()
         if decision.intent != "memory.recall":
             return None
+        raw_cognitive_meta = getattr(decision.cognitive_context, "metadata", None)
         cognitive_meta = (
-            decision.cognitive_context.metadata
-            if decision.cognitive_context is not None
-            and isinstance(decision.cognitive_context.metadata, dict)
-            else {}
+            raw_cognitive_meta if isinstance(raw_cognitive_meta, dict) else {}
         )
         memory_degraded = bool(cognitive_meta.get("memory_degraded", False))
         memory_degradation_reason = str(
@@ -3401,11 +3399,16 @@ class ChatRuntime:
                 "personal_evidence_identity_summary_requested"
             ) is not True
         ):
-            # When saved memory retrieval failed/timed out on a personal recall
-            # query (including compound multi-fact queries without one single
-            # predicate), never fall through to unconstrained generation where a
-            # small local model can fabricate personal facts.
-            if memory_degraded and not has_saved_memory_evidence:
+            # Only CORTEX-attested explicit personal recall is intercepted.
+            # An ML memory.recall label on a volunteered fact or ordinary
+            # follow-up must still reach the normal conversation path.
+            # For explicit compound recall without a single predicate, do not
+            # fall through to unconstrained personal-fact generation.
+            if (
+                memory_degraded
+                and not has_saved_memory_evidence
+                and "explicit_personal_memory_recall" in decision.reason_codes
+            ):
                 return (
                     "I couldn't retrieve your saved memories right now because "
                     "memory retrieval was temporarily unavailable, so I can't "

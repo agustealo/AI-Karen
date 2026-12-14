@@ -174,7 +174,12 @@ async def _warm_postgres_connection_pool(
 
     try:
         async with asyncio.timeout(timeout_seconds):
-            await asyncio.gather(*(_ping() for _ in range(max(1, concurrency))))
+            # TaskGroup cancels and awaits all sibling pings if one fails.
+            # gather() alone propagates early failures but leaves siblings
+            # running after this bounded startup check returns.
+            async with asyncio.TaskGroup() as group:
+                for _ in range(max(1, concurrency)):
+                    group.create_task(_ping())
         logger.info(
             "postgres_pool_warmup_ready",
             extra={"connections": max(1, concurrency)},
