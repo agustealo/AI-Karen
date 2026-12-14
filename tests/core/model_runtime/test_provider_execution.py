@@ -699,3 +699,56 @@ async def test_structured_text_requires_terminal_stop(monkeypatch, finish_fields
     plain = await provider_execution.execute_provider_endpoint(endpoint, **kwargs)
     assert plain.finish_reason == finish_fields.get("finish_reason")
     assert plain.text == '{"label":"supported"}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,denial", [
+    ("text", "provider_endpoint_disabled"),
+    ("schema", "provider_endpoint_disabled"),
+    ("tools", "tool_call_provider_not_eligible"),
+    ("stream", "provider_stream_not_supported"),
+])
+@pytest.mark.parametrize("personal", [False, True])
+async def test_disabled_endpoint_rejected_before_credentials_or_wire(monkeypatch, mode, denial, personal):
+    from dataclasses import replace
+    from ai_karen_engine.core.model_runtime import provider_execution as transport
+
+    endpoint = replace(_endpoint("ollama-local"), enabled=False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Disabled endpoint reached destination, credentials, or HTTP client")
+
+    monkeypatch.setattr(transport, "_resolve_base_url", forbidden)
+    monkeypatch.setattr(transport, "_provider_headers", forbidden)
+    monkeypatch.setattr(transport, "_resolve_personal_transport_key", forbidden)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    kwargs = dict(messages=[], model="test-model", max_tokens=8, temperature=0.0,
+                  personal_model_grant=object() if personal else None)
+    with pytest.raises(transport.ProviderExecutionError, match=f"^{denial}$") as caught:
+        if mode == "stream":
+            async for _ in transport.stream_provider_endpoint(endpoint, timeout_ms=1000, **kwargs):
+                pytest.fail("Disabled endpoint yielded an event")
+        elif mode == "tools":
+            await transport.execute_structured_provider_endpoint(endpoint, tools=[], **kwargs)
+        else:
+            if mode == "schema":
+                kwargs["response_schema"] = {"type": "object"}
+            await transport.execute_provider_endpoint(endpoint, **kwargs)
+    assert not caught.value.shared_health_failure_observed
+
+
+@pytest.mark.asyncio
+async def test_direct_json_transport_rejects_disabled_endpoint_before_headers(monkeypatch):
+    from dataclasses import replace
+    from ai_karen_engine.core.model_runtime import provider_execution as transport
+
+    endpoint = replace(_endpoint("ollama-local"), enabled=False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Disabled JSON transport reached credential resolution or HTTP")
+
+    monkeypatch.setattr(transport, "_provider_headers", forbidden)
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    with pytest.raises(transport.ProviderExecutionError, match="^provider_endpoint_disabled$") as caught:
+        await transport._post_chat_completions(endpoint, "http://localhost:11434/v1", {})
+    assert not caught.value.shared_health_failure_observed

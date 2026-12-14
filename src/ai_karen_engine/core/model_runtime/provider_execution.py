@@ -87,6 +87,17 @@ class ProviderExecutionError(RuntimeError):
     shared_health_failure_observed: bool = False
 
 
+def _require_enabled_endpoint(
+    endpoint: ProviderEndpoint, *, denial: str = "provider_endpoint_disabled",
+) -> None:
+    """Reject a disabled endpoint snapshot before credentials or wire handoff.
+
+    This is a transport precondition, not an authorization or freshness grant.
+    """
+    if not endpoint.enabled:
+        raise ProviderExecutionError(denial)
+
+
 class _HttpExecutionObservation:
     """Own one terminal observation, not a reservation or inferred dispatch.
 
@@ -721,6 +732,7 @@ async def _post_chat_completions(
     timeout_ms: int | None = None,
 ) -> dict[str, Any]:
     """Bounded asynchronous JSON transport for text and structured-tool models."""
+    _require_enabled_endpoint(endpoint)
     import httpx
 
     _require_safe_provider_destination(base_url)
@@ -842,7 +854,8 @@ async def _request_structured_chat(
     """Emit only explicitly registered tools, never model-side fake calls."""
     if endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE:
         raise ProviderExecutionError("tool_call_protocol_unsupported")
-    if not endpoint.enabled or "tools" not in set(endpoint.capabilities):
+    _require_enabled_endpoint(endpoint, denial="tool_call_provider_not_eligible")
+    if "tools" not in set(endpoint.capabilities):
         raise ProviderExecutionError("tool_call_provider_not_eligible")
     if not model or model == "auto":
         raise ProviderExecutionError("tool_call_model_identity_required")
@@ -945,6 +958,7 @@ async def execute_structured_provider_endpoint(
     timeout_ms: int | None = None,
 ) -> StructuredChatResult:
     """Canonical provider transport used by governed LangChain adapters."""
+    _require_enabled_endpoint(endpoint, denial="tool_call_provider_not_eligible")
     personal_key = (
         await _resolve_personal_transport_key(endpoint, model, personal_model_grant)
         if personal_model_grant is not None else None
@@ -1152,6 +1166,7 @@ async def execute_provider_endpoint(
         raise ProviderExecutionError(
             f"unsupported_core_provider_protocol:{endpoint.provider_id}:{endpoint.protocol.value}"
         )
+    _require_enabled_endpoint(endpoint)
 
     if response_schema is not None:
         if "structured_output" not in endpoint.capabilities:
@@ -1358,7 +1373,8 @@ async def stream_provider_endpoint(
     """
     if endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE:
         raise ProviderExecutionError("unsupported_core_provider_protocol")
-    if not endpoint.enabled or not endpoint.supports_streaming:
+    _require_enabled_endpoint(endpoint, denial="provider_stream_not_supported")
+    if not endpoint.supports_streaming:
         raise ProviderExecutionError("provider_stream_not_supported")
     if max_tokens <= 0 or timeout_ms <= 0:
         raise ProviderExecutionError("provider_stream_invalid_budget")
