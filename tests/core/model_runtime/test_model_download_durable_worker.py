@@ -12,6 +12,7 @@ import pytest
 from ai_karen_engine.config.model_download import ModelDownloadWorkerSettings
 from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import (
     DownloadResult,
+    E_DISK,
     ModelInfo,
     ModelOrchestratorError,
     ModelOrchestratorService,
@@ -96,11 +97,19 @@ class FakeModelDownloadRepository:
         self.global_concurrency_limit = value
         return value
 
-    async def create_job(self, payload: Mapping[str, Any], *, max_attempts: int) -> dict[str, Any]:
+    async def create_job(self, payload: Mapping[str, Any], *, max_attempts: int, validate_target=None) -> dict[str, Any]:
+        if validate_target is not None:
+            validate_target()
         job = self._stamp(payload)
         job["max_attempts"] = max_attempts
         self.jobs[str(job["job_id"])] = job
         return dict(job)
+
+    @asynccontextmanager
+    async def library_configuration_guard(self):
+        yield not any(row.get("status") in {
+            "queued", "running", "promoting", "paused", "pause_requested",
+        } for row in self.jobs.values())
 
     async def list_jobs(self, *, status: Optional[str] = None, limit: int = 100) -> list[dict[str, Any]]:
         rows = list(self.jobs.values())
@@ -1302,3 +1311,149 @@ async def test_direct_transport_cannot_skip_review_or_source_license(
             request, {"user_id": "admin-test", "tenant_id": "tenant-test"},
         )
     assert repository.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_model_library_root_write_failure_is_typed_and_preserves_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = _service(tmp_path, FakeModelDownloadRepository())
+    original_root = service.models_root
+    original_registry = service._orchestrator.registry_path
+    target = tmp_path / "unwritable-model-library"
+    target.mkdir()
+    original_open = Path.open
+
+    def fail_probe(path: Path, *args: Any, **kwargs: Any):
+        if path.parent == target and path.name.startswith(".karen-write-test-"):
+            raise PermissionError("fixture denies write")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_probe)
+    with pytest.raises(ModelOrchestratorError) as error:
+        await service.update_models_root(str(target))
+    assert error.value.code == E_DISK
+    assert service.models_root == original_root
+    assert service._orchestrator.models_root == original_root
+    assert service._orchestrator.registry_path == original_registry
+    assert not list(target.glob(".karen-write-test-*"))
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["allowed", "busy", "changed", "foreign_namespace"])
+async def test_control_removal_validates_alias_and_rechecks_under_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
+) -> None:
+    repository = FakeModelDownloadRepository()
+    service = _service(tmp_path, repository)
+    model_id = "test-owner/test-model"
+    channel = service._channels["core_runtime_transformers"]
+    path = service._build_install_path(
+        channel, "foreign/other" if scenario == "foreign_namespace" else model_id,
+        "refs/pr/8",
+    )
+    path.mkdir(parents=True)
+    artifact = path / "weights.bin"
+    artifact.write_bytes(b"weights")
+    entry = {
+        "model_id": model_id, "revision": "resolved-sha",
+        "storage_key": channel.storage_key, "install_path": str(path),
+    }
+    await service._orchestrator.replace_registry_entry(model_id, entry)
+    calls = []
+
+    @asynccontextmanager
+    async def guard(*, model_id: str, install_path: str):
+        calls.append((model_id, install_path))
+        if scenario == "changed":
+            await service._orchestrator.replace_registry_entry(
+                model_id, {**entry, "revision": "different-sha"},
+            )
+        yield scenario != "busy"
+
+    monkeypatch.setattr(repository, "removal_guard", guard, raising=False)
+    if scenario == "allowed":
+        result = await service.remove_model(model_id=model_id)
+        assert result.deleted_artifacts == [str(path)]
+        assert not artifact.exists()
+        assert await service._orchestrator.snapshot_registry_entry(model_id) is None
+    else:
+        with pytest.raises(ModelOrchestratorError) as captured:
+            await service.remove_model(model_id=model_id)
+        assert captured.value.code == ("E_INVALID" if scenario == "foreign_namespace" else "E_COMPAT")
+        assert artifact.read_bytes() == b"weights"
+        assert await service._orchestrator.snapshot_registry_entry(model_id) is not None
+    assert calls == ([] if scenario == "foreign_namespace" else [(model_id, str(path))])
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["detach", "destructive", "busy", "changed_type"])
+async def test_removal_after_library_root_change_preserves_metadata_only_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
+) -> None:
+    from ai_karen_engine.core.model_runtime import model_download_control_service as module
+
+    repository = FakeModelDownloadRepository()
+    service = _service(tmp_path, repository)
+    model_id = "test-owner/test-model"
+    channel = service._channels["core_runtime_transformers"]
+    path = service._build_install_path(channel, model_id, "main")
+    path.mkdir(parents=True)
+    artifact = path / "weights.bin"
+    artifact.write_bytes(b"weights")
+    entry = {
+        "model_id": model_id, "revision": "main",
+        "storage_key": channel.storage_key, "install_path": str(path),
+        "total_size": 1,
+    }
+    await service._orchestrator.replace_registry_entry(model_id, entry)
+    # Root-change configuration is isolated to the temporary test fixture.
+    monkeypatch.setattr(module, "update_config", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(service._discovery_service, "set_primary_root", lambda _root: None, raising=False)
+    monkeypatch.setattr(service, "get_storage_settings", AsyncMock(return_value={}))
+    await service.update_models_root(str(tmp_path / "new-models"))
+    assert service.models_root != path
+    calls = []
+
+    @asynccontextmanager
+    async def guard(*, model_id: str, install_path: str):
+        calls.append((model_id, install_path))
+        if scenario == "changed_type":
+            await service._orchestrator.replace_registry_entry(
+                model_id, {**entry, "total_size": True},
+            )
+        yield scenario != "busy"
+
+    monkeypatch.setattr(repository, "removal_guard", guard, raising=False)
+    if scenario == "detach":
+        result = await service.remove_model(model_id=model_id, delete_files=False)
+        assert result.deleted_artifacts == []
+        assert await service._orchestrator.snapshot_registry_entry(model_id) is None
+    else:
+        with pytest.raises(ModelOrchestratorError) as captured:
+            await service.remove_model(model_id=model_id, delete_files=scenario == "destructive")
+        assert captured.value.code == ("E_INVALID" if scenario == "destructive" else "E_COMPAT")
+        assert await service._orchestrator.snapshot_registry_entry(model_id) is not None
+    assert artifact.read_bytes() == b"weights"
+    assert calls == ([] if scenario == "destructive" else [(model_id, str(path))])
+
+@pytest.mark.asyncio
+async def test_model_library_settings_persistence_failure_does_not_project_new_root(tmp_path, monkeypatch):
+    from ai_karen_engine.core.model_runtime import model_download_control_service as module
+
+    service = _service(tmp_path, FakeModelDownloadRepository())
+    original = service.models_root
+    observed = []
+
+    def fail(_update):
+        assert service.models_root == original
+        assert service._orchestrator.models_root == original
+        raise OSError("settings write failed")
+
+    monkeypatch.setattr(module, "update_config", fail)
+    monkeypatch.setattr(service._discovery_service, "set_primary_root", observed.append)
+    with pytest.raises(ModelOrchestratorError) as captured:
+        await service.update_models_root(str(tmp_path / "other"))
+    assert captured.value.code == E_DISK
+    assert service.models_root == original
+    assert service._orchestrator.models_root == original
+    assert observed == []
+    assert not list((tmp_path / "other").glob(".karen-write-test-*"))

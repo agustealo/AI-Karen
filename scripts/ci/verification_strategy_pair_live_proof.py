@@ -62,6 +62,9 @@ from ai_karen_engine.core.runtime.policy import (
 )
 
 
+LIVE_PROOF_DURATION_MS = 30_000
+
+
 class LiveStrategyProofError(RuntimeError):
     """A required observed, authorized execution receipt is absent."""
 
@@ -133,7 +136,8 @@ def require_authorized_execution(
         )
         and plan.budget.max_model_calls == 2
         and plan.budget.max_reasoning_steps >= 2
-        and plan.budget.max_duration_ms > 0
+        and type(plan.budget.max_duration_ms) is int
+        and plan.budget.max_duration_ms == LIVE_PROOF_DURATION_MS
         and plan.budget.max_output_tokens > 0
         and not plan.allowed_tools
         and not plan.allowed_plugins
@@ -395,6 +399,7 @@ async def _prepare_execution(
             permissions=list(principal.permissions),
             requested_reasoning_modes=modes,
             max_model_calls=2,
+            requested_duration_ms=LIVE_PROOF_DURATION_MS,
             risk_signals={"score": 0.0, "categories": []},
             execution_topology={
                 "reasoning_modes": modes,
@@ -547,6 +552,7 @@ async def run_pair(
             provider_contract_status = "unobserved"
             provider_reported_label = None
             revision_corroborated = False
+            native_residency = {"status": "unavailable"}
             if len(evidence) == 1:
                 receipt = evidence[0]
                 projection = receipt.to_transport_projection()
@@ -572,6 +578,7 @@ async def run_pair(
                     provider_contract_status = projection["provider_contract_status"]
                     provider_reported_label = projection["provider_reported_label"]
                     revision_corroborated = True
+                    native_residency = running.running_model_diagnostics(registry, model_id=model)
             print(json.dumps({"semantic_calibration": {
                 "suite_version": SEMANTIC_CALIBRATION_VERSION,
                 "inventory_sha256": semantic_calibration_inventory_sha256(),
@@ -581,6 +588,7 @@ async def run_pair(
                 "provider_reported_label": provider_reported_label,
                 "model_calls": meter.model_calls,
                 "assessor_elapsed_ms": round(assessor_elapsed_ms, 2),
+                "native_residency": native_residency,
                 "matches": actual == expected and meter.model_calls == 1,
                 "provider_matches": raw == expected and meter.model_calls == 1,
                 "revision_scope": (

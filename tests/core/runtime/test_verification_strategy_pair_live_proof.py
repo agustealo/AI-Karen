@@ -31,6 +31,7 @@ from ai_karen_engine.core.runtime.policy import (
     RuntimePolicyEnforcer,
 )
 from scripts.ci.verification_strategy_pair_live_proof import (
+    LIVE_PROOF_DURATION_MS,
     LiveStrategyProofError,
     require_authorized_execution,
     require_gateway_receipt,
@@ -60,6 +61,7 @@ async def _policy(*, verification: bool = False):
             correlation_id=ctx.correlation_id,
             requested_reasoning_modes=modes,
             max_model_calls=2,
+            requested_duration_ms=LIVE_PROOF_DURATION_MS,
             risk_signals={"score": 0.0, "categories": []},
             execution_topology={"reasoning_modes": modes, "max_steps": 6},
         )
@@ -86,6 +88,7 @@ async def test_actual_runtime_policy_grants_both_independently(
     assert plan.topology == topology
     assert plan.reasoning_modes == modes
     assert plan.budget.max_model_calls == 2
+    assert plan.budget.max_duration_ms == 30_000
     assert plan.matches_execution_scope(
         user_id=_context().user_id,
         tenant_id=_context().tenant_id,
@@ -120,6 +123,10 @@ async def test_denial_or_mode_drift_never_reaches_executor(change) -> None:
     ("authorized_session_id", "other-session"),
     ("correlation_id", "other-correlation"),
     ("max_model_calls", 1),
+    ("max_duration_ms", 0),
+    ("max_duration_ms", 29_999),
+    ("max_duration_ms", 30_001),
+    ("max_duration_ms", 120_000),
 ])
 async def test_changed_scope_or_budget_denies_early(field, value) -> None:
     policy = await _policy(verification=True)

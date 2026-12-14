@@ -17,47 +17,58 @@ from ai_karen_engine.core.intelligence.correction_intent import (
 from .signal_models import MemorySignal
 
 
+_NON_DURABLE_FRAMING = re.compile(
+    r"^(?:(?:please\s+)?(?:don'?t|do\s+not|never)\s+(?:remember|save|store|keep|record)\b|"
+    r"(?:suppose|hypothetically|imagine(?:\s+if)?|what\s+if|pretend(?:\s+that)?|let'?s\s+say)\b|"
+    r"if\s+(?:i\s+(?:lived|worked|were|was|moved|had)|my\s+[a-z]+\s+(?:were|was))\b|"
+    r"(?:she|he|they|someone|my\s+(?:friend|coworker|colleague|manager|boss|partner|wife|husband|brother|sister))\s+"
+    r"(?:said|says|told|claims|thinks|mentioned)\b)",
+    re.IGNORECASE,
+)
+_COORD_STOP = r"(?=\s+(?:and|but)\s+(?:i(?:'m|'ve|'d|'ll|\s)|my\b)|[.!?]|$)"
+_COORD_COMMA_STOP = r"(?=\s+(?:and|but)\s+(?:i(?:'m|'ve|'d|'ll|\s)|my\b)|[.!?,;]|$)"
+
 _RELATIONSHIP = re.compile(
     r"(?i)\bmy\s+"
     r"(wife|husband|partner|spouse|mother|mom|father|dad|son|daughter|"
     r"brother|sister|manager|boss|coworker|colleague|friend|client)\s+"
-    r"is\s+([A-Za-z][A-Za-z' -]{0,80}?)(?=[.!?,;]|$)"
+    rf"is\s+([A-Za-z][A-Za-z' -]{{0,80}}?){_COORD_COMMA_STOP}"
 )
 _WORK_AS = re.compile(
-    r"(?i)\bi\s+(?:work|am working)\s+as\s+(?:an?\s+)?(.+?)(?=[.!?]|$)"
+    rf"(?i)\bi\s+(?:work|am working)\s+as\s+(?:an?\s+)?(.+?){_COORD_STOP}"
 )
 _SELF_ROLE = re.compile(
     r"(?i)\bi(?:'m| am)\s+(?:an?\s+)"
     r"((?:licensed\s+|certified\s+|senior\s+|lead\s+|professional\s+)?"
-    r"[A-Za-z][A-Za-z' -]{1,80}?)(?=[.!?,;]|$)"
+    rf"[A-Za-z][A-Za-z' -]{{1,80}}?){_COORD_COMMA_STOP}"
 )
 _EMPLOYER = re.compile(
-    r"(?i)\bi\s+work\s+(?:at|for)\s+(.+?)(?=[.!?]|$)"
+    rf"(?i)\bi\s+work\s+(?:at|for)\s+(.+?){_COORD_STOP}"
 )
 _BUSINESS = re.compile(
-    r"(?i)\bi\s+(?:own|run|operate)\s+(?:a\s+|an\s+|the\s+)?(.+?)(?=[.!?]|$)"
+    rf"(?i)\bi\s+(?:own|run|operate)\s+(?:a\s+|an\s+|the\s+)?(.+?){_COORD_STOP}"
 )
 _SKILLED_IN = re.compile(
-    r"(?i)\bi(?:'m| am)\s+(?:skilled|experienced|proficient)\s+in\s+(.+?)(?=[.!?]|$)"
+    rf"(?i)\bi(?:'m| am)\s+(?:skilled|experienced|proficient)\s+in\s+(.+?){_COORD_STOP}"
 )
 _KNOW_HOW = re.compile(
-    r"(?i)\bi\s+know\s+how\s+to\s+(.+?)(?=[.!?]|$)"
+    rf"(?i)\bi\s+know\s+how\s+to\s+(.+?){_COORD_STOP}"
 )
 _ROUTINE = re.compile(
-    r"(?i)\bi\s+(usually|normally|typically)\s+(.+?)(?=[.!?]|$)"
+    rf"(?i)\bi\s+(usually|normally|typically)\s+(.+?){_COORD_STOP}"
 )
 _INTERESTED_IN = re.compile(
-    r"(?i)\bi(?:'m| am)\s+interested\s+in\s+(.+?)(?=[.!?]|$)"
+    rf"(?i)\bi(?:'m| am)\s+interested\s+in\s+(.+?){_COORD_STOP}"
 )
 _FOLLOW = re.compile(
-    r"(?i)\bi\s+(?:follow|track|watch)\s+(.+?)(?=[.!?]|$)"
+    rf"(?i)\bi\s+(?:follow|track|watch)\s+(.+?){_COORD_STOP}"
 )
 _PROJECT = re.compile(
-    r"(?i)\bi(?:'m| am)\s+(?:working on|building|developing)\s+(.+?)(?=[.!?]|$)"
+    rf"(?i)\bi(?:'m| am)\s+(?:working on|building|developing)\s+(.+?){_COORD_STOP}"
 )
 _TRAVEL = re.compile(
     r"(?i)\bi(?:'m| am)\s+(?:planning\s+(?:a\s+)?trip|traveling|travelling|going)\s+"
-    r"(?:to\s+)?(.+?)(?=[.!?]|$)"
+    rf"(?:to\s+)?(.+?){_COORD_STOP}"
 )
 
 
@@ -81,22 +92,28 @@ _SELF_DESCRIPTION = re.compile(
 _LOCATION_PATTERNS = (
     ("current_location", "current", re.compile(
         r"(?i)\b(?:i(?:'m| am)\s+(?:currently|right now)\s+in|"
-        r"currently\s+i(?:'m| am)\s+in)\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|born\b)|[,.!?;]|$)"
+        r"currently\s+i(?:'m| am)\s+in)\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|my\b|born\b)|[,.!?;]|$)"
+    )),
+    ("residence_location", "residence_update", re.compile(
+        r"(?i)\bi\s+(?:recently\s+|just\s+)?(?:moved|relocated)\s+to\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|my\b|born\b)|[,.!?;]|$)"
+    )),
+    ("residence_location", "residence_update", re.compile(
+        r"(?i)\bi\s+now\s+(?:live|reside)\s+in\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|my\b|born\b)|[,.!?;]|$)"
     )),
     ("residence_location", "residence", re.compile(
-        r"(?i)\bi\s+(?:live|reside)\s+in\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|born\b)|[,.!?;]|$)"
+        r"(?i)\bi\s+(?:live|reside)\s+in\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|my\b|born\b)|[,.!?;]|$)"
     )),
     ("residence_location", "residence", re.compile(
-        r"(?i)\bi(?:'m| am)\s+based\s+in\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|born\b)|[,.!?;]|$)"
+        r"(?i)\bi(?:'m| am)\s+based\s+in\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|my\b|born\b)|[,.!?;]|$)"
     )),
     ("work_location", "workplace", re.compile(
-        r"(?i)\bi\s+(?:work|am\s+working)\s+in\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|born\b)|[,.!?;]|$)"
+        r"(?i)\bi\s+(?:work|am\s+working)\s+in\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|my\b|born\b)|[,.!?;]|$)"
     )),
     ("birthplace", "birthplace", re.compile(
         r"(?i)\bmy\s+(?:place\s+of\s+birth|birthplace)\s+is\s+(.+?)(?=[,.!?;]|$)"
     )),
     ("birthplace", "birthplace", re.compile(
-        r"(?i)\b(?:i\s+(?:was\s+)?born\s+in|born\s+in)\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|born\b)|[,.!?;]|$)"
+        r"(?i)\b(?:i\s+(?:was\s+)?born\s+in|born\s+in)\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|my\b|born\b)|[,.!?;]|$)"
     )),
     # Explicit first-person clauses frequently omit the repeated subject:
     # "I am Jamaican, from Jamaica, grew up in NYC, living in Detroit".
@@ -110,7 +127,7 @@ _LOCATION_PATTERNS = (
         r"(?i)(?:\bi(?:'m| am)\s+living\s+in|,\s*living\s+in)\s+(.+?)(?=[,.!?;]|$)"
     )),
     ("origin_location", "origin", re.compile(
-        r"(?i)\bi(?:'m| am)\s+(?:originally\s+)?from\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|born\b)|[,.!?;]|$)"
+        r"(?i)\bi(?:'m| am)\s+(?:originally\s+)?from\s+(.+?)(?=\s+(?:and|but)\s+(?:i\b|my\b|born\b)|[,.!?;]|$)"
     )),
 )
 
@@ -141,6 +158,8 @@ def classify_general_user_facts(text: str) -> list[MemorySignal]:
 
     normalized = " ".join(str(text or "").strip().split())
     if not normalized:
+        return []
+    if _NON_DURABLE_FRAMING.match(normalized.replace("’", "'")):
         return []
 
     signals: list[MemorySignal] = []
@@ -219,6 +238,12 @@ def classify_general_user_facts(text: str) -> list[MemorySignal]:
             value = _clean_location_value(match.group(1))
             if not value:
                 continue
+            extra_loc: dict[str, object] = {
+                "location_type": "residence" if location_type == "residence_update" else location_type,
+                "stability": "short_term" if location_type == "current" else "long_term",
+            }
+            if location_type == "residence_update":
+                extra_loc["explicit_correction"] = True
             signals.append(
                 _profile_fact(
                     text=match.group(0),
@@ -227,10 +252,7 @@ def classify_general_user_facts(text: str) -> list[MemorySignal]:
                     value=value,
                     semantic_class="identity" if location_type in {"birthplace", "origin"} else "location",
                     confidence=0.98,
-                    extra={
-                        "location_type": location_type,
-                        "stability": "short_term" if location_type == "current" else "long_term",
-                    },
+                    extra=extra_loc,
                 )
             )
 
@@ -287,7 +309,7 @@ def classify_general_user_facts(text: str) -> list[MemorySignal]:
         if organization:
             signals.append(
                 _profile_fact(
-                    text=normalized,
+                    text=employer.group(0),
                     category="work",
                     attribute="employer",
                     value=organization,

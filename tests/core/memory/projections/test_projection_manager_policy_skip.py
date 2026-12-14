@@ -77,3 +77,14 @@ async def test_policy_disabled_workers_do_not_trigger_fallback_execution():
     assert await manager.project_event(_event()) == {}
     assert worker.calls == 0
     assert runner.calls == []
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [{"status": "degraded"}, "failed", 1, None])
+async def test_projection_requires_explicit_boolean_acknowledgment(outcome):
+    worker = _Worker(outcome)
+    manager = ProjectionManager({"stm": worker})
+    manager.safe_runner = _StageRunner(graph_enabled=False)
+    assert await manager.project_event(_event()) == {"stm": False}
+    assert worker.calls == 1

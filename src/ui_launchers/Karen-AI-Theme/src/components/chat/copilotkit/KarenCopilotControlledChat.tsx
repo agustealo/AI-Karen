@@ -114,6 +114,13 @@ function validSubmissionStatus(value: unknown, id: string): value is RunStatus &
   return receipt.submissionId === id && typeof receipt.runId === "string" && RUN_ID.test(receipt.runId);
 }
 
+function validSubmissionAbsence(value: unknown, id: string): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const receipt = value as Record<string, unknown>;
+  return Object.keys(receipt).length === 2 &&
+    receipt.status === "not_admitted" && receipt.submissionId === id;
+}
+
 function sameRetainedContent(a: RetainedRetryDraft, b: RetainedRetryDraft): boolean {
   return a.text === b.text && a.attachmentReferences.length === b.attachmentReferences.length &&
     a.attachmentReferences.every((ref, index) => {
@@ -203,6 +210,14 @@ export function KarenCopilotControlledChat({
     setError(getCopilotRunFailureMessage(failure));
     return true;
   }, [conversationId]);
+  const holdExistingSubmission = useCallback((submissionId: string) => {
+    const hold = { conversationId, runId: null, submissionId };
+    finalityHoldRef.current = hold;
+    setFinalityHold(hold);
+    setRetryOffer(null);
+    retryAttempt.current = null;
+    setFinalityFeedback("An existing submission was verified. Check its run status and saved history before sending.");
+  }, [conversationId]);
   // A run may finalize while its exact-stop HTTP request is in flight.
   // Increment only when identity changes, not when the SDK stream closes.
   const runGeneration = useRef(0);
@@ -241,9 +256,11 @@ export function KarenCopilotControlledChat({
     // CopilotKit may echo the existing controlled value after send or stream
     // teardown. Only a real edit may dismiss a visible persistence/run error.
     if (value === readDraftText()) return;
-    // An optimistic empty clear dispatched by CopilotKit's input handler during
-    // message send must not clobber the authoritative draft or mark it dirty.
-    if ((submitPending.current || sdkSubmitClearFence.current) && value === "") return;
+    // An optimistic empty clear (or Enter-key newline echo) dispatched by
+    // CopilotKit's input handler during message send must not clobber the
+    // authoritative draft or mark it dirty while its CAS flush is in flight.
+    if ((submitPending.current || sdkSubmitClearFence.current) &&
+        (value === "" || value.trim() === readDraftText().trim())) return;
     if (!finalityHoldRef.current) setError(null);
     setDraftText(value);
   }, [readDraftText, setDraftText]);
@@ -447,6 +464,7 @@ export function KarenCopilotControlledChat({
       setError("Unable to send this message in the verified conversation.");
       return;
     }
+    const submissionScope = retryScope.current;
     submitPending.current = true;
     setSubmissionPhase("preparing");
     reportBusy(true);
@@ -474,6 +492,44 @@ export function KarenCopilotControlledChat({
                 : "The draft could not be safely saved and cleared. No message was sent.");
           }
           return;
+        }
+        if (revisionBoundSubmission) {
+          // A retained failed draft can survive a reload after the ephemeral
+          // failure hold is gone. Check its exact durable identity before
+          // adding an SDK message. A 404 cannot attest absence.
+          const preparedText = readDraftText();
+          const current = () => mounted.current && submissionScope !== null &&
+            retryScope.current === submissionScope && agent.threadId === conversationId &&
+            !agent.isRunning && !finalityHoldRef.current && !checkingFinalityRef.current &&
+            readDraftText() === preparedText &&
+            (!wantsAttachments || attachmentAdmissionScope.current === attachmentScope);
+          if (!current()) return;
+          let observation: unknown;
+          try {
+            observation = await apiClient.get(
+              "/api/copilotkit/agent/default/submissions/" + conversationId + "/" + submissionId +
+                "/status?view=admission",
+            );
+          } catch {
+            if (current()) setError("Karen could not verify whether this draft already has a run. No message was sent.");
+            return;
+          }
+          if (!current()) {
+            if (mounted.current && agent.threadId === conversationId) {
+              setError("The draft or conversation changed while checking its run. No message was sent.");
+            }
+            return;
+          }
+          if (validSubmissionStatus(observation, submissionId)) {
+            holdExistingSubmission(submissionId);
+            setError("This saved draft already has a recorded execution. Check its run status and saved history before sending.");
+            return;
+          }
+          if (!validSubmissionAbsence(observation, submissionId)) {
+            setError("Karen could not verify whether this draft already has a run. No message was sent.");
+            return;
+          }
+          // The final atomic admission/CAS check remains authoritative.
         }
         try {
           agent.addMessage({
@@ -549,7 +605,7 @@ export function KarenCopilotControlledChat({
   }, [
     agent, conversationId, copilotkit, isReady, prepareSubmission,
     draftStatus, readDraftText, setDraftText, failedSubmission, attachments,
-    reportBusy, holdUnverifiedRun, recoveryRun, revisionBoundSubmission, attachmentDraftSubmission,
+    reportBusy, holdUnverifiedRun, holdExistingSubmission, recoveryRun, revisionBoundSubmission, attachmentDraftSubmission,
     prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft,
   ]);
 
@@ -584,12 +640,7 @@ export function KarenCopilotControlledChat({
           setFinalityFeedback("The saved draft changed during recovery. Check it again.");
           return;
         }
-        const hold = { conversationId, runId: null, submissionId: id };
-        finalityHoldRef.current = hold;
-        setFinalityHold(hold);
-        setRetryOffer(null);
-        retryAttempt.current = null;
-        setFinalityFeedback("An existing submission was verified. Check its run status and saved history before sending.");
+        holdExistingSubmission(id);
       } catch {
         if (current()) setFinalityFeedback("No existing submission could be verified. This does not confirm that no run exists.");
       } finally {
@@ -597,7 +648,7 @@ export function KarenCopilotControlledChat({
         if (mounted.current) setCheckingFinality(false);
       }
     })();
-  }, [agent, conversationId, readRetainedRetryDraft, attachmentDraftSubmission]);
+  }, [agent, conversationId, readRetainedRetryDraft, attachmentDraftSubmission, holdExistingSubmission]);
 
   const checkUnverifiedFinality = useCallback(() => {
     const hold = finalityHoldRef.current;

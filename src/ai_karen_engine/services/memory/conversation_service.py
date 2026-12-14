@@ -472,7 +472,16 @@ class ConversationContextBuilder:
         tenant_id: Union[str, uuid.UUID],
         query: Any,
     ) -> List[Any]:
-        """Use the canonical unified memory query path."""
+        """Use the canonical MemoryRuntimeManager recall path."""
+        recall_fn = getattr(self.memory_service, "recall_context", None)
+        if callable(recall_fn):
+            result = await recall_fn(
+                user_id=query.user_id,
+                tenant_id=str(tenant_id),
+                query=query.text,
+                top_k=query.top_k,
+            )
+            return list(result.get("results") or [])
 
         result = await self.memory_service.query(
             tenant_id,
@@ -501,7 +510,7 @@ class ConversationContextBuilder:
         tags: Optional[List[str]] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
-        """Use the canonical unified memory commit path."""
+        """Use the canonical MemoryRuntimeManager commit path."""
 
         if not user_id:
             logger.error("user_id is required for memory commit, got None")
@@ -514,6 +523,23 @@ class ConversationContextBuilder:
         }
         if metadata:
             combined_metadata.update(metadata)
+
+        commit_fn = getattr(self.memory_service, "commit_explicit_memory", None)
+        if callable(commit_fn):
+            result = await commit_fn(
+                tenant_id=str(tenant_id),
+                user_id=user_id,
+                text=content,
+                tags=list(tags or []),
+                importance=5,
+                decay="short",
+                source_type="conversation_service",
+                metadata=combined_metadata,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                policy_context={"memory_write_authorized": True},
+            )
+            return result.get("id") if result.get("success") else None
 
         result = await self.memory_service.commit(
             tenant_id,

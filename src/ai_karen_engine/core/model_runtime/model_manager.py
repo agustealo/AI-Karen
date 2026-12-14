@@ -11,6 +11,7 @@ import asyncio
 import inspect
 import math
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, Iterator, List, Mapping, Optional
@@ -92,6 +93,7 @@ class ModelManager:
         self.circuit_breakers: Dict[str, CircuitBreaker] = {}
         self._runtime_cache: Dict[str, Any] = {}
         self._runtime_cache_endpoints: Dict[str, ProviderEndpoint] = {}
+        self._runtime_cache_lock = threading.Lock()
 
     def select_provider(
         self,
@@ -213,18 +215,39 @@ class ModelManager:
             )
         ):
             raise ProviderNotAvailable("runtime_selection_registry_drift")
-        # Provider IDs alone cannot keep a stale endpoint/model runtime alive.
-        # Credential-env clients are cheap to reconstruct on key rotation.
-        if endpoint.api_key_env:
-            self._runtime_cache.pop(selection.provider_id, None)
-            self._runtime_cache_endpoints.pop(selection.provider_id, None)
-            return self._build_runtime(endpoint)
-        runtime = self._runtime_cache.get(selection.provider_id)
-        if runtime is None or self._runtime_cache_endpoints.get(selection.provider_id) != endpoint:
-            runtime = self._build_runtime(endpoint)
-            self._runtime_cache[selection.provider_id] = runtime
-            self._runtime_cache_endpoints[selection.provider_id] = endpoint
-        return runtime
+        # Do not block the event loop behind native retirement or another
+        # resolver. A busy cache remains authoritative until a later retry.
+        if not self._runtime_cache_lock.acquire(blocking=False):
+            raise ProviderNotAvailable("model_runtime_cache_busy")
+        try:
+            # Revalidate after winning cache ownership; registry configuration
+            # can change between the initial lookup and this lock.
+            if self._resolve_endpoint(selection.provider_id) != endpoint:
+                raise ProviderNotAvailable("runtime_selection_registry_drift")
+            runtime = self._runtime_cache.get(selection.provider_id)
+            if (
+                runtime is not None
+                and not endpoint.api_key_env
+                and self._runtime_cache_endpoints.get(selection.provider_id) == endpoint
+            ):
+                return runtime
+            if runtime is not None:
+                from ai_karen_engine.core.model_runtime.providers.transformers_runtime import (
+                    TransformersRuntime,
+                )
+                if isinstance(runtime, TransformersRuntime):
+                    # Never evict the old native owner until it has disabled
+                    # future warm/borrow/generation on that instance.
+                    runtime.retire_for_cache_replacement()
+                self._runtime_cache.pop(selection.provider_id, None)
+                self._runtime_cache_endpoints.pop(selection.provider_id, None)
+            replacement = self._build_runtime(endpoint)
+            if not endpoint.api_key_env:
+                self._runtime_cache[selection.provider_id] = replacement
+                self._runtime_cache_endpoints[selection.provider_id] = endpoint
+            return replacement
+        finally:
+            self._runtime_cache_lock.release()
 
     def _normalize_capability(
         self, capability: str | ProviderCapability
@@ -369,7 +392,9 @@ class ModelManager:
                     for message in messages
                 ):
                     raise ProviderNotAvailable("governed_model_messages_invalid")
-                await execution_admission.reserve_transport(endpoint, model=selection.model)
+                await execution_admission.reserve_transport(
+                    endpoint, model=selection.model, max_tokens=max_tokens,
+                )
                 return await self._execute_admitted_http(
                     endpoint, execution_admission, messages=messages,
                     model=selection.model, max_tokens=max_tokens,
@@ -544,7 +569,15 @@ class ModelManager:
         observation = NativeExecutionObservation("generation", endpoint=endpoint)
         try:
             async with admission.admitted_execution_deadline():
-                provider = self.resolve_runtime(selection)
+                def resolve_selected(checkpoint: Callable[[], None]) -> Any:
+                    checkpoint()
+                    resolved = self.resolve_runtime(selection)
+                    checkpoint()
+                    return resolved
+
+                # Configuration replacement can synchronize a loaded native
+                # device. Own this preparation on the admitted worker deadline.
+                provider = await admission.run_admitted_preparation(resolve_selected)
                 if not isinstance(provider, TransformersRuntime):
                     raise ProviderNotAvailable("model_execution_provenance_unsupported")
 

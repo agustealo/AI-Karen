@@ -4,7 +4,10 @@ import time
 from collections.abc import Mapping
 from typing import Optional
 
-from ai_karen_engine.core.expression.errors import EngineUnavailableError
+from ai_karen_engine.core.expression.errors import (
+    EngineUnavailableError,
+    ExecutionDeadlineExceeded,
+)
 from ai_karen_engine.core.model_runtime.provider_contracts import NativeRetirementUnverified
 from ai_karen_engine.core.model_runtime.provider_policy import evaluate_provider_policy
 from ai_karen_engine.core.logging import get_logger
@@ -112,10 +115,13 @@ async def build_runtime_fallback(
     except NativeRetirementUnverified:
         raise
     except Exception as fb_exc:  # pragma: no cover - defensive boundary
-        # Consent withdrawal is a terminal runtime policy denial, not a
-        # recoverable provider failure. Preserve it for ChatRuntime's
-        # canonical memory-denial response and stream error projection.
-        if str(fb_exc) == "memory_source_revoked_or_unverifiable":
+        # Consent withdrawal and execution deadline exhaustion are terminal
+        # runtime outcomes, not recoverable provider failures. Preserve them
+        # for ChatRuntime's canonical error projection.
+        if (
+            str(fb_exc) == "memory_source_revoked_or_unverifiable"
+            or isinstance(fb_exc, ExecutionDeadlineExceeded)
+        ):
             raise
         logger.error(
             "Runtime fallback chain failed",

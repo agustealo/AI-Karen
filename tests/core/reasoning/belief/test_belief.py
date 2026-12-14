@@ -1520,3 +1520,63 @@ class TestFormalizationWireContract:
             ResponsePromptBuilder.build_premise_formalization_messages(binding)
         assert ResponseValidator.parse_premise_formalization("{}", binding) is None
 
+
+class TestBeliefRevisionAndContradictionIntegrity:
+    def test_supersede_preserves_new_claim_temporal_metadata(self):
+        from datetime import timezone
+        engine = BeliefRevisionEngine()
+        old_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        new_time = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        old_claim = make_claim(claim_id="old_t", object="v1", asserted_at=old_time)
+        new_claim = make_claim(claim_id="new_t", object="v2", asserted_at=new_time)
+
+        revision = engine.supersede(old_claim, new_claim, "updated")
+        assert revision.action == RevisionAction.SUPERSEDE
+        assert old_claim.status == ClaimStatus.SUPERSEDED
+        assert old_claim.superseded_by == "new_t"
+        assert old_claim.temporal.valid_until is not None
+        assert new_claim.temporal.asserted_at == new_time
+        assert new_claim.temporal is not old_claim.temporal
+
+    def test_retract_preserves_pre_retraction_confidence_before(self):
+        engine = BeliefRevisionEngine()
+        claim = make_claim(claim_id="ret_1", confidence=0.82)
+        revision = engine.retract(claim, "user corrected")
+        assert claim.status == ClaimStatus.RETRACTED
+        assert claim.confidence == 0.0
+        assert float(revision.confidence_before) == pytest.approx(0.82)
+        assert float(revision.confidence_after) == 0.0
+
+    def test_contradiction_detector_handles_mixed_naive_and_aware_timestamps(self):
+        from datetime import timezone
+        detector = ContradictionDetector()
+        old_aware = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        new_naive = datetime(2026, 3, 1)
+        claim_a = make_claim(claim_id="ca", object="alpha", asserted_at=old_aware)
+        claim_b = make_claim(claim_id="cb", object="beta", asserted_at=new_naive)
+
+        contradiction = detector.compare_claims(claim_a, claim_b)
+        assert contradiction is not None
+        assert contradiction.nature == ContradictionNature.CHANGE_OVER_TIME
+        assert contradiction.detected_at.tzinfo is timezone.utc
+
+        ev = make_evidence(
+            evidence_id="ev_naive",
+            relation=EvidenceRelation.CONTRADICTS,
+            observed_at=new_naive,
+        )
+        detected = detector.detect(claim_a, [ev])
+        assert len(detected) == 1
+        assert detected[0].nature == ContradictionNature.CHANGE_OVER_TIME
+        assert detected[0].detected_at.tzinfo is timezone.utc
+
+        nature, winner = detector.resolve_temporal(claim_a, claim_b)
+        assert nature == ContradictionNature.CHANGE_OVER_TIME
+        assert winner is claim_b
+
+    def test_meta_cognitive_policy_config_get_thresholds(self):
+        from ai_karen_engine.core.reasoning.meta.policy import CognitivePolicyConfig
+        cfg = CognitivePolicyConfig()
+        assert cfg.get_thresholds() is cfg.thresholds
+
+

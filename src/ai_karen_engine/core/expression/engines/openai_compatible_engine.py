@@ -16,6 +16,7 @@ from ...model_runtime.provider_execution import (
     execute_provider_endpoint,
     stream_provider_endpoint,
     ProviderExecutionError,
+    ProviderExecutionResult,
     provider_endpoint_requires_external_permission,
 )
 from ...model_runtime.provider_policy import evaluate_provider_policy
@@ -132,7 +133,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
         try:
             if task.execution_admission is not None:
                 admission = task.execution_admission
-                if not isinstance(admission, GovernedToolModelAdmission) or task.token_sink is not None:
+                if not isinstance(admission, GovernedToolModelAdmission):
                     raise PermissionError("governed_expression_transport_invalid")
                 effective_model = model or endpoint.default_model
                 if effective_model == "auto":
@@ -145,19 +146,29 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                     execution = await execute_provider_endpoint(
                         endpoint, messages=task.messages, model=effective_model,
                         max_tokens=task.max_tokens, temperature=task.temperature,
+                        timeout_ms=task.timeout_ms,
                         local_only=task.local_only,
                         response_schema=task.response_schema, governed_task=task,
                     )
                 else:
-                    await admission.reserve_transport(endpoint, model=effective_model)
+                    await admission.reserve_transport(
+                        endpoint, model=effective_model, max_tokens=task.max_tokens,
+                    )
                     async with admission.admitted_execution_deadline():
                         await task.require_remaining_execution_ms()
                         transport_entered = True
-                        execution = await execute_provider_endpoint(
-                            endpoint, messages=task.messages, model=effective_model,
-                            max_tokens=task.max_tokens, temperature=task.temperature,
-                            **({"local_only": True} if task.local_only else {}),
-                        )
+                        if task.token_sink is not None and endpoint.supports_streaming:
+                            execution, provider_first_delta_ms = await self._stream_text_transport(
+                                task, endpoint, effective_model, attempt_started,
+                                admission=admission,
+                            )
+                        else:
+                            execution = await execute_provider_endpoint(
+                                endpoint, messages=task.messages, model=effective_model,
+                                max_tokens=task.max_tokens, temperature=task.temperature,
+                                timeout_ms=task.timeout_ms,
+                                **({"local_only": True} if task.local_only else {}),
+                            )
                         await task.require_remaining_execution_ms()
                 if (
                     execution.provider_id != endpoint.provider_id
@@ -169,37 +180,9 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                 ):
                     raise ProviderExecutionError("inference_execution_provenance_unavailable")
             elif task.token_sink is not None and endpoint.supports_streaming:
-                # The same registered/authorized provider is used for both
-                # transports. Forward only verified model SSE deltas, and
-                # accept a final result only after its terminal wire receipt.
-                execution = None
-                # Explicitly close the provider SSE generator if cancellation
-                # interrupts token delivery, not only while reading SSE.
-                # A bare `async for` does not guarantee prompt generator close
-                # when its body is cancelled at the downstream token sink.
-                async with aclosing(stream_provider_endpoint(
-                        endpoint,
-                        messages=task.messages,
-                        model=model,
-                        max_tokens=task.max_tokens,
-                        temperature=task.temperature,
-                        timeout_ms=task.timeout_ms,
-                        **({"local_only": True} if task.local_only else {}),
-                )) as provider_events:
-                    async for part in provider_events:
-                        if part.kind == "delta" and part.delta:
-                            await task.require_private_evidence_authorization()
-                            if provider_first_delta_ms is None:
-                                provider_first_delta_ms = (
-                                    time.perf_counter() - attempt_started
-                                ) * 1000.0
-                            task.stream_started = True
-                            await task.token_sink(part.delta)
-                        elif part.kind == "complete":
-                            await task.require_private_evidence_authorization()
-                            execution = part.result
-                if execution is None:
-                    raise ProviderExecutionError("provider_stream_missing_terminal")
+                execution, provider_first_delta_ms = await self._stream_text_transport(
+                    task, endpoint, model, attempt_started,
+                )
             else:
                 execution = await execute_provider_endpoint(
                     endpoint,
@@ -207,6 +190,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                     model=model,
                     max_tokens=task.max_tokens,
                     temperature=task.temperature,
+                    timeout_ms=task.timeout_ms,
                     **({"local_only": True} if task.local_only else {}),
                     **({"response_schema": task.response_schema} if task.response_schema is not None else {}),
                 )
@@ -353,6 +337,46 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
         ):
             task.execution_admission._bind_structured_expression(task, execution, result)
         return result
+
+    @staticmethod
+    async def _stream_text_transport(
+        task: ExpressionTask, endpoint: Any, model: str | None,
+        attempt_started: float, *,
+        admission: GovernedToolModelAdmission | None = None,
+    ) -> tuple[ProviderExecutionResult, float | None]:
+        """Consume one admitted SSE attempt using the canonical transport.
+
+        The caller owns admission and the deadline. Never reserve again here.
+        Close upstream promptly even if cancellation interrupts token delivery.
+        """
+        execution = None
+        first_delta_ms = None
+        async with aclosing(stream_provider_endpoint(
+            endpoint, messages=task.messages, model=model,
+            max_tokens=task.max_tokens, temperature=task.temperature,
+            timeout_ms=task.timeout_ms,
+            **({"local_only": True} if task.local_only else {}),
+        )) as provider_events:
+            async for part in provider_events:
+                if not ((part.kind == "delta" and part.delta) or part.kind == "complete"):
+                    continue
+                await task.require_private_evidence_authorization()
+                if admission is not None:
+                    # Recheck live grant and the already-admitted clock before
+                    # publishing any content or accepting terminal evidence.
+                    admission._require_scope()
+                    if await admission.meter.remaining_admitted_duration_ms() <= 0:
+                        raise ModelAdmissionDeadlineExceeded("governed_model_execution_deadline_exhausted")
+                if part.kind == "delta":
+                    if first_delta_ms is None:
+                        first_delta_ms = (time.perf_counter() - attempt_started) * 1000.0
+                    task.stream_started = True
+                    await task.token_sink(part.delta)
+                else:
+                    execution = part.result
+        if execution is None:
+            raise ProviderExecutionError("provider_stream_missing_terminal")
+        return execution, first_delta_ms
 
     def _resolve_provider(
         self, task: ExpressionTask, is_cloud: bool, registry: Any

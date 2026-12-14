@@ -164,7 +164,6 @@ allowlisted pending qualification:
 | Existing entries | Owner / required retirement proof |
 | --- | --- |
 | create_first_admin.py | scripts/admin; trace bootstrap and administrative recovery contracts |
-| model_registry.json | Model Runtime; trace discovery/config consumers and compatibility |
 | docker/ | Deployment; trace mounts, image builds, local boot and recovery |
 | server/ | Canonical application and extension owners; trace imports, entry points and security before changes |
 | tools/ | scripts; trace diagnostics and operational callers |
@@ -182,3 +181,11 @@ change that archives the historical snapshots. The canonical database baseline
 contract owns the object census, reference audit, and disposable PostgreSQL
 qualification. The proposed combined root inventory is 33 tracked entries;
 existing legacy database upgrade safety remains separately qualified.
+
+
+KROOT-01D.2A removes the former root flat discovery snapshot exception. The
+original blob is archived at `docs/archive/runtime-refactor/model_registry.json.txt`.
+Generated compatibility output defaults to `models/.runtime_registry/model_registry.json`;
+explicit operator overrides remain supported. The proposed root count is 32.
+Both the root ownership guard and model registry reference guard remain mandatory.
+The live inference qualification is separate and must not be weakened.

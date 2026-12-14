@@ -28,7 +28,7 @@ class RedisSTMAdapter(STMPort):
         max_slot_bytes: int | None = None,
     ) -> None:
         settings = get_memory_runtime_settings()
-        self.redis = redis_manager or get_redis_manager()
+        self._redis_manager = redis_manager
         self.default_ttl_seconds = int(
             default_ttl_seconds or settings.stm_session_ttl_seconds
         )
@@ -37,6 +37,12 @@ class RedisSTMAdapter(STMPort):
             raise ValueError("STM default TTL must be at least 60 seconds")
         if self.max_slot_bytes < 1024:
             raise ValueError("STM slot size limit must be at least 1024 bytes")
+
+    @property
+    def redis(self) -> RedisConnectionManager:
+        # The default STM may be composed before Redis startup or survive a
+        # canonical manager replacement. Never pin its pre-startup client.
+        return self._redis_manager if self._redis_manager is not None else get_redis_manager()
 
     def _key(self, scope: STMScope, slot: STMSlot) -> str:
         scope.validate()
@@ -82,7 +88,19 @@ class RedisSTMAdapter(STMPort):
             raise ValueError("STM TTL must be positive")
         if slot is STMSlot.ACTIVE_EPISODE:
             return await self._write_ordered_episode(scope, value, payload, ttl)
-        return await self.redis.set(self._key(scope, slot), payload, ex=ttl)
+        manager = self.redis
+        key = self._key(scope, slot)
+        latest = value.get("latest")
+        if (
+            slot is STMSlot.RECENT_CONTEXT
+            and isinstance(latest, dict)
+            and latest.get("event_id")
+        ):
+            # An event-backed projection receipt must not certify a
+            # process-local fallback write as shared STM publication.
+            written = await manager.set(key, payload, ex=ttl, allow_fallback=False)
+            return written is True and self.redis is manager and not manager.is_degraded()
+        return await manager.set(key, payload, ex=ttl)
 
     async def put_episode_if_newer(
         self, *, scope: STMScope, value: dict[str, Any],
@@ -133,6 +151,19 @@ class RedisSTMAdapter(STMPort):
 
     def degraded(self) -> bool:
         return self.redis.is_degraded()
+
+    async def probe_connection_readiness(self) -> bool:
+        """Verify the actual backing connection, not fallback-cache success.
+
+        No keys are read or written. This proves active connectivity only;
+        scoped STM writes, TTL and ordered episode semantics remain separate
+        operational acceptance tests.
+        """
+        manager = self.redis
+        if manager.is_degraded():
+            return False
+        healthy = await manager.is_healthy()
+        return healthy is True and self.redis is manager and not manager.is_degraded()
 
     # Narrow compatibility surface for MemoryFormationService's current
     # EpisodeStateStore protocol. The episode remains a Core semantic object;

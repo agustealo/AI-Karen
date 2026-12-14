@@ -234,3 +234,25 @@ async def test_durability_observation_discards_superseded_client_evidence(change
     assert await manager.observe_durability() == RedisDurabilityObservation(
         status="unavailable"
     )
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["false", "replace", "close", "degrade"])
+async def test_ping_evidence_requires_current_affirmative_client(change):
+    from types import SimpleNamespace
+
+    manager = RedisConnectionManager()
+
+    async def ping():
+        if change == "false":
+            return False
+        if change == "replace":
+            manager._client = SimpleNamespace(ping=AsyncMock(return_value=True))
+        elif change == "close":
+            manager._client = None
+        else:
+            manager._degraded_mode = True
+        return True
+
+    manager._client = SimpleNamespace(ping=ping)
+    assert await manager.is_healthy() is False
+

@@ -17,6 +17,7 @@ from ai_karen_engine.core.reasoning.strategy import ReasoningStrategyEngine
 from ai_karen_engine.core.runtime.contracts import (
     AuthorizedExecutionPlan,
     ExecutionBudget,
+    ExecutionBudgetMeter,
     ExecutionContext,
     ExecutionTopology,
 )
@@ -369,3 +370,151 @@ def test_matching_bound_subject_and_explicit_mode_preserve_execution():
     result = asyncio.run(ReasoningExecutor([strategy]).execute(request, plan, context))
     assert result.status == ReasoningStatus.COMPLETED.value
     assert strategy.calls == 1
+
+
+def test_shared_reasoning_step_reserved_before_dispatch_and_denies_next_strategy():
+    async def run():
+        plan = make_plan("verification", "refinement")
+        plan.budget.max_reasoning_steps = 2
+        context = make_context()
+        context.budget = plan.budget
+        meter = ExecutionBudgetMeter(plan.budget)
+        assert await meter.reserve_reasoning_step()
+
+        class ObserveReservation(RecordingStrategy):
+            async def execute(self, request, context, evidence, budget):
+                assert meter.reasoning_steps == 2
+                return await super().execute(request, context, evidence, budget)
+
+        first = ObserveReservation("first", ["verification"])
+        later = RecordingStrategy("later", ["refinement"])
+        result = await ReasoningExecutor([first, later]).execute(
+            make_request("verification", "refinement"), plan, context,
+            execution_meter=meter,
+        )
+        assert first.calls == 1 and later.calls == 0
+        assert meter.reasoning_steps == 2
+        assert result.error_code == "budget_exceeded"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["failure", "cancel", "deadline", "late_return"])
+def test_shared_reasoning_attempt_not_refunded_and_late_result_not_published(mode):
+    async def run():
+        plan = make_plan("verification")
+        if mode in {"deadline", "late_return"}:
+            plan.budget.max_duration_ms = 80
+        context = make_context()
+        context.budget = plan.budget
+        meter = ExecutionBudgetMeter(plan.budget)
+        entered = asyncio.Event()
+
+        class Interrupted(RecordingStrategy):
+            async def execute(self, request, context, evidence, budget):
+                assert meter.reasoning_steps == 1
+                entered.set()
+                if mode == "failure":
+                    raise RuntimeError("strategy failed")
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    if mode == "late_return":
+                        return await super().execute(request, context, evidence, budget)
+                    raise
+
+        strategy = Interrupted("interrupted", ["verification"])
+        task = asyncio.create_task(ReasoningExecutor([strategy]).execute(
+            make_request("verification"), plan, context, execution_meter=meter,
+        ))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        if mode == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            result = await asyncio.wait_for(task, timeout=1)
+            assert result.error_code == (
+                "strategy_failure" if mode == "failure" else "budget_exceeded"
+            )
+            assert not result.hypotheses
+        assert meter.reasoning_steps == 1
+
+    asyncio.run(run())
+
+
+def test_shared_reasoning_meter_must_match_plan_before_retrieval():
+    async def run():
+        plan = make_plan("verification")
+        context = make_context()
+        context.budget = plan.budget
+        other_meter = ExecutionBudgetMeter(make_plan("verification").budget)
+
+        class NoRetrieval:
+            async def retrieve(self, request, context):
+                pytest.fail("foreign meter reached retrieval")
+
+        strategy = RecordingStrategy("verify", ["verification"])
+        result = await ReasoningExecutor([strategy], NoRetrieval()).execute(
+            make_request("verification"), plan, context, execution_meter=other_meter,
+        )
+        assert result.error_code == "invalid_request"
+        assert strategy.calls == 0
+        assert other_meter.reasoning_steps == 0
+
+    asyncio.run(run())
+
+
+def test_shared_reasoning_zero_step_allowance_never_dispatches():
+    async def run():
+        plan = make_plan("verification")
+        plan.budget.max_reasoning_steps = 0
+        context = make_context()
+        context.budget = plan.budget
+        meter = ExecutionBudgetMeter(plan.budget)
+        strategy = RecordingStrategy("verify", ["verification"])
+        result = await ReasoningExecutor([strategy]).execute(
+            make_request("verification"), plan, context, execution_meter=meter,
+        )
+        assert result.error_code == "budget_exceeded"
+        assert strategy.calls == 0
+        assert meter.reasoning_steps == 0
+
+    asyncio.run(run())
+
+
+def test_shared_reasoning_concurrent_dispatches_cannot_overspend():
+    async def run():
+        plan = make_plan("verification")
+        plan.budget.max_reasoning_steps = 1
+        context = make_context()
+        context.budget = plan.budget
+        meter = ExecutionBudgetMeter(plan.budget)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class Blocking(RecordingStrategy):
+            async def execute(self, request, context, evidence, budget):
+                entered.set()
+                await release.wait()
+                return await super().execute(request, context, evidence, budget)
+
+        first = Blocking("first", ["verification"])
+        second = RecordingStrategy("second", ["verification"])
+        active = asyncio.create_task(ReasoningExecutor([first]).execute(
+            make_request("verification"), plan, context, execution_meter=meter,
+        ))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        try:
+            rejected = await ReasoningExecutor([second]).execute(
+                make_request("verification"), plan, context, execution_meter=meter,
+            )
+            assert rejected.error_code == "budget_exceeded"
+            assert second.calls == 0
+        finally:
+            release.set()
+        result = await asyncio.wait_for(active, timeout=1)
+        assert result.status == ReasoningStatus.COMPLETED.value
+        assert first.calls == 1
+        assert meter.reasoning_steps == 1
+
+    asyncio.run(run())

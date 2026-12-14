@@ -135,6 +135,71 @@ const PROVIDER_TYPE_LABELS: Record<string, string> = {
   'custom': 'Custom',
 };
 
+export interface WorkspaceDefaultPresentation {
+  verifiedDefaultModel: string;
+  label: string;
+  isVerified: boolean;
+}
+
+export function resolveWorkspaceDefaultPresentation(params: {
+  savedProvider?: string | null;
+  savedModel?: string | null;
+  normalizedSelectedModel?: string | null;
+  inspectedProvider?: string | null;
+  verifiedModels: ReadonlyArray<{ id: string }>;
+  isLoadingModels: boolean;
+  modelDiscoveryError?: string;
+}): WorkspaceDefaultPresentation {
+  const savedProvider = String(params.savedProvider || '').trim();
+  const normalizedModel = String(params.normalizedSelectedModel || '').trim();
+  if (savedProvider && normalizedModel) {
+    return {
+      verifiedDefaultModel: normalizedModel,
+      label: `${savedProvider} / ${normalizedModel}`,
+      isVerified: true,
+    };
+  }
+
+  const rawSavedModel = String(params.savedModel || '').trim();
+  if (!savedProvider || !rawSavedModel || rawSavedModel.toLowerCase() === 'auto') {
+    return {
+      verifiedDefaultModel: '',
+      label: 'Automatic routing (no model preference)',
+      isVerified: false,
+    };
+  }
+
+  if (params.inspectedProvider === savedProvider) {
+    const liveVerified = !params.modelDiscoveryError &&
+      params.verifiedModels.some((model) => model.id === rawSavedModel);
+    if (liveVerified) {
+      return {
+        verifiedDefaultModel: rawSavedModel,
+        label: `${savedProvider} / ${rawSavedModel}`,
+        isVerified: true,
+      };
+    }
+    if (params.isLoadingModels) {
+      return {
+        verifiedDefaultModel: '',
+        label: `Verifying saved default (${savedProvider} / ${rawSavedModel})...`,
+        isVerified: false,
+      };
+    }
+    return {
+      verifiedDefaultModel: '',
+      label: `Automatic routing (${savedProvider} / ${rawSavedModel} not verified in live inventory)`,
+      isVerified: false,
+    };
+  }
+
+  return {
+    verifiedDefaultModel: '',
+    label: `${savedProvider} / ${rawSavedModel} (saved; select provider to verify live inventory)`,
+    isVerified: false,
+  };
+}
+
 export default function ModelSettings() {
   const isMobile = useIsMobile();
   const [settings, setSettings] = useState<ModelSettingsResponse | null>(null);
@@ -187,11 +252,6 @@ export default function ModelSettings() {
   // or unconfigured registered provider never grants chat execution.
   const canSelectProvider = useCallback((provider?: { id: string } | null) => Boolean(provider?.id), []);
 
-  const hasUnsavedSelection = Boolean(normalizedSettings && selectedModel && (
-    selectedProvider !== normalizedSettings.selected_provider ||
-    selectedModel !== normalizedSettings.selected_model
-  ));
-
   const selectedProviderDetails = useMemo(() => {
     return normalizedSettings?.providers.find((p) => p.id === selectedProvider) ?? null;
   }, [normalizedSettings, selectedProvider]);
@@ -207,6 +267,32 @@ export default function ModelSettings() {
       (model.is_installed === true && (model.source === 'ollama_native' || model.source === 'local_runtime'))
     ),
   ), [availableModels, selectedProviderDetails?.chat_model_visibility]);
+
+  const workspaceDefault = useMemo(
+    () => resolveWorkspaceDefaultPresentation({
+      savedProvider: normalizedSettings?.selected_provider,
+      savedModel: settings?.selected_model,
+      normalizedSelectedModel: normalizedSettings?.selected_model,
+      inspectedProvider: selectedProvider,
+      verifiedModels,
+      isLoadingModels,
+      modelDiscoveryError,
+    }),
+    [
+      isLoadingModels,
+      modelDiscoveryError,
+      normalizedSettings?.selected_model,
+      normalizedSettings?.selected_provider,
+      selectedProvider,
+      settings?.selected_model,
+      verifiedModels,
+    ],
+  );
+
+  const hasUnsavedSelection = Boolean(normalizedSettings && selectedModel && (
+    selectedProvider !== normalizedSettings.selected_provider ||
+    selectedModel !== workspaceDefault.verifiedDefaultModel
+  ));
 
   const providerReadyForChat = Boolean(
     selectedProviderDetails?.enabled === true &&
@@ -364,6 +450,26 @@ export default function ModelSettings() {
       setModelDiscoveryNotice('Provider disabled. Enable it in Admin settings before checking live models.');
     }
   }, [canEnterModelManually, fallbackProviderModels, loadProviderModels, normalizedSettings?.selected_model, normalizedSettings?.selected_provider, requiresLiveModelInventory, selectedProviderDetails, usesRuntimeOptions]);
+
+  useEffect(() => {
+    // Once live discovery confirms the backend-persisted default model is
+    // genuinely installed/available for the inspected provider, reflect it in
+    // the selector if the user has not drafted a different choice.
+    if (
+      !selectedModel &&
+      workspaceDefault.isVerified &&
+      workspaceDefault.verifiedDefaultModel &&
+      selectedProvider === normalizedSettings?.selected_provider
+    ) {
+      setSelectedModel(workspaceDefault.verifiedDefaultModel);
+    }
+  }, [
+    normalizedSettings?.selected_provider,
+    selectedModel,
+    selectedProvider,
+    workspaceDefault.isVerified,
+    workspaceDefault.verifiedDefaultModel,
+  ]);
 
   useEffect(() => {
     if (!usesRuntimeOptions) return;
@@ -662,9 +768,7 @@ export default function ModelSettings() {
         </Alert>
       )}
       <div role="status" className="rounded-xl border border-border/60 bg-muted/20 px-4 py-3 text-sm">
-        <p className="font-semibold">Workspace default: {normalizedSettings?.selected_model
-            ? `${normalizedSettings.selected_provider} / ${normalizedSettings.selected_model}`
-            : 'Automatic routing (no model preference)'}</p>
+        <p className="font-semibold">Workspace default: {workspaceDefault.label}</p>
         <p className="mt-1 text-muted-foreground">
           {hasUnsavedSelection
             ? 'New default chosen but not saved. Use Set as workspace default after this model becomes ready.'

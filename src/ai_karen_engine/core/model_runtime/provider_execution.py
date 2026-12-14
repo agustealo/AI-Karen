@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
     from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
+    from ai_karen_engine.core.model_runtime.workload_latency import WorkloadResidencySignature
 
 
 @dataclass(frozen=True)
@@ -128,11 +129,13 @@ class _HttpExecutionObservation:
         self.response_status: int | None = None
         self.connection_failed = False
         self.finished = False
+        self.workload_residency: WorkloadResidencySignature | None = None
+        self.workload_scope: tuple[str, str, str, str] | None = None
 
     def __enter__(self) -> _HttpExecutionObservation:
         return self
 
-    def handoff(self, base_url: str) -> None:
+    def handoff(self, base_url: str, *, model_id: str | None = None) -> None:
         self.wire_base_url = base_url
         if self.shared:
             try:
@@ -145,8 +148,36 @@ class _HttpExecutionObservation:
             except Exception:
                 # Evidence failure cannot change execution admission.
                 self.registration = None
+        self._capture_workload_residency(model_id)
         self.started = time.perf_counter()
         self.handoff_monotonic = time.monotonic()
+
+    def _capture_workload_residency(self, model_id: str | None) -> None:
+        """Read only prior scoped discovery evidence at the actual wire handoff."""
+        if not (
+            self.shared and self.registration is not None
+            and self.endpoint.runtime_engine is RuntimeEngine.OLLAMA
+            and isinstance(model_id, str) and model_id and model_id != "auto"
+        ):
+            return
+        try:
+            from ai_karen_engine.core.expression.settings import get_expression_settings
+            from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
+            from ai_karen_engine.platform.observability.context import get_correlation_context
+
+            if get_expression_settings().policies.adaptive_timeout_enabled is not True:
+                return
+            ctx = get_correlation_context()
+            if not (ctx.tenant_id and ctx.user_id and ctx.request_id):
+                return
+            self.workload_scope = (ctx.tenant_id, ctx.user_id, ctx.request_id, model_id)
+            self.workload_residency = get_provider_registry_service().workload_residency_signature(
+                self.endpoint, tenant_id=ctx.tenant_id, user_id=ctx.user_id,
+                model_id=model_id, registration=self.registration,
+            )
+        except Exception:
+            self.workload_residency = None
+            self.workload_scope = None
 
     def note_http_error(self, exc: BaseException) -> None:
         import httpx
@@ -180,6 +211,51 @@ class _HttpExecutionObservation:
     def complete(self) -> None:
         if self.response_status is not None and 200 <= self.response_status < 300:
             self._record("success")
+
+    def record_workload_completion(
+        self, result: ProviderExecutionResult, *, messages, requested_model: str | None,
+        max_tokens: int,
+    ) -> None:
+        """Publish only observed normal shared-local HTTP completions."""
+        try:
+            from ai_karen_engine.core.expression.settings import get_expression_settings
+            from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
+            from ai_karen_engine.core.model_runtime.workload_latency import (
+                WorkloadLatencyObservation, message_content_bytes,
+            )
+            from ai_karen_engine.platform.observability.context import get_correlation_context
+
+            if not (
+                get_expression_settings().policies.adaptive_timeout_enabled
+                and self.shared and self.registration is not None
+                and self.endpoint.locality is Locality.LOCAL
+                and self.started is not None and self.wire_base_url
+                and self.response_status is not None and 200 <= self.response_status < 300
+                and requested_model and requested_model != "auto"
+                and result.model == requested_model and result.provider_id == self.endpoint.provider_id
+                and result.finish_reason == "stop" and result.usage
+            ):
+                return
+            ctx = get_correlation_context()
+            input_bytes = message_content_bytes(messages)
+            if not (ctx.tenant_id and ctx.user_id and ctx.request_id and input_bytes):
+                return
+            get_provider_registry_service().record_workload_latency(
+                self.endpoint, WorkloadLatencyObservation(
+                    tenant_id=ctx.tenant_id, user_id=ctx.user_id, request_id=ctx.request_id,
+                    provider_id=self.endpoint.provider_id, model_id=requested_model,
+                    registration=self.registration, transport=self.transport,
+                    input_bytes=input_bytes, output_count=result.usage.get("completion_tokens", 0),
+                    output_limit=max_tokens, elapsed_ms=(time.perf_counter() - self.started) * 1000,
+                    observed_at=time.monotonic(),
+                    residency=self.workload_residency if self.workload_scope == (
+                        ctx.tenant_id, ctx.user_id, ctx.request_id, requested_model,
+                    ) else None,
+                ), wire_base_url=self.wire_base_url,
+            )
+        except Exception:
+            # Advisory evidence cannot interrupt model execution.
+            return
 
     def __exit__(
         self, exc_type: type[BaseException] | None,
@@ -642,13 +718,19 @@ async def _post_chat_completions(
     *,
     personal_key: str | None = None,
     observation: _HttpExecutionObservation | None = None,
+    timeout_ms: int | None = None,
 ) -> dict[str, Any]:
     """Bounded asynchronous JSON transport for text and structured-tool models."""
     import httpx
 
     _require_safe_provider_destination(base_url)
     headers = _provider_headers(endpoint, personal_key, accept="application/json")
-    total_seconds = endpoint.timeout_seconds
+    if timeout_ms is not None:
+        if type(timeout_ms) is not int or timeout_ms <= 0:
+            raise ProviderExecutionError("provider_invalid_timeout_budget")
+        total_seconds = min(timeout_ms / 1000.0, float(endpoint.timeout_seconds))
+    else:
+        total_seconds = float(endpoint.timeout_seconds)
     raw = bytearray()
     started = time.perf_counter()
     wire_started: float | None = None
@@ -693,7 +775,7 @@ async def _post_chat_completions(
         async with asyncio.timeout(total_seconds):
             async with _provider_http_client(total_seconds) as client:
                 if observation is not None:
-                    observation.handoff(base_url)
+                    observation.handoff(base_url, model_id=payload.get("model"))
                 wire_started = time.perf_counter()
                 phase = "awaiting_response_headers"
                 async with client.stream(
@@ -755,6 +837,7 @@ async def _request_structured_chat(
     temperature: float,
     personal_key: str | None = None,
     observation: _HttpExecutionObservation | None = None,
+    timeout_ms: int | None = None,
 ) -> StructuredChatResult:
     """Emit only explicitly registered tools, never model-side fake calls."""
     if endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE:
@@ -775,7 +858,12 @@ async def _request_structured_chat(
         "temperature": temperature,
     }
     body = await _post_chat_completions(
-        endpoint, base_url, payload, personal_key=personal_key, observation=observation,
+        endpoint,
+        base_url,
+        payload,
+        personal_key=personal_key,
+        observation=observation,
+        timeout_ms=timeout_ms,
     )
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -854,6 +942,7 @@ async def execute_structured_provider_endpoint(
     max_tokens: int,
     temperature: float,
     personal_model_grant: PersonalModelTransportGrant | None = None,
+    timeout_ms: int | None = None,
 ) -> StructuredChatResult:
     """Canonical provider transport used by governed LangChain adapters."""
     personal_key = (
@@ -872,6 +961,7 @@ async def execute_structured_provider_endpoint(
             temperature=temperature,
             personal_key=personal_key,
             observation=observation,
+            timeout_ms=timeout_ms,
         )
 
 
@@ -886,6 +976,7 @@ async def _request_text_chat(
     local_only: bool = False,
     observation: _HttpExecutionObservation | None = None,
     response_schema: dict[str, Any] | None = None,
+    timeout_ms: int | None = None,
 ) -> ProviderExecutionResult:
     base_url = _resolve_base_url(endpoint)
     if local_only and _resolved_destination_requires_external_permission(endpoint, base_url):
@@ -914,7 +1005,12 @@ async def _request_text_chat(
         }
 
     body = await _post_chat_completions(
-        endpoint, base_url, payload, personal_key=personal_key, observation=observation,
+        endpoint,
+        base_url,
+        payload,
+        personal_key=personal_key,
+        observation=observation,
+        timeout_ms=timeout_ms,
     )
 
     # Non-streaming chat must prove the same model and assistant-content
@@ -998,6 +1094,7 @@ async def execute_provider_endpoint(
     local_only: bool = False,
     response_schema: dict[str, Any] | None = None,
     governed_task: ExpressionTask | None = None,
+    timeout_ms: int | None = None,
 ) -> ProviderExecutionResult:
     """Execute a canonical endpoint without importing extension implementations.
 
@@ -1091,11 +1188,16 @@ async def execute_provider_endpoint(
                 temperature=temperature,
                 personal_key=personal_key,
                 observation=observation,
+                timeout_ms=timeout_ms,
                 **({"local_only": True} if local_only else {}),
                 **({"response_schema": response_schema} if response_schema is not None else {}),
             )
             completed_monotonic = time.monotonic()
             observation.complete()
+            if response_schema is None:
+                observation.record_workload_completion(
+                    result, messages=messages, requested_model=model, max_tokens=max_tokens,
+                )
             return result, observation, completed_monotonic
 
     if admission is None:
@@ -1108,7 +1210,7 @@ async def execute_provider_endpoint(
         raise PermissionError("governed_structured_completion_already_active_or_issued")
     object.__setattr__(admission, "_structured_transport_active", True)
     try:
-        await admission.reserve_transport(endpoint, model=model)
+        await admission.reserve_transport(endpoint, model=model, max_tokens=max_tokens)
         async with admission.admitted_execution_deadline():
             result, observation, completed_monotonic = await execute()
             if not (
@@ -1306,7 +1408,7 @@ async def stream_provider_endpoint(
         try:
             async with asyncio.timeout(total_seconds):
                 async with _provider_http_client(total_seconds) as client:
-                    observation.handoff(base_url)
+                    observation.handoff(base_url, model_id=selected_model)
                     async with client.stream(
                         "POST", f"{base_url}/chat/completions",
                         json=payload, headers=headers,
@@ -1393,14 +1495,15 @@ async def stream_provider_endpoint(
             raise ProviderExecutionError("provider_stream_unverified_completion")
 
         observation.complete()
-        yield ProviderStreamEvent(
-            kind="complete",
-            result=ProviderExecutionResult(
-                text=text,
-                model=actual_model,
-                provider_id=endpoint.provider_id,
-                runtime_engine=endpoint.runtime_engine.value,
-                usage=usage or None,
-                finish_reason=finish_reason,
-            ),
+        result = ProviderExecutionResult(
+            text=text,
+            model=actual_model,
+            provider_id=endpoint.provider_id,
+            runtime_engine=endpoint.runtime_engine.value,
+            usage=usage or None,
+            finish_reason=finish_reason,
         )
+        observation.record_workload_completion(
+            result, messages=messages, requested_model=model, max_tokens=max_tokens,
+        )
+        yield ProviderStreamEvent(kind="complete", result=result)

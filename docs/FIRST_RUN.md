@@ -45,7 +45,7 @@ Use **Check again** after repairing a dependency. The UI must re-query backend h
 
 ## Recovery behavior
 
-If owner creation returns an error, remain on the owner step and show the backend error when it is safe to display.
+If owner creation returns an error, remain on the owner step and show the backend error when it is safe to display. A failed or interrupted response does not establish that the backend mutation failed. Disable another bootstrap submission until the operator selects **Check installation state**, which runs the existing first-run and readiness checks. A configured installation routes to the canonical login flow; only an explicit fresh-installation decision plus verified service readiness permits another manual submission. Never automatically replay the POST or infer a browser session from configured installation state.
 
 If owner creation succeeds but `/api/auth/first-run` still reports `first_run_required: true`, remain on the owner step and report that backend completion has not been confirmed. Do not show the completion screen. Operators should inspect backend persistence/auth health before retrying.
 
@@ -56,6 +56,34 @@ If setup was completed in another browser or process, revisiting `/setup` should
 The current browser setup path may adopt authentication data returned by the bootstrap endpoint for compatibility with the existing frontend auth stack. That browser state is not installation truth. The protected backend session, authentication service, RBAC, and persisted installation state remain authoritative.
 
 Any future removal of local token compatibility must be coordinated with the canonical login/session implementation rather than changed only inside first-run setup.
+
+## Disposable real-browser recovery qualification
+
+Keep the default HTTP production first-boot smoke mandatory. On a separate fresh
+smoke invocation, with the same checked-out revision and corresponding production
+API and web images, install the existing Playwright dependencies and run:
+
+```bash
+KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF=true bash scripts/ci/production-first-boot-smoke.sh
+```
+
+CI can request the same additional run through the existing Production First-Boot
+workflow's `first_run_browser` dispatch input or the `ci:first-run-browser` label
+on a ready same-repository PR that also requests `ci:merge-gate`. The standard
+HTTP smoke runs first and remains mandatory. The optional run has its own fresh
+database and proves zero durable users before the browser submission.
+
+This opt-in run requires local Docker, the existing `ai-karen-web:beta` image,
+and Chromium. It uses the existing disposable migration/Redis/API stack and
+refuses concurrent live-model, Communications or standalone-task proof modes.
+The browser intercepts exactly one bootstrap submission and forwards its original
+body through the real web proxy in a separate cookie jar. A real 201 is required
+before withholding the response. Browser recovery must then observe configured
+state, return to login, and prove cookie-authenticated identity. The unchanged
+smoke assertions then check duplicate rejection, owner count and restart
+continuity. No production database, credentials or model is used. Browser
+reports are private and ephemeral; no screenshots, traces or response bodies
+are retained. This test must not be counted as passing until executed.
 
 ## Headless setup
 

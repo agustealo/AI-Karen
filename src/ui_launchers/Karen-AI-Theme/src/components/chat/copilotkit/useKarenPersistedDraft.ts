@@ -369,11 +369,19 @@ export function useKarenPersistedDraft(conversationId: string) {
 
   const startSave = useCallback((): Promise<boolean> => {
     if (pendingSaveRef.current) return pendingSaveRef.current;
-    const pending = save();
+    // Clear pendingSaveRef inside the same async completion frame BEFORE
+    // returning so an awaiter (e.g. Enter/Send flushSubmission) that resumes
+    // and immediately triggers a follow-up CAS save never receives the
+    // already-resolved prior promise.
+    let pending: Promise<boolean>;
+    pending = (async () => {
+      try {
+        return await save();
+      } finally {
+        if (pendingSaveRef.current === pending) pendingSaveRef.current = null;
+      }
+    })();
     pendingSaveRef.current = pending;
-    void pending.finally(() => {
-      if (pendingSaveRef.current === pending) pendingSaveRef.current = null;
-    });
     return pending;
   }, [save]);
 
@@ -462,32 +470,47 @@ export function useKarenPersistedDraft(conversationId: string) {
         return false;
       }
     }
-    const pending = pendingSaveRef.current;
-    if (pending) {
-      const ok = await pending;
-      if (!ok) return false;
-    }
-    if (!activeRef.current || generationRef.current !== generation ||
-        !sameAttachments(attachmentsRef.current, expectedAttachments)) return false;
-    if (textRef.current.trim() !== submittedText.trim()) {
-      if (legacyOptimisticClear && textRef.current === "") {
-        textRef.current = submittedText;
-        dirtyRef.current = true;
-      } else {
-        return false;
+    // Drain any in-flight autosave and any trailing pending dirty state whose
+    // trimmed content still matches this exact submission (e.g. rapid typing
+    // before Enter, or a trailing newline echo), without ever overwriting a
+    // genuinely different follow-up edit.
+    for (let pass = 0; pass < 3; pass++) {
+      const pending = pendingSaveRef.current;
+      if (pending) {
+        const ok = await pending;
+        if (!ok) return false;
       }
-    }
-    if (dirtyRef.current) {
+      if (!activeRef.current || generationRef.current !== generation ||
+          !sameAttachments(attachmentsRef.current, expectedAttachments)) return false;
+      if (textRef.current.trim() !== submittedText.trim()) {
+        if (legacyOptimisticClear && textRef.current === "") {
+          textRef.current = submittedText;
+          dirtyRef.current = true;
+        } else {
+          return false;
+        }
+      }
+      if (!dirtyRef.current) break;
       const ok = await startSave();
       if (!ok) return false;
+      if (!activeRef.current || generationRef.current !== generation ||
+          busyRef.current || !sameAttachments(attachmentsRef.current, expectedAttachments)) {
+        return false;
+      }
+      if (!dirtyRef.current) break;
+      if (textRef.current.trim() !== submittedText.trim()) {
+        if (legacyOptimisticClear && textRef.current === "") {
+          textRef.current = submittedText;
+          dirtyRef.current = false;
+          break;
+        }
+        return false;
+      }
     }
     if (!activeRef.current || generationRef.current !== generation ||
         busyRef.current || !sameAttachments(attachmentsRef.current, expectedAttachments)) {
       return false;
     }
-    // If startSave succeeded, but an optimistic clear arrived while startSave
-    // was in flight, textRef became "" and dirtyRef remained true.
-    // Reset dirtyRef since submittedText was confirmed saved.
     if (dirtyRef.current) {
       if (!legacyOptimisticClear) return false;
       if (textRef.current === "" || textRef.current.trim() === submittedText.trim()) {

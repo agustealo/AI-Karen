@@ -179,7 +179,7 @@ def test_failed_marker_mutation_evicts_native_pair_before_ordinary_generation(mo
 
     model = FakeModel(2)
     tokenizer = FakeTokenizer()
-    runtime = object.__new__(TransformersRuntime)
+    runtime = TransformersRuntime()
     runtime.model_path = "/local/model-a"
     runtime._generation_lock = RLock()
     runtime._transformers_available = True

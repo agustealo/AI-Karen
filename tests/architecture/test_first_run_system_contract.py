@@ -263,7 +263,8 @@ def test_disposable_communications_browser_is_opt_in_and_isolated() -> None:
     assert "default: false" in workflow.split("communications_browser:", 1)[1].split("  push:", 1)[0]
     assert "kcomm-02e-disposable-browser-proof-" not in workflow
     assert workflow.count("github.event_name == 'workflow_dispatch' && inputs.communications_browser == true") == 3
-    assert workflow.count("github.event.pull_request.head.repo.full_name == github.repository") == 3
+    # Three Communications opt-ins plus the separate first-run browser admission.
+    assert workflow.count("github.event.pull_request.head.repo.full_name == github.repository") == 4
     assert workflow.count("contains(github.event.pull_request.labels.*.name, 'ci:communications-browser')") == 3
     assert "pull_request_target:" not in workflow
     assert "contents: read" in workflow
@@ -461,3 +462,91 @@ def test_retired_manual_admin_entrypoints_cannot_mutate_accounts(tmp_path) -> No
         assert "No account changes were made." in result.stderr
         assert "/api/auth/first-run/setup" in result.stderr
         assert not list(tmp_path.iterdir()), relative
+
+
+def test_first_run_browser_report_requires_exact_single_execution() -> None:
+    """The real-browser runner must not certify empty, skipped or retried reports."""
+    import copy
+    import importlib.util
+    import pytest
+
+    path = ROOT / "scripts/ci/first_run_browser_smoke.py"
+    spec = importlib.util.spec_from_file_location("first_run_browser_smoke", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    good = {
+        "errors": [],
+        "stats": {"expected": 1, "unexpected": 0, "skipped": 0, "flaky": 0},
+        "suites": [{"specs": [{"title": module.TITLE, "tests": [{
+            "status": "expected", "expectedStatus": "passed",
+            "projectName": "chromium", "results": [{"status": "passed"}],
+        }]}]}],
+    }
+    module.verify_report(good)
+    for key, value in (("expected", 0), ("unexpected", 1), ("skipped", 1), ("flaky", 1)):
+        bad = copy.deepcopy(good)
+        bad["stats"][key] = value
+        with pytest.raises(RuntimeError):
+            module.verify_report(bad)
+    for key, value in (
+        ("projectName", "webkit"), ("expectedStatus", "failed"),
+        ("results", [{"status": "failed"}, {"status": "passed"}]),
+    ):
+        bad = copy.deepcopy(good)
+        bad["suites"][0]["specs"][0]["tests"][0][key] = value
+        with pytest.raises(RuntimeError):
+            module.verify_report(bad)
+    bad = copy.deepcopy(good)
+    bad["suites"] = []
+    with pytest.raises(RuntimeError):
+        module.verify_report(bad)
+
+
+def test_first_run_browser_recovery_preserves_default_http_bootstrap() -> None:
+    smoke = _read(SMOKE)
+    runner = _read(ROOT / "scripts/ci/first_run_browser_smoke.py")
+    config = _read(ROOT / "src/ui_launchers/Karen-AI-Theme/e2e/playwright.config.ts")
+    browser = _read(ROOT / "src/ui_launchers/Karen-AI-Theme/e2e/first-run-recovery-live.spec.ts")
+    assert 'FIRST_RUN_BROWSER_PROOF="${KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF:-false}"' in smoke
+    assert 'First-run browser recovery requires its own disposable smoke invocation' in smoke
+    assert smoke.index("scripts/ci/first_run_browser_smoke.py") < smoke.index("proving bootstrap is one-time")
+    assert 'expected exactly one durable bootstrap user' in smoke
+    assert 'completed first-run state survive restart' in smoke
+    assert 'org.opencontainers.image.revision' in runner
+    assert 'TemporaryDirectory' in runner and '"--retries=0"' in runner
+    assert 'firstRunBrowserAcceptance' in config
+    assert 'playwright.request.newContext' in browser
+    assert 'upstream.status() === 201' in browser
+    assert "route.abort('failed')" in browser
+    assert "context.request.get('/api/auth/me'" in browser
+    assert "cookie.httpOnly" in browser
+
+
+def test_first_run_browser_ci_keeps_baseline_mandatory_and_isolated() -> None:
+    workflow = _read(WORKFLOW)
+    smoke = _read(SMOKE)
+    opt_in = workflow.split("FIRST_RUN_BROWSER_REQUESTED:", 1)[1].split("\n", 1)[0]
+    assert "github.event_name == 'workflow_dispatch' && inputs.first_run_browser == true" in opt_in
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in opt_in
+    assert "!github.event.pull_request.draft" in opt_in
+    assert "contains(github.event.pull_request.labels.*.name, 'ci:first-run-browser')" in opt_in
+    assert "default: false" in workflow.split("first_run_browser:", 1)[1].split("communications_browser:", 1)[0]
+    baseline = workflow.split("      - name: Execute real production first boot", 1)[1].split("      - name:", 1)[0]
+    assert "if:" not in baseline
+    assert 'KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF: "false"' in baseline
+    assert 'KAREN_SMOKE_STANDALONE_TASK_PROOF: "true"' in baseline
+    browser = workflow.split("      - name: Execute separate disposable first-run browser recovery", 1)[1].split("      - name:", 1)[0]
+    assert "env.FIRST_RUN_BROWSER_REQUESTED == 'true'" in browser
+    assert 'KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF: "true"' in browser
+    assert 'KAREN_SMOKE_STANDALONE_TASK_PROOF: "false"' in browser
+    assert 'KAREN_SMOKE_COMMS_BROWSER_PROOF: "false"' in browser
+    assert 'KAREN_SMOKE_API_IMAGE="$api_image" bash scripts/ci/production-first-boot-smoke.sh' in browser
+    assert "continue-on-error" not in browser
+    assert workflow.index("name: Execute real production first boot") < workflow.index("name: Execute separate disposable first-run browser recovery")
+    assert workflow.index("name: Execute separate disposable first-run browser recovery") < workflow.index("name: Execute real production web boot")
+    assert workflow.count("env.FIRST_RUN_BROWSER_REQUESTED == 'true'") == 3
+    assert 'FIRST_BOOT_RESULT: ${{ needs.first-boot.result }}' in workflow
+    assert workflow.count('      - "scripts/ci/first_run_browser_smoke.py"') == 2
+    assert 'if [[ "${initial_owner_count}" != "0" ]]; then' in smoke
+    assert smoke.index('initial_owner_count=') < smoke.index('scripts/ci/first_run_browser_smoke.py')

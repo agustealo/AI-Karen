@@ -184,6 +184,7 @@ class DependencyHealth:
     response_time_ms: float = 0.0
     consecutive_successes: int = 0
     consecutive_failures: int = 0
+    evidence_scope: Optional[str] = None
 
     def __post_init__(self):
         if self.checked_at is None:
@@ -426,12 +427,14 @@ class ProviderRouterProbe:
 
 
 class MemorySubsystemProbe:
-    """Probes whether the memory subsystem is reachable."""
+    """Verify memory infrastructure, never certify user memory operations."""
 
     name = "memory_subsystem"
 
     async def check(self) -> DependencyHealth:
-        start = time.time()
+        start = time.monotonic()
+        ready = False
+        reason = "memory_operational_readiness_unavailable"
         try:
             from ai_karen_engine.core.memory.runtime_gateway import (
                 resolve_memory_runtime,
@@ -439,26 +442,50 @@ class MemorySubsystemProbe:
 
             resolution = await resolve_memory_runtime()
             svc = resolution.service if resolution.available else None
-            ready = bool(
-                svc is not None
-                and getattr(svc, "control_service", None) is not None
-                and getattr(svc, "_neuro_recall", None) is not None
-                and getattr(svc, "_formation_service", None) is not None
-            )
-            elapsed = (time.time() - start) * 1000
-            return DependencyHealth(
-                name=self.name,
-                status=DependencyStatus.HEALTHY if ready else DependencyStatus.UNHEALTHY,
-                reason=None if ready else (resolution.reason or "Memory runtime not ready"),
-                response_time_ms=elapsed,
-            )
-        except Exception as e:
-            return DependencyHealth(
-                name=self.name,
-                status=DependencyStatus.UNHEALTHY,
-                reason=str(e),
-                response_time_ms=(time.time() - start) * 1000,
-            )
+            probe = getattr(svc, "operational_readiness", None)
+            if svc is None:
+                reason = "memory_runtime_unavailable"
+            elif callable(probe):
+                readiness = await probe()
+                if isinstance(readiness, dict) and readiness.get("scope") == "memory_infrastructure_only":
+                    checks = readiness.get("checks")
+                    ready = (
+                        readiness.get("ready") is True
+                        and readiness.get("reason") is None
+                        and isinstance(checks, dict)
+                        and all(checks.get(key) is True for key in (
+                            "components", "ledger_schema", "stm_connection",
+                        ))
+                    )
+                    # Reasons are server-owned bounded codes, never raw
+                    # exception strings or backend-provided diagnostic payloads.
+                    code = readiness.get("reason")
+                    if isinstance(code, str) and code in {
+                        "memory_adapter_readiness_unverified",
+                        "memory_stm_readiness_unavailable",
+                        "memory_ledger_schema_unavailable",
+                        "memory_stm_connection_unavailable",
+                    }:
+                        reason = code
+                    elif isinstance(checks, dict) and checks.get("components") is False:
+                        reason = "memory_components_not_ready"
+                    else:
+                        reason = "memory_operational_readiness_unverified"
+                else:
+                    reason = "invalid_memory_readiness_response"
+        except Exception as exc:
+            logger.debug("memory_dependency_probe_failed", extra={
+                "error_type": type(exc).__name__,
+            })
+            reason = "memory_operational_readiness_unavailable"
+
+        return DependencyHealth(
+            name=self.name,
+            status=DependencyStatus.HEALTHY if ready else DependencyStatus.UNHEALTHY,
+            reason=None if ready else reason,
+            response_time_ms=(time.monotonic() - start) * 1000,
+            evidence_scope="memory_infrastructure_only",
+        )
 
 
 class ProviderRegistryProbe:

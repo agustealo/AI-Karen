@@ -13,10 +13,12 @@ from dataclasses import dataclass
 _FAVORITE = r"fav(?:ou?rite)?"
 _DOMAIN = r"[a-z][a-z0-9'/-]*(?:\s+[a-z][a-z0-9'/-]*){0,4}?"
 _PERIOD = r"this\s+(?:week|month|season|year)|today|right\s+now|at\s+the\s+moment"
+_CLAUSE_STOP = r"(?=\s+(?:and|but)\s+(?:i(?:'m|'ve|'d|'ll|\s)|my\b)|[\n.!?;,]|$)"
 _FORWARD = re.compile(
     rf"\bmy\s+{_FAVORITE}\s+(?P<domain>{_DOMAIN})"
     rf"(?:\s+(?P<period>{_PERIOD}))?\s+(?:is|are)\s+"
-    r"(?P<value>[^\n.!?;,]{1,120})", re.IGNORECASE,
+    rf"(?P<value>[^\n.!?;,]{{1,120}}?){_CLAUSE_STOP}",
+    re.IGNORECASE,
 )
 _REVERSE = re.compile(
     rf"(?P<value>[^\n.!?;,]{{1,120}}?)\s+(?:is|are)\s+my\s+{_FAVORITE}\s+"
@@ -111,7 +113,16 @@ def extract_favorite_assertion(text: str) -> FavoriteAssertion | None:
         # A plain occurrence of "my favorite..." embedded in someone's
         # story must not be converted to the current user's own assertion.
         if pattern is _FORWARD and prefix.strip() and not re.search(
-            r"(?:^|[,;.!?]\s*)(?:i\s+(?:think|guess|feel)\s+|actually\s*[,;]?\s*|no\s*[,;]?\s*|i\s+.*?[,;]\s*(?:i\s+(?:think|guess|feel)\s+)?)$",
+            r"(?:^|[,;.!?]\s*)(?:"
+            r"i\s+(?:think|guess|feel)\s+|"
+            r"actually\s*[,;]?\s*|"
+            r"no\s*[,;]?\s*|"
+            r"update\s*[:,-]\s*|"
+            r"(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:remember|save|store|note|keep\s+in\s+mind)"
+            r"(?:\s+(?:for\s+future\s+conversations|for\s+later|long[- ]term|permanently|in\s+(?:your\s+)?memory))?\s+that\s+|"
+            r"i\s+.*?[,;]\s*(?:i\s+(?:think|guess|feel)\s+)?|"
+            r"(?:i(?:'m|\s)|my\s).*?\s+and\s+"
+            r")$",
             prefix, re.I,
         ):
             continue

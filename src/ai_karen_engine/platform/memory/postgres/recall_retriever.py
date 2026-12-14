@@ -84,7 +84,7 @@ class PostgresRecallRetriever:
         terms = self._query_terms(text)
         if terms:
             stmt = stmt.where(
-                or_(*(MemoryAssertion.content.contains(term, autoescape=True) for term in terms))
+                or_(*(MemoryAssertion.content.icontains(term, autoescape=True) for term in terms))
             )
 
         stmt = stmt.order_by(

@@ -1179,6 +1179,28 @@ async def get_provider_models(
             raise HTTPException(
                 status_code=503, detail="Unable to retrieve installed Ollama models"
             ) from exc
+        # Optional native residency is collected only during this existing
+        # authenticated, authorized discovery journey. No hot-path chat probe.
+        try:
+            from ai_karen_engine.core.expression.settings import get_expression_settings
+
+            if get_expression_settings().policies.adaptive_timeout_enabled is True:
+                from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                    get_provider_registry_service,
+                )
+
+                tenant, actor = _consumer_key_identity(current_user)
+                await asyncio.to_thread(
+                    get_provider_registry_service().refresh_workload_residency,
+                    tenant_id=str(tenant), user_id=actor,
+                    authorized_discovery_url=target_url,
+                )
+        except Exception as exc:
+            # Optional evidence must not change installed inventory success.
+            logger.debug(
+                "ollama_workload_residency_unavailable",
+                extra={"error_type": type(exc).__name__},
+            )
         # A provider's configured default must not masquerade as an installed
         # model when its native API reports no matching model.
         by_id = {

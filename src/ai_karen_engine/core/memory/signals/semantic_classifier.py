@@ -23,8 +23,18 @@ from .general_fact_classifier import classify_general_user_facts, is_direct_gene
 from .signal_models import MemorySignal
 
 
+_NON_DURABLE_TURN_FRAMING = re.compile(
+    r"^(?:(?:please\s+)?(?:don'?t|do\s+not|never)\s+(?:remember|save|store|keep|record)\b|"
+    r"(?:suppose|hypothetically|imagine(?:\s+if)?|what\s+if|pretend(?:\s+that)?|let'?s\s+say)\b|"
+    r"if\s+(?:i\s+(?:lived|worked|were|was|moved|had)|my\s+[a-z]+\s+(?:were|was))\b|"
+    r"(?:she|he|they|someone|my\s+(?:friend|coworker|colleague|manager|boss|partner|wife|husband|brother|sister))\s+"
+    r"(?:said|says|told|claims|thinks|mentioned)\b)",
+    re.IGNORECASE,
+)
+
 _NAME = re.compile(
-    r"(?i)\b(?:my name is|call me)\s+([A-Za-z][A-Za-z' -]{0,60}?)(?=[.!?,;]|$)"
+    r"(?i)\b(?:my name is|call me)\s+([A-Za-z][A-Za-z' -]{0,60}?)"
+    r"(?=\s+(?:and|but)\s+(?:i(?:'m|'ve|'d|'ll|\s)|my\b)|[.!?,;]|$)"
 )
 _GOAL_PATTERNS = (
     re.compile(r"(?i)\bmy goal is\s+(.+?)(?=[.!?]|$)"),
@@ -64,9 +74,10 @@ _OPEN_LOOP_DONE = re.compile(
 
 _EXPLICIT_MEMORY_SAVE = re.compile(
     r"^(?:(?:please|can you|could you|i want you to)\s+)?"
-    r"(?:remember|save|store)\s+"
-    r"(?P<target>this|that|my\b.+?|the\b.+?|what i (?:just )?(?:said|told you))"
-    r"(?:\s+(?:for later|long[- ]term|permanently|in (?:your )?memory))?[.!?]*$",
+    r"(?:remember|save|store)"
+    r"(?:\s+(?:for future conversations|for later|long[- ]term|permanently|in (?:your )?memory))?"
+    r"\s+(?P<target>this|that(?:\s+(?:my|i)\b.+?)?|my\b.+?|the\b.+?|what i (?:just )?(?:said|told you))"
+    r"(?:\s+(?:for future conversations|for later|long[- ]term|permanently|in (?:your )?memory))?[.!?]*$",
     re.IGNORECASE,
 )
 _MEMORY_SAVE_DEICTIC_TARGETS = {
@@ -242,6 +253,8 @@ def classify_explicit_user_memory(text: str) -> list[MemorySignal]:
 
     normalized = " ".join(str(text or "").strip().split())
     if not normalized:
+        return []
+    if _NON_DURABLE_TURN_FRAMING.match(normalized.replace("’", "'")):
         return []
 
     signals: list[MemorySignal] = []

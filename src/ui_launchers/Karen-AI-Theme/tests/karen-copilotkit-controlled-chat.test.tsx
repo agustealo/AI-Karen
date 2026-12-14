@@ -28,6 +28,7 @@ const sdk = vi.hoisted(() => ({
   attachmentDraftSubmission: false,
   post: vi.fn(),
   get: vi.fn(),
+  preflight: vi.fn(),
   refreshHistory: vi.fn(),
   recoveryRun: null as null | { runId: string; submissionId: string | null; status: string },
   subscribe: vi.fn(),
@@ -65,7 +66,11 @@ vi.mock("@/components/chat/KarenComposerFileExplorer", () => ({
 }));
 
 vi.mock("@/lib/api", () => ({
-  apiClient: { post: sdk.post, get: sdk.get },
+  apiClient: {
+    post: sdk.post,
+    get: (path: string, ...args: unknown[]) => path.endsWith("?view=admission")
+      ? sdk.preflight(path, ...args) : sdk.get(path, ...args),
+  },
 }));
 
 vi.mock("@/components/chat/KarenLocalDictationCapture", () => ({
@@ -157,6 +162,9 @@ beforeEach(() => {
   sdk.attachmentDraftSubmission = false;
   sdk.refreshHistory.mockReset().mockResolvedValue(true);
   sdk.recoveryRun = null;
+  sdk.preflight.mockReset().mockImplementation(async (path: string) => ({
+    status: "not_admitted", submissionId: path.split("/").at(-2),
+  }));
   sdk.get.mockReset().mockResolvedValue({
     status: "cancelling", cancel_requested: true, cancellation_confirmed: false,
   });
@@ -1433,9 +1441,73 @@ describe("KUI uncertain finality recovery", () => {
     await waitFor(() => expect(sdk.runAgent).toHaveBeenCalledTimes(1));
   });
 
+  it("recovers a retained failed draft before queuing an SDK message", async () => {
+    sdk.revisionBoundSubmission = true;
+    sdk.preflight.mockResolvedValueOnce({
+      runId: "original-run", submissionId: "draft-v1-7", status: "failed",
+      cancel_requested: false, cancellation_confirmed: false,
+    });
+    render(<KarenCopilotControlledChat conversationId={THREAD} />);
+    act(() => { input().onChange("Retained question"); input().onSubmitMessage("Retained question"); });
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("recorded execution"));
+    expect(sdk.preflight).toHaveBeenCalledExactlyOnceWith(
+      "/api/copilotkit/agent/default/submissions/" + THREAD + "/draft-v1-7/status?view=admission",
+    );
+    expect(input().value).toBe("Retained question");
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.post).not.toHaveBeenCalled();
+    sdk.get.mockResolvedValueOnce({
+      runId: "original-run", submissionId: "draft-v1-7", status: "failed",
+      cancel_requested: false, cancellation_confirmed: false,
+    }).mockResolvedValueOnce({ submission_id: "draft-v1-7", eligible: true });
+    sdk.readRetryDraft.mockResolvedValue({
+      submissionId: "draft-v1-7", text: "Retained question", attachmentReferences: [],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Check run status and saved history" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Prepare failed draft for retry" })).toBeTruthy());
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    undefined,
+    { status: "not_admitted", submissionId: "wrong" },
+    { status: "not_admitted", submissionId: "draft-v1-7", runId: "unexpected" },
+    new Error("HTTP 404"),
+    new Error("HTTP 503"),
+  ])("blocks unverified preflight evidence without clearing the draft: %j", async (receipt) => {
+    sdk.revisionBoundSubmission = true;
+    if (receipt instanceof Error) sdk.preflight.mockRejectedValueOnce(receipt);
+    else sdk.preflight.mockResolvedValueOnce(receipt);
+    render(<KarenCopilotControlledChat conversationId={THREAD} />);
+    act(() => { input().onChange("Retained question"); input().onSubmitMessage("Retained question"); });
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("No message was sent"));
+    expect(input().value).toBe("Retained question");
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    expect(sdk.clearDraft).not.toHaveBeenCalled();
+  });
+
+  it("does not queue a draft changed while the admission observation is pending", async () => {
+    sdk.revisionBoundSubmission = true;
+    let finish!: (receipt: unknown) => void;
+    sdk.preflight.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    render(<KarenCopilotControlledChat conversationId={THREAD} />);
+    act(() => { input().onChange("Original question"); input().onSubmitMessage("Original question"); });
+    await waitFor(() => expect(sdk.preflight).toHaveBeenCalledTimes(1));
+    act(() => { input().onChange("Newer question"); finish({ status: "not_admitted", submissionId: "draft-v1-7" }); });
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("changed while checking"));
+    expect(input().value).toBe("Newer question");
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+  });
+
   it.each([
     new Error('HTTP 409: {"detail":"Chat execution has already been admitted"}'),
     { response: { status: 409, data: { detail: "Chat execution has already been admitted" } } },
+    { status: 409, payload: { detail: "Chat execution has already been admitted" } },
+    { error: { status: 409, payload: { detail: "Chat execution has already been admitted" } } },
   ])("holds a rejected duplicate admission without resending or guessing its run ID", async (failure) => {
     sdk.revisionBoundSubmission = true;
     sdk.runAgent.mockRejectedValueOnce(failure);
@@ -1537,8 +1609,13 @@ describe("KUI uncertain finality recovery", () => {
     expect(sdk.runAgent).toHaveBeenCalledTimes(1);
   });
 
-  it("does not classify a distinct saved-draft conflict as duplicate admission", async () => {
-    sdk.runAgent.mockRejectedValueOnce(new Error('HTTP 409: {"detail":"Saved draft changed before execution admission"}'));
+  it.each([
+    new Error('HTTP 409: {"detail":"Saved draft changed before execution admission"}'),
+    { status: 409, payload: { detail: "Saved draft changed before execution admission" } },
+    { status: 503, payload: { detail: "Chat execution has already been admitted" } },
+    { payload: { detail: "Chat execution has already been admitted" } },
+  ])("does not classify a different or unverified HTTP failure as duplicate admission", async (failure) => {
+    sdk.runAgent.mockRejectedValueOnce(failure);
     render(<KarenCopilotControlledChat conversationId={THREAD} />);
     act(() => input().onSubmitMessage("Original question"));
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());

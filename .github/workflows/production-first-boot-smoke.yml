@@ -3,6 +3,10 @@ name: Production First-Boot Smoke
 on:
   workflow_dispatch:
     inputs:
+      first_run_browser:
+        description: "Disposable first-run browser recovery after the mandatory HTTP smoke"
+        type: boolean
+        default: false
       communications_browser:
         description: "Disposable local Communications lifecycle and invalidation browser proof"
         type: boolean
@@ -28,6 +32,12 @@ on:
       - "scripts/ci/production-first-boot-smoke.sh"
       - "scripts/ci/docling-qualification/verify_mupdf_absence.py"
       - "scripts/ci/standalone_task_live_proof.py"
+      - "scripts/ci/first_run_browser_smoke.py"
+      - "src/ui_launchers/Karen-AI-Theme/src/lib/setup.ts"
+      - "src/ui_launchers/Karen-AI-Theme/src/app/setup/**"
+      - "src/ui_launchers/Karen-AI-Theme/src/app/login/**"
+      - "src/ui_launchers/Karen-AI-Theme/e2e/first-run-recovery-live.spec.ts"
+      - "src/ui_launchers/Karen-AI-Theme/e2e/playwright.config.ts"
       - "scripts/ci/communications_browser_smoke.py"
       - "scripts/ci/communications_browser_fixture.py"
       - "tests/architecture/test_first_run_system_contract.py"
@@ -54,6 +64,12 @@ on:
       - "scripts/ci/production-first-boot-smoke.sh"
       - "scripts/ci/docling-qualification/verify_mupdf_absence.py"
       - "scripts/ci/standalone_task_live_proof.py"
+      - "scripts/ci/first_run_browser_smoke.py"
+      - "src/ui_launchers/Karen-AI-Theme/src/lib/setup.ts"
+      - "src/ui_launchers/Karen-AI-Theme/src/app/setup/**"
+      - "src/ui_launchers/Karen-AI-Theme/src/app/login/**"
+      - "src/ui_launchers/Karen-AI-Theme/e2e/first-run-recovery-live.spec.ts"
+      - "src/ui_launchers/Karen-AI-Theme/e2e/playwright.config.ts"
       - "scripts/ci/communications_browser_smoke.py"
       - "scripts/ci/communications_browser_fixture.py"
       - "tests/architecture/test_first_run_system_contract.py"
@@ -72,6 +88,8 @@ jobs:
     # Playwright 1.59.1 supports Ubuntu 24.04, not ubuntu-latest (26.04).
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      FIRST_RUN_BROWSER_REQUESTED: ${{ (github.event_name == 'workflow_dispatch' && inputs.first_run_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:first-run-browser')) }}
 
     steps:
       - uses: actions/checkout@v4
@@ -291,14 +309,14 @@ jobs:
           done
 
       - uses: actions/setup-node@v4
-        if: ${{ ((github.event_name == 'workflow_dispatch' && inputs.communications_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:communications-browser'))) }}
+        if: ${{ env.FIRST_RUN_BROWSER_REQUESTED == 'true' || ((github.event_name == 'workflow_dispatch' && inputs.communications_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:communications-browser'))) }}
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: src/ui_launchers/Karen-AI-Theme/package-lock.json
 
       - name: Install disposable browser proof dependencies
-        if: ${{ ((github.event_name == 'workflow_dispatch' && inputs.communications_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:communications-browser'))) }}
+        if: ${{ env.FIRST_RUN_BROWSER_REQUESTED == 'true' || ((github.event_name == 'workflow_dispatch' && inputs.communications_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:communications-browser'))) }}
         working-directory: src/ui_launchers/Karen-AI-Theme
         run: |
           npm ci --no-audit --no-fund
@@ -308,8 +326,22 @@ jobs:
         env:
           KAREN_SMOKE_API_IMAGE: ai-karen-api:beta
           KAREN_SMOKE_STANDALONE_TASK_PROOF: "true"
+          KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF: "false"
           KAREN_SMOKE_COMMS_BROWSER_PROOF: ${{ (((github.event_name == 'workflow_dispatch' && inputs.communications_browser == true) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:communications-browser')))) && 'true' || 'false' }}
         run: bash scripts/ci/production-first-boot-smoke.sh
+
+      - name: Execute separate disposable first-run browser recovery
+        if: ${{ env.FIRST_RUN_BROWSER_REQUESTED == 'true' }}
+        env:
+          KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF: "true"
+          KAREN_SMOKE_STANDALONE_TASK_PROOF: "false"
+          KAREN_SMOKE_COMMS_BROWSER_PROOF: "false"
+        shell: bash
+        run: |
+          set -euo pipefail
+          api_image="$(docker image inspect --format '{{.Id}}' ai-karen-api:beta)"
+          [[ "$api_image" =~ ^sha256:[a-f0-9]{64}$ ]]
+          KAREN_SMOKE_API_IMAGE="$api_image" bash scripts/ci/production-first-boot-smoke.sh
 
       - name: Execute real production web boot
         shell: bash

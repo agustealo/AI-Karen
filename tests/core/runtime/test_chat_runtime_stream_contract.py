@@ -283,10 +283,13 @@ async def test_execute_stream_assigns_canonical_sequence_and_ids():
 
     chunks = await _collect_stream(runtime, request, decision, plan, fake_stream)
 
-    assert len(chunks) == 3
-    assert chunks[0].sequence == 0
-    assert chunks[1].sequence == 1
-    assert chunks[2].sequence == 2
+    assert len(chunks) == 4
+    assert chunks[0].type == ChatStreamEventType.STATUS
+    assert chunks[0].content == "Processing request..."
+    assert [chunk.sequence for chunk in chunks] == [0, 1, 2, 3]
+    assert chunks[1].type == ChatStreamEventType.CONTENT
+    assert chunks[2].type == ChatStreamEventType.CONTENT
+    assert chunks[3].type == ChatStreamEventType.COMPLETE
 
     event_ids = [chunk.event_id for chunk in chunks]
     assert len(event_ids) == len(set(event_ids)), "event_id must be unique"
@@ -337,8 +340,11 @@ async def test_execute_stream_emits_complete_on_generation_failure():
 
     chunks = await _collect_stream(runtime, request, decision, plan, fake_stream)
 
-    assert chunks[0].type == ChatStreamEventType.ERROR
-    assert chunks[1].type == ChatStreamEventType.COMPLETE
+    assert [chunk.type for chunk in chunks] == [
+        ChatStreamEventType.STATUS,
+        ChatStreamEventType.ERROR,
+        ChatStreamEventType.COMPLETE,
+    ]
     assert len([chunk for chunk in chunks if chunk.type == ChatStreamEventType.COMPLETE]) == 1
     assert gateway.calls == []
     assert chunks[-1].metadata["transcript_persistence_status"] == "skipped"
@@ -467,6 +473,28 @@ async def test_execute_stream_terminal_complete_metadata_is_complete():
 async def test_execute_stream_surfaces_continuity_and_capability_receipts():
     runtime, _ = _make_runtime()
     request = _make_request()
+    ctx = request.context
+    issuer = RuntimePolicyEnforcer()
+    issued = PolicyDecision(
+        decision_id="policy-1",
+        policy_version="fixture",
+        allowed=True,
+        allowed_capabilities=["memory.read"],
+        runtime_constraints={
+            "authorized_user_id": ctx.user_id,
+            "authorized_tenant_id": ctx.tenant_id,
+            "authorized_session_id": ctx.session_id,
+            "correlation_id": ctx.correlation_id,
+            "allowed_tools": ["calendar.lookup"],
+            "allowed_plugins": ["calendar"],
+            "allowed_agents": ["planner"],
+            "max_model_calls": 5,
+            "max_tool_calls": 5,
+        },
+    )
+    issuer._record_issued_model_decision(issued)
+    ctx.__dict__.pop("_runtime_policy_issuance", None)
+    issuer.bind_chat_model_policy(context=ctx, decision=issued)
     decision = _make_decision()
     decision.required_capabilities = ["memory.read"]
     decision.forbidden_capabilities = ["external.write"]
@@ -504,14 +532,17 @@ async def test_execute_stream_surfaces_continuity_and_capability_receipts():
         "continuity_agenda_reason_codes": ["clear_primary_candidate"],
     }
 
-    chunks = await _collect_stream(
-        runtime,
-        request,
-        decision,
-        plan,
-        fake_stream,
-        resolved_memory_meta=continuity,
-    )
+    with patch.object(
+        runtime, "_resolve_human_approval_gate", new_callable=AsyncMock, return_value=None
+    ):
+        chunks = await _collect_stream(
+            runtime,
+            request,
+            decision,
+            plan,
+            fake_stream,
+            resolved_memory_meta=continuity,
+        )
 
     meta = chunks[-1].metadata
     assert meta["proactive_continuity"]["candidates"][0]["id"] == "loop-1"
@@ -751,6 +782,9 @@ async def test_execute_stream_preserves_rich_results_in_terminal_metadata_and_tr
     }
 
     async def fake_stream(*args, **kwargs):
+        meta = kwargs.get("_meta")
+        if isinstance(meta, dict):
+            meta.update(rich)
         yield ChatStreamChunk(
             type="content",
             content="hi",
@@ -773,7 +807,7 @@ async def test_execute_stream_preserves_rich_results_in_terminal_metadata_and_tr
 async def test_stream_personal_identity_uses_authorized_evidence_without_model_call():
     """Provider degradation cannot turn a verified identity into LLM speculation."""
     from ai_karen_engine.core.context.contracts import (
-        ContextEvidence, EvidenceScope, EvidenceSource,
+        CognitiveContext, ContextEvidence, ContextRequirements, EvidenceScope, EvidenceSource,
     )
 
     runtime, gateway = _make_runtime()
@@ -781,30 +815,47 @@ async def test_stream_personal_identity_uses_authorized_evidence_without_model_c
     request.messages = [{"role": "user", "content": "Who am I?"}]
     decision = _make_decision()
     decision.intent = "memory.recall"
-    decision.policy_constraints = {}
-    decision.cognitive_context = MagicMock()
-    decision.cognitive_context.tenant_id = TENANT_ID
-    decision.cognitive_context.user_id = USER_ID
-    decision.cognitive_context.authorized_sources = ["memory"]
-    decision.cognitive_context.denied_sources = []
-    decision.cognitive_context.unresolved_sources = []
-    decision.cognitive_context.evidence = [
-        ContextEvidence(
-            evidence_id="verified-name",
-            source=EvidenceSource.MEMORY,
-            content="preferred_name: Aurelia",
-            scope=EvidenceScope(tenant_id=TENANT_ID, user_id=USER_ID),
+    decision.policy_constraints = {
+        "personal_evidence_identity_summary_requested": True,
+    }
+    decision.cognitive_context = CognitiveContext(
+        context_id="ctx-1",
+        request_id="req-1",
+        correlation_id="corr-1",
+        tenant_id=TENANT_ID,
+        user_id=USER_ID,
+        requirements=ContextRequirements(
+            request_id="req-1",
+            correlation_id="corr-1",
+            tenant_id=TENANT_ID,
+            user_id=USER_ID,
         ),
-    ]
+        authorized_sources=["memory"],
+        denied_sources=[],
+        unresolved_sources=[],
+        evidence=[
+            ContextEvidence(
+                evidence_id="verified-name",
+                source=EvidenceSource.MEMORY,
+                content="preferred_name: Aurelia",
+                scope=EvidenceScope(tenant_id=TENANT_ID, user_id=USER_ID),
+            ),
+        ],
+    )
     plan = _make_plan()
 
     async def forbidden_model(*args, **kwargs):
         raise AssertionError("personal identity recall must not reach a model")
         yield  # pragma: no cover
 
-    chunks = await _collect_stream(
-        runtime, request, decision, plan, forbidden_model,
-    )
+    with patch.object(
+        ChatRuntime,
+        "_authorize_selected_memory_before_generation",
+        new_callable=AsyncMock,
+    ):
+        chunks = await _collect_stream(
+            runtime, request, decision, plan, forbidden_model,
+        )
     content = "".join(c.content for c in chunks if c.type == "content")
     assert "Aurelia" in content
     assert len([c for c in chunks if c.type == ChatStreamEventType.COMPLETE]) == 1
@@ -1583,6 +1634,62 @@ async def test_b2c2_repeated_cancel_cannot_suppress_request_cancel_event() -> No
                                         await asyncio.gather(task, return_exceptions=True)
     assert gateway.calls == []
     outcome.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_fallback", [False, True])
+async def test_nonstream_deadline_is_terminal_without_persistence(during_fallback):
+    from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
+
+    runtime, gateway = _make_runtime()
+    store = _b2c2_store(runtime)
+    request = _make_request()
+    decision = _make_decision()
+    decision.memory_recall_required = False
+    decision.memory_write_allowed = False
+    plan = _make_plan()
+    deadline = ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
+    primary_error = RuntimeError("primary failed") if during_fallback else deadline
+
+    with (
+        patch.object(runtime, "_resolve_gate", new_callable=AsyncMock, return_value=None),
+        patch.object(runtime, "_freeze_persona_snapshot", new_callable=AsyncMock),
+        patch.object(runtime, "_prepare_conversation_continuation", new_callable=AsyncMock),
+        patch.object(runtime, "_decide", new_callable=AsyncMock, return_value=decision),
+        patch.object(runtime, "_record_user_behavior_observation", new_callable=AsyncMock),
+        patch.object(runtime, "_build_authorized_plan", return_value=plan),
+        patch.object(runtime, "_grounded_personal_response", return_value=None),
+        patch.object(runtime, "_is_explicit_save_turn", return_value=False),
+        patch("ai_karen_engine.core.runtime.chat_runtime.get_direct_capability_executor") as direct,
+        patch.object(runtime, "_run_simple", new_callable=AsyncMock, side_effect=primary_error),
+        patch("ai_karen_engine.core.runtime.chat_runtime.build_runtime_fallback",
+              new_callable=AsyncMock, side_effect=deadline) as fallback,
+        patch.object(runtime, "_persist_transcript", new_callable=AsyncMock) as persist,
+        patch.object(runtime, "_persist_memory", new_callable=AsyncMock) as memory,
+        patch.object(runtime, "_record_execution_outcome", new_callable=AsyncMock) as outcome,
+    ):
+        direct.return_value.can_handle.return_value = False
+        result = await runtime.execute(request)
+
+    assert result.status == ChatExecutionStatus.ERROR
+    assert result.answer == ""
+    assert result.metadata.extra["error_code"] == "CHAT_EXECUTION_DEADLINE_EXCEEDED"
+    assert result.metadata.degradation_reason == "execution_budget_exhausted_duration"
+    if during_fallback:
+        fallback.assert_awaited_once()
+        assert fallback.await_args.kwargs["authorized_plan"] is plan
+        assert fallback.await_args.kwargs["meter"].budget is plan.budget
+    else:
+        fallback.assert_not_awaited()
+    assert gateway.calls == []
+    persist.assert_not_awaited()
+    memory.assert_not_awaited()
+    outcome.assert_awaited_once()
+    assert outcome.await_args.kwargs["success"] is False
+    rows = store.list_for_tenant(TENANT_ID)
+    assert len(rows) == 1
+    assert rows[0].execution_status == "failure"
+    assert rows[0].error_code == "CHAT_EXECUTION_DEADLINE_EXCEEDED"
 
 
 @pytest.mark.asyncio

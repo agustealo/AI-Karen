@@ -103,7 +103,8 @@ class HotStateWorker(ProjectionWorker):
                     "session_id": session_id,
                 },
             )
-        return bool(ok)
+            return False
+        return ok is True
 
     async def _project_committed_episode(
         self, scope: STMScope, event_data: dict[str, Any],

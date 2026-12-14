@@ -20,6 +20,10 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, NotRequired, Optional, TypedDict
 from weakref import WeakValueDictionary, finalize
 
+from ai_karen_engine.core.expression.settings import (
+    MAX_EXECUTION_TIMEOUT_MS,
+    resolve_default_execution_budget_ms,
+)
 from ai_karen_engine.core.runtime.contracts import (
     GENERATED_TEXT_ARTIFACT_CAPABILITY,
     AuthorizedExecutionPlan,
@@ -160,6 +164,8 @@ class PolicyEvaluationRequest:
     # Explicit host-selected operation; never a capability or source grant by itself.
     document_operation: Optional[Dict[str, Any]] = field(default=None, repr=False)
     standalone_task_proposal_digest: Optional[str] = field(default=None, repr=False)
+    # Advisory host/cognitive duration; only the issuer commits a limit.
+    requested_duration_ms: Optional[int] = None
 
 
 @dataclass
@@ -191,6 +197,51 @@ class PolicyDecision:
     @forbidden_capabilities.setter
     def forbidden_capabilities(self, value: List[str]) -> None:
         self.denied_capabilities = list(value)
+
+    @property
+    def authorized_duration_ms(self) -> int:
+        """Return the committed duration, never grant time from a malformed value."""
+        if not self.allowed:
+            return 0
+        if "max_duration_ms" in self.runtime_constraints:
+            duration = self.runtime_constraints["max_duration_ms"]
+        elif (
+            type(self.runtime_constraints.get("max_model_calls")) is int
+            and self.runtime_constraints["max_model_calls"] > 0
+        ):
+            duration = resolve_default_execution_budget_ms()
+        elif self.resource_constraints is not None:
+            # Preserve explicit non-model resource limits.
+            wall_seconds = self.resource_constraints.max_wall_time_seconds
+            duration = wall_seconds * 1000 if type(wall_seconds) is int else 0
+        else:
+            # Preserve existing non-model standalone execution defaults.
+            duration = ExecutionBudget().max_duration_ms
+        if type(duration) is not int or duration < 0:
+            return 0
+        duration = min(duration, MAX_EXECUTION_TIMEOUT_MS)
+        if self.resource_constraints is not None:
+            wall_seconds = self.resource_constraints.max_wall_time_seconds
+            if type(wall_seconds) is not int or wall_seconds < 0:
+                return 0
+            duration = min(duration, wall_seconds * 1000)
+        return duration
+
+    def authorized_budget(self) -> ExecutionBudget:
+        """Project the issuer's existing limits through one budget constructor."""
+        resource = self.resource_constraints
+        return ExecutionBudget(
+            max_duration_ms=self.authorized_duration_ms,
+            max_model_calls=self.runtime_constraints.get("max_model_calls", 10),
+            max_tool_calls=self.runtime_constraints.get(
+                "max_tool_calls", ExecutionBudget().max_tool_calls,
+            ),
+            max_reasoning_steps=self.runtime_constraints.get("max_reasoning_steps", 10),
+            max_output_tokens=(
+                resource.max_output_size_kb * 1024
+                if resource else ExecutionBudget().max_output_tokens
+            ),
+        )
 
     def to_authorized_plan(self) -> AuthorizedExecutionPlan:
         """Convert policy truth to the canonical runtime execution plan."""
@@ -277,15 +328,7 @@ class PolicyDecision:
             ),
             memory_scope=str(self.runtime_constraints.get("memory_scope", "session")),
             resource_scope=plan_scope,
-            budget=ExecutionBudget(
-                max_duration_ms=(resource.max_wall_time_seconds * 1000 if resource else 30000),
-                max_model_calls=int(self.runtime_constraints.get("max_model_calls", 10)),
-                max_tool_calls=self.runtime_constraints.get(
-                    "max_tool_calls", ExecutionBudget().max_tool_calls,
-                ),
-                max_reasoning_steps=int(self.runtime_constraints.get("max_reasoning_steps", 10)),
-                max_output_tokens=(resource.max_output_size_kb * 1024 if resource else 4096),
-            ),
+            budget=self.authorized_budget(),
             approval_requirements=["human_gate"] if self.requires_human_gate else [],
             reasoning_modes=list(self.allowed_reasoning_modes),
             workflow_id=self.runtime_constraints.get("workflow_id"),
@@ -857,6 +900,15 @@ class RuntimePolicyEnforcer:
         """
         decision = await self._evaluate_policy_request(request)
         if decision.allowed:
+            # Issue the duration once, before freezing the authorization claims.
+            # Explicit malformed requests fail closed rather than receiving extra time.
+            requested = request.requested_duration_ms
+            if requested is not None:
+                decision.runtime_constraints["max_duration_ms"] = (
+                    min(requested, MAX_EXECUTION_TIMEOUT_MS)
+                    if type(requested) is int and requested >= 0 else 0
+                )
+            decision.runtime_constraints["max_duration_ms"] = decision.authorized_duration_ms
             self._record_issued_model_decision(decision)
             if request.action == "plugin_execution" and request.plugin_id == "intelligent-search":
                 # Preserve the issuer's exact standalone grant, including budget,
@@ -879,6 +931,7 @@ class RuntimePolicyEnforcer:
             tuple(decision.allowed_reasoning_modes),
             tuple(decision.denied_reasoning_modes),
             deepcopy(decision.provider_constraints),
+            deepcopy(decision.resource_constraints),
         )
 
     def _record_issued_model_decision(self, decision: PolicyDecision) -> None:
@@ -893,6 +946,8 @@ class RuntimePolicyEnforcer:
                 if not self._matches_issued_model_claims(decision):
                     raise PermissionError("runtime_model_policy_issuance_invalid")
                 return
+            # Also freeze duration for internal issuer-owned legacy decisions.
+            decision.runtime_constraints.setdefault("max_duration_ms", decision.authorized_duration_ms)
             claim = self._snapshot_issued_model_claims(decision)
             self._issued_model_decisions[decision.decision_id] = decision
             self._issued_model_claims[decision.decision_id] = claim
@@ -1163,23 +1218,15 @@ class RuntimePolicyEnforcer:
                 return False
             quota = constraints.get("max_model_calls")
             tool_quota = constraints.get("max_tool_calls")
-            # External requests may be charged without a model call. A
-            # serialized standalone plan cannot mint a larger independent
-            # external budget than the original issuer-derived plan grants.
-            external_limit = decision.to_authorized_plan().budget.max_external_requests
-            external_requests = plan.budget.max_external_requests
-            return (
-                type(quota) is int
-                and quota >= 0
-                and type(plan.budget.max_model_calls) is int
-                and 0 <= plan.budget.max_model_calls <= quota
-                and type(tool_quota) is int
-                and tool_quota >= 0
-                and type(plan.budget.max_tool_calls) is int
-                and 0 <= plan.budget.max_tool_calls <= tool_quota
-                and type(external_requests) is int
-                and 0 <= external_requests <= external_limit
-            )
+            # Do not allow a missing or malformed explicitly issued quota to
+            # inherit a constructor default. All remaining budget fields must
+            # also be within the issuer's canonical budget at the first bind.
+            if (
+                type(quota) is not int or quota < 0
+                or type(tool_quota) is not int or tool_quota < 0
+            ):
+                return False
+            return decision.to_authorized_plan().budget.allows_budget(plan.budget)
 
     @staticmethod
     async def authorize_response_feedback_write(
@@ -1876,6 +1923,7 @@ class RuntimePolicyEnforcer:
         allowed_agents: List[str] = []
 
         runtime_constraints = self._build_runtime_constraints(request.runtime_level)
+        requested_steps = request.execution_topology.get("max_steps", 10)
         runtime_constraints.update(
             {
                 "reasoning_modes": list(reasoning_policy.allowed_modes),
@@ -1888,8 +1936,9 @@ class RuntimePolicyEnforcer:
                     if "tool_requirements" in request.execution_topology
                     else ExecutionBudget().max_tool_calls
                 ),
-                "max_reasoning_steps": max(
-                    0, int(request.execution_topology.get("max_steps", 10) or 10)
+                "max_reasoning_steps": (
+                    requested_steps
+                    if type(requested_steps) is int and requested_steps >= 0 else 0
                 ),
                 "workflow_id": request.execution_topology.get("workflow_id"),
                 "agent_delegation": bool(

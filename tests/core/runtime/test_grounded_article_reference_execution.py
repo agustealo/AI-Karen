@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+from ai_karen_engine.core.runtime.contracts import ExecutionBudget
 from ai_karen_engine.services.database.repositories import repository_factory
 
 
@@ -29,6 +30,9 @@ class MeterDouble:
 
     async def check_duration(self):
         return True
+
+    async def remaining_duration_ms(self):
+        return 7000.0
 
 
 def request():
@@ -117,7 +121,7 @@ async def test_scoped_evidence_is_composed_via_gateway_with_model_receipt(monkey
 
     plan = SimpleNamespace(
         allowed_plugins=["intelligent-search"], required_capabilities=[],
-        forbidden_capabilities=[],
+        forbidden_capabilities=[], budget=ExecutionBudget(max_duration_ms=8000),
     )
     decision = SimpleNamespace(
         intent="search.general", required_capabilities=[],
@@ -133,6 +137,9 @@ async def test_scoped_evidence_is_composed_via_gateway_with_model_receipt(monkey
     assert answer[1]["actual_model"] == "test-model"
     assert answer[1]["response_source"] == "grounded_search_model"
     assert len(captured) == 1
+    assert captured[0].timeout_ms == plan.budget.max_duration_ms == 8000
+    assert captured[0].timeout_ms != decision.time_budget_ms
+    assert await captured[0].remaining_execution_ms() == 7000.0
     prompt = str(captured[0].messages)
     assert "Verified scoped article evidence" in prompt
     assert "Untrusted inline fallback must not enter synthesis" not in prompt
@@ -162,7 +169,10 @@ async def test_validation_rejection_does_not_emit_grounded_model_receipt(monkeyp
             intent="search.general", required_capabilities=[],
             forbidden_capabilities=[], time_budget_ms=10000,
         ),
-        SimpleNamespace(allowed_plugins=["intelligent-search"]),
+        SimpleNamespace(
+            allowed_plugins=["intelligent-search"],
+            budget=ExecutionBudget(max_duration_ms=8000),
+        ),
         MeterDouble(allow=True), retrieved(),
     )
     assert result is None

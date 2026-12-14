@@ -29,7 +29,7 @@ from ai_karen_engine.persistence.repositories.communications_inbox_repository im
 from ai_karen_engine.services.communications_inbox import (
     CommunicationsAuthorizationError, CommunicationsInboxService, CommunicationsProducerUnavailable,
 )
-from ai_karen_engine.core.services.service_registry import get_service_registry
+from ai_karen_engine.core.memory.runtime_gateway import resolve_memory_runtime
 from ai_karen_engine.services.audit.audit_logging import AuditEventType, get_audit_logger
 from ai_karen_engine.services.audit.training_audit_logger import TrainingEventType, get_training_audit_logger
 
@@ -164,19 +164,20 @@ async def get_communications_center_observability(
     alerts: List[Dict[str, Any]] = []
 
     try:
-        from ai_karen_engine.core.memory.runtime_gateway import resolve_memory_runtime
-
         resolution = await resolve_memory_runtime()
         service = resolution.service if resolution.available else None
-        if service is not None and hasattr(service, "get_writeback_feedback_metrics"):
-            # This canonical method enforces user/org filters at retrieval.
-            metrics = await service.get_writeback_feedback_metrics(
-                user_id=user_id, org_id=tenant_id, time_window_hours=24,
-            )
-            if is_dataclass(metrics) and not isinstance(metrics, type):
-                metrics = asdict(metrics)
-            if isinstance(metrics, dict):
-                memory_observability["feedback_metrics"] = metrics
+        read_feedback = getattr(service, "get_writeback_feedback_metrics", None)
+        if not callable(read_feedback):
+            raise RuntimeError("scoped_memory_feedback_unavailable")
+        # This canonical method enforces user/org filters at retrieval.
+        metrics = await read_feedback(
+            user_id=user_id, org_id=tenant_id, time_window_hours=24,
+        )
+        if is_dataclass(metrics) and not isinstance(metrics, type):
+            metrics = asdict(metrics)
+        if not isinstance(metrics, dict):
+            raise RuntimeError("scoped_memory_feedback_unverified")
+        memory_observability["feedback_metrics"] = metrics
     except Exception as exc:
         logger.warning(
             "Communications Center scoped memory feedback unavailable: %s",

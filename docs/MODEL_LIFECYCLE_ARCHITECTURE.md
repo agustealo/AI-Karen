@@ -62,3 +62,35 @@ A downloaded file is not a healthy runtime model, and a catalog entry is not an 
 ## Risk and migration
 
 Never make `/api/models/download/jobs` public as-is: its current API path lists durable jobs without per-user filtering because it is protected by the application-level runtime-admin router. Exposing the UI alone does not establish safe consumer functionality. Migrate one endpoint at a time under explicit authorization, ownership filtering and tests. Preserve the existing files/queues/migrations rather than creating a second model installer.
+
+
+## KROOT-01D.2A — Generated discovery projection placement
+
+At `4d047db7c813a2dac67100313da3916e0def0b49`, the tracked root flat inventory is a discovery snapshot, not
+provider admission, observed runtime health, durable download history, or
+installation-publication authority. Preserve its original bytes as historical
+text at `docs/archive/runtime-refactor/model_registry.json.txt`; do not seed runtime inventory from it.
+
+| Responsibility | Owner |
+| --- | --- |
+| Execution eligibility and observed provider inventory | ProviderRegistryService and ModelManager |
+| Local filesystem model discovery | ModelDiscoveryService |
+| Structured generated discovery projection | model_registry_writer; configured cache path |
+| Flat compatibility discovery projection | model_registry_writer; configured compatibility_path |
+| Installation metadata and publication | ModelOrchestratorService, governed download control and recovery |
+| Durable acquisition/job ownership | PostgreSQL model-download repository |
+
+The default flat projection now resides at
+`models/.runtime_registry/model_registry.json`, beside the structured generated
+cache. Explicit function arguments and `KARI_MODEL_REGISTRY` remain supported
+in that order; operators with external consumers of the old root location can
+configure an explicit path during migration. Both cache writers publish by
+same-directory atomic replacement; a failed write leaves the last complete
+snapshot in place. Neither cache confers authorization or readiness.
+
+The legacy server registry and both llm_registry.json snapshots have distinct
+shapes and unresolved compatibility consumers. They are not relocated or
+merged into the discovery cache by this slice. Existing explicit overrides,
+provider routing and installation/recovery state remain unchanged. Full
+tracked-reference census, exact-head CI, independent review and operator
+compatibility are still required. No production model or cache is modified.

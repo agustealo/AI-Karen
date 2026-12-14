@@ -438,3 +438,100 @@ def test_bound_revision_inventory_rechecks_freshness_after_registration(
     monkeypatch.setattr(inventory, "ollama_revision_inventory_fence_is_current", check_registration)
     assert bound.is_current(registry, max_age_seconds=max_age) is expected
     assert len(calls) == fence_calls
+
+@pytest.mark.parametrize(
+    "size,vram,context,placement,expected_size,expected_vram,expected_context",
+    [
+        (100, 0, 2048, "no_reported_vram", 100, 0, 2048),
+        (100, 50, 4096, "partial_reported_bytes_in_vram", 100, 50, 4096),
+        (100, 100, 4096, "all_reported_bytes_in_vram", 100, 100, 4096),
+        (100, 101, 0, "unknown", 100, None, None),
+        (True, False, True, "unknown", None, None, None),
+        (None, None, None, "unknown", None, None, None),
+        (10**100, -1, 10**100, "unknown", None, None, None),
+        ("100", 50, "4096", "unknown", None, 50, None),
+    ],
+)
+def test_running_inventory_optional_allocation_is_bounded(
+    size, vram, context, placement, expected_size, expected_vram, expected_context,
+):
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        parse_ollama_running_inventory,
+    )
+
+    row, = parse_ollama_running_inventory({"models": [{
+        "name": "example:latest", "digest": "a" * 64,
+        "size": size, "size_vram": vram, "context_length": context,
+        "processor": "GPU", "untrusted": "not retained",
+    }]})
+    assert row.manifest_sha256 == "a" * 64
+    assert row.reported_size_bytes == expected_size
+    assert row.reported_vram_bytes == expected_vram
+    assert row.reported_context_length == expected_context
+    assert row.reported_memory_placement == placement
+    assert not hasattr(row, "processor")
+    assert not hasattr(row, "untrusted")
+
+
+def test_running_inventory_conflicting_optional_fields_remain_unknown():
+    from ai_karen_engine.core.model_runtime.ollama_model_inventory import (
+        parse_ollama_running_inventory,
+    )
+
+    first = {"name": "example:latest", "digest": "a" * 64,
+             "size": 100, "size_vram": 25, "context_length": 2048}
+    second = {**first, "size_vram": 100, "context_length": 4096}
+    row, = parse_ollama_running_inventory({"models": [first, second, first]})
+    assert row.reported_size_bytes == 100
+    assert row.reported_vram_bytes is None
+    assert row.reported_context_length is None
+    assert row.reported_memory_placement == "unknown"
+    with pytest.raises(ValueError, match="conflicting Ollama revision records"):
+        parse_ollama_running_inventory({"models": [
+            first, {**second, "digest": "b" * 64},
+        ]})
+
+
+def test_running_diagnostics_reuse_fenced_read_and_never_claim_execution_device(monkeypatch):
+    from dataclasses import replace
+    from ai_karen_engine.core.model_runtime import provider_execution
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None
+    calls = []
+
+    def read(url):
+        calls.append(url)
+        return {"models": [{"name": "example:latest", "digest": "a" * 64,
+                            "size": 100, "size_vram": 50, "context_length": 4096}]}
+
+    monkeypatch.setattr(provider_execution, "read_provider_inventory_json", read)
+    running = registry.observe_ollama_model_revisions(endpoint, source="running")
+    report = running.running_model_diagnostics(registry, model_id="example:latest")
+    assert report == {
+        "status": "observed",
+        "scope": "native_inventory_boundary_not_effective_request_context",
+        "model_listed": True,
+        "reported_size_bytes": 100,
+        "reported_vram_bytes": 50,
+        "reported_context_length": 4096,
+        "reported_memory_placement": "partial_reported_bytes_in_vram",
+        "execution_device_proven": False,
+        "effective_request_context_proven": False,
+    }
+    absent = running.running_model_diagnostics(registry, model_id="other:latest")
+    assert absent["model_listed"] is False
+    assert absent["reported_memory_placement"] == "unknown"
+    assert calls == ["http://127.0.0.1:11434/api/ps"]
+    installed = registry.observe_ollama_model_revisions(endpoint)
+    assert installed.running_models is None
+    assert installed.running_model_diagnostics(registry, model_id="example:latest")["status"] == "unavailable"
+    stale = replace(running, observed_monotonic=running.observed_monotonic - 31)
+    assert stale.running_model_diagnostics(registry, model_id="example:latest")["status"] == "unavailable"
+    registry.register_provider_endpoint(replace(endpoint, default_model="changed"))
+    assert running.running_model_diagnostics(registry, model_id="example:latest")["status"] == "unavailable"
+    assert calls == ["http://127.0.0.1:11434/api/ps", "http://127.0.0.1:11434/api/tags"]
+

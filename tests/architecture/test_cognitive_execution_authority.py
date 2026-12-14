@@ -168,7 +168,45 @@ def test_workflow_generation_preserves_runtime_policy_identity() -> None:
     assert "self._require_scope(external=external)" in admission
     assert "self._require_constraints(endpoint, model, external=external)" in admission
     assert "governed_model_provider_not_authorized" in admission
-    assert "self.meter.reserve_model_execution(external=external)" in admission
+    # Verify reserve_transport atomically reserves on self.meter with external
+    # and output_token_limit after scope/constraint checks (AST-verified so
+    # multiline formatting does not weaken or break the contract).
+    admission_tree = ast.parse(admission)
+    admission_cls = next(
+        node for node in admission_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "GovernedToolModelAdmission"
+    )
+    reserve_fn = next(
+        node for node in admission_cls.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "reserve_transport"
+    )
+    reserve_calls = [
+        node for node in ast.walk(reserve_fn)
+        if isinstance(node, ast.Await)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and node.value.func.attr == "reserve_model_execution"
+        and isinstance(node.value.func.value, ast.Attribute)
+        and isinstance(node.value.func.value.value, ast.Name)
+        and node.value.func.value.value.id == "self"
+        and node.value.func.value.attr == "meter"
+        and any(
+            kw.arg == "external" and isinstance(kw.value, ast.Name) and kw.value.id == "external"
+            for kw in node.value.keywords
+        )
+        and any(
+            kw.arg == "output_token_limit" and isinstance(kw.value, ast.Name) and kw.value.id == "max_tokens"
+            for kw in node.value.keywords
+        )
+    ]
+    assert len(reserve_calls) == 1
+    scope_lines = [
+        node.lineno for node in ast.walk(reserve_fn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"_require_scope", "_require_constraints"}
+    ]
+    assert len(scope_lines) >= 2 and all(line < reserve_calls[0].lineno for line in scope_lines)
 
 
 def test_workflow_runtime_preserves_trusted_identity_and_authorization() -> None:

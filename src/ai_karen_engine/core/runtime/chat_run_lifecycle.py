@@ -188,9 +188,20 @@ class ChatRunCoordinator:
         self, lease: ChatRunLease, event: dict[str, Any],
     ) -> int:
         """Append only journal-safe events, preserving the live wire payload."""
-        return await self._repository.append_projected_event(
-            lease, event=self._journal_safe_event(event),
-        )
+        safe_event = self._journal_safe_event(event)
+        try:
+            return await self._repository.append_projected_event(
+                lease, event=safe_event,
+            )
+        except ValueError as exc:
+            if (
+                str(exc) == "chat_projection_run_not_active"
+                and isinstance(safe_event, dict)
+                and safe_event.get("type") not in {"RUN_FINISHED", "RUN_ERROR"}
+                and await self._repository.cancel_requested(lease)
+            ):
+                raise ChatRunCancellationRequested("chat_run_cancel_requested") from None
+            raise
 
     async def read_observed_events(
         self, context: ChatExecutionContext, *, run_id: str,

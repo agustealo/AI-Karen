@@ -12,6 +12,7 @@ _CORRECTION_PREAMBLE = re.compile(
     r"^\s*(?:actually\b\s*[,;:]?\s*|"
     r"to\s+correct\s+myself\b\s*[,;:]?\s*|"
     r"correction\s*:\s*|"
+    r"update\s*[:,-]\s*|"
     r"i\s+was\s+wrong\s*[,;:]\s*)",
     re.IGNORECASE,
 )

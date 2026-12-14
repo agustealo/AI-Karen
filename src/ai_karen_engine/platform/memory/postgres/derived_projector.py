@@ -39,6 +39,7 @@ from ai_karen_engine.core.memory.user_state_lifecycle import (
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 
 from .ledger_models import (
+    MemoryAssertion,
     MemoryEpisode,
     MemoryOpenLoop,
     MemoryProspectiveItem,
@@ -502,6 +503,24 @@ class PostgresDerivedMemoryProjector:
             current.valid_to = valid_from
             current.updated_at = datetime.utcnow()
             supersedes = current.fact_id
+            if resolution.operation is MemoryOperation.SUPERSEDE and current.event_id is not None:
+                # Close active derived assertions for the superseded fact so
+                # NeuroRecall does not return obsolete claims alongside the new
+                # profile belief. The immutable memory_event ledger remains intact.
+                superseded_assertions = (
+                    await session.execute(
+                        select(MemoryAssertion)
+                        .where(
+                            MemoryAssertion.event_id == current.event_id,
+                            MemoryAssertion.tenant_id == tenant_uuid,
+                            MemoryAssertion.user_id == user_uuid,
+                            MemoryAssertion.valid_to.is_(None),
+                        )
+                        .with_for_update()
+                    )
+                ).scalars().all()
+                for obsolete in superseded_assertions:
+                    obsolete.valid_to = valid_from
 
         session.add(
             ProfileFact(

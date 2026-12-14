@@ -25,7 +25,9 @@ import asyncio
 import json
 import math
 import os
+import platform
 import re
+import subprocess
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -236,39 +238,63 @@ _LATENCY_PROMPT = "In one sentence, explain what a lighthouse does for ships at 
 def _latency_metrics(
     payload: dict, model: str, *, content_observed: bool = False,
 ) -> dict:
-    message = payload.get("message")
-    if not (
-        payload.get("model") == model and payload.get("done") is True
-        and payload.get("done_reason") in ("stop", "length")
-        and isinstance(message, dict) and message.get("role") == "assistant"
-        and isinstance(message.get("content"), str)
-        and (content_observed or message["content"].strip())
-    ):
-        raise LiveInferenceProofError("native_latency_terminal_unverified")
-    keys = ("total_duration", "load_duration", "prompt_eval_duration",
-            "eval_duration", "prompt_eval_count", "eval_count")
-    if any(type(payload.get(key)) is not int or payload[key] < 0
-           or payload[key] > 10**15 for key in keys):
-        raise LiveInferenceProofError("native_latency_metrics_unverified")
-    if not 0 < payload["eval_count"] <= _LATENCY_OUTPUT_TOKENS:
-        raise LiveInferenceProofError("native_latency_metrics_unverified")
-    if any(payload[key] > payload["total_duration"]
-           for key in ("load_duration", "prompt_eval_duration", "eval_duration")):
-        raise LiveInferenceProofError("native_latency_metrics_unverified")
-    result = {key + "_ms": round(payload[key] / 1_000_000, 3)
-              for key in keys[:4]}
-    result.update(prompt_tokens=payload["prompt_eval_count"],
-                  generated_tokens=payload["eval_count"],
-                  finish_reason=payload["done_reason"])
-    for prefix, count, duration in (
-        ("prompt", "prompt_eval_count", "prompt_eval_duration"),
-        ("generation", "eval_count", "eval_duration"),
-    ):
-        result[prefix + "_tokens_per_second"] = (
-            round(payload[count] * 1_000_000_000 / payload[duration], 3)
-            if payload[duration] > 0 else None
+    from ai_karen_engine.core.model_runtime.ollama_native_timing import (
+        NativeTimingEvidenceError, parse_ollama_native_timing,
+    )
+
+    try:
+        observation = parse_ollama_native_timing(
+            payload, model=model, max_output_tokens=_LATENCY_OUTPUT_TOKENS,
+            content_observed=content_observed,
         )
-    return result
+    except NativeTimingEvidenceError as exc:
+        raise LiveInferenceProofError(str(exc)) from None
+    return observation.to_diagnostics()
+
+
+def _compare_native_residency_pair(report: dict) -> dict:
+    """Compare the existing same-prompt pair without inferring causation.
+
+    Failed, truncated, unverified or revision-drifted trials cannot become
+    successful cold/warm comparisons. Differences are descriptive only:
+    output length, queueing, cache use and device work may still differ.
+    """
+    import math
+
+    scope = "isolated_same_prompt_native_pair_not_causal_or_production_proof"
+    unavailable = {"status": "unavailable", "scope": scope}
+    cold, resident = report.get("cold"), report.get("resident")
+    if not (
+        report.get("revision_consistent") is True
+        and isinstance(cold, dict) and isinstance(resident, dict)
+        and cold.get("status") == resident.get("status") == "observed"
+        and cold.get("finish_reason") == resident.get("finish_reason") == "stop"
+        and cold.get("pre_request_residency") == "not_listed"
+        and resident.get("pre_request_residency") == "listed"
+    ):
+        return unavailable
+    fields = ("wall_ms", "total_duration_ms", "load_duration_ms",
+              "prompt_eval_duration_ms", "eval_duration_ms")
+    for row in (cold, resident):
+        if any(type(row.get(key)) not in (int, float)
+               or not 0 <= row[key] <= 10**12 or not math.isfinite(row[key])
+               for key in fields):
+            return unavailable
+        if any(type(row.get(key)) is not int or not 0 <= row[key] <= 10**15
+               for key in ("prompt_tokens", "generated_tokens")):
+            return unavailable
+        if row["generated_tokens"] <= 0:
+            return unavailable
+    return {
+        "status": "observed", "scope": scope,
+        "cold_minus_resident_ms": {
+            key: round(cold[key] - resident[key], 3) for key in fields
+        },
+        "same_reported_prompt_count": cold["prompt_tokens"] == resident["prompt_tokens"],
+        "same_reported_generated_count": cold["generated_tokens"] == resident["generated_tokens"],
+        "causal_load_savings_proven": False,
+        "queue_duration_proven": False,
+    }
 
 
 def _representative_latency_messages() -> list[dict[str, str]]:
@@ -354,15 +380,28 @@ def _compact_latency_request() -> tuple[list[dict[str, str]], dict]:
     ], schema
 
 
-def _native_compact_calibration_request(case_id: str):
+def _native_compact_calibration_request(
+    case_id: str,
+    *,
+    allow_full_inventory: bool = False,
+):
     """Use actual compact request shape; no governed authority."""
-    from scripts.ci.premise_calibration_inventory import native_compact_calibration_case
+    from scripts.ci.premise_calibration_inventory import (
+        SEMANTIC_CALIBRATION_CASES,
+        native_compact_calibration_case,
+    )
     from ai_karen_engine.services.response.response_contracts import (
         CompactPremiseAssessmentInput, PremiseAssessmentInput,
     )
     from ai_karen_engine.services.response.response_prompt_builder import ResponsePromptBuilder
 
-    _, premise, candidate, expected = native_compact_calibration_case(case_id)
+    if allow_full_inventory:
+        matches = [case for case in SEMANTIC_CALIBRATION_CASES if case[0] == case_id]
+        if len(matches) != 1:
+            raise ValueError("native_semantic_case_not_selected")
+        _, premise, candidate, expected = matches[0]
+    else:
+        _, premise, candidate, expected = native_compact_calibration_case(case_id)
     binding = PremiseAssessmentInput(candidate, (premise,))
     compact = CompactPremiseAssessmentInput(binding)
     return binding, ResponsePromptBuilder.build_compact_premise_assessment_messages(compact), compact.to_response_schema(), expected
@@ -813,6 +852,7 @@ async def _measure_native_stream_latency(
     assessment_binding: PremiseAssessmentInput | None = None,
     compact_projection: bool = False,
     semantic_case_id: str | None = None,
+    allow_full_inventory: bool = False,
     formalization_probe: bool = False,
     compact_formalization: bool = False,
     typed_formalization: bool = False,
@@ -839,7 +879,10 @@ async def _measure_native_stream_latency(
             raise LiveInferenceProofError("native_formalization_fixture_unverified")
     elif semantic_case_id is not None:
         expected_binding, expected_messages, expected_schema, expected_label = (
-            _native_compact_calibration_request(semantic_case_id)
+            _native_compact_calibration_request(
+                semantic_case_id,
+                allow_full_inventory=allow_full_inventory,
+            )
         )
         if (not compact_projection or assessment_binding != expected_binding
                 or messages != expected_messages or response_schema != expected_schema):
@@ -993,21 +1036,250 @@ async def _latency_manifest(client: httpx.AsyncClient, model: str) -> str:
     return matches[0].manifest_sha256
 
 
+_STRUCTURED_COST_MODES = frozenset({
+    "schema",
+    "unconstrained",
+    "compact",
+    "formalization",
+    "formalization-compact",
+    "formalization-typed",
+})
+
+
+def _classify_execution_hardware(
+    *,
+    execution_environment: str,
+    daemon_backend: str | None = None,
+) -> tuple[str, dict]:
+    """Classify local vs hosted execution hardware without fabricating GPU claims."""
+    system = platform.system()
+    machine = platform.machine()
+    if execution_environment == "github_hosted_ci":
+        return "hosted_reference", {
+            "status": "not_probed_in_hosted_reference",
+            "accelerator_verified": False,
+        }
+    if system == "Darwin" and daemon_backend == "docker":
+        return "local_virtualized", {
+            "status": "not_available_in_macos_docker_vm",
+            "accelerator_verified": False,
+        }
+    if system == "Darwin":
+        if machine == "arm64":
+            return "local_accelerated", {
+                "status": "apple_silicon_native_metal_capable_unattested_per_call",
+                "accelerator_verified": False,
+                "architecture": machine,
+            }
+        return "local_cpu", {
+            "status": "not_detected",
+            "accelerator_verified": False,
+            "architecture": machine,
+        }
+    if system == "Linux":
+        if Path("/dev/nvidia0").exists():
+            return "local_accelerated", {
+                "status": "observed_nvidia_device_node",
+                "accelerator_verified": False,
+                "architecture": machine,
+            }
+        return "local_cpu", {
+            "status": "not_detected",
+            "accelerator_verified": False,
+            "architecture": machine,
+        }
+    return "local_cpu", {
+        "status": "unavailable",
+        "accelerator_verified": False,
+        "architecture": machine,
+    }
+
+
+def _verify_local_lab_endpoint_ownership(base_url: str) -> dict[str, str]:
+    """Enforce mandatory backend-specific endpoint ownership in local-lab mode.
+
+    Never trust an absent/unknown backend or an omitted PID/container identity.
+    Boundary inspection via lsof (native) or docker inspect (docker) is
+    point-in-time boundary evidence, not an atomic kernel socket lease; callers
+    must revalidate across inference and model-lifecycle boundaries.
+    """
+    parsed = urlsplit(base_url.strip())
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or not parsed.port
+    ):
+        raise LiveInferenceProofError("local_laboratory_endpoint_unverified")
+    if parsed.port == 11434 and os.environ.get("KAREN_LOCAL_OLLAMA_ALLOW_DEFAULT_PORT") != "true":
+        raise LiveInferenceProofError("local_laboratory_refuses_default_ollama_port")
+
+    backend = os.environ.get("KAREN_LOCAL_OLLAMA_BACKEND", "").strip()
+    if backend == "native":
+        expected_pid_raw = os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_PID", "").strip()
+        if not re.fullmatch(r"[1-9][0-9]*", expected_pid_raw):
+            raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified")
+        expected_pid = int(expected_pid_raw)
+        try:
+            os.kill(expected_pid, 0)
+        except OSError as exc:
+            raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified") from exc
+        try:
+            proc = subprocess.run(
+                ["lsof", "-nP", f"-iTCP:{parsed.port}", "-sTCP:LISTEN", "-Fpn"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified") from exc
+        if proc.returncode != 0:
+            raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified")
+        owners = 0
+        sockets = 0
+        expected_socket = f"n127.0.0.1:{parsed.port}"
+        for line in proc.stdout.splitlines():
+            if line == f"p{expected_pid}":
+                owners += 1
+            elif line == expected_socket:
+                sockets += 1
+            elif re.fullmatch(r"f[0-9]+", line):
+                continue
+            else:
+                raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified")
+        if owners != 1 or sockets != 1:
+            raise LiveInferenceProofError("local_laboratory_listener_ownership_unverified")
+        return {
+            "daemon_backend": "native",
+            "ownership_scope": "boundary_lsof_pid_check_not_atomic_socket_lease",
+        }
+
+    if backend == "docker":
+        expected_container = os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER", "").strip()
+        expected_image = os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE", "").strip()
+        if (
+            not re.fullmatch(r"[0-9a-f]{64}", expected_container)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_image)
+        ):
+            raise LiveInferenceProofError("local_laboratory_container_ownership_unverified")
+        try:
+            proc = subprocess.run(
+                ["docker", "inspect", "--type", "container", expected_container],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise LiveInferenceProofError("local_laboratory_container_ownership_unverified") from exc
+        if proc.returncode != 0:
+            raise LiveInferenceProofError("local_laboratory_container_ownership_unverified")
+        try:
+            inspected = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise LiveInferenceProofError("local_laboratory_container_ownership_unverified") from exc
+        if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], dict):
+            raise LiveInferenceProofError("local_laboratory_container_ownership_unverified")
+        container = inspected[0]
+        state = container.get("State")
+        ports = (container.get("NetworkSettings") or {}).get("Ports")
+        bindings = ports.get("11434/tcp") if isinstance(ports, dict) else None
+        if (
+            container.get("Id") != expected_container
+            or not isinstance(state, dict)
+            or state.get("Running") is not True
+            or container.get("Image") != expected_image
+            or not isinstance(bindings, list)
+            or len(bindings) != 1
+            or not isinstance(bindings[0], dict)
+            or bindings[0].get("HostIp") != "127.0.0.1"
+            or bindings[0].get("HostPort") != str(parsed.port)
+        ):
+            raise LiveInferenceProofError("local_laboratory_container_ownership_unverified")
+        return {
+            "daemon_backend": "docker",
+            "ownership_scope": "boundary_docker_container_inspect_not_atomic_socket_lease",
+        }
+
+    raise LiveInferenceProofError("local_laboratory_backend_unverified")
+
+
+def _authorize_latency_diagnostic(
+    *,
+    base_url: str,
+    timeout_seconds: float,
+    expected_manifest: str,
+    structured_cost_mode: str | None,
+) -> dict:
+    """Authorize isolated latency diagnostics for either hosted CI or local lab.
+
+    Hosted CI and local laboratory environments are mutually exclusive: local
+    laboratory opt-in is strictly prohibited inside GitHub Actions or generic
+    CI so CI safeguards cannot be weakened or bypassed, and local evidence
+    always records explicit non-CI provenance.
+    """
+    github_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    generic_ci = os.environ.get("CI") == "true"
+    github_hosted = github_actions and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    ci_latency = os.environ.get("KAREN_CI_OLLAMA_LATENCY_PROOF") == "enabled"
+    ci_scheduling_env = os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") == "enabled"
+    local_lab = os.environ.get("KAREN_LOCAL_OLLAMA_DIAGNOSTIC") == "enabled"
+
+    if local_lab and (github_actions or generic_ci):
+        raise LiveInferenceProofError("local_laboratory_diagnostic_prohibited_in_ci")
+    if local_lab and (ci_scheduling_env or ci_latency):
+        raise LiveInferenceProofError("ambiguous_diagnostic_execution_environment")
+    if (
+        not (ci_latency or local_lab)
+        or timeout_seconds != _LATENCY_SECONDS
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)
+    ):
+        raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
+
+    ownership_info = _verify_local_lab_endpoint_ownership(base_url) if local_lab else None
+
+    if structured_cost_mode is not None:
+        if structured_cost_mode not in _STRUCTURED_COST_MODES:
+            raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
+        ci_structured_authorized = ci_scheduling_env and github_hosted
+        if not (ci_structured_authorized or local_lab):
+            raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
+
+    if local_lab:
+        execution_environment = "local_laboratory_not_ci_acceptance"
+    elif github_hosted:
+        execution_environment = "github_hosted_ci"
+    else:
+        execution_environment = "isolated_non_ci_probe"
+
+    daemon_backend = ownership_info["daemon_backend"] if ownership_info else None
+    hardware_classification, gpu_detection = _classify_execution_hardware(
+        execution_environment=execution_environment,
+        daemon_backend=daemon_backend,
+    )
+
+    return {
+        "execution_environment": execution_environment,
+        "hardware_classification": hardware_classification,
+        "gpu_detection": gpu_detection,
+        **({"endpoint_ownership_scope": ownership_info["ownership_scope"]} if ownership_info else {}),
+        "execution_platform": {
+            "system": platform.system(),
+            "machine": platform.machine(),
+        },
+        "comparable_reference_budget": (
+            timeout_seconds == _LATENCY_SECONDS
+            and _LATENCY_OUTPUT_TOKENS == 512
+        ),
+        "ci_acceptance_eligible": False,
+        "ci_hosted_provenance": github_hosted and not local_lab,
+    }
+
+
 async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                            report_path: Path, expected_manifest: str,
                            structured_cost_mode: str | None = None,
                            semantic_case_id: str | None = None) -> dict:
-    if (os.environ.get("KAREN_CI_OLLAMA_LATENCY_PROOF") != "enabled"
-            or timeout_seconds != _LATENCY_SECONDS
-            or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest)):
-        raise LiveInferenceProofError("isolated_latency_diagnostic_not_authorized")
-    if structured_cost_mode is not None and (
-        structured_cost_mode not in {"schema", "unconstrained", "compact", "formalization", "formalization-compact", "formalization-typed"}
-        or os.environ.get("KAREN_CI_OLLAMA_SCHEDULING_PROOF") != "enabled"
-        or os.environ.get("GITHUB_ACTIONS") != "true"
-        or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
-    ):
-        raise LiveInferenceProofError("isolated_structured_cost_not_authorized")
+    provenance = _authorize_latency_diagnostic(
+        base_url=base_url,
+        timeout_seconds=timeout_seconds,
+        expected_manifest=expected_manifest,
+        structured_cost_mode=structured_cost_mode,
+    )
     semantic_fixture = None
     formalization_mode = structured_cost_mode in {"formalization", "formalization-compact", "formalization-typed"}
     if formalization_mode and semantic_case_id is None:
@@ -1015,11 +1287,18 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
     if semantic_case_id is not None:
         if structured_cost_mode not in {"compact", "formalization", "formalization-compact", "formalization-typed"}:
             raise LiveInferenceProofError("native_semantic_mode_unverified")
-        builder = (_native_typed_formalization_request if structured_cost_mode == "formalization-typed"
-                   else _native_compact_formalization_request if structured_cost_mode == "formalization-compact"
-                   else _native_formalization_calibration_request if formalization_mode
-                   else _native_compact_calibration_request)
-        semantic_fixture = builder(semantic_case_id)
+        if structured_cost_mode == "compact":
+            semantic_fixture = _native_compact_calibration_request(
+                semantic_case_id,
+                allow_full_inventory=(
+                    provenance["execution_environment"] == "local_laboratory_not_ci_acceptance"
+                ),
+            )
+        else:
+            builder = (_native_typed_formalization_request if structured_cost_mode == "formalization-typed"
+                       else _native_compact_formalization_request if structured_cost_mode == "formalization-compact"
+                       else _native_formalization_calibration_request)
+            semantic_fixture = builder(semantic_case_id)
     endpoint = _get_local_endpoint(base_url, model, timeout_seconds)
     report = {
         "scope": "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance",
@@ -1031,6 +1310,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
         "representative_resident": {"status": "not_run"},
         "structured_resident": {"status": "not_run"},
         "queue_duration_proven": False, "executed_model_revision_proven": False,
+        **provenance,
     }
     if structured_cost_mode is not None:
         report["structured_cost_mode"] = structured_cost_mode
@@ -1059,6 +1339,12 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
     if formalization_mode:
         from scripts.ci.reviewed_formalization import formalization_comparison_inventory_sha256
         report["reviewed_inventory_sha256"] = formalization_comparison_inventory_sha256()
+    is_local_lab = provenance["execution_environment"] == "local_laboratory_not_ci_acceptance"
+
+    def _require_owned_endpoint() -> None:
+        if is_local_lab:
+            _verify_local_lab_endpoint_ownership(base_url)
+
     async with httpx.AsyncClient(
         base_url=endpoint.base_url.removesuffix("/v1").rstrip("/"),
         timeout=httpx.Timeout(_LATENCY_SECONDS), trust_env=False,
@@ -1066,35 +1352,51 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
     ) as native:
         try:
             async with asyncio.timeout(_LATENCY_SECONDS):
+                _require_owned_endpoint()
                 before = await _latency_manifest(native, model)
                 if before != expected_manifest:
                     raise LiveInferenceProofError("native_latency_revision_unverified")
+                _require_owned_endpoint()
                 await _unload(native, model, wait_seconds=_LATENCY_SECONDS)
+                _require_owned_endpoint()
                 if (await _is_loaded(native, model))[0]:
                     raise LiveInferenceProofError("native_latency_cold_unverified")
             report["manifest_sha256"] = before
-            report["cold"] = await _measure_native_latency(native, model)
+            _require_owned_endpoint()
+            report["cold"] = {
+                **await _measure_native_latency(native, model),
+                "pre_request_residency": "not_listed",
+                "residency_scope": "native_inventory_before_dispatch_not_execution_attestation",
+            }
             # A cancelled or invalid request is not known to have retired.
             # Do not dispatch another trial after such a result.
             if report["cold"]["status"] == "observed":
                 async with asyncio.timeout(_LATENCY_SECONDS):
+                    _require_owned_endpoint()
                     resident, _ = await _is_loaded(native, model)
                     if await _latency_manifest(native, model) != before:
                         raise LiveInferenceProofError("native_latency_revision_unverified")
                     if resident:
                         report["resident"] = {"status": "eligible"}
                 if report["resident"]["status"] == "eligible":
-                    report["resident"] = await _measure_native_latency(native, model)
+                    _require_owned_endpoint()
+                    report["resident"] = {
+                        **await _measure_native_latency(native, model),
+                        "pre_request_residency": "listed",
+                        "residency_scope": "native_inventory_before_dispatch_not_execution_attestation",
+                    }
             # Compare the completed small resident request with a synthetic
             # assembled-shape request. Never dispatch after an uncertain
             # terminal, lost residency, or changed installed manifest.
             if structured_cost_mode is None and report["resident"]["status"] == "observed":
                 async with asyncio.timeout(_LATENCY_SECONDS):
+                    _require_owned_endpoint()
                     resident, _ = await _is_loaded(native, model)
                     if await _latency_manifest(native, model) != before:
                         raise LiveInferenceProofError("native_latency_revision_unverified")
                 if resident:
                     messages = _representative_latency_messages()
+                    _require_owned_endpoint()
                     report["representative_resident"] = {
                         "workload_scope": "synthetic_source_owned_prompt_shape",
                         "messages": len(messages),
@@ -1107,6 +1409,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
             prerequisite = "resident" if structured_cost_mode else "representative_resident"
             if report[prerequisite]["status"] == "observed":
                 async with asyncio.timeout(_LATENCY_SECONDS):
+                    _require_owned_endpoint()
                     resident, _ = await _is_loaded(native, model)
                     if await _latency_manifest(native, model) != before:
                         raise LiveInferenceProofError("native_latency_revision_unverified")
@@ -1120,6 +1423,7 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                     elif compact:
                         messages, schema = _compact_latency_request()
                     schema_requested = structured_cost_mode != "unconstrained"
+                    _require_owned_endpoint()
                     report["structured_resident"] = {
                         "workload_scope": "synthetic_native_schema_generation_not_assessment",
                         "messages": len(messages),
@@ -1156,21 +1460,37 @@ async def diagnose_latency(*, base_url: str, model: str, timeout_seconds: float,
                                 _structured_latency_binding() if structured_cost_mode else None
                             ),
                             compact_projection=compact, semantic_case_id=semantic_case_id,
+                            allow_full_inventory=(
+                                provenance["execution_environment"] == "local_laboratory_not_ci_acceptance"
+                            ),
                             formalization_probe=formalization_mode,
                             compact_formalization=structured_cost_mode == "formalization-compact",
                             typed_formalization=structured_cost_mode == "formalization-typed",
                         ),
                     }
             async with asyncio.timeout(_LATENCY_SECONDS):
+                _require_owned_endpoint()
                 report["revision_consistent"] = (
                     await _latency_manifest(native, model) == before
                 )
+        except LiveInferenceProofError as exc:
+            report["revision_consistent"] = False
+            if str(exc).startswith("local_laboratory_"):
+                report["diagnostic_status"] = "ownership_unverified"
+                if report["resident"]["status"] == "eligible":
+                    report["resident"] = {"status": "not_run"}
+                report["cold_resident_comparison"] = _compare_native_residency_pair(report)
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+                raise
+            report["diagnostic_status"] = "unavailable"
         except Exception:
             # Keep already observed bounded evidence, but no qualification.
             report["revision_consistent"] = False
             report["diagnostic_status"] = "unavailable"
     if report["resident"]["status"] == "eligible":
         report["resident"] = {"status": "not_run"}
+    report["cold_resident_comparison"] = _compare_native_residency_pair(report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n",
                            encoding="utf-8")
@@ -1184,6 +1504,13 @@ async def run(
     timeout_seconds: float,
     report_path: Path,
 ) -> dict:
+    local_lab = os.environ.get("KAREN_LOCAL_OLLAMA_DIAGNOSTIC") == "enabled"
+
+    def _require_owned_endpoint() -> None:
+        if local_lab:
+            _verify_local_lab_endpoint_ownership(base_url)
+
+    _require_owned_endpoint()
     endpoint = _get_local_endpoint(base_url, model, timeout_seconds)
     native_root = base_url.removesuffix("/v1").rstrip("/")
     a_stream = None
@@ -1196,6 +1523,7 @@ async def run(
         trust_env=False,
         follow_redirects=False,
     ) as native:
+        _require_owned_endpoint()
         inventory = _native_models(
             await _native_json(native, "GET", "/api/tags"), key="name",
         )
@@ -1205,6 +1533,7 @@ async def run(
         try:
             # All actual generated tokens come through Karen's existing
             # canonical model transport, not a test synthetic token source.
+            _require_owned_endpoint()
             warm_stream = _inference_stream(
                 endpoint, model, "Explain in one sentence why a compass is useful.", 64,
             )
@@ -1271,14 +1600,17 @@ async def run(
             if resident_after_cancel and size_after_cancel <= 0:
                 raise LiveInferenceProofError("Malformed resident model memory evidence")
 
+            _require_owned_endpoint()
             unloaded_ms = await _unload(
                 native, model, wait_seconds=min(30.0, timeout_seconds),
             )
+            _require_owned_endpoint()
             unloaded, _ = await _is_loaded(native, model)
             if unloaded:
                 raise LiveInferenceProofError("Ollama kept weights after explicit unload")
 
             # The cold retry must reload and run the *same installed model*.
+            _require_owned_endpoint()
             cold_stream = _inference_stream(
                 endpoint, model,
                 "In one sentence, explain the purpose of a lighthouse.",

@@ -8,7 +8,7 @@ Pure logic only.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .contracts import (
     BeliefClaim,
@@ -22,6 +22,10 @@ from .contracts import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 class ContradictionDetector:
@@ -51,7 +55,7 @@ class ContradictionDetector:
                     severity=self._severity(ev),
                     description=self._contradiction_description(claim, ev, nature),
                     evidence_refs=[ev.evidence_id],
-                    detected_at=datetime.utcnow(),
+                    detected_at=datetime.now(timezone.utc),
                     tenant_id=claim.tenant_id,
                 )
             )
@@ -85,7 +89,7 @@ class ContradictionDetector:
                 nature=nature,
                 severity=severity,
                 description=f"Claims disagree on {claim_a.predicate}: '{claim_a.object}' vs '{claim_b.object}'",
-                detected_at=datetime.utcnow(),
+                detected_at=datetime.now(timezone.utc),
                 tenant_id=claim_a.tenant_id,
             )
 
@@ -99,7 +103,7 @@ class ContradictionDetector:
                 nature=nature,
                 severity="medium",
                 description=f"Related claims disagree: '{claim_a.predicate}' vs '{claim_b.predicate}'",
-                detected_at=datetime.utcnow(),
+                detected_at=datetime.now(timezone.utc),
                 tenant_id=claim_a.tenant_id,
             )
 
@@ -170,7 +174,7 @@ class ContradictionDetector:
         if claim_time is None or ev_time is None:
             return ContradictionNature.CONTRADICTION
 
-        gap_days = abs((ev_time - claim_time).total_seconds()) / 86400.0
+        gap_days = abs((_utc(ev_time) - _utc(claim_time)).total_seconds()) / 86400.0
         if gap_days >= self.TEMPORAL_SUPERSESSION_WINDOW:
             return ContradictionNature.CHANGE_OVER_TIME
 
@@ -191,7 +195,7 @@ class ContradictionDetector:
         if time_a is None or time_b is None:
             return ContradictionNature.CONTRADICTION
 
-        gap_days = abs((time_b - time_a).total_seconds()) / 86400.0
+        gap_days = abs((_utc(time_b) - _utc(time_a)).total_seconds()) / 86400.0
         if gap_days >= self.TEMPORAL_SUPERSESSION_WINDOW:
             return ContradictionNature.CHANGE_OVER_TIME
 
@@ -203,7 +207,7 @@ class ContradictionDetector:
         new_time = new_claim.temporal.last_verified_at or new_claim.temporal.asserted_at
         if old_time is None or new_time is None:
             return 0.0
-        return abs((new_time - old_time).total_seconds()) / 86400.0
+        return abs((_utc(new_time) - _utc(old_time)).total_seconds()) / 86400.0
 
     def _subjects_overlap(self, subj_a: str, subj_b: str) -> bool:
         words_a = set(subj_a.lower().split())

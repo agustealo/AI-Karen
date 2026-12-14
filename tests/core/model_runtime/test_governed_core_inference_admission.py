@@ -11,7 +11,7 @@ import asyncio
 import json
 import threading
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import fields, replace
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -106,6 +106,7 @@ def _scope(
             "authorized_tenant_id": context.tenant_id,
             "authorized_session_id": context.session_id,
             "correlation_id": context.correlation_id,
+            "max_duration_ms": max_duration_ms,
             "max_model_calls": plan.budget.max_model_calls,
             "max_tool_calls": plan.budget.max_tool_calls,
             "allowed_tools": list(allowed_tools),
@@ -1218,7 +1219,7 @@ def _owned_worker_fixture(monkeypatch, native, worker):
             endpoint_type=endpoint.endpoint_type, model=endpoint.default_model,
             runtime_engine=endpoint.runtime_engine.value, base_url=endpoint.base_url,
         )
-        provider = object.__new__(TransformersRuntime)
+        provider = TransformersRuntime()
         def selected_worker(prompt, *, required_model, before_generate, **kwargs):
             assert required_model == endpoint.default_model
             before_generate()
@@ -1672,7 +1673,7 @@ async def test_workflow_authority_revocation_invalidates_copied_task_context():
 
 def _workflow_transport(monkeypatch, admission, *, available=True, observed_model="model-a",
                         preferred_provider="ollama-local", disable_primary=False,
-                        retry_secondary=False):
+                        retry_secondary=False, streaming=False):
     from ai_karen_engine.core.expression.gateway import ExpressionGateway
     from ai_karen_engine.core.expression.settings import EngineConfig, ExpressionSettings
     from ai_karen_engine.core.model_runtime import provider_registry_service
@@ -1687,6 +1688,7 @@ def _workflow_transport(monkeypatch, admission, *, available=True, observed_mode
     endpoint = replace(
         endpoint, default_model="model-a",
         capabilities=("chat_completion", "text_generation"),
+        supports_streaming=streaming,
     )
     endpoints = {endpoint.provider_id: endpoint}
     if retry_secondary:
@@ -2484,6 +2486,8 @@ async def test_expression_admitted_deadline_discards_late_transport_result(monke
     assert entered == ["ollama-local"]
     assert attempts == []
     assert admission.meter.model_calls == 1
+    assert admission.meter.reserved_output_tokens == 12
+    assert admission.meter.output_tokens == 0
 
 
 @pytest.mark.asyncio
@@ -2582,7 +2586,7 @@ async def test_direct_native_observation_uses_actual_library_call_and_owned_term
             def __call__(self, *args, **kwargs):
                 return compute(*args, **kwargs)
 
-        provider = object.__new__(native.TransformersRuntime)
+        provider = native.TransformersRuntime()
         provider._pipeline = Pipeline()
         provider.model_path = endpoint.default_model
         provider._transformers_available = True
@@ -2999,6 +3003,247 @@ async def test_governed_structured_transport_issues_only_observed_completion(mon
         with pytest.raises(PermissionError, match="already_active_or_issued"):
             await invoke()
         assert len(requests) == admission.meter.model_calls == 1
+        assert admission.meter.reserved_output_tokens == 64
+        assert admission.meter.output_tokens == 0
         return
     assert admission.structured_transport_completion is None
     assert admission._structured_transport_active is False
+    assert admission.meter.reserved_output_tokens == (0 if case in {"foreign_request", "foreign_endpoint"} else 64)
+    assert admission.meter.output_tokens == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field_name", [item.name for item in fields(ExecutionBudget)])
+async def test_initial_budget_dimensions_are_bounded_by_real_issuer(field_name):
+    issuer = RuntimePolicyEnforcer()
+    request = PolicyEvaluationRequest(
+        user_id="budget-scope-user",
+        tenant_id="budget-scope-tenant",
+        session_id="budget-scope-session",
+        correlation_id=f"budget-scope-{uuid4().hex}",
+        max_model_calls=2,
+        execution_topology={"max_steps": 4},
+    )
+    decision = await issuer.evaluate(request)
+    assert decision.allowed
+    context = ChatExecutionContext(
+        user_id=request.user_id, tenant_id=request.tenant_id,
+        session_id=request.session_id, correlation_id=request.correlation_id,
+        request_id=f"budget-scope-request-{uuid4().hex}",
+        authenticated_user=UserData(
+            user_id=request.user_id, tenant_id=request.tenant_id,
+            roles=["user"], permissions=[], is_active=True, is_verified=True,
+        ),
+    )
+    issuer.bind_chat_model_policy(context=context, decision=decision)
+    original = decision.to_authorized_plan()
+    ceiling = getattr(original.budget, field_name)
+    for invalid in (ceiling + 1, -1, True, 1.0):
+        budget = replace(original.budget, **{field_name: invalid})
+        plan = replace(original, budget=budget)
+        meter = ExecutionBudgetMeter(budget)
+        assert not issuer.verifies_chat_model_policy(context=context, plan=plan)
+        with pytest.raises(PermissionError, match="authority_invalid"):
+            context.bind_runtime_model_authority(plan, meter)
+        assert context.original_runtime_model_plan(meter) is None
+
+    narrowed = max(0, ceiling - 1)
+    plan = replace(original, budget=replace(original.budget, **{field_name: narrowed}))
+    meter = ExecutionBudgetMeter(plan.budget)
+    context.bind_runtime_model_authority(plan, meter)
+    assert context.original_runtime_model_plan(meter) is plan
+    setattr(plan.budget, field_name, ceiling + 1)
+    assert context.original_runtime_model_plan(meter) is None
+    setattr(plan.budget, field_name, narrowed)
+    assert context.original_runtime_model_plan(meter) is plan
+
+
+@pytest.mark.asyncio
+async def test_governed_http_repeated_requests_cannot_exceed_output_capacity(monkeypatch):
+    _, attempts, _ = _local_manager(monkeypatch)
+    admission = _scope(calls=3)
+    request = InferenceRequest(
+        messages=[{"role": "user", "content": "bounded output"}],
+        max_tokens=3000, execution_admission=admission,
+    )
+    result = await ModelManagerInferencePort().generate(request)
+    assert result.text == "actual observed output"
+    assert admission.meter.reserved_output_tokens == 3000
+    # The mock wire response carries no usage: a capacity reservation must
+    # not be presented as measured provider consumption or refunded.
+    assert admission.meter.output_tokens == 0
+    with pytest.raises(RuntimeError, match="budget_exhausted"):
+        await ModelManagerInferencePort().generate(request)
+    assert len(attempts) == 1
+    assert admission.meter.model_calls == 1
+    assert admission.meter.reserved_output_tokens == 3000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [
+    "text", "stream", "buffered", "fallback", "fallback_budget",
+    "partial", "budget", "cancel", "revoked",
+])
+async def test_consumer_chat_http_uses_original_admission_for_each_attempt(monkeypatch, mode):
+    """Real ChatRuntime -> gateway -> HTTP adapter with controlled wire bytes."""
+    from unittest.mock import AsyncMock
+
+    from ai_karen_engine.core.expression.errors import (
+        EngineUnavailableError, ExecutionAdmissionRejected,
+    )
+    from ai_karen_engine.core.runtime import composition
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionRequest
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+
+    admission = _scope(calls=3)
+    monkeypatch.setattr(
+        "ai_karen_engine.core.runtime.chat_runtime.local_only_mode_enabled", lambda: False,
+    )
+    original_client = httpx.AsyncClient
+    _workflow_transport(
+        monkeypatch, admission, retry_secondary=mode in {"fallback", "fallback_budget", "partial"},
+        streaming=mode not in {"text", "buffered"},
+    )
+    gateway = composition.get_expression_gateway()
+    runtime = object.__new__(ChatRuntime)
+    runtime._composition = SimpleNamespace(
+        expression_gateway=gateway,
+        runtime_policy=admission.authenticated_context.__dict__["_runtime_policy_issuance"][0],
+    )
+    runtime._emitter = SimpleNamespace(emit=lambda *args, **kwargs: None)
+    runtime._assemble_prompt_with_telemetry = AsyncMock(return_value=(
+        [{"role": "user", "content": "Explain the result."}],
+        {"assembly_duration_ms": 0.0},
+    ))
+    request = ChatExecutionRequest(
+        context=admission.authenticated_context,
+        messages=[{"role": "user", "content": "Explain the result."}],
+        preferred_provider="ollama-local", preferred_model="model-a", max_tokens=64,
+    )
+    decision = ExecutionDecision()
+    plan, meter = admission.plan, admission.meter
+    attempts, visible = [], []
+    entered, closed = asyncio.Event(), asyncio.Event()
+    if mode == "fallback_budget":
+        assert await meter.reserve_model_execution(output_token_limit=4000)
+    initial_calls = meter.model_calls
+    initial_capacity = meter.reserved_output_tokens
+
+    def chunk(text=None, finish=None):
+        delta = {"content": text} if text is not None else {}
+        return "data: " + json.dumps({
+            "model": "model-a",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }) + "\n\n"
+
+    class Paused(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield chunk("Visible answer").encode()
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            closed.set()
+
+    def respond(wire):
+        body = json.loads(wire.content)
+        attempts.append((wire.url.port, body))
+        assert body["max_tokens"] == 64
+        assert meter.model_calls == initial_calls + len(attempts)
+        assert meter.reserved_output_tokens == initial_capacity + 64 * len(attempts)
+        if mode in {"fallback", "fallback_budget"} and wire.url.port == 11434:
+            return httpx.Response(503)
+        if mode == "cancel":
+            return httpx.Response(
+                200, stream=Paused(), headers={"content-type": "text/event-stream"},
+            )
+        if not body["stream"]:
+            return httpx.Response(200, json={
+                "model": "model-a",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "Visible answer"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"completion_tokens": 3},
+            })
+        payload = chunk("Visible answer")
+        if mode == "revoked":
+            payload += chunk(" revoked")
+        payload += chunk(finish="stop")
+        if mode != "partial":
+            payload += "data: " + json.dumps({
+                "model": "model-a", "choices": [],
+                "usage": {"completion_tokens": 3},
+            }) + "\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, text=payload, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    async def sink(text):
+        visible.append(text)
+        if mode == "revoked":
+            admission.authenticated_context.authenticated_user.is_active = False
+        elif mode == "cancel":
+            entered.set()
+            await asyncio.Event().wait()
+
+    async def invoke():
+        return await runtime._run_simple(
+            request, decision, plan, meter, token_sink=None if mode == "text" else sink,
+        )
+
+    if mode == "budget":
+        assert await meter.reserve_model_execution(output_token_limit=4090)
+        with pytest.raises(ExecutionAdmissionRejected, match="budget_exhausted"):
+            await invoke()
+        assert not attempts and not visible
+        assert meter.model_calls == 1 and meter.reserved_output_tokens == 4090
+    elif mode == "fallback_budget":
+        with pytest.raises(ExecutionAdmissionRejected, match="budget_exhausted"):
+            await invoke()
+        assert len(attempts) == 1 and not visible
+        assert meter.model_calls == 2 and meter.reserved_output_tokens == 4064
+    elif mode == "cancel":
+        task = asyncio.create_task(invoke())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert closed.is_set()
+        finally:
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        assert len(attempts) == meter.model_calls == 1
+        assert meter.reserved_output_tokens == 64
+    elif mode == "revoked":
+        with pytest.raises(PermissionError):
+            await invoke()
+        assert visible == ["Visible answer"]
+        assert len(attempts) == meter.model_calls == 1
+        assert meter.reserved_output_tokens == 64
+    elif mode == "partial":
+        with pytest.raises(EngineUnavailableError, match="partial_provider_stream_unverified"):
+            await invoke()
+        assert visible == ["Visible answer"]
+        assert len(attempts) == meter.model_calls == 1
+        assert meter.reserved_output_tokens == 64
+    else:
+        text, metadata = await invoke()
+        expected = 2 if mode == "fallback" else 1
+        assert text == "Visible answer"
+        assert metadata["actual_model"] == "model-a"
+        assert metadata["actual_provider"] == (
+            "llamacpp-server" if mode == "fallback" else "ollama-local"
+        )
+        assert metadata["usage"]["completion_tokens"] == 3
+        assert len(attempts) == meter.model_calls == expected
+        assert meter.reserved_output_tokens == 64 * expected
+        assert visible == ([] if mode in {"text", "buffered"} else ["Visible answer"])
+    assert meter.external_requests == 0
+    assert meter.output_tokens == 0

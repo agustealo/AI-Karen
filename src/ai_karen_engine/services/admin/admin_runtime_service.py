@@ -78,6 +78,8 @@ class AdminRuntimeService:
                 "consecutive_failures": health.consecutive_failures,
                 "checked_at": health.checked_at.isoformat() if health.checked_at else None,
             }
+            if getattr(health, "evidence_scope", None) is not None:
+                deps[name]["evidence_scope"] = health.evidence_scope
         self._audit_mutation(
             action="status_read",
             operator_id=operator_id,

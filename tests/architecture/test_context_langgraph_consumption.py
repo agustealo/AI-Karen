@@ -81,7 +81,54 @@ def test_langgraph_delegates_canonical_prompt_and_provider_execution_to_runtime(
     assert "ProviderRuntime" not in workflow_runtime
     assert "execute_chat(" not in workflow_runtime
     assert "await engine.generate(task)" in gateway
-    assert "await admission.reserve_transport(endpoint" in engine
+    # Parse OpenAICompatibleEngine.generate structurally so multiline formatting
+    # never breaks the contract while preserving strict pre-dispatch reservation order.
+    import ast
+
+    engine_tree = ast.parse(engine)
+    engine_cls = next(
+        node for node in engine_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "OpenAICompatibleEngine"
+    )
+    generate_fn = next(
+        node for node in engine_cls.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "generate"
+    )
+    reserve_calls = [
+        node for node in ast.walk(generate_fn)
+        if isinstance(node, ast.Await)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and isinstance(node.value.func.value, ast.Name)
+        and node.value.func.value.id == "admission"
+        and node.value.func.attr == "reserve_transport"
+        and len(node.value.args) >= 1
+        and isinstance(node.value.args[0], ast.Name)
+        and node.value.args[0].id == "endpoint"
+        and any(kw.arg == "max_tokens" for kw in node.value.keywords)
+    ]
+    assert len(reserve_calls) == 1
+    reserve_lineno = reserve_calls[0].lineno
+    governed_deadlines = [
+        node.lineno for node in ast.walk(generate_fn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "admission"
+        and node.func.attr == "admitted_execution_deadline"
+    ]
+    assert governed_deadlines and all(reserve_lineno < line for line in governed_deadlines)
+    governed_dispatches = [
+        node.lineno for node in ast.walk(generate_fn)
+        if isinstance(node, ast.Await)
+        and isinstance(node.value, ast.Call)
+        and (
+            (isinstance(node.value.func, ast.Name) and node.value.func.id == "execute_provider_endpoint")
+            or (isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "_stream_text_transport")
+        )
+        and node.lineno > reserve_lineno
+    ]
+    assert governed_dispatches
     assert "await execute_provider_endpoint(" in engine
 
     # LLMRouter remains selection-only; governed workflow execution belongs

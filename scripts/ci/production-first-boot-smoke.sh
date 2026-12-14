@@ -70,6 +70,11 @@ if [[ "${REVIEWED_CANDIDATE_ELICITATION}" == "true" && "${COMPACT_COMPARISON}" !
   echo "Reviewed candidate elicitation requires an isolated assessment diagnostic" >&2
   exit 1
 fi
+FIRST_RUN_BROWSER_PROOF="${KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF:-false}"
+if [[ "${FIRST_RUN_BROWSER_PROOF}" != "true" && "${FIRST_RUN_BROWSER_PROOF}" != "false" ]]; then
+  echo "Invalid disposable first-run browser proof flag" >&2
+  exit 1
+fi
 COMMS_BROWSER_PROOF="${KAREN_SMOKE_COMMS_BROWSER_PROOF:-false}"
 STANDALONE_TASK_PROOF="${KAREN_SMOKE_STANDALONE_TASK_PROOF:-false}"
 if [[ "${STANDALONE_TASK_PROOF}" != "true" && "${STANDALONE_TASK_PROOF}" != "false" ]]; then
@@ -78,6 +83,10 @@ if [[ "${STANDALONE_TASK_PROOF}" != "true" && "${STANDALONE_TASK_PROOF}" != "fal
 fi
 if [[ "${STANDALONE_TASK_PROOF}" == "true" && -n "${LIVE_MODEL_BASE_URL}" ]]; then
   echo "Standalone save proof must not depend on live-model inference" >&2
+  exit 1
+fi
+if [[ "${FIRST_RUN_BROWSER_PROOF}" == "true" && ( -n "${LIVE_MODEL_BASE_URL}" || "${COMMS_BROWSER_PROOF}" == "true" || "${STANDALONE_TASK_PROOF}" == "true" ) ]]; then
+  echo "First-run browser recovery requires its own disposable smoke invocation" >&2
   exit 1
 fi
 if [[ "${COMMS_BROWSER_PROOF}" != "true" && "${COMMS_BROWSER_PROOF}" != "false" ]]; then
@@ -432,11 +441,31 @@ assert payload.get("message") == "First-run setup required", payload
 PY
 
 echo "[smoke] creating and authenticating first durable owner"
+if [[ "${FIRST_RUN_BROWSER_PROOF}" == "true" ]]; then
+  initial_owner_count="$(docker exec "${POSTGRES_CONTAINER}" \
+    psql -At -U "${DB_USER}" -d "${DB_NAME}" \
+    -c "SELECT COUNT(*) FROM auth_users;")"
+  if [[ "${initial_owner_count}" != "0" ]]; then
+    echo "First-run browser proof requires exactly zero durable users" >&2
+    exit 1
+  fi
+  KAREN_FIRST_RUN_EMAIL="${ADMIN_EMAIL}" KAREN_FIRST_RUN_PASSWORD="${ADMIN_PASSWORD}" \
+    KAREN_FIRST_RUN_NAME="${ADMIN_NAME}" KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF=true \
+    "${PYTHON_BIN}" scripts/ci/first_run_browser_smoke.py \
+    --api-container "${API_CONTAINER}" --network "${NETWORK}" --api-url "${BASE_URL}"
+  # Browser proved committed creation and cookie-authenticated recovery.
+  # Reuse canonical login for the remaining unchanged HTTP/DB assertions.
+  setup_json="$(curl -fsS -c "${COOKIE_JAR}" \
+    -H 'Content-Type: application/json' \
+    -d "{\"email\":\"${ADMIN_EMAIL}\",\"password\":\"${ADMIN_PASSWORD}\"}" \
+    "${BASE_URL}/api/auth/login")"
+else
 setup_json="$(curl -fsS \
   -c "${COOKIE_JAR}" \
   -H 'Content-Type: application/json' \
   -d "{\"email\":\"${ADMIN_EMAIL}\",\"password\":\"${ADMIN_PASSWORD}\",\"confirm_password\":\"${ADMIN_PASSWORD}\",\"full_name\":\"${ADMIN_NAME}\"}" \
   "${BASE_URL}/api/auth/first-run/setup")"
+fi
 "${PYTHON_BIN}" - "${setup_json}" <<'PY'
 import json
 import sys

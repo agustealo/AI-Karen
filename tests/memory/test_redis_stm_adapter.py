@@ -301,3 +301,95 @@ async def test_live_redis_ordered_episode_writers():
         await adapters[0].delete_slot(scope=scope, slot=STMSlot.ACTIVE_EPISODE)
         for manager in managers:
             await manager._client.aclose()
+
+@pytest.mark.asyncio
+async def test_default_stm_observes_replaced_canonical_redis_manager(monkeypatch):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.platform.memory.redis import stm_adapter
+
+    before, after = FakeRedisManager(), FakeRedisManager()
+    before.is_healthy = AsyncMock(return_value=False)
+    after.is_healthy = AsyncMock(return_value=True)
+    current = [before]
+    monkeypatch.setattr(stm_adapter, "get_redis_manager", lambda: current[0])
+    default = RedisSTMAdapter()
+    explicit = RedisSTMAdapter(redis_manager=before)
+    assert await default.probe_connection_readiness() is False
+    current[0] = after
+    assert await default.probe_connection_readiness() is True
+    assert await explicit.probe_connection_readiness() is False
+    scope = STMScope(tenant_id="tenant", user_id="user", session_id="session")
+    assert await default.put_slot(scope=scope, slot=STMSlot.WORKING_STATE, value={"ok": True})
+    assert not before.values
+    assert len(after.values) == 1
+    after._degraded = True
+    assert await default.probe_connection_readiness() is False
+
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing", "degraded", "set_error", "negative", "replaced"])
+async def test_event_backed_stm_projection_requires_current_redis_ack(failure):
+    from unittest.mock import AsyncMock, MagicMock
+    from ai_karen_engine.core.memory.projections.hot_state_worker import HotStateWorker
+    from ai_karen_engine.platform.memory.redis.redis_connection_manager import RedisConnectionManager
+
+    manager = RedisConnectionManager()
+    client = MagicMock()
+    client.set = AsyncMock(return_value=True)
+    manager._client = client
+    manager._handle_connection_error = AsyncMock()
+    if failure == "missing":
+        manager._client = None
+    elif failure == "degraded":
+        manager._degraded_mode = True
+    elif failure == "set_error":
+        client.set.side_effect = ConnectionError("unavailable")
+    elif failure == "negative":
+        client.set.return_value = False
+    else:
+        async def replace_connection(*args, **kwargs):
+            manager._client = MagicMock()
+            return True
+        client.set.side_effect = replace_connection
+
+    adapter = RedisSTMAdapter(redis_manager=manager)
+    scope = STMScope("tenant", "user", "session")
+    worker = HotStateWorker(adapter)
+    assert not await worker.project({
+        "event_id": "event-1", "tenant_id": scope.tenant_id,
+        "user_id": scope.user_id, "session_id": scope.session_id,
+        "source_type": "chat_user", "source_ref": "conversation",
+        "payload": {"text": "committed fact"},
+    })
+    assert manager._memory_cache == {}
+    if failure in {"missing", "degraded"}:
+        assert await adapter.get_slot(scope=scope, slot=STMSlot.RECENT_CONTEXT) is None
+        client.set.assert_not_awaited()
+        # Ordinary bounded session state may still use the established fallback.
+        assert await adapter.put_slot(scope=scope, slot=STMSlot.ACTIVE_GOAL, value={"goal": "continue"})
+
+
+@pytest.mark.asyncio
+async def test_event_backed_projection_rejects_replaced_default_manager(monkeypatch):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.platform.memory.redis import stm_adapter
+
+    before, after = FakeRedisManager(), FakeRedisManager()
+    current = [before]
+    monkeypatch.setattr(stm_adapter, "get_redis_manager", lambda: current[0])
+    adapter = RedisSTMAdapter()
+    scope = STMScope("tenant", "user", "session")
+
+    async def replace_manager(*args, **kwargs):
+        assert kwargs["allow_fallback"] is False
+        current[0] = after
+        return True
+
+    before.set = AsyncMock(side_effect=replace_manager)
+    assert not await adapter.put_slot(
+        scope=scope, slot=STMSlot.RECENT_CONTEXT,
+        value={"latest": {"event_id": "event-1", "content": "committed"}},
+    )
+    assert not after.values

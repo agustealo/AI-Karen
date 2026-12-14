@@ -98,6 +98,7 @@ class RuntimeDecisionPipeline:
             cognitive_context,
         )
         cognitive = finalize_decision_with_context(preliminary, cognitive_context)
+        cognitive = self._recommend_workload_duration(request, cognitive)
         policy = await self._evaluate_execution_policy(request, cognitive)
         # Only the actual issuer-returned, authorized PolicyDecision can pin
         # execution provenance to the original authenticated request context.
@@ -344,6 +345,94 @@ class RuntimeDecisionPipeline:
             },
         )
 
+    @staticmethod
+    def _recommend_workload_duration(
+        request: ChatExecutionRequest, cognitive: ExecutionDecision,
+    ) -> ExecutionDecision:
+        """Consume Model Runtime evidence before issuing the single policy grant.
+
+        This first slice handles explicit shared-local ordinary chat targets.
+        It never performs model discovery, a probe, or an additional inference.
+        Missing or unsuitable evidence preserves the original recommendation.
+        """
+        from ai_karen_engine.core.expression.settings import (
+            get_expression_settings, resolve_default_execution_budget_ms,
+        )
+        # Discard any cognitive/client-shaped copy of this operational evidence.
+        constraints = dict(cognitive.policy_constraints or {})
+        constraints.pop("workload_duration_recommendation", None)
+        cognitive = replace(cognitive, policy_constraints=constraints)
+        if not (
+            get_expression_settings().policies.adaptive_timeout_enabled is True
+            and cognitive.intent == "general_assist"
+            and cognitive.topology == ExecutionTopology.DIRECT
+            and cognitive.risk_level == RiskLevel.LOW
+            and cognitive.max_model_calls > 0
+            and not cognitive.reasoning_modes
+            and not cognitive.requires_human_gate
+            and not cognitive.tool_requirements
+            and not cognitive.plugin_candidates
+            and not cognitive.requires_agent_delegation
+            and not cognitive.requires_parallel_execution
+            and not cognitive.requires_resumability
+            and not cognitive.workflow_id
+            and not request.attachment_references
+            and "time_budget_ms" not in (request.metadata or {})
+            and cognitive.time_budget_ms == resolve_default_execution_budget_ms()
+            and request.preferred_provider and request.preferred_model
+            and request.context.authenticated_user is not None
+        ):
+            return cognitive
+        try:
+            from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                get_provider_registry_service,
+            )
+            from ai_karen_engine.core.model_runtime.workload_latency import message_content_bytes
+
+            ctx = request.context
+            ctx.require_authenticated_user()
+            config = get_runtime_settings().llm
+            requested = (
+                request.max_tokens if request.max_tokens is not None
+                else config.chat_default_max_output_tokens
+            )
+            if type(requested) is not int or requested <= 0:
+                return cognitive
+            output_limit = min(requested, config.max_tokens, request.max_tokens or 4096)
+            input_bytes = message_content_bytes(request.messages)
+            if not input_bytes:
+                return cognitive
+            recommendation = get_provider_registry_service().recommend_workload_duration(
+                tenant_id=ctx.tenant_id, user_id=ctx.user_id, request_id=ctx.request_id,
+                provider_id=request.preferred_provider, model_id=request.preferred_model,
+                transport="sse" if request.stream else "text",
+                input_bytes=input_bytes, output_limit=output_limit,
+                baseline_ms=cognitive.time_budget_ms,
+            )
+            if recommendation is None:
+                return cognitive
+            constraints["workload_duration_recommendation"] = {
+                "source": recommendation.source,
+                "sample_count": recommendation.sample_count,
+                "baseline_ms": cognitive.time_budget_ms,
+                "recommended_ms": recommendation.duration_ms,
+                "estimated_transport_ms": recommendation.estimated_transport_ms,
+                "transport_cap_limited": recommendation.transport_cap_limited,
+            }
+            logger.info("runtime_workload_duration_recommended", extra={
+                "correlation_id": ctx.correlation_id,
+                **constraints["workload_duration_recommendation"],
+            })
+            return replace(
+                cognitive, time_budget_ms=recommendation.duration_ms,
+                policy_constraints=constraints,
+            )
+        except Exception as exc:
+            logger.warning("runtime_workload_duration_unavailable", extra={
+                "error_type": type(exc).__name__,
+            })
+            return cognitive
+
     def _build_execution_policy_request(
         self,
         request: ChatExecutionRequest,
@@ -388,6 +477,7 @@ class RuntimeDecisionPipeline:
             forbidden_capabilities=list(cognitive.forbidden_capabilities),
             requested_reasoning_modes=list(cognitive.reasoning_modes),
             max_model_calls=cognitive.max_model_calls,
+            requested_duration_ms=cognitive.time_budget_ms,
             risk_signals=dict(
                 cognitive.policy_constraints.get("risk_signals", {}) or {}
             ),
@@ -460,6 +550,7 @@ class RuntimeDecisionPipeline:
                 },
             )
 
+        authorized_budget = policy.authorized_budget()
         allowed_modes = list(policy.allowed_reasoning_modes)
         requested_modes = list(cognitive.reasoning_modes)
         memory_write_requested = bool(
@@ -503,6 +594,9 @@ class RuntimeDecisionPipeline:
             topology=topology,
             reasoning_modes=allowed_modes,
             memory_write_allowed=memory_write_allowed,
+            time_budget_ms=min(cognitive.time_budget_ms, authorized_budget.max_duration_ms),
+            max_steps=min(cognitive.max_steps, authorized_budget.max_reasoning_steps),
+            max_model_calls=min(cognitive.max_model_calls, authorized_budget.max_model_calls),
             required_capabilities=allowed_capabilities,
             forbidden_capabilities=list(
                 dict.fromkeys(
@@ -518,6 +612,8 @@ class RuntimeDecisionPipeline:
             policy_constraints={
                 **cognitive.policy_constraints,
                 "memory_write_authorized": memory_write_allowed,
+                "max_duration_ms": authorized_budget.max_duration_ms,
+                "max_output_tokens": authorized_budget.max_output_tokens,
                 "max_tool_calls": policy.runtime_constraints.get(
                     "max_tool_calls", chat_tool_call_limit(cognitive.tool_requirements),
                 ),

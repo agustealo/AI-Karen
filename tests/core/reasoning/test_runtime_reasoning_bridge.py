@@ -338,7 +338,7 @@ def test_native_borrow_rejects_replacement_without_loading(monkeypatch, replacem
     from ai_karen_engine.core.model_runtime.provider_contracts import ProviderNotAvailable
     from ai_karen_engine.core.model_runtime.providers.transformers_runtime import TransformersRuntime
 
-    runtime = object.__new__(TransformersRuntime)
+    runtime = TransformersRuntime()
     runtime._generation_lock = RLock()
     runtime.model_path = "/local/model-a"
     runtime._pipeline = SimpleNamespace(model=object(), tokenizer=object())
@@ -420,7 +420,7 @@ def test_governed_borrow_fences_observed_device_under_lock(monkeypatch, cancelle
     events = []
     device = SimpleNamespace(type="cuda", index=2)
     monkeypatch.setattr(TransformersRuntime, "_native_retirement_hold", threading.Event())
-    runtime = object.__new__(TransformersRuntime)
+    runtime = TransformersRuntime()
     runtime.model_path = "/local/model-a"
     runtime._generation_lock = threading.RLock()
     runtime._pipeline = SimpleNamespace(model=object(), tokenizer=object(), device=device)
@@ -458,7 +458,7 @@ def test_failed_device_fence_blocks_replacement_runtime(monkeypatch):
     from ai_karen_engine.core.model_runtime.providers.transformers_runtime import TransformersRuntime
 
     monkeypatch.setattr(TransformersRuntime, "_native_retirement_hold", threading.Event())
-    runtime = object.__new__(TransformersRuntime)
+    runtime = TransformersRuntime()
     runtime.model_path = "/local/model-a"
     runtime._generation_lock = threading.RLock()
     runtime._pipeline = SimpleNamespace(
@@ -474,7 +474,7 @@ def test_failed_device_fence_blocks_replacement_runtime(monkeypatch):
     with pytest.raises(ProviderNotAvailable, match="retirement_unverified"):
         with runtime.borrow_generation_components("/local/model-a", checkpoint=lambda: None):
             pass
-    replacement = object.__new__(TransformersRuntime)
+    replacement = TransformersRuntime()
     with pytest.raises(ProviderNotAvailable, match="retirement_hold"):
         replacement.warm("/local/model-a", exact_only=True)
     with pytest.raises(ProviderNotAvailable, match="retirement_hold"):
@@ -489,7 +489,7 @@ def test_unknown_governed_device_denies_before_dispatch(monkeypatch):
     from ai_karen_engine.core.model_runtime.providers.transformers_runtime import TransformersRuntime
 
     monkeypatch.setattr(TransformersRuntime, "_native_retirement_hold", threading.Event())
-    runtime = object.__new__(TransformersRuntime)
+    runtime = TransformersRuntime()
     runtime.model_path = "/local/model-a"
     runtime._generation_lock = threading.RLock()
     runtime._pipeline = SimpleNamespace(model=object(), tokenizer=object(), device=None)

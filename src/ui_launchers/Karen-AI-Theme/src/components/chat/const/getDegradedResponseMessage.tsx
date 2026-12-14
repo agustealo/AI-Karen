@@ -304,6 +304,8 @@ function matchesAdmissionConflict(item: unknown): boolean {
   }
   return isRecord(item) && item.status === 409 && (
     item.detail === ADMISSION_CONFLICT_DETAIL ||
+    // @ag-ui/client attaches the parsed HTTP response as `payload`.
+    (isRecord(item.payload) && item.payload.detail === ADMISSION_CONFLICT_DETAIL) ||
     (isRecord(item.data) && item.data.detail === ADMISSION_CONFLICT_DETAIL) ||
     (isRecord(item.details) && item.details.detail === ADMISSION_CONFLICT_DETAIL)
   );

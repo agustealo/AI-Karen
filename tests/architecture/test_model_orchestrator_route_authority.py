@@ -75,3 +75,8 @@ def test_download_route_preserves_reviewed_revision_contract():
     assert "validated_revision: Optional[str]" in source
     assert "_model_dump(download_request)" in source
     assert "_control_service().start_download(" in source
+
+def test_removal_delegates_to_canonical_control_service():
+    source = ROUTE.read_text(encoding="utf-8")
+    assert "await _control_service().remove_model(" in source
+    assert "await get_orchestrator_service().remove_model(" not in source

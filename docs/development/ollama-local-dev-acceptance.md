@@ -296,6 +296,64 @@ python -m scripts.ci.compare_native_transfer_evidence LEFT.zip LEFT_SHA256 RIGHT
 
 Nonreference dispatch, actual terms review and hardware capacity remain outstanding. Production HOLD.
 
+### KPERF / KIQ — Local AI Diagnostic Laboratory & Hybrid Reasoning Hardening
+
+Implemented dual-environment admission in `scripts/ci/ollama_live_cancellation_probe.py` and local laboratory adapter `scripts/ci/ollama_local_diagnostic.sh` without modifying `scripts/ci/ollama_native_scheduling_comparison.sh`, `.github/workflows/ollama-settings-live-e2e.yml`, production deadlines (`30 s`), or output caps (`512` tokens). Hosted CI (`github_hosted_ci`) and local laboratory (`local_laboratory_not_ci_acceptance`) are mutually exclusive: local opt-in (`KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled`) fails closed inside `GITHUB_ACTIONS=true` or `CI=true`, refuses default port `11434` by default, supports detached worktree execution (`KAREN_LOCAL_ISOLATED_WORKTREE=true`), classifies hardware (`hosted_reference`, `local_virtualized`, `local_accelerated`, `local_cpu`) without fabricating GPU acceleration, and preserves evidence on failure or cancellation.
+
+Verified reproducible local commands (executed on macOS `Darwin x86_64`, Intel Core i9-8950HK, 12 vCPUs, 16 GB RAM, `local_cpu`, native `ollama 0.12.3` on isolated loopback port `11435`, host Ollama on `11434` untouched):
+
+```bash
+# Full 12-case compact calibration baseline (local laboratory only, non-CI):
+KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled \
+KAREN_LOCAL_OLLAMA_BACKEND=native \
+KAREN_LOCAL_OLLAMA_PORT=11435 \
+KAREN_LOCAL_OLLAMA_MODELS_DIR="$HOME/.ollama/models" \
+OLLAMA_CI_MODEL="qwen2.5-coder:1.5b" \
+bash scripts/ci/ollama_local_diagnostic.sh semantic-compact-12
+
+# Compact formalization + deterministic BeliefEngine replay (4 calibration cases or 11 transfer cases):
+KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled \
+KAREN_LOCAL_OLLAMA_BACKEND=native \
+KAREN_LOCAL_OLLAMA_PORT=11435 \
+KAREN_LOCAL_OLLAMA_MODELS_DIR="$HOME/.ollama/models" \
+OLLAMA_CI_MODEL="qwen2.5-coder:1.5b" \
+bash scripts/ci/ollama_local_diagnostic.sh semantic-formalization-compact
+```
+
+Use `KAREN_LOCAL_OLLAMA_BACKEND=docker` (default) for digest-pinned Linux container parity and `OLLAMA_CI_MODEL=qwen3:4b-instruct` (default) for hosted-reference model matching. Local laboratory evidence is explicitly non-admissible for governed runtime acceptance (`ci_acceptance_eligible: false`, `governed_execution_proven: false`, `production_qualification: false`). Production HOLD.
+
+### KPERF / KINFRA / KIQ — Laboratory Isolation, Runtime Governance, Durable Projection & Transfer Comparison
+
+Reconciled three staged branches cleanly onto `fix/kperf-kinfra-stabilization` (preserving existing workload-aware duration logic and local overrides):
+
+1. **P0 Local Laboratory Isolation (`kperf/local-lab-isolation-staged` `405c837d7a` + direct-probe hardening):** Enforced `umask 077`, fresh non-existing evidence directory requirement (`mkdir "$out_root"` / `mkdir "$arm"`), `lsof -nP -iTCP:$port -sTCP:LISTEN -Fpn` single-owner PID verification before readiness/pull/probe/cleanup (`boundary_lsof_pid_check_not_atomic_socket_lease`), proxy/redirect prohibition (`--noproxy "*" --max-redirs 0`), refusal to mutate externally supplied shared model stores (`KAREN_LOCAL_OLLAMA_MODELS_DIR`), independent caller manifest pinning (`KAREN_LOCAL_EXPECTED_MANIFEST`), mutual exclusion with `GITHUB_ACTIONS=true` / `CI=true` / `KAREN_CI_OLLAMA_SCHEDULING_PROOF` / `KAREN_CI_OLLAMA_LATENCY_PROOF`, and direct Python probe refusal of default port `11434` + `KAREN_LOCAL_OLLAMA_EXPECTED_PID` verification.
+2. **P1 Runtime Resource Governance (`kperf/timeout-validation-staged` `2b0cc18386`, reconciled KPERF-01A dimensions + KPERF-01B..01E):** Added `ExecutionBudget.allows_budget()`, `PolicyDecision.authorized_budget()`, shared reasoning-step reservation in `ReasoningExecutor.execute(..., execution_meter=meter)`, conservative HTTP output capacity reservation on `ExecutionBudgetMeter.reserve_model_execution(..., output_token_limit=...)`, separation of per-generation `max_tokens` from issuer aggregate `max_output_tokens`, and ordinary chat + SSE admission through `GovernedToolModelAdmission` with mid-stream scope/deadline rechecks.
+3. **P1 Durable Memory Projection Acknowledgment (`kinfra/memory-operation-evidence-staged` `f5a1661218`, KINFRA-02B):** Required explicit shared Redis write acknowledgment (`allow_fallback=False`) for event-backed STM projections so process-local fallback never reports shared projection completion. Verified with 60/60 unit/live-Redis tests and 4/4 live disposable PostgreSQL + Redis roundtrip/projection tests.
+4. **P1 Controlled 11-Case Transfer Comparison (`qwen2.5-coder:1.5b`, manifest `6d3abb8d…`, `30 s` / `512` tokens, local `Darwin x86_64` CPU, isolated port `11435`):**
+   - `semantic-transfer-compact`: 11/11 timely (15.53–25.24 s), 6/11 proposed, 5/11 canonical rejections (`3 candidate_unbound`, `2 premise_unbound_to_candidate_fragment`), 0/2 abstention (`1` false support on `incomplete_net_change_0`), 3/9 deduction match, **0/11 qualified**.
+   - `semantic-transfer-typed`: 11/11 timely (13.58–25.33 s), 10/11 proposed, 1/11 schema rejection (`negative_state_0`), 0/2 abstention, 2/9 deduction match (`2` false refutations, `1` false support), **0/11 qualified**.
+   - Finding: Typed JSON schema reduces syntax/binding rejections (5/11 → 1/11) but does not resolve semantic translation fidelity (0/11) or unrepresentable-premise abstention (0/2). Production HOLD.
+
+
+
 ### KMODEL-EVAL-02D: complete observed performance projection
 
 Head 124fab270705ec3e00eb09d4caf8da6265b3ef9a: 14/15 workflows terminal; job 148083103518 passed 46 regression tests in 12.583s, authenticated ordinary chat passed (646 reported prompt tokens, 23.205s HTTP), then direct_support exceeded 30s (30021.01ms). Artifact 16253752666 SHA-256 509d5044ddf8cc90afbacb582b4a9e63bf7f2bd235bf3bf00009632969607412 independently verified locally, checkout eb85c2800cbca23570f67f6cd3448d97ecf6760e. Rechecked four typed V2 ZIP digests (16251081057, 16251843358, 16252590975, 16253752666); identical workload and reviewed inventory, timely 11/3/10/10, valid 4/1/3/3, qualified zero in all four repeated 11-case cohorts. Latest median observed wall 23194.939ms including one deadline-censored row; median first content 10771.995ms (11 observations), prompt tokens 434.5 and generated tokens 128 (10 observed terminal counts). Add bounded numeric performance projections to existing comparator, preserving missing values and separate observed/timely sample denominators; no raw archive metadata passthrough for unknown keys. Isolated local execution of the new numeric helper on the four checksum-matched archives (44 markers matched corresponding latency observations) and six invalid-value checks passed. Full archive reader integration and fresh repository suite NOT_RUN locally; CI required. Do not pool repeated cases as independent, treat censored wall time as uncensored completion latency, or authorize promotion. No inference or production policy changes. Nonreference execution not yet authorized/reviewed or dispatched. Production HOLD.
+
+### KPERF / KINFRA — Integration Closure: Mandatory Backend-Specific Diagnostic Ownership & Exact-Head CI Recovery
+
+Closed the remaining P0 isolation gap and all four exact-head CI code/test regressions identified on `18b3b9055fdf7ba5a685a4875a19889199ea526c` before freezing PR #1543 scope:
+
+1. **P0 Mandatory Backend-Specific Direct Diagnostic Ownership (`scripts/ci/ollama_live_cancellation_probe.py`, `scripts/ci/ollama_local_diagnostic.sh`):**
+   - Removed the optional-PID early return in `_verify_local_lab_endpoint_ownership()`. Local-lab mode now fails closed unless `KAREN_LOCAL_OLLAMA_BACKEND` is explicitly `native` or `docker`:
+     - `native`: requires verified `KAREN_LOCAL_OLLAMA_EXPECTED_PID`, live process (`os.kill(pid, 0)`), and exclusive `127.0.0.1:<port>` loopback listener ownership via `lsof -nP -iTCP:<port> -sTCP:LISTEN -Fpn` (`boundary_lsof_pid_check_not_atomic_socket_lease`).
+     - `docker`: requires verified 64-hex `KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER` and `sha256:` `KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE` verified via `docker inspect --type container` (`State.Running == true`, matching `Id`/`Image`, and exclusive `11434/tcp -> 127.0.0.1:<port>` loopback publication; `boundary_docker_container_inspect_not_atomic_socket_lease`).
+   - Revalidates endpoint ownership at every inference and model-lifecycle boundary (prior to `/api/tags`, explicit `_unload`, cold/resident/representative/structured `/api/chat` dispatches, final manifest verification, and `run()` cancellation/unload). Mid-run ownership loss preserves bounded evidence (`diagnostic_status: "ownership_unverified"`, `revision_consistent: false`) and raises `LiveInferenceProofError` before dispatching unload or inference.
+   - Explicitly records `model_store_write_protection: "no_pull_requested_by_adapter_not_os_readonly_enforcement"` when reusing an external `KAREN_LOCAL_OLLAMA_MODELS_DIR` (versus `diagnostic_owned_model_store` for dedicated/disposable diagnostic caches), avoiding false OS-level read-only claims.
+   - Verified locally: `bash -n scripts/ci/ollama_local_diagnostic.sh` + 117 passed, 176 subtests passed, 0 failed, 0 skipped across `test_ollama_inference_endpoint.py` and `test_ollama_revision_workflow.py`.
+2. **P1 Exact-Head CI Recovery (4 regressions from KPERF-01B/01C reconciliation):**
+   - `context-authority` (`tests/architecture/test_context_langgraph_consumption.py`): replaced fragile single-line substring check for `await admission.reserve_transport(endpoint` with AST verification that `OpenAICompatibleEngine.generate` awaits `admission.reserve_transport(endpoint, ..., max_tokens=...)` strictly before `admission.admitted_execution_deadline()` and provider transport dispatch.
+   - `Cognitive Benchmark + Execution Authority` (`tests/architecture/test_cognitive_execution_authority.py`): replaced single-line substring check for `self.meter.reserve_model_execution(external=external)` with AST verification that `GovernedToolModelAdmission.reserve_transport` enforces `_require_scope` and `_require_constraints` strictly before awaiting `self.meter.reserve_model_execution(external=external, output_token_limit=max_tokens)`.
+   - `backend-quality` (`main-quality-gate`) + `Cognitive Benchmark + Execution Authority` (`tests/core/runtime/test_reasoning_model_attribution_truth.py`): aligned the `SimpleNamespace` meter and mock executor with KPERF-01B pre-dispatch `meter.reasoning_steps` accounting while preserving all provenance/anti-forgery assertions (24/24 cases passing).
+   - `Deep Agents Real SDK Compatibility` (`src/ai_karen_engine/core/model_runtime/structured_tool_chat_model.py:117`): fixed missing `max_tokens=self.selected_max_tokens` argument on `KarenGovernedChatModel._agenerate -> admission.reserve_transport(...)` (29/29 tests passing in `test_structured_tool_transport_admission.py` + `test_kchat_auth_05b2b_caller_census.py`).
+3. **Scope Freeze & Status:** PR #1543 scope is frozen after this closure commit. Experimental semantic-fidelity / private representation capture work is isolated off PR #1543. Local evidence does not replace hosted CI acceptance. Production HOLD.

@@ -269,10 +269,18 @@ class RedisConnectionManager:
                 "connection_failures": self._connection_failures,
             }
 
+        client = self._client
         try:
-            start_time = time.time()
-            await self._client.ping()
-            response_time = (time.time() - start_time) * 1000
+            start_time = time.monotonic()
+            pong = await client.ping()
+            response_time = (time.monotonic() - start_time) * 1000
+            if pong is not True or self._client is not client or self._degraded_mode:
+                return {
+                    "healthy": False,
+                    "degraded_mode": self._degraded_mode,
+                    "error_type": "redis_ping_unverified",
+                    "connection_failures": self._connection_failures,
+                }
 
             pool_info = {}
             if self._pool:
@@ -345,22 +353,27 @@ class RedisConnectionManager:
         px: Optional[int] = None,
         nx: bool = False,
         xx: bool = False,
+        *,
+        allow_fallback: bool = True,
     ) -> bool:
-        """Set value in Redis with fallback to memory cache."""
-        if self._degraded_mode:
-            return self._set_in_memory_cache(key, value, ex)
-
-        if not self._client:
-            return self._set_in_memory_cache(key, value, ex)
+        """Set a value; shared-store projections may require actual Redis acknowledgment."""
+        client = self._client
+        if self._degraded_mode or not client:
+            return self._set_in_memory_cache(key, value, ex) if allow_fallback else False
 
         try:
-            result = await self._client.set(key, value, ex=ex, px=px, nx=nx, xx=xx)
-            self._set_in_memory_cache(key, value, ex)
-            return bool(result)
+            result = await client.set(key, value, ex=ex, px=px, nx=nx, xx=xx)
         except Exception as e:
-            logger.warning("Redis SET failed for key %s: %s", key, e)
+            logger.warning("Redis SET failed", extra={"error_type": type(e).__name__})
             await self._handle_connection_error(e)
-            return self._set_in_memory_cache(key, value, ex)
+            return self._set_in_memory_cache(key, value, ex) if allow_fallback else False
+
+        if not allow_fallback and (
+            result is not True or self._client is not client or self._degraded_mode
+        ):
+            return False
+        self._set_in_memory_cache(key, value, ex)
+        return bool(result)
 
     async def conditional_set(
         self, key: str, value: str, *, ex: int,

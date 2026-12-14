@@ -1573,3 +1573,398 @@ run_mandatory_pair_with_optional_diagnostic
                     self.assertEqual(result.returncode, 0 if len(cohort) == 11 else 1,
                                      result.stderr)
                     self.assertEqual(result.stdout.splitlines(), ids if len(cohort) == 11 else [])
+
+    def test_local_diagnostic_adapter_guards_and_orchestration(self):
+        script = ROOT / "scripts/ci/ollama_local_diagnostic.sh"
+        subprocess.run(["bash", "-n", str(script)], check=True, timeout=5)
+        source = script.read_text(encoding="utf-8")
+        self.assertIn("--timeout-seconds 30", source)
+        self.assertIn("KAREN_LOCAL_OLLAMA_DIAGNOSTIC=enabled", source)
+        self.assertIn("local_laboratory_not_ci_acceptance", source)
+
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in {"GITHUB_ACTIONS", "CI", "RUNNER_ENVIRONMENT",
+                                  "KAREN_CI_OLLAMA_SCHEDULING_PROOF", "KAREN_CI_OLLAMA_LATENCY_PROOF",
+                                  "KAREN_LOCAL_OLLAMA_DIAGNOSTIC", "KAREN_LOCAL_EXPECTED_MANIFEST"}}
+
+        # Fails closed without explicit local opt-in.
+        res = subprocess.run(["bash", str(script), "semantic-compact"],
+                             env=clean_env, text=True, capture_output=True, timeout=5)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("local laboratory diagnostic not authorized", res.stderr)
+
+        # Fails closed inside GitHub Actions, generic CI, or conflicting CI proof opt-ins.
+        for ci_var, val in (
+            ("GITHUB_ACTIONS", "true"),
+            ("CI", "true"),
+            ("KAREN_CI_OLLAMA_SCHEDULING_PROOF", "enabled"),
+            ("KAREN_CI_OLLAMA_LATENCY_PROOF", "enabled"),
+        ):
+            res = subprocess.run(
+                ["bash", str(script), "semantic-compact"],
+                env={**clean_env, "KAREN_LOCAL_OLLAMA_DIAGNOSTIC": "enabled", ci_var: val},
+                text=True, capture_output=True, timeout=5,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("prohibited in CI", res.stderr)
+
+        # Refuses default Ollama port 11434 unless explicitly allowed.
+        res = subprocess.run(
+            ["bash", str(script), "semantic-compact"],
+            env={**clean_env, "KAREN_LOCAL_OLLAMA_DIAGNOSTIC": "enabled",
+                 "KAREN_LOCAL_OLLAMA_PORT": "11434"},
+            text=True, capture_output=True, timeout=5,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("refusing default Ollama port 11434", res.stderr)
+
+        # Exercise isolated local adapter orchestration with command doubles on a custom port.
+        fake_docker = r"""
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+root = Path(os.environ["FIXTURE_ROOT"])
+with (root / "calls.jsonl").open("a") as stream:
+    stream.write(json.dumps(["docker", *args]) + "\n")
+if args[:2] == ["volume", "inspect"]:
+    sys.exit(1)
+if args[:2] == ["image", "inspect"]:
+    print(os.environ["FIXTURE_IMAGE"])
+elif args[0] == "create":
+    slots = next(a for a in args if a.startswith("OLLAMA_NUM_PARALLEL="))
+    (root / "slots").write_text(slots)
+    print(os.environ["FIXTURE_CONTAINER"])
+elif args[0] == "inspect":
+    if "--type" in args and "container" in args:
+        mode = os.environ.get("FIXTURE_DOCKER_INSPECT_MODE", "owned")
+        port = os.environ.get("KAREN_LOCAL_OLLAMA_PORT", "18435")
+        img = os.environ["FIXTURE_IMAGE"]
+        running = True
+        host_ip = "127.0.0.1"
+        host_port = port
+        if mode == "wrong_image":
+            img = "sha256:" + "0" * 64
+        elif mode == "wrong_port":
+            host_port = "19999"
+        elif mode == "stopped":
+            running = False
+        elif mode == "replace_after_ready":
+            cnt_path = root / "docker-inspect-count"
+            n = int(cnt_path.read_text()) + 1 if cnt_path.exists() else 1
+            cnt_path.write_text(str(n))
+            if n > 2:
+                running = False
+        print(json.dumps([{
+            "Id": os.environ["FIXTURE_CONTAINER"],
+            "Image": img,
+            "State": {"Running": running},
+            "NetworkSettings": {"Ports": {"11434/tcp": [{"HostIp": host_ip, "HostPort": host_port}]}},
+        }]))
+    elif "{{.Image}}" in args:
+        print(os.environ["FIXTURE_IMAGE"])
+    elif "{{.HostConfig.NanoCpus}}" in " ".join(args):
+        print("0 0 ")
+    else:
+        print((root / "slots").read_text())
+"""
+        fake_curl = "#!/usr/bin/env sh\nexit 0\n"
+        fake_py_wrapper = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+root = Path(os.environ["FIXTURE_ROOT"])
+if args and args[0].endswith("ollama_live_cancellation_probe.py"):
+    assert os.environ.get("KAREN_LOCAL_OLLAMA_DIAGNOSTIC") == "enabled"
+    assert os.environ.get("GITHUB_ACTIONS") != "true"
+    assert os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+    backend = os.environ.get("KAREN_LOCAL_OLLAMA_BACKEND")
+    assert backend in {{"docker", "native"}}
+    if backend == "docker":
+        assert os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER") == os.environ["FIXTURE_CONTAINER"]
+        assert os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE") == os.environ["FIXTURE_IMAGE"]
+        assert not os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_PID")
+    else:
+        assert os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_PID", "").isdigit()
+        assert not os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER")
+        assert not os.environ.get("KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE")
+    with (root / "calls.jsonl").open("a") as stream:
+        stream.write(json.dumps(["probe", *args]) + "\\n")
+    report_path = Path(args[args.index("--report") + 1])
+    manifest = args[args.index("--expected-manifest") + 1]
+    mode = args[args.index("--structured-cost-mode") + 1]
+    case = args[args.index("--semantic-case") + 1]
+    from scripts.ci.premise_calibration_inventory import (
+        SEMANTIC_CALIBRATION_CASES, semantic_calibration_inventory_sha256,
+    )
+    label = next(c[3] for c in SEMANTIC_CALIBRATION_CASES if c[0] == case)
+    report = {{
+        "scope": "isolated_native_ollama_latency_diagnostic_not_runtime_acceptance",
+        "execution_environment": "local_laboratory_not_ci_acceptance",
+        "ci_acceptance_eligible": False,
+        "ci_hosted_provenance": False,
+        "governed_execution_proven": False,
+        "production_qualification": False,
+        "model": os.environ["OLLAMA_CI_MODEL"],
+        "manifest_sha256": manifest,
+        "revision_consistent": True,
+        "deadline_seconds": 30,
+        "max_output_tokens": 512,
+        "structured_fixture_version": "closed_quantity_v2",
+        "structured_cost_mode": mode,
+        "semantic_case_id": case,
+        "semantic_expected_label": label,
+        "semantic_inventory_sha256": semantic_calibration_inventory_sha256(),
+        "representative_resident": {{"status": "not_run"}},
+        "structured_resident": {{
+            "status": "observed",
+            "wall_ms": 1234.5,
+            "first_content_ms": 500.0,
+            "prompt_eval_duration_ms": 490.0,
+            "eval_duration_ms": 700.0,
+            "prompt_tokens": 340,
+            "generated_tokens": 24,
+            "observed_label": label,
+            "synthetic_expected_label_matched": True,
+        }},
+    }}
+    report_path.write_text(json.dumps(report) + "\\n")
+    sys.exit(0)
+if args[:1] == ["-"] and len(args) == 2:
+    code = sys.stdin.read()
+    if "_latency_manifest" in code:
+        print(os.environ["FIXTURE_DIGEST"])
+        sys.exit(0)
+    if "/api/tags" in code:
+        sys.exit(1 if os.environ.get("FIXTURE_MODEL_MISSING") == "yes" else 0)
+    sys.argv = args
+    exec(compile(code, "<inline>", "exec"), {{"__name__": "__main__"}})
+    sys.exit(0)
+os.execv({sys.executable!r}, [{sys.executable!r}, *args])
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            (bindir / "docker").write_text("#!" + sys.executable + "\n" + fake_docker)
+            (bindir / "docker").chmod(0o700)
+            (bindir / "curl").write_text(fake_curl)
+            (bindir / "curl").chmod(0o700)
+            py_wrap = bindir / "python-diag"
+            py_wrap.write_text(fake_py_wrapper)
+            py_wrap.chmod(0o700)
+            out_dir = root / "out"
+            env = {
+                **clean_env,
+                "PATH": str(bindir) + os.pathsep + clean_env.get("PATH", ""),
+                "FIXTURE_ROOT": str(root),
+                "FIXTURE_IMAGE": IMAGE,
+                "FIXTURE_CONTAINER": CONTAINER,
+                "FIXTURE_DIGEST": DIGEST,
+                "KAREN_LOCAL_OLLAMA_DIAGNOSTIC": "enabled",
+                "KAREN_LOCAL_OLLAMA_PORT": "18435",
+                "KAREN_LOCAL_OLLAMA_DISPOSABLE_VOLUME": "true",
+                "KAREN_LOCAL_DIAG_OUT": str(out_dir),
+                "KAREN_LOCAL_PYTHON": str(py_wrap),
+                "OLLAMA_CI_MODEL": MODEL,
+                "OLLAMA_CI_IMAGE": "ollama/ollama@" + IMAGE,
+            }
+            res = subprocess.run(["bash", str(script), "semantic-compact"], cwd=ROOT,
+                                 env=env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+            creates = [c for c in calls if c[:2] == ["docker", "create"]]
+            probes = [c for c in calls if c[0] == "probe"]
+            self.assertEqual(len(creates), 4)
+            self.assertEqual(len(probes), 4)
+            self.assertTrue(all("127.0.0.1:18435:11434" in c for c in creates))
+            self.assertTrue(all("http://127.0.0.1:18435/v1" in c for c in probes))
+            self.assertTrue(all(c[c.index("--timeout-seconds") + 1] == "30" for c in probes))
+            experiment = json.loads((out_dir / "semantic-compact" / "experiment.json").read_text())
+            self.assertEqual(experiment["execution_environment"], "local_laboratory_not_ci_acceptance")
+            self.assertFalse(experiment["ci_hosted_provenance"])
+            self.assertFalse(experiment["ci_acceptance_eligible"])
+            self.assertEqual(experiment["loopback_port"], 18435)
+            self.assertEqual(
+                experiment["listener_ownership_scope"],
+                "boundary_docker_container_inspect_not_atomic_socket_lease",
+            )
+            self.assertEqual(experiment["model_store_write_protection"], "diagnostic_owned_model_store")
+            summary = json.loads((out_dir / "semantic-compact" / "summary.json").read_text())
+            self.assertEqual(len(summary["trials"]), 4)
+            self.assertEqual(experiment["manifest_expectation_source"], "first_observed_during_run_not_independent_pin")
+
+            # Docker container replacement mid-run fails closed and cleans up.
+            docker_repl_out = root / "out-docker-replace"
+            docker_repl = subprocess.run(
+                ["bash", str(script), "semantic-compact"], cwd=ROOT,
+                env={**env, "FIXTURE_DOCKER_INSPECT_MODE": "replace_after_ready",
+                     "KAREN_LOCAL_DIAG_OUT": str(docker_repl_out)},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertNotEqual(docker_repl.returncode, 0)
+            self.assertIn("docker diagnostic container ownership unverified", docker_repl.stderr)
+            self.assertTrue((docker_repl_out / "termination.json").is_file())
+
+            # Reusing an existing evidence directory must fail closed without dispatching.
+            before = (root / "calls.jsonl").read_bytes()
+            repeated = subprocess.run(["bash", str(script), "semantic-compact"], cwd=ROOT,
+                                      env=env, text=True, capture_output=True, timeout=5)
+            self.assertNotEqual(repeated.returncode, 0)
+            self.assertIn("output directory must be new", repeated.stderr)
+            self.assertEqual((root / "calls.jsonl").read_bytes(), before)
+
+            # Occupied diagnostic loopback port must fail fast before creating any daemon.
+            import socket
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+                occupied.bind(("127.0.0.1", 0))
+                occupied.listen(1)
+                busy_port = occupied.getsockname()[1]
+                busy_res = subprocess.run(
+                    ["bash", str(script), "semantic-compact"], cwd=ROOT,
+                    env={**env, "KAREN_LOCAL_OLLAMA_PORT": str(busy_port),
+                         "KAREN_LOCAL_DIAG_OUT": str(root / "out-busy")},
+                    text=True, capture_output=True, timeout=5,
+                )
+                self.assertNotEqual(busy_res.returncode, 0)
+                self.assertIn("already accepting connections", busy_res.stderr)
+
+            # Also verify native isolated ollama serve backend on a custom loopback port.
+            fake_ollama = f"""#!{sys.executable}
+import os, sys, time
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("ollama version is 0.12.3-fixture")
+    sys.exit(0)
+if sys.argv[1:2] == ["serve"]:
+    if os.environ.get("FIXTURE_CHILD_CRASH") == "yes":
+        sys.exit(2)
+    assert os.environ.get("OLLAMA_HOST") == "127.0.0.1:18436"
+    assert os.environ.get("OLLAMA_MODELS")
+    (Path(os.environ["FIXTURE_ROOT"]) / "native-pid").write_text(str(os.getpid()))
+    time.sleep(60)
+"""
+            ollama_bin = bindir / "ollama"
+            ollama_bin.write_text(fake_ollama)
+            ollama_bin.chmod(0o700)
+            fake_lsof = f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+mode = os.environ.get("FIXTURE_LSOF_MODE", "owned")
+p = Path(os.environ["FIXTURE_ROOT"]) / "native-pid"
+if not p.exists():
+    sys.exit(1)
+pid = int(p.read_text())
+try:
+    os.kill(pid, 0)
+except OSError:
+    sys.exit(1)
+if mode == "unrelated":
+    print("p999999")
+    print("n127.0.0.1:18436")
+elif mode == "replace_after_ready":
+    cnt_path = Path(os.environ["FIXTURE_ROOT"]) / "lsof-count"
+    n = int(cnt_path.read_text()) + 1 if cnt_path.exists() else 1
+    cnt_path.write_text(str(n))
+    print("p" + (str(pid) if n <= 2 else "999999"))
+    print("n127.0.0.1:18436")
+else:
+    print("p" + str(pid))
+    print("f12")
+    print("n127.0.0.1:18436")
+"""
+            (bindir / "lsof").write_text(fake_lsof)
+            (bindir / "lsof").chmod(0o700)
+            native_out = root / "out-native"
+            native_env = {
+                **clean_env,
+                "PATH": str(bindir) + os.pathsep + clean_env.get("PATH", ""),
+                "FIXTURE_ROOT": str(root),
+                "FIXTURE_DIGEST": DIGEST,
+                "KAREN_LOCAL_OLLAMA_DIAGNOSTIC": "enabled",
+                "KAREN_LOCAL_OLLAMA_BACKEND": "native",
+                "KAREN_LOCAL_OLLAMA_BIN": str(ollama_bin),
+                "KAREN_LOCAL_OLLAMA_PORT": "18436",
+                "KAREN_LOCAL_OLLAMA_DISPOSABLE_VOLUME": "true",
+                "KAREN_LOCAL_DIAG_OUT": str(native_out),
+                "KAREN_LOCAL_PYTHON": str(py_wrap),
+                "OLLAMA_CI_MODEL": MODEL,
+            }
+            native_res = subprocess.run(["bash", str(script), "semantic-compact"], cwd=ROOT,
+                                        env=native_env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(native_res.returncode, 0, native_res.stderr)
+            native_exp = json.loads((native_out / "semantic-compact" / "experiment.json").read_text())
+            self.assertEqual(native_exp["daemon_backend"], "native_local_ollama_serve")
+            self.assertEqual(native_exp["execution_environment"], "local_laboratory_not_ci_acceptance")
+            self.assertEqual(native_exp["loopback_port"], 18436)
+            self.assertEqual(native_exp["ollama_version"], "ollama version is 0.12.3-fixture")
+            self.assertFalse(native_exp["ci_hosted_provenance"])
+            self.assertIn(native_exp["hardware_classification"], {"local_cpu", "local_accelerated", "local_virtualized"})
+            self.assertTrue(native_exp["comparable_reference_budget"])
+            self.assertEqual(native_exp["evidence_schema_version"], "karen.ollama_local_diagnostic.v1")
+
+            # Child startup crash fails closed and preserves termination.json.
+            crash_out = root / "out-crash"
+            crash_res = subprocess.run(
+                ["bash", str(script), "semantic-compact"], cwd=ROOT,
+                env={**native_env, "FIXTURE_CHILD_CRASH": "yes", "KAREN_LOCAL_DIAG_OUT": str(crash_out)},
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertNotEqual(crash_res.returncode, 0)
+            self.assertIn("exited before readiness", crash_res.stderr)
+            self.assertTrue((crash_out / "termination.json").is_file())
+
+            # Listener replacement mid-run fails closed before diagnostic probe.
+            repl_out = root / "out-replace"
+            repl_res = subprocess.run(
+                ["bash", str(script), "semantic-compact"], cwd=ROOT,
+                env={**native_env, "FIXTURE_LSOF_MODE": "replace_after_ready", "KAREN_LOCAL_DIAG_OUT": str(repl_out)},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertNotEqual(repl_res.returncode, 0)
+            self.assertIn("listener ownership unverified", repl_res.stderr)
+
+            # Missing model in an explicit shared model store refuses to pull/mutate it.
+            shared_models = root / "shared-models"
+            shared_models.mkdir()
+            shared_env = {k: v for k, v in native_env.items() if k != "KAREN_LOCAL_OLLAMA_DISPOSABLE_VOLUME"}
+            shared_env.update({
+                "KAREN_LOCAL_OLLAMA_MODELS_DIR": str(shared_models),
+                "FIXTURE_MODEL_MISSING": "yes",
+                "KAREN_LOCAL_DIAG_OUT": str(root / "out-shared-missing"),
+            })
+            shared_res = subprocess.run(["bash", str(script), "semantic-compact"], cwd=ROOT,
+                                        env=shared_env, text=True, capture_output=True, timeout=15)
+            self.assertNotEqual(shared_res.returncode, 0)
+            self.assertIn("refusing to pull into it", shared_res.stderr)
+            shared_exp = json.loads((root / "out-shared-missing" / "semantic-compact" / "experiment.json").read_text())
+            self.assertEqual(
+                shared_exp["model_store_write_protection"],
+                "no_pull_requested_by_adapter_not_os_readonly_enforcement",
+            )
+
+            # Independent expected manifest mismatch fails closed.
+            mismatch_res = subprocess.run(
+                ["bash", str(script), "semantic-compact"], cwd=ROOT,
+                env={**native_env, "KAREN_LOCAL_EXPECTED_MANIFEST": "0" * 64,
+                     "KAREN_LOCAL_DIAG_OUT": str(root / "out-manifest-mismatch")},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertNotEqual(mismatch_res.returncode, 0)
+            self.assertIn("model manifest mismatch", mismatch_res.stderr)
+
+            # Verify full 12-case local calibration mode with independent manifest pin.
+            full12_out = root / "out-full12"
+            full12_env = {**native_env, "KAREN_LOCAL_DIAG_OUT": str(full12_out),
+                          "KAREN_LOCAL_EXPECTED_MANIFEST": DIGEST}
+            full12_res = subprocess.run(["bash", str(script), "semantic-compact-12"], cwd=ROOT,
+                                        env=full12_env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(full12_res.returncode, 0, full12_res.stderr)
+            full12_exp = json.loads((full12_out / "semantic-compact-12" / "experiment.json").read_text())
+            self.assertEqual(len(full12_exp["semantic_case_order"]), 12)
+            self.assertEqual(full12_exp["manifest_expectation_source"], "caller_supplied_independent_pin")
+            full12_sum = json.loads((full12_out / "semantic-compact-12" / "summary.json").read_text())
+            self.assertEqual(full12_sum["total_trials"], 12)
+            self.assertEqual(full12_sum["completed_trials"], 12)
+
+
+

@@ -54,6 +54,22 @@ async def test_reasoning_strategy_cannot_forge_observed_model_provenance(
         status="success",
         reasoning_id="reason-1",
     )
+    meter = SimpleNamespace(
+        model_calls=reserved_calls or 0,
+        reasoning_steps=0,
+        consume_model_call=AsyncMock(return_value=True),
+        consume_reasoning_step=AsyncMock(return_value=True),
+        check_duration=AsyncMock(return_value=True),
+        remaining_admitted_duration_ms=AsyncMock(return_value=1000.0),
+    )
+
+    async def _execute_with_meter(canonical_request, plan_arg, context_arg, *, execution_meter):
+        # Canonical executor reserves each attempted step on the shared meter
+        # before strategy dispatch; strategy diagnostics cannot override it.
+        assert execution_meter is meter
+        execution_meter.reasoning_steps += 1
+        return result
+
     activation = SimpleNamespace(
         reasoning_modes=modes,
         reserved_model_calls=(None if reserved_calls is None else lambda: reserved_calls),
@@ -80,7 +96,7 @@ async def test_reasoning_strategy_cannot_forge_observed_model_provenance(
             "reasoning_steps": 99,
             "execution_spans": [{"name": "forged"}],
         },
-        executor=SimpleNamespace(execute=AsyncMock(return_value=result)),
+        executor=SimpleNamespace(execute=AsyncMock(side_effect=_execute_with_meter)),
     )
     activation_calls = []
 
@@ -100,12 +116,6 @@ async def test_reasoning_strategy_cannot_forge_observed_model_provenance(
             max_model_calls=3, max_duration_ms=30000,
             max_output_tokens=256,
         ),
-    )
-    meter = SimpleNamespace(
-        model_calls=reserved_calls or 0,
-        consume_model_call=AsyncMock(return_value=True),
-        consume_reasoning_step=AsyncMock(return_value=True),
-        check_duration=AsyncMock(return_value=True),
     )
     bridge_module = ModuleType("ai_karen_engine.core.runtime.reasoning_bridge")
     bridge_module.get_runtime_reasoning_bridge = lambda: fake_bridge

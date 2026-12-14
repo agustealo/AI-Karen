@@ -114,7 +114,11 @@ class KarenGovernedChatModel(BaseChatModel):
         admission = self.execution_admission
         if not isinstance(admission, GovernedToolModelAdmission):
             raise PermissionError("governed_model_transport_admission_required")
-        await admission.reserve_transport(self.endpoint, model=self.selected_model)
+        await admission.reserve_transport(
+            self.endpoint,
+            model=self.selected_model,
+            max_tokens=self.selected_max_tokens,
+        )
         async with admission.admitted_execution_deadline():
             result = await execute_structured_provider_endpoint(
                 self.endpoint,

@@ -79,6 +79,65 @@ class OutcomeRecorder:
                 },
             )
 
+    @staticmethod
+    def _resolve_execution_identity(
+        execution_context: ChatExecutionContext | None,
+    ) -> dict[str, str | None]:
+        """Resolve outcome identity atomically from one authoritative context.
+
+        When an explicit ChatExecutionContext is supplied, validate its type,
+        verify any attached authenticated principal, fail closed if any active
+        ambient observability identity conflicts, and read all six identity
+        fields atomically from that single context without partial mixing.
+        """
+        ambient = get_observability_context()
+        if execution_context is None:
+            return {
+                "request_id": ambient.request_id,
+                "correlation_id": ambient.correlation_id,
+                "tenant_id": ambient.tenant_id,
+                "user_id": ambient.user_id,
+                "session_id": ambient.session_id,
+                "conversation_id": ambient.conversation_id,
+            }
+
+        from ai_karen_engine.core.runtime.chat_runtime_contract import (
+            ChatExecutionContext,
+        )
+
+        if not isinstance(execution_context, ChatExecutionContext):
+            raise PermissionError("outcome_execution_context_invalid")
+        if execution_context.authenticated_user is not None:
+            execution_context.require_authenticated_user()
+
+        explicit = {
+            "request_id": execution_context.request_id or None,
+            "correlation_id": execution_context.correlation_id or None,
+            "tenant_id": execution_context.tenant_id or None,
+            "user_id": execution_context.user_id or None,
+            "session_id": execution_context.session_id or None,
+            "conversation_id": execution_context.conversation_id or None,
+        }
+        ambient_map = {
+            "request_id": ambient.request_id or None,
+            "correlation_id": ambient.correlation_id or None,
+            "tenant_id": ambient.tenant_id or None,
+            "user_id": ambient.user_id or None,
+            "session_id": ambient.session_id or None,
+            "conversation_id": ambient.conversation_id or None,
+        }
+        for field_name, explicit_value in explicit.items():
+            ambient_value = ambient_map[field_name]
+            if (
+                ambient_value is not None
+                and explicit_value is not None
+                and str(ambient_value) != str(explicit_value)
+            ):
+                raise PermissionError(
+                    f"outcome_identity_context_mismatch:{field_name}"
+                )
+        return explicit
+
     def _execution_payload(
         self,
         trajectory_id: str | None = None,
@@ -94,8 +153,9 @@ class OutcomeRecorder:
         response_completed: bool | None = None,
         persistence_success: bool | None = None,
         metadata: dict[str, Any] | None = None,
+        execution_context: ChatExecutionContext | None = None,
     ) -> dict[str, Any]:
-        ctx = get_observability_context()
+        identity = self._resolve_execution_identity(execution_context)
         execution = ExecutionOutcome(
             status=status,
             latency_ms=latency_ms,
@@ -113,12 +173,7 @@ class OutcomeRecorder:
                 "outcome_id": f"out_{uuid.uuid4().hex}",
                 "trajectory_id": trajectory_id,
                 "decision_observation_id": decision_observation_id,
-                "request_id": ctx.request_id,
-                "correlation_id": ctx.correlation_id,
-                "tenant_id": ctx.tenant_id,
-                "user_id": ctx.user_id,
-                "session_id": ctx.session_id,
-                "conversation_id": ctx.conversation_id,
+                **identity,
                 "recorded_at": datetime.now(timezone.utc),
                 "source": "runtime.execution",
             }
@@ -142,6 +197,7 @@ class OutcomeRecorder:
         response_completed: bool | None = None,
         persistence_success: bool | None = None,
         metadata: dict[str, Any] | None = None,
+        execution_context: ChatExecutionContext | None = None,
     ) -> dict[str, Any]:
         payload = self._execution_payload(
             trajectory_id,
@@ -156,6 +212,7 @@ class OutcomeRecorder:
             response_completed=response_completed,
             persistence_success=persistence_success,
             metadata=metadata,
+            execution_context=execution_context,
         )
         self._persist(payload)
         return payload
@@ -175,6 +232,7 @@ class OutcomeRecorder:
         response_completed: bool | None = None,
         persistence_success: bool | None = None,
         metadata: dict[str, Any] | None = None,
+        execution_context: ChatExecutionContext | None = None,
     ) -> dict[str, Any]:
         payload = self._execution_payload(
             trajectory_id,
@@ -189,6 +247,7 @@ class OutcomeRecorder:
             response_completed=response_completed,
             persistence_success=persistence_success,
             metadata=metadata,
+            execution_context=execution_context,
         )
         await self._persist_async(payload)
         return payload

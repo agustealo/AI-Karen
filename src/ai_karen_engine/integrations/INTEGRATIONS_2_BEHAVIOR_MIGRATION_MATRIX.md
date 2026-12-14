@@ -239,7 +239,7 @@ existence tests pass, including the new MODEL-3A gates
 |---|---|---|
 | Retired `integrations/model_discovery.py`; migrated its only consumers (`server/startup.py` ×2: init + periodic refresh) to canonical `sync_model_registry_cache` | `integrations/model_discovery.py` (deleted), `server/startup.py` (modified) | grep: 0 refs to `integrations.model_discovery`; `test_model_lifecycle_single_discovery_authority` |
 | Added canonical model lifecycle event contract | `core/model_runtime/model_lifecycle_events.py` (new) | `test_model_lifecycle_events_contract`; `ruff F,E9` clean |
-| Added canonical `sync_model_registry_cache` preserving the flat `model_registry.json` schema (for `ModelLibraryService`) while sourcing state from `ModelDiscoveryService` | `core/model_runtime/model_registry_writer.py` | `test_model_lifecycle_single_discovery_authority`; emits `model.discovered`/`model.available` |
+| Added canonical `sync_model_registry_cache` preserving the historical flat discovery schema (then consumed by `ModelLibraryService`; current default `models/.runtime_registry/model_registry.json` per KROOT-01D.2A) while sourcing state from `ModelDiscoveryService` | `core/model_runtime/model_registry_writer.py` | `test_model_lifecycle_single_discovery_authority`; emits `model.discovered`/`model.available` |
 | Retired the `integrations/copilotkit/` shim (carried into MODEL-3A boundary cleanup) | already done in commit §8 | — |
 
 ### Still mapped, not deleted (blocked on routing retirement)

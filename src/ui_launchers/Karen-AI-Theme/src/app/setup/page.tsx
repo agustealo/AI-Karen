@@ -42,6 +42,7 @@ export default function SetupPage() {
   const [step, setStep] = useState<Step>("readiness");
   const [checking, setChecking] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [requiresRecheck, setRequiresRecheck] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<SystemReadiness>(initialReadiness);
   const [form, setForm] = useState({
@@ -67,11 +68,12 @@ export default function SetupPage() {
   const servicesReady =
     readiness.api === "ready" &&
     readiness.auth === "ready" &&
-    readiness.database !== "unknown";
+    readiness.database === "ready";
 
   const runPreflight = async () => {
     setChecking(true);
     setError(null);
+    setReadiness(initialReadiness);
 
     try {
       const status = await setupService.getFirstRunStatus();
@@ -82,6 +84,7 @@ export default function SetupPage() {
 
       const nextReadiness = await setupService.getSystemReadiness();
       setReadiness(nextReadiness);
+      setRequiresRecheck(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to verify setup state.");
     } finally {
@@ -96,6 +99,7 @@ export default function SetupPage() {
 
   const createOwner = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (submitting || requiresRecheck) return;
     setError(null);
 
     if (!passwordReady) {
@@ -106,9 +110,13 @@ export default function SetupPage() {
     setSubmitting(true);
     try {
       await setupService.createFirstAdmin(form);
+      setForm((previous) => ({ ...previous, password: "", confirm_password: "" }));
       setStep("complete");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Setup failed.");
+      // The backend may have committed even if the response was interrupted.
+      // Never repeat bootstrap based only on a failed client response.
+      setRequiresRecheck(true);
+      setError(err instanceof Error ? err.message : "Setup outcome could not be confirmed.");
     } finally {
       setSubmitting(false);
     }
@@ -300,11 +308,24 @@ export default function SetupPage() {
                       </div>
                     </div>
 
+                    {requiresRecheck && (
+                      <div role="status" className="rounded-xl border bg-muted/30 p-4 text-sm text-muted-foreground">
+                        Owner creation may already have completed. Check the installation state before trying again.
+                      </div>
+                    )}
                     <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-between">
-                      <Button type="button" variant="outline" onClick={() => setStep("readiness")}>
-                        Back
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={submitting}
+                        onClick={() => {
+                          setStep("readiness");
+                          void runPreflight();
+                        }}
+                      >
+                        {requiresRecheck ? "Check installation state" : "Back"}
                       </Button>
-                      <Button type="submit" disabled={submitting || !passwordReady}>
+                      <Button type="submit" disabled={submitting || requiresRecheck || !passwordReady}>
                         {submitting ? (
                           <>
                             <Loader2 className="mr-2 h-4 w-4 animate-spin" />

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import datetime, timezone
 
 from .assessment import BeliefEngine
 from .contracts import (
@@ -212,7 +213,8 @@ class BeliefRevisionEngine:
         """Supersede an old claim with a new one. Preserves history."""
         old_claim.status = ClaimStatus.SUPERSEDED
         old_claim.superseded_by = new_claim.claim_id
-        new_claim.temporal = old_claim.temporal
+        if old_claim.temporal.valid_until is None:
+            old_claim.temporal.valid_until = datetime.now(timezone.utc)
 
         revision = BeliefRevision(
             revision_id=make_revision_id(),
@@ -234,6 +236,7 @@ class BeliefRevisionEngine:
         reason: str = "",
     ) -> BeliefRevision:
         """Retract a claim. History is preserved."""
+        previous_confidence = claim.confidence
         claim.status = ClaimStatus.RETRACTED
         claim.confidence = 0.0
 
@@ -243,7 +246,7 @@ class BeliefRevisionEngine:
             action=RevisionAction.RETRACT,
             reason=reason or "claim retracted",
             evidence_ref=None,
-            confidence_before=claim.confidence,
+            confidence_before=previous_confidence,
             confidence_after=0.0,
             tenant_id=claim.tenant_id,
         )

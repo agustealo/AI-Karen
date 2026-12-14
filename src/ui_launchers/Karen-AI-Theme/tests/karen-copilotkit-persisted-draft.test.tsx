@@ -667,3 +667,81 @@ it("does not reconstruct a retired draft from a stale governed submit callback",
   expect(backend.put).not.toHaveBeenCalled();
   expect((screen.getByRole("textbox", { name: "Saved draft" }) as HTMLTextAreaElement).value).toBe("");
 });
+
+
+it("D6: flushes final typed text cleanly when Enter/submit races an in-flight debounced PUT", async () => {
+  let finishFirstPut!: (receipt: {
+    text: string;
+    revision: number;
+    attachment_references: { source_id: string; revision: string }[];
+  }) => void;
+  backend.put
+    .mockImplementationOnce(() => new Promise(resolve => { finishFirstPut = resolve; }))
+    .mockImplementationOnce(
+      async (_path: string, payload: { text: string; expected_revision: number; attachment_references: [] }) => ({
+        text: payload.text,
+        revision: payload.expected_revision + 1,
+        attachment_references: payload.attachment_references,
+      }),
+    );
+
+  render(<Surface />);
+  await waitFor(() => expect(screen.getByTestId("draft-status").textContent).toBe("ready"));
+  const input = screen.getByRole("textbox", { name: "Saved draft" }) as HTMLTextAreaElement;
+
+  // 1. User types prefix; debounced PUT /draft (rev 4 -> 5) fires and stays in flight
+  fireEvent.change(input, { target: { value: "Rapid prefix" } });
+  await waitFor(() => expect(backend.put).toHaveBeenCalledTimes(1), { timeout: 2500 });
+
+  // 2. While first PUT is still in flight, user finishes typing and immediately submits (Enter)
+  fireEvent.change(input, { target: { value: "Rapid prefix complete" } });
+  fireEvent.click(screen.getByRole("button", { name: "Prepare governed submission" }));
+
+  // 3. First PUT resolves for "Rapid prefix" -> flush MUST chain the second CAS PUT (rev 5 -> 6)
+  await act(async () => {
+    finishFirstPut({ text: "Rapid prefix", revision: 5, attachment_references: [] });
+  });
+
+  await waitFor(() => expect(screen.getByTestId("submission-id").textContent).toBe("draft-v1-6"));
+  expect(backend.put).toHaveBeenCalledTimes(2);
+  expect(backend.put.mock.calls[1][1]).toEqual({
+    text: "Rapid prefix complete",
+    expected_revision: 5,
+    attachment_references: [],
+  });
+});
+
+
+it("D6: drains trailing newline echo during Enter flush without rejecting the submission", async () => {
+  let finishFirstPut!: (receipt: {
+    text: string;
+    revision: number;
+    attachment_references: { source_id: string; revision: string }[];
+  }) => void;
+  backend.put
+    .mockImplementationOnce(() => new Promise(resolve => { finishFirstPut = resolve; }))
+    .mockImplementationOnce(
+      async (_path: string, payload: { text: string; expected_revision: number; attachment_references: [] }) => ({
+        text: payload.text,
+        revision: payload.expected_revision + 1,
+        attachment_references: payload.attachment_references,
+      }),
+    );
+
+  render(<Surface />);
+  await waitFor(() => expect(screen.getByTestId("draft-status").textContent).toBe("ready"));
+  const input = screen.getByRole("textbox", { name: "Saved draft" }) as HTMLTextAreaElement;
+
+  fireEvent.change(input, { target: { value: "Immediate enter prompt" } });
+  fireEvent.click(screen.getByRole("button", { name: "Prepare governed submission" }));
+  expect(backend.put).toHaveBeenCalledTimes(1);
+
+  // Simulate Enter inserting a trailing newline while PUT #1 is in flight
+  fireEvent.change(input, { target: { value: "Immediate enter prompt\n" } });
+  await act(async () => {
+    finishFirstPut({ text: "Immediate enter prompt", revision: 5, attachment_references: [] });
+  });
+
+  await waitFor(() => expect(screen.getByTestId("submission-id").textContent).toBe("draft-v1-6"));
+  expect(backend.put).toHaveBeenCalledTimes(2);
+});

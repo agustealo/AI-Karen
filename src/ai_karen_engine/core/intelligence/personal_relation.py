@@ -18,8 +18,15 @@ from ai_karen_engine.core.intelligence.correction_intent import (
 )
 
 _RELATION = r"[a-z][a-z0-9/-]*(?:\s+[a-z][a-z0-9/-]*){0,4}"
+_REMEMBER_PREAMBLE = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you|i\s+want\s+you\s+to)\s+)?"
+    r"(?:remember|save|store|note|keep\s+in\s+mind)"
+    r"(?:\s+(?:for\s+future\s+conversations|for\s+later|long[- ]term|permanently|in\s+(?:your\s+)?memory))?"
+    r"\s+that\s+",
+    re.IGNORECASE,
+)
 _ASSERTION = re.compile(
-    rf"^(?:(?:actually|no)[,;]?\s+)?my\s+"
+    rf"^(?:(?:actually|no|update)\b[,;:-]?\s+)?my\s+"
     rf"(?P<relation>{_RELATION})\s+(?:is|are)\s+"
     r"(?P<value>[^\n.!?;:,]{2,120})[.!]?$",
     re.IGNORECASE,
@@ -89,9 +96,14 @@ def personal_relation_attribute(predicate: str) -> str | None:
 def extract_personal_relation(text: str) -> PersonalRelationAssertion | None:
     """Recognize a simple first-person nominal relation without invention."""
     original = " ".join(str(text or "").replace("’", "'").split())
-    if not original or len(original) > 220 or original[0] in {'"', "'"}:
+    if not original or len(original) > 260 or original[0] in {'"', "'"}:
         return None
-    match = _ASSERTION.fullmatch(original)
+    remember_match = _REMEMBER_PREAMBLE.match(original)
+    explicit_remember = remember_match is not None
+    candidate = original[remember_match.end():].strip() if remember_match else original
+    if not candidate or len(candidate) > 220 or candidate[0] in {'"', "'"}:
+        return None
+    match = _ASSERTION.fullmatch(candidate)
     if match is None:
         return None
     predicate = " ".join(match.group("relation").split()).casefold()
@@ -114,10 +126,11 @@ def extract_personal_relation(text: str) -> PersonalRelationAssertion | None:
         value=value,
         modality=modality,
         temporal_scope=temporal_match.group(0).casefold() if temporal_match else None,
-        explicit_correction=is_explicit_self_correction(original),
-        evidence_text=original,
-        durable_hint=any(
-            token in _DURABLE_CUES for token in predicate.split()
+        explicit_correction=is_explicit_self_correction(candidate),
+        evidence_text=candidate,
+        durable_hint=(
+            explicit_remember
+            or any(token in _DURABLE_CUES for token in predicate.split())
         ),
     )
 

@@ -423,3 +423,256 @@ def test_stream_metadata_accumulates_only_runtime_learning_lineage():
     assert metadata["model_calls_observed"] == 3
     assert metadata["learned_memory_refs_included"] == 2
     assert "raw_memory" not in metadata
+
+
+@pytest.mark.asyncio
+async def test_record_execution_outcome_preserves_explicit_context_tenant_when_ambient_context_empty():
+    """Streaming finalization runs after request middleware resets ContextVars.
+
+    Outcome persistence must still carry explicit tenant/user/correlation scope
+    from ChatExecutionContext rather than failing with missing tenant_id.
+    """
+    import time
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.outcome.recorder import OutcomeRecorder
+    from ai_karen_engine.platform.observability.context import clear_correlation_context
+
+    clear_correlation_context()
+    saved_payloads = []
+
+    class CapturingStore:
+        async def save_outcome_async(self, payload):
+            if not payload.get("tenant_id"):
+                raise RuntimeError("Explicit tenant_id is required for outcome persistence")
+            saved_payloads.append(payload)
+
+    runtime = object.__new__(ChatRuntime)
+    runtime._outcome_recorder = OutcomeRecorder(store=CapturingStore())
+    ctx = ChatExecutionContext(
+        user_id="user-stream-1",
+        tenant_id="tenant-stream-1",
+        session_id="sess-stream-1",
+        conversation_id="conv-stream-1",
+        request_id="req-stream-1",
+        correlation_id="corr-stream-1",
+    )
+    await runtime._record_execution_outcome(
+        "traj-stream-1",
+        ExecutionDecision(topology=ExecutionTopology.DIRECT, intent="general"),
+        "obs-stream-1",
+        "Answer text",
+        time.time(),
+        SimpleNamespace(model_calls=1, tool_calls=0, reasoning_steps=0),
+        {},
+        success=True,
+        provider_meta={
+            "actual_provider": "ollama-local",
+            "actual_model": "qwen2.5-coder:1.5b",
+            "runtime_engine": "ollama",
+            "fallback_level": 0,
+        },
+        context=ctx,
+    )
+    assert len(saved_payloads) == 1
+    saved = saved_payloads[0]
+    assert saved["tenant_id"] == "tenant-stream-1"
+    assert saved["user_id"] == "user-stream-1"
+    assert saved["session_id"] == "sess-stream-1"
+    assert saved["conversation_id"] == "conv-stream-1"
+    assert saved["request_id"] == "req-stream-1"
+    assert saved["correlation_id"] == "corr-stream-1"
+    assert saved["outcome_store_status"] == "stored"
+
+
+@pytest.mark.asyncio
+async def test_outcome_recorder_rejects_conflicting_explicit_and_ambient_identity():
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.outcome.contracts import ExecutionStatus
+    from ai_karen_engine.core.runtime.outcome.recorder import OutcomeRecorder
+    from ai_karen_engine.platform.observability.context import (
+        CorrelationContext,
+        clear_correlation_context,
+        reset_correlation_context,
+        set_correlation_context,
+    )
+
+    saved = []
+
+    class CapturingStore:
+        async def save_outcome_async(self, payload):
+            saved.append(payload)
+
+    recorder = OutcomeRecorder(store=CapturingStore())
+    token = set_correlation_context(
+        CorrelationContext(
+            tenant_id="tenant-ambient",
+            user_id="user-ambient",
+            request_id="req-1",
+            correlation_id="corr-1",
+        )
+    )
+    try:
+        conflicting = ChatExecutionContext(
+            tenant_id="tenant-other",
+            user_id="user-ambient",
+            request_id="req-1",
+            correlation_id="corr-1",
+        )
+        with pytest.raises(PermissionError, match="outcome_identity_context_mismatch:tenant_id"):
+            await recorder.record_execution_outcome_async(
+                "traj-conflict",
+                status=ExecutionStatus.SUCCESS,
+                execution_context=conflicting,
+            )
+        assert saved == []
+    finally:
+        reset_correlation_context(token)
+        clear_correlation_context()
+
+
+@pytest.mark.asyncio
+async def test_outcome_recorder_rejects_untrusted_context_and_cross_tenant_principal():
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.outcome.contracts import ExecutionStatus
+    from ai_karen_engine.core.runtime.outcome.recorder import OutcomeRecorder
+    from ai_karen_engine.platform.observability.context import clear_correlation_context
+
+    clear_correlation_context()
+    saved = []
+
+    class CapturingStore:
+        async def save_outcome_async(self, payload):
+            saved.append(payload)
+
+    recorder = OutcomeRecorder(store=CapturingStore())
+
+    with pytest.raises(PermissionError, match="outcome_execution_context_invalid"):
+        await recorder.record_execution_outcome_async(
+            "traj-bad",
+            status=ExecutionStatus.SUCCESS,
+            execution_context={"tenant_id": "forged-tenant"},  # type: ignore[arg-type]
+        )
+
+    foreign_principal = UserData(
+        user_id="user-a",
+        username="usera",
+        email="usera@example.invalid",
+        tenant_id="tenant-a",
+        roles=["user"],
+        is_active=True,
+        is_verified=True,
+    )
+    spoofed_ctx = ChatExecutionContext(
+        user_id="user-a",
+        tenant_id="tenant-b",
+        request_id="req-spoof",
+        correlation_id="corr-spoof",
+        authenticated_user=foreign_principal,
+    )
+    with pytest.raises(PermissionError, match="authenticated_principal_scope_mismatch"):
+        await recorder.record_execution_outcome_async(
+            "traj-spoof",
+            status=ExecutionStatus.SUCCESS,
+            execution_context=spoofed_ctx,
+        )
+    assert saved == []
+
+
+@pytest.mark.asyncio
+async def test_outcome_recorder_does_not_partially_mix_ambient_and_explicit_contexts():
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.outcome.contracts import ExecutionStatus
+    from ai_karen_engine.core.runtime.outcome.recorder import OutcomeRecorder
+    from ai_karen_engine.platform.observability.context import (
+        CorrelationContext,
+        clear_correlation_context,
+        reset_correlation_context,
+        set_correlation_context,
+    )
+
+    saved = []
+
+    class CapturingStore:
+        async def save_outcome_async(self, payload):
+            saved.append(payload)
+
+    recorder = OutcomeRecorder(store=CapturingStore())
+    token = set_correlation_context(
+        CorrelationContext(
+            tenant_id="tenant-1",
+            user_id="user-1",
+            session_id="ambient-session",
+            conversation_id="ambient-conv",
+        )
+    )
+    try:
+        ctx = ChatExecutionContext(
+            tenant_id="tenant-1",
+            user_id="user-1",
+            request_id="req-explicit",
+            correlation_id="corr-explicit",
+        )
+        payload = await recorder.record_execution_outcome_async(
+            "traj-atomic",
+            status=ExecutionStatus.FAILURE,
+            execution_context=ctx,
+        )
+        assert payload["tenant_id"] == "tenant-1"
+        assert payload["session_id"] is None
+        assert payload["conversation_id"] is None
+        assert payload["request_id"] == "req-explicit"
+        assert payload["status"] == "failure"
+    finally:
+        reset_correlation_context(token)
+        clear_correlation_context()
+
+
+@pytest.mark.asyncio
+async def test_outcome_recorder_concurrent_isolation_and_persistence_failure_visibility():
+    import asyncio
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.outcome.contracts import ExecutionStatus
+    from ai_karen_engine.core.runtime.outcome.recorder import OutcomeRecorder
+    from ai_karen_engine.core.runtime.outcome.store import OutcomeStoreError
+    from ai_karen_engine.platform.observability.context import clear_correlation_context
+
+    clear_correlation_context()
+    saved = []
+
+    class AsyncStore:
+        async def save_outcome_async(self, payload):
+            await asyncio.sleep(0.01)
+            if payload["tenant_id"] == "tenant-fail":
+                raise OutcomeStoreError("simulated db failure")
+            saved.append(payload)
+
+    recorder = OutcomeRecorder(store=AsyncStore())
+    ctx_a = ChatExecutionContext(
+        user_id="user-a", tenant_id="tenant-a", session_id="s-a",
+        request_id="req-a", correlation_id="corr-a",
+    )
+    ctx_b = ChatExecutionContext(
+        user_id="user-b", tenant_id="tenant-b", session_id="s-b",
+        request_id="req-b", correlation_id="corr-b",
+    )
+    ctx_fail = ChatExecutionContext(
+        user_id="user-f", tenant_id="tenant-fail", session_id="s-f",
+        request_id="req-f", correlation_id="corr-f",
+    )
+
+    res_a, res_b, res_f = await asyncio.gather(
+        recorder.record_execution_outcome_async("traj-a", status=ExecutionStatus.SUCCESS, execution_context=ctx_a),
+        recorder.record_execution_outcome_async("traj-b", status=ExecutionStatus.FAILURE, execution_context=ctx_b),
+        recorder.record_execution_outcome_async("traj-f", status=ExecutionStatus.FAILURE, execution_context=ctx_fail),
+    )
+    assert res_a["tenant_id"] == "tenant-a" and res_a["outcome_store_status"] == "stored"
+    assert res_b["tenant_id"] == "tenant-b" and res_b["outcome_store_status"] == "stored"
+    assert res_f["tenant_id"] == "tenant-fail"
+    assert res_f["outcome_store_status"] == "failed"
+    assert res_f["outcome_store_error_code"] == "outcome_persistence_failed"
+    assert {(p["tenant_id"], p["user_id"], p["request_id"]) for p in saved} == {
+        ("tenant-a", "user-a", "req-a"),
+        ("tenant-b", "user-b", "req-b"),
+    }

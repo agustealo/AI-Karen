@@ -419,7 +419,7 @@ record dns_upstream_baseline
 record dns_tcp_upstream_baseline
 remove_egress
 egress=""
-egress="$(docker run -d --name "$prefix-dns-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
+egress="$(docker run -d --name "$prefix-dns-egress" --network "container:$anchor" --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges "${mount[@]}" \
   -e OPENSANDBOX_EGRESS_MODE=dns+nft -e OPENSANDBOX_EGRESS_HTTP_ADDR=127.0.0.1:18080 \
   -e OPENSANDBOX_EGRESS_TOKEN -e "OPENSANDBOX_EGRESS_RULES=$deny" \
   -e "OPENSANDBOX_EGRESS_DNS_UPSTREAM=$resolver:15354" "$image")"
@@ -492,6 +492,10 @@ record workload_egress_privilege_boundary_verified
 # Bounded local workload probe: never write cgroup files or pass actual egress FDs.
 timeout 15s docker run --rm --network "container:$anchor" "${common[@]}" "${mount[@]}" --entrypoint /canary "$image" cgroup-descriptor | tee "$evidence/workload-cgroup-descriptor.txt"
 record workload_cgroup_and_fixture_descriptor_verified
+# Read metadata of actual egress PID 1 using the existing read-only fixture.
+# No descriptor duplication, contents, paths or raw fdinfo published.
+timeout 15s docker exec "$egress" /canary egress-descriptors | tee "$evidence/egress-descriptor-summary.txt"
+record egress_descriptor_readback_verified
 probe deny "$resolver"
 udp deny "$resolver"
 probe deny "$a"

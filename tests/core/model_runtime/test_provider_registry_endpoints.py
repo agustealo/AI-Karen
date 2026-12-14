@@ -32,7 +32,8 @@ def _load_module(name: str, path: pathlib.Path):
     ]:
         if parent not in sys.modules:
             mod = types.ModuleType(parent)
-            mod.__path__ = []
+            # Keep parent initialization isolated while permitting real leaf contracts.
+            mod.__path__ = [str(SRC / "core" if parent.endswith(".core") else SRC)]
             mod.__package__ = parent
             sys.modules[parent] = mod
 

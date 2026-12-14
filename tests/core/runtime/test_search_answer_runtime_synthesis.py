@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+from ai_karen_engine.core.runtime.contracts import ExecutionBudget
 
 
 @pytest.mark.asyncio
@@ -41,6 +42,7 @@ def _synthesis_inputs(*, model_text, budget=True):
     meter = SimpleNamespace(
         consume_model_call=AsyncMock(return_value=budget),
         check_duration=AsyncMock(return_value=True),
+        remaining_duration_ms=AsyncMock(return_value=15000.0),
     )
     request = SimpleNamespace(
         messages=[{"role": "user", "content": "Jamaica history"}],
@@ -51,7 +53,10 @@ def _synthesis_inputs(*, model_text, budget=True):
         intent="search.general", required_capabilities=(),
         forbidden_capabilities=(), token_budget=512, time_budget_ms=30000,
     )
-    plan = SimpleNamespace(allowed_tools={"internet_search"}, allowed_plugins=set())
+    plan = SimpleNamespace(
+        allowed_tools={"internet_search"}, allowed_plugins=set(),
+        budget=ExecutionBudget(max_duration_ms=20000),
+    )
     retrieved = SimpleNamespace(
         success=True,
         degraded=False,
@@ -84,6 +89,11 @@ async def test_fetched_source_can_generate_cited_model_answer():
         "urls": ("https://example.org/history",),
     }
     gateway.generate.assert_awaited_once()
+    task = gateway.generate.await_args.args[0]
+    assert task.timeout_ms == plan.budget.max_duration_ms == 20000
+    assert task.timeout_ms != decision.time_budget_ms
+    assert await task.remaining_execution_ms() == 15000.0
+    meter.remaining_duration_ms.assert_awaited_once()
 
 
 @pytest.mark.asyncio

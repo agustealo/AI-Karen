@@ -110,25 +110,27 @@ class ExpressionGateway:
     async def generate(self, task: ExpressionTask) -> ExpressionResult:
         if task.response_schema is not None and task.token_sink is not None:
             raise EngineUnavailableError("structured_response_streaming_unsupported")
-        if task.remaining_execution_ms is None:
-            # Existing non-runtime expression consumers retain their contract.
-            return await self._generate(task)
         if type(task.timeout_ms) is not int or task.timeout_ms <= 0:
             raise ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
 
-        # One scope covers authorization, every attempt, fallback and result
-        # validation. Rescheduling may only shorten the original task cap.
+        # One authoritative monotonic deadline covers authorization, every
+        # attempt, fallback, transport and result validation — whether or not
+        # a caller also supplies remaining_execution_ms. Rescheduling may only
+        # shorten the original task cap, never widen or reset it.
         loop = asyncio.get_running_loop()
-        task_deadline = loop.time() + task.timeout_ms / 1000
+        task_deadline = loop.time() + task.timeout_ms / 1000.0
         scope = asyncio.timeout_at(task_deadline)
         try:
             async with scope:
-                sampled_at = loop.time()
-                remaining = await task.require_remaining_execution_ms()
-                deadline = min(task_deadline, sampled_at + remaining / 1000)
-                scope.reschedule(deadline)
+                deadline = task_deadline
+                if task.remaining_execution_ms is not None:
+                    sampled_at = loop.time()
+                    remaining = await task.require_remaining_execution_ms()
+                    deadline = min(task_deadline, sampled_at + remaining / 1000.0)
+                    scope.reschedule(deadline)
                 result = await self._generate(task, deadline=deadline)
-                await task.require_remaining_execution_ms()
+                if task.remaining_execution_ms is not None:
+                    await task.require_remaining_execution_ms()
                 # An engine may catch cancellation and return late. Never
                 # convert such a result into a verified model response.
                 if scope.expired() or loop.time() >= deadline:
@@ -148,9 +150,10 @@ class ExpressionGateway:
             loop = asyncio.get_running_loop()
             if loop.time() >= deadline:
                 raise ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
-            await task.require_remaining_execution_ms()
-            if loop.time() >= deadline:
-                raise ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
+            if task.remaining_execution_ms is not None:
+                await task.require_remaining_execution_ms()
+                if loop.time() >= deadline:
+                    raise ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
 
         active_engine = (
             "local" if self.settings.active_engine == "builtin" else self.settings.active_engine
@@ -231,8 +234,9 @@ class ExpressionGateway:
         # the first delta has reached the consumer. After that, the response
         # belongs to one model and must end as an explicit incomplete stream.
         task.stream_started = False
-        # ChatRuntime has already reserved the initial model call on this task.
-        # Charge each additional *executed* engine against the same meter.
+        # Legacy host tasks may precharge an initial model call. For them,
+        # reserve each additional attempted engine using the existing callback.
+        # Governed tasks reserve only at their selected transport boundary.
         # Disabled and circuit-open entries are not actual engine attempts.
         attempted_model_engines = 0
 
@@ -452,8 +456,14 @@ class ExpressionGateway:
             attempt_started = time.perf_counter()
             attempt_recorded = False
             attempt_outcome = "exception"
+            original_timeout_ms = task.timeout_ms
             try:
                 await require_deadline()
+                if deadline is not None:
+                    remaining_ms = int((deadline - asyncio.get_running_loop().time()) * 1000.0)
+                    if remaining_ms <= 0:
+                        raise ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
+                    task.timeout_ms = min(original_timeout_ms, remaining_ms)
                 result = await engine.generate(task)
                 await require_deadline()
                 # Generated text can contain private user facts or tool evidence.
@@ -631,6 +641,7 @@ class ExpressionGateway:
                     }
                 )
             finally:
+                task.timeout_ms = original_timeout_ms
                 if not attempt_recorded:
                     observed_attempt_ms = (time.perf_counter() - attempt_started) * 1000.0
                     attempt_timings.append({

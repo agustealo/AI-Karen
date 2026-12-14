@@ -757,8 +757,6 @@ class AuthService(BaseService):
     async def get_user_by_id(self, user_id: str) -> Optional[UserAccount]:
         if not self._initialized:
             await self.initialize()
-        if user_id in self._user_cache:
-            return self._user_cache[user_id]
         try:
             user_uuid = uuid.UUID(str(user_id))
         except ValueError:
@@ -766,10 +764,13 @@ class AuthService(BaseService):
         try:
             async with self._session_scope() as session:
                 result = await session.execute(
-                    select(AuthUser).where(AuthUser.user_id == user_uuid)
+                    select(AuthUser)
+                    .where(AuthUser.user_id == user_uuid)
+                    .execution_options(populate_existing=True)
                 )
                 auth_user = result.scalar_one_or_none()
                 if not auth_user:
+                    self._user_cache.pop(str(user_uuid), None)
                     return None
                 user = self._build_user_account(auth_user)
                 self._user_cache[user.id] = user
@@ -781,16 +782,21 @@ class AuthService(BaseService):
     async def get_user_by_email(self, email: str) -> Optional[UserAccount]:
         if not self._initialized:
             await self.initialize()
-        for user in self._user_cache.values():
-            if user.email == email:
-                return user
         try:
             async with self._session_scope() as session:
                 result = await session.execute(
-                    select(AuthUser).where(AuthUser.email == email, AuthUser.is_active)
+                    select(AuthUser)
+                    .where(AuthUser.email == email)
+                    .execution_options(populate_existing=True)
                 )
                 auth_user = result.scalar_one_or_none()
-                if not auth_user:
+                if not auth_user or not auth_user.is_active:
+                    if auth_user:
+                        self._user_cache.pop(str(auth_user.user_id), None)
+                    else:
+                        for cached_id, cached_user in list(self._user_cache.items()):
+                            if cached_user.email == email:
+                                self._user_cache.pop(cached_id, None)
                     return None
                 user = self._build_user_account(auth_user)
                 self._user_cache[user.id] = user
@@ -805,20 +811,16 @@ class AuthService(BaseService):
         normalized_username = username.strip().lower()
         if not normalized_username:
             return None
-        for user in self._user_cache.values():
-            if (user.username or "").strip().lower() == normalized_username:
-                return user
-            email = (user.email or "").strip().lower()
-            if email == normalized_username or email.split("@", 1)[0] == normalized_username:
-                return user
         try:
             async with self._session_scope() as session:
                 result = await session.execute(
-                    select(AuthUser).where(
+                    select(AuthUser)
+                    .where(
                         (func.lower(AuthUser.username) == normalized_username)
                         | (func.lower(AuthUser.email) == normalized_username)
                         | (func.lower(func.split_part(AuthUser.email, "@", 1)) == normalized_username)
                     )
+                    .execution_options(populate_existing=True)
                 )
                 auth_user = result.scalar_one_or_none()
                 if auth_user:
@@ -1189,6 +1191,7 @@ class AuthService(BaseService):
                     or not auth_user.tenant_id
                     or str(auth_user.tenant_id) != token_tenant_id
                 ):
+                    self._user_cache.pop(str(user_uuid), None)
                     return None
                 db_auth_session.last_accessed = datetime.utcnow()
                 await db_session.flush()

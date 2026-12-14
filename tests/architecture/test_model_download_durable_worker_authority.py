@@ -284,3 +284,104 @@ def test_download_executor_stages_before_final_promotion() -> None:
     completion = execute.index("publication.complete", registry)
     assert staging < lease_check < publication_guard < journal < promotion < registry < completion
     assert "os.replace(staged_path, final_path)" in recovery
+
+def test_removal_and_all_job_admission_share_registry_fence() -> None:
+    repository = _read(REPOSITORY)
+    for method in ("create_job", "publication_guard", "removal_guard"):
+        body = _method_body(repository, method)
+        shared = body.index("await _lock_publication_registry(session)")
+        target = body.index("await _lock_install_target(session, install_path)")
+        assert shared < target
+    legacy_import = _method_body(repository, "import_legacy_jobs")
+    shared = legacy_import.index("await _lock_publication_registry(session)")
+    import_lock = legacy_import.index("_MODEL_DOWNLOAD_IMPORT_LOCK", shared)
+    insert = legacy_import.index("INSERT INTO public.model_download_jobs", import_lock)
+    assert shared < import_lock < insert
+
+def test_persistent_removal_intent_is_database_owned_and_not_exposed_as_execution():
+    repository = _read(REPOSITORY)
+    migration = _read(
+        ROOT / "supabase/migrations/20261212010000_85_model_download_removal_intent.sql"
+    )
+    assert "CREATE TABLE public.model_removal_operations" in migration
+    assert "ENABLE ROW LEVEL SECURITY" in migration
+    assert "REVOKE ALL ON TABLE public.model_removal_operations FROM PUBLIC" in migration
+    assert "CHECK (state = 'prepared')" in migration
+    prepare = _method_body(repository, "prepare_removal_intent")
+    assert prepare.index("await _lock_publication_registry(session)") < prepare.index(
+        "await _lock_install_target(session, install_path)"
+    ) < prepare.index("INSERT INTO public.model_removal_operations")
+    for method in ("create_job", "publication_guard", "removal_guard", "import_legacy_jobs"):
+        assert "_has_removal_intent(" in _method_body(repository, method)
+    # No destructive activation or terminal transition until recovery is qualified.
+    assert "prepare_removal_intent(" not in _read(SERVICE)
+    assert "prepare_removal_intent(" not in _read(ROUTES)
+
+def test_prepared_removal_replay_uses_jsonb_equality_without_writable_row_lock() -> None:
+    prepare = _method_body(_read(REPOSITORY), "prepare_removal_intent")
+    assert "prior_registry_entry = CAST(:receipt AS jsonb) AS receipt_matches" in prepare
+    assert 'existing["receipt_matches"] is not True' in prepare
+    assert "FOR UPDATE" not in prepare
+
+def test_removal_recovery_milestones_do_not_release_or_activate_removal():
+    repository = _read(REPOSITORY)
+    guard = _method_body(repository, "removal_recovery_guard")
+    assert guard.index("await _lock_publication_registry(session)") < guard.index(
+        "await _lock_install_target(session, row"
+    )
+    assert "actor_id = :actor_id AND tenant_id = :tenant_id" in guard
+    assert "recovery.close()" in guard
+    service = _read(SERVICE)
+    reconcile = _method_body(service, "_reconcile_removal_operation")
+    assert reconcile.index('await recovery.advance("restore_requested")') < reconcile.index(
+        "store.restore_removal_artifacts"
+    )
+    assert "await self._orchestrator.replace_registry_entry(model_id, prior)" in reconcile
+    assert "_reconcile_removal_operation(" not in _read(ROUTES)
+    migration = _read(ROOT / "supabase/migrations/20261212020000_86_model_download_removal_recovery.sql")
+    assert "GRANT UPDATE (state)" in migration
+    assert "Model removal identity is immutable" in migration
+    assert "DELETE FROM" not in migration
+
+def test_retained_installation_reference_shares_lifecycle_fence_without_release():
+    repository = _read(REPOSITORY)
+    reserve = _method_body(repository, "reserve_installation_reference")
+    assert reserve.index("await _lock_publication_registry(session)") < reserve.index(
+        "await _lock_install_target(session, install_path)"
+    ) < reserve.index("INSERT INTO public.model_installation_references")
+    assert "_has_removal_intent(" in reserve
+    assert "_has_outstanding_download(" in reserve
+    for method in ("create_job", "publication_guard", "removal_guard",
+                   "prepare_removal_intent", "removal_recovery_guard", "import_legacy_jobs"):
+        assert "_has_installation_reference(" in _method_body(repository, method)
+    assert "DELETE FROM public.model_installation_references" not in repository
+    assert "reserve_installation_reference(" not in _read(ROUTES)
+    service = _read(SERVICE)
+    binding = _method_body(service, "_reserve_native_installation_reference")
+    assert "read_current_receipt=read_current_receipt" in binding
+    assert "snapshot_registry_entry(model_id)" in binding
+    assert "self._validated_removal_target(model_id, entry)" in binding
+    assert reserve.index("await _lock_install_target(session, install_path)") < reserve.index(
+        "current = await read_current_receipt()"
+    ) < reserve.index("INSERT INTO public.model_installation_references")
+    assert "CAST(:current AS jsonb) = CAST(:expected AS jsonb)" in reserve
+    # Only the internal service binding may reserve. No loader activation.
+    assert service.count("self._repository.reserve_installation_reference(") == 1
+    assert "_reserve_native_installation_reference(" not in _read(ROUTES)
+    assert "_reserve_native_installation_reference(" not in _read(
+        ROOT / "src/ai_karen_engine/core/model_runtime/model_manager.py"
+    )
+
+def test_library_root_changes_share_lifecycle_fence_without_bounded_history_scan():
+    repository = _read(REPOSITORY)
+    guard = _method_body(repository, "library_configuration_guard")
+    assert guard.index("await _lock_publication_registry(session)") < guard.index("SELECT NOT (")
+    for relation in ("model_download_jobs", "model_removal_operations", "model_installation_references"):
+        assert relation in guard
+    assert "LIMIT" not in guard
+    service = _method_body(_read(SERVICE), "update_models_root")
+    assert "list_jobs(" not in service
+    assert service.index("self._repository.library_configuration_guard()") < service.index("update_config(")
+    assert service.index("update_config(") < service.index("self.models_root = target")
+    create = _method_body(repository, "create_job")
+    assert create.index("await _lock_install_target(session, install_path)") < create.index("validate_target()")

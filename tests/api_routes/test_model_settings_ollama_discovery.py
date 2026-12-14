@@ -1485,3 +1485,44 @@ async def test_ollama_health_transport_failure_is_not_availability(monkeypatch):
 
     monkeypatch.setattr(provider_execution, "read_provider_inventory_json", unavailable)
     assert await settings_routes._probe_ollama_health("http://ollama:11434") is False
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled,identity_present,refresh_fails", [
+    (False, True, False), (True, False, False), (True, True, False), (True, True, True),
+])
+async def test_kperf01b2c_discovery_refresh_is_opt_in_and_non_authoritative(
+    ollama_endpoint, monkeypatch, enabled, identity_present, refresh_fails,
+):
+    from unittest.mock import MagicMock
+    from ai_karen_engine.core.expression import settings as expression_settings
+    from ai_karen_engine.core.model_runtime import provider_registry_service
+
+    config = expression_settings.ExpressionSettings(
+        policies=expression_settings.ExpressionPolicyConfig(adaptive_timeout_enabled=enabled),
+    )
+    monkeypatch.setattr(expression_settings, "get_expression_settings", lambda: config)
+    monkeypatch.setattr(OllamaProvider, "get_models", lambda self: ["fixture:latest"])
+    registry = MagicMock()
+    if refresh_fails:
+        registry.refresh_workload_residency.side_effect = RuntimeError("private details")
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", lambda: registry)
+    tenant = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    actor = "11111111-1111-4111-8111-111111111111"
+    user = {"roles": ["user"]}
+    if identity_present:
+        user.update(tenant_id=tenant, user_id=actor)
+    result = await settings_routes.get_provider_models(
+        "ollama", current_user=user,
+        base_url="http://host.docker.internal:11434",
+    )
+    assert result["discovery_status"] == "ready"
+    assert [model.id for model in result["models"]] == ["fixture:latest"]
+    assert result["live_discovery_failed"] is False
+    if enabled and identity_present:
+        registry.refresh_workload_residency.assert_called_once_with(
+            tenant_id=tenant, user_id=actor,
+            authorized_discovery_url="http://host.docker.internal:11434",
+        )
+    else:
+        registry.refresh_workload_residency.assert_not_called()
+

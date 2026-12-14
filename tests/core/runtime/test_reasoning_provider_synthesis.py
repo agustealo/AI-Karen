@@ -785,6 +785,13 @@ async def test_formalization_uses_existing_governed_transport_without_delivery_a
         async def generate_original(task):
             assert task.task_id == candidate.task_id
             assert task.request_id == request.context.request_id
+            assert task.execution_admission.plan is plan
+            assert task.execution_admission.meter is meter
+            assert task.execution_admission.authenticated_context is request.context
+            # The controlled gateway stands in for the transport boundary;
+            # ChatRuntime itself must not have charged the initial call.
+            assert meter.model_calls == 0
+            assert await meter.reserve_model_execution(output_token_limit=task.max_tokens)
             assert meter.model_calls == 1
             return candidate
 
@@ -1218,3 +1225,68 @@ def test_compact_assessment_rejects_unbounded_or_multiple_source_rows():
                     PremiseAssessmentInput("A.", ("p" * 65537,))):
         with pytest.raises(ValueError, match="invalid_compact_assessment_input"):
             CompactPremiseAssessmentInput(binding)
+
+
+@pytest.mark.parametrize("premises,candidate,expected_label,expected_ordinals", [
+    (
+        ("formal:v1 implies +switch_on +lamp_glows", "formal:v1 fact +switch_on"),
+        "formal:v1 fact +lamp_glows",
+        "supported",
+        (0, 1),
+    ),
+    (
+        ("formal:v1 implies +switch_on +lamp_glows", "formal:v1 fact +switch_on"),
+        "formal:v1 fact -lamp_glows",
+        "contradicted",
+        (0, 1),
+    ),
+    (
+        ("formal:v1 implies +switch_on +lamp_glows", "formal:v1 fact +lamp_glows"),
+        "formal:v1 fact +switch_on",
+        "insufficient_evidence",
+        (),
+    ),
+    (
+        ("formal:v1 snapshot box tokens count 0 4/1", "formal:v1 delta box tokens count 0 -2/1"),
+        "formal:v1 snapshot box tokens count 1 2/1",
+        "supported",
+        (0, 1),
+    ),
+    (
+        ("formal:v1 snapshot box tokens count 0 4/1", "formal:v1 delta box tokens count 0 -2/1"),
+        "formal:v1 snapshot box tokens count 1 5/1",
+        "contradicted",
+        (0, 1),
+    ),
+    (
+        ("formal:v1 fact +P", "formal:v1 fact -P"),
+        "formal:v1 fact +Q",
+        "insufficient_evidence",
+        (),
+    ),
+])
+def test_resolve_premise_judgment_evaluates_explicit_formal_v1_source(
+    premises, candidate, expected_label, expected_ordinals,
+):
+    from hashlib import sha256
+    from ai_karen_engine.core.runtime.chat_runtime import _resolve_premise_judgment
+    from ai_karen_engine.services.response.response_contracts import (
+        PremiseAssessmentInput, PremiseAssessmentProposal,
+    )
+
+    binding = PremiseAssessmentInput(candidate, premises)
+    wrong_provider = PremiseAssessmentProposal(
+        input_sha256=binding.input_sha256,
+        label="supported" if expected_label != "supported" else "insufficient_evidence",
+        evidence_refs=(),
+    )
+    resolved, authority = _resolve_premise_judgment(binding, wrong_provider)
+    assert authority == "belief_engine"
+    assert resolved is not None
+    assert resolved.label == expected_label
+    assert resolved.input_sha256 == binding.input_sha256
+    assert resolved.evidence_refs == tuple(
+        (i, sha256(premises[i].encode("utf-8")).hexdigest())
+        for i in expected_ordinals
+    )
+

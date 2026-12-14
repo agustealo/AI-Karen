@@ -516,3 +516,358 @@ async def test_compact_diagnostic_never_claims_canonical_conformance(terminal_re
     assert result.get("synthetic_expected_label_matched", False) is (terminal_reason == "stop")
     assert result["generated_content_utf8_bytes"] == len(raw.encode())
     assert raw not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_local_laboratory_diagnostic_admission_and_ci_mutual_exclusion(monkeypatch, tmp_path):
+    import json
+    import httpx
+    from scripts.ci import ollama_live_cancellation_probe as probe
+
+    manifest = "e" * 64
+    for var in (
+        "GITHUB_ACTIONS",
+        "RUNNER_ENVIRONMENT",
+        "KAREN_CI_OLLAMA_LATENCY_PROOF",
+        "KAREN_CI_OLLAMA_SCHEDULING_PROOF",
+        "KAREN_LOCAL_OLLAMA_DIAGNOSTIC",
+        "KAREN_LOCAL_OLLAMA_BACKEND",
+        "KAREN_LOCAL_OLLAMA_EXPECTED_PID",
+        "KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER",
+        "KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Without opt-in, structured cost mode remains rejected.
+    with pytest.raises(probe.LiveInferenceProofError, match="isolated_latency_diagnostic_not_authorized"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "unauth.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+
+    # Local lab opt-in is strictly prohibited inside GitHub Actions.
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_DIAGNOSTIC", "enabled")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_diagnostic_prohibited_in_ci"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "ci-block.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+
+    # Mixing local lab and CI scheduling or CI latency env flags is rejected as ambiguous.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_diagnostic_prohibited_in_ci"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "generic-ci-block.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+    monkeypatch.delenv("CI", raising=False)
+    for conflicting in ("KAREN_CI_OLLAMA_SCHEDULING_PROOF", "KAREN_CI_OLLAMA_LATENCY_PROOF"):
+        monkeypatch.setenv(conflicting, "enabled")
+        with pytest.raises(probe.LiveInferenceProofError, match="ambiguous_diagnostic_execution_environment"):
+            await probe.diagnose_latency(
+                base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+                timeout_seconds=30, report_path=tmp_path / f"ambiguous-{conflicting}.json",
+                expected_manifest=manifest, structured_cost_mode="compact",
+                semantic_case_id="quantity_support",
+            )
+        monkeypatch.delenv(conflicting, raising=False)
+
+    # Direct Python invocation in local-lab mode refuses default host Ollama port 11434.
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_refuses_default_ollama_port"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11434/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "default-port-block.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+
+    # Direct Python invocation in local-lab mode fails closed if backend is missing or unknown.
+    for bad_backend in (None, "", "unknown", "host"):
+        if bad_backend is None:
+            monkeypatch.delenv("KAREN_LOCAL_OLLAMA_BACKEND", raising=False)
+        else:
+            monkeypatch.setenv("KAREN_LOCAL_OLLAMA_BACKEND", bad_backend)
+        with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_backend_unverified"):
+            await probe.diagnose_latency(
+                base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+                timeout_seconds=30, report_path=tmp_path / f"bad-backend-{bad_backend}.json",
+                expected_manifest=manifest, structured_cost_mode="compact",
+                semantic_case_id="quantity_support",
+            )
+
+    # Direct native invocation without expected PID fails closed (never skips ownership check).
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_BACKEND", "native")
+    monkeypatch.delenv("KAREN_LOCAL_OLLAMA_EXPECTED_PID", raising=False)
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_listener_ownership_unverified"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "missing-pid-block.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+
+    # Direct native invocation rejects mismatched or dead expected listener PID.
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_EXPECTED_PID", "99999999")
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_listener_ownership_unverified"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "dead-pid-block.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+    monkeypatch.delenv("KAREN_LOCAL_OLLAMA_EXPECTED_PID", raising=False)
+
+    # Direct Docker invocation without expected container or image identity fails closed.
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_BACKEND", "docker")
+    monkeypatch.delenv("KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER", raising=False)
+    monkeypatch.delenv("KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE", raising=False)
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_container_ownership_unverified"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "missing-container-block.json",
+            expected_manifest=manifest, structured_cost_mode="compact",
+            semantic_case_id="quantity_support",
+        )
+
+    # Clean local laboratory execution succeeds with verified native PID + lsof ownership.
+    import os
+    import subprocess
+    monkeypatch.delenv("KAREN_CI_OLLAMA_SCHEDULING_PROOF", raising=False)
+    my_pid = str(os.getpid())
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_BACKEND", "native")
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_EXPECTED_PID", my_pid)
+    container_id = "1" * 64
+    image_id = "sha256:" + "2" * 64
+
+    def fake_subprocess_run(cmd, **kwargs):
+        if cmd[:1] == ["lsof"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"p{my_pid}\nf10\nn127.0.0.1:11435\n", stderr="")
+        if cmd[:3] == ["docker", "inspect", "--type"]:
+            payload = [{
+                "Id": container_id,
+                "Image": image_id,
+                "State": {"Running": True},
+                "NetworkSettings": {"Ports": {"11434/tcp": [{"HostIp": "127.0.0.1", "HostPort": "11435"}]}},
+            }]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+        raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+    monkeypatch.setattr(probe.subprocess, "run", fake_subprocess_run)
+    resident = False
+    raw = '{"label":"supported","evidence_ordinals":[0]}'
+
+    def handler(request):
+        nonlocal resident
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [
+                {"name": "fixture:latest", "model": "fixture:latest", "digest": manifest},
+            ]})
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [
+                {"name": "fixture:latest", "size": 123}
+            ] if resident else []})
+        if request.url.path == "/api/generate":
+            resident = False
+            return httpx.Response(200, json={})
+        payload = json.loads(request.content)
+        resident = True
+        if payload.get("stream"):
+            terminal = _native_latency_payload()
+            terminal["message"]["content"] = ""
+            events = [
+                {"model": "fixture:latest", "done": False, "message": {"role": "assistant", "content": raw}},
+                terminal,
+            ]
+            return httpx.Response(200, content="\n".join(json.dumps(e) for e in events).encode())
+        return httpx.Response(200, json=_native_latency_payload())
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        probe.httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    report_path = tmp_path / "local-lab.json"
+    report = await probe.diagnose_latency(
+        base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+        timeout_seconds=30, report_path=report_path, expected_manifest=manifest,
+        structured_cost_mode="compact", semantic_case_id="quantity_support",
+    )
+    assert report["execution_environment"] == "local_laboratory_not_ci_acceptance"
+    assert report["endpoint_ownership_scope"] == "boundary_lsof_pid_check_not_atomic_socket_lease"
+    assert report["ci_hosted_provenance"] is False
+    assert report["ci_acceptance_eligible"] is False
+    assert report["governed_execution_proven"] is False
+    assert report["production_qualification"] is False
+    assert report["execution_platform"]["system"]
+    assert report["execution_platform"]["machine"]
+    assert report["structured_resident"]["status"] == "observed"
+    assert report["structured_resident"]["observed_label"] == "supported"
+    assert report["structured_resident"]["synthetic_expected_label_matched"] is True
+
+    # Hosted CI admission remains functional and stamps hosted provenance.
+    monkeypatch.delenv("KAREN_LOCAL_OLLAMA_DIAGNOSTIC", raising=False)
+    monkeypatch.delenv("KAREN_LOCAL_OLLAMA_BACKEND", raising=False)
+    monkeypatch.delenv("KAREN_LOCAL_OLLAMA_EXPECTED_PID", raising=False)
+    monkeypatch.setenv("KAREN_CI_OLLAMA_LATENCY_PROOF", "enabled")
+    monkeypatch.setenv("KAREN_CI_OLLAMA_SCHEDULING_PROOF", "enabled")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    ci_report = await probe.diagnose_latency(
+        base_url="http://127.0.0.1:11434/v1", model="fixture:latest",
+        timeout_seconds=30, report_path=tmp_path / "ci-lab.json", expected_manifest=manifest,
+        structured_cost_mode="compact", semantic_case_id="quantity_support",
+    )
+    assert ci_report["execution_environment"] == "github_hosted_ci"
+    assert ci_report["hardware_classification"] == "hosted_reference"
+    assert ci_report["ci_hosted_provenance"] is True
+    assert ci_report["ci_acceptance_eligible"] is False
+    assert ci_report["comparable_reference_budget"] is True
+
+    # Hosted CI cannot select non-subset calibration cases like direct_support in compact mode.
+    with pytest.raises(ValueError, match="native_semantic_case_not_selected"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11434/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "ci-full12-block.json", expected_manifest=manifest,
+            structured_cost_mode="compact", semantic_case_id="direct_support",
+        )
+
+    # Local laboratory Docker mode requires verified container ID, image ID, and loopback port mapping.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("KAREN_CI_OLLAMA_SCHEDULING_PROOF", raising=False)
+    monkeypatch.delenv("KAREN_CI_OLLAMA_LATENCY_PROOF", raising=False)
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_DIAGNOSTIC", "enabled")
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_BACKEND", "docker")
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER", container_id)
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE", image_id)
+    local_12 = await probe.diagnose_latency(
+        base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+        timeout_seconds=30, report_path=tmp_path / "local-full12.json", expected_manifest=manifest,
+        structured_cost_mode="compact", semantic_case_id="direct_support",
+    )
+    assert local_12["semantic_case_id"] == "direct_support"
+    assert local_12["semantic_expected_label"] == "supported"
+    assert local_12["revision_consistent"] is True
+    assert local_12["endpoint_ownership_scope"] == "boundary_docker_container_inspect_not_atomic_socket_lease"
+    assert local_12["structured_resident"]["status"] == "observed"
+    assert local_12["structured_resident"]["observed_label"] == "supported"
+    assert local_12["structured_resident"]["synthetic_expected_label_matched"] is True
+    assert local_12["execution_environment"] == "local_laboratory_not_ci_acceptance"
+    assert local_12["hardware_classification"] in {"local_cpu", "local_virtualized", "local_accelerated"}
+    assert local_12["comparable_reference_budget"] is True
+
+
+@pytest.mark.asyncio
+async def test_local_lab_direct_ownership_blocks_alternate_port_replacement_and_unverified_unload(
+    monkeypatch, tmp_path,
+):
+    import json
+    import os
+    import subprocess
+    import httpx
+    from scripts.ci import ollama_live_cancellation_probe as probe
+
+    manifest = "f" * 64
+    my_pid = str(os.getpid())
+    container_id = "a" * 64
+    image_id = "sha256:" + "b" * 64
+    for var in (
+        "GITHUB_ACTIONS", "CI", "RUNNER_ENVIRONMENT",
+        "KAREN_CI_OLLAMA_LATENCY_PROOF", "KAREN_CI_OLLAMA_SCHEDULING_PROOF",
+        "KAREN_LOCAL_OLLAMA_ALLOW_DEFAULT_PORT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_DIAGNOSTIC", "enabled")
+
+    # 1. Unrelated native daemon on alternate port 11435 (different PID in lsof).
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_BACKEND", "native")
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_EXPECTED_PID", my_pid)
+    monkeypatch.setattr(
+        probe.subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="p999999\nf10\nn127.0.0.1:11435\n", stderr=""),
+    )
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_listener_ownership_unverified"):
+        probe._verify_local_lab_endpoint_ownership("http://127.0.0.1:11435/v1")
+
+    # 2. Docker ownership rejects wrong image, stopped container, non-loopback host IP, or wrong port.
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_BACKEND", "docker")
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_EXPECTED_CONTAINER", container_id)
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_EXPECTED_IMAGE", image_id)
+    bad_containers = [
+        {"Id": container_id, "Image": "sha256:" + "0" * 64, "State": {"Running": True},
+         "NetworkSettings": {"Ports": {"11434/tcp": [{"HostIp": "127.0.0.1", "HostPort": "11435"}]}}},
+        {"Id": container_id, "Image": image_id, "State": {"Running": False},
+         "NetworkSettings": {"Ports": {"11434/tcp": [{"HostIp": "127.0.0.1", "HostPort": "11435"}]}}},
+        {"Id": container_id, "Image": image_id, "State": {"Running": True},
+         "NetworkSettings": {"Ports": {"11434/tcp": [{"HostIp": "0.0.0.0", "HostPort": "11435"}]}}},
+        {"Id": container_id, "Image": image_id, "State": {"Running": True},
+         "NetworkSettings": {"Ports": {"11434/tcp": [{"HostIp": "127.0.0.1", "HostPort": "11436"}]}}},
+        {"Id": "c" * 64, "Image": image_id, "State": {"Running": True},
+         "NetworkSettings": {"Ports": {"11434/tcp": [{"HostIp": "127.0.0.1", "HostPort": "11435"}]}}},
+    ]
+    for bad in bad_containers:
+        monkeypatch.setattr(
+            probe.subprocess, "run",
+            lambda cmd, payload=bad, **kw: subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([payload]), stderr=""),
+        )
+        with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_container_ownership_unverified"):
+            probe._verify_local_lab_endpoint_ownership("http://127.0.0.1:11435/v1")
+
+    # 3. Mid-run listener replacement before explicit unload aborts BEFORE /api/generate is sent.
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_BACKEND", "native")
+    monkeypatch.setenv("KAREN_LOCAL_OLLAMA_EXPECTED_PID", my_pid)
+    lsof_calls = 0
+    seen_routes: list[str] = []
+
+    def replacing_lsof(cmd, **kw):
+        nonlocal lsof_calls
+        lsof_calls += 1
+        # Passes authorize (1) and pre-manifest (2), then replaced before _unload (3).
+        owner = my_pid if lsof_calls <= 2 else "999999"
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"p{owner}\nf10\nn127.0.0.1:11435\n", stderr="")
+
+    def handler(request):
+        seen_routes.append(request.url.path)
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [
+                {"name": "fixture:latest", "model": "fixture:latest", "digest": manifest},
+            ]})
+        raise AssertionError(f"unexpected route after listener replacement: {request.url.path}")
+
+    monkeypatch.setattr(probe.subprocess, "run", replacing_lsof)
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        probe.httpx, "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    report_path = tmp_path / "replaced-before-unload.json"
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_listener_ownership_unverified"):
+        await probe.diagnose_latency(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=report_path, expected_manifest=manifest,
+            structured_cost_mode="compact", semantic_case_id="quantity_support",
+        )
+    assert seen_routes == ["/api/tags"]
+    assert "/api/generate" not in seen_routes
+    saved = json.loads(report_path.read_text())
+    assert saved["diagnostic_status"] == "ownership_unverified"
+    assert saved["revision_consistent"] is False
+
+    # 4. Cancellation/unload run() also refuses unverified endpoint in local-lab mode.
+    monkeypatch.delenv("KAREN_LOCAL_OLLAMA_EXPECTED_PID", raising=False)
+    with pytest.raises(probe.LiveInferenceProofError, match="local_laboratory_listener_ownership_unverified"):
+        await probe.run(
+            base_url="http://127.0.0.1:11435/v1", model="fixture:latest",
+            timeout_seconds=30, report_path=tmp_path / "run-unverified.json",
+        )
+
+

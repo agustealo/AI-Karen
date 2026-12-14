@@ -236,7 +236,7 @@ The repository root contains significant structural issues:
 **Problematic Files:**
 - `data/automation_jobs.json` - Empty runtime state
 - `auth.db`, `auth_sessions.db` - Empty database files (0 bytes)
-- `model_registry.json` (1.7KB) - Duplicate of `models/llm_registry.json` and `server/model_registry.json`
+- Former root flat discovery snapshot (1.7KB; preserved at `docs/archive/runtime-refactor/model_registry.json.txt`). Historically classified as a duplicate; KROOT-01D.2A distinguishes discovery projections from installation metadata and legacy provider configuration.
 - `models/llm_registry.json` (9.8KB) - Model registry
 - `models/llm_registry.json.backup` (5.2KB) - Backup file
 

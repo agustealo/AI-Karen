@@ -19,6 +19,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
+from ai_karen_engine.config.model_download import (
+    LEGACY_PROVIDER_REGISTRY_PATH,
+    legacy_registry_write_paths,
+    registry_paths_alias,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -162,8 +168,17 @@ class ModelOrchestratorService:
             registry = self.models_root / "orchestrator_registry.json"
         if not registry.is_absolute():
             registry = Path.cwd() / registry
+        self._assert_installation_registry_path(registry)
         registry.parent.mkdir(parents=True, exist_ok=True)
         return registry
+
+    @staticmethod
+    def _assert_installation_registry_path(path: Path) -> None:
+        if any(registry_paths_alias(path, target) for target in
+               legacy_registry_write_paths(LEGACY_PROVIDER_REGISTRY_PATH)):
+            raise ModelOrchestratorError(
+                E_SCHEMA, "Legacy provider cache cannot be an installation registry",
+            )
 
     def _load_registry(self) -> Dict[str, Dict[str, Any]]:
         if not self.registry_path.exists():
@@ -177,19 +192,54 @@ class ModelOrchestratorService:
                 {"registry_path": str(self.registry_path), "error": str(exc)},
             ) from exc
 
-        if isinstance(raw, dict):
-            return raw
-        if isinstance(raw, list):
-            converted: Dict[str, Dict[str, Any]] = {}
-            for entry in raw:
-                model_id = entry.get("model_id") or entry.get("name")
-                if model_id:
-                    converted[model_id] = dict(entry)
-            return converted
-        return {}
+        # A provider registration snapshot is not installation evidence.
+        # Preserve the old file until a governed installation publication occurs.
+        # A mixed or malformed file needs recovery, never a silent partial import.
+        if not isinstance(raw, (dict, list)):
+            raise ModelOrchestratorError(E_SCHEMA, "Invalid installation registry container")
+        records = list(raw.values()) if isinstance(raw, dict) else raw
+        if any(not isinstance(entry, dict) for entry in records):
+            raise ModelOrchestratorError(E_SCHEMA, "Invalid installation registry record")
+
+        provider_records = [entry for entry in records if "provider_class" in entry]
+        if provider_records:
+            if len(provider_records) == len(records) and all(
+                isinstance(entry.get("name"), str) and entry["name"].strip()
+                and isinstance(entry.get("provider_class"), str) and entry["provider_class"].strip()
+                and entry.keys() <= {
+                    "name", "provider_class", "description", "supports_streaming",
+                    "supports_embeddings", "requires_api_key", "default_model",
+                    "health_status", "last_health_check", "error_message",
+                }
+                for entry in provider_records
+            ):
+                logger.warning("Ignoring historical provider-only snapshot as installation evidence")
+                return {}
+            raise ModelOrchestratorError(
+                E_SCHEMA, "Mixed or ambiguous provider and installation registry; recovery required",
+            )
+
+        converted: Dict[str, Dict[str, Any]] = {}
+        entries = raw.items() if isinstance(raw, dict) else (
+            (entry.get("model_id") or entry.get("name"), entry) for entry in raw
+        )
+        for model_id, entry in entries:
+            declared_id = entry.get("model_id")
+            if (
+                not isinstance(model_id, str) or not model_id.strip()
+                or model_id in converted
+                or (declared_id is not None and declared_id != model_id)
+                or not isinstance(entry.get("install_path"), str) or not entry["install_path"].strip()
+            ):
+                raise ModelOrchestratorError(
+                    E_SCHEMA, "Ambiguous installation record; recovery required",
+                )
+            converted[model_id] = dict(entry)
+        return converted
 
     def _write_registry_unlocked(self, registry: Mapping[str, Mapping[str, Any]]) -> None:
         """Durably replace the registry file without exposing a partial candidate."""
+        self._assert_installation_registry_path(self.registry_path)
         payload = json.dumps(registry, indent=2, default=self._json_default)
         tmp = self.registry_path.with_name(
             f".{self.registry_path.name}.{os.getpid()}.{time.time_ns()}.tmp"
@@ -240,8 +290,9 @@ class ModelOrchestratorService:
             self._write_registry_unlocked(self._registry)
 
     async def snapshot_registry_entry(self, model_id: str) -> Optional[Dict[str, Any]]:
-        """Return a detached registry snapshot under the canonical registry lock."""
+        """Read current durable state, including publications by other workers."""
         async with self._registry_lock:
+            self._registry = self._load_registry()
             entry = self._registry.get(model_id)
             return copy.deepcopy(entry) if entry is not None else None
 
@@ -250,8 +301,11 @@ class ModelOrchestratorService:
         model_id: str,
         entry: Optional[Mapping[str, Any]],
     ) -> None:
-        """Durably replace one registry entry before publishing it in memory."""
+        """Durably replace one entry; canonical shared writers hold publication_guard."""
         async with self._registry_lock:
+            # Reload inside the worker's cross-process publication fence rather
+            # than replacing the ledger with this instance's stale snapshot.
+            self._registry = self._load_registry()
             candidate = copy.deepcopy(self._registry)
             if entry is None:
                 candidate.pop(model_id, None)
@@ -814,10 +868,38 @@ class ModelOrchestratorService:
             error_message=None,
         )
 
+    def validate_removal_artifact_path(self, model_id: str, model_dir: Path) -> None:
+        """Reject unsafe/shared paths for both removal implementations."""
+        try:
+            root = self.models_root.resolve()
+            target = model_dir.resolve()
+            registry = self.registry_path.resolve()
+            if (
+                not model_dir.is_absolute() or model_dir != target
+                or target == root or not target.is_relative_to(root)
+                or registry.is_relative_to(target)
+                or target.is_relative_to(registry)
+                or any(part.startswith(".") for part in target.relative_to(root).parts)
+            ):
+                raise ValueError("Unsafe removal target")
+            for other_id, other in self._load_registry().items():
+                if other_id == model_id:
+                    continue
+                other_path = Path(other["install_path"]).resolve()
+                if target.is_relative_to(other_path) or other_path.is_relative_to(target):
+                    raise ValueError("Shared removal target")
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise ModelOrchestratorError(
+                E_INVALID, "Model artifact target is unsafe or shared"
+            ) from exc
+
     async def remove_model(self, model_id: str, delete_files: bool = True, **_: Any) -> RemoveResult:
         entry = await self.snapshot_registry_entry(model_id)
         if entry is None:
             raise ModelOrchestratorError(E_NOT_FOUND, f"Model not found in local registry: {model_id}", {"model_id": model_id})
+
+        if entry.get("pinned"):
+            raise ModelOrchestratorError(E_PERM, "Pinned model cannot be removed")
 
         deleted_artifacts: List[str] = []
         warnings: List[str] = []
@@ -825,12 +907,36 @@ class ModelOrchestratorService:
         install_path = entry.get("install_path")
         if delete_files and install_path:
             model_dir = Path(install_path)
-            if model_dir.exists():
+            self.validate_removal_artifact_path(model_id, model_dir)
+            try:
                 try:
-                    await asyncio.to_thread(shutil.rmtree, model_dir)
+                    # lstat distinguishes a missing directory entry from a
+                    # dangling symlink and does not hide permission failures.
+                    await asyncio.to_thread(model_dir.lstat)
+                except FileNotFoundError:
+                    pass
+                else:
+                    deletion = asyncio.create_task(asyncio.to_thread(shutil.rmtree, model_dir))
+                    cancelled = False
+                    while not deletion.done():
+                        try:
+                            await asyncio.shield(deletion)
+                        except asyncio.CancelledError:
+                            # Do not release the caller's publication fence while
+                            # the filesystem thread is still mutating artifacts.
+                            cancelled = True
+                    deletion.result()
+                    if cancelled:
+                        raise asyncio.CancelledError
                     deleted_artifacts.append(str(model_dir))
-                except Exception as exc:
-                    warnings.append(f"Failed to delete model files at {model_dir}: {exc}")
+            except Exception as exc:
+                # Keep the receipt for diagnosis/recovery even if rmtree
+                # already removed some children. Do not report success.
+                raise ModelOrchestratorError(
+                    E_DISK,
+                    "Model artifact removal failed; installation metadata retained",
+                    {"model_id": model_id},
+                ) from exc
 
         await self.replace_registry_entry(model_id, None)
 

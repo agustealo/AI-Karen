@@ -75,6 +75,84 @@ def parse_ollama_revision_inventory(
 
 
 
+# Wire integers are bounded independently of Python's unbounded int type.
+_MAX_REPORTED_BYTES = (1 << 63) - 1
+_MAX_REPORTED_CONTEXT = (1 << 31) - 1
+
+
+def _reported_int(value: object, *, minimum: int, maximum: int) -> int | None:
+    return value if type(value) is int and minimum <= value <= maximum else None
+
+
+@dataclass(frozen=True)
+class OllamaRunningModelObservation:
+    """Native inventory observation, not device execution or capacity proof."""
+
+    model_id: str
+    manifest_sha256: str | None
+    reported_size_bytes: int | None
+    reported_vram_bytes: int | None
+    reported_context_length: int | None
+
+    @property
+    def reported_memory_placement(self) -> str:
+        size, vram = self.reported_size_bytes, self.reported_vram_bytes
+        if size is None or vram is None or vram > size:
+            return "unknown"
+        if vram == 0:
+            return "no_reported_vram"
+        if vram == size:
+            return "all_reported_bytes_in_vram"
+        return "partial_reported_bytes_in_vram"
+
+
+def parse_ollama_running_inventory(
+    payload: object,
+) -> tuple[OllamaRunningModelObservation, ...]:
+    """Reuse strict revision identity; optional hardware fields never imply facts.
+
+    Missing, invalid or conflicting optional observations are unknown. A
+    duplicate model identity with contradictory revision data still fails
+    the existing revision parser rather than concealing ambiguity.
+    """
+    revisions = parse_ollama_revision_inventory(payload)
+    # Narrow the wire envelope for typed consumers. The shared revision
+    # parser has already validated every model identity and record shape.
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("models"), list):
+        raise ValueError("invalid Ollama revision inventory")
+    by_name = {row.model_id: row for row in revisions}
+    observed: dict[str, OllamaRunningModelObservation] = {}
+    for item in payload["models"]:
+        name = item.get("name")
+        if name is None:
+            name = item["model"]
+        size = _reported_int(item.get("size"), minimum=1, maximum=_MAX_REPORTED_BYTES)
+        vram = _reported_int(item.get("size_vram"), minimum=0, maximum=_MAX_REPORTED_BYTES)
+        if size is not None and vram is not None and vram > size:
+            # Contradictory allocation must not be interpreted as GPU placement.
+            vram = None
+        row = OllamaRunningModelObservation(
+            model_id=name, manifest_sha256=by_name[name].manifest_sha256,
+            reported_size_bytes=size, reported_vram_bytes=vram,
+            reported_context_length=_reported_int(
+                item.get("context_length"), minimum=1, maximum=_MAX_REPORTED_CONTEXT,
+            ),
+        )
+        prior = observed.get(name)
+        if prior is not None:
+            # Identical duplicates are harmless; disagreement remains unknown
+            # even if a later duplicate repeats one of the original values.
+            row = OllamaRunningModelObservation(
+                name, row.manifest_sha256,
+                size if size == prior.reported_size_bytes else None,
+                vram if vram == prior.reported_vram_bytes else None,
+                row.reported_context_length
+                if row.reported_context_length == prior.reported_context_length else None,
+            )
+        observed[name] = row
+    return tuple(observed.values())
+
+
 def normalize_ollama_native_base_url(base_url: str) -> str:
     """Resolve the configured root or compatibility API to the native API."""
     normalized = base_url.strip().rstrip("/")
@@ -216,6 +294,30 @@ class BoundOllamaRevisionInventory:
 
     # Monotonic process-local age; never persist or compare across restarts.
     observed_monotonic: float = field(default_factory=time.monotonic, repr=False)
+    running_models: tuple[OllamaRunningModelObservation, ...] | None = None
+
+    def running_model_diagnostics(
+        self, registry: ProviderRegistryService, *, model_id: str,
+    ) -> dict[str, Any]:
+        """Bound scalar inventory evidence; never certify execution placement."""
+        scope = "native_inventory_boundary_not_effective_request_context"
+        if (
+            self.fence.source != "running" or self.running_models is None
+            or not isinstance(model_id, str) or not model_id
+            or not self.is_current(registry)
+        ):
+            return {"status": "unavailable", "scope": scope}
+        model = next((row for row in self.running_models if row.model_id == model_id), None)
+        return {
+            "status": "observed", "scope": scope,
+            "model_listed": model is not None,
+            "reported_size_bytes": model.reported_size_bytes if model else None,
+            "reported_vram_bytes": model.reported_vram_bytes if model else None,
+            "reported_context_length": model.reported_context_length if model else None,
+            "reported_memory_placement": model.reported_memory_placement if model else "unknown",
+            "execution_device_proven": False,
+            "effective_request_context_proven": False,
+        }
 
     def is_current(
         self, registry: ProviderRegistryService, *, max_age_seconds: float = 30.0,

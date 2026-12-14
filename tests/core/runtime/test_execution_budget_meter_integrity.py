@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import fields, replace
 from types import SimpleNamespace
 
 import pytest
@@ -268,3 +269,106 @@ async def test_evidence_time_does_not_restore_exhausted_execution_authority(monk
     clock["seconds"] = 101.0
     assert await meter.remaining_admitted_duration_ms() == 0.0
     assert not await meter.check_duration()
+
+
+@pytest.mark.parametrize("field_name", [item.name for item in fields(ExecutionBudget)])
+def test_all_budget_dimensions_are_bounded_and_strictly_typed(field_name):
+    issued = ExecutionBudget()
+    ceiling = getattr(issued, field_name)
+    assert issued.allows_budget(replace(issued))
+    assert issued.allows_budget(replace(issued, **{field_name: 0}))
+    assert issued.allows_budget(replace(issued, **{field_name: ceiling - 1}))
+    for invalid in (ceiling + 1, -1, True, False, 1.0, "1", None):
+        assert not issued.allows_budget(replace(issued, **{field_name: invalid}))
+    for invalid in (-1, True, 1.0, "1", None):
+        assert not replace(issued, **{field_name: invalid}).allows_budget(issued)
+
+
+def test_budget_comparison_does_not_accept_an_alternative_budget_type():
+    class DerivedBudget(ExecutionBudget):
+        pass
+
+    assert not ExecutionBudget().allows_budget(DerivedBudget())
+    assert not DerivedBudget().allows_budget(ExecutionBudget())
+    assert not ExecutionBudget().allows_budget(SimpleNamespace())
+
+
+@pytest.mark.asyncio
+async def test_http_completion_capacity_is_atomic_and_not_observed_usage():
+    meter = ExecutionBudgetMeter(ExecutionBudget(
+        max_model_calls=4, max_external_requests=4, max_output_tokens=10,
+    ))
+    assert await meter.reserve_model_execution(external=True, output_token_limit=6)
+    assert meter.reserved_output_tokens == 6
+    assert meter.output_tokens == 0
+    assert not await meter.reserve_model_execution(external=True, output_token_limit=5)
+    assert meter.model_calls == meter.external_requests == 1
+    assert meter.reserved_output_tokens == 6
+    assert meter.output_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_http_completion_reservations_share_one_ceiling():
+    meter = ExecutionBudgetMeter(ExecutionBudget(
+        max_model_calls=20, max_external_requests=20, max_output_tokens=12,
+    ))
+    results = await asyncio.gather(*(
+        meter.reserve_model_execution(external=True, output_token_limit=3)
+        for _ in range(20)
+    ))
+    assert sum(results) == 4
+    assert meter.model_calls == meter.external_requests == 4
+    assert meter.reserved_output_tokens == 12
+    assert meter.output_tokens == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [True, False, 0, -1, 1.5, "2"])
+async def test_invalid_http_output_reservation_never_charges(invalid):
+    meter = ExecutionBudgetMeter(ExecutionBudget())
+    with pytest.raises(ValueError, match="positive integer"):
+        await meter.reserve_model_execution(external=True, output_token_limit=invalid)
+    assert meter.model_calls == meter.external_requests == 0
+    assert meter.reserved_output_tokens == meter.output_tokens == 0
+    assert not meter.exhausted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reserve_first", [True, False])
+async def test_explicit_output_accounting_and_reserved_capacity_share_limit(reserve_first):
+    meter = ExecutionBudgetMeter(ExecutionBudget(max_output_tokens=10))
+    if reserve_first:
+        assert await meter.reserve_model_execution(output_token_limit=6)
+        assert await meter.add_output_tokens(4)
+    else:
+        assert await meter.add_output_tokens(4)
+        assert await meter.reserve_model_execution(output_token_limit=6)
+    assert not await meter.add_output_tokens(1)
+    assert meter.reserved_output_tokens == 6
+    assert meter.output_tokens == 4
+
+
+@pytest.mark.asyncio
+async def test_mutating_budget_cannot_expand_http_completion_reservation():
+    budget = ExecutionBudget(max_output_tokens=10)
+    meter = ExecutionBudgetMeter(budget)
+    assert await meter.reserve_model_execution(output_token_limit=6)
+    budget.max_output_tokens = 100
+    assert not await meter.reserve_model_execution(output_token_limit=5)
+    assert meter.model_calls == 1
+    assert meter.reserved_output_tokens == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_rejected_model_or_deadline_never_charges_completion_capacity(expired, monkeypatch):
+    clock = _clock(monkeypatch)
+    meter = ExecutionBudgetMeter(ExecutionBudget(
+        max_duration_ms=100, max_model_calls=1 if expired else 0,
+    ))
+    meter.start()
+    if expired:
+        clock["seconds"] += 1
+    assert not await meter.reserve_model_execution(external=True, output_token_limit=1)
+    assert meter.model_calls == meter.external_requests == 0
+    assert meter.reserved_output_tokens == 0

@@ -17,10 +17,12 @@ from ai_karen_engine.config.config_asset_loaders import (
     load_model_download_recommendations,
     load_model_runtime_discovery_config,
 )
-from ai_karen_engine.config.config_manager import get_config_value, update_config
+from ai_karen_engine.config.config_manager import update_config
 from ai_karen_engine.core.model_runtime.model_download_lifecycle import project_model_download_lifecycle
 from ai_karen_engine.config.model_download import (
     ModelDownloadWorkerSettings,
+    load_model_download_settings as _load_orchestrator_settings,
+    resolve_download_registry_path,
     load_model_download_worker_settings,
 )
 from ai_karen_engine.core.logging import get_logger
@@ -29,6 +31,7 @@ from ai_karen_engine.core.runtime.platform_resource_service import (
 )
 from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import (
     DownloadRequest,
+    E_DISK,
     E_INVALID,
     E_COMPAT,
     E_NET,
@@ -39,6 +42,7 @@ from ai_karen_engine.core.model_runtime.management.model_orchestrator_service im
     E_VERIFY,
     ModelOrchestratorError,
     ModelOrchestratorService,
+    RemoveResult,
 )
 from ai_karen_engine.core.model_runtime.model_discovery_service import get_model_discovery_service
 from ai_karen_engine.monitoring.model_storage_monitor import ModelStorageMonitor
@@ -58,27 +62,6 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _load_orchestrator_settings() -> dict[str, Any]:
-    """Load canonical persisted model-download runtime settings.
-
-    The current config manager owns mutable installation-wide settings. The
-    legacy config_assets/settings.json path remains read-only compatibility
-    input for older installations.
-    """
-    configured = get_config_value("model_download", default={})
-    if isinstance(configured, dict) and configured:
-        return dict(configured)
-
-    settings_path = Path("config_assets/settings.json")
-    if not settings_path.exists():
-        return {}
-    try:
-        raw = json.loads(settings_path.read_text(encoding="utf-8"))
-    except Exception as exc:  # pragma: no cover - best effort config recovery
-        logger.warning("Failed to load model settings config: %s", exc)
-        return {}
-    plugins = raw.get("plugins") or {}
-    return dict(plugins.get("model_orchestrator") or {})
 
 
 @dataclass(frozen=True)
@@ -198,6 +181,9 @@ class ModelDownloadControlService:
         base_config = dict(config or {})
         discovery_config = dict(load_model_runtime_discovery_config() or {})
         orchestrator_config = _load_orchestrator_settings()
+        # Explicit constructor roots are trusted deployment/test overrides,
+        # not the mutable persisted root used by the default service.
+        self._explicit_models_root = bool(base_config.get("models_root"))
 
         self.models_root = self._resolve_root(
             base_config.get("models_root")
@@ -219,11 +205,9 @@ class ModelDownloadControlService:
         self._orchestrator = ModelOrchestratorService(
             {
                 "models_root": str(self.models_root),
-                "registry_path": str(
-                    base_config.get("registry_path")
-                    or orchestrator_config.get("registry_path")
-                    or (self.models_root / "llm_registry.json")
-                ),
+                "registry_path": str(resolve_download_registry_path(
+                    orchestrator_config, {**base_config, "models_root": self.models_root},
+                )),
                 "max_concurrent_downloads": int(
                     base_config.get("max_concurrent_downloads")
                     or orchestrator_config.get("max_concurrent_downloads")
@@ -839,11 +823,17 @@ class ModelDownloadControlService:
         # recorded revision. Preserve legacy main-slot behavior only for
         # unreviewed requests that never supplied a revision.
         installation_revision = reviewed_revision or revision
+        expected_root = self.models_root
         install_path = self._build_install_path(
             install_channel,
             model_id,
             installation_revision,
         )
+
+        def validate_target() -> None:
+            self._require_current_library_root(expected_root)
+            if self._build_install_path(install_channel, model_id, installation_revision) != install_path:
+                raise ModelOrchestratorError(E_COMPAT, "Model installation target changed; retry download")
         job = ModelDownloadJob(
             job_id=f"mdl-{uuid.uuid4()}",
             model_id=model_id,
@@ -867,9 +857,226 @@ class ModelDownloadControlService:
         row = await self._repository.create_job(
             job.to_dict(),
             max_attempts=self._worker_settings.max_attempts,
+            validate_target=validate_target,
         )
         logger.info("model_download_job_queued job_id=%s model_id=%s", job.job_id, model_id)
         return self._job_payload(row)
+
+    def _require_current_library_root(self, expected_root: Path) -> None:
+        """Reject stale service configuration rather than silently retarget work."""
+        if self.models_root != expected_root or self._orchestrator.models_root != expected_root:
+            raise ModelOrchestratorError(E_COMPAT, "Model library changed; retry with current settings")
+        if not self._explicit_models_root:
+            configured = _load_orchestrator_settings()
+            root = Path(str(
+                configured.get("models_root") or os.getenv("KAREN_MODELS_ROOT") or "models"
+            ))
+            if not root.is_absolute():
+                root = Path.cwd() / root
+            if root != expected_root:
+                raise ModelOrchestratorError(
+                    E_COMPAT, "Model library configuration changed; reload runtime settings",
+                )
+
+    def _validated_removal_target(
+        self, model_id: str, entry: Mapping[str, Any],
+    ) -> str:
+        """Match the stored installation alias, not the remote resolved revision."""
+        path = Path(str(entry.get("install_path") or ""))
+        channel = next(
+            (item for item in self._channels.values()
+             if item.storage_key == entry.get("storage_key")),
+            None,
+        )
+        try:
+            if channel is None or not path.is_absolute() or path != path.resolve():
+                raise ValueError("Unverified target")
+            root = self.models_root / channel.storage_key
+            if channel.id == "core_spacy":
+                expected = self._build_install_path(channel, model_id, None)
+            else:
+                namespace = self._build_install_path(channel, model_id, None).parent
+                revision = path.relative_to(namespace).as_posix()
+                expected = self._build_install_path(channel, model_id, revision)
+            if path != expected or not path.is_relative_to(root):
+                raise ValueError("Unverified target")
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise ModelOrchestratorError(
+                E_INVALID, "Model installation target cannot be verified"
+            ) from exc
+        return str(path)
+
+    async def _reserve_native_installation_reference(
+        self, *, reference_id: str, runtime_owner_id: str,
+        model_id: str, selected_path: str,
+    ) -> dict[str, Any]:
+        """Bind a native selection to the current governed installation.
+
+        Internal admission prerequisite only. RuntimePolicy must separately
+        authorize the exact target. Do not invoke from a live loader until
+        reference release and all installation writers are qualified.
+        """
+        if not isinstance(selected_path, str) or not selected_path:
+            raise ModelOrchestratorError(E_INVALID, "Native installation identity required")
+        expected_root = self.models_root
+        expected = await self._orchestrator.snapshot_registry_entry(model_id)
+        if expected is None:
+            raise ModelOrchestratorError(E_NOT_FOUND, "Model installation not found")
+
+        def validate(entry: Mapping[str, Any]) -> None:
+            self._require_current_library_root(expected_root)
+            if (
+                entry.get("storage_key") != self._channels["core_runtime_transformers"].storage_key
+                or entry.get("model_id", model_id) != model_id
+            ):
+                raise ModelOrchestratorError(E_COMPAT, "Native installation identity changed")
+            target = self._validated_removal_target(model_id, entry)
+            if selected_path != target:
+                raise ModelOrchestratorError(E_INVALID, "Native installation target cannot be verified")
+            path = Path(target)
+            try:
+                if path.resolve(strict=True) != path or not path.is_dir():
+                    raise ValueError("Native installation directory unavailable")
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise ModelOrchestratorError(
+                    E_INVALID, "Native installation directory unavailable",
+                ) from exc
+            self._orchestrator.validate_removal_artifact_path(model_id, path)
+
+        validate(expected)
+
+        async def read_current_receipt() -> Optional[Mapping[str, Any]]:
+            # The repository owns the cross-process mutation fence here.
+            current = await self._orchestrator.snapshot_registry_entry(model_id)
+            if current is not None:
+                validate(current)
+            return current
+
+        return await self._repository.reserve_installation_reference(
+            reference_id=reference_id, runtime_owner_id=runtime_owner_id,
+            model_id=model_id, install_path=selected_path,
+            installation_receipt=expected, read_current_receipt=read_current_receipt,
+        )
+
+    async def remove_model(
+        self, *, model_id: str, delete_files: bool = True,
+    ) -> RemoveResult:
+        """Trusted runtime-admin lifecycle entry; no fabricated download lease."""
+        await self.initialize()
+        entry = await self._orchestrator.snapshot_registry_entry(model_id)
+        if entry is None:
+            raise ModelOrchestratorError(E_NOT_FOUND, "Model installation not found")
+        # Metadata-only detach is allowed for historical installation receipts
+        # even after a model-library change. It does not touch the filesystem.
+        # Keep the stored identity for the same durable lifecycle fence.
+        install_path = (
+            self._validated_removal_target(model_id, entry)
+            if delete_files else entry["install_path"]
+        )
+        async with self._repository.removal_guard(
+            model_id=model_id, install_path=install_path,
+        ) as available:
+            if not available:
+                raise ModelOrchestratorError(
+                    E_COMPAT, "Model installation has outstanding lifecycle work"
+                )
+            current = await self._orchestrator.snapshot_registry_entry(model_id)
+            # JSON encoding distinguishes booleans from numbers; Python
+            # mapping equality alone cannot bind the exact receipt.
+            if current is None or json.dumps(current, sort_keys=True) != json.dumps(entry, sort_keys=True):
+                raise ModelOrchestratorError(
+                    E_COMPAT, "Model installation changed; retry removal"
+                )
+            if delete_files:
+                self._validated_removal_target(model_id, current)
+            return await self._orchestrator.remove_model(
+                model_id=model_id, delete_files=delete_files,
+            )
+
+    async def _reconcile_removal_operation(
+        self, *, operation_id: str, actor_id: str, tenant_id: str,
+        request_restore: bool = False,
+    ) -> str:
+        """Internal recovery slice, not an API or inference admission grant.
+
+        Production activation requires separately qualified authorization and
+        active-reference exclusion. Every milestone retains its reservation.
+        A restoration decision commits before any reverse filesystem move.
+        """
+        async with self._repository.removal_recovery_guard(
+            operation_id=operation_id, actor_id=actor_id, tenant_id=tenant_id,
+        ) as recovery:
+            if recovery is None:
+                raise ModelOrchestratorError(E_COMPAT, "Removal recovery unavailable")
+            operation = recovery.operation
+            model_id = operation["model_id"]
+            prior = operation["prior_registry_entry"]
+            if operation["delete_files"] is not True:
+                raise ModelOrchestratorError(E_INVALID, "Artifact recovery requires destructive removal intent")
+            target = self._validated_removal_target(model_id, prior)
+            self._orchestrator.validate_removal_artifact_path(model_id, Path(target))
+            current = await self._orchestrator.snapshot_registry_entry(model_id)
+            matches = current is not None and (
+                json.dumps(current, sort_keys=True) == json.dumps(prior, sort_keys=True)
+            )
+            if current is not None and not matches:
+                raise ModelOrchestratorError(E_COMPAT, "Removal registry evidence changed")
+            state = operation["state"]
+            store = self._publication_recovery
+
+            async def filesystem(action, **kwargs):
+                # A cancelled await cannot release the database fence while
+                # the blocking filesystem operation is still running.
+                task = asyncio.create_task(asyncio.to_thread(
+                    action, operation=operation, models_root=self.models_root, **kwargs,
+                ))
+                cancelled = False
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                task.result()
+                if cancelled:
+                    raise asyncio.CancelledError
+
+            if request_restore:
+                if state not in ("quarantined", "restore_requested", "restored"):
+                    raise ModelOrchestratorError(E_COMPAT, "Removal is not ready for restoration")
+                if state == "quarantined":
+                    if current is not None:
+                        raise ModelOrchestratorError(E_COMPAT, "Removal registry is not detached")
+                    await filesystem(store.verify_removal_artifacts, restored=False)
+                    await recovery.advance("restore_requested")
+                    return "restore_requested"
+                # A lost response must not execute a new direction in the
+                # restoration-request transaction.
+                return state
+
+            if state == "prepared":
+                if current is None:
+                    # An absent receipt can only be a replay of detachment
+                    # after a proven quarantine. Never move a fresh source.
+                    await filesystem(store.verify_removal_artifacts, restored=False)
+                else:
+                    await filesystem(store.quarantine_removal_artifacts)
+                # Rewrite even when absent to settle a prior registry fsync
+                # error before recording the durable milestone.
+                await self._orchestrator.replace_registry_entry(model_id, None)
+                await recovery.advance("quarantined")
+                return "quarantined"
+            if state == "restore_requested":
+                await filesystem(store.restore_removal_artifacts)
+                await self._orchestrator.replace_registry_entry(model_id, prior)
+                await recovery.advance("restored")
+                return "restored"
+            if state == "quarantined" and current is None:
+                await filesystem(store.verify_removal_artifacts, restored=False)
+                return state
+            if state == "restored" and matches:
+                await filesystem(store.verify_removal_artifacts, restored=True)
+                return state
+            raise ModelOrchestratorError(E_COMPAT, "Removal recovery evidence is ambiguous")
 
     async def _require_mutable_job(self, job_id: str, action: str) -> dict[str, Any]:
         row = await self._repository.get_job(job_id)
@@ -1530,51 +1737,53 @@ class ModelDownloadControlService:
         if not value:
             raise ModelOrchestratorError(E_INVALID, "Model library folder is required")
 
-        active_jobs = await self._repository.list_jobs(limit=200)
-        active = [
-            row for row in active_jobs
-            if str(row.get("status") or "") in {
-                "queued", "running", "promoting", "paused", "pause_requested"
-            }
-        ]
-        if active:
-            raise ModelOrchestratorError(
-                E_PERM,
-                "Model library folder cannot change while downloads are active",
-                {"active_jobs": len(active)},
-            )
+        expected_root = self.models_root
+        async with self._repository.library_configuration_guard() as available:
+            if not available:
+                raise ModelOrchestratorError(
+                    E_PERM, "Model library folder cannot change while installation work or references are outstanding",
+                )
+            self._require_current_library_root(expected_root)
+            target = Path(value).expanduser().resolve()
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                # Do not overwrite or remove an existing file at a fixed
+                # probe name. A unique exclusive probe belongs to this call.
+                probe = target / f".karen-write-test-{uuid.uuid4().hex}"
+                with probe.open("x", encoding="utf-8") as handle:
+                    handle.write("ok")
+                probe.unlink()
+            except OSError as exc:
+                raise ModelOrchestratorError(
+                    E_DISK, "Model library folder is not writable",
+                    {"path": str(target), "error": str(exc)},
+                ) from exc
 
-        target = Path(value).expanduser()
-        if not target.is_absolute():
-            target = (Path.cwd() / target).resolve()
-        try:
-            target.mkdir(parents=True, exist_ok=True)
-            probe = target / ".karen-write-test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
-        except OSError as exc:
-            raise ModelOrchestratorError(
-                E_DISK,
-                "Model library folder is not writable",
-                {"path": str(target), "error": str(exc)},
-            ) from exc
-
-        self.models_root = target
-        self._orchestrator.models_root = target
-        if hasattr(self._discovery_service, "set_primary_root"):
-            self._discovery_service.set_primary_root(target)
-
-        update_config(
-            {
-                "model_download": {
-                    "models_root": str(target),
-                    "runtime_registry_root": str(self.runtime_registry_root),
-                    "registry_path": str(self._orchestrator.registry_path),
-                    "max_concurrent_downloads": self._policy.max_concurrent_downloads,
-                }
-            }
-        )
-        logger.info("model_download_root_updated models_root=%s", target)
+            # Persist before projecting the new path. A failed write must
+            # not advertise the requested root as the live local root.
+            # A post-replace failure remains ambiguous; stale defaults fail
+            # closed on their next admission via the persisted snapshot.
+            try:
+                update_config(
+                    {
+                        "model_download": {
+                            **_load_orchestrator_settings(),
+                            "models_root": str(target),
+                            "runtime_registry_root": str(self.runtime_registry_root),
+                            "registry_path": str(self._orchestrator.registry_path),
+                            "max_concurrent_downloads": self._policy.max_concurrent_downloads,
+                        }
+                    }
+                )
+            except Exception as exc:
+                raise ModelOrchestratorError(
+                    E_DISK, "Model library settings could not be persisted",
+                ) from exc
+            self.models_root = target
+            self._orchestrator.models_root = target
+            if hasattr(self._discovery_service, "set_primary_root"):
+                self._discovery_service.set_primary_root(target)
+            logger.info("model_download_root_updated models_root=%s", target)
         return await self.get_storage_settings()
 
     async def get_installed_models(self, force_refresh: bool = False) -> dict[str, Any]:

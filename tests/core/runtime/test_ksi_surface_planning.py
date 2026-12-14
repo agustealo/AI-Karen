@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan, ExecutionBudget
 
 
 JSON_LAYOUT_TWO_PARTS = '{"layout":"grid","part_ids":["clock-1","clock-2"]}'
@@ -20,6 +21,9 @@ class Meter:
     async def check_duration(self):
         return self.timely
 
+    async def remaining_duration_ms(self):
+        return 500.0 if self.timely else 0.0
+
 
 class Gateway:
     def __init__(self, text="", degraded=False, error=None):
@@ -30,6 +34,14 @@ class Gateway:
         if self.error:
             raise self.error
         return SimpleNamespace(text=self.text, degraded=self.degraded, provider="verified-local", model="model-1")
+
+
+def _plan():
+    return AuthorizedExecutionPlan(
+        execution_id="surface-planning-fixture",
+        policy_decision_id="surface-policy-fixture",
+        budget=ExecutionBudget(max_duration_ms=800),
+    )
 
 
 def context(gateway):
@@ -55,10 +67,13 @@ async def test_verified_layout_uses_existing_component_without_exposing_measurem
     gateway = Gateway('{"layout":"grid","part_ids":["clock-1"]}')
     runtime, request, decision, part = context(gateway)
     gateway.text = JSON_LAYOUT_TWO_PARTS
-    result = await ChatRuntime._plan_verified_surface(runtime, request, decision, None, Meter(), [part, {**part, "presentation_id": "clock-2"}])
+    result = await ChatRuntime._plan_verified_surface(runtime, request, decision, _plan(), Meter(), [part, {**part, "presentation_id": "clock-2"}])
     assert result["data"]["items"][0] == part
     assert len(gateway.tasks) == 1
     assert gateway.tasks[0].metadata["execution_mode"] == "surface_layout_plan"
+    assert gateway.tasks[0].timeout_ms == _plan().budget.max_duration_ms == 800
+    assert gateway.tasks[0].timeout_ms != decision.time_budget_ms
+    assert await gateway.tasks[0].remaining_execution_ms() == 500.0
     assert gateway.tasks[0].reserve_additional_model_call is not None
     assert callable(gateway.tasks[0].authorize_external_engine_attempt)
     assert gateway.tasks[0].reserve_additional_model_call.__self__.calls == 1
@@ -77,7 +92,7 @@ async def test_model_cannot_inject_components_actions_or_layout(output):
     gateway = Gateway(output)
     runtime, request, decision, part = context(gateway)
     assert await ChatRuntime._plan_verified_surface(
-        runtime, request, decision, None, Meter(),
+        runtime, request, decision, _plan(), Meter(),
         [part, {**part, "presentation_id": "clock-2"}],
     ) is None
     assert len(gateway.tasks) == 1
@@ -96,7 +111,7 @@ async def test_layout_failure_leaves_original_presentation_unchanged(
     gateway = Gateway(output, degraded=degraded, error=error)
     runtime, request, decision, part = context(gateway)
     assert await ChatRuntime._plan_verified_surface(
-        runtime, request, decision, None, Meter(permitted, timely),
+        runtime, request, decision, _plan(), Meter(permitted, timely),
         [part, {**part, "presentation_id": "clock-2"}],
     ) is None
     assert part["data"]["formatted"] == "10:15 AM"
@@ -113,7 +128,7 @@ async def test_runtime_plans_two_independently_approved_evidence_parts():
         "data": {"formatted": "11:15 AM", "timezone": "America/New_York"},
     }
     rendered = await ChatRuntime._plan_verified_surface(
-        runtime, request, decision, None, Meter(), [first, second]
+        runtime, request, decision, _plan(), Meter(), [first, second]
     )
     assert rendered is not None
     assert [item["presentation_id"] for item in rendered["data"]["items"]] == [
@@ -130,10 +145,10 @@ async def test_runtime_refuses_duplicate_ids_or_unvalidated_candidate():
     gateway = Gateway('{"layout":"grid","part_ids":["clock-1"]}')
     runtime, request, decision, first = context(gateway)
     assert await ChatRuntime._plan_verified_surface(
-        runtime, request, decision, None, Meter(), [first, first]
+        runtime, request, decision, _plan(), Meter(), [first, first]
     ) is None
     assert await ChatRuntime._plan_verified_surface(
-        runtime, request, decision, None, Meter(),
+        runtime, request, decision, _plan(), Meter(),
         [first, {**first, "data": {"formatted": {"injected": True}}}]
     ) is None
     assert gateway.tasks == []
@@ -152,7 +167,7 @@ async def test_model_layout_rejects_unattributed_execution():
     gateway = UnattributedGateway()
     runtime, request, decision, part = context(gateway)
     assert await ChatRuntime._plan_verified_surface(
-        runtime, request, decision, None, Meter(), [part, {**part, "presentation_id": "clock-2"}]
+        runtime, request, decision, _plan(), Meter(), [part, {**part, "presentation_id": "clock-2"}]
     ) is None
 
 
@@ -214,7 +229,7 @@ async def test_shared_answer_composition_preserves_original_presentation_on_inva
     decision.intent = "planner.read"
     original = {"presentation": verified, "other": "preserved"}
     answer, metadata = await ChatRuntime._compose_direct_capability_answer(
-        runtime, request, decision, None, Meter(),
+        runtime, request, decision, _plan(), Meter(),
         SimpleNamespace(text="Authorized result", success=True),
         {"structured_content": original},
     )
@@ -227,7 +242,7 @@ async def test_single_part_skips_model_budget_and_gateway():
     gateway = Gateway(error=RuntimeError("must not call"))
     runtime, request, decision, part = context(gateway)
     meter = Meter()
-    assert await ChatRuntime._plan_verified_surface(runtime, request, decision, None, meter, part) is None
+    assert await ChatRuntime._plan_verified_surface(runtime, request, decision, _plan(), meter, part) is None
     assert meter.calls == 0
     assert gateway.tasks == []
 
@@ -239,7 +254,7 @@ async def test_layout_provenance_records_actual_model_only_after_valid_admission
     parts = [first, {**first, "presentation_id": "clock-2"}]
     receipt = {}
     result = await ChatRuntime._plan_verified_surface(
-        runtime, request, decision, None, Meter(), parts, provenance=receipt
+        runtime, request, decision, _plan(), Meter(), parts, provenance=receipt
     )
     assert result is not None
     assert receipt == {
@@ -250,6 +265,6 @@ async def test_layout_provenance_records_actual_model_only_after_valid_admission
     gateway.text = '{"layout":"grid","part_ids":["forged"]}'
     failed_receipt = {}
     assert await ChatRuntime._plan_verified_surface(
-        runtime, request, decision, None, Meter(), parts, provenance=failed_receipt
+        runtime, request, decision, _plan(), Meter(), parts, provenance=failed_receipt
     ) is None
     assert failed_receipt == {}

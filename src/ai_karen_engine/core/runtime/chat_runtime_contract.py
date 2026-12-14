@@ -650,6 +650,8 @@ class ChatExecutionRequest:
     preferred_provider: Optional[str] = None
     preferred_model: Optional[str] = None
     temperature: float = 0.7
+    # Per-generation response limit, not an aggregate execution grant.
+    # RuntimePolicy owns the aggregate budget across model attempts.
     max_tokens: Optional[int] = None
     stream: bool = False
     metadata: Dict[str, Any] = field(default_factory=dict)

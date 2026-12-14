@@ -77,6 +77,7 @@ from ai_karen_engine.platform.observability import get_observability_emitter
 from ai_karen_engine.platform.observability.contracts import EventType as RuntimeEventType
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatStreamChunk
 from ai_karen_engine.core.expression.contracts import ExpressionResult, ExpressionTask
+from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
 from ai_karen_engine.core.runtime.policy.runtime_policy import (
     GENERATED_TEXT_ARTIFACT_CAPABILITY,
     chat_tool_call_limit,
@@ -170,32 +171,63 @@ def _resolve_premise_judgment(
 ) -> tuple[Optional[PremiseAssessmentProposal], str]:
     """Use the same conditional judgment authority at admission and projection."""
     from ai_karen_engine.core.reasoning.belief.assessment import BeliefEngine
-    from ai_karen_engine.core.reasoning.belief.contracts import BeliefVerdict
+    from ai_karen_engine.core.reasoning.belief.contracts import (
+        BeliefVerdict,
+        FormalDerivationKind,
+    )
     from ai_karen_engine.services.response.response_contracts import PremiseAssessmentProposal
 
-    belief_assessment = BeliefEngine().assess_categorical_entailment(
+    engine = BeliefEngine()
+    belief_assessment = engine.assess_categorical_entailment(
         binding.premises, binding.candidate,
     )
-    if belief_assessment is None:
+    if belief_assessment is not None:
+        if belief_assessment.verdict is BeliefVerdict.ACTIVE:
+            label = "supported"
+        elif belief_assessment.verdict in (
+            BeliefVerdict.CONFLICTING, BeliefVerdict.CONFLICTING_EVIDENCE,
+        ):
+            label = "contradicted"
+        else:
+            label = "insufficient_evidence"
+        refs = tuple(
+            (i, hashlib.sha256(p.encode("utf-8")).hexdigest())
+            for i, p in enumerate(binding.premises)
+        ) if label != "insufficient_evidence" else ()
+        if log_reconciliation:
+            logger.info(
+                "premise_assessment_reconciled_by_belief_engine",
+                extra={
+                    "assessment_kind": "premise",
+                    "belief_verdict": belief_assessment.verdict.value,
+                    "label": label,
+                },
+            )
+        return PremiseAssessmentProposal(
+            input_sha256=binding.input_sha256, label=label, evidence_refs=refs,
+        ), "belief_engine"
+
+    formal_derivation = engine.assess_explicit_formal_source(
+        binding.premises, binding.candidate,
+    )
+    if formal_derivation is None:
         return proposal, "provider"
-    if belief_assessment.verdict is BeliefVerdict.ACTIVE:
+    if formal_derivation.kind is FormalDerivationKind.ENTAILED:
         label = "supported"
-    elif belief_assessment.verdict in (
-        BeliefVerdict.CONFLICTING, BeliefVerdict.CONFLICTING_EVIDENCE,
-    ):
+    elif formal_derivation.kind is FormalDerivationKind.REFUTED:
         label = "contradicted"
     else:
         label = "insufficient_evidence"
     refs = tuple(
-        (i, hashlib.sha256(p.encode("utf-8")).hexdigest())
-        for i, p in enumerate(binding.premises)
+        (i, hashlib.sha256(binding.premises[i].encode("utf-8")).hexdigest())
+        for i in formal_derivation.premise_ordinals
     ) if label != "insufficient_evidence" else ()
     if log_reconciliation:
         logger.info(
             "premise_assessment_reconciled_by_belief_engine",
             extra={
-                "assessment_kind": "premise",
-                "belief_verdict": belief_assessment.verdict.value,
+                "assessment_kind": "premise_explicit_formal",
+                "belief_verdict": formal_derivation.kind.value,
                 "label": label,
             },
         )
@@ -1279,7 +1311,7 @@ class ChatRuntime:
                     None
                     if ChatRuntime._attachment_restriction_required(request)
                     or decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY
-                    or isinstance(exc, AttachmentAdmissionDenied)
+                    or isinstance(exc, (AttachmentAdmissionDenied, ExecutionDeadlineExceeded))
                     or is_llm_fallback_forbidden(decision)
                     or self._requires_candidate_assessment(decision)
                     or str(exc) == "memory_source_revoked_or_unverifiable"
@@ -1300,6 +1332,12 @@ class ChatRuntime:
                     trajectory, decision, request, plan, meter, start,
                 )
                 raise
+            except ExecutionDeadlineExceeded as recovery_exc:
+                # Recovery shares the admitted deadline; an expired fallback
+                # is a failed execution, not an unhandled transport exception.
+                exc = recovery_exc
+                error_type = type(recovery_exc).__name__
+                fallback = None
             except RuntimeError as recovery_exc:
                 if str(recovery_exc) != "memory_source_revoked_or_unverifiable":
                     raise
@@ -1436,17 +1474,33 @@ class ChatRuntime:
                     memory_recall_meta,
                     success=False,
                     provider_meta=recovery_meta,
+                    context=request.context,
                 )
                 return fallback
+            terminal_meta: Dict[str, Any] = {}
+            terminal_error = "all_execution_paths_failed"
+            if isinstance(exc, ExecutionDeadlineExceeded):
+                terminal_error = "CHAT_EXECUTION_DEADLINE_EXCEEDED"
+                terminal_meta = {
+                    "error_code": terminal_error,
+                    "degraded_mode": True,
+                    "degradation_reason": "execution_budget_exhausted_duration",
+                }
+                self._emitter.emit(
+                    RuntimeEventType.REQUEST_FAILED,
+                    error_type=error_type,
+                    status="error",
+                    metadata={"error_code": terminal_error},
+                )
             await self._record_trajectory_completion(
                 trajectory,
                 decision,
                 "",
                 start,
                 meter,
-                {},
+                terminal_meta,
                 memory_recall_meta,
-                error="all_execution_paths_failed",
+                error=terminal_error,
             )
             await self._record_execution_outcome(
                 trajectory.trajectory_id,
@@ -1457,7 +1511,8 @@ class ChatRuntime:
                 meter,
                 memory_recall_meta,
                 success=False,
-                provider_meta={},
+                provider_meta=terminal_meta,
+                context=request.context,
             )
             return ChatExecutionResult(
                 answer="",
@@ -1467,7 +1522,10 @@ class ChatRuntime:
                     latency_ms=(time.time() - start) * 1000.0,
                     mode="emergency",
                     degraded_mode=True,
-                    degradation_reason=f"all_execution_paths_failed:{error_type}",
+                    degradation_reason=terminal_meta.get(
+                        "degradation_reason", f"all_execution_paths_failed:{error_type}"
+                    ),
+                    extra={"error_code": terminal_error} if terminal_meta else {},
                 ),
             )
 
@@ -1493,6 +1551,7 @@ class ChatRuntime:
                 trajectory.trajectory_id, decision, decision_observation_id,
                 "", start, meter, memory_recall_meta, success=False,
                 provider_meta=provider_meta,
+                context=request.context,
             )
             return ChatExecutionResult(
                 answer="",
@@ -1655,6 +1714,7 @@ class ChatRuntime:
             selected_strategy_decision=trajectory.metadata.get(
                 "selected_strategy_decision_observation_v1",
             ),
+            context=request.context,
         )
 
         if (
@@ -2268,15 +2328,17 @@ class ChatRuntime:
             fallback: Optional[ChatExecutionResult] = None
             try:
                 # Fallback can replace an empty stream, never content already
-                # delivered to the client by a different provider/model.
+                # delivered to the client by a different provider/model, and
+                # never after the authorized execution budget has expired.
                 if (
                     _stream_fallback_allowed(streamed_text)
                     and not is_llm_fallback_forbidden(decision)
                     and not self._requires_candidate_assessment(decision)
                     and decision.intent != GENERATED_TEXT_ARTIFACT_CAPABILITY
                     and not ChatRuntime._attachment_restriction_required(request)
-                    and not isinstance(exc, AttachmentAdmissionDenied)
+                    and not isinstance(exc, (AttachmentAdmissionDenied, ExecutionDeadlineExceeded))
                     and str(exc) != "memory_source_revoked_or_unverifiable"
+                    and await meter.check_duration()
                 ):
                     fallback = await build_runtime_fallback(
                         runtime=self,
@@ -2313,9 +2375,25 @@ class ChatRuntime:
                         error_type="MemorySourceRevoked",
                         metadata={"error_code": "CHAT_MEMORY_SOURCE_REVOKED"},
                     )
+                elif isinstance(fallback_exc, ExecutionDeadlineExceeded):
+                    # Preserve deadline exhaustion incurred during fallback
+                    # without resetting or extending the original budget.
+                    exc = fallback_exc
+                    provider_meta["error_code"] = "CHAT_EXECUTION_DEADLINE_EXCEEDED"
+                    provider_meta["degradation_reason"] = (
+                        "execution_budget_exhausted_duration"
+                    )
+                    self._emitter.emit(
+                        RuntimeEventType.REQUEST_FAILED,
+                        status="error",
+                        error_type=type(fallback_exc).__name__,
+                        metadata={"error_code": "CHAT_EXECUTION_DEADLINE_EXCEEDED"},
+                    )
                 else:
                     logger.error(
-                        "ChatRuntime stream fallback failed",
+                        "ChatRuntime stream fallback failed (error_type=%s, correlation_id=%s)",
+                        type(fallback_exc).__name__,
+                        ctx.correlation_id,
                         extra={
                             "correlation_id": ctx.correlation_id,
                             "error_type": type(fallback_exc).__name__,
@@ -2382,20 +2460,27 @@ class ChatRuntime:
                 sequence += 1
             else:
                 generation_error = exc
+                final_error_code, final_error_message = (
+                    ChatRuntime._classify_stream_generation_failure(exc)
+                )
                 provider_meta["generation_error"] = True
+                provider_meta["error_code"] = final_error_code
                 provider_meta["degraded_mode"] = True
-                provider_meta["degradation_reason"] = "all_execution_paths_failed"
+                provider_meta["degradation_reason"] = (
+                    provider_meta.get("degradation_reason")
+                    or "all_execution_paths_failed"
+                )
                 try:
                     yield self._enrich_chunk(
                         ChatStreamChunk(
                             type="error",
-                            content=recovered_error_message,
+                            content=final_error_message,
                             correlation_id=ctx.correlation_id,
                             metadata={
                                 "error_code": "CHAT_GENERATION_FAILED",
                                 **(
-                                    {"error_code": recovered_error_code}
-                                    if recovered_error_code != "CHAT_GENERATION_FAILED"
+                                    {"error_code": final_error_code}
+                                    if final_error_code != "CHAT_GENERATION_FAILED"
                                     else {}
                                 ),
                                 "error_type": (
@@ -2813,6 +2898,7 @@ class ChatRuntime:
             selected_strategy_decision=trajectory.metadata.get(
                 "selected_strategy_decision_observation_v1",
             ),
+            context=request.context,
         )
 
         # Completion includes preprocessing, model/tool execution, memory and
@@ -5042,8 +5128,6 @@ class ChatRuntime:
     @staticmethod
     def _classify_stream_generation_failure(exc: BaseException) -> tuple[str, str]:
         """Map typed runtime/provider failures to canonical safe diagnostic codes."""
-        from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
-
         detail = str(exc).lower()
         if str(exc) == "memory_source_revoked_or_unverifiable":
             return ("CHAT_MEMORY_SOURCE_REVOKED", "Unable to complete the response.")
@@ -5076,14 +5160,35 @@ class ChatRuntime:
         manufactures its own authorization.
         """
         ctx = request.context
+        from ai_karen_engine.core.expression.settings import (
+            resolve_effective_execution_budget_ms,
+        )
+        effective_budget_ms = resolve_effective_execution_budget_ms(
+            decision.time_budget_ms
+        )
+        # The cognitive decision can narrow, never widen, the issuer's grant.
+        constraints = decision.policy_constraints or {}
+        if "max_duration_ms" in constraints:
+            issued_duration = constraints["max_duration_ms"]
+            effective_budget_ms = min(
+                effective_budget_ms,
+                issued_duration if type(issued_duration) is int and issued_duration >= 0 else 0,
+            )
+        default_output_limit = ExecutionBudget().max_output_tokens
+        output_limit = constraints.get("max_output_tokens", default_output_limit)
+        if type(output_limit) is not int or output_limit < 0:
+            raise ValueError("Invalid authorized aggregate output token budget")
+        # The issuer owns aggregate output capacity. A client's max_tokens
+        # limits individual chat generation tasks, not the entire execution.
+        # Initial authority binding still verifies the plan against the issuer.
         budget = ExecutionBudget(
-            max_duration_ms=decision.time_budget_ms,
+            max_duration_ms=effective_budget_ms,
             max_model_calls=decision.max_model_calls,
-            max_tool_calls=(decision.policy_constraints or {}).get(
+            max_tool_calls=constraints.get(
                 "max_tool_calls", chat_tool_call_limit(decision.tool_requirements),
             ),
             max_reasoning_steps=decision.max_steps,
-            max_output_tokens=request.max_tokens or 4096,
+            max_output_tokens=output_limit,
         )
         degradation = DegradationState(
             degraded=decision.execution_mode.value == "degraded",
@@ -6176,7 +6281,7 @@ class ChatRuntime:
             preferred_model=request.preferred_model,
             max_tokens=120,
             temperature=0,
-            timeout_ms=decision.time_budget_ms,
+            timeout_ms=plan.budget.max_duration_ms,
             correlation_id=request.context.correlation_id,
             request_id=request.context.request_id,
             metadata={"execution_mode": "surface_layout_plan"},
@@ -6401,9 +6506,9 @@ class ChatRuntime:
                 observation_config.observation_synthesis_max_output_tokens,
             )
         generation_timeout_ms = (
-            min(decision.time_budget_ms,
+            min(plan.budget.max_duration_ms,
                 observation_config.observation_synthesis_timeout_ms)
-            if observation_config is not None else decision.time_budget_ms
+            if observation_config is not None else plan.budget.max_duration_ms
         )
         task = ExpressionTask(
             task_id=f"grounded_search_{request.context.correlation_id}",
@@ -6850,7 +6955,7 @@ class ChatRuntime:
             forbidden_capabilities=list(decision.forbidden_capabilities),
             preferred_provider=candidate.provider, preferred_model=candidate.model,
             max_tokens=self._resolve_chat_generation_max_tokens(request, plan),
-            temperature=0, timeout_ms=decision.time_budget_ms,
+            temperature=0, timeout_ms=plan.budget.max_duration_ms,
             correlation_id=context.correlation_id, request_id=context.request_id,
             metadata={"execution_mode": mode},
             response_schema=binding.to_response_schema(),
@@ -6904,9 +7009,10 @@ class ChatRuntime:
     ) -> int:
         """Resolve direct-chat completion budget independently of prompt context.
 
-        Explicit client limits remain subject to the configured provider ceiling
-        and the authorized per-execution output budget. CORTEX's token_budget
-        remains an input/prompt assembly constraint, never a generation default.
+        The client limit is per generation, subject to the configured provider
+        ceiling and the issuer's aggregate output budget. Resolving this cap
+        is not a reservation. CORTEX's token_budget remains an input/prompt
+        assembly constraint, never a generation default.
         """
         from ai_karen_engine.config.runtime import get_runtime_settings
 
@@ -7245,10 +7351,19 @@ class ChatRuntime:
             snapshot = await self._freeze_persona_snapshot(request)
             if snapshot.status not in {"none", "ready"} or snapshot.memory_filter_required:
                 raise PermissionError("generated_artifact_persona_scope_denied")
-        if not await meter.consume_model_call():
-            raise RuntimeError("Execution budget exhausted: max_model_calls")
+        from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
 
         ctx = request.context
+        # The original plan and meter are bound by RuntimePolicy before this
+        # method is entered. Charge each selected HTTP transport there, not
+        # a speculative initial engine or a second gateway fallback charge.
+        admission = GovernedToolModelAdmission(
+            plan=plan, meter=meter, user_id=ctx.user_id,
+            tenant_id=ctx.tenant_id, session_id=ctx.session_id,
+            policy_decision_id=plan.policy_decision_id,
+            request_id=ctx.request_id or "", correlation_id=ctx.correlation_id,
+            authenticated_context=ctx,
+        )
         gateway = self._composition.expression_gateway
         prompt_messages, prompt_telemetry = await self._assemble_prompt_with_telemetry(
             request,
@@ -7281,7 +7396,7 @@ class ChatRuntime:
             preferred_model=request.preferred_model,
             max_tokens=self._resolve_chat_generation_max_tokens(request, plan),
             temperature=request.temperature,
-            timeout_ms=decision.time_budget_ms,
+            timeout_ms=plan.budget.max_duration_ms,
             correlation_id=ctx.correlation_id,
             request_id=ctx.request_id,
             metadata={
@@ -7304,7 +7419,7 @@ class ChatRuntime:
                 or local_only_mode_enabled()
             ),
             authorize_private_evidence_attempt=authorize_private_evidence,
-            reserve_additional_model_call=meter.consume_model_call,
+            execution_admission=admission,
             remaining_execution_ms=lambda: meter.remaining_duration_ms(),
             authorize_external_engine_attempt=ChatRuntime._external_engine_attempt_guard(self, request, plan),
         )
@@ -8057,7 +8172,7 @@ class ChatRuntime:
             budget=ReasoningBudget(
                 max_reasoning_steps=decision.max_steps,
                 max_model_calls=plan.budget.max_model_calls,
-                max_duration_ms=decision.time_budget_ms,
+                max_duration_ms=plan.budget.max_duration_ms,
                 max_output_tokens=plan.budget.max_output_tokens,
             ),
             metadata={
@@ -8079,7 +8194,10 @@ class ChatRuntime:
         )
 
         reasoning_started = time.perf_counter()
-        result = await activation.executor.execute(canonical_request, plan, context)
+        steps_before = meter.reasoning_steps
+        result = await activation.executor.execute(
+            canonical_request, plan, context, execution_meter=meter,
+        )
         reasoning_duration_ms = (time.perf_counter() - reasoning_started) * 1000.0
 
         reserved_model_calls = getattr(activation, "reserved_model_calls", None)
@@ -8094,12 +8212,15 @@ class ChatRuntime:
             for _ in range(consumed_model_calls):
                 if not await meter.consume_model_call():
                     raise RuntimeError("Execution budget exhausted: max_model_calls")
-        consumed_steps = int(result.diagnostics.get("steps", 0) or 0)
-        for _ in range(consumed_steps):
-            if not await meter.consume_reasoning_step():
-                raise RuntimeError("Execution budget exhausted: max_reasoning_steps")
+        # The canonical executor reserves each attempted strategy before
+        # dispatch. Never double-charge or trust strategy diagnostic counts.
+        consumed_steps = meter.reasoning_steps - steps_before
         if not await meter.check_duration():
-            raise RuntimeError("Execution budget exhausted: max_duration_ms")
+            if await meter.remaining_admitted_duration_ms() <= 0:
+                from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
+
+                raise ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
+            raise RuntimeError("Execution budget exhausted: shared_resource_limit")
 
         text = result.summary or ""
         if not text and result.hypotheses:
@@ -10118,6 +10239,7 @@ class ChatRuntime:
         transcript_meta: Optional[Dict[str, Any]] = None,
         provider_meta: Optional[Dict[str, Any]] = None,
         selected_strategy_decision: Optional[Dict[str, Any]] = None,
+        context: Optional[ChatExecutionContext] = None,
     ) -> None:
         from ai_karen_engine.core.runtime.outcome.contracts import ExecutionStatus
 
@@ -10157,6 +10279,10 @@ class ChatRuntime:
             get_correlation_context,
         )
 
+        effective_correlation_id = (
+            getattr(context, "correlation_id", None)
+            or get_correlation_context().correlation_id
+        )
         observed_strategy = self._inspect_selected_strategy_execution(
             decision,
             provider_meta or {},
@@ -10164,14 +10290,14 @@ class ChatRuntime:
             success=success,
             transcript_status=transcript_status,
             observed_model_calls=observed_model_calls,
-            correlation_id=get_correlation_context().correlation_id,
+            correlation_id=effective_correlation_id,
         )
         # Record delivery binding separately from model-execution proof.
         assessment_delivery = self._inspect_premise_assessment_delivery(
             decision, provider_meta or {}, text=text, success=success,
             transcript_status=transcript_status,
             observed_model_calls=meter.model_calls,
-            correlation_id=get_correlation_context().correlation_id,
+            correlation_id=effective_correlation_id,
             execution_meter=meter,
         )
         # Link observed execution to the original persisted *strategy*
@@ -10208,6 +10334,10 @@ class ChatRuntime:
         ):
             linked_decision_id = selected_strategy_decision["decision_observation_id"]
 
+        identity_kwargs: Dict[str, Any] = (
+            {"execution_context": context} if context is not None else {}
+        )
+
         await self._outcome_recorder.record_execution_outcome_async(
             trajectory_id=trajectory_id,
             decision_observation_id=linked_decision_id,
@@ -10218,6 +10348,7 @@ class ChatRuntime:
             fallback_count=int((provider_meta or {}).get("fallback_level", 0) or 0),
             response_completed=bool(text),
             persistence_success=persistence_success,
+            **identity_kwargs,
             metadata={
                 "topology": decision.topology.value,
                 **(

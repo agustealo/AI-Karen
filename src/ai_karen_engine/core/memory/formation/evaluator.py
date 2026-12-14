@@ -250,6 +250,24 @@ class MemoryFormationEvaluator:
                 reason="missing_tenant_or_user_scope",
             )
 
+        if re.match(
+            r"^(?:(?:please\s+)?(?:don'?t|do\s+not|never)\s+(?:remember|save|store|keep|record)\b|"
+            r"(?:suppose|hypothetically|imagine(?:\s+if)?|what\s+if|pretend(?:\s+that)?|let'?s\s+say)\b)",
+            normalized.replace("’", "'"),
+            re.IGNORECASE,
+        ):
+            return MemoryFormationEvaluation(
+                status="noop",
+                normalized_text=normalized,
+                tenant_id=resolved_tenant,
+                user_id=resolved_user,
+                extracted_count=0,
+                admitted=(),
+                errors=(),
+                processing_time_ms=0,
+                reason=None,
+            )
+
         extraction = await self._signal_pipeline.process_text(
             text=normalized,
             tenant_id=resolved_tenant,

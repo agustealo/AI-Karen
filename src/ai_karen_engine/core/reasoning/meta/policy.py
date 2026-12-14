@@ -70,7 +70,7 @@ class CognitivePolicyConfig:
     metadata: dict[str, str] = field(default_factory=dict)
 
     def get_thresholds(self) -> CognitiveThresholds:
-        return self.thresholdes
+        return self.thresholds
 
     def is_strict_mode(self) -> bool:
         return self.strict_mode

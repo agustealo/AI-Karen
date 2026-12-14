@@ -150,7 +150,13 @@ async def test_direct_chat_gateway_receives_authorized_completion_budget(monkeyp
     assert metadata["actual_model"] == "local-model"
     gateway.generate.assert_awaited_once()
     assert gateway.generate.await_args.args[0].max_tokens == 384
-    assert gateway.generate.await_args.args[0].reserve_additional_model_call is meter.consume_model_call
+    task = gateway.generate.await_args.args[0]
+    assert task.reserve_additional_model_call is None
+    assert task.execution_admission.plan is plan
+    assert task.execution_admission.meter is meter
+    assert task.execution_admission.authenticated_context is request.context
+    meter.consume_model_call.assert_not_awaited()
+    assert task.timeout_ms == plan.budget.max_duration_ms
     assert await gateway.generate.await_args.args[0].remaining_execution_ms() == 321.0
     assert callable(gateway.generate.await_args.args[0].authorize_external_engine_attempt)
 

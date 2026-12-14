@@ -101,7 +101,8 @@
       "allow_external": false,
       "allow_external_engines": false,
       "require_admin_for_external": true,
-      "default_timeout_ms": 120000
+      "default_timeout_ms": 120000,
+      "adaptive_timeout_enabled": false
     },
     "engines": {
       "ollama": {
