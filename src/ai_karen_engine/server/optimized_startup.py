@@ -15,8 +15,6 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI
-
 try:
     from ai_karen_engine.core.services.service_lifecycle_manager import ServiceLifecycleManager
 except ImportError:

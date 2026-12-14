@@ -176,6 +176,8 @@ def optimization_module_without_dependencies(monkeypatch):
     original_import = builtins.__import__
 
     def unavailable_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "fastapi" or name.startswith("fastapi."):
+            raise AssertionError("Optimization component assembly must not import the HTTP framework")
         if name in _OPTIMIZATION_IMPORTS:
             raise ImportError("fixture: dependency unavailable")
         return original_import(name, globals, locals, fromlist, level)
