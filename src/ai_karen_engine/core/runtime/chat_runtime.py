@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict,
 
 from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.core.logging import get_logger
+from ai_karen_engine.core.contracts.continuity import DIRECT_CONTINUITY_QUESTION_CUES
 from ai_karen_engine.core.cortex.routing_intents import ATTACHED_DOCUMENT_INTENT
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
@@ -8531,12 +8532,8 @@ class ChatRuntime:
             if msg.get("role") == "user":
                 latest_user_text = str(msg.get("content") or "").strip().casefold()
                 break
-        from ai_karen_engine.core.intelligence.ml.predictors.memory_relevance import (
-            MemoryRelevancePredictor,
-        )
-
         explicit_cues = (
-            *MemoryRelevancePredictor.DIRECT_CONTINUITY_QUESTION_CUES,
+            *DIRECT_CONTINUITY_QUESTION_CUES,
             "continue",
             "resume",
             "pick up",

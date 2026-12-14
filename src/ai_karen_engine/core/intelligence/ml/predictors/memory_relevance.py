@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from ai_karen_engine.core.contracts.continuity import DIRECT_CONTINUITY_QUESTION_CUES
 from ai_karen_engine.core.intelligence.features import IntelligenceFeatures
 from ai_karen_engine.core.intelligence.ml.contracts import Prediction, PredictionTask
 from ai_karen_engine.core.intelligence.ml.predictors.base import BasePredictor
@@ -17,22 +18,6 @@ class MemoryRelevancePredictor(BasePredictor):
     explicit user-memory cues receive a deterministic floor. Broader historical
     cues accumulate more conservatively.
     """
-
-    # Shared with prompt continuity selection; these questions refer to open work,
-    # unlike the personal-fact cues in the broader direct recall inventory.
-    DIRECT_CONTINUITY_QUESTION_CUES = (
-        "what did i leave unfinished",
-        "what did we leave unfinished",
-        "what is left",
-        "what's left",
-        "what should i do next",
-        "what should we do next",
-        "next step",
-        "next steps",
-        "still need",
-        "follow up",
-        "unfinished",
-    )
 
     DIRECT_RECALL_CUES = (
         "my name",
