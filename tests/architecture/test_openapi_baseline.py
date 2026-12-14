@@ -140,3 +140,55 @@ def test_profile_and_revision_validation():
         capture_candidate(app, revision="main", profile="test")
     with pytest.raises(ValueError, match="profile"):
         capture_candidate(app, revision=REVISION, profile="a secret=value")
+
+
+def test_historical_census_does_not_claim_reference_integrity(monkeypatch):
+    from ai_karen_engine.server import openapi_baseline as baseline
+
+    bundle = _capture(_app())
+    report = bundle["payload"]["mounted_inventory"]
+    report.pop("inventory_format_version", None)
+    report.pop("unresolved_reference_routes", None)
+    report.pop("unresolved_reference_components", None)
+    bundle["payload_sha256"] = baseline._digest(bundle["payload"])
+
+    original = baseline.has_contract_conflicts
+
+    def future_census(value):
+        return (original(value) or bool(value["unresolved_reference_routes"])
+                or bool(value["unresolved_reference_components"]))
+
+    monkeypatch.setattr(baseline, "has_contract_conflicts", future_census)
+    verified = verify_candidate(bundle)
+    assert "unresolved_reference_routes" not in verified["mounted_inventory"]
+
+
+def test_v2_census_with_missing_integrity_fields_is_rejected():
+    from ai_karen_engine.server import openapi_baseline as baseline
+
+    bundle = _capture(_app())
+    report = bundle["payload"]["mounted_inventory"]
+    report["inventory_format_version"] = 2
+    report.pop("unresolved_reference_routes", None)
+    bundle["payload_sha256"] = baseline._digest(bundle["payload"])
+    with pytest.raises(ValueError, match="Incomplete"):
+        verify_candidate(bundle)
+
+
+def test_compare_detects_hidden_route_changes(tmp_path, monkeypatch, capsys):
+    from ai_karen_engine.server.openapi_baseline import main
+
+    app = _app()
+    folder = tmp_path / "private"
+    folder.mkdir(mode=0o700)
+    first, second = folder / "first.json", folder / "second.json"
+    write_candidate(first, _capture(app))
+    @app.get("/hidden", include_in_schema=False)
+    async def hidden():
+        return {}
+    write_candidate(second, _capture(app))
+    monkeypatch.setattr("sys.argv", ["baseline", "compare", str(first), str(second)])
+    assert main() == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["document_changed"] is False
+    assert result["mounted_inventory_changed"] is True

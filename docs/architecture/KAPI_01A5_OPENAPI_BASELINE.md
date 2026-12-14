@@ -1,7 +1,7 @@
 # KAPI-01A.5 — Private canonical OpenAPI baseline capture
 
 Status: candidate capture/verification implementation, not released baseline.
-Base: `9a55374d37e65b0faafebb1b4bc3c513faf02cfe`. PRODUCTION_HOLD remains true.
+Reconciled base: `2a261c4c704fa13a07da2230ae6aef7eff69f554` after #1560 merged; both previous CI gates retained. PRODUCTION_HOLD remains true.
 
 ## Evidence contract
 
@@ -39,9 +39,10 @@ PYTHONPATH=src python -m ai_karen_engine.server.openapi_baseline verify \
 Capture writes even when the census finds conflicts, returning 1 so the
 observation is retained without a false clean result. Verify checks internal
 integrity (exit 0 does not mean conflict-free). Compare two files of the
-same declared profile with `compare BEFORE AFTER`: exit 1 on document
-change or either conflicting census, 2 on invalid input or mismatched
-profiles. Generator changes are reported. No automatic semantic diff,
+same declared profile with `compare BEFORE AFTER`: exit 1 on document,
+mounted inventory or generator-version change, or either conflicting census;
+2 on invalid input or mismatched profiles. Historical census format 1 lacks
+reference-integrity evidence; verification never adds such evidence to it. No automatic semantic diff,
 breaking-change classification or public V1 acceptance.
 
 The local operator must record verified image/source provenance, actual
@@ -60,6 +61,7 @@ Existing Main Quality Gate runs these tests alongside mounted census
 fixtures. Synthetic real FastAPI apps exercise deterministic capture,
 detachment, invalid revision/profile, conflicts, mutation detection,
 duplicate JSON keys, exclusive files and symlink refusal, private
-permissions, changing generator rejection and exact compare semantics.
+permissions, changing generator rejection, historical census compatibility, missing v2
+integrity fields and exact document/hidden-route compare semantics.
 Full configured capture remains local-team evidence. No live baseline
 captured by this PR. Exact-head CI and independent review pending.

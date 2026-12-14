@@ -88,6 +88,32 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _observed_conflicts(report: dict[str, Any]) -> bool:
+    """Recheck the recorded census with explicit version compatibility.
+
+    Version 1 predates reference integrity fields; do not reinterpret their
+    absence as new reference-integrity proof.
+    """
+    format_version = report.get("inventory_format_version", 1)
+    if format_version not in (1, 2):
+        raise ValueError("Unsupported mounted census format")
+    required = (
+        "matcher_collisions", "duplicate_operation_ids",
+        "ambiguous_or_missing_schema_routes", "unexpanded_boundaries",
+    )
+    if format_version == 2:
+        required += ("unresolved_reference_routes", "unresolved_reference_components")
+    if any(not isinstance(report.get(key), list) for key in required):
+        raise ValueError("Incomplete mounted census")
+    # The current census authority can accept a historical observation by
+    # supplying only the fields that did not exist in version 1.
+    normalized = dict(report)
+    if format_version == 1:
+        normalized.setdefault("unresolved_reference_routes", [])
+        normalized.setdefault("unresolved_reference_components", [])
+    return has_contract_conflicts(normalized) or any(normalized[key] for key in required)
+
+
 def verify_candidate(bundle: Any) -> dict[str, Any]:
     """Verify internal consistency, never authenticity or release approval."""
     if not isinstance(bundle, dict) or set(bundle) != {"payload", "payload_sha256"}:
@@ -114,7 +140,7 @@ def verify_candidate(bundle: Any) -> dict[str, Any]:
         raise ValueError("OpenAPI digest mismatch")
     if report.get("openapi_sha256", payload["openapi_sha256"]) != payload["openapi_sha256"]:
         raise ValueError("Census document digest mismatch")
-    if payload.get("census_has_conflicts") is not has_contract_conflicts(report):
+    if payload.get("census_has_conflicts") is not _observed_conflicts(report):
         raise ValueError("Census conflict verdict mismatch")
     return payload
 
@@ -199,15 +225,19 @@ def main() -> int:
         if before["provenance"]["declared_profile"] != after["provenance"]["declared_profile"]:
             raise ValueError("Candidate profiles differ")
         changed = before["openapi_sha256"] != after["openapi_sha256"]
+        inventory_changed = before["mounted_inventory"] != after["mounted_inventory"]
+        generator_changed = (before["provenance"]["generator_versions"]
+                             != after["provenance"]["generator_versions"])
         print(json.dumps({
             "document_changed": changed,
-            "generator_versions_changed": before["provenance"]["generator_versions"]
-            != after["provenance"]["generator_versions"],
+            "mounted_inventory_changed": inventory_changed,
+            "generator_versions_changed": generator_changed,
             "before_census_has_conflicts": before["census_has_conflicts"],
             "after_census_has_conflicts": after["census_has_conflicts"],
             "compatibility_assessed": False,
         }, sort_keys=True))
-        return int(changed or before["census_has_conflicts"] or after["census_has_conflicts"])
+        return int(changed or inventory_changed or generator_changed
+                   or before["census_has_conflicts"] or after["census_has_conflicts"])
     except (ValueError, OSError, TypeError, KeyError):
         # Exception text may contain local paths or document values.
         parser.exit(2, "Candidate operation failed: invalid input, integrity, or private file requirements.\n")
