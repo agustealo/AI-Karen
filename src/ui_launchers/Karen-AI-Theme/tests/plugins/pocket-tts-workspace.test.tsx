@@ -50,7 +50,7 @@ afterEach(cleanup);
 describe("first-class Pocket TTS user workspace", () => {
   it("exposes model setup and scoped voice playback without fabricating runtime health", () => {
     render(<PocketTTSWorkspace />);
-    expect(screen.getByRole("main", { name: "Pocket TTS plugin workspace" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Pocket TTS plugin workspace" })).toBeTruthy();
     expect(screen.getByTestId("pocket-tts-plugin-status").textContent).toContain("Plugin enabled");
     expect(screen.getByTestId("governed-model-download-owner").textContent).toBe("pocket-tts");
     expect(screen.getByTestId("voice-runtime-owner").textContent).toBe("pocket-tts");

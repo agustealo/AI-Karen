@@ -373,14 +373,9 @@ export function useKarenPersistedDraft(conversationId: string) {
     // returning so an awaiter (e.g. Enter/Send flushSubmission) that resumes
     // and immediately triggers a follow-up CAS save never receives the
     // already-resolved prior promise.
-    let pending: Promise<boolean>;
-    pending = (async () => {
-      try {
-        return await save();
-      } finally {
-        if (pendingSaveRef.current === pending) pendingSaveRef.current = null;
-      }
-    })();
+    const pending: Promise<boolean> = save().finally(() => {
+      if (pendingSaveRef.current === pending) pendingSaveRef.current = null;
+    });
     pendingSaveRef.current = pending;
     return pending;
   }, [save]);

@@ -11,7 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 ROOT_FILES = frozenset({
     ".coveragerc", ".dockerignore", ".env.example", ".env.local.example",
     ".env.production.example", ".gitignore", ".pre-commit-config.yaml",
-    "Dockerfile", "LICENSE", "LICENSE-commercial.txt", "README.md",
+    "AGENTS.md", "Dockerfile", "LICENSE", "LICENSE-commercial.txt", "README.md",
     "conftest.py", "docker-compose.yml", "pytest.ini", "requirements.txt",
     "run_karen.sh",
 })
