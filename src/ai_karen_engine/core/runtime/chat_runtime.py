@@ -4795,10 +4795,14 @@ class ChatRuntime:
             # Recognize explicit acceptance, purpose repetition/paraphrase, or
             # schedule/time refinement of the offered briefing proposal.
             acceptance_re = re.compile(
-                r"^(?:yes(?:,?\s*please)?|yeah|yep|sure|ok(?:ay)?|proceed|confirm|"
-                r"approve|do\s+it|go\s+ahead|set\s+(?:that|it)\s+up|sounds\s+good|"
-                r"let'?s\s+do\s+(?:it|that)|use\s+the\s+first\s+option|"
-                r"create\s+(?:it|that|them)|schedule\s+(?:it|that|them))[?!.]*$",
+                r"^(?:please\s+)?(?:(?:yes|yeah|yep|sure|ok(?:ay)?)[,\s]+)?"
+                r"(?:yes(?:,?\s*please)?|yeah|yep|sure|ok(?:ay)?|proceed|confirm|"
+                r"approve|do\s+(?:it|this|that)(?:\s+for\s+me)?|"
+                r"go\s+ahead(?:\s+and\s+(?:do|create|set\s+up)\s+(?:it|this|that))?|"
+                r"set\s+(?:that|it|this)\s+up(?:\s+for\s+me)?|sounds\s+good|"
+                r"let'?s\s+do\s+(?:it|that|this)|use\s+the\s+first\s+option|"
+                r"(?:create|make|schedule)\s+(?:it|that|this|them)(?:\s+for\s+me)?)"
+                r"(?:\s*,?\s*please)?[?!.]*$",
                 re.IGNORECASE,
             )
             refinement_re = re.compile(
@@ -4923,10 +4927,14 @@ class ChatRuntime:
 
             confirm_re = re.compile(
                 r"^(?:please\s+)?(?:(?:yes|yeah|yep|sure|ok(?:ay)?)[,\s]+)?"
-                r"(?:proceed|confirm|approve|go\s+ahead|do\s+it|"
-                r"create\s+(?:it|that|them)|schedule\s+(?:it|that|them)|"
-                r"set\s+(?:it|that)\s+up|sounds\s+good|let'?s\s+do\s+(?:it|that)|"
-                r"yes(?:,?\s*please)?|yeah|yep|sure|ok(?:ay)?)[?!.]*$",
+                r"(?:proceed|confirm|approve|go\s+ahead|"
+                r"do\s+(?:it|this|that)(?:\s+for\s+me)?|"
+                r"create\s+(?:it|that|this|them)(?:\s+for\s+me)?|"
+                r"schedule\s+(?:it|that|this|them)(?:\s+for\s+me)?|"
+                r"set\s+(?:it|that|this)\s+up(?:\s+for\s+me)?|"
+                r"sounds\s+good|let'?s\s+do\s+(?:it|that|this)|"
+                r"yes(?:,?\s*please)?|yeah|yep|sure|ok(?:ay)?)"
+                r"(?:\s*,?\s*please)?[?!.]*$",
                 re.IGNORECASE,
             )
             if confirm_re.fullmatch(normalized_answer):

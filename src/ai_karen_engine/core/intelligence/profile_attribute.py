@@ -131,11 +131,11 @@ def is_profile_summary_expansion_followup(
 
 def requested_profile_attribute(text: str) -> str | None:
     """Resolve one unambiguous attribute, independent of expressive wording."""
-    if is_profile_summary_request(text):
-        return None
     favorite = requested_favorite_attribute(text)
     if favorite:
         return favorite
+    if is_profile_summary_request(text):
+        return None
     question = normalize_personal_query(text).strip(" ?.!")
     matches = {
         attribute for attribute, patterns in _ATTRIBUTE_QUESTIONS
@@ -150,6 +150,13 @@ def requested_profile_attribute(text: str) -> str | None:
     return requested_personal_relation_attribute(question)
 
 
+_SUBJECT_CORRECTION_FOLLOWUP = re.compile(
+    r"^(?:no[, ]+)?(?:not\s+yours(?:[, ]+mine)?|yours\?\s*(?:no[, ]+)?mine|"
+    r"mine(?:[, ]+not\s+yours)?|i\s+meant\s+mine|for\s+me(?:[, ]+not\s+you)?)$",
+    re.IGNORECASE,
+)
+
+
 def referenced_profile_attribute(
     text: str, messages: list[dict[str, object]]
 ) -> str | None:
@@ -158,18 +165,20 @@ def referenced_profile_attribute(
     No model inference, memory reads, or cross-session guesswork. Only recent
     user turns establish the subject; assistant claims never establish facts.
     """
-    if is_profile_summary_request(text):
-        return None
     explicit = requested_profile_attribute(text)
     if explicit:
         return explicit
-    utterance = normalize_personal_query(text).strip(" ?.!").strip()
-    if utterance not in {"my name", "what is it", "what's it", "whats it"}:
+    if is_profile_summary_request(text):
         return None
+    utterance = normalize_personal_query(text).strip(" ?.!").strip()
     if utterance == "my name":
         return "preferred_name"
-    # Resolve a pronoun only if the immediately preceding user turn was
-    # explicitly about a single personal attribute.
+    is_pronoun_followup = utterance in {"what is it", "what's it", "whats it"}
+    is_subject_correction = bool(_SUBJECT_CORRECTION_FOLLOWUP.fullmatch(utterance))
+    if not (is_pronoun_followup or is_subject_correction):
+        return None
+    # Resolve a pronoun or subject correction against the immediately preceding
+    # user turn when it asked about a single personal attribute.
     for item in reversed(messages[:-1]):
         if str(item.get("role") or "").casefold() == "user":
             previous = normalize_personal_query(str(item.get("content") or "")).strip(" ?.!")

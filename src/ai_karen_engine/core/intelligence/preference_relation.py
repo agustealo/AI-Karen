@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-_FAVORITE = r"fav(?:ou?rite)?"
+_FAVORITE = r"fav(?:ou?rite|e)?"
 _DOMAIN = r"[a-z][a-z0-9'/-]*(?:\s+[a-z][a-z0-9'/-]*){0,4}?"
 _PERIOD = r"this\s+(?:week|month|season|year)|today|right\s+now|at\s+the\s+moment"
 _CLAUSE_STOP = r"(?=\s+(?:and|but)\s+(?:i(?:'m|'ve|'d|'ll|\s)|my\b)|[\n.!?;,]|$)"
@@ -38,8 +38,9 @@ _DEICTIC = re.compile(
     r"(?=\s+now\b|[\n.!?;,]|$)", re.IGNORECASE,
 )
 _QUESTION = re.compile(
-    rf"^(?:(?:what(?:\s+is|'s|s)?|which|who(?:\s+is|'s|s)?)\s+"
-    rf"(?:is\s+)?my|do\s+you\s+remember\s+my)\s+{_FAVORITE}\s+"
+    rf"^(?:(?:and|or)\s+)?(?:(?:what(?:\s+is|'s|s)?|which|who(?:\s+is|'s|s)?)\s+"
+    rf"(?:is\s+)?my|(?:what|how)\s+about\s+my|do\s+you\s+remember\s+my|"
+    rf"(?:and|or)\s+my)\s+{_FAVORITE}\s+"
     r"(?P<domain>[a-z][a-z0-9'/-]*(?:\s+[a-z][a-z0-9'/-]*){0,4})\s*$",
     re.IGNORECASE,
 )
@@ -78,12 +79,20 @@ def favorite_attribute(domain: str) -> str | None:
 
 
 def requested_favorite_attribute(text: str) -> str | None:
-    """Resolve only a single explicit user-owned favorite question."""
-    q = " ".join(str(text or "").replace("’", "'").strip().split()).strip(" ?.!")
-    match = _QUESTION.fullmatch(q)
-    if not match:
+    """Resolve an explicit user-owned favorite question, including compound turns."""
+    raw = " ".join(str(text or "").replace("’", "'").strip().split())
+    if not raw or any(quote in raw for quote in ('"', "“", "”")):
         return None
-    return favorite_attribute(match.group("domain"))
+    for clause in re.split(r"[.!?\n;,]+", raw):
+        q = clause.strip()
+        if not q:
+            continue
+        match = _QUESTION.fullmatch(q)
+        if match:
+            attr = favorite_attribute(match.group("domain"))
+            if attr:
+                return attr
+    return None
 
 
 def extract_favorite_assertion(text: str) -> FavoriteAssertion | None:

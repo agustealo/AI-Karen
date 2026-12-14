@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field
 
 from ai_karen_engine.api_routes.shared.schemas import ErrorHandler
-from ai_karen_engine.auth.rbac_middleware import check_scope, get_current_user
+from ai_karen_engine.auth.rbac_middleware import check_scope, get_current_user, get_rbac_manager
 from ai_karen_engine.core.memory.memory_runtime_manager import (
     get_memory_control_service,
     get_memory_manager,
@@ -51,6 +51,16 @@ class MemoryInspectorRequest(ISO8601Model):
     tenant_id: Optional[str] = None
     user_id: Optional[str] = None
     limit: int = Field(20, ge=1, le=100)
+
+
+class PersonalFactsResponse(ISO8601Model):
+    correlation_id: str
+    status: str
+    tenant_id: str
+    user_id: str
+    limit: int
+    recent_profile_facts: List[Dict[str, Any]] = Field(default_factory=list)
+    open_contradictions: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class MemoryInspectorResponse(ISO8601Model):
@@ -175,6 +185,27 @@ async def _authorize(request: Request, scope: str) -> None:
         raise HTTPException(status_code=403, detail=error_response.model_dump(mode="json"))
 
 
+async def _resolve_admin_tenant_scope(
+    request: Request, requested_tenant_id: Optional[str]
+) -> Optional[str]:
+    """Ensure tenant-local admins cannot inspect or mutate other tenants or global state."""
+    principal = await get_current_user(request)
+    cleaned_requested = (
+        requested_tenant_id.strip()
+        if isinstance(requested_tenant_id, str) and requested_tenant_id.strip()
+        else None
+    )
+    if get_rbac_manager().has_super_admin_role(principal):
+        return cleaned_requested
+    principal_tenant = str(principal.get("tenant_id") or "").strip()
+    if not principal_tenant or cleaned_requested is None or cleaned_requested != principal_tenant:
+        raise HTTPException(
+            status_code=403,
+            detail="Cross-tenant or installation-wide memory administration requires super_admin",
+        )
+    return principal_tenant
+
+
 def _audit_control(
     *,
     correlation_id: str,
@@ -193,7 +224,7 @@ def _audit_control(
     )
 
 
-@router.get("/my-facts", response_model=MemoryInspectorResponse)
+@router.get("/my-facts", response_model=PersonalFactsResponse)
 async def get_my_personal_facts(
     request: Request,
     limit: int = 50,
@@ -215,10 +246,15 @@ async def get_my_personal_facts(
         user_id=user_id,
         limit=bounded_limit,
     )
-    snapshot["feature_flags"] = {}
-    snapshot["metrics"] = {}
-    snapshot["correlation_id"] = correlation_id
-    return MemoryInspectorResponse(**snapshot)
+    return PersonalFactsResponse(
+        correlation_id=correlation_id,
+        status=str(snapshot.get("status") or "ok"),
+        tenant_id=tenant_id,
+        user_id=user_id,
+        limit=bounded_limit,
+        recent_profile_facts=list(snapshot.get("recent_profile_facts") or []),
+        open_contradictions=list(snapshot.get("open_contradictions") or []),
+    )
 
 
 @router.get("/inspector", response_model=MemoryInspectorResponse)
@@ -230,6 +266,7 @@ async def inspect_memory(
 ):
     correlation_id = get_correlation_id(request)
     await _authorize(request, "admin:read")
+    tenant_id = await _resolve_admin_tenant_scope(request, tenant_id)
     flags = _feature_flags()
     if not flags.is_enabled("memory_inspector_enabled", tenant_id, user_id):
         raise HTTPException(status_code=403, detail="Memory inspector is disabled")
@@ -265,6 +302,7 @@ async def list_consent_scopes(
 ):
     correlation_id = get_correlation_id(request)
     await _authorize(request, "admin:read")
+    tenant_id = await _resolve_admin_tenant_scope(request, tenant_id) or tenant_id
     if not _feature_flags().is_enabled(
         "memory_consent_controls_enabled", tenant_id, user_id
     ):
@@ -284,6 +322,7 @@ async def list_consent_scopes(
 async def update_consent_scope(request: Request, body: ConsentScopeRequest):
     correlation_id = get_correlation_id(request)
     await _authorize(request, "admin:write")
+    await _resolve_admin_tenant_scope(request, body.tenant_id)
     if not _feature_flags().is_enabled(
         "memory_consent_controls_enabled", body.tenant_id, body.user_id
     ):
@@ -307,6 +346,7 @@ async def update_consent_scope(request: Request, body: ConsentScopeRequest):
 async def list_retention_policies(request: Request, tenant_id: Optional[str] = None):
     correlation_id = get_correlation_id(request)
     await _authorize(request, "admin:read")
+    tenant_id = await _resolve_admin_tenant_scope(request, tenant_id)
     if not _feature_flags().is_enabled("memory_retention_controls_enabled", tenant_id):
         raise HTTPException(status_code=403, detail="Memory retention controls are disabled")
     result = await _memory_control().list_retention_policies(tenant_id=tenant_id)
@@ -321,6 +361,7 @@ async def list_retention_policies(request: Request, tenant_id: Optional[str] = N
 async def update_retention_policy(request: Request, body: RetentionPolicyRequest):
     correlation_id = get_correlation_id(request)
     await _authorize(request, "admin:write")
+    await _resolve_admin_tenant_scope(request, body.tenant_id)
     if not _feature_flags().is_enabled(
         "memory_retention_controls_enabled", body.tenant_id
     ):
@@ -346,6 +387,7 @@ async def get_shadow_mode(
 ):
     correlation_id = get_correlation_id(request)
     await _authorize(request, "admin:read")
+    tenant_id = await _resolve_admin_tenant_scope(request, tenant_id)
     effective = _feature_flags().is_enabled(
         "memory_shadow_mode_enabled", tenant_id, user_id
     )
@@ -363,6 +405,7 @@ async def get_shadow_mode(
 async def set_shadow_mode(request: Request, body: ShadowModeRequest):
     correlation_id = get_correlation_id(request)
     await _authorize(request, "admin:write")
+    await _resolve_admin_tenant_scope(request, body.tenant_id)
     flags = _feature_flags()
     if body.tenant_id:
         flags.set_tenant_override(
@@ -453,8 +496,9 @@ async def submit_profile_correction(request: Request, body: ProfileCorrectionReq
 async def export_promoted(request: Request, body: ExportPromotedRequest):
     correlation_id = get_correlation_id(request)
     await _authorize(request, "admin:read")
+    scoped_tenant = await _resolve_admin_tenant_scope(request, body.tenant_id)
     result = await _memory_control().export_promoted_artifacts(
-        tenant_id=body.tenant_id,
+        tenant_id=scoped_tenant,
         user_id=body.user_id,
         limit=body.limit,
     )

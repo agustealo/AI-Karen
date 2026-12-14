@@ -297,7 +297,7 @@ const extractProfileFacts = (response: unknown): Fact[] => {
       sourceType: cleanString(row.source_type) || 'chat',
       usage_count: 0,
       created_at: cleanString(row.created_at) || cleanString(row.valid_from),
-      last_used: cleanString(row.updated_at) || null,
+      last_used: null,
     });
   }
   return mapped;
@@ -488,20 +488,71 @@ export default function PersonalFactsSettings() {
       if (!tenantId || !userId) {
         throw new Error('Authenticated user and tenant session required.');
       }
-      await apiClient.post(PROFILE_CORRECTION_ENDPOINT, {
-        tenant_id: tenantId,
-        user_id: userId,
-        profile_area: (newCategory.trim() || DEFAULT_CATEGORY).toLowerCase(),
-        correction_text: text,
-        confidence: 1,
-      });
+      const correctionResponse = await apiClient.post<Record<string, unknown>>(
+        PROFILE_CORRECTION_ENDPOINT,
+        {
+          tenant_id: tenantId,
+          user_id: userId,
+          profile_area: (newCategory.trim() || DEFAULT_CATEGORY).toLowerCase(),
+          correction_text: text,
+          confidence: 1,
+        },
+      );
+      const topStatus = cleanString(correctionResponse?.status).toLowerCase();
+      const innerResult = isRecord(correctionResponse?.result)
+        ? correctionResponse.result
+        : {};
+      const innerStatus = cleanString(innerResult.status).toLowerCase();
+      const persistedCount = Number(innerResult.persisted ?? 0);
+      const extractedCount = Number(innerResult.extracted ?? 0);
+      const persistenceFailures = Number(innerResult.persistence_failures ?? 0);
+      const projectionFailures = Number(innerResult.projection_failures ?? 0);
+
+      if (topStatus === 'disabled' || innerStatus === 'skipped') {
+        toast({
+          title: 'Memory Unavailable',
+          description:
+            cleanString(innerResult.reason) ||
+            'Memory profile corrections are disabled.',
+          variant: 'destructive',
+        });
+        return;
+      }
+      if (
+        persistenceFailures > 0 ||
+        (Number.isFinite(persistedCount) &&
+          Number.isFinite(extractedCount) &&
+          persistedCount === 0 &&
+          extractedCount === 0 &&
+          topStatus !== 'ok')
+      ) {
+        toast({
+          title: 'No Fact Saved',
+          description:
+            cleanString(innerResult.reason) ||
+            'No eligible personal fact was persisted from that input.',
+          variant: 'destructive',
+        });
+        return;
+      }
+
       resetNewFactForm();
       setIsAddDialogOpen(false);
       await loadData();
 
+      if (projectionFailures > 0) {
+        toast({
+          title: 'Saved; Projection Incomplete',
+          description:
+            'Memory event recorded, but profile projection reported an incomplete update.',
+          variant: 'destructive',
+        });
+        return;
+      }
+
       toast({
-        title: 'Memory Updated',
-        description: 'Karen stored this fact in live long-term memory.',
+        title: 'Memory Saved',
+        description: 'Karen persisted this fact through governed memory formation.',
       });
     } catch (error) {
       toast({
@@ -538,29 +589,45 @@ export default function PersonalFactsSettings() {
 
       try {
         const suggestion = suggestions.find((item) => item.id === id);
+        if (status === 'dismissed') {
+          setSuggestions((current) => current.filter((item) => item.id !== id));
+          toast({
+            title: 'Hidden From Current View',
+            description:
+              'Hidden locally for this view only; durable conflict resolution is not yet applied.',
+          });
+          return;
+        }
         if (status === 'accepted' && suggestion) {
           const tenantId = cleanString(user?.tenant_id);
           const userId = cleanString(user?.user_id);
           if (!tenantId || !userId) {
             throw new Error('Authenticated user and tenant session required.');
           }
-          await apiClient.post(PROFILE_CORRECTION_ENDPOINT, {
-            tenant_id: tenantId,
-            user_id: userId,
-            profile_area: 'general',
-            correction_text: suggestion.text,
-            confidence: 1,
-          });
+          const resp = await apiClient.post<Record<string, unknown>>(
+            PROFILE_CORRECTION_ENDPOINT,
+            {
+              tenant_id: tenantId,
+              user_id: userId,
+              profile_area: 'general',
+              correction_text: suggestion.text,
+              confidence: 1,
+            },
+          );
+          const topStatus = cleanString(resp?.status).toLowerCase();
+          const inner = isRecord(resp?.result) ? resp.result : {};
+          if (topStatus === 'disabled' || cleanString(inner.status).toLowerCase() === 'skipped') {
+            throw new Error(
+              cleanString(inner.reason) || 'Memory profile corrections are disabled.',
+            );
+          }
         }
 
         await loadData();
 
         toast({
-          title: status === 'accepted' ? 'Fact Confirmed' : 'Suggestion Dismissed',
-          description:
-            status === 'accepted'
-              ? 'Correction was submitted through governed memory formation.'
-              : 'Dismissed from current view.',
+          title: 'Fact Confirmed',
+          description: 'Correction was submitted through governed memory formation.',
         });
       } catch (error) {
         toast({
@@ -591,7 +658,15 @@ export default function PersonalFactsSettings() {
       }));
 
       try {
-        await apiClient.delete(`${MEMORY_DELETE_ENDPOINT}/${encodeURIComponent(id)}`);
+        const deleteResponse = await apiClient.delete<Record<string, unknown>>(
+          `${MEMORY_DELETE_ENDPOINT}/${encodeURIComponent(id)}`,
+        );
+        if (isRecord(deleteResponse) && deleteResponse.success === false) {
+          throw new Error(
+            cleanString(deleteResponse.message) ||
+              'Backend did not confirm memory deletion.',
+          );
+        }
         await loadData();
         setFactPendingDeletion(null);
 

@@ -111,6 +111,18 @@ def test_my_facts_forces_authenticated_principal_scope_and_clamps_limit(monkeypa
     assert body["limit"] == 100
     assert body["recent_profile_facts"][0]["value"] == "Aria Vance"
     assert body["open_contradictions"][0]["attribute"] == "residence_location"
+    # Narrow consumer DTO must not leak inspector-only fields.
+    for admin_field in (
+        "recent_events",
+        "recent_assertions",
+        "recent_episodes",
+        "consent_scopes",
+        "retention_policies",
+        "projection_status",
+        "feature_flags",
+        "metrics",
+    ):
+        assert admin_field not in body
     assert fake_service.calls == [
         {"tenant_id": "tenant-a", "user_id": "user-a", "limit": 100}
     ]
@@ -144,5 +156,31 @@ def test_standard_user_role_has_owner_scoped_memory_permissions() -> None:
     assert rbac.has_permission(user_principal, Permission.MEMORY_WRITE) is True
     assert rbac.has_permission(readonly_principal, Permission.MEMORY_READ) is False
     assert rbac.has_permission(readonly_principal, Permission.MEMORY_WRITE) is False
+
+
+def test_tenant_local_admin_cannot_cross_tenant_or_inspect_globally(monkeypatch) -> None:
+    client, _ = _build_client(
+        monkeypatch,
+        scopes={"admin:read", "admin:write"},
+        principal={"tenant_id": "tenant-a", "user_id": "admin-a", "roles": ["admin"]},
+    )
+    assert client.get("/memory/control/inspector").status_code == 403
+    assert client.get("/memory/control/inspector", params={"tenant_id": "tenant-b"}).status_code == 403
+    assert client.get("/memory/control/consent", params={"tenant_id": "tenant-b"}).status_code == 403
+    assert (
+        client.post(
+            "/memory/control/shadow-mode",
+            json={"enabled": True, "tenant_id": None},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/memory/control/export/promoted",
+            json={"tenant_id": "tenant-b", "limit": 10},
+        ).status_code
+        == 403
+    )
+
 
 

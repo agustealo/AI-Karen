@@ -130,4 +130,58 @@ describe('PersonalFactsSettings canonical vertical slice', () => {
       expect(mocks.delete).toHaveBeenCalledWith('/api/memory/memory/fact-name-1');
     });
   });
+
+  it('does not claim memory saved when correction endpoint returns disabled', async () => {
+    mocks.post.mockResolvedValueOnce({
+      status: 'disabled',
+      result: { status: 'skipped', reason: 'Memory profile corrections are disabled' },
+    });
+
+    render(<PersonalFactsSettings />);
+    await screen.findByText(/Aria Vance/);
+
+    fireEvent.click(screen.getByRole('button', { name: /Add Memory/i }));
+    const addInput = (await screen.findByPlaceholderText(
+      /Primary executive directive/i,
+    )) as HTMLTextAreaElement;
+    fireEvent.change(addInput, {
+      target: { value: 'My favorite color is teal' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /INITIALIZE SYNC/i }));
+
+    await waitFor(() => {
+      expect(mocks.toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: 'Memory Unavailable',
+          variant: 'destructive',
+        }),
+      );
+    });
+    expect(screen.getByRole('button', { name: /INITIALIZE SYNC/i })).toBeTruthy();
+  });
+
+  it('does not claim deletion succeeded when backend returns success: false', async () => {
+    mocks.delete.mockResolvedValueOnce({
+      success: false,
+      message: 'Vault deletion refused',
+    });
+
+    render(<PersonalFactsSettings />);
+    await screen.findByText(/Aria Vance/);
+
+    const actionBtn = screen.getByRole('button', { name: 'Open fact actions' });
+    fireEvent.pointerDown(actionBtn, { button: 0, ctrlKey: false });
+    fireEvent.click(actionBtn);
+    fireEvent.click(await screen.findByText(/Purge Memory/i));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm deletion' }));
+
+    await waitFor(() => {
+      expect(mocks.toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: 'Delete Failed',
+          variant: 'destructive',
+        }),
+      );
+    });
+  });
 });
