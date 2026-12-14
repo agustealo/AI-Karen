@@ -160,3 +160,78 @@ def test_bound_enablement_preserves_unbound_host_endpoint_behavior(provider_mana
         provider_manager.set_chat_controls("ollama", provider_enabled=enabled)
         assert get_bound_provider_enablement("ollama") is enabled
         assert get_bound_provider_enablement("ollama-local") is enabled
+
+
+def test_registry_projects_current_ollama_eligibility_and_retires_observed_health_identity(
+    provider_manager, tmp_path, monkeypatch,
+):
+    from ai_karen_engine.core.model_runtime.provider_registry_service import (
+        ProviderCapability, ProviderRegistryService,
+    )
+
+    provider_manager.set_chat_controls("ollama", provider_enabled=True)
+    registry = ProviderRegistryService()
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None and endpoint.enabled
+    token = registry.capture_endpoint_registration(endpoint)
+    assert token is not None
+
+    def assert_disabled():
+        projected = registry.get_provider_endpoint("ollama-local")
+        assert projected is not None and not projected.enabled
+        assert endpoint.enabled
+        assert registry.capture_endpoint_registration(endpoint) is None
+        for name in ("ollama", "ollama-local", "ollama_local"):
+            status = registry.get_provider_status(name)
+            assert status is not None and not status.is_available
+        assert not next(item for item in registry.list_provider_endpoints()
+                        if item.provider_id == "ollama-local").enabled
+        for healthy_only in (True, False):
+            assert "ollama-local" not in {
+                item.provider_id for item in registry.resolve_capable_targets(
+                    {"chat_completion"}, healthy_only=healthy_only,
+                )
+            }
+            fallback = registry.select_best_target(
+                {"chat_completion"}, preferred_target_id="ollama-local",
+                healthy_only=healthy_only,
+            )
+            assert fallback is None or fallback.provider_id != "ollama-local"
+        for name in ("ollama", "ollama-local", "ollama_local"):
+            assert registry.select_provider_with_fallback(
+                preferred_provider=name, capability=ProviderCapability.TEXT_GENERATION,
+            ) not in {"ollama", "ollama-local", "ollama_local"}
+        assert "ollama-local" not in registry.get_available_providers(
+            capability=ProviderCapability.TEXT_GENERATION,
+        )
+
+    provider_manager.set_chat_controls("ollama", provider_enabled=False)
+    assert_disabled()
+    restarted = provider_config.LLMProviderConfigManager(config_dir=tmp_path)
+    monkeypatch.setattr(provider_config, "_provider_config_manager", restarted)
+    assert_disabled()
+    restarted.set_chat_controls("ollama", provider_enabled=True)
+    restored = registry.get_provider_endpoint("ollama-local")
+    assert restored is not None and restored.enabled
+    assert registry.get_provider_status("ollama-local").is_available
+    assert "ollama-local" in {item.provider_id for item in registry.resolve_capable_targets(
+        {"chat_completion"}, healthy_only=False,
+    )}
+    current = registry.capture_endpoint_registration(restored)
+    assert current is not None and current is not token
+
+
+def test_registry_bound_config_lookup_failure_is_not_eligible(provider_manager, monkeypatch):
+    from ai_karen_engine.config import provider_execution_resolver
+    from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
+
+    registry = ProviderRegistryService()
+
+    def failed(_provider):
+        raise RuntimeError("private configuration failure")
+
+    monkeypatch.setattr(provider_execution_resolver, "get_bound_provider_enablement", failed)
+    endpoint = registry.get_provider_endpoint("ollama-local")
+    assert endpoint is not None and not endpoint.enabled
+    assert registry.capture_endpoint_registration(endpoint) is None
+    assert not registry.get_provider_status("ollama-local").is_available
