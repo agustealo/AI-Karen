@@ -120,9 +120,13 @@ def test_schema_lineage_tracks_nested_request_response_and_unreferenced_componen
     wrapper = create_model("Envelope", item=(item, ...))
     app = FastAPI()
 
-    @app.post("/exchange", response_model=wrapper)
-    async def exchange(payload: wrapper):
+    async def exchange(payload):
         return payload
+
+    # The fixture model is local; postponed annotations would resolve it
+    # outside its scope during FastAPI/Pydantic schema generation.
+    exchange.__annotations__["payload"] = wrapper
+    app.add_api_route("/exchange", exchange, methods=["POST"], response_model=wrapper)
 
     spec = app.openapi()
     spec["components"]["schemas"]["Unused"] = {"type": "string"}
