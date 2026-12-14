@@ -309,3 +309,68 @@ async def test_explicit_development_single_tenant_exception(monkeypatch, environ
     monkeypatch.setattr(tm_mod, "count_active_tenants", single)
     tenant_id = str(uuid.uuid4())
     assert await require_shared_provider_mutation({"roles": ["admin"], "tenant_id": tenant_id}) == tenant_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", [None, ({},)])
+async def test_tenant_settings_read_distinguishes_missing_from_active_empty(monkeypatch, row):
+    from contextlib import asynccontextmanager
+    from ai_karen_engine.persistence.postgres import transactions
+
+    tenant_id = uuid.uuid4()
+
+    async def execute(statement, params):
+        assert "is_active = true" in str(statement)
+        assert params == {"tenant_id": tenant_id}
+        return SimpleNamespace(first=lambda: row)
+
+    @asynccontextmanager
+    async def transaction_scope(*, tenant_id):
+        assert tenant_id == str(expected_tenant_id)
+        yield SimpleNamespace(execute=execute)
+
+    expected_tenant_id = tenant_id
+    monkeypatch.setattr(transactions, "async_transaction_scope", transaction_scope)
+    if row is None:
+        with pytest.raises(tm_mod.ActiveTenantNotFound):
+            await tm_mod.load_tenant_workspace_model_settings(tenant_id)
+    else:
+        assert await tm_mod.load_tenant_workspace_model_settings(tenant_id) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,expected", [(tm_mod.ActiveTenantNotFound, 404), (RuntimeError, 503)])
+async def test_missing_or_unavailable_tenant_blocks_settings_read_and_shared_write(
+    monkeypatch, failure, expected,
+):
+    monkeypatch.setattr(AuthConfig, "_environment", "production")
+    actor = {"roles": ["super_admin"], "tenant_id": str(uuid.uuid4())}
+
+    async def reject(tenant_id):
+        assert tenant_id == actor["tenant_id"]
+        raise failure("private fixture details")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Missing or unavailable tenant reached shared persistence or projection")
+
+    monkeypatch.setattr(tm_mod, "load_tenant_workspace_model_settings", reject)
+    monkeypatch.setattr(tm_mod, "save_tenant_workspace_model_settings", forbidden)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", forbidden)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
+    monkeypatch.setattr(settings_routes, "get_secret_manager", forbidden)
+    monkeypatch.setattr(settings_routes, "build_model_settings_payload", forbidden)
+
+    with pytest.raises(HTTPException) as read:
+        await settings_routes.get_model_settings(current_user=actor)
+    assert read.value.status_code == expected
+    assert "private fixture details" not in read.value.detail
+
+    with pytest.raises(HTTPException) as write:
+        await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(
+                provider="ollama", model="example:latest", base_url="http://ollama:11434",
+            ),
+            current_user=actor,
+        )
+    assert write.value.status_code == expected
+    assert "private fixture details" not in write.value.detail

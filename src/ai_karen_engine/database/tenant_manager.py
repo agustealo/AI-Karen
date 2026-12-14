@@ -444,6 +444,10 @@ class TenantManager:
             }
 
 
+class ActiveTenantNotFound(LookupError):
+    """The requested tenant has no active durable row."""
+
+
 WORKSPACE_MODEL_SETTINGS_KEY = "workspace_model_settings"
 _ALLOWED_WORKSPACE_MODEL_SCALARS = frozenset(
     {"provider", "model", "last_selected_model", "chat_response_mode"}
@@ -538,7 +542,7 @@ async def load_tenant_workspace_model_settings(
             )
         ).first()
     if row is None:
-        return {}
+        raise ActiveTenantNotFound("Active tenant not found")
     return _extract_workspace_model_settings(row[0])
 
 
@@ -569,7 +573,7 @@ async def save_tenant_workspace_model_settings(
             )
         ).first()
         if row is None:
-            raise LookupError("Active tenant not found")
+            raise ActiveTenantNotFound("Active tenant not found")
 
         current_settings = copy.deepcopy(row[0]) if isinstance(row[0], dict) else {}
         ws = _extract_workspace_model_settings(current_settings)

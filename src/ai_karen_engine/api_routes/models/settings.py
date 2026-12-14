@@ -822,10 +822,18 @@ async def delete_consumer_model_key(
 
 
 async def _load_tenant_model_settings(tenant_id: str) -> Dict[str, Any]:
-    from ai_karen_engine.database.tenant_manager import load_tenant_workspace_model_settings
+    from ai_karen_engine.database.tenant_manager import (
+        ActiveTenantNotFound,
+        load_tenant_workspace_model_settings,
+    )
 
     try:
         return await load_tenant_workspace_model_settings(tenant_id)
+    except ActiveTenantNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active tenant not found",
+        ) from None
     except Exception:
         logger.warning(
             "tenant_workspace_model_settings_read_failed",
@@ -888,6 +896,9 @@ async def update_model_settings(
     # of whether the authenticated principal carries a tenant UUID.
     if mutates_global_infra:
         await _require_shared_provider_mutation(current_user)
+        # Verify the authenticated tenant actually exists before touching any
+        # shared provider, credential or deployment settings owner.
+        await _load_tenant_model_settings(tenant_id)
 
     settings = get_settings_manager()
     provider_manager = get_provider_config_manager()
