@@ -1771,7 +1771,14 @@ def _match_ollama_runtime_option(base_url: Optional[str], options: List[RuntimeO
     try:
         target = _discovery_url_key(base_url, ollama=True)
         matches = [option for option in options if _discovery_url_key(option.base_url, ollama=True) == target]
-        return matches[0] if len(matches) == 1 else None
+        if not matches:
+            return None
+        # Equivalent labels are observations of the same destination, not
+        # distinct installations. Never promote conflicting observations.
+        if any(option.available != matches[0].available for option in matches):
+            return None
+        # Prefer the container label when both aliases describe it.
+        return next((option for option in matches if option.source == OLLAMA_CONTAINER_RUNTIME), matches[0])
     except (HTTPException, ValueError):
         return None
 

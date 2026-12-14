@@ -676,7 +676,7 @@ async def test_admin_hidden_model_is_excluded_without_disabling_other_live_model
     assert catalog.default_model == "qwen2.5:7b"
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["normal", "saved_mismatch", "registration_aba", "wire_changed", "provider_changed", "provider_disabled", "provider_removed"])
+@pytest.mark.parametrize("scenario", ["normal", "saved_mismatch", "registration_aba", "wire_changed", "provider_changed", "provider_disabled", "provider_removed", "equivalent_labels", "conflicting_labels"])
 async def test_selected_ollama_native_probe_is_recorded_before_chat_availability(
     monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
@@ -762,7 +762,7 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
             registry.register_provider_endpoint(endpoint)
         if scenario == "wire_changed":
             monkeypatch.setenv("OLLAMA_BASE_URL", "http://other.local:11434/v1")
-        return [
+        options = [
             model_settings.RuntimeOptionPayload(
                 source="host",
                 label="Host",
@@ -772,6 +772,14 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
                 message="Observed",
             )
         ]
+        if scenario in {"equivalent_labels", "conflicting_labels"}:
+            options.append(model_settings.RuntimeOptionPayload(
+                source="container", label="Container",
+                available=probe_available if scenario == "equivalent_labels" else not probe_available,
+                base_url="http://host.docker.internal:11434",
+                status="Observed", message="Same normalized destination",
+            ))
+        return options
 
     monkeypatch.setattr(model_settings, "_get_ollama_runtime_options", runtime_options)
     assert monitor.get_provider_health("ollama").health_status == HealthStatus.UNKNOWN
@@ -780,7 +788,7 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
         current_user={"roles": ["user"], "tenant_id": TEST_TENANT_ID}
     )
     item = next(provider for provider in catalog.providers if provider.id == "ollama")
-    if scenario != "normal":
+    if scenario not in {"normal", "equivalent_labels"}:
         if scenario in {"saved_mismatch", "provider_changed", "provider_disabled", "provider_removed"}:
             # The shared inventory owner now rejects stale admission as well.
             assert item.health.status == "degraded"

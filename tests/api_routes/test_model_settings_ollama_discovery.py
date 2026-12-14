@@ -2031,3 +2031,31 @@ async def test_ollama_inventory_rejects_inflight_provider_change(monkeypatch, ch
         await settings_routes.get_provider_models("ollama", current_user={"roles": ["admin"]})
     assert denied.value.status_code == 409
 
+
+
+@pytest.mark.parametrize("host_available,container_available,expected", [
+    (True, True, "container"),
+    (False, False, "container"),
+    (True, False, None),
+    (False, True, None),
+])
+def test_equivalent_runtime_labels_preserve_consistent_endpoint_health(
+    host_available, container_available, expected,
+):
+    options = [
+        settings_routes.RuntimeOptionPayload(
+            source=source, label=source, available=available, base_url=url,
+            status="Online" if available else "Offline", message="Observed",
+        )
+        for source, available, url in (
+            ("host", host_available, "http://ollama:11434/v1"),
+            ("container", container_available, "http://ollama:11434"),
+        )
+    ]
+    for ordered in (options, list(reversed(options))):
+        matched = settings_routes._match_ollama_runtime_option("http://ollama:11434/api", ordered)
+        if expected is None:
+            assert matched is None
+        else:
+            assert matched.source == expected
+            assert matched.available is container_available

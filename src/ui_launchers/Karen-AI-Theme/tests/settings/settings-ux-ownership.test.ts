@@ -26,7 +26,23 @@ describe('settings UX ownership contract', () => {
     expect(models).toContain('role="alert"');
     expect(models).toContain('Retry loading settings');
     expect(models).toContain('onClick={() => void loadSettings()}');
-    expect(models).toContain('Your saved provider and model selection have not been changed');
+    expect(models).toContain('The current saved provider and model selection could not be confirmed');
+  });
+
+  it('refreshes authoritative settings after each unconfirmed mutation', () => {
+    for (const [start, end] of [
+      ['const handleSave =', 'const handleClearApiKey ='],
+      ['const handleClearApiKey =', 'const handleAdminChatAccessChange ='],
+      ['const handleAdminChatAccessChange =', 'const handleCreateCustomProvider ='],
+      ['const handleCreateCustomProvider =', 'if (isLoading) {'],
+    ]) {
+      const handler = models.split(start)[1]?.split(end)[0] || '';
+      expect(handler.split('catch (error) {')[1]).toContain('await loadSettings();');
+    }
+    const clear = models.split('const handleClearApiKey =')[1]?.split('const handleAdminChatAccessChange =')[0] || '';
+    expect(clear).not.toContain('runtime_source:');
+    expect(models).not.toContain("runtime_source === 'container' ? 'container' : 'host'");
+    expect(models).toContain("setRuntimeSource(usesRuntimeOptions ? selectedSource : '');");
   });
 
   it('cannot claim a stored key or a legacy validation response is verified', () => {
