@@ -70,7 +70,13 @@ def ollama_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
             capabilities=[],
         )],
     )
-    manager = SimpleNamespace(get_provider=lambda name: provider if name == "ollama" else None)
+    def update_provider(name, updates):
+        assert name == "ollama"
+        for key, value in updates.items():
+            setattr(provider, key, value)
+        return provider
+
+    manager = SimpleNamespace(get_provider=lambda name: provider if name == "ollama" else None, update_provider=update_provider)
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
     monkeypatch.setattr(settings_routes, "_get_provider_override", lambda name: {})
     async def runtime_options():
@@ -159,8 +165,7 @@ async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
     stored: dict[str, object] = {}
     saved: list[bool] = []
     settings = SimpleNamespace(
-        set_setting=lambda key, value, save=False: stored.__setitem__(key, value),
-        _save_settings=lambda: saved.append(True),
+        apply_settings=lambda updates: (stored.update(updates), saved.append(True), True)[-1],
     )
     monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: settings)
     monkeypatch.setattr(
@@ -223,17 +228,14 @@ async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch, a
     monkeypatch.setattr(
         settings_routes, "get_settings_manager",
         lambda: SimpleNamespace(
-            set_setting=lambda key, value, save=False: stored.__setitem__(key, value),
-            _save_settings=lambda: saves.append(dict(stored)),
+            apply_settings=lambda updates: (stored.update(updates), saves.append(dict(stored)), True)[-1],
         ),
     )
     monkeypatch.setattr(
         settings_routes, "get_provider_config_manager",
         lambda: SimpleNamespace(
             get_provider=lambda name: provider if name == "ollama" else None,
-            update_provider=lambda name, fields: updates.append(
-                (name, fields["endpoint"].base_url)
-            ),
+            update_provider=lambda name, fields: (updates.append((name, fields["endpoint"].base_url)), setattr(provider, "endpoint", fields["endpoint"]), provider)[-1],
         ),
     )
 
@@ -265,7 +267,8 @@ async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch, a
         )
         assert result["model_providers.ollama.runtime_source"] == source
         assert result["model_providers.ollama.base_url"] == url
-        assert endpoint.base_url == url
+        assert provider.endpoint.base_url == url
+        assert endpoint.base_url == host
         assert result["provider"] == "ollama"
         assert result["model"] == "qwen2.5:7b"
         assert saves[-1] == result
@@ -1651,8 +1654,7 @@ async def test_custom_registration_preserves_workspace_and_global_defaults(
     )
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
     monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
-        set_setting=lambda name, value, **kwargs: writes.append((name, value)),
-        _save_settings=lambda: None,
+        apply_settings=lambda updates: (writes.extend(updates.items()), True)[-1],
     ))
     from ai_karen_engine.integrations import llm_registry
     monkeypatch.setattr(llm_registry, "get_registry", lambda: SimpleNamespace(
@@ -1818,3 +1820,57 @@ async def test_compatibility_provider_switches_share_persistent_owner(tmp_path, 
     assert manager.get_provider("zai").enabled is False
     assert LLMProviderConfigManager(config_dir=tmp_path).get_provider("zai").enabled is False
     assert len(audit) == len(invalidated) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["provider", "companion", "tenant"])
+async def test_mixed_settings_reports_failed_boundary_without_shared_staging(
+    monkeypatch, authorized_infrastructure_actor, tenant_model_settings_store, boundary,
+):
+    from ai_karen_engine.database import tenant_manager
+    endpoint = SimpleNamespace(base_url="http://host.docker.internal:11434")
+    provider = SimpleNamespace(endpoint=endpoint, authentication=None)
+    committed = []
+
+    def update(name, fields):
+        assert endpoint.base_url == "http://host.docker.internal:11434"
+        if boundary == "provider":
+            raise OSError("private provider failure")
+        provider.endpoint = fields["endpoint"]
+        committed.append("provider")
+        return provider
+
+    def apply(updates):
+        assert all(key.startswith("model_providers.ollama.") for key in updates)
+        if boundary == "companion":
+            return False
+        committed.append("companion")
+        return True
+
+    async def save(tenant_id, updates):
+        assert tenant_id == TEST_TENANT_ID
+        assert committed == ["provider", "companion"]
+        raise RuntimeError("private database failure")
+
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: provider, update_provider=update,
+    ))
+    monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
+        apply_settings=apply,
+        set_setting=lambda *args, **kwargs: pytest.fail("Shared staging is prohibited"),
+    ))
+    monkeypatch.setattr(settings_routes, "get_registry", lambda: SimpleNamespace(invalidate_provider_cache=lambda name: None))
+    monkeypatch.setattr(tenant_manager, "save_tenant_workspace_model_settings", save)
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(
+                provider="ollama", model="new-model", base_url="http://ollama:11434",
+            ), current_user=authorized_infrastructure_actor,
+        )
+    assert denied.value.status_code == 503
+    assert "private" not in denied.value.detail
+    assert tenant_model_settings_store == {}
+    assert committed == {"provider": [], "companion": ["provider"], "tenant": ["provider", "companion"]}[boundary]
+    assert endpoint.base_url == "http://host.docker.internal:11434"
+    if boundary != "provider":
+        assert "already be committed" in denied.value.detail

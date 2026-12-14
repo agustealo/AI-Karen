@@ -374,3 +374,23 @@ async def test_missing_or_unavailable_tenant_blocks_settings_read_and_shared_wri
         )
     assert write.value.status_code == expected
     assert "private fixture details" not in write.value.detail
+
+
+def test_isolated_runtime_settings_commit_preserves_template_and_rejects_failed_write(tmp_path, monkeypatch):
+    template = tmp_path / "tracked.json"
+    template.write_text('{"model":"old","flags":{"existing":true}}', encoding="utf-8")
+    runtime = tmp_path / "runtime" / "settings.json"
+    monkeypatch.setattr(sm_mod, "_DEFAULT_REPO_SETTINGS_PATH", template)
+    monkeypatch.setenv("KAREN_RUNTIME_SETTINGS_PATH", str(runtime))
+    manager = SettingsManager()
+    assert manager.apply_settings({"flags.new": True})
+    committed = runtime.read_bytes()
+
+    def fail(*args):
+        raise OSError("fixture failure")
+
+    monkeypatch.setattr(sm_mod.os, "replace", fail)
+    assert not manager.apply_settings({"model":"rejected"})
+    assert manager.get_setting("model") == "old"
+    assert runtime.read_bytes() == committed
+    assert json.loads(template.read_text()) == {"model":"old","flags":{"existing":True}}

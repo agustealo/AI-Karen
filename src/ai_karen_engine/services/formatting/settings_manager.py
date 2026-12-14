@@ -6,6 +6,7 @@ copilot configuration, and validation of cloud feature requirements.
 """
 
 import copy
+from copy import deepcopy
 import json
 import logging
 import os
@@ -47,6 +48,7 @@ class SettingsManager:
             self.settings_path = Path(runtime_path) if runtime_path else _DEFAULT_REPO_SETTINGS_PATH
         self.secret_manager = get_secret_manager()
         self.settings: Dict[str, Any] = {}
+        self._committed_settings: Dict[str, Any] = {}
         self._load_settings()
 
     def _load_settings(self) -> None:
@@ -57,49 +59,90 @@ class SettingsManager:
                     with open(self.settings_path, 'r', encoding='utf-8') as f:
                         self.settings = json.load(f)
                     self._normalize_settings()
+                    self._committed_settings = deepcopy(self.settings)
                     logger.info(f"Loaded settings from {self.settings_path}")
                 elif self.settings_path != self._template_path and self._template_path.exists():
                     with open(self._template_path, 'r', encoding='utf-8') as f:
                         self.settings = json.load(f)
                     self._normalize_settings()
+                    self._committed_settings = deepcopy(self.settings)
                     self._save_settings()
                     logger.info(f"Seeded runtime settings at {self.settings_path} from {self._template_path}")
                 else:
                     logger.warning(f"Settings file not found: {self.settings_path}")
                     self.settings = self._get_default_settings()
+                    self._committed_settings = deepcopy(self.settings)
                     self._save_settings()
             except Exception as e:
                 logger.error(f"Failed to load settings: {e}")
                 self.settings = self._get_default_settings()
+                self._committed_settings = deepcopy(self.settings)
 
-    def _save_settings(self) -> None:
-        """Atomically save settings to JSON file."""
+    def _persist_candidate(self, candidate: Dict[str, Any]) -> bool:
+        """Persist an isolated candidate before publishing it; caller holds lock."""
+        temporary_path = None
+        try:
+            candidate.pop("api_key", None)
+            published = deepcopy(candidate)
+            self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.settings_path.parent,
+                prefix=f".{self.settings_path.name}.", suffix=".tmp", delete=False,
+            ) as handle:
+                temporary_path = Path(handle.name)
+                json.dump(candidate, handle, indent=2, allow_nan=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, self.settings_path)
+            self._committed_settings = candidate
+            self.settings = published
+            return True
+        except Exception:
+            logger.exception("Failed to save settings")
+            return False
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Failed to remove settings temporary file")
+
+    def _save_settings(self) -> bool:
+        """Compatibility save for legacy staging callers."""
         with self._lock:
-            tmp_path: Optional[Path] = None
+            if self._persist_candidate(deepcopy(self.settings)):
+                return True
+            self.settings = deepcopy(self._committed_settings)
+            return False
+
+    @staticmethod
+    def _set_value(target: Dict[str, Any], key: str, value: Any) -> None:
+        keys = key.split(".")
+        current = target
+        for part in keys[:-1]:
+            if part not in current:
+                current[part] = {}
+            if not isinstance(current[part], dict):
+                raise ValueError("Settings path is not a mapping")
+            current = current[part]
+        current[keys[-1]] = deepcopy(value)
+
+    def apply_settings(self, updates: Dict[str, Any]) -> bool:
+        """Commit request-local updates without publishing staged values."""
+        with self._lock:
+            # Never adopt or silently discard another legacy caller's staged data.
+            if self.settings != self._committed_settings:
+                logger.warning("Settings mutation blocked by outstanding legacy staging")
+                return False
             try:
-                self._normalize_settings()
-                self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp_name = tempfile.mkstemp(
-                    prefix=f".{self.settings_path.name}.",
-                    suffix=".tmp",
-                    dir=str(self.settings_path.parent),
-                )
-                tmp_path = Path(tmp_name)
-                with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                    json.dump(self.settings, f, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, self.settings_path)
-                tmp_path = None
-                logger.info(f"Settings saved to {self.settings_path}")
-            except Exception as e:
-                if tmp_path is not None:
-                    try:
-                        tmp_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                logger.error(f"Failed to save settings: {e}")
-    
+                candidate = deepcopy(self._committed_settings)
+                for key, value in updates.items():
+                    self._set_value(candidate, key, value)
+            except Exception:
+                logger.exception("Invalid settings mutation")
+                return False
+            return self._persist_candidate(candidate)
+
     def _get_default_settings(self) -> Dict[str, Any]:
         """Get default settings configuration."""
         return {
@@ -145,21 +188,17 @@ class SettingsManager:
     def set_setting(self, key: str, value: Any, save: bool = True) -> None:
         """
         Set a setting value using dot notation.
+        
+        Args:
+            key: Setting key (supports dot notation)
+            value: Value to set
+            save: Whether to save settings to file immediately
         """
         with self._lock:
-            keys = key.split('.')
-            current = self.settings
-
-            for k in keys[:-1]:
-                if k not in current or not isinstance(current[k], dict):
-                    current[k] = {}
-                current = current[k]
-
-            current[keys[-1]] = value
-
+            self._set_value(self.settings, key, value)
             if save:
                 self._save_settings()
-    
+
     def get_feature_flag(self, flag_name: str) -> bool:
         """
         Get feature flag value.
@@ -366,10 +405,11 @@ class SettingsManager:
         Returns:
             Dictionary with exportable settings
         """
-        export_data = {
-            "settings": self.settings.copy(),
-            "exported_at": datetime.utcnow().isoformat()
-        }
+        with self._lock:
+            export_data = {
+                "settings": deepcopy(self.settings),
+                "exported_at": datetime.utcnow().isoformat()
+            }
         
         if include_secrets:
             export_data["secrets"] = list(self.secret_manager.list_secrets().keys())
@@ -387,22 +427,20 @@ class SettingsManager:
         Returns:
             True if successful, False otherwise
         """
-        try:
-            if merge:
-                # Merge with existing settings
-                self._deep_merge(self.settings, settings_data.get("settings", {}))
-            else:
-                # Replace settings
-                self.settings = settings_data.get("settings", {})
-            
-            self._save_settings()
-            logger.info("Settings imported successfully")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Failed to import settings: {e}")
-            return False
-    
+        with self._lock:
+            if self.settings != self._committed_settings:
+                return False
+            try:
+                incoming = deepcopy(settings_data.get("settings", {}))
+                if not isinstance(incoming, dict):
+                    return False
+                candidate = deepcopy(self._committed_settings) if merge else {}
+                self._deep_merge(candidate, incoming)
+                return self._persist_candidate(candidate)
+            except Exception:
+                logger.exception("Failed to import settings")
+                return False
+
     def _deep_merge(self, target: Dict[str, Any], source: Dict[str, Any]) -> None:
         """Deep merge source dictionary into target dictionary."""
         for key, value in source.items():

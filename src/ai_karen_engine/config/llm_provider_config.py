@@ -489,11 +489,9 @@ class LLMProviderConfigManager:
             # Apply environment variable overrides
             self._apply_env_overrides(config)
 
-            # Store configuration
-            self._providers[config.name] = config
-
-            # Save to disk
+            # Publish only after successful persistence.
             self._save_provider_config(config)
+            self._providers[config.name] = config
 
             # Notify listeners
             self._notify_change_listeners(config.name, config)
@@ -506,7 +504,7 @@ class LLMProviderConfigManager:
             if name not in self._providers:
                 raise ValueError(f"Provider {name} not found")
 
-            config = self._providers[name]
+            config = deepcopy(self._providers[name])
 
             # Re-apply environment variable overrides first to ensure we have a baseline
             self._apply_env_overrides(config)
@@ -521,8 +519,9 @@ class LLMProviderConfigManager:
             # Re-validate configuration
             self._validate_provider_config(config)
 
-            # Save to disk
+            # Publish only after successful persistence.
             self._save_provider_config(config)
+            self._providers[name] = config
 
             # Notify listeners
             self._notify_change_listeners(name, config)
@@ -1121,12 +1120,13 @@ class LLMProviderConfigManager:
         """Save all provider configurations to disk"""
         saved_count = 0
 
-        for config in self._providers.values():
-            try:
-                self._save_provider_config(config)
-                saved_count += 1
-            except Exception as e:
-                logger.error(f"Failed to save config for {config.name}: {e}")
+        with self._config_lock:
+            for config in self._providers.values():
+                try:
+                    self._save_provider_config(config)
+                    saved_count += 1
+                except Exception as e:
+                    logger.error(f"Failed to save config for {config.name}: {e}")
 
         logger.info(f"Saved {saved_count} provider configurations")
         return saved_count

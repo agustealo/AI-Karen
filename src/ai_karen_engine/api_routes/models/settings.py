@@ -16,6 +16,7 @@ import logging
 import os
 import time
 from dataclasses import replace
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse, urlunparse
@@ -944,120 +945,84 @@ async def update_model_settings(
         tenant_updates["model"] = request.model
         tenant_updates["last_selected_model"] = request.model
 
-    if request.runtime_source is not None:
-        settings.set_setting("model_providers.ollama.runtime_source", request.runtime_source, save=False)
-
-    if effective_base_url is not None:
-        if request.provider:
-            provider_id = _normalize_provider_id(request.provider)
-            settings.set_setting(
-                f"model_providers.{provider_id}.base_url",
-                effective_base_url,
-                save=False,
-            )
-            # Also update the ProviderConfigManager for persistence across reloads
-            try:
-                provider_config = provider_manager.get_provider(provider_id)
-                if provider_config and provider_config.endpoint:
-                    # Update the dataclass field
-                    provider_config.endpoint.base_url = effective_base_url
-                    provider_manager.update_provider(provider_id, {"endpoint": provider_config.endpoint})
-            except Exception as e:
-                logger.warning(f"Failed to update provider config for {provider_id}: {e}")
-
-    if request.api_key is not None or request.clear_api_key:
+    # Shared configuration is committed only through its existing owners.
+    # Construct companion aliases locally; never expose staged values across
+    # the awaited PostgreSQL mutation below.
+    auth_changes = {
+        field: value for field, value in (
+            ("api_key_header", request.api_key_header),
+            ("api_key_prefix", request.api_key_prefix),
+            ("custom_headers", request.custom_headers),
+        ) if value is not None
+    }
+    companion_updates: Dict[str, Any] = {}
+    if mutates_global_infra:
         if not request.provider:
-            raise HTTPException(
-                status_code=400, detail="Provider ID is required when setting API key"
-            )
-
+            raise HTTPException(status_code=400, detail="Provider ID is required for connection settings")
         provider_id = _normalize_provider_id(request.provider)
-        secret_manager = get_secret_manager()
-        # Dynamically determine secret name if not in static mapping
-        secret_name = SECRET_NAMES.get(provider_id) or f"{provider_id.upper().replace('-', '_')}_API_KEY"
+        provider_config = provider_manager.get_provider(provider_id)
+        if provider_config is None:
+            raise HTTPException(status_code=404, detail="Unknown model provider")
+        provider_updates: Dict[str, Any] = {}
+        if effective_base_url is not None:
+            _discovery_url_key(effective_base_url, ollama=provider_id == "ollama")
+            if provider_config.endpoint is None:
+                raise HTTPException(status_code=422, detail="Provider has no configurable endpoint")
+            endpoint = deepcopy(provider_config.endpoint)
+            endpoint.base_url = effective_base_url
+            provider_updates["endpoint"] = endpoint
+            companion_updates[f"model_providers.{provider_id}.base_url"] = effective_base_url
+        if auth_changes:
+            if provider_config.authentication is None:
+                raise HTTPException(status_code=422, detail="Provider has no configurable authentication")
+            authentication = deepcopy(provider_config.authentication)
+            for field, value in auth_changes.items():
+                setattr(authentication, field, value)
+                companion_updates[f"model_providers.{provider_id}.{field}"] = value
+            provider_updates["authentication"] = authentication
+        if request.runtime_source is not None:
+            companion_updates["model_providers.ollama.runtime_source"] = request.runtime_source
 
-        if secret_name:
-            if request.clear_api_key:
-                persisted = secret_manager.delete_secret(secret_name)
-            else:
-                persisted = secret_manager.set_secret(
-                    secret_name, request.api_key, description=f"{provider_id} API key"
-                )
+        if provider_updates:
+            try:
+                provider_manager.update_provider(provider_id, provider_updates)
+            except ValueError:
+                raise HTTPException(status_code=422, detail="Invalid provider configuration") from None
+            except Exception:
+                logger.warning("provider_connection_persistence_unavailable")
+                raise HTTPException(status_code=503, detail="Provider connection persistence unavailable") from None
+            try:
+                get_registry().invalidate_provider_cache(provider_id)
+            except Exception:
+                logger.warning("provider_cache_invalidation_unavailable")
+
+        if request.api_key is not None or request.clear_api_key:
+            secret_name = SECRET_NAMES.get(provider_id) or f"{provider_id.upper().replace('-', '_')}_API_KEY"
+            try:
+                secret_manager = get_secret_manager()
+                if request.clear_api_key:
+                    persisted = secret_manager.delete_secret(secret_name)
+                else:
+                    persisted = secret_manager.set_secret(
+                        secret_name, request.api_key, description=f"{provider_id} API key"
+                    )
+            except Exception:
+                persisted = False
             if not persisted:
                 raise HTTPException(
-                    status_code=503, detail="Credential persistence unavailable"
+                    status_code=503,
+                    detail="Credential persistence unavailable. Provider changes may already be committed; refresh before retrying.",
                 )
-            
-            # CRITICAL: Invalidate the registry cache so the new key is picked up immediately
             try:
-                from ai_karen_engine.integrations.llm_registry import get_registry
                 get_registry().invalidate_provider_cache(provider_id)
-                logger.info(f"Invalidated provider cache for {provider_id} due to API key update")
-            except Exception as e:
-                logger.warning(f"Failed to invalidate provider cache for {provider_id}: {e}")
+            except Exception:
+                logger.warning("provider_cache_invalidation_unavailable")
 
-    if request.api_key_header is not None:
-        provider_id = _normalize_provider_id(request.provider)
-        settings.set_setting(
-            f"model_providers.{provider_id}.api_key_header",
-            request.api_key_header,
-            save=False,
-        )
-        # Persist to ProviderConfigManager
-        try:
-            provider_config = provider_manager.get_provider(provider_id)
-            if provider_config and provider_config.authentication:
-                provider_config.authentication.api_key_header = request.api_key_header
-                provider_manager.update_provider(provider_id, {"authentication": provider_config.authentication})
-        except: pass
-        
-        # Trigger cache invalidation for header changes too
-        try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
-            get_registry().invalidate_provider_cache(provider_id)
-        except: pass
-
-    if request.api_key_prefix is not None:
-        provider_id = _normalize_provider_id(request.provider)
-        settings.set_setting(
-            f"model_providers.{provider_id}.api_key_prefix",
-            request.api_key_prefix,
-            save=False,
-        )
-        # Persist to ProviderConfigManager
-        try:
-            provider_config = provider_manager.get_provider(provider_id)
-            if provider_config and provider_config.authentication:
-                provider_config.authentication.api_key_prefix = request.api_key_prefix
-                provider_manager.update_provider(provider_id, {"authentication": provider_config.authentication})
-        except: pass
-
-        # Trigger cache invalidation for prefix changes
-        try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
-            get_registry().invalidate_provider_cache(provider_id)
-        except: pass
-
-    if request.custom_headers is not None:
-        provider_id = _normalize_provider_id(request.provider)
-        settings.set_setting(
-            f"model_providers.{provider_id}.custom_headers",
-            request.custom_headers,
-            save=False,
-        )
-        # Persist to ProviderConfigManager
-        try:
-            provider_config = provider_manager.get_provider(provider_id)
-            if provider_config and provider_config.authentication:
-                provider_config.authentication.custom_headers = request.custom_headers
-                provider_manager.update_provider(provider_id, {"authentication": provider_config.authentication})
-        except: pass
-
-        # Trigger cache invalidation for custom header changes
-        try:
-            from ai_karen_engine.integrations.llm_registry import get_registry
-            get_registry().invalidate_provider_cache(provider_id)
-        except: pass
+        if companion_updates and not settings.apply_settings(companion_updates):
+            raise HTTPException(
+                status_code=503,
+                detail="Settings persistence unavailable. Provider changes may already be committed; refresh before retrying.",
+            )
 
     persisted_tenant_settings: Optional[Dict[str, Any]] = None
     if tenant_updates:
@@ -1084,11 +1049,9 @@ async def update_model_settings(
             )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Tenant model settings persistence unavailable",
+                detail=("Tenant model settings persistence unavailable. Shared provider changes may already be committed; refresh before retrying."
+                        if mutates_global_infra else "Tenant model settings persistence unavailable"),
             ) from None
-
-    if mutates_global_infra:
-        settings._save_settings()
 
     # Final global invalidation to be sure
     if request.provider:
@@ -1964,12 +1927,11 @@ async def add_custom_openai_provider(
         get_registry().invalidate_provider_cache(normalized_name)
     except: pass
 
-    settings.set_setting(f"model_providers.{provider.name}.base_url", base_url, save=False)
-    # Save auth metadata to general settings as well for UI display consistency
-    settings.set_setting(f"model_providers.{provider.name}.api_key_header", provider.authentication.api_key_header, save=False)
-    settings.set_setting(f"model_providers.{provider.name}.api_key_prefix", provider.authentication.api_key_prefix, save=False)
-    
-    settings._save_settings()
+    companion_persisted = settings.apply_settings({
+        f"model_providers.{provider.name}.base_url": base_url,
+        f"model_providers.{provider.name}.api_key_header": provider.authentication.api_key_header,
+        f"model_providers.{provider.name}.api_key_prefix": provider.authentication.api_key_prefix,
+    })
 
     AdminProviderService()._audit_mutation(
         action="register_custom_provider",
@@ -1977,6 +1939,8 @@ async def add_custom_openai_provider(
         operator_id=(current_user.get("user_id") if isinstance(current_user, dict)
                      else getattr(current_user, "user_id", None)),
     )
+    if not companion_persisted:
+        raise HTTPException(status_code=503, detail="Provider registered; settings persistence unavailable. Refresh before retrying.")
     return await _build_payload_for_tenant(tenant_settings)
 
 
