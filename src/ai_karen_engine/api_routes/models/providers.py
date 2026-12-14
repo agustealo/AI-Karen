@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 from ai_karen_engine.auth.rbac_middleware import (
     Permission, require_permission, require_shared_provider_mutation,
 )
+from ai_karen_engine.services.admin.admin_provider_service import AdminProviderService
 from ai_karen_engine.core.errors.handlers import handle_api_exception
 from ai_karen_engine.integrations.registry import get_registry
 from ai_karen_engine.core.model_runtime.provider_registry_service import (
@@ -1130,19 +1131,20 @@ async def disable_provider(
     provider_name: str,
     current_user=Depends(require_permission(Permission.ADMIN_PROVIDERS_MANAGE)),
 ):
-    """Disable a provider without unregistering it."""
+    """Compatibility projection of persisted shared provider enablement."""
     await require_shared_provider_mutation(current_user)
-    registry = get_llm_registry()
     try:
-        ok = registry.disable_provider(provider_name)
-        if not ok:
-            raise HTTPException(status_code=404, detail="Provider not found")
-        return {"success": True, "provider": provider_name, "disabled": True}
-    except HTTPException:
-        raise
-    except Exception as ex:
-        logger.error(f"Disable provider failed for {provider_name}: {ex}")
-        return handle_api_exception(ex, f"Failed to disable provider {provider_name}")
+        updated = AdminProviderService().persist_chat_controls(
+            provider_name, operator_id=current_user.get("user_id"), provider_enabled=False,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Provider not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="Provider control rejected") from exc
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail="Provider control persistence unavailable") from exc
+    return {"success": True, "provider": provider_name, "disabled": not updated.enabled}
+
 
 
 @router.post("/{provider_name}/enable")
@@ -1150,19 +1152,19 @@ async def enable_provider(
     provider_name: str,
     current_user=Depends(require_permission(Permission.ADMIN_PROVIDERS_MANAGE)),
 ):
-    """Enable a previously disabled provider."""
+    """Compatibility projection of persisted shared provider enablement."""
     await require_shared_provider_mutation(current_user)
-    registry = get_llm_registry()
     try:
-        ok = registry.enable_provider(provider_name)
-        if not ok:
-            raise HTTPException(status_code=404, detail="Provider not found")
-        return {"success": True, "provider": provider_name, "disabled": False}
-    except HTTPException:
-        raise
-    except Exception as ex:
-        logger.error(f"Enable provider failed for {provider_name}: {ex}")
-        return handle_api_exception(ex, f"Failed to enable provider {provider_name}")
+        updated = AdminProviderService().persist_chat_controls(
+            provider_name, operator_id=current_user.get("user_id"), provider_enabled=True,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Provider not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="Provider control rejected") from exc
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail="Provider control persistence unavailable") from exc
+    return {"success": True, "provider": provider_name, "disabled": not updated.enabled}
 
 # -----------------------------
 # Extended Provider Management API Endpoints (Task 6.2)

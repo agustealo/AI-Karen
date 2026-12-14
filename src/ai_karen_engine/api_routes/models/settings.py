@@ -1133,38 +1133,25 @@ async def update_provider_chat_access(
                 raise HTTPException(status_code=422, detail="Model is not in the configured or live inventory")
 
     try:
-        updated = manager.set_chat_controls(
+        AdminProviderService().persist_chat_controls(
             normalized_id,
+            operator_id=(
+                current_user.get("user_id") if isinstance(current_user, dict)
+                else getattr(current_user, "user_id", None)
+            ),
             provider_enabled=request.provider_enabled,
             chat_enabled=request.chat_enabled,
             model_id=request.model_id,
             model_enabled=request.model_enabled,
         )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Unknown model provider") from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (OSError, RuntimeError) as exc:
-        logger.exception("Provider chat access persistence unavailable")
+        logger.warning("Provider chat access persistence unavailable")
         raise HTTPException(status_code=503, detail="Provider chat access persistence unavailable") from exc
 
-    # Reuse the existing administrative audit authority, never secret values.
-    AdminProviderService()._audit_mutation(
-        action="chat_access_changed",
-        provider_id=normalized_id,
-        operator_id=(
-            current_user.get("user_id") if isinstance(current_user, dict)
-            else getattr(current_user, "user_id", None)
-        ),
-        metadata={
-            "provider_enabled": updated.enabled,
-            "chat_enabled": updated.chat_enabled,
-            "model_id": request.model_id,
-            "model_enabled": request.model_enabled,
-        },
-    )
-    try:
-        get_registry().invalidate_provider_cache(normalized_id)
-    except Exception:
-        logger.warning("Provider cache invalidation unavailable for %s", normalized_id)
     return await _build_payload_for_tenant(tenant_settings)
 
 

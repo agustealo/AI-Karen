@@ -1147,10 +1147,14 @@ async def test_admin_chat_visibility_endpoint_has_audited_backend_save(
         set_chat_controls=save,
     )
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
-    monkeypatch.setattr(settings_routes, "AdminProviderService", lambda: SimpleNamespace(
-        _audit_mutation=lambda **kwargs: audit.append(kwargs)
-    ))
-    monkeypatch.setattr(settings_routes, "get_registry", lambda: SimpleNamespace(
+    from ai_karen_engine.services.admin import admin_provider_service as provider_service
+    from ai_karen_engine.integrations import llm_registry
+
+    service = object.__new__(provider_service.AdminProviderService)
+    service._audit_mutation = lambda **kwargs: audit.append(kwargs)
+    monkeypatch.setattr(provider_service, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(settings_routes, "AdminProviderService", lambda: service)
+    monkeypatch.setattr(llm_registry, "get_registry", lambda: SimpleNamespace(
         invalidate_provider_cache=lambda provider: None
     ))
     async def confirmed(tenant_model_settings=None):
@@ -1741,3 +1745,68 @@ async def test_all_shared_provider_switches_deny_before_registry_access(
         with pytest.raises(HTTPException) as denied:
             await operation()
         assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_compatibility_provider_switches_share_persistent_owner(tmp_path, monkeypatch):
+    from ai_karen_engine.api_routes.admin import providers as admin_routes
+    from ai_karen_engine.api_routes.models import providers as legacy_routes
+    from ai_karen_engine.config.llm_provider_config import LLMProviderConfigManager
+    from ai_karen_engine.services.admin import admin_provider_service as provider_service
+    from ai_karen_engine.integrations import llm_registry
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("ZAI_ENABLED", raising=False)
+    monkeypatch.delenv("KARI_ZAI_ENABLED", raising=False)
+    manager = LLMProviderConfigManager(config_dir=tmp_path)
+    audit, invalidated = [], []
+    service = object.__new__(provider_service.AdminProviderService)
+    service._audit_mutation = lambda **kwargs: audit.append(kwargs)
+    monkeypatch.setattr(provider_service, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(admin_routes, "get_admin_provider_service", lambda: service)
+    monkeypatch.setattr(legacy_routes, "AdminProviderService", lambda: service)
+    monkeypatch.setattr(llm_registry, "get_registry", lambda: SimpleNamespace(
+        invalidate_provider_cache=invalidated.append,
+    ))
+    monkeypatch.setattr(legacy_routes, "get_llm_registry", lambda: pytest.fail(
+        "Compatibility switch reached the legacy registry"
+    ))
+    actor = {"roles": ["super_admin"], "tenant_id": TEST_TENANT_ID, "user_id": "operator"}
+    for operation, enabled, field in (
+        (legacy_routes.enable_provider, True, "disabled"),
+        (admin_routes.disable_admin_provider, False, "enabled"),
+        (admin_routes.enable_admin_provider, True, "enabled"),
+        (legacy_routes.disable_provider, False, "disabled"),
+    ):
+        result = await operation("zai", current_user=actor)
+        assert result == {"success": True, "provider": "zai",
+                          field: enabled if field == "enabled" else not enabled}
+        restarted = LLMProviderConfigManager(config_dir=tmp_path)
+        assert restarted.get_provider("zai").enabled is enabled
+    assert [entry["metadata"]["provider_enabled"] for entry in audit] == [True, False, True, False]
+    assert all(entry["operator_id"] == "operator" for entry in audit)
+    assert invalidated == ["zai"] * 4
+
+    for operation in (legacy_routes.enable_provider, admin_routes.enable_admin_provider):
+        with pytest.raises(HTTPException) as missing:
+            await operation("not-a-provider", current_user=actor)
+        assert missing.value.status_code == 404
+        with pytest.raises(HTTPException) as managed:
+            await operation("builtin_transformers", current_user=actor)
+        assert managed.value.status_code == 409
+    monkeypatch.setenv("KARI_ZAI_ENABLED", "false")
+    with pytest.raises(HTTPException) as managed:
+        await legacy_routes.enable_provider("zai", current_user=actor)
+    assert managed.value.status_code == 409
+    monkeypatch.delenv("KARI_ZAI_ENABLED", raising=False)
+
+    def unavailable(_candidate):
+        raise OSError("private persistence detail")
+    monkeypatch.setattr(manager, "_save_provider_config", unavailable)
+    with pytest.raises(HTTPException) as failed:
+        await admin_routes.enable_admin_provider("zai", current_user=actor)
+    assert failed.value.status_code == 503
+    assert "private" not in failed.value.detail
+    assert manager.get_provider("zai").enabled is False
+    assert LLMProviderConfigManager(config_dir=tmp_path).get_provider("zai").enabled is False
+    assert len(audit) == len(invalidated) == 4
