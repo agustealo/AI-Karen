@@ -14,7 +14,7 @@ async def test_governed_execution_bypasses_existing_success_cache(monkeypatch):
 
     class CounterTool:
         metadata = SimpleNamespace(
-            status=tooling.ToolStatus.AVAILABLE, workflow_local_compute=True,
+            status=tooling.ToolStatus.AVAILABLE, workflow_local_compute=True, cacheable_local_compute=True,
             requires_auth=False, rate_limit=None, name="side_effect", version="test",
         )
         def __init__(self):
@@ -124,7 +124,7 @@ async def test_cache_is_scoped_bounded_and_never_precedes_status(monkeypatch):
         def _create_metadata(self):
             return tooling.ToolMetadata(
                 name="local", description="Fixture", category=tooling.ToolCategory.CORE,
-                workflow_local_compute=True, return_type=dict,
+                workflow_local_compute=True, cacheable_local_compute=True, return_type=dict,
             )
 
         async def _execute(self, parameters, context=None):
@@ -192,10 +192,15 @@ async def test_ordinary_nonlocal_and_rate_limited_tools_never_cache(monkeypatch)
     assert tool._execution_count == 2
     assert not service.execution_cache
     tool.metadata.workflow_local_compute = True
-    tool.metadata.rate_limit = 100
     for _ in range(2):
         assert (await service.execute_tool(request)).success
     assert tool._execution_count == 4
+    assert not service.execution_cache
+    tool.metadata.cacheable_local_compute = True
+    tool.metadata.rate_limit = 100
+    for _ in range(2):
+        assert (await service.execute_tool(request)).success
+    assert tool._execution_count == 6
     assert not service.execution_cache
 
 
@@ -209,7 +214,7 @@ async def test_inflight_result_cannot_repopulate_invalidated_cache(monkeypatch):
         def _create_metadata(self):
             return tooling.ToolMetadata(
                 name="local", description="Fixture", category=tooling.ToolCategory.CORE,
-                workflow_local_compute=True, return_type=dict,
+                workflow_local_compute=True, cacheable_local_compute=True, return_type=dict,
             )
         async def _execute(self, parameters, context=None):
             entered.set()

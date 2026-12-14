@@ -78,6 +78,8 @@ class ToolMetadata:
     # Explicit opt-in by an audited implementation: no external or filesystem
     # effects, no credential access, no independent model dispatch.
     workflow_local_compute: bool = False
+    # Explicit deterministic, side-effect-free result reuse contract.
+    cacheable_local_compute: bool = False
 
 
 class ToolInput(BaseModel):
@@ -780,6 +782,20 @@ class ToolService:
                 request_id=tool_input.request_id
             )
     
+    @staticmethod
+    def _is_plain_json(value: Any, depth: int = 0) -> bool:
+        """Do not collapse tuples, custom mappings or non-string keys into JSON."""
+        if depth > 64:
+            return False
+        if value is None or type(value) in (str, bool, int, float):
+            return True
+        if type(value) is list:
+            return all(ToolService._is_plain_json(item, depth + 1) for item in value)
+        if type(value) is dict:
+            return all(type(key) is str and ToolService._is_plain_json(item, depth + 1)
+                       for key, item in value.items())
+        return False
+
     def _generate_cache_key(self, tool_input: ToolInput, tool: BaseTool) -> Optional[str]:
         """Only complete scoped local compute may reuse a result.
 
@@ -791,6 +807,7 @@ class ToolService:
             not self.enable_caching or tool_input.governed_execution
             or tool_input.workflow_local_compute
             or getattr(metadata, "workflow_local_compute", False) is not True
+            or getattr(metadata, "cacheable_local_compute", False) is not True
             or getattr(metadata, "requires_auth", True) is not False
             or getattr(metadata, "rate_limit", None) is not None
             or metadata.status != ToolStatus.AVAILABLE
@@ -804,6 +821,8 @@ class ToolService:
         if actor.lower() == "anonymous" or tenant.lower() in {"default", "dev-tenant"}:
             return None
         if context.get("user_id", actor) != actor or context.get("session_id", session) != session:
+            return None
+        if not self._is_plain_json(tool_input.parameters) or not self._is_plain_json(context):
             return None
         try:
             data = json.dumps({
@@ -831,11 +850,11 @@ class ToolService:
             return None
         try:
             # Detached result prevents a caller mutating another response.
-            return result.model_copy(deep=True, update={
-                "request_id": tool_input.request_id,
-                "execution_time": 0.0,
-                "metadata": {**(result.metadata or {}), "cached": True},
-            })
+            detached = result.model_copy(deep=True)
+            detached.request_id = tool_input.request_id
+            detached.execution_time = 0.0
+            detached.metadata = {**(detached.metadata or {}), "cached": True}
+            return detached
         except Exception:
             self.execution_cache.pop(key, None)
             return None
@@ -843,6 +862,8 @@ class ToolService:
     def _cache_result(self, key: str, tool: BaseTool, result: ToolOutput) -> None:
         """Bound process-local retention; never cache non-JSON tool results."""
         try:
+            if not self._is_plain_json(result.result) or not self._is_plain_json(result.metadata):
+                return
             encoded = result.model_dump_json().encode("utf-8")
             if len(encoded) > 256 * 1024:
                 return

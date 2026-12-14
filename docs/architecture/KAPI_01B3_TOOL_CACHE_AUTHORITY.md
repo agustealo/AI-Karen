@@ -9,11 +9,12 @@ and workflow admission. All ordinary successful tools were cache eligible,
 including side-effectful or rate-limited tools. These are source defects,
 not proven cross-tenant disclosure.
 
-Reuse ToolService's existing cache only for explicitly workflow_local_compute
-implementations with no auth requirement or rate limit, complete actor/tenant/
+Reuse ToolService's existing cache only for implementations explicitly marked
+both workflow_local_compute and cacheable_local_compute (deterministic,
+side-effect-free reuse), with no auth requirement or rate limit, complete actor/tenant/
 session, no conflicting context identity, and non-governed execution.
 Check actual implementation/status first. Hash canonical JSON with all context
-and parameters plus implementation/version. Bound entries and serialized sizes;
+and parameters plus implementation/version. Do not conflate non-JSON types with JSON keys. Bound entries and serialized sizes;
 use monotonic expiration, detached result copies and invalidate on registry
 mutation or explicit clear, including in-flight writes. This is process-local,
 not an authorization decision, persistent store or exactly-once mechanism.
@@ -34,5 +35,7 @@ production_cache_service.py, database_query_cache_service.py and legacy
 database/cache smart/integrated modules (similarity reuse, pickle storage).
 Their live callers and lifecycle are not established; do not activate or
 delete them based on a filename. Separate caller census is required.
+Only the existing deterministic text processing implementation opts into the
+new metadata eligibility flag; other local-compute tools remain uncached.
 No new caching dependency or store. Existing persona isolation and governed
 execution contracts retained. Exact-head CI and independent review pending.
