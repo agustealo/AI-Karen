@@ -389,7 +389,10 @@ def test_live_proof_refuses_unverified_assembled_shape(source, overrides):
 
 
 @pytest.mark.parametrize("fault", [None, "alias", "missing", "drift", "wrong_model",
-                                    "no_actual_model", "truncated", "fallback", "degraded"])
+                                    "no_actual_model", "truncated", "fallback", "degraded",
+                                    "same_actor", "wrong_role", "wrong_tenant", "mixed_allowed",
+                                    "wrong_denial_status", "denied_mutates", "platform_no_save",
+                                    "platform_changes_workspace"])
 def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failure(
     monkeypatch, fault,
 ):
@@ -399,11 +402,15 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
     a, b = "fixture:a", "fixture:b"
     endpoint = "http://host.docker.internal:11434/v1"
     selected = a
+    saved_endpoint = None
+    runtime_source = None
+    response_mode = "auto"
     saved_models = []
+    platform_writes = []
     sessions = []
 
     def request(url, *, timeout, cookies=None, method="GET", body=None):
-        nonlocal selected
+        nonlocal selected, saved_endpoint, runtime_source, response_mode
         path = urlsplit(url).path
         assert timeout == 120
         if path == "/api/tags":
@@ -415,24 +422,54 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
             if fault != "missing":
                 rows.append({"name": b, "model": b, "digest": second_digest})
             return {"models": rows}
-        assert cookies == "cookie-jar"
+        if path == "/api/auth/me":
+            assert cookies in {"cookie-jar", "platform-cookie"}
+            platform = cookies == "platform-cookie"
+            return {
+                "user_id": "cookie-jar" if platform and fault == "same_actor" else cookies,
+                "tenant_id": "other-tenant" if platform and fault == "wrong_tenant" else "same-tenant",
+                "is_active": True,
+                "roles": ["super_admin", "user"] if platform and fault != "wrong_role" else ["admin", "user"],
+            }
+        assert cookies in {"cookie-jar", "platform-cookie"}
         if path == "/api/settings/model":
             if method == "PUT":
-                assert body == {
-                    "provider": "ollama", "model": body["model"],
-                    "base_url": endpoint, "runtime_source": "host",
-                    "chat_response_mode": "non_streaming",
-                }
-                selected = body["model"]
-                saved_models.append(selected)
+                if "base_url" in body:
+                    if cookies == "cookie-jar":
+                        assert body == {
+                            "provider": "ollama", "model": body["model"],
+                            "base_url": endpoint, "runtime_source": "host",
+                            "chat_response_mode": "non_streaming",
+                        }
+                        if fault == "denied_mutates":
+                            selected = "unauthorized-model"
+                        if fault != "mixed_allowed":
+                            raise proof.LiveProofError(
+                                "denied", http_status="401" if fault == "wrong_denial_status" else "403",
+                                curl_returncode=22,
+                            )
+                    else:
+                        assert body == {"provider": "ollama", "base_url": endpoint, "runtime_source": "host"}
+                        platform_writes.append(body)
+                        if fault != "platform_no_save":
+                            saved_endpoint, runtime_source = endpoint, "host"
+                        if fault == "platform_changes_workspace":
+                            selected = "unauthorized-model"
+                else:
+                    assert cookies == "cookie-jar"
+                    assert body == {"provider": "ollama", "model": body["model"],
+                                    "chat_response_mode": "non_streaming"}
+                    selected = body["model"]
+                    saved_models.append(selected)
+                    response_mode = body["chat_response_mode"]
             else:
                 assert method == "GET" and body is None
             return {
                 "selected_provider": "ollama", "selected_model": selected,
-                "chat_response_mode": "non_streaming",
+                "chat_response_mode": response_mode,
                 "providers": [{"id": "ollama", "enabled": True,
-                               "selected_model": selected, "base_url": endpoint,
-                               "runtime_source": "host",
+                               "selected_model": selected, "base_url": saved_endpoint,
+                               "runtime_source": runtime_source,
                                "runtime_options": [{"source": "host", "available": True}]}],
             }
         if path == "/api/settings/model/providers/ollama/models":
@@ -444,6 +481,7 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
                     "providers": [{"id": "ollama", "selected_model": selected,
                                    "models": [{"id": model, "available": True}
                                               for model in (a, b)]}]}
+        assert cookies == "cookie-jar"
         assert path == "/api/chat" and method == "POST"
         assert set(body) == {"messages", "session_id", "max_tokens", "temperature", "stream"}
         assert body["max_tokens"] == 512 and body["stream"] is False
@@ -470,7 +508,7 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
     monkeypatch.setattr(proof, "_request", request)
     kwargs = dict(api_url="http://127.0.0.1:18000", ollama_url="http://127.0.0.1:11434",
                   backend_ollama_url=endpoint, cookie_file="cookie-jar",
-                  configured_model=a, switch_model=b, timeout=120)
+                  platform_cookie_file="platform-cookie", configured_model=a, switch_model=b, timeout=120)
     if fault is None:
         report = proof.run_switching(**kwargs)
         assert report["status"] == "passed"
@@ -479,10 +517,16 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
         assert report["executed_model_revision_proven"] is False
         assert [stage["actual_model"] for stage in report["stages"]] == [a, b, a]
         assert saved_models == [a, b, a]
+        assert len(platform_writes) == 3
         assert len(sessions) == 3
     else:
         with pytest.raises(LiveProofError):
             proof.run_switching(**kwargs)
-        expected = [] if fault in {"alias", "missing"} else [a] if fault == "drift" else [a, b]
+        early = {"alias", "missing", "same_actor", "wrong_role", "wrong_tenant",
+                 "mixed_allowed", "wrong_denial_status", "denied_mutates", "platform_no_save",
+                 "platform_changes_workspace"}
+        expected = [] if fault in early else [a] if fault == "drift" else [a, b]
+        if fault in early - {"platform_no_save", "platform_changes_workspace"}:
+            assert platform_writes == []
         assert saved_models == expected
         assert len(sessions) == len(expected)

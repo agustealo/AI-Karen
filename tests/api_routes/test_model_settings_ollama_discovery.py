@@ -7,9 +7,53 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from ai_karen_engine.core.security.auth_config import AuthConfig
+
 from ai_karen_engine.api_routes.models import settings as settings_routes
 from ai_karen_engine.config.llm_provider_config import ProviderType
 from ai_karen_engine.integrations.providers.ollama_provider import OllamaProvider
+
+
+TEST_TENANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+
+@pytest.fixture
+def tenant_model_settings_store(monkeypatch: pytest.MonkeyPatch) -> dict:
+    from ai_karen_engine.database import tenant_manager
+
+    state: dict = {}
+
+    async def load(tenant_id):
+        assert tenant_id == TEST_TENANT_ID
+        return dict(state)
+
+    async def save(tenant_id, updates):
+        assert tenant_id == TEST_TENANT_ID
+        state.update(updates)
+        return dict(state)
+
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", load)
+    monkeypatch.setattr(tenant_manager, "save_tenant_workspace_model_settings", save)
+    return state
+
+
+@pytest.fixture(params=["admin", "super_admin"])
+def authorized_infrastructure_actor(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+    tenant_model_settings_store: dict,
+) -> dict:
+    """Exercise both verified single-tenant admin and production super-admin."""
+    if request.param == "admin":
+        from ai_karen_engine.database import tenant_manager
+
+        async def single_active_tenant() -> int:
+            return 1
+
+        monkeypatch.setattr(AuthConfig, "_environment", "development")
+        monkeypatch.setattr(tenant_manager, "count_active_tenants", single_active_tenant)
+    else:
+        monkeypatch.setattr(AuthConfig, "_environment", "production")
+    return {"roles": [request.param], "tenant_id": TEST_TENANT_ID}
 
 
 @pytest.fixture
@@ -36,7 +80,10 @@ def ollama_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
         get_provider=lambda name: provider if name == "ollama" else None,
         update_provider=update_provider,
     )
+    from ai_karen_engine.services.admin import admin_provider_service
+
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(admin_provider_service, "get_provider_config_manager", lambda: manager)
     monkeypatch.setattr(settings_routes, "_get_provider_override", lambda name: {})
     async def runtime_options():
         return []
@@ -118,6 +165,8 @@ def test_settings_contract_accepts_runtime_and_response_modes() -> None:
 async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
     ollama_endpoint: None,
     monkeypatch: pytest.MonkeyPatch,
+    authorized_infrastructure_actor,
+    tenant_model_settings_store,
 ) -> None:
     stored: dict[str, object] = {}
     saved: list[bool] = []
@@ -153,20 +202,23 @@ async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
             runtime_source="host",
             chat_response_mode="non_streaming",
         ),
-        current_user={"roles": ["admin"]},
+        current_user=authorized_infrastructure_actor,
     )
 
     assert result == {"saved": True}
-    assert stored["provider"] == "ollama"
-    assert stored["model"] == "qwen2.5:7b"
+    assert tenant_model_settings_store["provider"] == "ollama"
+    assert tenant_model_settings_store["model"] == "qwen2.5:7b"
+    assert tenant_model_settings_store["provider_models"] == {"ollama": "qwen2.5:7b"}
+    assert "provider" not in stored and "model" not in stored
     assert stored["model_providers.ollama.runtime_source"] == "host"
     assert stored["model_providers.ollama.base_url"] == "http://host.docker.internal:11434"
-    assert stored["chat_response_mode"] == "non_streaming"
+    assert tenant_model_settings_store["chat_response_mode"] == "non_streaming"
+    assert "chat_response_mode" not in stored
     assert saved == [True]
 
 
 @pytest.mark.asyncio
-async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
+async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch, authorized_infrastructure_actor):
     host = "http://host.docker.internal:11434/v1"
     container = "http://ollama:11434/v1"
     stored = {
@@ -223,7 +275,7 @@ async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
             settings_routes.ModelSettingsUpdateRequest(
                 provider="ollama", runtime_source=source, base_url=supplied,
             ),
-            current_user={"roles": ["admin"]},
+            current_user=authorized_infrastructure_actor,
         )
         assert result["model_providers.ollama.runtime_source"] == source
         assert result["model_providers.ollama.base_url"] == url
@@ -247,6 +299,7 @@ async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
 @pytest.mark.asyncio
 async def test_runtime_switch_rejects_invalid_endpoint_before_any_write(
     monkeypatch, invalid_endpoint,
+    authorized_infrastructure_actor,
 ):
     monkeypatch.setattr(
         settings_routes, "get_settings_manager",
@@ -275,7 +328,7 @@ async def test_runtime_switch_rejects_invalid_endpoint_before_any_write(
                 provider="ollama", runtime_source="container", base_url=invalid_endpoint,
                 model="other-model:latest", chat_response_mode="streaming_first",
             ),
-            current_user={"roles": ["admin"]},
+            current_user=authorized_infrastructure_actor,
         )
     assert exc.value.status_code == 400
 
@@ -283,6 +336,7 @@ async def test_runtime_switch_rejects_invalid_endpoint_before_any_write(
 @pytest.mark.asyncio
 async def test_connection_settings_save_never_switches_workspace_model(
     monkeypatch: pytest.MonkeyPatch,
+    tenant_model_settings_store,
 ) -> None:
     """Configuring an individual provider is not a request to change routing."""
     writes: dict[str, object] = {}
@@ -308,17 +362,19 @@ async def test_connection_settings_save_never_switches_workspace_model(
         settings_routes.ModelSettingsUpdateRequest(
             provider="openai", chat_response_mode="auto"
         ),
-        current_user={"roles": ["admin"]},
+        current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID},
     )
     assert result == {"selected_provider": "ollama", "selected_model": "qwen3:4b"}
-    assert writes == {"chat_response_mode": "auto"}
-    assert commits == [True]
+    assert tenant_model_settings_store == {"chat_response_mode": "auto"}
+    assert writes == {}
+    assert commits == []
 
 
 @pytest.mark.asyncio
 async def test_unavailable_runtime_is_rejected_before_persistence(
     ollama_endpoint: None,
     monkeypatch: pytest.MonkeyPatch,
+    authorized_infrastructure_actor,
 ) -> None:
     changed: list[str] = []
     monkeypatch.setattr(
@@ -344,7 +400,7 @@ async def test_unavailable_runtime_is_rejected_before_persistence(
                 model="qwen2.5:7b",
                 runtime_source="host",
             ),
-            current_user={"roles": ["admin"]},
+            current_user=authorized_infrastructure_actor,
         )
     assert exc.value.status_code == 409
     assert changed == []
@@ -368,6 +424,7 @@ def test_provider_ids_preserve_registered_names(provided: str, expected: str) ->
 @pytest.mark.asyncio
 async def test_hyphenated_provider_selection_persists_under_canonical_id(
     monkeypatch: pytest.MonkeyPatch,
+    tenant_model_settings_store,
 ) -> None:
     stored: dict[str, object] = {}
     saved: list[bool] = []
@@ -397,13 +454,15 @@ async def test_hyphenated_provider_selection_persists_under_canonical_id(
         settings_routes.ModelSettingsUpdateRequest(
             provider="gmi-cloud", model="meta-llama/Llama-3.1-70B-Instruct",
         ),
-        current_user={"roles": ["admin"]},
+        current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID},
     )
 
     assert result == {"saved": True}
-    assert stored["provider"] == "gmi-cloud"
-    assert stored["model_providers.gmi-cloud.last_model"] == "meta-llama/Llama-3.1-70B-Instruct"
-    assert saved == [True]
+    assert tenant_model_settings_store["provider"] == "gmi-cloud"
+    assert tenant_model_settings_store["model"] == "meta-llama/Llama-3.1-70B-Instruct"
+    assert tenant_model_settings_store["provider_models"] == {"gmi-cloud": "meta-llama/Llama-3.1-70B-Instruct"}
+    assert stored == {}
+    assert saved == []
 
 
 @pytest.mark.asyncio
@@ -466,6 +525,7 @@ async def test_remote_provider_discovery_tracks_live_and_configured_model_source
 @pytest.mark.asyncio
 async def test_nous_endpoint_override_is_denied_before_settings_change(
     monkeypatch: pytest.MonkeyPatch,
+    authorized_infrastructure_actor,
 ) -> None:
     writes: list[str] = []
     monkeypatch.setattr(
@@ -489,7 +549,7 @@ async def test_nous_endpoint_override_is_denied_before_settings_change(
                     provider="nous",
                     base_url=url,
                 ),
-                current_user={"roles": ["admin"]},
+                current_user=authorized_infrastructure_actor,
             )
         assert exc.value.status_code in (400, 403)
     assert writes == []
@@ -1078,8 +1138,12 @@ def test_admin_cannot_override_explicit_environment_disable(
 
 @pytest.mark.asyncio
 async def test_admin_chat_visibility_endpoint_has_audited_backend_save(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tenant_model_settings_store,
 ) -> None:
+    tenant_model_settings_store.update({
+        "provider": "ollama", "model": "tenant-specific:latest",
+        "provider_models": {"ollama": "tenant-specific:latest"},
+    })
     current = SimpleNamespace(
         name="zai", enabled=False, chat_enabled=True, chat_model_visibility={},
         provider_type=ProviderType.EXTERNAL, models=[SimpleNamespace(id="glm-4.5")],
@@ -1098,24 +1162,38 @@ async def test_admin_chat_visibility_endpoint_has_audited_backend_save(
         get_provider=lambda name: current if name == "zai" else None,
         set_chat_controls=save,
     )
+    from ai_karen_engine.services.admin import admin_provider_service
+
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
-    monkeypatch.setattr(settings_routes, "AdminProviderService", lambda: SimpleNamespace(
-        _audit_mutation=lambda **kwargs: audit.append(kwargs)
-    ))
-    monkeypatch.setattr(settings_routes, "get_registry", lambda: SimpleNamespace(
+    monkeypatch.setattr(admin_provider_service, "get_provider_config_manager", lambda: manager)
+    from ai_karen_engine.services.admin import admin_provider_service as provider_service
+    from ai_karen_engine.integrations import llm_registry
+
+    service = object.__new__(provider_service.AdminProviderService)
+    service._audit_mutation = lambda **kwargs: audit.append(kwargs)
+    monkeypatch.setattr(provider_service, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(settings_routes, "AdminProviderService", lambda: service)
+    monkeypatch.setattr(llm_registry, "get_registry", lambda: SimpleNamespace(
         invalidate_provider_cache=lambda provider: None
     ))
-    async def confirmed():
-        return {"providers": [{"id": "zai", "enabled": current.enabled, "chat_enabled": current.chat_enabled}]}
+    async def confirmed(tenant_model_settings=None):
+        assert tenant_model_settings == tenant_model_settings_store
+        return {
+            "selected_provider": tenant_model_settings["provider"],
+            "selected_model": tenant_model_settings["model"],
+            "providers": [{"id": "zai", "enabled": current.enabled, "chat_enabled": current.chat_enabled}],
+        }
 
     monkeypatch.setattr(settings_routes, "build_model_settings_payload", confirmed)
     result = await settings_routes.update_provider_chat_access(
         "zai",
         settings_routes.ProviderChatAccessRequest(provider_enabled=True, chat_enabled=False),
-        current_user={"user_id": "administrator", "roles": ["admin"]},
+        current_user={"user_id": "administrator", "roles": ["super_admin"], "tenant_id": TEST_TENANT_ID},
     )
     assert result["providers"][0]["enabled"] is True
     assert result["providers"][0]["chat_enabled"] is False
+    assert result["selected_provider"] == "ollama"
+    assert result["selected_model"] == "tenant-specific:latest"
     assert writes[0]["provider_enabled"] is True
     assert audit[0]["operator_id"] == "administrator"
 
@@ -1129,7 +1207,7 @@ async def test_admin_chat_visibility_endpoint_has_audited_backend_save(
             settings_routes.ProviderChatAccessRequest(
                 model_id="injected-unlisted-model", model_enabled=True
             ),
-            current_user={"user_id": "administrator", "roles": ["admin"]},
+            current_user={"user_id": "administrator", "roles": ["super_admin"], "tenant_id": TEST_TENANT_ID},
         )
     assert exc.value.status_code == 422
 
@@ -1540,9 +1618,287 @@ async def test_kperf01b2c_discovery_refresh_is_opt_in_and_non_authoritative(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("roles,environment,count,tenant_id", [
+    (["user"], "production", 1, TEST_TENANT_ID),
+    (["user"], "development", 1, TEST_TENANT_ID),
+    (["admin"], "production", 1, TEST_TENANT_ID),
+    (["admin"], "prod", 1, TEST_TENANT_ID),
+    (["admin"], "", 1, TEST_TENANT_ID),
+    (["admin"], "staging", 1, TEST_TENANT_ID),
+    (["admin"], "development", 2, TEST_TENANT_ID),
+    (["admin"], "development", 0, TEST_TENANT_ID),
+    (["super_admin"], "production", 1, "invalid"),
+])
+async def test_custom_provider_registration_denies_unscoped_or_unprivileged_actor(
+    monkeypatch, roles, environment, count, tenant_id,
+):
+    from ai_karen_engine.database import tenant_manager
+
+    async def active():
+        return count
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Denied custom registration reached shared provider state")
+
+    monkeypatch.setattr(AuthConfig, "_environment", environment)
+    monkeypatch.setattr(tenant_manager, "count_active_tenants", active)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", forbidden)
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", forbidden)
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.add_custom_openai_provider(
+            {"name": "custom-test", "base_url": "http://localhost:8000/v1", "model": "model-a"},
+            current_user={"roles": roles, "tenant_id": tenant_id},
+        )
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_custom_registration_preserves_workspace_and_global_defaults(
+    monkeypatch, authorized_infrastructure_actor, tenant_model_settings_store,
+):
+    tenant_model_settings_store.update({
+        "provider": "ollama", "model": "tenant-specific:latest",
+        "provider_models": {"ollama": "tenant-specific:latest"},
+    })
+    providers, writes, audit, invalidated = {}, [], [], []
+    manager = SimpleNamespace(
+        get_provider=lambda name: providers.get(name),
+        add_provider=lambda provider: providers.update({provider.name: provider}),
+    )
+    from ai_karen_engine.services.admin import admin_provider_service
+
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(admin_provider_service, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
+        apply_settings=lambda updates: (writes.extend(updates.items()), True)[-1],
+    ))
+    from ai_karen_engine.integrations import llm_registry
+    monkeypatch.setattr(llm_registry, "get_registry", lambda: SimpleNamespace(
+        invalidate_provider_cache=invalidated.append,
+    ))
+    monkeypatch.setattr(settings_routes, "AdminProviderService", lambda: SimpleNamespace(
+        _audit_mutation=lambda **kwargs: audit.append(kwargs),
+    ))
+
+    async def project(tenant_model_settings=None):
+        assert tenant_model_settings == tenant_model_settings_store
+        return {"selected_provider": tenant_model_settings["provider"],
+                "selected_model": tenant_model_settings["model"]}
+
+    monkeypatch.setattr(settings_routes, "build_model_settings_payload", project)
+    payload = {"name": "custom-test", "base_url": "http://localhost:8000/v1", "model": "model-a"}
+    result = await settings_routes.add_custom_openai_provider(
+        payload, current_user=authorized_infrastructure_actor,
+    )
+    assert result == {"selected_provider": "ollama", "selected_model": "tenant-specific:latest"}
+    assert set(providers) == {"custom-test"}
+    assert all(name.startswith("model_providers.custom-test.") for name, value in writes)
+    assert len(writes) == 3
+    assert invalidated == ["custom-test"]
+    assert len(audit) == 1
+    assert audit[0]["provider_id"] == "custom-test"
+    assert audit[0]["action"] == "register_custom_provider"
+    with pytest.raises(HTTPException) as duplicate:
+        await settings_routes.add_custom_openai_provider(payload, current_user=authorized_infrastructure_actor)
+    assert duplicate.value.status_code == 409
+    assert len(writes) == 3 and len(audit) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,url", [
+    ("../openai", "http://localhost:8000/v1"),
+    ("custom-test", "http://user:secret@localhost:8000/v1"),
+    ("custom-test", "file:///tmp/socket"),
+    ("custom-test", "http://localhost:8000/v1?token=secret"),
+])
+async def test_custom_registration_rejects_unsafe_identifier_or_url(
+    monkeypatch, tenant_model_settings_store, name, url,
+):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Malformed provider request reached shared state")
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", forbidden)
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.add_custom_openai_provider(
+            {"name": name, "base_url": url, "model": "model-a"},
+            current_user={"roles": ["super_admin"], "tenant_id": TEST_TENANT_ID},
+        )
+    assert denied.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("roles,environment,count,tenant_id", [
+    (["user"], "development", 1, TEST_TENANT_ID),
+    (["admin"], "production", 1, TEST_TENANT_ID),
+    (["admin"], "prod", 1, TEST_TENANT_ID),
+    (["admin"], "", 1, TEST_TENANT_ID),
+    (["admin"], "staging", 1, TEST_TENANT_ID),
+    (["admin"], "development", 2, TEST_TENANT_ID),
+    (["admin"], "development", 0, TEST_TENANT_ID),
+    (["super_admin"], "production", 1, "invalid"),
+])
+async def test_all_shared_provider_switches_deny_before_registry_access(
+    monkeypatch, roles, environment, count, tenant_id,
+):
+    from ai_karen_engine.api_routes.admin import providers as admin_routes
+    from ai_karen_engine.api_routes.models import providers as legacy_routes
+    from ai_karen_engine.core.model_runtime import provider_registry_service
+    from ai_karen_engine.database import tenant_manager
+
+    async def active():
+        return count
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Denied shared-provider switch reached provider state")
+
+    monkeypatch.setattr(AuthConfig, "_environment", environment)
+    monkeypatch.setattr(tenant_manager, "count_active_tenants", active)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
+    monkeypatch.setattr(legacy_routes, "get_llm_registry", forbidden)
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", forbidden)
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", forbidden)
+    actor = {"roles": roles, "tenant_id": tenant_id}
+    for operation in (
+        lambda: settings_routes.update_provider_chat_access(
+            "ollama", settings_routes.ProviderChatAccessRequest(provider_enabled=False),
+            current_user=actor,
+        ),
+        lambda: admin_routes.enable_admin_provider("ollama", current_user=actor),
+        lambda: admin_routes.disable_admin_provider("ollama", current_user=actor),
+        lambda: legacy_routes.enable_provider("ollama", current_user=actor),
+        lambda: legacy_routes.disable_provider("ollama", current_user=actor),
+    ):
+        with pytest.raises(HTTPException) as denied:
+            await operation()
+        assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_compatibility_provider_switches_share_persistent_owner(tmp_path, monkeypatch):
+    from ai_karen_engine.api_routes.admin import providers as admin_routes
+    from ai_karen_engine.api_routes.models import providers as legacy_routes
+    from ai_karen_engine.config.llm_provider_config import LLMProviderConfigManager
+    from ai_karen_engine.services.admin import admin_provider_service as provider_service
+    from ai_karen_engine.integrations import llm_registry
+
+    monkeypatch.setattr(AuthConfig, "_environment", "production")
+    monkeypatch.delenv("ZAI_ENABLED", raising=False)
+    monkeypatch.delenv("KARI_ZAI_ENABLED", raising=False)
+    manager = LLMProviderConfigManager(config_dir=tmp_path)
+    audit, invalidated = [], []
+    service = object.__new__(provider_service.AdminProviderService)
+    service._audit_mutation = lambda **kwargs: audit.append(kwargs)
+    monkeypatch.setattr(provider_service, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(admin_routes, "get_admin_provider_service", lambda: service)
+    monkeypatch.setattr(legacy_routes, "AdminProviderService", lambda: service)
+    monkeypatch.setattr(llm_registry, "get_registry", lambda: SimpleNamespace(
+        invalidate_provider_cache=invalidated.append,
+    ))
+    monkeypatch.setattr(legacy_routes, "get_llm_registry", lambda: pytest.fail(
+        "Compatibility switch reached the legacy registry"
+    ))
+    actor = {"roles": ["super_admin"], "tenant_id": TEST_TENANT_ID, "user_id": "operator"}
+    for operation, enabled, field in (
+        (legacy_routes.enable_provider, True, "disabled"),
+        (admin_routes.disable_admin_provider, False, "disabled"),
+        (admin_routes.enable_admin_provider, True, "enabled"),
+        (legacy_routes.disable_provider, False, "disabled"),
+    ):
+        result = await operation("zai", current_user=actor)
+        assert result == {"success": True, "provider": "zai",
+                          field: enabled if field == "enabled" else not enabled}
+        restarted = LLMProviderConfigManager(config_dir=tmp_path)
+        assert restarted.get_provider("zai").enabled is enabled
+    assert [entry["metadata"]["provider_enabled"] for entry in audit] == [True, False, True, False]
+    assert all(entry["operator_id"] == "operator" for entry in audit)
+    assert invalidated == ["zai"] * 4
+
+    for operation in (legacy_routes.enable_provider, admin_routes.enable_admin_provider):
+        with pytest.raises(HTTPException) as missing:
+            await operation("not-a-provider", current_user=actor)
+        assert missing.value.status_code == 404
+        with pytest.raises(HTTPException) as managed:
+            await operation("builtin_transformers", current_user=actor)
+        assert managed.value.status_code == 409
+    monkeypatch.setenv("KARI_ZAI_ENABLED", "false")
+    with pytest.raises(HTTPException) as managed:
+        await legacy_routes.enable_provider("zai", current_user=actor)
+    assert managed.value.status_code == 409
+    monkeypatch.delenv("KARI_ZAI_ENABLED", raising=False)
+
+    def unavailable(_candidate):
+        raise OSError("private persistence detail")
+    monkeypatch.setattr(manager, "_save_provider_config", unavailable)
+    with pytest.raises(HTTPException) as failed:
+        await admin_routes.enable_admin_provider("zai", current_user=actor)
+    assert failed.value.status_code == 503
+    assert "private" not in failed.value.detail
+    assert manager.get_provider("zai").enabled is False
+    assert LLMProviderConfigManager(config_dir=tmp_path).get_provider("zai").enabled is False
+    assert len(audit) == len(invalidated) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["provider", "companion", "tenant"])
+async def test_mixed_settings_reports_failed_boundary_without_shared_staging(
+    monkeypatch, authorized_infrastructure_actor, tenant_model_settings_store, boundary,
+):
+    from ai_karen_engine.database import tenant_manager
+    endpoint = SimpleNamespace(base_url="http://host.docker.internal:11434")
+    provider = SimpleNamespace(endpoint=endpoint, authentication=None)
+    committed = []
+    invalidated = []
+
+    def update(name, fields):
+        assert endpoint.base_url == "http://host.docker.internal:11434"
+        if boundary == "provider":
+            raise OSError("private provider failure")
+        provider.endpoint = fields["endpoint"]
+        committed.append("provider")
+        return provider
+
+    def apply(updates):
+        assert all(key.startswith("model_providers.ollama.") for key in updates)
+        if boundary == "companion":
+            return False
+        committed.append("companion")
+        return True
+
+    async def save(tenant_id, updates):
+        assert tenant_id == TEST_TENANT_ID
+        assert committed == ["provider", "companion"]
+        raise RuntimeError("private database failure")
+
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: provider, update_provider=update,
+    ))
+    monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
+        apply_settings=apply,
+        set_setting=lambda *args, **kwargs: pytest.fail("Shared staging is prohibited"),
+    ))
+    monkeypatch.setattr(settings_routes, "get_registry", lambda: SimpleNamespace(invalidate_provider_cache=invalidated.append))
+    monkeypatch.setattr(tenant_manager, "save_tenant_workspace_model_settings", save)
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(
+                provider="ollama", model="new-model", base_url="http://ollama:11434",
+            ), current_user=authorized_infrastructure_actor,
+        )
+    assert denied.value.status_code == 503
+    assert "private" not in denied.value.detail
+    assert tenant_model_settings_store == {}
+    assert committed == {"provider": [], "companion": ["provider"], "tenant": ["provider", "companion"]}[boundary]
+    assert endpoint.base_url == "http://host.docker.internal:11434"
+    assert invalidated == ([] if boundary == "provider" else ["ollama"])
+    if boundary != "provider":
+        assert "already be committed" in denied.value.detail
+
 @pytest.mark.parametrize("route", ["connection", "chat_access"])
 @pytest.mark.parametrize("conflict", [True, False])
-async def test_provider_persistence_failure_is_not_success(monkeypatch, route, conflict):
+async def test_provider_persistence_failure_is_not_success(
+    monkeypatch, authorized_infrastructure_actor, tenant_model_settings_store, route, conflict,
+):
     from ai_karen_engine.config.llm_provider_config import ProviderConfigurationWriteConflict
 
     endpoint = SimpleNamespace(base_url="http://ollama:11434")
@@ -1560,26 +1916,29 @@ async def test_provider_persistence_failure_is_not_success(monkeypatch, route, c
         set_chat_controls=reject,
         reload_provider_config=lambda name: refreshes.append(name) or True,
     )
+    from ai_karen_engine.services.admin import admin_provider_service
+
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(admin_provider_service, "get_provider_config_manager", lambda: manager)
     monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
         apply_settings=lambda updates: pytest.fail("Settings mutated before provider commit"),
     ))
     monkeypatch.setattr(settings_routes, "build_model_settings_payload",
-                        lambda: pytest.fail("Unexpected success payload"))
-    monkeypatch.setattr(settings_routes, "AdminProviderService",
-                        lambda: pytest.fail("Unexpected success audit"))
+                        lambda *a, **kw: pytest.fail("Unexpected success payload"))
+    monkeypatch.setattr(settings_routes.AdminProviderService, "_audit_mutation",
+                        lambda *a, **kw: pytest.fail("Unexpected success audit"))
     with pytest.raises(HTTPException) as exc:
         if route == "connection":
             await settings_routes.update_model_settings(
                 settings_routes.ModelSettingsUpdateRequest(
                     provider="ollama", base_url="http://localhost:11434", model="test",
                 ),
-                current_user={"roles": ["admin"]},
+                current_user=authorized_infrastructure_actor,
             )
         else:
             await settings_routes.update_provider_chat_access(
                 "ollama", settings_routes.ProviderChatAccessRequest(provider_enabled=False),
-                current_user={"roles": ["admin"]},
+                current_user=authorized_infrastructure_actor,
             )
     assert exc.value.status_code == (409 if conflict else 503)
     assert "private filesystem error" not in str(exc.value.detail)
@@ -1588,17 +1947,23 @@ async def test_provider_persistence_failure_is_not_success(monkeypatch, route, c
 
 
 @pytest.mark.asyncio
-async def test_settings_save_failure_never_returns_confirmation(monkeypatch):
+async def test_settings_save_failure_never_returns_confirmation(
+    monkeypatch, authorized_infrastructure_actor, tenant_model_settings_store,
+):
+    endpoint = SimpleNamespace(base_url="http://host.docker.internal:11434")
+    provider = SimpleNamespace(endpoint=endpoint, authentication=None)
     monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
         apply_settings=lambda updates: False,
     ))
-    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace())
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: provider, update_provider=lambda name, updates: provider,
+    ))
     monkeypatch.setattr(settings_routes, "build_model_settings_payload",
-                        lambda: pytest.fail("Unexpected success payload"))
+                        lambda *a, **kw: pytest.fail("Unexpected success payload"))
     with pytest.raises(HTTPException) as exc:
         await settings_routes.update_model_settings(
-            settings_routes.ModelSettingsUpdateRequest(chat_response_mode="auto"),
-            current_user={"roles": ["admin"]},
+            settings_routes.ModelSettingsUpdateRequest(provider="ollama", base_url="http://localhost:11434"),
+            current_user=authorized_infrastructure_actor,
         )
     assert exc.value.status_code == 503
 
@@ -1623,7 +1988,9 @@ def test_settings_atomic_replace_failure_preserves_old_file(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_rejected_settings_do_not_survive_refresh_or_later_save(monkeypatch, tmp_path):
+async def test_rejected_settings_do_not_survive_refresh_or_later_save(
+    monkeypatch, tmp_path, authorized_infrastructure_actor, tenant_model_settings_store,
+):
     import json
     from ai_karen_engine.services.formatting import settings_manager as module
 
@@ -1632,10 +1999,14 @@ async def test_rejected_settings_do_not_survive_refresh_or_later_save(monkeypatc
     path.write_text(json.dumps(original), encoding="utf-8")
     monkeypatch.setattr(module, "get_secret_manager", lambda: object())
     manager = module.SettingsManager(settings_path=path)
+    endpoint = SimpleNamespace(base_url="http://host.docker.internal:11434")
+    provider = SimpleNamespace(endpoint=endpoint, authentication=None)
     monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: manager)
-    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace())
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: provider, update_provider=lambda name, updates: provider,
+    ))
     monkeypatch.setattr(settings_routes, "build_model_settings_payload",
-                        lambda: pytest.fail("Unexpected success payload"))
+                        lambda *a, **kw: pytest.fail("Unexpected success payload"))
 
     def fail_replace(*args):
         raise OSError("fixture replace failure")
@@ -1644,8 +2015,10 @@ async def test_rejected_settings_do_not_survive_refresh_or_later_save(monkeypatc
         patch.setattr(module.os, "replace", fail_replace)
         with pytest.raises(HTTPException) as exc:
             await settings_routes.update_model_settings(
-                settings_routes.ModelSettingsUpdateRequest(provider="ollama", model="rejected"),
-                current_user={"roles": ["admin"]},
+                settings_routes.ModelSettingsUpdateRequest(
+                    provider="ollama", model="rejected", base_url="http://localhost:11434",
+                ),
+                current_user=authorized_infrastructure_actor,
             )
         assert exc.value.status_code == 503
     assert manager.get_setting("model") == "old"
@@ -1657,7 +2030,9 @@ async def test_rejected_settings_do_not_survive_refresh_or_later_save(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_credential_failure_does_not_stage_workspace_settings(monkeypatch, tmp_path):
+async def test_credential_failure_does_not_stage_workspace_settings(
+    monkeypatch, tmp_path, authorized_infrastructure_actor, tenant_model_settings_store,
+):
     import json
     from ai_karen_engine.services.formatting import settings_manager as module
 
@@ -1667,12 +2042,14 @@ async def test_credential_failure_does_not_stage_workspace_settings(monkeypatch,
     monkeypatch.setattr(module, "get_secret_manager", lambda: object())
     manager = module.SettingsManager(settings_path=path)
     monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: manager)
-    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace())
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: SimpleNamespace(endpoint=None, authentication=None),
+    ))
     monkeypatch.setattr(settings_routes, "get_secret_manager", lambda: SimpleNamespace(set_secret=lambda *a, **kw: False))
     with pytest.raises(HTTPException) as exc:
         await settings_routes.update_model_settings(
             settings_routes.ModelSettingsUpdateRequest(provider="openai", model="rejected", api_key="fixture-key"),
-            current_user={"roles": ["admin"]},
+            current_user=authorized_infrastructure_actor,
         )
     assert exc.value.status_code == 503
     assert manager.get_setting("provider") == "ollama"
@@ -1777,8 +2154,12 @@ def test_provider_projection_uses_committed_connection_not_rolled_back_aliases()
     assert settings_routes._match_ollama_runtime_option(projected["base_url"], options).source == "container"
 
 
+
+
 @pytest.mark.asyncio
-async def test_partial_provider_commit_projects_new_endpoint_after_companion_failure(monkeypatch, tmp_path):
+async def test_partial_provider_commit_projects_new_endpoint_after_companion_failure(
+    monkeypatch, tmp_path, authorized_infrastructure_actor, tenant_model_settings_store,
+):
     from ai_karen_engine.services.formatting import settings_manager as module
 
     path = tmp_path / "settings.json"
@@ -1811,7 +2192,7 @@ async def test_partial_provider_commit_projects_new_endpoint_after_companion_fai
     with pytest.raises(HTTPException) as error:
         await settings_routes.update_model_settings(
             settings_routes.ModelSettingsUpdateRequest(provider="ollama", model="rejected", base_url="http://ollama:11434"),
-            current_user={"roles": ["admin"]},
+            current_user=authorized_infrastructure_actor,
         )
     assert error.value.status_code == 503
     assert manager.get_setting("model") == "old"
@@ -1857,6 +2238,8 @@ async def test_legacy_endpoint_alias_cannot_authorize_discovery(
     assert denied.value.status_code == (403 if explicit else 409)
 
 
+
+
 @pytest.mark.asyncio
 async def test_default_ollama_inventory_uses_provider_endpoint_not_legacy_runtime_source(monkeypatch):
     configured = "http://ollama:11434/v1"
@@ -1881,6 +2264,8 @@ async def test_default_ollama_inventory_uses_provider_endpoint_not_legacy_runtim
     result = await settings_routes.get_provider_models("ollama", current_user={"roles": ["admin"]})
     assert result["base_url"] == configured
     assert [model.id for model in result["models"]] == ["fixture:latest"]
+
+
 
 
 @pytest.mark.asyncio
@@ -1913,6 +2298,8 @@ async def test_explicit_backend_owned_ollama_preview_remains_authorized(monkeypa
     )
     assert result["base_url"] == preview
     assert provider.endpoint.base_url == configured
+
+
 
 
 @pytest.mark.parametrize("prefix", ["", "Bearer"])
@@ -1962,3 +2349,33 @@ async def test_ollama_inventory_rejects_inflight_provider_change(monkeypatch, ch
     with pytest.raises(HTTPException) as denied:
         await settings_routes.get_provider_models("ollama", current_user={"roles": ["admin"]})
     assert denied.value.status_code == 409
+
+
+
+@pytest.mark.parametrize("host_available,container_available,expected", [
+    (True, True, "container"),
+    (False, False, "container"),
+    (True, False, None),
+    (False, True, None),
+])
+def test_equivalent_runtime_labels_preserve_consistent_endpoint_health(
+    host_available, container_available, expected,
+):
+    options = [
+        settings_routes.RuntimeOptionPayload(
+            source=source, label=source, available=available, base_url=url,
+            status="Online" if available else "Offline", message="Observed",
+        )
+        for source, available, url in (
+            ("host", host_available, "http://ollama:11434/v1"),
+            ("container", container_available, "http://ollama:11434"),
+        )
+    ]
+    for ordered in (options, list(reversed(options))):
+        matched = settings_routes._match_ollama_runtime_option("http://ollama:11434/api", ordered)
+        if expected is None:
+            assert matched is None
+        else:
+            assert matched.source == expected
+            assert matched.available is container_available
+

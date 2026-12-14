@@ -5,7 +5,20 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from ai_karen_engine.api_routes.models import runtime_api
+from ai_karen_engine.api_routes.models import runtime_api, settings as model_settings
+
+TEST_TENANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+
+@pytest.fixture(autouse=True)
+def tenant_projection_store(monkeypatch):
+    from ai_karen_engine.database import tenant_manager
+
+    async def load(tenant_id):
+        assert tenant_id == TEST_TENANT_ID
+        return {}
+
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", load)
 
 
 def _settings_payload() -> dict[str, object]:
@@ -71,9 +84,9 @@ async def test_chat_catalog_lists_live_installed_ollama_models(
         assert base_url == "http://host.docker.internal:11434/v1"
         return [selected, alt]
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
     _mock_settings_inventory(monkeypatch, inventory)
-    current_user = SimpleNamespace(user_id="user-1", tenant_id="tenant-1")
+    current_user = SimpleNamespace(user_id="user-1", tenant_id=TEST_TENANT_ID)
     catalog = await runtime_api.get_runtime_provider_catalog(current_user=current_user)
 
     ollama = next(provider for provider in catalog.providers if provider.id == "ollama")
@@ -95,10 +108,10 @@ async def test_chat_catalog_fails_closed_when_ollama_discovery_is_unavailable(
     async def unavailable(base_url: str) -> list[str]:
         raise ConnectionError("Native Ollama unavailable")
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
     _mock_settings_inventory(monkeypatch, unavailable)
 
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID})
     ollama = next(provider for provider in catalog.providers if provider.id == "ollama")
     assert ollama.models == []
     assert ollama.selected_model is None
@@ -116,8 +129,8 @@ async def test_settings_failure_never_advertises_unverified_bootstrap_model(
     async def unavailable() -> dict[str, object]:
         raise ConnectionError("Settings storage unavailable")
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", unavailable)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", unavailable)
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID})
     assert catalog.catalog_version == "bootstrap"
     assert catalog.errors[0]["error_type"] == "settings_payload_failed"
     assert len(catalog.providers) == 1
@@ -137,8 +150,8 @@ async def test_empty_provider_settings_do_not_advertise_available_models(
     async def empty() -> dict[str, object]:
         return {"providers": []}
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", empty)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", empty)
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID})
     assert catalog.catalog_version == "bootstrap"
     assert not any(model.available for provider in catalog.providers for model in provider.models)
 
@@ -162,9 +175,9 @@ async def test_custom_manual_model_is_marked_configured_not_live(
         assert provider_id == "custom"
         return {"models": []}
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
     monkeypatch.setattr(runtime_api, "get_provider_models", no_live_inventory)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID})
     provider = next(item for item in catalog.providers if item.id == "custom")
     assert len(provider.models) == 1
     assert provider.models[0].id == "my-inference-model"
@@ -193,8 +206,8 @@ async def test_saved_custom_model_is_added_alongside_static_catalog(
             "selected_provider": "custom",
         }
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID})
     provider = next(item for item in catalog.providers if item.id == "custom")
     assert {model.id for model in provider.models} == {"custom-model", "user-model"}
     saved = next(model for model in provider.models if model.id == "user-model")
@@ -219,8 +232,8 @@ async def test_unconfigured_custom_provider_does_not_claim_saved_manual_model(
             "selected_provider": "custom",
         }
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID})
     provider = next(item for item in catalog.providers if item.id == "custom")
     assert provider.models == []
     assert provider.healthy is False
@@ -332,9 +345,9 @@ async def test_canonical_health_and_configuration_are_distinct(
     async def payload_for_catalog() -> dict[str, object]:
         return payload
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload_for_catalog)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload_for_catalog)
     catalog = await runtime_api.get_runtime_provider_catalog(
-        current_user={"roles": ["admin"]}
+        current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID}
     )
     runtime = catalog.providers[0]
     assert runtime.healthy is expected_healthy
@@ -379,9 +392,9 @@ async def test_runtime_catalog_distinguishes_real_failure_from_unknown(
         raise ConnectionError("unavailable")
 
     monkeypatch.setattr(runtime_api, "get_provider_models", unavailable)
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
     catalog = await runtime_api.get_runtime_provider_catalog(
-        current_user={"roles": ["admin"]}
+        current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID}
     )
     assert {entry.id: entry.health.status for entry in catalog.providers} == {
         "ollama": "unavailable", "openai": "unhealthy"
@@ -412,7 +425,7 @@ async def test_remote_provider_requires_live_models_before_chat_selection(
 
     async def live_models(name: str, *, current_user) -> dict[str, object]:
         assert name == "openai"
-        assert current_user == {"roles": ["admin"]}
+        assert current_user == {"roles": ["admin"], "tenant_id": TEST_TENANT_ID}
         return {
             "workspace_inventory_verified": True,
             "discovered_at": "2026-11-27T00:00:00+00:00",
@@ -422,9 +435,9 @@ async def test_remote_provider_requires_live_models_before_chat_selection(
             ],
         }
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
     monkeypatch.setattr(runtime_api, "get_provider_models", live_models)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID})
     provider = catalog.providers[0]
     assert provider.healthy is True
     assert provider.health.source == "workspace_inventory"
@@ -456,9 +469,9 @@ async def test_remote_catalog_outage_fails_closed_even_after_previous_good_healt
     async def unavailable(name: str, *, current_user):
         raise ConnectionError("Provider unavailable")
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
     monkeypatch.setattr(runtime_api, "get_provider_models", unavailable)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID})
     provider = catalog.providers[0]
     assert provider.healthy is False
     assert provider.models == []
@@ -490,8 +503,8 @@ async def test_local_model_cannot_be_chat_ready_without_configured_healthy_runti
             "selected_provider": "builtin_transformers",
         }
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID})
     provider = catalog.providers[0]
     assert provider.models[0].available is False
     assert catalog.default_model == "auto"
@@ -504,8 +517,8 @@ async def test_runtime_catalog_outage_does_not_expose_secret_exception_details(
     async def unavailable():
         raise RuntimeError("provider://admin:private-token@internal.invalid?key=private-token")
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", unavailable)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"]})
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", unavailable)
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID})
     assert catalog.catalog_version == "bootstrap"
     assert "private-token" not in catalog.model_dump_json()
     assert catalog.errors[0]["error_type"] == "settings_payload_failed"
@@ -568,10 +581,10 @@ async def test_nous_portal_chat_inventory_requires_verified_configuration_and_he
             }],
         }
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
     monkeypatch.setattr(runtime_api, "get_provider_models", live_models)
     catalog = await runtime_api.get_runtime_provider_catalog(
-        current_user={"roles": ["admin"]}
+        current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID}
     )
     provider = next(item for item in catalog.providers if item.id == "nous")
     assert provider.enabled is enabled
@@ -603,10 +616,10 @@ async def test_nous_catalog_does_not_claim_ready_when_live_discovery_fails(
     async def offline(provider_id: str, *, current_user):
         raise ConnectionError("unavailable")
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
     monkeypatch.setattr(runtime_api, "get_provider_models", offline)
     catalog = await runtime_api.get_runtime_provider_catalog(
-        current_user={"roles": ["admin"]}
+        current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID}
     )
     provider = catalog.providers[0]
     assert provider.healthy is False
@@ -626,9 +639,9 @@ async def test_admin_hidden_provider_never_advertises_chat_models(
     async def inventory(_url: str):
         return ["qwen2.5:7b"]
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", settings)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", settings)
     _mock_settings_inventory(monkeypatch, inventory)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["user"]})
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["user"], "tenant_id": TEST_TENANT_ID})
     provider = catalog.providers[0]
     assert provider.enabled is True
     assert provider.chat_enabled is False
@@ -652,9 +665,9 @@ async def test_admin_hidden_model_is_excluded_without_disabling_other_live_model
     async def inventory(_url: str):
         return ["goekdenizguelmez/JOSIEFIED-Qwen3:8b", "qwen2.5:7b"]
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", settings)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", settings)
     _mock_settings_inventory(monkeypatch, inventory)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["user"]})
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["user"], "tenant_id": TEST_TENANT_ID})
     provider = catalog.providers[0]
     assert {m.id: m.available for m in provider.models} == {
         "goekdenizguelmez/JOSIEFIED-Qwen3:8b": False,
@@ -663,7 +676,7 @@ async def test_admin_hidden_model_is_excluded_without_disabling_other_live_model
     assert catalog.default_model == "qwen2.5:7b"
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["normal", "saved_mismatch", "registration_aba", "wire_changed", "provider_changed", "provider_disabled", "provider_removed"])
+@pytest.mark.parametrize("scenario", ["normal", "saved_mismatch", "registration_aba", "wire_changed", "provider_changed", "provider_disabled", "provider_removed", "equivalent_labels", "conflicting_labels"])
 async def test_selected_ollama_native_probe_is_recorded_before_chat_availability(
     monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
@@ -749,7 +762,7 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
             registry.register_provider_endpoint(endpoint)
         if scenario == "wire_changed":
             monkeypatch.setenv("OLLAMA_BASE_URL", "http://other.local:11434/v1")
-        return [
+        options = [
             model_settings.RuntimeOptionPayload(
                 source="host",
                 label="Host",
@@ -759,15 +772,23 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
                 message="Observed",
             )
         ]
+        if scenario in {"equivalent_labels", "conflicting_labels"}:
+            options.append(model_settings.RuntimeOptionPayload(
+                source="container", label="Container",
+                available=probe_available if scenario == "equivalent_labels" else not probe_available,
+                base_url="http://host.docker.internal:11434",
+                status="Observed", message="Same normalized destination",
+            ))
+        return options
 
     monkeypatch.setattr(model_settings, "_get_ollama_runtime_options", runtime_options)
     assert monitor.get_provider_health("ollama").health_status == HealthStatus.UNKNOWN
 
     catalog = await runtime_api.get_runtime_provider_catalog(
-        current_user={"roles": ["user"]}
+        current_user={"roles": ["user"], "tenant_id": TEST_TENANT_ID}
     )
     item = next(provider for provider in catalog.providers if provider.id == "ollama")
-    if scenario != "normal":
+    if scenario not in {"normal", "equivalent_labels"}:
         if scenario in {"saved_mismatch", "provider_changed", "provider_disabled", "provider_removed"}:
             # The shared inventory owner now rejects stale admission as well.
             assert item.health.status == "degraded"
@@ -786,7 +807,7 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
 
     probe_available = False
     degraded = await runtime_api.get_runtime_provider_catalog(
-        current_user={"roles": ["user"]}
+        current_user={"roles": ["user"], "tenant_id": TEST_TENANT_ID}
     )
     item = next(provider for provider in degraded.providers if provider.id == "ollama")
     assert item.healthy is False
@@ -811,14 +832,88 @@ async def test_cloud_inventory_requires_request_scoped_observation(monkeypatch, 
             "models": [{"id": "live", "source": "provider_live"}],
         }
 
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", payload)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
     monkeypatch.setattr(runtime_api, "get_provider_models", inventory)
-    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["user"]})
+    catalog = await runtime_api.get_runtime_provider_catalog(current_user={"roles": ["user"], "tenant_id": TEST_TENANT_ID})
     provider = catalog.providers[0]
     assert provider.healthy is verified
     assert provider.models[0].available is verified
     assert catalog.default_model == ("live" if verified else "auto")
     assert provider.health.source == ("workspace_inventory" if verified else "registry")
+
+
+@pytest.mark.asyncio
+async def test_catalog_uses_each_authenticated_tenants_persisted_selection(monkeypatch):
+    from ai_karen_engine.database import tenant_manager
+
+    second = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    choices = {TEST_TENANT_ID: "qwen2.5:7b", second: "qwen3:4b"}
+    loads = []
+
+    async def load(tenant_id):
+        loads.append(tenant_id)
+        model = choices[tenant_id]
+        return {"provider": "ollama", "model": model, "provider_models": {"ollama": model}}
+
+    async def payload(tenant_model_settings=None):
+        assert tenant_model_settings is not None
+        model = tenant_model_settings["model"]
+        result = _settings_payload()
+        result["selected_model"] = model
+        result["providers"][0]["selected_model"] = tenant_model_settings["provider_models"]["ollama"]
+        return result
+
+    async def inventory(_url):
+        return list(choices.values())
+
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", load)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", payload)
+    _mock_settings_inventory(monkeypatch, inventory)
+    for tenant_id in (TEST_TENANT_ID, second, TEST_TENANT_ID):
+        catalog = await runtime_api.get_runtime_provider_catalog(
+            current_user={"roles": ["user"], "tenant_id": tenant_id},
+        )
+        assert catalog.default_provider == "ollama"
+        assert catalog.default_model == choices[tenant_id]
+        assert catalog.providers[0].selected_model == choices[tenant_id]
+    assert loads == [TEST_TENANT_ID, second, TEST_TENANT_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tenant_id", [None, "", "default", "legacy-tenant", "00000000-0000-0000-0000-000000000000"])
+async def test_catalog_refuses_invalid_tenant_before_projection(monkeypatch, tenant_id):
+    from fastapi import HTTPException
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Invalid tenant reached catalog projection")
+
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", forbidden)
+    with pytest.raises(HTTPException) as denied:
+        await runtime_api.get_runtime_provider_catalog(
+            current_user={"roles": ["user"], "tenant_id": tenant_id},
+        )
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_catalog_does_not_replace_unavailable_tenant_storage_with_global_default(monkeypatch):
+    from fastapi import HTTPException
+    from ai_karen_engine.database import tenant_manager
+
+    async def unavailable(tenant_id):
+        raise RuntimeError("private storage error")
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Failed tenant load reached global settings projection")
+
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", unavailable)
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", forbidden)
+    with pytest.raises(HTTPException) as failed:
+        await runtime_api.get_runtime_provider_catalog(
+            current_user={"roles": ["user"], "tenant_id": TEST_TENANT_ID},
+        )
+    assert failed.value.status_code == 503
+    assert "private" not in failed.value.detail
 
 
 @pytest.mark.asyncio
@@ -843,8 +938,8 @@ async def test_ollama_catalog_never_promotes_unadmitted_inventory(monkeypatch, s
             "models": [{"id": "fixture:latest", "is_installed": True, "source": "ollama_native"}],
         }
 
-    actor = {"roles": ["user"]}
-    monkeypatch.setattr(runtime_api, "build_model_settings_payload", settings)
+    actor = {"roles": ["user"], "tenant_id": TEST_TENANT_ID}
+    monkeypatch.setattr(model_settings, "build_model_settings_payload", settings)
     monkeypatch.setattr(runtime_api, "get_provider_models", discover)
     catalog = await runtime_api.get_runtime_provider_catalog(current_user=actor)
     item = catalog.providers[0]

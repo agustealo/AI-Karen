@@ -5,6 +5,8 @@ This module manages application settings including feature flags,
 copilot configuration, and validation of cloud feature requirements.
 """
 
+import copy
+from copy import deepcopy
 import json
 import logging
 import os
@@ -19,26 +21,37 @@ from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_REPO_SETTINGS_PATH = Path("src/ai_karen_engine/config/settings.json")
+
 
 class SettingsManager:
     """
-    Manages application settings with feature flag support and validation.
+    Manages deployment-level application settings with thread-safe atomic
+    persistence. Tenant-scoped workspace model settings are owned by
+    PostgreSQL public.tenants.settings, never mutable per-tenant JSON files.
     """
-    
+
     def __init__(self, settings_path: Optional[Path] = None):
         """
         Initialize settings manager.
-        
+
         Args:
-            settings_path: Path to settings.json file
+            settings_path: Path to settings.json file. When omitted, respects
+                KAREN_RUNTIME_SETTINGS_PATH so runtime mutations stay outside
+                Git-tracked source files, seeding read-only from the template.
         """
         self._lock = threading.RLock()
-        self.settings_path = settings_path or Path("src/ai_karen_engine/config/settings.json")
+        self._template_path = _DEFAULT_REPO_SETTINGS_PATH
+        if settings_path is not None:
+            self.settings_path = Path(settings_path)
+        else:
+            runtime_path = str(os.getenv("KAREN_RUNTIME_SETTINGS_PATH") or "").strip()
+            self.settings_path = Path(runtime_path) if runtime_path else _DEFAULT_REPO_SETTINGS_PATH
         self.secret_manager = get_secret_manager()
         self.settings: Dict[str, Any] = {}
         self._committed_settings: Dict[str, Any] = {}
         self._load_settings()
-    
+
     def _load_settings(self) -> None:
         """Load settings from JSON file."""
         with self._lock:
@@ -49,6 +62,13 @@ class SettingsManager:
                     self._normalize_settings()
                     self._committed_settings = deepcopy(self.settings)
                     logger.info(f"Loaded settings from {self.settings_path}")
+                elif self.settings_path != self._template_path and self._template_path.exists():
+                    with open(self._template_path, 'r', encoding='utf-8') as f:
+                        self.settings = json.load(f)
+                    self._normalize_settings()
+                    self._committed_settings = deepcopy(self.settings)
+                    self._save_settings()
+                    logger.info(f"Seeded runtime settings at {self.settings_path} from {self._template_path}")
                 else:
                     logger.warning(f"Settings file not found: {self.settings_path}")
                     self.settings = self._get_default_settings()
@@ -59,7 +79,7 @@ class SettingsManager:
                 logger.error(f"Failed to load settings: {e}")
                 self.settings = self._get_default_settings()
                 self._committed_settings = deepcopy(self.settings)
-    
+
     def _persist_candidate(self, candidate: Dict[str, Any]) -> bool:
         """Persist an isolated candidate before publishing it; caller holds lock."""
         temporary_path = None
@@ -154,13 +174,6 @@ class SettingsManager:
     def get_setting(self, key: str, default: Any = None) -> Any:
         """
         Get a setting value using dot notation.
-        
-        Args:
-            key: Setting key (supports dot notation like 'features.copilot_cloud_enabled')
-            default: Default value if key not found
-            
-        Returns:
-            Setting value or default
         """
         with self._lock:
             value = self.settings

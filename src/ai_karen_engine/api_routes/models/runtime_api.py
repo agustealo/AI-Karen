@@ -14,12 +14,12 @@ from ai_karen_engine.auth.session import get_current_user
 from ai_karen_engine.config.llm_provider_config import OPENAI_COMPATIBLE_PROVIDER_DEFAULTS
 from ai_karen_engine.api_routes.models.settings import (
     _discovery_url_key,
-    build_model_settings_payload,
+    get_model_settings,
     get_provider_models,
 )
 from ai_karen_engine.utils.dependency_checks import import_fastapi, import_pydantic
 
-APIRouter, Depends = import_fastapi("APIRouter", "Depends")
+APIRouter, Depends, HTTPException = import_fastapi("APIRouter", "Depends", "HTTPException")
 BaseModel, Field = import_pydantic("BaseModel", "Field")
 
 logger = logging.getLogger("kari.runtime_api")
@@ -130,7 +130,7 @@ async def get_runtime_provider_catalog(
     This is the ONE TRUE SOURCE for provider/model selection UI.
     """
     try:
-        settings_response = await build_model_settings_payload()
+        settings_response = await get_model_settings(current_user=current_user)
         runtime_config_hash = None
 
         catalog_providers = []
@@ -375,6 +375,9 @@ async def get_runtime_provider_catalog(
             fallback_order=fallback_order,
             runtime_config_hash=runtime_config_hash,
         )
+    except HTTPException:
+        # Invalid tenant identity and unavailable tenant storage are not defaults.
+        raise
     except Exception as e:
         logger.error(
             "runtime_provider_catalog_failed",

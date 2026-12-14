@@ -123,6 +123,19 @@ function normalizeChatResponseMode(value: unknown): ChatResponseMode {
     : 'streaming_first';
 }
 
+/** Tenant-scoped default choice. Never include shared provider infrastructure here. */
+export function buildWorkspaceDefaultSavePayload(params: {
+  provider: string;
+  model: string;
+  chatResponseMode: ChatResponseMode;
+}) {
+  return {
+    provider: params.provider,
+    model: params.model.trim(),
+    chat_response_mode: params.chatResponseMode,
+  };
+}
+
 function normalizeDisplayBaseUrl(address?: string | null): string {
   return (address || '').trim().replace(/\/api\/?$/, '').replace(/\/$/, '');
 }
@@ -205,7 +218,7 @@ export default function ModelSettings() {
   const [settings, setSettings] = useState<ModelSettingsResponse | null>(null);
   const [selectedProvider, setSelectedProvider] = useState('builtin_vllm');
   const [selectedModel, setSelectedModel] = useState('');
-  const [runtimeSource, setRuntimeSource] = useState<'host' | 'container'>('host');
+  const [runtimeSource, setRuntimeSource] = useState<'host' | 'container' | ''>('');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [isEditingApiKey, setIsEditingApiKey] = useState(false);
@@ -420,17 +433,15 @@ export default function ModelSettings() {
   useEffect(() => {
     if (!selectedProviderDetails) return;
     // No provider-model combination is chosen merely by opening Settings.
-    const selectedSource = selectedProviderDetails.runtime_source === 'container' ? 'container' : 'host';
-    const runtimeEndpoint = usesRuntimeOptions
-      ? selectedProviderDetails.runtime_options?.find((option) => option.source === selectedSource)?.base_url
-      : undefined;
-    const providerBaseUrl = runtimeEndpoint
-      ? normalizeDisplayBaseUrl(runtimeEndpoint)
-      : (selectedProviderDetails.base_url || selectedProviderDetails.default_base_url || '');
-    if (usesRuntimeOptions) {
-      setRuntimeSource(selectedSource);
-    }
-    setBaseUrl(usesRuntimeOptions ? providerBaseUrl : normalizeDisplayBaseUrl(providerBaseUrl));
+    const selectedSource = selectedProviderDetails.runtime_source === 'container'
+      ? 'container' : selectedProviderDetails.runtime_source === 'host' ? 'host' : '';
+    // Preserve the committed connection even when neither runtime label
+    // describes it. Selecting a different runtime requires explicit input.
+    const providerBaseUrl = normalizeDisplayBaseUrl(
+      selectedProviderDetails.base_url || selectedProviderDetails.default_base_url || '',
+    );
+    setRuntimeSource(usesRuntimeOptions ? selectedSource : '');
+    setBaseUrl(providerBaseUrl);
     setApiKey('');
     setIsEditingApiKey(false);
     setApiKeyValidationState('idle');
@@ -470,12 +481,6 @@ export default function ModelSettings() {
     workspaceDefault.isVerified,
     workspaceDefault.verifiedDefaultModel,
   ]);
-
-  useEffect(() => {
-    if (!usesRuntimeOptions) return;
-    if (!selectedRuntimeOption) return;
-    setBaseUrl(normalizeDisplayBaseUrl(selectedRuntimeOption.base_url));
-  }, [selectedProviderDetails, selectedRuntimeOption, usesRuntimeOptions]);
 
   useEffect(() => {
     if (!selectedProviderDetails?.requires_api_key || !isEditingApiKey) {
@@ -611,16 +616,27 @@ export default function ModelSettings() {
 
       // Connection edits never send a model identifier: the existing API
       // preserves the saved global choice until "Set as default" is explicit.
-      const response = await apiClient.put<ModelSettingsResponse>('/api/settings/model', {
-        provider: selectedProvider,
-        model: setWorkspaceDefault ? selectedModel.trim() : undefined,
-        base_url: selectedProviderDetails.supports_base_url_override ? baseUrl.trim() : undefined,
-        runtime_source: usesRuntimeOptions ? runtimeSource : undefined,
-        api_key: submittedApiKey || undefined,
-        api_key_header: selectedProviderDetails.supports_custom_auth ? apiKeyHeader.trim() : undefined,
-        api_key_prefix: selectedProviderDetails.supports_custom_auth ? apiKeyPrefix : undefined,
-        chat_response_mode: chatResponseMode,
-      });
+      const response = await apiClient.put<ModelSettingsResponse>(
+        '/api/settings/model',
+        setWorkspaceDefault
+          ? buildWorkspaceDefaultSavePayload({
+              provider: selectedProvider,
+              model: selectedModel,
+              chatResponseMode,
+            })
+          : {
+              // Infrastructure edits are a separate super-admin-gated action
+              // in multi-tenant deployments. Do not attach these fields to
+              // a tenant-local workspace-default update.
+              provider: selectedProvider,
+              base_url: selectedProviderDetails.supports_base_url_override ? baseUrl.trim() : undefined,
+              runtime_source: usesRuntimeOptions && runtimeSource ? runtimeSource : undefined,
+              api_key: submittedApiKey || undefined,
+              api_key_header: selectedProviderDetails.supports_custom_auth ? apiKeyHeader.trim() : undefined,
+              api_key_prefix: selectedProviderDetails.supports_custom_auth ? apiKeyPrefix : undefined,
+              chat_response_mode: chatResponseMode,
+            },
+      );
       if (setWorkspaceDefault) {
         applyNormalizedSettings(response);
       } else {
@@ -661,14 +677,14 @@ export default function ModelSettings() {
     try {
       const response = await apiClient.put<ModelSettingsResponse>('/api/settings/model', {
         provider: selectedProvider,
-        runtime_source: usesRuntimeOptions ? runtimeSource : undefined,
         clear_api_key: true,
       });
       applyNormalizedSettings(response);
       setApiKey('');
       toast({ title: 'API key removed', description: `${selectedProviderLabel || selectedProviderDetails.display_name} credentials cleared.` });
     } catch (error) {
-      toast({ title: 'Unable to clear API key', description: formatErrorMessage(error, 'Failed to clear credential.'), variant: 'destructive' });
+      toast({ title: 'Credential removal not confirmed', description: formatErrorMessage(error, 'Failed to clear credential.'), variant: 'destructive' });
+      await loadSettings();
     } finally { setIsClearingKey(false); }
   };
 
@@ -726,7 +742,8 @@ export default function ModelSettings() {
       setCustomProviderForm({ name: '', displayName: '', description: '', baseUrl: '', model: '', authHeader: 'Authorization', authPrefix: 'Bearer' });
       toast({ title: 'Custom provider registered', description: `${customProviderForm.displayName} must be verified before it is available in chat.` });
     } catch (error) {
-      toast({ title: 'Failed to add provider', description: formatErrorMessage(error, 'Could not create provider.'), variant: 'destructive' });
+      toast({ title: 'Provider registration not confirmed', description: formatErrorMessage(error, 'Could not create provider.'), variant: 'destructive' });
+      await loadSettings();
     } finally { setIsAddingCustom(false); }
   };
 
@@ -749,7 +766,7 @@ export default function ModelSettings() {
         <AlertDescription>
           <p className="font-semibold">Model settings are unavailable</p>
           <p className="mt-1">{settingsLoadError || 'Karen did not return a usable model configuration.'}</p>
-          <p className="mt-2">Your saved provider and model selection have not been changed by this screen.</p>
+          <p className="mt-2">The current saved provider and model selection could not be confirmed.</p>
           <Button type="button" variant="outline" className="mt-3" onClick={() => void loadSettings()}>
             <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" /> Retry loading settings
           </Button>

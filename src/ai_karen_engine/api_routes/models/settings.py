@@ -7,6 +7,7 @@ provider selection, encrypted API key storage, and local model discovery.
 
 from __future__ import annotations
 
+import inspect
 import re
 import asyncio
 import uuid
@@ -23,7 +24,13 @@ from urllib.parse import urlparse, urlunparse
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from ai_karen_engine.auth.rbac_middleware import Permission, require_permission
+from ai_karen_engine.auth.rbac_middleware import (
+    Permission,
+    require_permission,
+    require_provider_tenant_uuid as _require_model_settings_tenant_uuid,
+    is_shared_provider_deployment as _is_multi_tenant_deployment,
+    require_shared_provider_mutation as _require_shared_provider_mutation,
+)
 from ai_karen_engine.services.admin.admin_provider_service import AdminProviderService
 
 from ai_karen_engine.auth.session import get_current_user
@@ -813,12 +820,47 @@ async def delete_consumer_model_key(
     return {"locally_deleted": True, "provider_revocation_verified": False}
 
 
+async def _load_tenant_model_settings(tenant_id: str) -> Dict[str, Any]:
+    from ai_karen_engine.database.tenant_manager import (
+        ActiveTenantNotFound,
+        load_tenant_workspace_model_settings,
+    )
+
+    try:
+        return await load_tenant_workspace_model_settings(tenant_id)
+    except ActiveTenantNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active tenant not found",
+        ) from None
+    except Exception:
+        logger.warning(
+            "tenant_workspace_model_settings_read_failed",
+            extra={"tenant_id": tenant_id},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Tenant model settings storage is unavailable",
+        ) from None
+
+
+async def _build_payload_for_tenant(tenant_model_settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if (
+        tenant_model_settings
+        and "tenant_model_settings" in inspect.signature(build_model_settings_payload).parameters
+    ):
+        return await build_model_settings_payload(tenant_model_settings=tenant_model_settings)
+    return await build_model_settings_payload()
+
+
 @router.get("", response_model=ModelSettingsResponse)
 async def get_model_settings(
     current_user: Any = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Get all model settings including provider details."""
-    return await build_model_settings_payload()
+    tenant_id = _require_model_settings_tenant_uuid(current_user)
+    tenant_settings = await _load_tenant_model_settings(tenant_id)
+    return await _build_payload_for_tenant(tenant_settings)
 
 
 def _provider_write_conflict(manager: Any, provider_id: str) -> HTTPException:
@@ -848,6 +890,27 @@ async def update_model_settings(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin privileges required to update model settings",
         )
+
+    tenant_id = _require_model_settings_tenant_uuid(current_user)
+    mutates_global_infra = any(
+        value is not None
+        for value in (
+            request.base_url,
+            request.runtime_source,
+            request.api_key,
+            request.api_key_header,
+            request.api_key_prefix,
+            request.custom_headers,
+        )
+    ) or bool(request.clear_api_key)
+    # A missing tenant claim never grants infrastructure mutation authority.
+    # Production and multi-tenant deployments require super_admin regardless
+    # of whether the authenticated principal carries a tenant UUID.
+    if mutates_global_infra:
+        await _require_shared_provider_mutation(current_user)
+        # Verify the authenticated tenant actually exists before touching any
+        # shared provider, credential or deployment settings owner.
+        await _load_tenant_model_settings(tenant_id)
 
     settings = get_settings_manager()
     provider_manager = get_provider_config_manager()
@@ -880,8 +943,24 @@ async def update_model_settings(
         if _discovery_url_key(effective_base_url, ollama=True) != _discovery_url_key(option.base_url, ollama=True):
             raise HTTPException(status_code=400, detail="Runtime source and endpoint do not match")
 
+    # Workspace defaults are always tenant-owned. A settings request cannot
+    # fall back to deployment-global preferences when identity is malformed.
+    tenant_updates: Dict[str, Any] = {}
+    if request.provider and request.model:
+        normalized_provider = _normalize_provider_id(request.provider)
+        tenant_updates["provider"] = normalized_provider
+        tenant_updates["provider_models"] = {normalized_provider: request.model}
+    if request.chat_response_mode is not None:
+        tenant_updates["chat_response_mode"] = request.chat_response_mode
+    if request.model:
+        tenant_updates["model"] = request.model
+        tenant_updates["last_selected_model"] = request.model
+
     # Validate provider-owned connection changes before publishing settings
     # aliases or touching credentials. A provider write must not be swallowed.
+    # Shared configuration is committed only through its existing owners.
+    # Construct companion aliases locally; never expose staged values across
+    # the awaited PostgreSQL mutation below.
     auth_changes = {
         field: value for field, value in (
             ("api_key_header", request.api_key_header),
@@ -889,115 +968,115 @@ async def update_model_settings(
             ("custom_headers", request.custom_headers),
         ) if value is not None
     }
-    if (effective_base_url is not None or auth_changes or
-            request.api_key is not None or request.clear_api_key) and not request.provider:
-        raise HTTPException(status_code=400, detail="Provider ID is required for connection settings")
-    if request.provider and (effective_base_url is not None or auth_changes):
+    companion_updates: Dict[str, Any] = {}
+    if mutates_global_infra:
+        if not request.provider:
+            raise HTTPException(status_code=400, detail="Provider ID is required for connection settings")
         provider_id = _normalize_provider_id(request.provider)
-        try:
-            provider_config = provider_manager.get_provider(provider_id)
-            if provider_config is None:
-                raise HTTPException(status_code=404, detail="Unknown model provider")
-            updates = {}
-            if effective_base_url is not None:
-                if provider_config.endpoint is None:
-                    raise HTTPException(status_code=422, detail="Provider has no configurable endpoint")
-                endpoint = deepcopy(provider_config.endpoint)
-                endpoint.base_url = effective_base_url
-                updates["endpoint"] = endpoint
-            if auth_changes:
-                if provider_config.authentication is None:
-                    raise HTTPException(status_code=422, detail="Provider has no configurable authentication")
-                authentication = deepcopy(provider_config.authentication)
-                for field, value in auth_changes.items():
-                    setattr(authentication, field, value)
-                updates["authentication"] = authentication
-            provider_manager.update_provider(provider_id, updates)
-            # The provider commit survives any later credential or companion failure.
+        provider_config = provider_manager.get_provider(provider_id)
+        if provider_config is None:
+            raise HTTPException(status_code=404, detail="Unknown model provider")
+        provider_updates: Dict[str, Any] = {}
+        if effective_base_url is not None:
+            _discovery_url_key(effective_base_url, ollama=provider_id == "ollama")
+            if provider_config.endpoint is None:
+                raise HTTPException(status_code=422, detail="Provider has no configurable endpoint")
+            endpoint = deepcopy(provider_config.endpoint)
+            endpoint.base_url = effective_base_url
+            provider_updates["endpoint"] = endpoint
+            companion_updates[f"model_providers.{provider_id}.base_url"] = effective_base_url
+        if auth_changes:
+            if provider_config.authentication is None:
+                raise HTTPException(status_code=422, detail="Provider has no configurable authentication")
+            authentication = deepcopy(provider_config.authentication)
+            for field, value in auth_changes.items():
+                setattr(authentication, field, value)
+                companion_updates[f"model_providers.{provider_id}.{field}"] = value
+            provider_updates["authentication"] = authentication
+        if request.runtime_source is not None:
+            companion_updates["model_providers.ollama.runtime_source"] = request.runtime_source
+
+        if provider_updates:
+            try:
+                provider_manager.update_provider(provider_id, provider_updates)
+            except ProviderConfigurationWriteConflict:
+                raise _provider_write_conflict(provider_manager, provider_id) from None
+            except ValueError:
+                raise HTTPException(status_code=422, detail="Invalid provider configuration") from None
+            except Exception:
+                logger.warning("provider_connection_persistence_unavailable")
+                raise HTTPException(status_code=503, detail="Provider connection persistence unavailable") from None
             try:
                 get_registry().invalidate_provider_cache(provider_id)
             except Exception:
-                logger.warning("Provider cache invalidation unavailable")
-        except ProviderConfigurationWriteConflict:
-            raise _provider_write_conflict(provider_manager, provider_id) from None
-        except ValueError:
-            raise HTTPException(status_code=422, detail="Invalid provider configuration") from None
-        except HTTPException:
-            raise
-        except Exception:
-            logger.exception("Provider connection persistence unavailable")
-            raise HTTPException(status_code=503, detail="Provider connection persistence unavailable") from None
+                logger.warning("provider_cache_invalidation_unavailable")
 
-    # Finish credential persistence before staging any companion settings.
-    if request.api_key is not None or request.clear_api_key:
-        if not request.provider:
-            raise HTTPException(
-                status_code=400, detail="Provider ID is required when setting API key"
-            )
-
-        provider_id = _normalize_provider_id(request.provider)
-        secret_manager = get_secret_manager()
-        # Dynamically determine secret name if not in static mapping
-        secret_name = SECRET_NAMES.get(provider_id) or f"{provider_id.upper().replace('-', '_')}_API_KEY"
-
-        if secret_name:
-            if request.clear_api_key:
-                persisted = secret_manager.delete_secret(secret_name)
-            else:
-                persisted = secret_manager.set_secret(
-                    secret_name, request.api_key, description=f"{provider_id} API key"
-                )
+        if request.api_key is not None or request.clear_api_key:
+            secret_name = SECRET_NAMES.get(provider_id) or f"{provider_id.upper().replace('-', '_')}_API_KEY"
+            try:
+                secret_manager = get_secret_manager()
+                if request.clear_api_key:
+                    persisted = secret_manager.delete_secret(secret_name)
+                else:
+                    persisted = secret_manager.set_secret(
+                        secret_name, request.api_key, description=f"{provider_id} API key"
+                    )
+            except Exception:
+                persisted = False
             if not persisted:
                 raise HTTPException(
-                    status_code=503, detail="Credential persistence unavailable"
+                    status_code=503,
+                    detail="Credential persistence unavailable. Provider changes may already be committed; refresh before retrying.",
                 )
-            
-            # CRITICAL: Invalidate the registry cache so the new key is picked up immediately
             try:
                 get_registry().invalidate_provider_cache(provider_id)
-                logger.info(f"Invalidated provider cache for {provider_id} due to API key update")
-            except Exception as e:
-                logger.warning(f"Failed to invalidate provider cache for {provider_id}: {e}")
-
-    # All companion updates are request-local until the existing owner commits.
-    companion_updates: Dict[str, Any] = {}
-    if request.provider and request.model:
-        normalized_provider = _normalize_provider_id(request.provider)
-        companion_updates["provider"] = normalized_provider
-        companion_updates[f"model_providers.{normalized_provider}.last_model"] = request.model
-    if request.model:
-        companion_updates["model"] = request.model
-        companion_updates["last_selected_model"] = request.model
-    if request.chat_response_mode is not None:
-        companion_updates["chat_response_mode"] = request.chat_response_mode
-    if request.runtime_source is not None:
-        companion_updates["model_providers.ollama.runtime_source"] = request.runtime_source
-    if request.provider:
-        provider_id = _normalize_provider_id(request.provider)
-        if effective_base_url is not None:
-            companion_updates[f"model_providers.{provider_id}.base_url"] = effective_base_url
-        for field, value in auth_changes.items():
-            companion_updates[f"model_providers.{provider_id}.{field}"] = value
-
-    # Other stores may already have committed; invalidate even on failure.
-    if companion_updates and not settings.apply_settings(companion_updates):
-        if request.provider:
-            try:
-                get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
             except Exception:
-                logger.warning("Provider cache invalidation unavailable")
-        raise HTTPException(
-            status_code=503,
-            detail="Settings persistence unavailable. Some provider changes may already be committed; refresh before retrying.",
-        )
+                logger.warning("provider_cache_invalidation_unavailable")
 
+        if companion_updates and not settings.apply_settings(companion_updates):
+            raise HTTPException(
+                status_code=503,
+                detail="Settings persistence unavailable. Provider changes may already be committed; refresh before retrying.",
+            )
+
+    persisted_tenant_settings: Optional[Dict[str, Any]] = None
+    if tenant_updates:
+        from ai_karen_engine.database.tenant_manager import save_tenant_workspace_model_settings
+
+        try:
+            persisted_tenant_settings = await save_tenant_workspace_model_settings(
+                tenant_id, tenant_updates
+            )
+        except LookupError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=("Active tenant not found. Shared provider changes may already be committed; refresh before retrying."
+                        if mutates_global_infra else "Active tenant not found"),
+            ) from None
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from None
+        except Exception:
+            logger.warning(
+                "tenant_workspace_model_settings_write_failed",
+                extra={"tenant_id": tenant_id},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=("Tenant model settings persistence unavailable. Shared provider changes may already be committed; refresh before retrying."
+                        if mutates_global_infra else "Tenant model settings persistence unavailable"),
+            ) from None
     # Final global invalidation to be sure
     if request.provider:
         try:
             get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
         except: pass
 
-    return await build_model_settings_payload()
+    if persisted_tenant_settings is None:
+        persisted_tenant_settings = await _load_tenant_model_settings(tenant_id)
+    return await _build_payload_for_tenant(persisted_tenant_settings)
 
 
 @router.patch("/providers/{provider_id}/chat-access", response_model=ModelSettingsResponse)
@@ -1011,6 +1090,8 @@ async def update_provider_chat_access(
     Publication is distinct from provider health, credentials, available
     inventory, and RuntimePolicy. No secret material enters this endpoint.
     """
+    tenant_id = await _require_shared_provider_mutation(current_user)
+    tenant_settings = await _load_tenant_model_settings(tenant_id)
     normalized_id = _normalize_provider_id(provider_id)
     manager = get_provider_config_manager()
     provider = manager.get_provider(normalized_id)
@@ -1040,41 +1121,28 @@ async def update_provider_chat_access(
                 raise HTTPException(status_code=422, detail="Model is not in the configured or live inventory")
 
     try:
-        updated = manager.set_chat_controls(
+        AdminProviderService().persist_chat_controls(
             normalized_id,
+            operator_id=(
+                current_user.get("user_id") if isinstance(current_user, dict)
+                else getattr(current_user, "user_id", None)
+            ),
             provider_enabled=request.provider_enabled,
             chat_enabled=request.chat_enabled,
             model_id=request.model_id,
             model_enabled=request.model_enabled,
         )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Unknown model provider") from exc
     except ProviderConfigurationWriteConflict:
         raise _provider_write_conflict(manager, normalized_id) from None
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (OSError, RuntimeError) as exc:
-        logger.exception("Provider chat access persistence unavailable")
+        logger.warning("Provider chat access persistence unavailable")
         raise HTTPException(status_code=503, detail="Provider chat access persistence unavailable") from exc
 
-    # Reuse the existing administrative audit authority, never secret values.
-    AdminProviderService()._audit_mutation(
-        action="chat_access_changed",
-        provider_id=normalized_id,
-        operator_id=(
-            current_user.get("user_id") if isinstance(current_user, dict)
-            else getattr(current_user, "user_id", None)
-        ),
-        metadata={
-            "provider_enabled": updated.enabled,
-            "chat_enabled": updated.chat_enabled,
-            "model_id": request.model_id,
-            "model_enabled": request.model_enabled,
-        },
-    )
-    try:
-        get_registry().invalidate_provider_cache(normalized_id)
-    except Exception:
-        logger.warning("Provider cache invalidation unavailable for %s", normalized_id)
-    return await build_model_settings_payload()
+    return await _build_payload_for_tenant(tenant_settings)
 
 
 @router.get("/providers/{provider_id}/models", response_model=ProviderModelsResponse)
@@ -1422,11 +1490,19 @@ async def validate_provider_settings(
         return unverified
 
 
-async def build_model_settings_payload() -> Dict[str, Any]:
+async def build_model_settings_payload(
+    tenant_model_settings: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Build the canonical ModelSettingsResponse dictionary."""
     settings = get_settings_manager()
     provider_manager = get_provider_config_manager()
     discovery_service = get_model_discovery_service()
+    tenant_ws = tenant_model_settings if isinstance(tenant_model_settings, dict) else {}
+    tenant_provider_models = (
+        tenant_ws.get("provider_models")
+        if isinstance(tenant_ws.get("provider_models"), dict)
+        else {}
+    )
 
     # Health has one runtime owner. Never instantiate the retired config-side
     # health manager just to build a consumer settings payload.
@@ -1438,8 +1514,10 @@ async def build_model_settings_payload() -> Dict[str, Any]:
     health_monitor = canonical_registry.health_monitor
 
     all_providers = provider_manager.list_providers()
-    active_provider_id = _normalize_provider_id(settings.get_setting("provider"))
-    active_model = settings.get_setting("model")
+    active_provider_id = _normalize_provider_id(
+        tenant_ws.get("provider") or settings.get_setting("provider")
+    )
+    active_model = tenant_ws.get("model") or settings.get_setting("model")
 
     providers_payload = []
     for provider in all_providers:
@@ -1631,7 +1709,12 @@ async def build_model_settings_payload() -> Dict[str, Any]:
             api_key_configured=api_key_status == "configured",
             api_key_env_var=provider.authentication.api_key_env_var if provider.authentication else None,
             models=p_models,
-            selected_model=_normalize_selected_model_for_provider(provider.name, override.get("last_model") or provider.default_model),
+            selected_model=_normalize_selected_model_for_provider(
+                provider.name,
+                tenant_provider_models.get(provider.name)
+                or override.get("last_model")
+                or provider.default_model,
+            ),
             base_url=override.get("base_url"),
             api_key_header=str(override.get("api_key_header", provider.authentication.api_key_header if provider.authentication else "Authorization")),
             api_key_prefix=str(override.get("api_key_prefix", provider.authentication.api_key_prefix if provider.authentication else "Bearer")),
@@ -1675,7 +1758,7 @@ async def build_model_settings_payload() -> Dict[str, Any]:
         "fallback_hierarchy": list(settings.get_setting("llm_providers.fallback_hierarchy") or [
             "builtin_transformers", "fallback", "openai", "gemini"
         ]),
-        "chat_response_mode": settings.get_setting("chat_response_mode", "streaming_first"),
+        "chat_response_mode": tenant_ws.get("chat_response_mode") or settings.get_setting("chat_response_mode", "streaming_first"),
     }
 
 
@@ -1707,7 +1790,14 @@ def _match_ollama_runtime_option(base_url: Optional[str], options: List[RuntimeO
     try:
         target = _discovery_url_key(base_url, ollama=True)
         matches = [option for option in options if _discovery_url_key(option.base_url, ollama=True) == target]
-        return matches[0] if len(matches) == 1 else None
+        if not matches:
+            return None
+        # Equivalent labels are observations of the same destination, not
+        # distinct installations. Never promote conflicting observations.
+        if any(option.available != matches[0].available for option in matches):
+            return None
+        # Prefer the container label when both aliases describe it.
+        return next((option for option in matches if option.source == OLLAMA_CONTAINER_RUNTIME), matches[0])
     except (HTTPException, ValueError):
         return None
 
@@ -1869,20 +1959,26 @@ async def add_custom_openai_provider(
     request: Dict[str, Any],
     current_user: Any = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Add a new custom OpenAI-compatible provider."""
-    # Simplified version for now
+    """Register a shared provider without changing any workspace default."""
+    tenant_id = await _require_shared_provider_mutation(current_user)
+    tenant_settings = await _load_tenant_model_settings(tenant_id)
     name = request.get("name")
     display_name = request.get("display_name")
     base_url = request.get("base_url")
     model_id = request.get("model")
     
-    if not name or not base_url or not model_id:
+    if any(not isinstance(value, str) or not value.strip() for value in (name, base_url, model_id)):
         raise HTTPException(status_code=400, detail="Name, base_url, and model are required")
-
-    provider_manager = get_provider_config_manager()
-    settings = get_settings_manager()
-    
+    # Reuse the endpoint validator; credentials and query strings cannot be
+    # embedded in a registered connection URL.
+    _discovery_url_key(base_url)
     normalized_name = _normalize_provider_id(name)
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", normalized_name):
+        raise HTTPException(status_code=400, detail="Invalid custom provider identifier")
+    provider_manager = get_provider_config_manager()
+    if provider_manager.get_provider(normalized_name) is not None:
+        raise HTTPException(status_code=409, detail="Provider already exists")
+    settings = get_settings_manager()
     
     # Create config
     provider = ProviderConfig(
@@ -1912,24 +2008,33 @@ async def add_custom_openai_provider(
         capabilities={"custom_endpoint"},
     )
 
-    provider_manager.add_provider(provider)
-    
+    try:
+        provider_manager.add_provider(provider)
+    except Exception:
+        logger.warning("custom_provider_registration_persistence_unavailable")
+        raise HTTPException(status_code=503, detail="Provider registration persistence unavailable") from None
+
     # Invalidate registry cache for the new provider
     try:
         from ai_karen_engine.integrations.llm_registry import get_registry
         get_registry().invalidate_provider_cache(normalized_name)
     except: pass
 
-    if not settings.apply_settings({
-        "provider": provider.name,
-        "model": model_id,
+    companion_persisted = settings.apply_settings({
         f"model_providers.{provider.name}.base_url": base_url,
         f"model_providers.{provider.name}.api_key_header": provider.authentication.api_key_header,
         f"model_providers.{provider.name}.api_key_prefix": provider.authentication.api_key_prefix,
-    }):
-        raise HTTPException(status_code=503, detail="Provider may be registered; settings persistence unavailable. Refresh before retrying.")
+    })
 
-    return await build_model_settings_payload()
+    AdminProviderService()._audit_mutation(
+        action="register_custom_provider",
+        provider_id=normalized_name,
+        operator_id=(current_user.get("user_id") if isinstance(current_user, dict)
+                     else getattr(current_user, "user_id", None)),
+    )
+    if not companion_persisted:
+        raise HTTPException(status_code=503, detail="Provider registered; settings persistence unavailable. Refresh before retrying.")
+    return await _build_payload_for_tenant(tenant_settings)
 
 
 class ProviderSettingsValidationResponse(BaseModel):

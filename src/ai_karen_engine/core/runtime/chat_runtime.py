@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict,
 
 from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.core.logging import get_logger
+from ai_karen_engine.core.contracts.continuity import DIRECT_CONTINUITY_QUESTION_CUES
 from ai_karen_engine.core.cortex.routing_intents import ATTACHED_DOCUMENT_INTENT
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
@@ -853,6 +854,59 @@ class ChatRuntime:
         request.persona_snapshot = snapshot
         return snapshot
 
+    async def _apply_tenant_and_application_model_settings(
+        self, request: ChatExecutionRequest
+    ) -> None:
+        """Apply durable PostgreSQL tenant defaults first, then deployment defaults."""
+        if request.preferred_provider or request.preferred_model:
+            return
+        raw_tenant = str(getattr(getattr(request, "context", None), "tenant_id", "") or "").strip()
+        if raw_tenant and raw_tenant.lower() != "default":
+            try:
+                parsed = uuid.UUID(raw_tenant)
+            except ValueError:
+                parsed = None
+            if parsed is not None and parsed.int != 0:
+                try:
+                    from ai_karen_engine.database.tenant_manager import (
+                        load_tenant_workspace_model_settings,
+                    )
+                    from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                        get_provider_registry_service,
+                    )
+
+                    tenant_ws = await load_tenant_workspace_model_settings(parsed)
+                    provider = str(tenant_ws.get("provider") or "").strip()
+                    model = str(tenant_ws.get("model") or "").strip()
+                    provider_models = (
+                        tenant_ws.get("provider_models")
+                        if isinstance(tenant_ws.get("provider_models"), dict)
+                        else {}
+                    )
+                    if (
+                        provider
+                        and model
+                        and model != "auto"
+                        and provider_models.get(provider) == model
+                    ):
+                        registry = get_provider_registry_service()
+                        provider_id = registry.canonicalize_provider_id(provider)
+                        endpoint = registry.get_provider_endpoint(provider_id)
+                        if endpoint is not None and endpoint.enabled:
+                            request.preferred_provider = provider_id
+                            request.preferred_model = model
+                            request.metadata["model_selection_source"] = "tenant_settings"
+                            return
+                except Exception as exc:
+                    logger.warning(
+                        "tenant_model_selection_unavailable",
+                        extra={
+                            "error_type": type(exc).__name__,
+                            "correlation_id": request.context.correlation_id,
+                        },
+                    )
+        self._apply_selected_model_settings(request)
+
     @staticmethod
     def _apply_selected_model_settings(request: ChatExecutionRequest) -> None:
         """Apply an explicitly saved application model choice inside runtime.
@@ -966,7 +1020,7 @@ class ChatRuntime:
             )
 
         # Runtime owns configured defaults; transport and UI never force them.
-        self._apply_selected_model_settings(request)
+        await self._apply_tenant_and_application_model_settings(request)
 
         # Do not read prior conversation or personal context while gated.
         await self._freeze_persona_snapshot(request)
@@ -1833,7 +1887,7 @@ class ChatRuntime:
             return
 
         # Match HTTP ordering: runtime availability gate precedes context access.
-        self._apply_selected_model_settings(request)
+        await self._apply_tenant_and_application_model_settings(request)
         await self._freeze_persona_snapshot(request)
         try:
             await self._prepare_conversation_continuation(request)
@@ -8554,6 +8608,67 @@ class ChatRuntime:
                 break
         return items
 
+    @staticmethod
+    def _select_prompt_continuity_items(
+        prompt_messages: List[Dict[str, Any]],
+        continuity_items: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Include continuity candidates only when relevant to the turn or urgent.
+
+        Uses existing CORTEX reason_codes/urgency metadata and explicit
+        resumption cues so unrelated ordinary queries do not pay ~380 uncached
+        prompt tokens for irrelevant continuity scaffolding while keeping
+        request/terminal metadata and learning lineage complete.
+        """
+        if not continuity_items:
+            return []
+        latest_user_text = ""
+        for msg in reversed(prompt_messages):
+            if msg.get("role") == "user":
+                latest_user_text = str(msg.get("content") or "").strip().casefold()
+                break
+        explicit_cues = (
+            *DIRECT_CONTINUITY_QUESTION_CUES,
+            "continue",
+            "resume",
+            "pick up",
+            "where were we",
+            "left off",
+            "what next",
+            "what should i do",
+            "my tasks",
+            "open loop",
+            "agenda",
+            "todo",
+            "to-do",
+            "pending",
+            "follow-up",
+            "remind",
+        )
+        if any(cue in latest_user_text for cue in explicit_cues):
+            return list(continuity_items)
+
+        selected: List[Dict[str, Any]] = []
+        for item in continuity_items:
+            reason_codes = {
+                str(code).strip().casefold()
+                for code in (item.get("reason_codes") or [])
+                if code
+            }
+            urgency = str(item.get("urgency") or "normal").strip().casefold()
+            if (
+                "current_request_match" in reason_codes
+                or "overdue" in reason_codes
+                or "due_soon" in reason_codes
+                or "goal_at_risk" in reason_codes
+                or "due_within_day" in reason_codes
+                # The canonical continuity ranker emits "high" for an at-risk
+                # goal or a due-within-day task. Never drop that evidence.
+                or urgency in {"high", "urgent", "critical", "overdue"}
+            ):
+                selected.append(item)
+        return selected
+
     async def _assemble_prompt_with_telemetry(
         self,
         request: ChatExecutionRequest,
@@ -8660,7 +8775,9 @@ class ChatRuntime:
                 []
                 if suppress_continuity
                 else (
-                    list(continuity_items)
+                    ChatRuntime._select_prompt_continuity_items(
+                        prompt_messages, list(continuity_items)
+                    )
                     if decision.memory_recall_required
                     else []
                 )

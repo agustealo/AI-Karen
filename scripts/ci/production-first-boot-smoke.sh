@@ -30,6 +30,7 @@ ADMIN_PASSWORD="BetaSmoke!Pass9Z"
 ADMIN_NAME="Beta Smoke Owner"
 BASE_URL="http://127.0.0.1:${HOST_PORT}"
 COOKIE_JAR="$(mktemp)"
+PLATFORM_COOKIE_JAR="$(mktemp)"
 API_LOG="$(mktemp)"
 DUPLICATE_BODY="$(mktemp)"
 LIVE_MODEL_BASE_URL="${KAREN_SMOKE_LIVE_MODEL_BASE_URL:-}"
@@ -112,7 +113,7 @@ else
 fi
 
 cleanup() {
-  rm -f "${COOKIE_JAR}" "${API_LOG}" "${DUPLICATE_BODY}"
+  rm -f "${COOKIE_JAR}" "${PLATFORM_COOKIE_JAR}" "${API_LOG}" "${DUPLICATE_BODY}"
   docker rm -f "${API_CONTAINER}" >/dev/null 2>&1 || true
   docker rm -f "${REDIS_CONTAINER}" >/dev/null 2>&1 || true
   docker rm -f "${POSTGRES_CONTAINER}" >/dev/null 2>&1 || true
@@ -675,11 +676,103 @@ if [[ -n "${LIVE_MODEL_BASE_URL}" && ( "${LIVE_MODEL_PROVIDER}" == "ollama" || "
     c3c_session="kcog_c3c_$("${PYTHON_BIN}" -c 'import uuid; print(uuid.uuid4().hex)')"
     c3c_args=(--session-id "${c3c_session}")
   fi
+  # A tenant administrator must not mutate shared provider infrastructure.
+  # Provision a distinct platform principal ONLY inside this fresh disposable
+  # database using canonical AuthService creation, never an HTTP role grant.
+  platform_password="$("${PYTHON_BIN}" -c 'import secrets; print("Aa9!" + secrets.token_hex(24))')"
+  platform_email="ollama-platform-smoke@example.invalid"
+  smoke_tenant="$(printf '%s' "${me_after_restart}" | "${PYTHON_BIN}" -c 'import json,sys,uuid; print(uuid.UUID(json.load(sys.stdin)["tenant_id"]))')"
+  smoke_owner="$(printf '%s' "${me_after_restart}" | "${PYTHON_BIN}" -c 'import json,sys,uuid; print(uuid.UUID(json.load(sys.stdin)["user_id"]))')"
+  docker exec -i \
+    -e KAREN_CI_OLLAMA_PLATFORM_FIXTURE=enabled \
+    -e "KAREN_SMOKE_PLATFORM_PASSWORD=${platform_password}" \
+    -e "KAREN_SMOKE_PLATFORM_EMAIL=${platform_email}" \
+    -e "KAREN_SMOKE_PLATFORM_TENANT=${smoke_tenant}" \
+    -e "KAREN_SMOKE_PLATFORM_OWNER=${smoke_owner}" \
+    "${API_CONTAINER}" python - >/dev/null 2>&1 <<'PY' || {
+import asyncio
+import os
+import uuid
+from urllib.parse import urlsplit
+
+async def main():
+    expected = {
+        "KAREN_CI_OLLAMA_PLATFORM_FIXTURE": "enabled",
+        "ENVIRONMENT": "production",
+        "AUTH_DEV_MODE": "false",
+        "AUTH_ALLOW_DEV_LOGIN": "false",
+        "KARI_AUTH_BYPASS": "false",
+        "AUTH_ENABLE_SESSION_VALIDATION": "true",
+    }
+    if any(os.environ.get(key) != value for key, value in expected.items()):
+        raise RuntimeError("Disposable platform fixture required")
+    host = os.environ.get("POSTGRES_HOST", "")
+    if not host.startswith("karen-beta-postgres-"):
+        raise RuntimeError("Non-disposable database")
+    for key in ("DATABASE_URL", "POSTGRES_URL", "AUTH_DATABASE_URL"):
+        target = urlsplit(os.environ[key])
+        if (target.hostname != host or target.port != 5432
+                or target.path != "/karen_beta_smoke" or target.query or target.fragment):
+            raise RuntimeError("Non-disposable database target")
+    email = os.environ["KAREN_SMOKE_PLATFORM_EMAIL"]
+    if email != "ollama-platform-smoke@example.invalid":
+        raise RuntimeError("Unexpected fixture email")
+    tenant = uuid.UUID(os.environ["KAREN_SMOKE_PLATFORM_TENANT"])
+    owner = uuid.UUID(os.environ["KAREN_SMOKE_PLATFORM_OWNER"])
+
+    from sqlalchemy import select, text
+    from ai_karen_engine.auth.rbac_middleware import Role
+    from ai_karen_engine.database.models import AuthUser
+    from ai_karen_engine.persistence.postgres import get_postgres_engine
+    from ai_karen_engine.services.auth.auth_service import AuthService, UserRole
+
+    engine = get_postgres_engine()
+    auth = AuthService()
+    try:
+        for url in (engine.engine.url, engine.async_engine.url, auth._get_db_client().async_engine.url):
+            if url.host != host or url.database != "karen_beta_smoke" or url.port != 5432:
+                raise RuntimeError("Resolved database is not disposable")
+        async with engine.async_session_factory() as session:
+            async with session.begin():
+                if (await session.execute(text("SELECT current_database()"))).scalar_one() != "karen_beta_smoke":
+                    raise RuntimeError("Unexpected database")
+                accounts = (await session.execute(select(AuthUser))).scalars().all()
+                if len(accounts) != 1:
+                    raise RuntimeError("Fresh single-owner database required")
+                current = accounts[0]
+                if (current.user_id != owner or current.tenant_id != tenant
+                        or set(current.roles or []) != {"admin", "user"} or not current.is_active):
+                    raise RuntimeError("Original bootstrap identity not verified")
+                fixture = await auth.create_user_in_transaction(
+                    session, email=email, password=os.environ["KAREN_SMOKE_PLATFORM_PASSWORD"],
+                    full_name="Disposable Ollama platform fixture", tenant_id=str(tenant),
+                    roles=[Role.SUPER_ADMIN.value, UserRole.USER], is_verified=True,
+                )
+                if (fixture.id == str(owner) or fixture.tenant_id != str(tenant)
+                        or set(fixture.roles) != {"super_admin", "user"} or not fixture.is_verified):
+                    raise RuntimeError("Fixture role or identity not verified")
+    finally:
+        await auth.stop()
+        await engine.cleanup()
+
+asyncio.run(main())
+PY
+    echo "Disposable platform fixture creation failed" >&2
+    exit 1
+  }
+  # The real login/session path must subsequently resolve the persisted roles.
+  # The original owner cookie is untouched and remains the inference principal.
+  curl -fsS -c "${PLATFORM_COOKIE_JAR}" \
+    -H 'Content-Type: application/json' \
+    -d "{\"email\":\"${platform_email}\",\"password\":\"${platform_password}\"}" \
+    "${BASE_URL}/api/auth/login" >/dev/null
+  unset platform_password
   "${PYTHON_BIN}" scripts/ci/ollama_settings_live_proof.py \
     --api-url "${BASE_URL}" \
     --ollama-url "${LIVE_MODEL_BASE_URL}" \
     --backend-ollama-url "${container_model_url}" \
     --cookie-file "${COOKIE_JAR}" \
+    --platform-cookie-file "${PLATFORM_COOKIE_JAR}" \
     --model "${LIVE_MODEL_NAME}" \
     --timeout "${LIVE_MODEL_TIMEOUT_SECONDS}" "${c3c_args[@]}" || {
       # Report only pre-redacted runtime callsite diagnostics, never full API logs.

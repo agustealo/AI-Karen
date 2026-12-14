@@ -85,7 +85,7 @@ class CreateUserRequest(BaseModel):
     email: str
     password: str = Field(..., min_length=8)
     full_name: str = Field(..., min_length=1)
-    roles: Optional[list] = Field(default=["user"])
+    roles: Optional[List[UserRole]] = Field(default_factory=lambda: [UserRole.USER])
 
 
 class UserResponse(BaseModel):

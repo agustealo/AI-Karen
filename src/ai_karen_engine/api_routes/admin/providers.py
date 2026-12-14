@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from ai_karen_engine.auth.rbac_middleware import (
     Permission,
     require_permission,
+    require_shared_provider_mutation,
 )
 from ai_karen_engine.services.admin.admin_provider_service import AdminProviderService
 
@@ -102,19 +103,19 @@ async def enable_admin_provider(
     provider_id: str,
     current_user: Dict[str, Any] = Depends(require_permission(Permission.ADMIN_PROVIDERS_MANAGE)),
 ):
-    """Enable a provider (admin manage)."""
+    """Persist shared provider enablement; does not attest runtime availability."""
+    await require_shared_provider_mutation(current_user)
     try:
-        from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
-        registry = get_provider_registry_service()
-        ok = registry.enable_provider(provider_id)
-        if not ok:
-            raise HTTPException(status_code=404, detail="Provider not found")
-        return {"success": True, "provider": provider_id, "enabled": True}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("Enable provider failed: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        updated = get_admin_provider_service().persist_chat_controls(
+            provider_id, operator_id=current_user.get("user_id"), provider_enabled=True,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Provider not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="Provider control rejected") from exc
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail="Provider control persistence unavailable") from exc
+    return {"success": True, "provider": provider_id, "enabled": updated.enabled}
 
 
 @router.post("/{provider_id}/disable")
@@ -122,19 +123,19 @@ async def disable_admin_provider(
     provider_id: str,
     current_user: Dict[str, Any] = Depends(require_permission(Permission.ADMIN_PROVIDERS_MANAGE)),
 ):
-    """Disable a provider (admin manage)."""
+    """Persist shared provider enablement; does not attest runtime availability."""
+    await require_shared_provider_mutation(current_user)
     try:
-        from ai_karen_engine.core.model_runtime.provider_registry_service import get_provider_registry_service
-        registry = get_provider_registry_service()
-        ok = registry.disable_provider(provider_id)
-        if not ok:
-            raise HTTPException(status_code=404, detail="Provider not found")
-        return {"success": True, "provider": provider_id, "disabled": True}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("Disable provider failed: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        updated = get_admin_provider_service().persist_chat_controls(
+            provider_id, operator_id=current_user.get("user_id"), provider_enabled=False,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Provider not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="Provider control rejected") from exc
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail="Provider control persistence unavailable") from exc
+    return {"success": True, "provider": provider_id, "disabled": not updated.enabled}
 
 
 @router.get("/system/status")

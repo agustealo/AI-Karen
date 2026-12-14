@@ -19,6 +19,7 @@ from ai_karen_engine.core.model_runtime.provider_registry_service import (
     get_provider_registry_service,
 )
 from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint
+from ai_karen_engine.config.llm_provider_config import ProviderConfig, get_provider_config_manager
 from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.services.audit.audit_logging import (
     AuditEvent,
@@ -75,6 +76,54 @@ class AdminProviderService:
             },
         )
         self._audit.log_audit_event(event)
+
+    def persist_chat_controls(
+        self,
+        provider_id: str,
+        *,
+        operator_id: Optional[str],
+        provider_enabled: Optional[bool] = None,
+        chat_enabled: Optional[bool] = None,
+        model_id: Optional[str] = None,
+        model_enabled: Optional[bool] = None,
+    ) -> ProviderConfig:
+        """Persist shared configuration for an already-authorized administrative caller.
+
+        The caller must enforce RBAC and shared-provider scope before entering.
+        Model visibility callers must first verify the requested model inventory.
+        This receipt describes persisted configuration, not runtime health,
+        model qualification, or cancellation of an in-flight inference.
+        """
+        manager = get_provider_config_manager()
+        if manager.get_provider(provider_id) is None:
+            raise LookupError("Unknown model provider")
+        updated = manager.set_chat_controls(
+            provider_id,
+            provider_enabled=provider_enabled,
+            chat_enabled=chat_enabled,
+            model_id=model_id,
+            model_enabled=model_enabled,
+        )
+        self._audit_mutation(
+            action="chat_access_changed",
+            provider_id=provider_id,
+            operator_id=operator_id,
+            metadata={
+                "provider_enabled": updated.enabled,
+                "chat_enabled": updated.chat_enabled,
+                "model_id": model_id,
+                "model_enabled": model_enabled,
+            },
+        )
+        # Preserve the existing compatibility-cache invalidation. The durable
+        # config manager publishes its own change listeners after saving.
+        try:
+            from ai_karen_engine.integrations.llm_registry import get_registry
+
+            get_registry().invalidate_provider_cache(provider_id)
+        except Exception:
+            logger.warning("Provider cache invalidation unavailable for %s", provider_id)
+        return updated
 
     def list_providers(
         self,
