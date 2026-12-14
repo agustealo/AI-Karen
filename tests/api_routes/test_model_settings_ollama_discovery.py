@@ -1774,7 +1774,7 @@ async def test_compatibility_provider_switches_share_persistent_owner(tmp_path, 
     actor = {"roles": ["super_admin"], "tenant_id": TEST_TENANT_ID, "user_id": "operator"}
     for operation, enabled, field in (
         (legacy_routes.enable_provider, True, "disabled"),
-        (admin_routes.disable_admin_provider, False, "enabled"),
+        (admin_routes.disable_admin_provider, False, "disabled"),
         (admin_routes.enable_admin_provider, True, "enabled"),
         (legacy_routes.disable_provider, False, "disabled"),
     ):

@@ -135,7 +135,7 @@ async def disable_admin_provider(
         raise HTTPException(status_code=409, detail="Provider control rejected") from exc
     except (OSError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail="Provider control persistence unavailable") from exc
-    return {"success": True, "provider": provider_id, "enabled": updated.enabled}
+    return {"success": True, "provider": provider_id, "disabled": not updated.enabled}
 
 
 @router.get("/system/status")
