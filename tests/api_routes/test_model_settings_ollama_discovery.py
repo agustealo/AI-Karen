@@ -1592,3 +1592,108 @@ async def test_kperf01b2c_discovery_refresh_is_opt_in_and_non_authoritative(
     else:
         registry.refresh_workload_residency.assert_not_called()
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("roles,environment,count,tenant_id", [
+    (["user"], "production", 1, TEST_TENANT_ID),
+    (["user"], "development", 1, TEST_TENANT_ID),
+    (["admin"], "production", 1, TEST_TENANT_ID),
+    (["admin"], "development", 2, TEST_TENANT_ID),
+    (["admin"], "development", 0, TEST_TENANT_ID),
+    (["super_admin"], "production", 1, "invalid"),
+])
+async def test_custom_provider_registration_denies_unscoped_or_unprivileged_actor(
+    monkeypatch, roles, environment, count, tenant_id,
+):
+    from ai_karen_engine.database import tenant_manager
+
+    async def active():
+        return count
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Denied custom registration reached shared provider state")
+
+    monkeypatch.setenv("ENVIRONMENT", environment)
+    monkeypatch.setattr(tenant_manager, "count_active_tenants", active)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", forbidden)
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", forbidden)
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.add_custom_openai_provider(
+            {"name": "custom-test", "base_url": "http://localhost:8000/v1", "model": "model-a"},
+            current_user={"roles": roles, "tenant_id": tenant_id},
+        )
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_custom_registration_preserves_workspace_and_global_defaults(
+    monkeypatch, authorized_infrastructure_actor, tenant_model_settings_store,
+):
+    tenant_model_settings_store.update({
+        "provider": "ollama", "model": "tenant-specific:latest",
+        "provider_models": {"ollama": "tenant-specific:latest"},
+    })
+    providers, writes, audit, invalidated = {}, [], [], []
+    manager = SimpleNamespace(
+        get_provider=lambda name: providers.get(name),
+        add_provider=lambda provider: providers.update({provider.name: provider}),
+    )
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
+        set_setting=lambda name, value, **kwargs: writes.append((name, value)),
+        _save_settings=lambda: None,
+    ))
+    from ai_karen_engine.integrations import llm_registry
+    monkeypatch.setattr(llm_registry, "get_registry", lambda: SimpleNamespace(
+        invalidate_provider_cache=invalidated.append,
+    ))
+    monkeypatch.setattr(settings_routes, "AdminProviderService", lambda: SimpleNamespace(
+        _audit_mutation=lambda **kwargs: audit.append(kwargs),
+    ))
+
+    async def project(tenant_model_settings=None):
+        assert tenant_model_settings == tenant_model_settings_store
+        return {"selected_provider": tenant_model_settings["provider"],
+                "selected_model": tenant_model_settings["model"]}
+
+    monkeypatch.setattr(settings_routes, "build_model_settings_payload", project)
+    payload = {"name": "custom-test", "base_url": "http://localhost:8000/v1", "model": "model-a"}
+    result = await settings_routes.add_custom_openai_provider(
+        payload, current_user=authorized_infrastructure_actor,
+    )
+    assert result == {"selected_provider": "ollama", "selected_model": "tenant-specific:latest"}
+    assert set(providers) == {"custom-test"}
+    assert all(name.startswith("model_providers.custom-test.") for name, value in writes)
+    assert len(writes) == 3
+    assert invalidated == ["custom-test"]
+    assert len(audit) == 1
+    assert audit[0]["provider_id"] == "custom-test"
+    assert audit[0]["action"] == "register_custom_provider"
+    with pytest.raises(HTTPException) as duplicate:
+        await settings_routes.add_custom_openai_provider(payload, current_user=authorized_infrastructure_actor)
+    assert duplicate.value.status_code == 409
+    assert len(writes) == 3 and len(audit) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,url", [
+    ("../openai", "http://localhost:8000/v1"),
+    ("custom-test", "http://user:secret@localhost:8000/v1"),
+    ("custom-test", "file:///tmp/socket"),
+    ("custom-test", "http://localhost:8000/v1?token=secret"),
+])
+async def test_custom_registration_rejects_unsafe_identifier_or_url(
+    monkeypatch, tenant_model_settings_store, name, url,
+):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Malformed provider request reached shared state")
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", forbidden)
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.add_custom_openai_provider(
+            {"name": name, "base_url": url, "model": "model-a"},
+            current_user={"roles": ["super_admin"], "tenant_id": TEST_TENANT_ID},
+        )
+    assert denied.value.status_code == 400

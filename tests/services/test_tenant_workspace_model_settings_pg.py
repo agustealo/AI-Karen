@@ -258,3 +258,19 @@ async def test_session_resolved_non_uuid_tenant_cannot_write_global_default(monk
             current_user=actor,
         )
     assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_zero_active_tenants_never_authorizes_shared_infrastructure(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+    async def no_tenants():
+        return 0
+
+    monkeypatch.setattr(tm_mod, "count_active_tenants", no_tenants)
+    assert await settings_routes._is_multi_tenant_deployment() is True
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes._require_shared_provider_mutation(
+            {"roles": ["admin"], "tenant_id": str(uuid.uuid4())},
+        )
+    assert denied.value.status_code == 403

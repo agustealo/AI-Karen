@@ -836,7 +836,7 @@ def _require_model_settings_tenant_uuid(current_user: Any) -> str:
 
 
 async def _is_multi_tenant_deployment() -> bool:
-    """Return True whenever deployment is production or has >1 active tenant in PostgreSQL.
+    """Return True unless a non-production deployment has exactly one active tenant.
 
     Fails closed (returns True) if PostgreSQL tenant count cannot be verified so
     a tenant-local admin can never escalate to shared host-infrastructure mutation.
@@ -847,10 +847,23 @@ async def _is_multi_tenant_deployment() -> bool:
     try:
         from ai_karen_engine.database.tenant_manager import count_active_tenants
 
-        return (await count_active_tenants()) > 1
+        return (await count_active_tenants()) != 1
     except Exception:
         logger.warning("multi_tenant_deployment_check_failed_closed")
         return True
+
+
+async def _require_shared_provider_mutation(current_user: Any) -> str:
+    """Apply the existing deployment-wide provider authority before mutation."""
+    tenant_id = _require_model_settings_tenant_uuid(current_user)
+    roles = (current_user.get("roles", []) if isinstance(current_user, dict) else getattr(current_user, "roles", [])) or []
+    if "super_admin" not in roles:
+        if "admin" not in roles or await _is_multi_tenant_deployment():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Platform administrator privileges required for shared provider changes",
+            )
+    return tenant_id
 
 
 async def _load_tenant_model_settings(tenant_id: str) -> Dict[str, Any]:
@@ -918,12 +931,8 @@ async def update_model_settings(
     # A missing tenant claim never grants infrastructure mutation authority.
     # Production and multi-tenant deployments require super_admin regardless
     # of whether the authenticated principal carries a tenant UUID.
-    if mutates_global_infra and "super_admin" not in roles:
-        if await _is_multi_tenant_deployment():
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Super-admin privileges required to mutate shared provider infrastructure in a multi-tenant deployment",
-            )
+    if mutates_global_infra:
+        await _require_shared_provider_mutation(current_user)
 
     settings = get_settings_manager()
     provider_manager = get_provider_config_manager()
@@ -1945,20 +1954,26 @@ async def add_custom_openai_provider(
     request: Dict[str, Any],
     current_user: Any = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Add a new custom OpenAI-compatible provider."""
-    # Simplified version for now
+    """Register a shared provider without changing any workspace default."""
+    tenant_id = await _require_shared_provider_mutation(current_user)
+    tenant_settings = await _load_tenant_model_settings(tenant_id)
     name = request.get("name")
     display_name = request.get("display_name")
     base_url = request.get("base_url")
     model_id = request.get("model")
     
-    if not name or not base_url or not model_id:
+    if any(not isinstance(value, str) or not value.strip() for value in (name, base_url, model_id)):
         raise HTTPException(status_code=400, detail="Name, base_url, and model are required")
-
-    provider_manager = get_provider_config_manager()
-    settings = get_settings_manager()
-    
+    # Reuse the endpoint validator; credentials and query strings cannot be
+    # embedded in a registered connection URL.
+    _discovery_url_key(base_url)
     normalized_name = _normalize_provider_id(name)
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", normalized_name):
+        raise HTTPException(status_code=400, detail="Invalid custom provider identifier")
+    provider_manager = get_provider_config_manager()
+    if provider_manager.get_provider(normalized_name) is not None:
+        raise HTTPException(status_code=409, detail="Provider already exists")
+    settings = get_settings_manager()
     
     # Create config
     provider = ProviderConfig(
@@ -1996,16 +2011,20 @@ async def add_custom_openai_provider(
         get_registry().invalidate_provider_cache(normalized_name)
     except: pass
 
-    settings.set_setting("provider", provider.name, save=False)
-    settings.set_setting("model", model_id, save=False)
     settings.set_setting(f"model_providers.{provider.name}.base_url", base_url, save=False)
     # Save auth metadata to general settings as well for UI display consistency
     settings.set_setting(f"model_providers.{provider.name}.api_key_header", provider.authentication.api_key_header, save=False)
     settings.set_setting(f"model_providers.{provider.name}.api_key_prefix", provider.authentication.api_key_prefix, save=False)
     
     settings._save_settings()
-    
-    return await build_model_settings_payload()
+
+    AdminProviderService()._audit_mutation(
+        action="register_custom_provider",
+        provider_id=normalized_name,
+        operator_id=(current_user.get("user_id") if isinstance(current_user, dict)
+                     else getattr(current_user, "user_id", None)),
+    )
+    return await _build_payload_for_tenant(tenant_settings)
 
 
 class ProviderSettingsValidationResponse(BaseModel):
