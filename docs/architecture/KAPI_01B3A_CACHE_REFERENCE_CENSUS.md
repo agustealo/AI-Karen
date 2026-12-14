@@ -72,3 +72,32 @@ persistent data in this slice.
    non-executable format and an authorized migration/recovery plan.
 5. Require regression, exact-head CI, independent review and local live proof
    where necessary. No deletion authorization is implied by this inventory.
+
+## Owner decision: clean first release, not pre-release compatibility
+
+2026-12-14: owner explicitly rejects legacy compatibility as a reason to
+retain obsolete development interfaces. AGENTS.md now defines the V1 rule.
+#1570's retired-interface adapter is held as draft and must be replaced by
+actual source retirement, not merged as a final V1 implementation.
+
+Additional pinned-source finding: api_routes/optimization/integration.py
+imports the legacy OptimizationIntegrationOrchestrator and defines
+/api/optimization status, initialize, config, model, cache, performance,
+reasoning and shutdown endpoints. The canonical server/routers.py and
+server/application_runtime.py contain no reference to this router. This
+establishes a declared, not confirmed mounted, surface. The router has
+no explicit RBAC dependency for its configuration/reset/initialization
+operations; do not activate it. config_assets/optimization_config.json also
+requests legacy warming and reasoning hooks. Do not delete this config
+until remaining consumers of the configuration manager are classified.
+
+Expand the existing tracked census to include the full legacy execution
+chain, API paths, exported names, settings and actual frontend/deployment
+references. Review results before deleting. The old architecture test
+asserting the integrated-cache file exists must be replaced by stronger
+canonical-owner and obsolete-path absence assertions when retirement is
+implemented. No weakening of security or acceptance coverage.
+
+This supersedes the earlier assumption that every old interface needs a
+compatibility shell. No legacy source or persistent data removed in this
+census update. Fresh exact-head CI and review required.
