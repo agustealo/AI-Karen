@@ -53,3 +53,17 @@ def test_first_run_route_does_not_expose_raw_exception_text() -> None:
 
     assert "detail=f\"Failed to create admin user: {str(e)}\"" not in route_source
     assert "logger.exception(" in route_source
+
+
+def test_legacy_create_user_uses_canonical_assignable_role_enum() -> None:
+    tree = ast.parse(AUTH_ROUTE.read_text(encoding="utf-8"))
+    request = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "CreateUserRequest"
+    )
+    roles = next(
+        node for node in request.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name) and node.target.id == "roles"
+    )
+    assert ast.unparse(roles.annotation) == "Optional[List[UserRole]]"

@@ -40,17 +40,3 @@ def test_profile_and_password_routes_resolve_authenticated_identity() -> None:
         source = _function_source(function_name)
         assert "_resolve_current_user_id(current_user)" in source
         assert "Depends(get_authenticated_user)" in source
-
-
-def test_legacy_create_user_uses_canonical_assignable_role_enum() -> None:
-    tree = ast.parse(AUTH_ROUTE.read_text(encoding="utf-8"))
-    request = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "CreateUserRequest"
-    )
-    roles = next(
-        node for node in request.body
-        if isinstance(node, ast.AnnAssign)
-        and isinstance(node.target, ast.Name) and node.target.id == "roles"
-    )
-    assert ast.unparse(roles.annotation) == "Optional[List[UserRole]]"

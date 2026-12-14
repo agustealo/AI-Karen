@@ -223,3 +223,62 @@ def test_legacy_tenant_creation_redacts_unexpected_error_even_in_dev(monkeypatch
         })
     assert response.status_code == 500
     assert response.json() == {"detail": "Tenant creation failed"}
+
+
+@pytest.mark.parametrize("actor_role", ["admin", "super_admin"])
+@pytest.mark.parametrize("requested_roles, expected_status", [
+    (["super_admin"], 422),
+    (["user", "super_admin"], 422),
+    (["SUPER_ADMIN"], 422),
+    ([" super_admin "], 422),
+    (["unknown_role"], 422),
+    ([{"role": "super_admin"}], 422),
+    ([42], 422),
+    (["user"], 201),
+    (["admin", "user"], 201),
+    (["security_officer"], 201),
+    (["agent"], 201),
+])
+def test_legacy_auth_creation_uses_same_assignable_roles_as_admin_route(
+    actor_role, requested_roles, expected_status,
+):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from ai_karen_engine.api_routes.auth import auth as auth_routes
+    from ai_karen_engine.services.auth.auth_service import UserRole
+
+    calls = []
+
+    class AuthServiceProbe:
+        async def create_user(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(
+                id="created-user", email=kwargs["email"], username="created",
+                full_name=kwargs["full_name"], tenant_id=kwargs["tenant_id"],
+                roles=kwargs["roles"], preferences={},
+                created_at=datetime.now(timezone.utc),
+                status=SimpleNamespace(value="active"),
+            ), None
+
+    app = FastAPI()
+    app.include_router(auth_routes.router)
+    app.dependency_overrides[auth_routes.get_authenticated_user] = lambda: {
+        "user_id": "operator", "tenant_id": "tenant-a",
+        "roles": [actor_role], "authenticated": True,
+    }
+    app.dependency_overrides[auth_routes.get_auth_service] = AuthServiceProbe
+    with TestClient(app) as client:
+        response = client.post("/auth/create-user", json={
+            "email": "created@example.test", "password": "StrongPassword1!",
+            "full_name": "Created User", "roles": requested_roles,
+        })
+    assert response.status_code == expected_status
+    if expected_status == 422:
+        assert calls == []
+    else:
+        assert len(calls) == 1
+        assert calls[0]["tenant_id"] == "tenant-a"
+        assert calls[0]["roles"] == [UserRole(role) for role in requested_roles]
+        assert all(type(role) is UserRole for role in calls[0]["roles"])
+        assert response.json()["roles"] == requested_roles
