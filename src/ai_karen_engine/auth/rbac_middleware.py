@@ -111,6 +111,10 @@ class Permission(str, Enum):
     TIMER_READ = "timer:read"
     TIMER_WRITE = "timer:write"
 
+    # Owner-scoped personal memory read/write (distinct from admin.memory:*)
+    MEMORY_READ = "memory:read"
+    MEMORY_WRITE = "memory:write"
+
     # Owner-scoped task definition creation (no scheduling or execution).
     TASK_DEFINITION_CREATE_OWN = "task_definition:create_own"
     # Admit execution of an owned saved definition, not agent/tool permission.
@@ -278,6 +282,8 @@ def _default_role_entries() -> Dict[str, Dict[str, Any]]:
                 Permission.CARD_STUDIO_WRITE.value,
                 Permission.TIMER_READ.value,
                 Permission.TIMER_WRITE.value,
+                Permission.MEMORY_READ.value,
+                Permission.MEMORY_WRITE.value,
             ],
         },
         Role.READONLY.value: {

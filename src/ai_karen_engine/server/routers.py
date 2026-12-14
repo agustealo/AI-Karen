@@ -47,6 +47,7 @@ from ai_karen_engine.api_routes.channels.webhooks import (
 )
 from ai_karen_engine.api_routes.content.communications import router as communications_center_router
 from ai_karen_engine.api_routes.extensions.extensions import router as extensions_router
+from ai_karen_engine.api_routes.memory.control import router as memory_control_router
 from ai_karen_engine.api_routes.memory.memory import router as memory_router
 from ai_karen_engine.api_routes.planner import router as personal_planner_router
 from ai_karen_engine.api_routes.planner import write_router as personal_planner_write_router
@@ -149,6 +150,7 @@ CORE_ROUTERS: tuple[RouterSpec, ...] = (
     RouterSpec(automation_cron_router, "/api", ("automation-cron",)),
     RouterSpec(automation_stats_router, "/api", ("automation-stats",)),
     RouterSpec(memory_router, "/api/memory", ("memory",)),
+    RouterSpec(memory_control_router, "/api", ("memory-control",)),
     RouterSpec(user_persona_router, "/api/personas", ("personas",)),
     RouterSpec(copilot_router, "/api/copilot", ("copilot",)),
     RouterSpec(conversation_router, "/api/conversations", ("conversations",)),

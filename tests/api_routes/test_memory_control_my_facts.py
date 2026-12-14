@@ -114,3 +114,35 @@ def test_my_facts_forces_authenticated_principal_scope_and_clamps_limit(monkeypa
     assert fake_service.calls == [
         {"tenant_id": "tenant-a", "user_id": "user-a", "limit": 100}
     ]
+
+
+def test_memory_control_router_is_mounted_under_api() -> None:
+    from pathlib import Path
+
+    routers_source = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "ai_karen_engine"
+        / "server"
+        / "routers.py"
+    ).read_text(encoding="utf-8")
+    assert (
+        "from ai_karen_engine.api_routes.memory.control import router as memory_control_router"
+        in routers_source
+    )
+    assert 'RouterSpec(memory_control_router, "/api", ("memory-control",))' in routers_source
+
+
+def test_standard_user_role_has_owner_scoped_memory_permissions() -> None:
+    from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
+
+    rbac = get_rbac_manager()
+    user_principal = {"user_id": "u1", "tenant_id": "t1", "roles": ["user"]}
+    readonly_principal = {"user_id": "u2", "tenant_id": "t1", "roles": ["readonly"]}
+
+    assert rbac.has_permission(user_principal, Permission.MEMORY_READ) is True
+    assert rbac.has_permission(user_principal, Permission.MEMORY_WRITE) is True
+    assert rbac.has_permission(readonly_principal, Permission.MEMORY_READ) is False
+    assert rbac.has_permission(readonly_principal, Permission.MEMORY_WRITE) is False
+
+
