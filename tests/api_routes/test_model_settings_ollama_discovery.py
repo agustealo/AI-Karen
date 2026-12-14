@@ -1622,4 +1622,80 @@ def test_settings_atomic_replace_failure_preserves_old_file(monkeypatch, tmp_pat
     monkeypatch.setattr(module.os, "replace", fail_replace)
     assert manager._save_settings() is False
     assert path.read_text(encoding="utf-8") == '{"provider":"ollama"}'
+    assert manager.get_setting("provider") == "ollama"
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.asyncio
+async def test_rejected_settings_do_not_survive_refresh_or_later_save(monkeypatch, tmp_path):
+    import json
+    from ai_karen_engine.services.formatting import settings_manager as module
+
+    path = tmp_path / "settings.json"
+    original = {"provider": "ollama", "model": "old", "model_providers": {"ollama": {"last_model": "old"}}}
+    path.write_text(json.dumps(original), encoding="utf-8")
+    monkeypatch.setattr(module, "get_secret_manager", lambda: object())
+    manager = module.SettingsManager(settings_path=path)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: manager)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace())
+    monkeypatch.setattr(settings_routes, "build_model_settings_payload",
+                        lambda: pytest.fail("Unexpected success payload"))
+
+    def fail_replace(*args):
+        raise OSError("fixture replace failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "replace", fail_replace)
+        with pytest.raises(HTTPException) as exc:
+            await settings_routes.update_model_settings(
+                settings_routes.ModelSettingsUpdateRequest(provider="ollama", model="rejected"),
+                current_user={"roles": ["admin"]},
+            )
+        assert exc.value.status_code == 503
+    assert manager.get_setting("model") == "old"
+    assert manager.get_setting("model_providers.ollama.last_model") == "old"
+    assert manager.get_setting("last_selected_model") is None
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    manager.set_setting("chat_response_mode", "auto")
+    assert json.loads(path.read_text(encoding="utf-8")) == {**original, "chat_response_mode": "auto"}
+
+
+@pytest.mark.asyncio
+async def test_credential_failure_does_not_stage_workspace_settings(monkeypatch, tmp_path):
+    import json
+    from ai_karen_engine.services.formatting import settings_manager as module
+
+    path = tmp_path / "settings.json"
+    original = {"provider": "ollama", "model": "old"}
+    path.write_text(json.dumps(original), encoding="utf-8")
+    monkeypatch.setattr(module, "get_secret_manager", lambda: object())
+    manager = module.SettingsManager(settings_path=path)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: manager)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace())
+    monkeypatch.setattr(settings_routes, "get_secret_manager", lambda: SimpleNamespace(set_secret=lambda *a, **kw: False))
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(provider="openai", model="rejected", api_key="fixture-key"),
+            current_user={"roles": ["admin"]},
+        )
+    assert exc.value.status_code == 503
+    assert manager.get_setting("provider") == "ollama"
+    assert manager.get_setting("model") == "old"
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+
+
+def test_failed_settings_import_does_not_publish_or_report_success(monkeypatch, tmp_path):
+    from ai_karen_engine.services.formatting import settings_manager as module
+
+    path = tmp_path / "settings.json"
+    path.write_text('{"model":"old"}', encoding="utf-8")
+    monkeypatch.setattr(module, "get_secret_manager", lambda: object())
+    manager = module.SettingsManager(settings_path=path)
+
+    def fail_replace(*args):
+        raise OSError("fixture replace failure")
+
+    monkeypatch.setattr(module.os, "replace", fail_replace)
+    assert manager.import_settings({"settings": {"model": "rejected"}}) is False
+    assert manager.get_setting("model") == "old"
+    assert path.read_text(encoding="utf-8") == '{"model":"old"}'

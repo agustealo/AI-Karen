@@ -926,6 +926,38 @@ async def update_model_settings(
             logger.exception("Provider connection persistence unavailable")
             raise HTTPException(status_code=503, detail="Provider connection persistence unavailable") from None
 
+    # Finish credential persistence before staging any companion settings.
+    if request.api_key is not None or request.clear_api_key:
+        if not request.provider:
+            raise HTTPException(
+                status_code=400, detail="Provider ID is required when setting API key"
+            )
+
+        provider_id = _normalize_provider_id(request.provider)
+        secret_manager = get_secret_manager()
+        # Dynamically determine secret name if not in static mapping
+        secret_name = SECRET_NAMES.get(provider_id) or f"{provider_id.upper().replace('-', '_')}_API_KEY"
+
+        if secret_name:
+            if request.clear_api_key:
+                persisted = secret_manager.delete_secret(secret_name)
+            else:
+                persisted = secret_manager.set_secret(
+                    secret_name, request.api_key, description=f"{provider_id} API key"
+                )
+            if not persisted:
+                raise HTTPException(
+                    status_code=503, detail="Credential persistence unavailable"
+                )
+            
+            # CRITICAL: Invalidate the registry cache so the new key is picked up immediately
+            try:
+                from ai_karen_engine.integrations.llm_registry import get_registry
+                get_registry().invalidate_provider_cache(provider_id)
+                logger.info(f"Invalidated provider cache for {provider_id} due to API key update")
+            except Exception as e:
+                logger.warning(f"Failed to invalidate provider cache for {provider_id}: {e}")
+
     # Connection edits identify their target provider but must not silently
     # replace the workspace's default model. Only a complete model choice
     # requests a new default.
@@ -958,37 +990,6 @@ async def update_model_settings(
                 effective_base_url,
                 save=False,
             )
-
-    if request.api_key is not None or request.clear_api_key:
-        if not request.provider:
-            raise HTTPException(
-                status_code=400, detail="Provider ID is required when setting API key"
-            )
-
-        provider_id = _normalize_provider_id(request.provider)
-        secret_manager = get_secret_manager()
-        # Dynamically determine secret name if not in static mapping
-        secret_name = SECRET_NAMES.get(provider_id) or f"{provider_id.upper().replace('-', '_')}_API_KEY"
-
-        if secret_name:
-            if request.clear_api_key:
-                persisted = secret_manager.delete_secret(secret_name)
-            else:
-                persisted = secret_manager.set_secret(
-                    secret_name, request.api_key, description=f"{provider_id} API key"
-                )
-            if not persisted:
-                raise HTTPException(
-                    status_code=503, detail="Credential persistence unavailable"
-                )
-            
-            # CRITICAL: Invalidate the registry cache so the new key is picked up immediately
-            try:
-                from ai_karen_engine.integrations.llm_registry import get_registry
-                get_registry().invalidate_provider_cache(provider_id)
-                logger.info(f"Invalidated provider cache for {provider_id} due to API key update")
-            except Exception as e:
-                logger.warning(f"Failed to invalidate provider cache for {provider_id}: {e}")
 
     if request.api_key_header is not None:
         provider_id = _normalize_provider_id(request.provider)

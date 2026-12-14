@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from datetime import datetime
+from copy import deepcopy
 
 from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
 
@@ -33,6 +34,7 @@ class SettingsManager:
         self.settings_path = settings_path or Path("src/ai_karen_engine/config/settings.json")
         self.secret_manager = get_secret_manager()
         self.settings: Dict[str, Any] = {}
+        self._committed_settings: Dict[str, Any] = {}
         self._load_settings()
     
     def _load_settings(self) -> None:
@@ -42,33 +44,41 @@ class SettingsManager:
                 with open(self.settings_path, 'r', encoding='utf-8') as f:
                     self.settings = json.load(f)
                 self._normalize_settings()
+                self._committed_settings = deepcopy(self.settings)
                 logger.info(f"Loaded settings from {self.settings_path}")
             else:
                 logger.warning(f"Settings file not found: {self.settings_path}")
                 self.settings = self._get_default_settings()
+                # Preserve the existing bootstrap fallback if the initial write fails.
+                self._committed_settings = deepcopy(self.settings)
                 self._save_settings()
         except Exception as e:
             logger.error(f"Failed to load settings: {e}")
             self.settings = self._get_default_settings()
+            self._committed_settings = deepcopy(self.settings)
     
     def _save_settings(self) -> bool:
         """Atomically save settings and expose the actual persistence outcome."""
         temporary_path = None
         try:
             self._normalize_settings()
+            candidate = deepcopy(self.settings)
             self.settings_path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=self.settings_path.parent,
                 prefix=f".{self.settings_path.name}.", suffix=".tmp", delete=False,
             ) as handle:
                 temporary_path = Path(handle.name)
-                json.dump(self.settings, handle, indent=2)
+                json.dump(candidate, handle, indent=2)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary_path, self.settings_path)
+            self._committed_settings = candidate
             logger.info("Settings saved to %s", self.settings_path)
             return True
         except Exception:
+            # Reject staged values, including nested aliases, on a failed write.
+            self.settings = deepcopy(self._committed_settings)
             logger.exception("Failed to save settings")
             return False
         finally:
@@ -385,7 +395,8 @@ class SettingsManager:
                 # Replace settings
                 self.settings = settings_data.get("settings", {})
             
-            self._save_settings()
+            if not self._save_settings():
+                return False
             logger.info("Settings imported successfully")
             return True
             
