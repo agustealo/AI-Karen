@@ -107,6 +107,8 @@ Examples by ownership:
 
 Exact live route prefixes should be verified from current router wiring before adding a new endpoint.
 
+For proposed public schema identity, compatibility rules, and the evidence required before promotion to stable V1, see [KAPI-01A.2: Semantic Schema Authority](../architecture/KAPI_01A2_SEMANTIC_SCHEMA_AUTHORITY.md). Existing routes are not implicitly certified by this proposal.
+
 ### Platform endpoints
 
 ```text
