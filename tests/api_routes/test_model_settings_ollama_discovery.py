@@ -12,6 +12,24 @@ from ai_karen_engine.config.llm_provider_config import ProviderType
 from ai_karen_engine.integrations.providers.ollama_provider import OllamaProvider
 
 
+@pytest.fixture(params=["admin", "super_admin"])
+def authorized_infrastructure_actor(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+) -> dict:
+    """Exercise both verified single-tenant admin and production super-admin."""
+    if request.param == "admin":
+        from ai_karen_engine.database import tenant_manager
+
+        async def single_active_tenant() -> int:
+            return 1
+
+        monkeypatch.setenv("ENVIRONMENT", "development")
+        monkeypatch.setattr(tenant_manager, "count_active_tenants", single_active_tenant)
+    else:
+        monkeypatch.setenv("ENVIRONMENT", "production")
+    return {"roles": [request.param]}
+
+
 @pytest.fixture
 def ollama_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = SimpleNamespace(
@@ -109,6 +127,7 @@ def test_settings_contract_accepts_runtime_and_response_modes() -> None:
 async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
     ollama_endpoint: None,
     monkeypatch: pytest.MonkeyPatch,
+    authorized_infrastructure_actor,
 ) -> None:
     stored: dict[str, object] = {}
     saved: list[bool] = []
@@ -145,7 +164,7 @@ async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
             runtime_source="host",
             chat_response_mode="non_streaming",
         ),
-        current_user={"roles": ["admin"]},
+        current_user=authorized_infrastructure_actor,
     )
 
     assert result == {"saved": True}
@@ -158,7 +177,7 @@ async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
 
 
 @pytest.mark.asyncio
-async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
+async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch, authorized_infrastructure_actor):
     host = "http://host.docker.internal:11434/v1"
     container = "http://ollama:11434/v1"
     stored = {
@@ -212,7 +231,7 @@ async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
             settings_routes.ModelSettingsUpdateRequest(
                 provider="ollama", runtime_source=source, base_url=supplied,
             ),
-            current_user={"roles": ["admin"]},
+            current_user=authorized_infrastructure_actor,
         )
         assert result["model_providers.ollama.runtime_source"] == source
         assert result["model_providers.ollama.base_url"] == url
@@ -235,6 +254,7 @@ async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
 @pytest.mark.asyncio
 async def test_runtime_switch_rejects_invalid_endpoint_before_any_write(
     monkeypatch, invalid_endpoint,
+    authorized_infrastructure_actor,
 ):
     monkeypatch.setattr(
         settings_routes, "get_settings_manager",
@@ -263,7 +283,7 @@ async def test_runtime_switch_rejects_invalid_endpoint_before_any_write(
                 provider="ollama", runtime_source="container", base_url=invalid_endpoint,
                 model="other-model:latest", chat_response_mode="streaming_first",
             ),
-            current_user={"roles": ["admin"]},
+            current_user=authorized_infrastructure_actor,
         )
     assert exc.value.status_code == 400
 
@@ -308,6 +328,7 @@ async def test_connection_settings_save_never_switches_workspace_model(
 async def test_unavailable_runtime_is_rejected_before_persistence(
     ollama_endpoint: None,
     monkeypatch: pytest.MonkeyPatch,
+    authorized_infrastructure_actor,
 ) -> None:
     changed: list[str] = []
     monkeypatch.setattr(
@@ -333,7 +354,7 @@ async def test_unavailable_runtime_is_rejected_before_persistence(
                 model="qwen2.5:7b",
                 runtime_source="host",
             ),
-            current_user={"roles": ["admin"]},
+            current_user=authorized_infrastructure_actor,
         )
     assert exc.value.status_code == 409
     assert changed == []
