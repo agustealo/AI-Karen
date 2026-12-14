@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from ai_karen_engine.core.security.auth_config import AuthConfig
+
 from ai_karen_engine.api_routes.models import settings as settings_routes
 from ai_karen_engine.core.model_runtime import provider_registry_service
 from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
@@ -49,7 +51,7 @@ def test_workspace_model_settings_rejects_invalid_tenant_uuids(bad_id: str) -> N
 async def test_multi_tenant_blocks_local_admin_global_infra_mutation_even_in_development(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setattr(AuthConfig, "_environment", "development")
 
     async def multi_tenants() -> int:
         return 2
@@ -70,7 +72,7 @@ async def test_multi_tenant_blocks_local_admin_global_infra_mutation_even_in_dev
 async def test_production_blocks_tenantless_admin_shared_infrastructure_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setattr(AuthConfig, "_environment", "production")
     with pytest.raises(HTTPException) as exc:
         await settings_routes.update_model_settings(
             settings_routes.ModelSettingsUpdateRequest(
@@ -86,7 +88,7 @@ async def test_production_blocks_tenantless_admin_shared_infrastructure_change(
 async def test_multi_tenant_check_fails_closed_on_db_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setattr(AuthConfig, "_environment", "development")
 
     async def broken_count() -> int:
         raise RuntimeError("db unavailable")
@@ -262,7 +264,7 @@ async def test_session_resolved_non_uuid_tenant_cannot_write_global_default(monk
 
 @pytest.mark.asyncio
 async def test_zero_active_tenants_never_authorizes_shared_infrastructure(monkeypatch):
-    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setattr(AuthConfig, "_environment", "development")
 
     async def no_tenants():
         return 0
@@ -274,3 +276,36 @@ async def test_zero_active_tenants_never_authorizes_shared_infrastructure(monkey
             {"roles": ["admin"], "tenant_id": str(uuid.uuid4())},
         )
     assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["production", "prod", "", "staging"])
+async def test_non_development_shared_provider_gate_never_consults_tenant_count(monkeypatch, environment):
+    from ai_karen_engine.auth.rbac_middleware import require_shared_provider_mutation
+
+    monkeypatch.setattr(AuthConfig, "_environment", environment)
+
+    async def forbidden():
+        pytest.fail("Non-development mode must not consult single-tenant exception")
+
+    monkeypatch.setattr(tm_mod, "count_active_tenants", forbidden)
+    tenant_id = str(uuid.uuid4())
+    with pytest.raises(HTTPException) as denied:
+        await require_shared_provider_mutation({"roles": ["admin"], "tenant_id": tenant_id})
+    assert denied.value.status_code == 403
+    assert await require_shared_provider_mutation({"roles": ["super_admin"], "tenant_id": tenant_id}) == tenant_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["development", "dev", "local"])
+async def test_explicit_development_single_tenant_exception(monkeypatch, environment):
+    from ai_karen_engine.auth.rbac_middleware import require_shared_provider_mutation
+
+    monkeypatch.setattr(AuthConfig, "_environment", environment)
+
+    async def single():
+        return 1
+
+    monkeypatch.setattr(tm_mod, "count_active_tenants", single)
+    tenant_id = str(uuid.uuid4())
+    assert await require_shared_provider_mutation({"roles": ["admin"], "tenant_id": tenant_id}) == tenant_id

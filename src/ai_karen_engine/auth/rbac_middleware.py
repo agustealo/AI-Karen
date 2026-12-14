@@ -775,8 +775,11 @@ async def is_shared_provider_deployment() -> bool:
     Fails closed (returns True) if PostgreSQL tenant count cannot be verified so
     a tenant-local admin can never escalate to shared host-infrastructure mutation.
     """
-    env = (os.getenv("ENVIRONMENT") or os.getenv("KARI_ENV") or "development").strip().lower()
-    if env == "production":
+    from ai_karen_engine.core.security.auth_config import AuthConfig
+
+    # Only explicitly recognized development modes may qualify for the
+    # single-tenant exception. Unknown or production modes fail closed.
+    if not AuthConfig.is_development():
         return True
     try:
         from ai_karen_engine.database.tenant_manager import count_active_tenants

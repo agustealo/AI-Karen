@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from ai_karen_engine.core.security.auth_config import AuthConfig
+
 from ai_karen_engine.api_routes.models import settings as settings_routes
 from ai_karen_engine.config.llm_provider_config import ProviderType
 from ai_karen_engine.integrations.providers.ollama_provider import OllamaProvider
@@ -47,10 +49,10 @@ def authorized_infrastructure_actor(
         async def single_active_tenant() -> int:
             return 1
 
-        monkeypatch.setenv("ENVIRONMENT", "development")
+        monkeypatch.setattr(AuthConfig, "_environment", "development")
         monkeypatch.setattr(tenant_manager, "count_active_tenants", single_active_tenant)
     else:
-        monkeypatch.setenv("ENVIRONMENT", "production")
+        monkeypatch.setattr(AuthConfig, "_environment", "production")
     return {"roles": [request.param], "tenant_id": TEST_TENANT_ID}
 
 
@@ -1603,6 +1605,9 @@ async def test_kperf01b2c_discovery_refresh_is_opt_in_and_non_authoritative(
     (["user"], "production", 1, TEST_TENANT_ID),
     (["user"], "development", 1, TEST_TENANT_ID),
     (["admin"], "production", 1, TEST_TENANT_ID),
+    (["admin"], "prod", 1, TEST_TENANT_ID),
+    (["admin"], "", 1, TEST_TENANT_ID),
+    (["admin"], "staging", 1, TEST_TENANT_ID),
     (["admin"], "development", 2, TEST_TENANT_ID),
     (["admin"], "development", 0, TEST_TENANT_ID),
     (["super_admin"], "production", 1, "invalid"),
@@ -1618,7 +1623,7 @@ async def test_custom_provider_registration_denies_unscoped_or_unprivileged_acto
     def forbidden(*args, **kwargs):
         pytest.fail("Denied custom registration reached shared provider state")
 
-    monkeypatch.setenv("ENVIRONMENT", environment)
+    monkeypatch.setattr(AuthConfig, "_environment", environment)
     monkeypatch.setattr(tenant_manager, "count_active_tenants", active)
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
     monkeypatch.setattr(settings_routes, "get_settings_manager", forbidden)
@@ -1707,6 +1712,9 @@ async def test_custom_registration_rejects_unsafe_identifier_or_url(
 @pytest.mark.parametrize("roles,environment,count,tenant_id", [
     (["user"], "development", 1, TEST_TENANT_ID),
     (["admin"], "production", 1, TEST_TENANT_ID),
+    (["admin"], "prod", 1, TEST_TENANT_ID),
+    (["admin"], "", 1, TEST_TENANT_ID),
+    (["admin"], "staging", 1, TEST_TENANT_ID),
     (["admin"], "development", 2, TEST_TENANT_ID),
     (["admin"], "development", 0, TEST_TENANT_ID),
     (["super_admin"], "production", 1, "invalid"),
@@ -1725,7 +1733,7 @@ async def test_all_shared_provider_switches_deny_before_registry_access(
     def forbidden(*args, **kwargs):
         pytest.fail("Denied shared-provider switch reached provider state")
 
-    monkeypatch.setenv("ENVIRONMENT", environment)
+    monkeypatch.setattr(AuthConfig, "_environment", environment)
     monkeypatch.setattr(tenant_manager, "count_active_tenants", active)
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
     monkeypatch.setattr(legacy_routes, "get_llm_registry", forbidden)
@@ -1755,7 +1763,7 @@ async def test_compatibility_provider_switches_share_persistent_owner(tmp_path, 
     from ai_karen_engine.services.admin import admin_provider_service as provider_service
     from ai_karen_engine.integrations import llm_registry
 
-    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setattr(AuthConfig, "_environment", "production")
     monkeypatch.delenv("ZAI_ENABLED", raising=False)
     monkeypatch.delenv("KARI_ZAI_ENABLED", raising=False)
     manager = LLMProviderConfigManager(config_dir=tmp_path)
