@@ -42,6 +42,7 @@ import {
 import {
   normalizeModelSettingsResponse,
   type RuntimeSettingsResponse,
+  type RuntimeProviderDetails,
   normalizeDiscoveredProviderModels,
   getProviderModelDiscoveryNotice,
 } from '@/lib/model-runtime-inventory';
@@ -84,6 +85,39 @@ function formatErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof ApiError) return error.message;
   if (error instanceof Error && error.message) return error.message;
   return fallback;
+}
+
+/** Report configured authentication without inventing a working sign-in flow. */
+export function describeProviderAuthentication(
+  provider: Pick<RuntimeProviderDetails, 'authentication_type' | 'requires_api_key'>,
+): string {
+  switch (provider.authentication_type) {
+    case 'api_key': return 'API key / access token';
+    case 'none': return 'No credential required by configuration';
+    case 'oauth': return 'OAuth configured; online authorization not available here';
+    case 'custom': return 'Provider-specific authentication';
+    default: return provider.requires_api_key === true
+      ? 'API key / access token'
+      : 'Authentication details unavailable';
+  }
+}
+
+export function filterProviderDirectory(
+  providers: RuntimeProviderDetails[], query: string,
+): RuntimeProviderDetails[] {
+  const term = query.trim().toLowerCase();
+  return providers.filter((provider) => provider.id !== 'fallback' && (
+    !term || [provider.id, provider.display_name, provider.description, provider.provider_type,
+      describeProviderAuthentication(provider)].some((value) => value?.toLowerCase().includes(term))
+  ));
+}
+
+export function providerConnectionSummary(provider: RuntimeProviderDetails): string {
+  if (provider.enabled === false) return 'Disabled';
+  if (provider.requires_api_key && provider.api_key_configured === false) return 'Credential required';
+  if (provider.is_configured !== true) return 'Setup required';
+  if (provider.healthy !== true || provider.health_status !== 'healthy') return 'Configured; health unconfirmed';
+  return 'Health observed; verify models';
 }
 
 function formatExecutionFamilyLabel(value: string): string {
@@ -217,6 +251,7 @@ export default function ModelSettings() {
   const isMobile = useIsMobile();
   const [settings, setSettings] = useState<ModelSettingsResponse | null>(null);
   const [selectedProvider, setSelectedProvider] = useState('builtin_vllm');
+  const [providerSearch, setProviderSearch] = useState('');
   const [selectedModel, setSelectedModel] = useState('');
   const [runtimeSource, setRuntimeSource] = useState<'host' | 'container' | ''>('');
   const [baseUrl, setBaseUrl] = useState('');
@@ -264,6 +299,11 @@ export default function ModelSettings() {
   // Settings is a configuration and diagnostic surface. Browsing a disabled
   // or unconfigured registered provider never grants chat execution.
   const canSelectProvider = useCallback((provider?: { id: string } | null) => Boolean(provider?.id), []);
+
+  const directoryProviders = useMemo(
+    () => filterProviderDirectory(normalizedSettings?.providers || [], providerSearch),
+    [normalizedSettings?.providers, providerSearch],
+  );
 
   const selectedProviderDetails = useMemo(() => {
     return normalizedSettings?.providers.find((p) => p.id === selectedProvider) ?? null;
@@ -804,9 +844,9 @@ export default function ModelSettings() {
               <div className="flex items-center justify-between">
                 <div>
                   <CardTitle className="text-xl font-bold flex items-center gap-2">
-                    <Bot className="h-5 w-5 text-primary" /> Provider setup and workspace default
+                    <Bot className="h-5 w-5 text-primary" /> Provider connections
                   </CardTitle>
-                  <CardDescription>Connect a provider, verify its health and live models, then choose the workspace default.</CardDescription>
+                  <CardDescription>Find a local runtime or cloud service, configure its connection, and verify models before choosing a workspace default.</CardDescription>
                 </div>
                 <TooltipProvider>
                   <Tooltip>
@@ -883,6 +923,13 @@ export default function ModelSettings() {
                           </div>
                         </div>
                       </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="c-p-description">Description (optional)</Label>
+                        <Input id="c-p-description" value={customProviderForm.description} onChange={(e) => setCustomProviderForm({...customProviderForm, description: e.target.value})} />
+                        <Label htmlFor="c-p-prefix">Authentication prefix</Label>
+                        <Input id="c-p-prefix" value={customProviderForm.authPrefix} onChange={(e) => setCustomProviderForm({...customProviderForm, authPrefix: e.target.value})} />
+                        <p className="text-xs text-muted-foreground">Use the provider's documented prefix, or leave empty for a raw key header.</p>
+                      </div>
                       <DialogFooter>
                         <Button variant="outline" onClick={() => setIsCustomDialogOpen(false)}>Cancel</Button>
                         <Button onClick={handleCreateCustomProvider} disabled={!canManageRuntime || isAddingCustom}>
@@ -891,6 +938,28 @@ export default function ModelSettings() {
                       </DialogFooter>
                     </DialogContent>
                   </Dialog>}
+                </div>
+
+                <div className="space-y-3" aria-label="Provider directory">
+                  <Label htmlFor="provider-search">Search providers</Label>
+                  <Input id="provider-search" type="search" value={providerSearch}
+                    onChange={(event) => setProviderSearch(event.target.value)}
+                    placeholder="Search provider name, type or authentication" />
+                  <div className="grid max-h-80 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
+                    {directoryProviders.map((provider) => (
+                      <button key={provider.id} type="button"
+                        aria-pressed={selectedProvider === provider.id}
+                        disabled={isSaving || isClearingKey || isUpdatingChatAccess}
+                        onClick={() => setSelectedProvider(provider.id)}
+                        className={cn("rounded-xl border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
+                          selectedProvider === provider.id ? "border-primary bg-primary/5" : "border-border hover:bg-muted/50")}>
+                        <span className="block break-words text-sm font-semibold">{getRuntimeDisplayName(provider.id, provider.display_name)}</span>
+                        <span className="mt-1 block break-words text-xs text-muted-foreground">{describeProviderAuthentication(provider)}</span>
+                        <span className="mt-2 block text-xs font-medium">{providerConnectionSummary(provider)}</span>
+                      </button>
+                    ))}
+                  </div>
+                  {directoryProviders.length === 0 && <p role="status" className="text-sm text-muted-foreground">No providers match your search.</p>}
                 </div>
 
                 {!selectableCloudProviders.length ? (
@@ -904,6 +973,7 @@ export default function ModelSettings() {
                 
                 <Select
                   value={selectedProvider}
+                  disabled={isSaving || isClearingKey || isUpdatingChatAccess}
                   onValueChange={(providerId) => {
                     const provider = normalizedSettings?.providers.find((item) => item.id === providerId);
 
@@ -1156,6 +1226,26 @@ export default function ModelSettings() {
               {/* Dynamic Contextual Configuration */}
               {selectedProviderDetails && (
                 <div className="animate-in fade-in slide-in-from-top-4 duration-500 space-y-8">
+                  <section aria-label="Connection authentication" className="space-y-3 rounded-xl border border-border/60 p-4">
+                    <h3 className="text-base font-semibold">{selectedProviderLabel} connection</h3>
+                    <p className="text-sm">{describeProviderAuthentication(selectedProviderDetails)}</p>
+                    <p className="text-xs text-muted-foreground">Workspace-managed connection. A configured credential does not establish verified model access.</p>
+                    {selectedProviderDetails.authentication_type === 'oauth' && (
+                      <p role="status" className="text-sm text-muted-foreground">Karen does not offer an online authorization flow for this connection in this panel. Review the provider's official setup instructions.</p>
+                    )}
+                    {selectedProviderDetails.docs_url && (
+                      <a href={selectedProviderDetails.docs_url} target="_blank" rel="noopener noreferrer"
+                        className="inline-flex items-center gap-2 text-sm font-medium text-primary underline underline-offset-4">
+                        Provider setup and API documentation <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      </a>
+                    )}
+                    {!usesRuntimeOptions && !selectedProviderDetails.supports_base_url_override && configuredEndpoint && (
+                      <div className="space-y-1">
+                        <Label htmlFor="fixed-provider-endpoint">Configured API endpoint (read-only)</Label>
+                        <Input id="fixed-provider-endpoint" readOnly value={configuredEndpoint} className="font-mono text-xs" />
+                      </div>
+                    )}
+                  </section>
                   <div className="grid gap-8">
                     {/* Endpoint & Discovery Row */}
                       <div className="grid items-start gap-6 md:grid-cols-[65fr_35fr]">
@@ -1325,6 +1415,8 @@ export default function ModelSettings() {
                             <Input
                               id="api-key"
                               type={isEditingApiKey ? "password" : "text"}
+                              autoComplete="new-password"
+                              spellCheck={false}
                               value={!canManageRuntime
                                 ? (selectedProviderDetails.api_key_configured ? 'Configured by administrator' : '')
                                 : (isEditingApiKey ? apiKey : (selectedProviderDetails.api_key_masked || ''))}
@@ -1348,9 +1440,18 @@ export default function ModelSettings() {
                             </div>
                           </div>
 
+                          {canManageRuntime && isEditingApiKey && (
+                            <Button type="button" variant="outline" size="sm" onClick={() => {
+                              setApiKey('');
+                              setIsEditingApiKey(false);
+                            }}>Cancel credential edit</Button>
+                          )}
+                          <p className="break-words text-xs text-muted-foreground">
+                            Auth header: {selectedProviderDetails.api_key_header || 'Authorization'} · Prefix: {selectedProviderDetails.api_key_prefix === '' ? 'None (raw key)' : selectedProviderDetails.api_key_prefix || 'Bearer'}
+                          </p>
                           {apiKeyValidationMessage && (
                             <div className={cn("flex items-center gap-2 text-xs font-medium px-2 py-1.5 rounded-lg border",
-                              apiKeyValidationState === 'valid' ? "bg-emerald-50/10 border-emerald-500/20 text-emerald-600" : "bg-destructive/5 border-destructive/20 text-destructive")}>
+                              apiKeyValidationState === 'valid' ? "bg-emerald-50/10 border-emerald-500/20 text-emerald-600" : apiKeyValidationState === 'invalid' ? "bg-destructive/5 border-destructive/20 text-destructive" : "bg-muted/20 border-border text-muted-foreground")}>
                               <Info className="h-3 w-3 shrink-0" /> {apiKeyValidationMessage}
                             </div>
                           )}
@@ -1426,8 +1527,8 @@ export default function ModelSettings() {
                     </div>
                     <div className="flex items-center justify-between text-xs font-semibold">
                       <span className="text-muted-foreground">Auth</span>
-                      <span className={cn("uppercase tracking-widest", selectedProviderDetails.requires_api_key ? "text-amber-600" : "text-emerald-600")}>
-                        {selectedProviderDetails.requires_api_key ? "Restricted" : "Open"}
+                      <span className="max-w-[180px] text-right text-muted-foreground">
+                        {describeProviderAuthentication(selectedProviderDetails)}
                       </span>
                     </div>
                     {selectedProviderDetails.selected_model && (
@@ -1496,20 +1597,14 @@ export default function ModelSettings() {
                   </div>
                 </div>
 
-                {selectedProviderDetails.docs_url && (
-                  <Button variant="secondary" className="w-full text-xs font-bold gap-2" asChild>
-                    <a href={selectedProviderDetails.docs_url} target="_blank" rel="noreferrer">
-                      Integration Protocol <ExternalLink className="h-3 w-3" />
-                    </a>
-                  </Button>
-                )}
+
               </CardContent>
             </Card>
 
             <Alert className="bg-primary/5 border-primary/20">
               <InfoIcon className="h-4 w-4 !text-primary" />
               <AlertDescription className="text-[10px] font-semibold leading-relaxed text-primary/80">
-                Karen intelligently routes prompts based on your selection. Cloud providers offer greater reasoning capabilities, while Local ensures 100% data sovereignity.
+                Local and cloud connections remain subject to runtime policy. Cloud inference may send selected request data to the authorized external provider.
               </AlertDescription>
             </Alert>
           </div>
