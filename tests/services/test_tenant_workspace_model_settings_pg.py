@@ -67,6 +67,22 @@ async def test_multi_tenant_blocks_local_admin_global_infra_mutation_even_in_dev
 
 
 @pytest.mark.asyncio
+async def test_production_blocks_tenantless_admin_shared_infrastructure_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(
+                provider="ollama",
+                base_url="http://attacker.invalid:11434/v1",
+            ),
+            current_user={"roles": ["admin"]},
+        )
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_multi_tenant_check_fails_closed_on_db_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

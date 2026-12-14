@@ -916,7 +916,10 @@ async def update_model_settings(
             request.custom_headers,
         )
     ) or bool(request.clear_api_key)
-    if mutates_global_infra and "super_admin" not in roles and tenant_id is not None:
+    # A missing tenant claim never grants infrastructure mutation authority.
+    # Production and multi-tenant deployments require super_admin regardless
+    # of whether the authenticated principal carries a tenant UUID.
+    if mutates_global_infra and "super_admin" not in roles:
         if await _is_multi_tenant_deployment():
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
