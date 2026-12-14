@@ -409,3 +409,102 @@ async def test_registered_default_chat_omits_inert_real_execution_decision(tmp_p
     shape = result.metadata["consumer_token_telemetry"]["assembled_shape"]
     assert shape["messages"] == 2 and shape["other_prefix_chars"] == 0
     assert shape["content_chars"] == len(_EVIDENCE_FIRST_INSTRUCTION) + len(active["content"])
+
+
+def test_static_evidence_contract_precedes_dynamic_turn_context_for_prefix_caching():
+    from ai_karen_engine.core.runtime.prompt.prompt_assembler import _EVIDENCE_FIRST_INSTRUCTION
+
+    assembler = PromptAssembler(registry=None)
+    turn_a = assembler.assemble_snapshot(
+        PromptAssemblyRequest(
+            system_policy="Follow platform safety rules.",
+            tenant_policy="Tenant A policy.",
+            profile={"preferred_name": "Aria"},
+            cortex_intent="explain",
+            memory_items=[{"id": "m-1", "content": "Lives in Portland", "source": "profile"}],
+            continuity_items=[
+                {
+                    "id": "c-1",
+                    "subject": "finish draft",
+                    "urgency": "normal",
+                    "confidence": 0.9,
+                    "reason_codes": ["unfinished_work"],
+                }
+            ],
+            messages=[{"role": "user", "content": "Compare RAM and SSD."}],
+        )
+    )
+    turn_b = assembler.assemble_snapshot(
+        PromptAssemblyRequest(
+            system_policy="Follow platform safety rules.",
+            tenant_policy="Tenant A policy.",
+            profile={"preferred_name": "Marcus"},
+            cortex_intent="summarize",
+            memory_items=[{"id": "m-2", "content": "Uses Rust", "source": "profile"}],
+            continuity_items=[
+                {
+                    "id": "c-2",
+                    "subject": "review deployment",
+                    "urgency": "high",
+                    "confidence": 0.85,
+                    "reason_codes": ["pending_task"],
+                }
+            ],
+            messages=[{"role": "user", "content": "Compare HTTP and HTTPS."}],
+        )
+    )
+
+    sources_a = [m.get("source") for m in turn_a.messages]
+    assert sources_a[:3] == [
+        "system_policy",
+        "tenant_policy",
+        "evidence_first_conversation_contract",
+    ]
+    contract_idx = sources_a.index("evidence_first_conversation_contract")
+    for dynamic_source in ("profile", "cortex_intent", "memory_0", "proactive_continuity_0"):
+        assert contract_idx < sources_a.index(dynamic_source)
+    assert turn_a.messages[:3] == turn_b.messages[:3]
+    assert turn_a.messages[contract_idx]["content"] == _EVIDENCE_FIRST_INSTRUCTION
+
+
+def test_adaptive_continuity_selection_omits_unrelated_and_keeps_relevant_or_resume():
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+
+    unrelated_item = {
+        "id": "loop-1",
+        "subject": "finish Q4 budget spreadsheet",
+        "urgency": "normal",
+        "reason_codes": ["unfinished_work"],
+    }
+    matched_item = {
+        "id": "loop-2",
+        "subject": "review HTTP TLS certificate migration",
+        "urgency": "normal",
+        "reason_codes": ["unfinished_work", "current_request_match"],
+    }
+    urgent_item = {
+        "id": "loop-3",
+        "subject": "submit compliance report",
+        "urgency": "urgent",
+        "reason_codes": ["overdue"],
+    }
+
+    # Unrelated factual query omits background non-matching non-urgent loops
+    assert ChatRuntime._select_prompt_continuity_items(
+        [{"role": "user", "content": "Explain the difference between RAM and SSD."}],
+        [unrelated_item],
+    ) == []
+
+    # Current-request match and urgent/overdue items ARE kept
+    kept = ChatRuntime._select_prompt_continuity_items(
+        [{"role": "user", "content": "Explain HTTP vs HTTPS."}],
+        [unrelated_item, matched_item, urgent_item],
+    )
+    assert [c["id"] for c in kept] == ["loop-2", "loop-3"]
+
+    # Explicit resume/agenda cue keeps all ranked candidates
+    resumed = ChatRuntime._select_prompt_continuity_items(
+        [{"role": "user", "content": "What should I do next? Let's continue."}],
+        [unrelated_item, matched_item],
+    )
+    assert [c["id"] for c in resumed] == ["loop-1", "loop-2"]
