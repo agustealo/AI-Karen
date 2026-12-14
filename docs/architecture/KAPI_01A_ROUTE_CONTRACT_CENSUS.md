@@ -16,11 +16,13 @@ PRODUCTION_HOLD remains true.
   ModelInfoResponse and ToolListResponse. The first four have distinct model
   definitions in auth/auth.py vs users/users.py, models/providers.py vs
   system/settings.py, and models/providers.py vs shared/error_response.py.
-  Do not merge or rename them based on titles alone. ModelInfoResponse and
-  ToolListResponse still require full component-to-operation tracing.
+  ModelInfoResponse is also distinct: repository/artifact metadata in
+  models/model_orchestrator.py versus catalog metadata in models/organization.py.
+  ToolListResponse remains unresolved. Do not merge or rename based on titles
+  alone; complete component-to-operation tracing.
 - A diagnostic reads actual mounted HTTP and WebSocket routes before OpenAPI
   collapses duplicate paths. It inventories operation IDs, schema component
-  IDs, referenced components, repeated display titles, matcher-equivalent
+  IDs, transitively referenced components, repeated display titles, matcher-equivalent
   collisions, hidden routes and unexpanded mount boundaries.
 - The census is an observation of one fully wired factory/configuration,
   not proof of route security or a complete caller census. It deliberately
@@ -33,6 +35,11 @@ PRODUCTION_HOLD remains true.
   Main Quality Gate after installing quality/runtime dependencies. The first
   candidate failed Context Authority because that focused job has no FastAPI;
   keep its dependency-free contract intact and do not skip the new tests.
+- Independent review identified the existing training registration regression
+  still expecting a core mount. Update it to compose core/admin groups and
+  require exactly one matching mount for every training route/method with
+  identical endpoint, response model and dependency calls. This configured
+  runtime regression still requires execution.
 - No new dependencies, v1 routes, production settings or deployment changes.
   FastAPI route traversal follows the existing flattened-route dependency
   contract; framework changes that introduce unknown route entries must
@@ -47,6 +54,7 @@ dependencies and deferred routing disabled:
 PYTHONPATH=src python -m ai_karen_engine.server.route_inventory > route-inventory.json
 PYTHONPATH=src python -m ai_karen_engine.server.route_inventory --check
 PYTHONPATH=src pytest tests/architecture/test_application_lifecycle_authority.py tests/architecture/test_api_route_inventory.py -q
+PYTHONPATH=src pytest tests/services/admin/test_admin_training_control_service.py -q
 ```
 
 Do not publish internal route inventories to the public API. Inspect actual
