@@ -344,7 +344,8 @@ def test_arm05c5b_private_participation_acceptance_suppresses_failure_context() 
     assert "const generatedDocumentAcceptance = process.env.KAREN_GENERATED_DOCUMENT_ACCEPTANCE === 'true';" in config
     assert "const feedbackAcceptance = process.env.KAREN_COPILOTKIT_FEEDBACK_ACCEPTANCE_REQUIRED === 'true';" in config
     assert "const historyAcceptance = process.env.KAREN_HISTORY_ACCEPTANCE_REQUIRED === 'true';" in config
-    assert "const privateLifecycleAcceptance = participationAcceptance || inboxAcceptance || generatedDocumentAcceptance || historyAcceptance || feedbackAcceptance || kexpAcceptance || standaloneTaskAcceptance;" in config
+    assert "const firstRunBrowserAcceptance = process.env.KAREN_SMOKE_FIRST_RUN_BROWSER_PROOF === 'true';" in config
+    assert "const privateLifecycleAcceptance = participationAcceptance || inboxAcceptance || generatedDocumentAcceptance || historyAcceptance || feedbackAcceptance || kexpAcceptance || standaloneTaskAcceptance || firstRunBrowserAcceptance;" in config
     assert "process.env.KAREN_KEXP_RETRY_ACCEPTANCE_REQUIRED === 'true'" in config
     assert "process.env.KAREN_KEXP_CONTENT_ACCEPTANCE_REQUIRED === 'true'" in config
     retries = config.split("retries:", 1)[1].split("\n", 1)[0]
@@ -503,7 +504,7 @@ def test_standalone_local_runner_and_private_report_contract():
         assert item in branch
     config = (SPEC.parent / "playwright.config.ts").read_text(encoding="utf-8")
     assert "const standaloneTaskAcceptance = process.env.KAREN_STANDALONE_TASK_ACCEPTANCE === '1';" in config
-    assert "kexpAcceptance || standaloneTaskAcceptance;" in config
+    assert "kexpAcceptance || standaloneTaskAcceptance || firstRunBrowserAcceptance;" in config
     def evidence(title=STANDALONE_TASK_TITLE, file=STANDALONE_TASK_SPEC, **overrides):
         entry = {"projectName": "chromium", "expectedStatus": "passed", "status": "expected",
                  "results": [{"status": "passed", "retry": 0}], **overrides}

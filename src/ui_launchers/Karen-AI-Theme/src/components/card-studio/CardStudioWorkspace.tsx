@@ -158,10 +158,9 @@ function PrincipalCardStudioWorkspace({ principal }: { principal: string }) {
     setReadiness("loading");
     setError("");
     try {
-      const [available, saved] = await Promise.all([
-        listCardStudioCatalog(),
-        listSavedCardTemplates(),
-      ]);
+      const available = await listCardStudioCatalog();
+      if (signal && !signal.active) return;
+      const saved = await listSavedCardTemplates();
       if (signal && !signal.active) return;
       // Keep truthful inventory even if a stored component was retired.
       // Such records remain visible but cannot be edited or previewed.

@@ -1184,7 +1184,7 @@ export default function PluginOverviewPage({
   ).length;
 
   return (
-    <main
+    <section
       data-kari-root
       data-testid="plugins-overview"
       className="min-w-0 space-y-6 pb-8"
@@ -1326,6 +1326,6 @@ export default function PluginOverviewPage({
           </p>
         </section>
       </div>
-    </main>
+    </section>
   );
 }
