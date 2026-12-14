@@ -11,6 +11,9 @@ from typing import Dict, List, Any, Optional
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Depends, Response
+from ai_karen_engine.auth.rbac_middleware import (
+    Permission, get_rbac_manager, require_permission,
+)
 try:
     from pydantic import BaseModel, ConfigDict, Field
 except ImportError:
@@ -500,6 +503,15 @@ async def prometheus_metrics():
         raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 # Performance Optimization Integration Endpoints
 
+async def _require_platform_optimization_admin(
+    user=Depends(require_permission(Permission.ADMIN_RUNTIME_MANAGE)),
+):
+    """Installation-wide optimization is not a tenant-local operation."""
+    if not user.get("user_id") or not get_rbac_manager().has_super_admin_role(user):
+        raise HTTPException(status_code=403, detail="Platform administrator required")
+    return user
+
+
 @router.get("/optimization/status")
 async def get_optimization_status():
     """Get current performance optimization status."""
@@ -563,7 +575,10 @@ async def get_optimization_status():
         return {"error": _PERFORMANCE_ERROR_DETAIL, "optimization_enabled": False}
 
 
-@router.post("/optimization/audit")
+@router.post(
+    "/optimization/audit",
+    dependencies=[Depends(_require_platform_optimization_admin)],
+)
 async def run_performance_audit():
     """Run a comprehensive performance audit."""
     try:
@@ -597,7 +612,10 @@ async def run_performance_audit():
         return {"success": False, "error": _PERFORMANCE_ERROR_DETAIL}
 
 
-@router.post("/optimization/trigger")
+@router.post(
+    "/optimization/trigger",
+    dependencies=[Depends(_require_platform_optimization_admin)],
+)
 async def trigger_optimization():
     """Trigger performance optimization actions."""
     try:
@@ -710,7 +728,10 @@ async def get_service_status():
         raise HTTPException(status_code=500, detail=_PERFORMANCE_ERROR_DETAIL)
 
 
-@router.post("/optimization/config")
+@router.post(
+    "/optimization/config",
+    dependencies=[Depends(_require_platform_optimization_admin)],
+)
 async def update_optimization_config(config_updates: Dict[str, Any]):
     """Update performance optimization configuration."""
     try:
