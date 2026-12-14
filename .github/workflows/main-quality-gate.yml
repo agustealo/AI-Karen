@@ -129,6 +129,9 @@ jobs:
       - name: Mounted API contract census fixtures
         run: pytest tests/architecture/test_api_route_inventory.py -q
 
+      - name: Legacy execution cache retirement regression
+        run: pytest tests/architecture/test_integrated_cache_retirement.py -q
+
       - name: Tool route precedence and diagnostic authorization
         run: pytest tests/architecture/test_tool_route_dispatch.py -q
 
