@@ -442,3 +442,170 @@ class TenantManager:
                 "error": str(e),
                 "timestamp": datetime.utcnow().isoformat()
             }
+
+
+WORKSPACE_MODEL_SETTINGS_KEY = "workspace_model_settings"
+_ALLOWED_WORKSPACE_MODEL_SCALARS = frozenset(
+    {"provider", "model", "last_selected_model", "chat_response_mode"}
+)
+_ALLOWED_WORKSPACE_MODEL_FIELDS = _ALLOWED_WORKSPACE_MODEL_SCALARS | frozenset(
+    {"provider_models"}
+)
+_FORBIDDEN_SECRET_TOKENS = ("api_key", "secret", "token", "password", "credential", "authorization")
+
+
+def _parse_canonical_tenant_uuid(tenant_id: Union[str, uuid.UUID]) -> uuid.UUID:
+    raw = str(tenant_id or "").strip()
+    if not raw or raw.lower() == "default":
+        raise ValueError("Explicit valid tenant UUID is required")
+    parsed = uuid.UUID(raw)
+    if parsed.int == 0:
+        raise ValueError("Explicit non-zero tenant UUID is required")
+    return parsed
+
+
+def _sanitize_workspace_model_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
+    """Allow only typed workspace model defaults; reject secrets and unknown keys."""
+    if not isinstance(updates, dict):
+        raise ValueError("Workspace model settings update must be a mapping")
+    cleaned: Dict[str, Any] = {}
+    for key, value in updates.items():
+        key_str = str(key or "").strip()
+        key_lower = key_str.lower()
+        if any(tok in key_lower for tok in _FORBIDDEN_SECRET_TOKENS):
+            raise ValueError(f"Secret-bearing field '{key_str}' cannot be stored in tenant settings")
+        if key_str not in _ALLOWED_WORKSPACE_MODEL_FIELDS:
+            raise ValueError(f"Unsupported workspace model setting field: {key_str}")
+        if key_str == "provider_models":
+            if not isinstance(value, dict):
+                raise ValueError("provider_models must be a mapping of provider_id to model_id")
+            pm: Dict[str, str] = {}
+            for pid, mid in value.items():
+                pid_s = str(pid or "").strip()
+                mid_s = str(mid or "").strip()
+                if not pid_s or any(tok in pid_s.lower() for tok in _FORBIDDEN_SECRET_TOKENS):
+                    raise ValueError("Invalid provider key in provider_models")
+                if mid_s:
+                    pm[pid_s] = mid_s
+            cleaned["provider_models"] = pm
+        else:
+            val_s = str(value or "").strip()
+            if val_s:
+                cleaned[key_str] = val_s
+    return cleaned
+
+
+def _extract_workspace_model_settings(raw_settings: Any) -> Dict[str, Any]:
+    if not isinstance(raw_settings, dict):
+        return {}
+    block = raw_settings.get(WORKSPACE_MODEL_SETTINGS_KEY)
+    if not isinstance(block, dict):
+        return {}
+    result: Dict[str, Any] = {}
+    for key in _ALLOWED_WORKSPACE_MODEL_SCALARS:
+        val = block.get(key)
+        if isinstance(val, str) and val.strip():
+            result[key] = val.strip()
+    raw_pm = block.get("provider_models")
+    if isinstance(raw_pm, dict):
+        result["provider_models"] = {
+            str(k).strip(): str(v).strip()
+            for k, v in raw_pm.items()
+            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+        }
+    return result
+
+
+async def load_tenant_workspace_model_settings(
+    tenant_id: Union[str, uuid.UUID],
+) -> Dict[str, Any]:
+    """Read durable tenant-scoped workspace model defaults directly from PostgreSQL.
+
+    Never reads from an in-process cache so multi-worker/multi-container API
+    instances always observe immediately consistent tenant configuration.
+    """
+    from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+
+    tenant_uuid = _parse_canonical_tenant_uuid(tenant_id)
+    async with async_transaction_scope(tenant_id=str(tenant_uuid)) as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT settings FROM public.tenants "
+                    "WHERE id = :tenant_id AND is_active = true"
+                ),
+                {"tenant_id": tenant_uuid},
+            )
+        ).first()
+    if row is None:
+        return {}
+    return _extract_workspace_model_settings(row[0])
+
+
+async def save_tenant_workspace_model_settings(
+    tenant_id: Union[str, uuid.UUID],
+    updates: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Atomically merge tenant workspace model defaults in PostgreSQL under row lock.
+
+    Uses SELECT ... FOR UPDATE on the canonical public.tenants row so concurrent
+    multi-process writes serialize cleanly without lost updates or file races.
+    """
+    import copy
+    import json
+    from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+
+    tenant_uuid = _parse_canonical_tenant_uuid(tenant_id)
+    cleaned = _sanitize_workspace_model_updates(updates)
+
+    async with async_transaction_scope(tenant_id=str(tenant_uuid)) as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT settings FROM public.tenants "
+                    "WHERE id = :tenant_id AND is_active = true FOR UPDATE"
+                ),
+                {"tenant_id": tenant_uuid},
+            )
+        ).first()
+        if row is None:
+            raise LookupError("Active tenant not found")
+
+        current_settings = copy.deepcopy(row[0]) if isinstance(row[0], dict) else {}
+        ws = _extract_workspace_model_settings(current_settings)
+        provider_models = dict(ws.get("provider_models") or {})
+
+        for key in _ALLOWED_WORKSPACE_MODEL_SCALARS:
+            if key in cleaned:
+                ws[key] = cleaned[key]
+        if "provider_models" in cleaned:
+            provider_models.update(cleaned["provider_models"])
+        if provider_models:
+            ws["provider_models"] = provider_models
+
+        current_settings[WORKSPACE_MODEL_SETTINGS_KEY] = ws
+        await session.execute(
+            text(
+                "UPDATE public.tenants "
+                "SET settings = CAST(:settings_json AS jsonb), updated_at = NOW() "
+                "WHERE id = :tenant_id AND is_active = true"
+            ),
+            {
+                "tenant_id": tenant_uuid,
+                "settings_json": json.dumps(current_settings, ensure_ascii=False),
+            },
+        )
+    return ws
+
+
+async def count_active_tenants() -> int:
+    """Return the live count of active tenants in PostgreSQL."""
+    from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+
+    async with async_transaction_scope() as session:
+        count = (
+            await session.execute(
+                text("SELECT COUNT(*) FROM public.tenants WHERE is_active = true")
+            )
+        ).scalar()
+    return int(count or 0)

@@ -5,8 +5,12 @@ This module manages application settings including feature flags,
 copilot configuration, and validation of cloud feature requirements.
 """
 
+import copy
 import json
 import logging
+import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from datetime import datetime
@@ -15,53 +19,86 @@ from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_REPO_SETTINGS_PATH = Path("src/ai_karen_engine/config/settings.json")
+
 
 class SettingsManager:
     """
-    Manages application settings with feature flag support and validation.
+    Manages deployment-level application settings with thread-safe atomic
+    persistence. Tenant-scoped workspace model settings are owned by
+    PostgreSQL public.tenants.settings, never mutable per-tenant JSON files.
     """
-    
+
     def __init__(self, settings_path: Optional[Path] = None):
         """
         Initialize settings manager.
-        
+
         Args:
-            settings_path: Path to settings.json file
+            settings_path: Path to settings.json file. When omitted, respects
+                KAREN_RUNTIME_SETTINGS_PATH so runtime mutations stay outside
+                Git-tracked source files, seeding read-only from the template.
         """
-        self.settings_path = settings_path or Path("src/ai_karen_engine/config/settings.json")
+        self._lock = threading.RLock()
+        self._template_path = _DEFAULT_REPO_SETTINGS_PATH
+        if settings_path is not None:
+            self.settings_path = Path(settings_path)
+        else:
+            runtime_path = str(os.getenv("KAREN_RUNTIME_SETTINGS_PATH") or "").strip()
+            self.settings_path = Path(runtime_path) if runtime_path else _DEFAULT_REPO_SETTINGS_PATH
         self.secret_manager = get_secret_manager()
         self.settings: Dict[str, Any] = {}
         self._load_settings()
-    
+
     def _load_settings(self) -> None:
         """Load settings from JSON file."""
-        try:
-            if self.settings_path.exists():
-                with open(self.settings_path, 'r', encoding='utf-8') as f:
-                    self.settings = json.load(f)
-                self._normalize_settings()
-                logger.info(f"Loaded settings from {self.settings_path}")
-            else:
-                logger.warning(f"Settings file not found: {self.settings_path}")
+        with self._lock:
+            try:
+                if self.settings_path.exists():
+                    with open(self.settings_path, 'r', encoding='utf-8') as f:
+                        self.settings = json.load(f)
+                    self._normalize_settings()
+                    logger.info(f"Loaded settings from {self.settings_path}")
+                elif self.settings_path != self._template_path and self._template_path.exists():
+                    with open(self._template_path, 'r', encoding='utf-8') as f:
+                        self.settings = json.load(f)
+                    self._normalize_settings()
+                    self._save_settings()
+                    logger.info(f"Seeded runtime settings at {self.settings_path} from {self._template_path}")
+                else:
+                    logger.warning(f"Settings file not found: {self.settings_path}")
+                    self.settings = self._get_default_settings()
+                    self._save_settings()
+            except Exception as e:
+                logger.error(f"Failed to load settings: {e}")
                 self.settings = self._get_default_settings()
-                self._save_settings()
-        except Exception as e:
-            logger.error(f"Failed to load settings: {e}")
-            self.settings = self._get_default_settings()
-    
+
     def _save_settings(self) -> None:
-        """Save settings to JSON file."""
-        try:
-            self._normalize_settings()
-            # Ensure directory exists
-            self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            with open(self.settings_path, 'w', encoding='utf-8') as f:
-                json.dump(self.settings, f, indent=2)
-            
-            logger.info(f"Settings saved to {self.settings_path}")
-        except Exception as e:
-            logger.error(f"Failed to save settings: {e}")
+        """Atomically save settings to JSON file."""
+        with self._lock:
+            tmp_path: Optional[Path] = None
+            try:
+                self._normalize_settings()
+                self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{self.settings_path.name}.",
+                    suffix=".tmp",
+                    dir=str(self.settings_path.parent),
+                )
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(self.settings, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.settings_path)
+                tmp_path = None
+                logger.info(f"Settings saved to {self.settings_path}")
+            except Exception as e:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                logger.error(f"Failed to save settings: {e}")
     
     def _get_default_settings(self) -> Dict[str, Any]:
         """Get default settings configuration."""
@@ -92,48 +129,36 @@ class SettingsManager:
     def get_setting(self, key: str, default: Any = None) -> Any:
         """
         Get a setting value using dot notation.
-        
-        Args:
-            key: Setting key (supports dot notation like 'features.copilot_cloud_enabled')
-            default: Default value if key not found
-            
-        Returns:
-            Setting value or default
         """
-        keys = key.split('.')
-        value = self.settings
-        
-        for k in keys:
-            if isinstance(value, dict) and k in value:
-                value = value[k]
-            else:
-                return default
-        
-        return value
-    
+        with self._lock:
+            keys = key.split('.')
+            value = self.settings
+
+            for k in keys:
+                if isinstance(value, dict) and k in value:
+                    value = value[k]
+                else:
+                    return default
+
+            return copy.deepcopy(value) if isinstance(value, (dict, list)) else value
+
     def set_setting(self, key: str, value: Any, save: bool = True) -> None:
         """
         Set a setting value using dot notation.
-        
-        Args:
-            key: Setting key (supports dot notation)
-            value: Value to set
-            save: Whether to save settings to file immediately
         """
-        keys = key.split('.')
-        current = self.settings
-        
-        # Navigate to the parent of the target key
-        for k in keys[:-1]:
-            if k not in current:
-                current[k] = {}
-            current = current[k]
-        
-        # Set the value
-        current[keys[-1]] = value
-        
-        if save:
-            self._save_settings()
+        with self._lock:
+            keys = key.split('.')
+            current = self.settings
+
+            for k in keys[:-1]:
+                if k not in current or not isinstance(current[k], dict):
+                    current[k] = {}
+                current = current[k]
+
+            current[keys[-1]] = value
+
+            if save:
+                self._save_settings()
     
     def get_feature_flag(self, flag_name: str) -> bool:
         """

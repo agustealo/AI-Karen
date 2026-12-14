@@ -853,6 +853,59 @@ class ChatRuntime:
         request.persona_snapshot = snapshot
         return snapshot
 
+    async def _apply_tenant_and_application_model_settings(
+        self, request: ChatExecutionRequest
+    ) -> None:
+        """Apply durable PostgreSQL tenant defaults first, then deployment defaults."""
+        if request.preferred_provider or request.preferred_model:
+            return
+        raw_tenant = str(getattr(getattr(request, "context", None), "tenant_id", "") or "").strip()
+        if raw_tenant and raw_tenant.lower() != "default":
+            try:
+                parsed = uuid.UUID(raw_tenant)
+            except ValueError:
+                parsed = None
+            if parsed is not None and parsed.int != 0:
+                try:
+                    from ai_karen_engine.database.tenant_manager import (
+                        load_tenant_workspace_model_settings,
+                    )
+                    from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                        get_provider_registry_service,
+                    )
+
+                    tenant_ws = await load_tenant_workspace_model_settings(parsed)
+                    provider = str(tenant_ws.get("provider") or "").strip()
+                    model = str(tenant_ws.get("model") or "").strip()
+                    provider_models = (
+                        tenant_ws.get("provider_models")
+                        if isinstance(tenant_ws.get("provider_models"), dict)
+                        else {}
+                    )
+                    if (
+                        provider
+                        and model
+                        and model != "auto"
+                        and provider_models.get(provider) == model
+                    ):
+                        registry = get_provider_registry_service()
+                        provider_id = registry.canonicalize_provider_id(provider)
+                        endpoint = registry.get_provider_endpoint(provider_id)
+                        if endpoint is not None and endpoint.enabled:
+                            request.preferred_provider = provider_id
+                            request.preferred_model = model
+                            request.metadata["model_selection_source"] = "tenant_settings"
+                            return
+                except Exception as exc:
+                    logger.warning(
+                        "tenant_model_selection_unavailable",
+                        extra={
+                            "error_type": type(exc).__name__,
+                            "correlation_id": request.context.correlation_id,
+                        },
+                    )
+        self._apply_selected_model_settings(request)
+
     @staticmethod
     def _apply_selected_model_settings(request: ChatExecutionRequest) -> None:
         """Apply an explicitly saved application model choice inside runtime.
@@ -966,7 +1019,7 @@ class ChatRuntime:
             )
 
         # Runtime owns configured defaults; transport and UI never force them.
-        self._apply_selected_model_settings(request)
+        await self._apply_tenant_and_application_model_settings(request)
 
         # Do not read prior conversation or personal context while gated.
         await self._freeze_persona_snapshot(request)
@@ -1833,7 +1886,7 @@ class ChatRuntime:
             return
 
         # Match HTTP ordering: runtime availability gate precedes context access.
-        self._apply_selected_model_settings(request)
+        await self._apply_tenant_and_application_model_settings(request)
         await self._freeze_persona_snapshot(request)
         try:
             await self._prepare_conversation_continuation(request)
