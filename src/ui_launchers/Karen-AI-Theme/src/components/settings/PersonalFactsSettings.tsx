@@ -243,13 +243,13 @@ const normalizeSuggestion = (value: unknown): FactSuggestion | null => {
 
 const extractProfileFacts = (response: unknown): Fact[] => {
   if (!isRecord(response)) {
-    return extractFacts(response);
+    return [];
   }
   const rawProfileFacts = Array.isArray(response.recent_profile_facts)
     ? response.recent_profile_facts
     : null;
   if (!rawProfileFacts) {
-    return extractFacts(response);
+    return [];
   }
   const mapped: Fact[] = [];
   for (const row of rawProfileFacts) {
@@ -305,13 +305,13 @@ const extractProfileFacts = (response: unknown): Fact[] => {
 
 const extractContradictionSuggestions = (response: unknown): FactSuggestion[] => {
   if (!isRecord(response)) {
-    return extractSuggestions(response);
+    return [];
   }
   const rawContradictions = Array.isArray(response.open_contradictions)
     ? response.open_contradictions
     : null;
   if (!rawContradictions) {
-    return extractSuggestions(response);
+    return [];
   }
   const mapped: FactSuggestion[] = [];
   for (const row of rawContradictions) {

@@ -176,11 +176,29 @@ def classify_general_user_facts(text: str) -> list[MemorySignal]:
     raw_normalized = " ".join(str(text or "").strip().split())
     if not raw_normalized:
         return []
-    declarative_sentences = [
-        sentence.strip()
-        for sentence in re.split(r"(?<=[.!?¿])\s+", raw_normalized)
-        if sentence.strip() and not sentence.strip().endswith(("?", "\u00bf"))
-    ]
+    declarative_sentences: list[str] = []
+    for raw_sentence in re.split(r"(?<=[.!?¿])\s+", raw_normalized):
+        sentence = raw_sentence.strip()
+        if not sentence:
+            continue
+        if sentence.endswith(("?", "\u00bf")):
+            # Preserve a declarative prefix before a trailing question clause
+            # (e.g. "I Jamaican, where am I from?"), while dropping pure questions.
+            if re.match(
+                r"(?i)^(?:where|who|what|when|why|how|do|does|did|am|is|are|was|were|can|could|will|would|should)\b",
+                sentence,
+            ):
+                continue
+            prefix = re.split(
+                r",\s*(?:and\s+)?(?:where|who|what|when|why|how|do|does|did|am|is|are|was|were|can|could|will|would|should)\b",
+                sentence,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0].strip()
+            if prefix and prefix != sentence and not prefix.endswith(("?", "\u00bf")):
+                declarative_sentences.append(prefix)
+            continue
+        declarative_sentences.append(sentence)
     normalized = " ".join(declarative_sentences)
     if not normalized:
         return []
