@@ -130,7 +130,7 @@ jobs:
         run: pytest tests/architecture/test_api_route_inventory.py -q
 
       - name: Tool route precedence and diagnostic authorization
-        run: pytest tests/architecture/test_tool_route_dispatch.py -q
+        run: pytest tests/architecture/test_tool_route_dispatch.py tests/services/test_governed_tool_cache_contract.py -q
 
       - name: Compile Python sources
         run: python -m compileall -q src server scripts

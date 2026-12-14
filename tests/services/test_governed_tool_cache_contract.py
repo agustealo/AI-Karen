@@ -13,7 +13,10 @@ async def test_governed_execution_bypasses_existing_success_cache(monkeypatch):
     monkeypatch.setattr(tooling.ToolService, "_bootstrap_builtin_tools", lambda self: None)
 
     class CounterTool:
-        metadata = SimpleNamespace(status=tooling.ToolStatus.AVAILABLE)
+        metadata = SimpleNamespace(
+            status=tooling.ToolStatus.AVAILABLE, workflow_local_compute=True,
+            requires_auth=False, rate_limit=None, name="side_effect", version="test",
+        )
         def __init__(self):
             self.count = 0
         async def execute(self, tool_input):
@@ -111,3 +114,117 @@ async def test_governed_tool_errors_never_log_private_provider_diagnostics(monke
     assert "RuntimeError" in str(failed.error)
     assert secret not in str(failed)
     assert secret not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cache_is_scoped_bounded_and_never_precedes_status(monkeypatch):
+    monkeypatch.setattr(tooling.ToolService, "_bootstrap_builtin_tools", lambda self: None)
+
+    class LocalTool(tooling.BaseTool):
+        def _create_metadata(self):
+            return tooling.ToolMetadata(
+                name="local", description="Fixture", category=tooling.ToolCategory.CORE,
+                workflow_local_compute=True, return_type=dict,
+            )
+
+        async def _execute(self, parameters, context=None):
+            return {"owner": context.get("user_id"), "values": ["original"]}
+
+    service = tooling.ToolService()
+    tool = LocalTool()
+    assert service.register_tool(tool)
+    service.max_cache_entries = 2
+
+    async def call(actor="a", tenant="t", session="s", **context):
+        return await service.execute_tool(tooling.ToolInput(
+            tool_name="local", user_id=actor, session_id=session,
+            user_context={"user_id": actor, "tenant_id": tenant, **context},
+        ))
+
+    first = await call()
+    assert first.success
+    first.result["values"].append("mutation")
+    again = await call()
+    assert again.metadata["cached"] is True
+    assert again.result["values"] == ["original"]
+    again.result["values"].append("second mutation")
+    assert (await call()).result["values"] == ["original"]
+    assert not (await call(actor="b")).metadata.get("cached")
+    assert not (await call(tenant="other")).metadata.get("cached")
+    assert len(service.execution_cache) <= 2
+    assert not (await call(session="other")).metadata.get("cached")
+    assert not (await call(session=None)).metadata.get("cached")
+    assert not (await call(session=None)).metadata.get("cached")
+    assert not (await call(roles=["user"])).metadata.get("cached")
+    assert not (await call(roles=["admin"])).metadata.get("cached")
+    assert not (await call()).metadata.get("cached")
+    tool.metadata.status = tooling.ToolStatus.DISABLED
+    denied = await call()
+    assert not denied.success
+    assert not (denied.metadata or {}).get("cached")
+    tool.metadata.status = tooling.ToolStatus.AVAILABLE
+    assert service.register_tool(LocalTool())
+    assert not (await call()).metadata.get("cached")
+
+
+@pytest.mark.asyncio
+async def test_ordinary_nonlocal_and_rate_limited_tools_never_cache(monkeypatch):
+    monkeypatch.setattr(tooling.ToolService, "_bootstrap_builtin_tools", lambda self: None)
+
+    class Tool(tooling.BaseTool):
+        def _create_metadata(self):
+            return tooling.ToolMetadata(
+                name="ordinary", description="Fixture", category=tooling.ToolCategory.CORE,
+                return_type=dict,
+            )
+        async def _execute(self, parameters, context=None):
+            return {"executed": True}
+
+    service = tooling.ToolService()
+    tool = Tool()
+    assert service.register_tool(tool)
+    request = tooling.ToolInput(
+        tool_name="ordinary", user_id="a", session_id="s",
+        user_context={"tenant_id": "t"},
+    )
+    for _ in range(2):
+        assert (await service.execute_tool(request)).success
+    assert tool._execution_count == 2
+    assert not service.execution_cache
+    tool.metadata.workflow_local_compute = True
+    tool.metadata.rate_limit = 100
+    for _ in range(2):
+        assert (await service.execute_tool(request)).success
+    assert tool._execution_count == 4
+    assert not service.execution_cache
+
+
+@pytest.mark.asyncio
+async def test_inflight_result_cannot_repopulate_invalidated_cache(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(tooling.ToolService, "_bootstrap_builtin_tools", lambda self: None)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Tool(tooling.BaseTool):
+        def _create_metadata(self):
+            return tooling.ToolMetadata(
+                name="local", description="Fixture", category=tooling.ToolCategory.CORE,
+                workflow_local_compute=True, return_type=dict,
+            )
+        async def _execute(self, parameters, context=None):
+            entered.set()
+            await release.wait()
+            return {"ok": True}
+
+    service = tooling.ToolService()
+    assert service.register_tool(Tool())
+    request = tooling.ToolInput(
+        tool_name="local", user_id="a", session_id="s",
+        user_context={"tenant_id": "t"},
+    )
+    pending = asyncio.create_task(service.execute_tool(request))
+    await entered.wait()
+    service.clear_cache()
+    release.set()
+    assert (await pending).success
+    assert not service.execution_cache
