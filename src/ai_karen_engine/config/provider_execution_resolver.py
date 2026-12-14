@@ -190,6 +190,20 @@ def resolve_provider_configuration_id(provider_id: str) -> str:
     return spec.get("configuration_id", canonical_id) if spec else canonical_id
 
 
+def get_bound_provider_enablement(provider_id: str) -> Optional[bool]:
+    """Read the current config-bound local endpoint decision.
+
+    None means no explicit binding, not an execution grant. A missing or
+    ambiguous bound configuration is disabled. Do not cache the result.
+    """
+    canonical_id = resolve_provider_name(provider_id)
+    spec = _local_endpoint_spec(canonical_id)
+    if spec is None or "configuration_id" not in spec:
+        return None
+    resolved = resolve_provider_execution(canonical_id)
+    return resolved is not None and resolved.enabled
+
+
 def resolve_provider_execution(provider_id: str) -> Optional[ProviderExecutionSpec]:
     """
     Resolve a provider_id to the execution class/module Karen should use.

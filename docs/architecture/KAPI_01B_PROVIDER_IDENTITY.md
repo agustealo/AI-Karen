@@ -7,3 +7,10 @@ The persistent provider config defines `ollama`; the canonical runtime endpoint 
 Acceptance candidate: `pytest tests/core/model_runtime/test_ollama_execution_mapping.py -q` (already included in Main Quality Gate). Tests exercise persisted enable/disable/re-enable and manager restart, missing record, conflicting alias, and preserved runtime IDs. Tests authored; no local execution or live inference claim.
 
 Outstanding: registry endpoint objects and already acquired adapters may retain stale state; this is resolver metadata, not a fresh wire admission grant. Reuse the mapping in subsequent current-configuration eligibility checks, trace legacy adapter acquisition, fallback and all canonical transports. Cross-process durable reload, alias registration reservation, cancellation, and real enable/disable inference journeys are not established. No new registry, policy or persistence owner.
+
+
+## Current canonical HTTP admission
+
+The existing JSON and SSE paths share provider header construction and each has a final HTTP client handoff. Reuse the resolver's bound enablement decision at both points for Ollama runtime endpoints. An already-acquired enabled endpoint cannot start a new request when the current in-process configuration is disabled, missing or ambiguous. Lookup errors fail closed with a redacted internal code. This is not a grant, network authorization, provider health failure or a replacement for #1564's explicit snapshot check. No additional cache or listener.
+
+Regression candidates use the actual persistent manager and captured endpoint objects across disablement and reload, all four transport modes, and mutation after client entry but before stream handoff. Unbound host endpoint behavior is preserved. No local tests executed. #1564 touches the same transport module at separate hunks; reconcile and require fresh integrated evidence after either merges. Remaining boundaries: registry fallback filtering, custom endpoint identity admission, already acquired compatibility adapters, independent worker freshness, and work already handed to the server. No production activation.
