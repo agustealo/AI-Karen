@@ -131,7 +131,7 @@ export function KarenComposerRuntimeCatalog({
       <PopoverTrigger asChild>
         <button type="button" aria-label={`Model settings: ${label}`}
           title={selection ? `${selection.provider} / ${selection.model}` : "Automatic routing (Karen default)"}
-          className="inline-flex h-11 max-w-[5rem] items-center gap-1 rounded-full px-2 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring sm:max-w-[9rem]">
+          className="inline-flex h-11 max-w-[min(9.5rem,45vw)] items-center gap-1 rounded-full px-2.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring sm:max-w-[12rem]">
           <span className="min-w-0 truncate">{label}</span>
           <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
         </button>

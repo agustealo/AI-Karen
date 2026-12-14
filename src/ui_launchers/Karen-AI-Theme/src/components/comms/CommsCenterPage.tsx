@@ -386,7 +386,7 @@ export default function CommsCenterPage({ onOpenAgents, onOpenTasks, onOpenChat,
                     : "Unavailable";
 
   return (
-    <div data-kari-root className="space-y-6 pb-8" data-testid="comms-center">
+    <div data-kari-root className="min-w-0 max-w-full space-y-6 pb-8" data-testid="comms-center">
         <header className="karen-surface relative isolate overflow-hidden rounded-2xl bg-gradient-to-br from-card via-card to-primary/10 p-5 shadow-lg md:p-8">
             <div aria-hidden="true" className="karen-workspace-grid pointer-events-none absolute inset-0 opacity-35" />
             <div aria-hidden="true" className="pointer-events-none absolute -right-10 -top-20 h-64 w-64 rounded-full bg-primary/10 blur-3xl" />
@@ -417,8 +417,8 @@ export default function CommsCenterPage({ onOpenAgents, onOpenTasks, onOpenChat,
             </div>
         </header>
 
-        <Tabs value={activeTab} onValueChange={(value) => { if (value === "inbox") setInboxVisited(true); setActiveTab(value); }} className="w-full">
-            <div className="overflow-x-auto pb-1" aria-label="Communications Center sections">
+        <Tabs value={activeTab} onValueChange={(value) => { if (value === "inbox") setInboxVisited(true); setActiveTab(value); }} className="w-full min-w-0 max-w-full">
+            <div className="w-full max-w-full overflow-x-auto pb-1" aria-label="Communications Center sections">
                 <TabsList className="flex h-auto w-max min-w-full items-center justify-start gap-1 border-border/70 bg-muted/50 p-1.5">
                     <TabsTrigger value="overview" className="min-h-10 gap-2 px-3 sm:px-4">
                         <Bell aria-hidden="true" className="h-4 w-4 shrink-0" /> Overview

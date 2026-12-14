@@ -10,7 +10,7 @@ import { FileExplorerInventoryHost } from './FileExplorerInventoryHost';
  */
 export function ContentIntelligenceWorkspace() {
   return (
-    <main aria-label="Content Intelligence workspace" className="min-w-0 space-y-5 p-4 sm:p-6">
+    <section aria-label="Content Intelligence workspace" className="min-w-0 space-y-5 p-4 sm:p-6">
       <header className="space-y-1">
         <h1 className="text-2xl font-semibold tracking-tight">Content Intelligence</h1>
         <p className="text-sm text-muted-foreground">
@@ -38,6 +38,6 @@ export function ContentIntelligenceWorkspace() {
           {(props) => <div className="min-w-0"><SharedFileExplorer {...props} multiSelect /></div>}
         </FileExplorerInventoryHost>
       </div>
-    </main>
+    </section>
   );
 }

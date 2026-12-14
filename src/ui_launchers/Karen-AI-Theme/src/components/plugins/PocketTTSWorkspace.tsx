@@ -66,7 +66,7 @@ export default function PocketTTSWorkspace({
   };
 
   return (
-    <main
+    <section
       className="mx-auto w-full max-w-6xl space-y-6 overflow-y-auto p-4 pb-10 md:p-7"
       aria-label="Pocket TTS plugin workspace"
       data-testid="pocket-tts-workspace"
@@ -221,6 +221,6 @@ export default function PocketTTSWorkspace({
           engineFilter={POCKET_PLUGIN_ID}
         />
       </section>
-    </main>
+    </section>
   );
 }

@@ -1012,7 +1012,7 @@ export function KarenCopilotControlledChat({
 
   const composerAccessories = (
     <div data-testid="karen-copilot-composer-accessories" aria-label="Composer preferences"
-      className="shrink-0 min-w-0 rounded-b-2xl border border-border/60 bg-background">
+      className="shrink-0 min-w-0">
       {submissionPhase && !stopRequestPending && !stopStatus && <p role="status"
         data-testid="karen-copilot-submission-phase" className="px-3 pt-1 text-xs text-muted-foreground">
         {submissionPhase === "preparing" ? "Preparing message…"
