@@ -43,3 +43,5 @@ When adding a route:
 1. Put it in the owning domain package.
 2. Reuse an existing authority module when the surface overlaps.
 3. Keep public endpoint definitions out of support-only modules.
+
+For private observed OpenAPI candidate capture and integrity verification, see [KAPI-01A.5](../../../docs/architecture/KAPI_01A5_OPENAPI_BASELINE.md). Candidate evidence is not a stable release contract.

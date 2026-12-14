@@ -127,7 +127,7 @@ jobs:
           python -m pip install -r requirements/ci/quality.txt
 
       - name: Mounted API contract census fixtures
-        run: pytest tests/architecture/test_api_route_inventory.py -q
+        run: pytest tests/architecture/test_api_route_inventory.py tests/architecture/test_openapi_baseline.py -q
 
       - name: Compile Python sources
         run: python -m compileall -q src server scripts
