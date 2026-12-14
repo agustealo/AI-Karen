@@ -958,7 +958,10 @@ async def execute_structured_provider_endpoint(
     timeout_ms: int | None = None,
 ) -> StructuredChatResult:
     """Canonical provider transport used by governed LangChain adapters."""
-    _require_enabled_endpoint(endpoint, denial="tool_call_provider_not_eligible")
+    _require_enabled_endpoint(
+        endpoint, denial="personal_model_transport_denied"
+        if personal_model_grant is not None else "tool_call_provider_not_eligible",
+    )
     personal_key = (
         await _resolve_personal_transport_key(endpoint, model, personal_model_grant)
         if personal_model_grant is not None else None
@@ -1166,7 +1169,10 @@ async def execute_provider_endpoint(
         raise ProviderExecutionError(
             f"unsupported_core_provider_protocol:{endpoint.provider_id}:{endpoint.protocol.value}"
         )
-    _require_enabled_endpoint(endpoint)
+    _require_enabled_endpoint(
+        endpoint, denial="personal_model_transport_denied"
+        if personal_model_grant is not None else "provider_endpoint_disabled",
+    )
 
     if response_schema is not None:
         if "structured_output" not in endpoint.capabilities:

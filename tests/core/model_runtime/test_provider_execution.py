@@ -724,6 +724,8 @@ async def test_disabled_endpoint_rejected_before_credentials_or_wire(monkeypatch
     monkeypatch.setattr(httpx, "AsyncClient", forbidden)
     kwargs = dict(messages=[], model="test-model", max_tokens=8, temperature=0.0,
                   personal_model_grant=object() if personal else None)
+    if personal and mode != "stream":
+        denial = "personal_model_transport_denied"
     with pytest.raises(transport.ProviderExecutionError, match=f"^{denial}$") as caught:
         if mode == "stream":
             async for _ in transport.stream_provider_endpoint(endpoint, timeout_ms=1000, **kwargs):
