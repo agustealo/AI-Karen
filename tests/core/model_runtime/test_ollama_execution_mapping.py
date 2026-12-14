@@ -235,3 +235,109 @@ def test_registry_bound_config_lookup_failure_is_not_eligible(provider_manager, 
     assert endpoint is not None and not endpoint.enabled
     assert registry.capture_endpoint_registration(endpoint) is None
     assert not registry.get_provider_status("ollama-local").is_available
+
+
+@pytest.mark.parametrize("identity", ["ollama", "ollama-local"])
+def test_retained_core_client_denies_disabled_generation_embedding_and_health(
+    provider_manager, monkeypatch, identity,
+):
+    from ai_karen_engine.core.model_runtime import openai_compatible_client as raw
+    from ai_karen_engine.core.model_runtime.provider_contracts import (
+        EmbeddingFailed, ProviderNotAvailable,
+    )
+
+    provider_manager.set_chat_controls("ollama", provider_enabled=True)
+    client = raw.OpenAICompatibleRuntimeClient(
+        model="local-model", base_url="http://127.0.0.1:11434/v1",
+        provider_name=identity,
+    )
+    client._require_local_compatibility_transport()
+    provider_manager.set_chat_controls("ollama", provider_enabled=False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Retained disabled Core client reached HTTP")
+
+    monkeypatch.setattr(raw, "_open_provider_request", forbidden)
+    with pytest.raises(ProviderNotAvailable, match="^provider_configuration_disabled$"):
+        client.generate_text("private")
+    with pytest.raises(ProviderNotAvailable, match="^provider_configuration_disabled$"):
+        list(client.stream_generate("private"))
+    with pytest.raises(EmbeddingFailed, match="^provider_configuration_disabled$"):
+        client.embed("private")
+    health = client.health_check()
+    assert health["status"] == "unhealthy"
+    assert health["error"] == "provider_configuration_disabled"
+    provider_manager.set_chat_controls("ollama", provider_enabled=True)
+    client._require_local_compatibility_transport()
+
+
+@pytest.mark.parametrize("identity", ["ollama", "ollama-local"])
+def test_retained_sdk_adapter_denies_inference_and_retry_after_disablement(
+    provider_manager, monkeypatch, identity,
+):
+    from types import SimpleNamespace
+    from ai_karen_engine.integrations.providers.openai_compatible_provider import (
+        OpenAICompatibleProvider,
+    )
+    from ai_karen_engine.integrations import llm_utils
+    from ai_karen_engine.core.model_runtime.provider_execution import ProviderExecutionError
+
+    provider_manager.set_chat_controls("ollama", provider_enabled=True)
+    adapter = OpenAICompatibleProvider(
+        model="local-model", provider_name=identity,
+        base_url="http://127.0.0.1:11434/v1", api_key="EMPTY", max_retries=2,
+    )
+    assert adapter.initialization_error is None
+    attempts = []
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Disabled retained SDK adapter reached model execution")
+
+    adapter.client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=forbidden)),
+        embeddings=SimpleNamespace(create=forbidden),
+    )
+    monkeypatch.setattr(
+        "ai_karen_engine.integrations.providers.openai_provider.record_llm_metric",
+        lambda *args, **kwargs: None,
+    )
+    provider_manager.set_chat_controls("ollama", provider_enabled=False)
+    with pytest.raises(llm_utils.GenerationFailed, match="provider_configuration_disabled"):
+        adapter.generate_text("private")
+    with pytest.raises(llm_utils.GenerationFailed, match="provider_configuration_disabled"):
+        list(adapter.stream_generate("private"))
+    with pytest.raises(llm_utils.EmbeddingFailed, match="provider_configuration_disabled"):
+        adapter.embed("private")
+    assert adapter.health_check()["error"] == "provider_configuration_disabled"
+
+    provider_manager.set_chat_controls("ollama", provider_enabled=True)
+
+    def first_attempt(*args, **kwargs):
+        attempts.append("first")
+        provider_manager.set_chat_controls("ollama", provider_enabled=False)
+        raise RuntimeError("transient fixture")
+
+    monkeypatch.setattr(adapter, "_is_retryable_error", lambda exc: True)
+    monkeypatch.setattr("ai_karen_engine.integrations.providers.openai_provider.time.sleep", lambda _: None)
+    with pytest.raises(ProviderExecutionError, match="^provider_configuration_disabled$"):
+        adapter._retry_with_backoff(first_attempt)
+    assert attempts == ["first"]
+
+
+def test_legacy_registry_default_chain_respects_bound_config_without_credentials(
+    provider_manager,
+):
+    from ai_karen_engine.integrations.llm_registry import LLMRegistry, ProviderRegistration
+
+    registry = object.__new__(LLMRegistry)
+    registry._registrations = {
+        name: ProviderRegistration(name=name, provider_class="OpenAICompatibleProvider",
+                                   description=name, requires_api_key=False)
+        for name in ("ollama", "ollama-local", "lmstudio-desktop")
+    }
+    registry._priorities = ["ollama", "ollama-local", "lmstudio-desktop"]
+    provider_manager.set_chat_controls("ollama", provider_enabled=True)
+    assert registry.default_chain() == registry._priorities
+    provider_manager.set_chat_controls("ollama", provider_enabled=False)
+    assert registry.default_chain() == ["lmstudio-desktop"]
+    assert registry.default_chain(healthy_only=True) == ["lmstudio-desktop"]
