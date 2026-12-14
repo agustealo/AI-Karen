@@ -7,6 +7,8 @@ copilot configuration, and validation of cloud feature requirements.
 
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from datetime import datetime
@@ -49,20 +51,33 @@ class SettingsManager:
             logger.error(f"Failed to load settings: {e}")
             self.settings = self._get_default_settings()
     
-    def _save_settings(self) -> None:
-        """Save settings to JSON file."""
+    def _save_settings(self) -> bool:
+        """Atomically save settings and expose the actual persistence outcome."""
+        temporary_path = None
         try:
             self._normalize_settings()
-            # Ensure directory exists
             self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            with open(self.settings_path, 'w', encoding='utf-8') as f:
-                json.dump(self.settings, f, indent=2)
-            
-            logger.info(f"Settings saved to {self.settings_path}")
-        except Exception as e:
-            logger.error(f"Failed to save settings: {e}")
-    
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.settings_path.parent,
+                prefix=f".{self.settings_path.name}.", suffix=".tmp", delete=False,
+            ) as handle:
+                temporary_path = Path(handle.name)
+                json.dump(self.settings, handle, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, self.settings_path)
+            logger.info("Settings saved to %s", self.settings_path)
+            return True
+        except Exception:
+            logger.exception("Failed to save settings")
+            return False
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Failed to remove settings temporary file")
+
     def _get_default_settings(self) -> Dict[str, Any]:
         """Get default settings configuration."""
         return {

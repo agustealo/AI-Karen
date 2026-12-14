@@ -15,6 +15,7 @@ import logging
 import os
 import time
 from dataclasses import replace
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse, urlunparse
@@ -35,6 +36,7 @@ from ai_karen_engine.config.llm_provider_config import (
     OPENAI_COMPATIBLE_PROVIDER_DEFAULTS,
     ProviderAuthentication,
     ProviderConfig,
+    ProviderConfigurationWriteConflict,
     ProviderEndpoint,
     ProviderLimits,
     ProviderModel,
@@ -822,6 +824,19 @@ async def get_model_settings(
     return await build_model_settings_payload()
 
 
+def _provider_write_conflict(manager: Any, provider_id: str) -> HTTPException:
+    # Refresh the manager for the next read; never silently retry a mutation
+    # based on a different revision from the one originally submitted.
+    try:
+        manager.reload_provider_config(provider_id)
+    except Exception:
+        logger.warning("Provider configuration refresh unavailable")
+    return HTTPException(
+        status_code=409,
+        detail="Provider configuration changed. Refresh settings and review before retrying.",
+    )
+
+
 @router.put("", response_model=ModelSettingsResponse)
 async def update_model_settings(
     request: ModelSettingsUpdateRequest,
@@ -868,6 +883,49 @@ async def update_model_settings(
         if _discovery_url_key(effective_base_url, ollama=True) != _discovery_url_key(option.base_url, ollama=True):
             raise HTTPException(status_code=400, detail="Runtime source and endpoint do not match")
 
+    # Validate provider-owned connection changes before publishing settings
+    # aliases or touching credentials. A provider write must not be swallowed.
+    auth_changes = {
+        field: value for field, value in (
+            ("api_key_header", request.api_key_header),
+            ("api_key_prefix", request.api_key_prefix),
+            ("custom_headers", request.custom_headers),
+        ) if value is not None
+    }
+    if (effective_base_url is not None or auth_changes or
+            request.api_key is not None or request.clear_api_key) and not request.provider:
+        raise HTTPException(status_code=400, detail="Provider ID is required for connection settings")
+    if request.provider and (effective_base_url is not None or auth_changes):
+        provider_id = _normalize_provider_id(request.provider)
+        try:
+            provider_config = provider_manager.get_provider(provider_id)
+            if provider_config is None:
+                raise HTTPException(status_code=404, detail="Unknown model provider")
+            updates = {}
+            if effective_base_url is not None:
+                if provider_config.endpoint is None:
+                    raise HTTPException(status_code=422, detail="Provider has no configurable endpoint")
+                endpoint = deepcopy(provider_config.endpoint)
+                endpoint.base_url = effective_base_url
+                updates["endpoint"] = endpoint
+            if auth_changes:
+                if provider_config.authentication is None:
+                    raise HTTPException(status_code=422, detail="Provider has no configurable authentication")
+                authentication = deepcopy(provider_config.authentication)
+                for field, value in auth_changes.items():
+                    setattr(authentication, field, value)
+                updates["authentication"] = authentication
+            provider_manager.update_provider(provider_id, updates)
+        except ProviderConfigurationWriteConflict:
+            raise _provider_write_conflict(provider_manager, provider_id) from None
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid provider configuration") from None
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Provider connection persistence unavailable")
+            raise HTTPException(status_code=503, detail="Provider connection persistence unavailable") from None
+
     # Connection edits identify their target provider but must not silently
     # replace the workspace's default model. Only a complete model choice
     # requests a new default.
@@ -900,15 +958,6 @@ async def update_model_settings(
                 effective_base_url,
                 save=False,
             )
-            # Also update the ProviderConfigManager for persistence across reloads
-            try:
-                provider_config = provider_manager.get_provider(provider_id)
-                if provider_config and provider_config.endpoint:
-                    # Update the dataclass field
-                    provider_config.endpoint.base_url = effective_base_url
-                    provider_manager.update_provider(provider_id, {"endpoint": provider_config.endpoint})
-            except Exception as e:
-                logger.warning(f"Failed to update provider config for {provider_id}: {e}")
 
     if request.api_key is not None or request.clear_api_key:
         if not request.provider:
@@ -948,13 +997,7 @@ async def update_model_settings(
             request.api_key_header,
             save=False,
         )
-        # Persist to ProviderConfigManager
-        try:
-            provider_config = provider_manager.get_provider(provider_id)
-            if provider_config and provider_config.authentication:
-                provider_config.authentication.api_key_header = request.api_key_header
-                provider_manager.update_provider(provider_id, {"authentication": provider_config.authentication})
-        except: pass
+
         
         # Trigger cache invalidation for header changes too
         try:
@@ -969,13 +1012,7 @@ async def update_model_settings(
             request.api_key_prefix,
             save=False,
         )
-        # Persist to ProviderConfigManager
-        try:
-            provider_config = provider_manager.get_provider(provider_id)
-            if provider_config and provider_config.authentication:
-                provider_config.authentication.api_key_prefix = request.api_key_prefix
-                provider_manager.update_provider(provider_id, {"authentication": provider_config.authentication})
-        except: pass
+
 
         # Trigger cache invalidation for prefix changes
         try:
@@ -990,13 +1027,7 @@ async def update_model_settings(
             request.custom_headers,
             save=False,
         )
-        # Persist to ProviderConfigManager
-        try:
-            provider_config = provider_manager.get_provider(provider_id)
-            if provider_config and provider_config.authentication:
-                provider_config.authentication.custom_headers = request.custom_headers
-                provider_manager.update_provider(provider_id, {"authentication": provider_config.authentication})
-        except: pass
+
 
         # Trigger cache invalidation for custom header changes
         try:
@@ -1004,8 +1035,14 @@ async def update_model_settings(
             get_registry().invalidate_provider_cache(provider_id)
         except: pass
 
-    settings._save_settings()
-    
+    # A successful provider write does not establish that the companion
+    # settings record was saved. Surface failure rather than report success.
+    if settings._save_settings() is False:
+        raise HTTPException(
+            status_code=503,
+            detail="Settings persistence unavailable. Some provider changes may already be committed; refresh before retrying.",
+        )
+
     # Final global invalidation to be sure
     if request.provider:
         try:
@@ -1063,6 +1100,8 @@ async def update_provider_chat_access(
             model_id=request.model_id,
             model_enabled=request.model_enabled,
         )
+    except ProviderConfigurationWriteConflict:
+        raise _provider_write_conflict(manager, normalized_id) from None
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (OSError, RuntimeError) as exc:

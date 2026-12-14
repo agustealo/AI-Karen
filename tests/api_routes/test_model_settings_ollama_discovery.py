@@ -26,7 +26,16 @@ def ollama_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
             capabilities=[],
         )],
     )
-    manager = SimpleNamespace(get_provider=lambda name: provider if name == "ollama" else None)
+    def update_provider(name, updates):
+        assert name == "ollama"
+        for key, value in updates.items():
+            setattr(provider, key, value)
+        return provider
+
+    manager = SimpleNamespace(
+        get_provider=lambda name: provider if name == "ollama" else None,
+        update_provider=update_provider,
+    )
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
     monkeypatch.setattr(settings_routes, "_get_provider_override", lambda name: {})
     async def runtime_options():
@@ -171,6 +180,12 @@ async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
     updates = []
     endpoint = SimpleNamespace(base_url=host)
     provider = SimpleNamespace(endpoint=endpoint)
+
+    def update_provider(name, fields):
+        updates.append((name, fields["endpoint"].base_url))
+        provider.endpoint = fields["endpoint"]
+        return provider
+
     monkeypatch.setattr(
         settings_routes, "get_settings_manager",
         lambda: SimpleNamespace(
@@ -182,9 +197,7 @@ async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
         settings_routes, "get_provider_config_manager",
         lambda: SimpleNamespace(
             get_provider=lambda name: provider if name == "ollama" else None,
-            update_provider=lambda name, fields: updates.append(
-                (name, fields["endpoint"].base_url)
-            ),
+            update_provider=update_provider,
         ),
     )
 
@@ -216,7 +229,8 @@ async def test_source_only_switch_keeps_endpoint_and_source_bound(monkeypatch):
         )
         assert result["model_providers.ollama.runtime_source"] == source
         assert result["model_providers.ollama.base_url"] == url
-        assert endpoint.base_url == url
+        assert provider.endpoint.base_url == url
+        assert endpoint.base_url == host  # no pre-commit mutation of retained object
         assert result["provider"] == "ollama"
         assert result["model"] == "qwen2.5:7b"
         assert saves[-1] == result
@@ -1526,3 +1540,86 @@ async def test_kperf01b2c_discovery_refresh_is_opt_in_and_non_authoritative(
     else:
         registry.refresh_workload_residency.assert_not_called()
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["connection", "chat_access"])
+@pytest.mark.parametrize("conflict", [True, False])
+async def test_provider_persistence_failure_is_not_success(monkeypatch, route, conflict):
+    from ai_karen_engine.config.llm_provider_config import ProviderConfigurationWriteConflict
+
+    endpoint = SimpleNamespace(base_url="http://ollama:11434")
+    provider = SimpleNamespace(name="ollama", enabled=True, endpoint=endpoint)
+    refreshes = []
+
+    def reject(*args, **kwargs):
+        if conflict:
+            raise ProviderConfigurationWriteConflict()
+        raise OSError("private filesystem error")
+
+    manager = SimpleNamespace(
+        get_provider=lambda name: provider,
+        update_provider=reject,
+        set_chat_controls=reject,
+        reload_provider_config=lambda name: refreshes.append(name) or True,
+    )
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
+        set_setting=lambda *a, **kw: pytest.fail("Settings mutated before provider commit"),
+        _save_settings=lambda: pytest.fail("Unexpected settings save"),
+    ))
+    monkeypatch.setattr(settings_routes, "build_model_settings_payload",
+                        lambda: pytest.fail("Unexpected success payload"))
+    monkeypatch.setattr(settings_routes, "AdminProviderService",
+                        lambda: pytest.fail("Unexpected success audit"))
+    with pytest.raises(HTTPException) as exc:
+        if route == "connection":
+            await settings_routes.update_model_settings(
+                settings_routes.ModelSettingsUpdateRequest(
+                    provider="ollama", base_url="http://localhost:11434", model="test",
+                ),
+                current_user={"roles": ["admin"]},
+            )
+        else:
+            await settings_routes.update_provider_chat_access(
+                "ollama", settings_routes.ProviderChatAccessRequest(provider_enabled=False),
+                current_user={"roles": ["admin"]},
+            )
+    assert exc.value.status_code == (409 if conflict else 503)
+    assert "private filesystem error" not in str(exc.value.detail)
+    assert endpoint.base_url == "http://ollama:11434"
+    assert refreshes == (["ollama"] if conflict else [])
+
+
+@pytest.mark.asyncio
+async def test_settings_save_failure_never_returns_confirmation(monkeypatch):
+    monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: SimpleNamespace(
+        set_setting=lambda *a, **kw: None, _save_settings=lambda: False,
+    ))
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace())
+    monkeypatch.setattr(settings_routes, "build_model_settings_payload",
+                        lambda: pytest.fail("Unexpected success payload"))
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(chat_response_mode="auto"),
+            current_user={"roles": ["admin"]},
+        )
+    assert exc.value.status_code == 503
+
+
+def test_settings_atomic_replace_failure_preserves_old_file(monkeypatch, tmp_path):
+    from ai_karen_engine.services.formatting import settings_manager as module
+
+    path = tmp_path / "settings.json"
+    path.write_text('{"provider":"ollama"}', encoding="utf-8")
+    monkeypatch.setattr(module, "get_secret_manager", lambda: object())
+    manager = module.SettingsManager(settings_path=path)
+    manager.set_setting("provider", "new", save=False)
+
+    def fail_replace(*args):
+        raise OSError("fixture replace failure")
+
+    monkeypatch.setattr(module.os, "replace", fail_replace)
+    assert manager._save_settings() is False
+    assert path.read_text(encoding="utf-8") == '{"provider":"ollama"}'
+    assert list(tmp_path.iterdir()) == [path]
