@@ -78,9 +78,15 @@ _TEMPORARY_PRESENCE = re.compile(
     r"(?i)(?:\bi(?:'m| am)\s+(?:currently\s+|over\s+|currently\s+over\s+)?(?:in|visiting|staying\s+in)|"
     r"\bi(?:'ve| have)\s+been\s+(?:staying\s+in|over\s+in|in)|"
     r"(?:^|[.!?]\s+)(?:i\s+(?:just\s+)?)?(?:just\s+)?(?:landed|arrived)\s+in)\s+"
-    r"(?P<place>[A-Za-z][A-Za-z.' -]{0,70}?)"
+    r"(?P<place>[A-Z][A-Za-z.' -]{0,70}?)"
     r"(?=\s+(?:on\s+vacation|on\s+holiday|for\s+(?:vacation|a\s+trip|work|a\s+couple|the\s+past|\d+)|"
     r"yesterday\b|today\b|right\s+now\b|currently\b|visiting\b|and\b|but\b)|[,.!?;]|$)"
+)
+
+_NON_CURRENT_PRESENCE_CONTEXT = re.compile(
+    r"(?i)\b(?:before|once|twice|times|previously|in\s+the\s+past|used\s+to|"
+    r"trouble|danger|debt|love|pain|school|college|class|meeting|session|"
+    r"software|engineering|development|finance|marketing|sales|business|general|fact)\b"
 )
 
 _TEMPORARY_HOME_PRESENCE = re.compile(
@@ -167,7 +173,15 @@ def is_direct_general_correction_claim(clause: str, attribute: str) -> bool:
 def classify_general_user_facts(text: str) -> list[MemorySignal]:
     """Return high-confidence explicit facts without domain-specific persistence."""
 
-    normalized = " ".join(str(text or "").strip().split())
+    raw_normalized = " ".join(str(text or "").strip().split())
+    if not raw_normalized:
+        return []
+    declarative_sentences = [
+        sentence.strip()
+        for sentence in re.split(r"(?<=[.!?¿])\s+", raw_normalized)
+        if sentence.strip() and not sentence.strip().endswith(("?", "\u00bf"))
+    ]
+    normalized = " ".join(declarative_sentences)
     if not normalized:
         return []
     if _NON_DURABLE_FRAMING.match(normalized.replace("’", "'")):
@@ -209,7 +223,7 @@ def classify_general_user_facts(text: str) -> list[MemorySignal]:
             )
 
     temporary = _TEMPORARY_PRESENCE.search(normalized)
-    if temporary:
+    if temporary and not _NON_CURRENT_PRESENCE_CONTEXT.search(normalized):
         place = _clean_location_value(temporary.group("place"))
         if place:
             # Admission, expiration and active-location arbitration remain

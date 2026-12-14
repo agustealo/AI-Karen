@@ -193,6 +193,34 @@ def _audit_control(
     )
 
 
+@router.get("/my-facts", response_model=MemoryInspectorResponse)
+async def get_my_personal_facts(
+    request: Request,
+    limit: int = 50,
+):
+    """Return only the authenticated user's own personal facts and open conflicts."""
+    correlation_id = get_correlation_id(request)
+    await _authorize(request, "memory:read")
+    principal = await get_current_user(request)
+    tenant_id = str(principal.get("tenant_id") or "").strip()
+    user_id = str(principal.get("user_id") or "").strip()
+    if not tenant_id or not user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated user and tenant context required",
+        )
+    bounded_limit = min(max(int(limit), 1), 100)
+    snapshot = await _memory_control().inspect_memory_state(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        limit=bounded_limit,
+    )
+    snapshot["feature_flags"] = {}
+    snapshot["metrics"] = {}
+    snapshot["correlation_id"] = correlation_id
+    return MemoryInspectorResponse(**snapshot)
+
+
 @router.get("/inspector", response_model=MemoryInspectorResponse)
 async def inspect_memory(
     request: Request,

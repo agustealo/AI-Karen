@@ -54,6 +54,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 import { useToast } from '@/hooks/use-toast';
 import { apiClient } from '@/lib/api';
+import { useAuth } from '@/lib/useAuth';
 import { cn } from '@/lib/utils';
 
 type FactVisibility = 'private' | 'personal' | 'global';
@@ -121,8 +122,9 @@ type ApiEndpointStatus = {
   lastError: string;
 };
 
-const FACTS_ENDPOINT = '/api/memory/facts';
-const FACT_SUGGESTIONS_ENDPOINT = '/api/memory/facts/suggestions';
+const MY_FACTS_ENDPOINT = '/api/memory/control/my-facts?limit=50';
+const PROFILE_CORRECTION_ENDPOINT = '/api/memory/control/profile/correction';
+const MEMORY_DELETE_ENDPOINT = '/api/memory/memory';
 
 const DEFAULT_CATEGORY = 'General';
 const DEFAULT_VISIBILITY: FactVisibility = 'personal';
@@ -239,35 +241,97 @@ const normalizeSuggestion = (value: unknown): FactSuggestion | null => {
   };
 };
 
-const extractFacts = (response: unknown): Fact[] => {
-  if (Array.isArray(response)) {
-    return response.map(normalizeFact).filter(Boolean) as Fact[];
-  }
-
+const extractProfileFacts = (response: unknown): Fact[] => {
   if (!isRecord(response)) {
-    return [];
+    return extractFacts(response);
   }
-
-  const payload = response as FactListResponse;
-  const rawFacts = payload.facts || payload.items || payload.data || [];
-
-  return rawFacts.map(normalizeFact).filter(Boolean) as Fact[];
+  const rawProfileFacts = Array.isArray(response.recent_profile_facts)
+    ? response.recent_profile_facts
+    : null;
+  if (!rawProfileFacts) {
+    return extractFacts(response);
+  }
+  const mapped: Fact[] = [];
+  for (const row of rawProfileFacts) {
+    if (!isRecord(row) || row.valid_to) {
+      continue;
+    }
+    const id = cleanString(row.fact_id) || cleanString(row.event_id);
+    if (!id) continue;
+    const attribute = cleanString(row.attribute) || 'fact';
+    const category = cleanString(row.category) || DEFAULT_CATEGORY;
+    let displayValue = '';
+    let stability = '';
+    let sourceText = '';
+    const rawVal = row.value;
+    if (isRecord(rawVal)) {
+      displayValue = cleanString(rawVal.value) || cleanString(rawVal.text);
+      stability = cleanString(rawVal.stability);
+      sourceText = cleanString(rawVal.text);
+    } else if (typeof rawVal === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(rawVal);
+        if (isRecord(parsed)) {
+          displayValue = cleanString(parsed.value) || cleanString(parsed.text);
+          stability = cleanString(parsed.stability);
+          sourceText = cleanString(parsed.text);
+        } else {
+          displayValue = rawVal.trim();
+        }
+      } catch {
+        displayValue = rawVal.trim();
+      }
+    }
+    if (!displayValue) continue;
+    const scopeHint = stability === 'short_term' ? ' (temporary / current)' : '';
+    const label = attribute.replaceAll('_', ' ');
+    mapped.push({
+      id,
+      text: `${label}: ${displayValue}${scopeHint}`,
+      visibility: 'personal',
+      domain: category === 'work' ? 'professional' : 'lifestyle',
+      category,
+      importance: 5,
+      confidence: clamp01(row.confidence, 0.8),
+      source: sourceText || cleanString(row.source_type) || 'profile',
+      sourceType: cleanString(row.source_type) || 'chat',
+      usage_count: 0,
+      created_at: cleanString(row.created_at) || cleanString(row.valid_from),
+      last_used: cleanString(row.updated_at) || null,
+    });
+  }
+  return mapped;
 };
 
-const extractSuggestions = (response: unknown): FactSuggestion[] => {
-  if (Array.isArray(response)) {
-    return response.map(normalizeSuggestion).filter(Boolean) as FactSuggestion[];
-  }
-
+const extractContradictionSuggestions = (response: unknown): FactSuggestion[] => {
   if (!isRecord(response)) {
-    return [];
+    return extractSuggestions(response);
   }
-
-  const payload = response as FactSuggestionResponse;
-  const rawSuggestions =
-    payload.suggestions || payload.items || payload.data || [];
-
-  return rawSuggestions.map(normalizeSuggestion).filter(Boolean) as FactSuggestion[];
+  const rawContradictions = Array.isArray(response.open_contradictions)
+    ? response.open_contradictions
+    : null;
+  if (!rawContradictions) {
+    return extractSuggestions(response);
+  }
+  const mapped: FactSuggestion[] = [];
+  for (const row of rawContradictions) {
+    if (!isRecord(row)) continue;
+    const id = cleanString(row.contradiction_id) || cleanString(row.id) || cleanString(row.fact_key);
+    const candidateText =
+      cleanString(row.candidate_value) ||
+      cleanString(row.incoming_value) ||
+      cleanString(row.description) ||
+      cleanString(row.fact_key);
+    if (!id || !candidateText) continue;
+    mapped.push({
+      id,
+      text: candidateText,
+      confidence: clamp01(row.confidence, 0.75),
+      reasoning: cleanString(row.reason) || 'Conflicting assertion requires confirmation.',
+      source: cleanString(row.source_type) || 'conflict',
+    });
+  }
+  return mapped;
 };
 
 const getSafeDateLabel = (value: unknown): string => {
@@ -332,6 +396,7 @@ export default function PersonalFactsSettings() {
   });
 
   const { toast } = useToast();
+  const { user } = useAuth();
 
   const [newFactText, setNewFactText] = useState('');
   const [newVisibility, setNewVisibility] =
@@ -346,69 +411,30 @@ export default function PersonalFactsSettings() {
     setNewCategory(DEFAULT_CATEGORY);
   }, []);
 
-  const loadFacts = useCallback(async (): Promise<Fact[]> => {
-    const response = await apiClient.get<FactListResponse | Fact[]>(FACTS_ENDPOINT);
-    return extractFacts(response);
-  }, []);
-
-  const loadSuggestions = useCallback(async (): Promise<FactSuggestion[]> => {
-    const response = await apiClient.get<FactSuggestionResponse | FactSuggestion[]>(
-      FACT_SUGGESTIONS_ENDPOINT,
-    );
-    return extractSuggestions(response);
-  }, []);
-
   const loadData = useCallback(async () => {
     setLoading(true);
 
-    /*
-     * PersonalFactsSettings is live-backed. Facts and suggestions must come
-     * from backend memory endpoints. Missing endpoints are shown honestly as
-     * unavailable instead of silently falling back to synthetic memory.
-     */
-    const [factsResult, suggestionsResult] = await Promise.allSettled([
-      loadFacts(),
-      loadSuggestions(),
-    ]);
-
-    if (factsResult.status === 'fulfilled') {
-      setFacts(factsResult.value);
-      setEndpointStatus((current) => ({
-        ...current,
+    try {
+      const snapshot = await apiClient.get<unknown>(MY_FACTS_ENDPOINT);
+      setFacts(extractProfileFacts(snapshot));
+      setSuggestions(extractContradictionSuggestions(snapshot));
+      setEndpointStatus({
         factsAvailable: true,
-      }));
-    } else {
-      setFacts([]);
-      setEndpointStatus((current) => ({
-        ...current,
-        factsAvailable: false,
-        lastError: getErrorMessage(
-          factsResult.reason,
-          'Failed to load personal facts.',
-        ),
-      }));
-    }
-
-    if (suggestionsResult.status === 'fulfilled') {
-      setSuggestions(suggestionsResult.value);
-      setEndpointStatus((current) => ({
-        ...current,
         suggestionsAvailable: true,
-      }));
-    } else {
+        lastError: '',
+      });
+    } catch (error) {
+      setFacts([]);
       setSuggestions([]);
-      setEndpointStatus((current) => ({
-        ...current,
+      setEndpointStatus({
+        factsAvailable: false,
         suggestionsAvailable: false,
-        lastError: getErrorMessage(
-          suggestionsResult.reason,
-          'Failed to load fact suggestions.',
-        ),
-      }));
+        lastError: getErrorMessage(error, 'Failed to load personal facts.'),
+      });
+    } finally {
+      setLoading(false);
     }
-
-    setLoading(false);
-  }, [loadFacts, loadSuggestions]);
+  }, []);
 
   useEffect(() => {
     void loadData();
@@ -457,18 +483,18 @@ export default function PersonalFactsSettings() {
     setIsSavingFact(true);
 
     try {
-      const payload: FactCreatePayload = {
-        text,
-        visibility: newVisibility,
-        domain: newDomain,
-        category: newCategory.trim() || DEFAULT_CATEGORY,
-        importance: 5,
+      const tenantId = cleanString(user?.tenant_id);
+      const userId = cleanString(user?.user_id);
+      if (!tenantId || !userId) {
+        throw new Error('Authenticated user and tenant session required.');
+      }
+      await apiClient.post(PROFILE_CORRECTION_ENDPOINT, {
+        tenant_id: tenantId,
+        user_id: userId,
+        profile_area: (newCategory.trim() || DEFAULT_CATEGORY).toLowerCase(),
+        correction_text: text,
         confidence: 1,
-        source: 'Manual Entry',
-        sourceType: 'manual',
-      };
-
-      await apiClient.post(FACTS_ENDPOINT, payload);
+      });
       resetNewFactForm();
       setIsAddDialogOpen(false);
       await loadData();
@@ -493,11 +519,10 @@ export default function PersonalFactsSettings() {
     isSavingFact,
     loadData,
     newCategory,
-    newDomain,
     newFactText,
-    newVisibility,
     resetNewFactForm,
     toast,
+    user,
   ]);
 
   const handleProcessSuggestion = useCallback(
@@ -512,18 +537,30 @@ export default function PersonalFactsSettings() {
       }));
 
       try {
-        await apiClient.post(`${FACT_SUGGESTIONS_ENDPOINT}/${encodeURIComponent(id)}`, {
-          status,
-        });
+        const suggestion = suggestions.find((item) => item.id === id);
+        if (status === 'accepted' && suggestion) {
+          const tenantId = cleanString(user?.tenant_id);
+          const userId = cleanString(user?.user_id);
+          if (!tenantId || !userId) {
+            throw new Error('Authenticated user and tenant session required.');
+          }
+          await apiClient.post(PROFILE_CORRECTION_ENDPOINT, {
+            tenant_id: tenantId,
+            user_id: userId,
+            profile_area: 'general',
+            correction_text: suggestion.text,
+            confidence: 1,
+          });
+        }
 
         await loadData();
 
         toast({
-          title: status === 'accepted' ? 'Fact Confirmed' : 'Suggestion Ignored',
+          title: status === 'accepted' ? 'Fact Confirmed' : 'Suggestion Dismissed',
           description:
             status === 'accepted'
-              ? 'Insight was promoted to live memory.'
-              : 'Karen will ignore this suggested memory pattern.',
+              ? 'Correction was submitted through governed memory formation.'
+              : 'Dismissed from current view.',
         });
       } catch (error) {
         toast({
@@ -539,7 +576,7 @@ export default function PersonalFactsSettings() {
         });
       }
     },
-    [loadData, processingSuggestionIds, toast],
+    [loadData, processingSuggestionIds, suggestions, toast, user],
   );
 
   const handleDeleteFact = useCallback(
@@ -554,7 +591,7 @@ export default function PersonalFactsSettings() {
       }));
 
       try {
-        await apiClient.delete(`${FACTS_ENDPOINT}/${encodeURIComponent(id)}`);
+        await apiClient.delete(`${MEMORY_DELETE_ENDPOINT}/${encodeURIComponent(id)}`);
         await loadData();
         setFactPendingDeletion(null);
 

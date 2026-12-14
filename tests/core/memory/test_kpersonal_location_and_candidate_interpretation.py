@@ -56,6 +56,14 @@ def test_natural_location_presence_and_residence_distinction(
         "My brother lives in Nairobi.",
         "Imagine I lived in Nairobi.",
         "I'll be in Nairobi next month.",
+        "I've been in Nairobi before.",
+        "I've been in Nairobi three times.",
+        "I'm in trouble.",
+        "I'm in software development.",
+        "Nairobi is where I'll spend Christmas.",
+        "Detroit is still home, but I'm abroad.",
+        "Actually, my brother moved to Nairobi.",
+        "Where am I right now, and where do I normally live?",
     ],
 )
 def test_third_party_hypothetical_and_future_travel_do_not_create_location_facts(
@@ -64,9 +72,11 @@ def test_third_party_hypothetical_and_future_travel_do_not_create_location_facts
     signals = classify_explicit_user_memory(utterance)
     loc = [
         s for s in signals
-        if s.metadata.get("attribute") in {"current_location", "residence_location"}
+        if s.metadata.get("attribute") in {"current_location", "residence_location", "routine.live"}
     ]
     assert loc == []
+    if utterance.endswith("?"):
+        assert signals == []
 
 
 def test_model_candidate_review_accepts_contractions_and_conversational_vocatives() -> None:
