@@ -18,3 +18,7 @@ Regression candidates use the actual persistent manager and captured endpoint ob
 ## Registry selection and observed health retirement
 
 Project the configuration-bound Ollama decision through existing endpoint reads/listings and status, including compatibility aliases, without mutating the original registration. Preferred and automatic candidate selection exclude disabled projections. Observed disablement retires existing health identity; re-enablement receives a fresh token. Missing configuration/lookup errors fail closed. This does not detect unobserved transitions, cross-worker changes or calls through previously acquired legacy adapters. The existing mapping regression suite covers restart, fallback, status, listing and health token behavior. Authored, not locally tested.
+
+## Live probe dependency prerequisite
+
+Run 49265039547 stopped during KCHAT-SEC-04 before semantic calibration with a redacted ProviderExecutionError. Source audit shows the host probe installed HTTP/schema packages alone while the new config import requires YAML and dotenv plus base config dependencies. Use a focused requirements/ci profile in both live workflow jobs and test the actual canonical configuration lookup before daemon execution. This is a likely cause, not confirmed by the redacted failure. Trigger live acceptance on bound configuration or dependency changes. Cancellation, attribution and semantic assertions remain unchanged.
