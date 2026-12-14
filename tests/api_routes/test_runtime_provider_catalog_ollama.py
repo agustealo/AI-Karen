@@ -644,7 +644,7 @@ async def test_admin_hidden_model_is_excluded_without_disabling_other_live_model
     assert catalog.default_model == "qwen2.5:7b"
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["normal", "saved_mismatch", "registration_aba", "wire_changed"])
+@pytest.mark.parametrize("scenario", ["normal", "saved_mismatch", "registration_aba", "wire_changed", "provider_changed", "provider_disabled", "provider_removed"])
 async def test_selected_ollama_native_probe_is_recorded_before_chat_availability(
     monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
@@ -672,7 +672,11 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
         chat_enabled=True,
         chat_model_visibility={},
     )
-    manager = SimpleNamespace(list_providers=lambda: [provider])
+    current_provider = provider
+    manager = SimpleNamespace(
+        list_providers=lambda: [provider],
+        get_provider=lambda name: current_provider if name == "ollama" else None,
+    )
     registry = provider_registry_service.ProviderRegistryService()
     endpoint = registry.get_provider_endpoint("ollama-local")
     assert endpoint is not None
@@ -714,6 +718,13 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
     probe_available = True
 
     async def runtime_options() -> list[model_settings.RuntimeOptionPayload]:
+        nonlocal current_provider
+        if scenario == "provider_changed":
+            current_provider = SimpleNamespace(**{**vars(provider), "endpoint": SimpleNamespace(base_url="http://other.local:11434/v1")})
+        elif scenario == "provider_disabled":
+            current_provider = SimpleNamespace(**{**vars(provider), "enabled": False})
+        elif scenario == "provider_removed":
+            current_provider = None
         if scenario == "registration_aba":
             registry.register_provider_endpoint(replace(endpoint, default_model="other"))
             registry.register_provider_endpoint(endpoint)

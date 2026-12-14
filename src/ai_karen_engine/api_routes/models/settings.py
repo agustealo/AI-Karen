@@ -1458,7 +1458,8 @@ async def build_model_settings_payload() -> Dict[str, Any]:
                 ))
 
         # Project connection fields from the provider owner, not obsolete aliases.
-        override = _project_provider_settings(provider, _get_provider_override(provider.name))
+        legacy_override = _get_provider_override(provider.name)
+        override = _project_provider_settings(provider, legacy_override)
         
         # Capture the actual inference destination and registry generation before
         # the asynchronous runtime-option probes. A configured alias alone is
@@ -1493,11 +1494,25 @@ async def build_model_settings_payload() -> Dict[str, Any]:
             override["runtime_source"] = selected_source
             try:
                 current_provider = provider_manager.get_provider(provider.name)
-                current_override = _project_provider_settings(current_provider, _get_provider_override(provider.name)) if current_provider is not None else {}
+                current_legacy_override = _get_provider_override(provider.name)
+                current_override = (
+                    _project_provider_settings(current_provider, current_legacy_override)
+                    if current_provider is not None else {}
+                )
                 if (
                     endpoint is not None and registration is not None
                     and wire_url and selected_option is not None
+                    and current_provider is not None and current_provider.enabled
                     and current_override.get("base_url") == override.get("base_url")
+                    # Until remaining alias consumers migrate, disagreement is
+                    # not evidence that the selected execution target is healthy.
+                    and current_legacy_override.get("base_url") == legacy_override.get("base_url")
+                    and current_legacy_override.get("runtime_source") == legacy_override.get("runtime_source")
+                    and (
+                        not legacy_override.get("base_url")
+                        or _discovery_url_key(legacy_override["base_url"], ollama=True)
+                        == _discovery_url_key(wire_url, ollama=True)
+                    )
                     and _resolve_base_url(endpoint) == wire_url
                     and _discovery_url_key(selected_option.base_url, ollama=True)
                     == _discovery_url_key(wire_url, ollama=True)
