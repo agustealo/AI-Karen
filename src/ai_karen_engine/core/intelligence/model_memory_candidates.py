@@ -57,8 +57,13 @@ _NONASSERTIONS = re.compile(
 )
 _RELATION_ALLOWED = re.compile(r"^[a-z][a-z0-9 /-]{0,79}$", re.IGNORECASE)
 _DIRECT_USER_CLAUSE = re.compile(
-    r"^(?:i|my)\b|^(?:during|at|in)\s+[^,!?]{1,75},\s*(?:i|my)\b",
+    r"^(?:i|i'm|i've|my)\b|"
+    r"^(?:during|at|in)\s+[^,!?]{1,75},\s*(?:i|i'm|i've|my)\b|"
+    r"^(?:(?:nah|nope|hey|hi|yo|actually|honestly|well|twin)(?:\s*,\s*[a-z]{1,20})*,\s+)+(?:i|i'm|i've|my)\b",
     re.IGNORECASE,
+)
+_QUOTED_SPEECH = re.compile(
+    r'["\u201c\u201d]|(?:^|\s)[\x27\u2018\u2019]|[\x27\u2018\u2019](?:\s|[.,!?]|$)'
 )
 _CANONICAL_VALUE_LIMIT = 120
 _ALLOWED_FIELDS = frozenset({
@@ -134,7 +139,7 @@ def _verified_span(
     # A source quote is evidence, not authorization to infer hidden context.
     if (
         not _SELF_CUE.search(quote)
-        or any(char in quote for char in ('"', "'", "\n", "\r", "\u201c", "\u201d"))
+        or _QUOTED_SPEECH.search(quote) or "\n" in quote or "\r" in quote
         or _UNTRUSTED_ATTRIBUTION.search(quote)
         or _NONASSERTIONS.search(quote)
         or value.casefold() not in quote.casefold()
@@ -201,7 +206,7 @@ def review_model_memory_candidates(
     # A clipped quote cannot upgrade third-party, hypothetical or negated
     # context into a direct autobiographical statement.
     if (
-        any(char in source_text for char in ('"', "'", "\u2018", "\u2019", "\u201c", "\u201d"))
+        _QUOTED_SPEECH.search(source_text)
         or not _DIRECT_USER_CLAUSE.match(source_text.strip())
         or _UNTRUSTED_ATTRIBUTION.search(source_text)
         or _NONASSERTIONS.search(source_text)

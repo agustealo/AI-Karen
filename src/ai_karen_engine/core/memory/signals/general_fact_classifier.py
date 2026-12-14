@@ -75,10 +75,21 @@ _TRAVEL = re.compile(
 # Temporary travel/current-presence statements are not residence updates.
 # Distinguish today's visited place from durable home and origin locations.
 _TEMPORARY_PRESENCE = re.compile(
-    r"(?i)\bi(?:'m| am)\s+(?:currently\s+)?(?:in|visiting|staying\s+in)\s+"
+    r"(?i)(?:\bi(?:'m| am)\s+(?:currently\s+|over\s+|currently\s+over\s+)?(?:in|visiting|staying\s+in)|"
+    r"\bi(?:'ve| have)\s+been\s+(?:staying\s+in|over\s+in|in)|"
+    r"(?:^|[.!?]\s+)(?:i\s+(?:just\s+)?)?(?:just\s+)?(?:landed|arrived)\s+in)\s+"
     r"(?P<place>[A-Za-z][A-Za-z.' -]{0,70}?)"
-    r"(?=\s+(?:on\s+vacation|on\s+holiday|for\s+(?:vacation|a\s+trip|work)|"
-    r"visiting\b|and\b|but\b)|[,.!?;]|$)"
+    r"(?=\s+(?:on\s+vacation|on\s+holiday|for\s+(?:vacation|a\s+trip|work|a\s+couple|the\s+past|\d+)|"
+    r"yesterday\b|today\b|right\s+now\b|currently\b|visiting\b|and\b|but\b)|[,.!?;]|$)"
+)
+
+_TEMPORARY_HOME_PRESENCE = re.compile(
+    r"(?i)(?:^|[.!?]\s+)(?P<place>[A-Z][A-Za-z.' -]{1,50}?)(?:'s|’s|\s+has)\s+been\s+home\s+for\s+"
+    r"(?:the\s+past\s+)?(?:a\s+few|a\s+couple\s+of|several|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:days?|weeks?|months?)"
+)
+
+_CURRENT_LOCATION_CORRECTION_CUE = re.compile(
+    r"(?i)\b(?:nah|nope|actually|instead|no\s+longer|not\s+(?:currently\s+)?in\s+[A-Za-z]+)\b"
 )
 
 # A short explicit self-description is conversational evidence, not proof of
@@ -199,10 +210,23 @@ def classify_general_user_facts(text: str) -> list[MemorySignal]:
 
     temporary = _TEMPORARY_PRESENCE.search(normalized)
     if temporary:
-        place = _clean(temporary.group("place"))
+        place = _clean_location_value(temporary.group("place"))
         if place:
             # Admission, expiration and active-location arbitration remain
             # governed by the canonical memory lifecycle.
+            temp_extra: dict[str, object] = {
+                "location_type": "current",
+                "stability": "short_term",
+                "context_kind": (
+                    "travel" if re.search(
+                        r"(?i)\b(?:vacation|holiday|trip|visiting)\b",
+                        normalized,
+                    ) else "current_presence"
+                ),
+                "temporal_source": "explicit_user_statement",
+            }
+            if _CURRENT_LOCATION_CORRECTION_CUE.search(normalized):
+                temp_extra["explicit_correction"] = True
             signals.append(
                 _profile_fact(
                     text=temporary.group(0),
@@ -211,19 +235,31 @@ def classify_general_user_facts(text: str) -> list[MemorySignal]:
                     value=place,
                     semantic_class="location",
                     confidence=0.98,
-                    extra={
-                        "location_type": "current",
-                        "stability": "short_term",
-                        "context_kind": (
-                            "travel" if re.search(
-                                r"(?i)\b(?:vacation|holiday|trip|visiting)\b",
-                                normalized,
-                            ) else "current_presence"
-                        ),
-                        "temporal_source": "explicit_user_statement",
-                    },
+                    extra=temp_extra,
                 )
             )
+    else:
+        temp_home = _TEMPORARY_HOME_PRESENCE.search(normalized)
+        if temp_home:
+            place = _clean_location_value(temp_home.group("place"))
+            if place:
+                signals.append(
+                    _profile_fact(
+                        text=temp_home.group(0),
+                        category="location",
+                        attribute="current_location",
+                        value=place,
+                        semantic_class="location",
+                        confidence=0.92,
+                        extra={
+                            "location_type": "current",
+                            "stability": "short_term",
+                            "context_kind": "temporary_presence",
+                            "permanence_uncertain": True,
+                            "temporal_source": "explicit_user_statement",
+                        },
+                    )
+                )
 
     for attribute, location_type, pattern in _LOCATION_PATTERNS:
         for match in pattern.finditer(normalized):
@@ -500,7 +536,8 @@ def _clean(value: str) -> str:
 # Discourse particles after an asserted place are not part of its name.
 # Preserve the user's original utterance as provenance while normalizing value.
 _TRAILING_LOCATION_DISCOURSE = re.compile(
-    r"(?i)(?:\s*,?\s+(?:though|however|by the way))+$"
+    r"(?i)(?:\s*,?\s+(?:though|however|by the way|yesterday|today|right now|currently|for now|permanently)"
+    r"|\s+for\s+(?:a\s+couple(?:\s+of)?|the\s+past|several|a\s+few|\d+)\s+(?:days?|weeks?|months?))+$"
 )
 
 
