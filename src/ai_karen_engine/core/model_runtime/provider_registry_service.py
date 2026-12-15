@@ -829,6 +829,8 @@ class ProviderRegistryService:
             or config.authentication.type != AuthenticationType.API_KEY
             or config.authentication.api_key_env_var != registered.get("api_key_env")
             or config.endpoint is None
+            # Personal chat candidates must honor current chat publication.
+            or (not require_workspace_credential and config.chat_enabled is not True)
             or (
                 require_workspace_credential
                 and not manager.is_provider_configured(provider_id)
