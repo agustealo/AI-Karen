@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from ai_karen_engine.core.expression.contracts import ExpressionTask
     from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
-    from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
+    from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan, ExecutionBudgetMeter
     from ai_karen_engine.core.model_runtime.workload_latency import WorkloadResidencySignature
 
 
@@ -300,6 +300,7 @@ class PersonalModelTransportGrant:
 
     context: "ChatExecutionContext"
     plan: "AuthorizedExecutionPlan"
+    meter: "ExecutionBudgetMeter"
     credential_id: UUID
     provider_id: str
     model_id: str
@@ -309,8 +310,9 @@ async def _resolve_personal_transport_key(
     endpoint: ProviderEndpoint,
     model: str | None,
     grant: PersonalModelTransportGrant,
-) -> str:
-    """Resolve a fresh personal credential for exactly this host invocation.
+    *, max_tokens: int, timeout_ms: int | None,
+) -> tuple[str, int]:
+    """Resolve a fresh personal credential and its remaining transport deadline.
 
     Never trust a supplied endpoint URL. Only the registered HTTPS external
     vendor endpoint may receive personal credentials, and never a local,
@@ -383,16 +385,34 @@ async def _resolve_personal_transport_key(
         ):
             raise ProviderExecutionError(denial)
 
-        key = await get_credential_vault_service().resolve_authorized_personal_model_key(
-            context=grant.context,
-            plan=grant.plan,
-            credential_id=grant.credential_id,
-            provider_id=grant.provider_id,
-            model_id=grant.model_id,
-        )
-        if not isinstance(key, str) or not key or key != key.strip():
+        from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+        if (
+            not isinstance(grant.meter, ExecutionBudgetMeter)
+            or type(max_tokens) is not int or max_tokens <= 0
+            or (timeout_ms is not None and (type(timeout_ms) is not int or timeout_ms <= 0))
+        ):
             raise ProviderExecutionError(denial)
-        return key
+        remaining = await grant.meter.remaining_duration_ms()
+        if timeout_ms is not None:
+            remaining = min(remaining, timeout_ms)
+        if remaining <= 0:
+            raise ProviderExecutionError(denial)
+        started = time.monotonic()
+        async with asyncio.timeout(remaining / 1000):
+            key = await get_credential_vault_service().resolve_authorized_personal_model_key(
+                context=grant.context, plan=grant.plan, meter=grant.meter,
+                max_tokens=max_tokens, credential_id=grant.credential_id,
+                provider_id=grant.provider_id, model_id=grant.model_id,
+            )
+        remaining = min(
+            remaining - (time.monotonic() - started) * 1000,
+            await grant.meter.remaining_admitted_duration_ms(),
+        )
+        bounded_timeout = int(remaining)
+        if not isinstance(key, str) or not key or key != key.strip() or bounded_timeout <= 0:
+            raise ProviderExecutionError(denial)
+        return key, bounded_timeout
     except Exception:
         # Includes an audit-commit failure. Never surface raw Vault/transport
         # exceptions or secret contents to a model, consumer, log or receipt.
@@ -984,10 +1004,13 @@ async def execute_structured_provider_endpoint(
         endpoint, denial="personal_model_transport_denied"
         if personal_model_grant is not None else "tool_call_provider_not_eligible",
     )
-    personal_key = (
-        await _resolve_personal_transport_key(endpoint, model, personal_model_grant)
-        if personal_model_grant is not None else None
-    )
+    personal_key = None
+    if personal_model_grant is not None:
+        if tools:
+            raise ProviderExecutionError("personal_model_transport_denied")
+        personal_key, timeout_ms = await _resolve_personal_transport_key(
+            endpoint, model, personal_model_grant, max_tokens=max_tokens, timeout_ms=timeout_ms,
+        )
     with _HttpExecutionObservation(
         endpoint, transport="structured", shared=personal_model_grant is None,
     ) as observation:
@@ -1216,10 +1239,14 @@ async def execute_provider_endpoint(
             raise ProviderExecutionError("provider_structured_schema_invalid") from exc
 
     async def execute() -> tuple[ProviderExecutionResult, _HttpExecutionObservation, float]:
-        personal_key = (
-            await _resolve_personal_transport_key(endpoint, model, personal_model_grant)
-            if personal_model_grant is not None else None
-        )
+        personal_key = None
+        transport_timeout = timeout_ms
+        if personal_model_grant is not None:
+            if local_only:
+                raise ProviderExecutionError("personal_model_transport_denied")
+            personal_key, transport_timeout = await _resolve_personal_transport_key(
+                endpoint, model, personal_model_grant, max_tokens=max_tokens, timeout_ms=timeout_ms,
+            )
         with _HttpExecutionObservation(
             endpoint, transport="text", shared=personal_model_grant is None,
         ) as observation:
@@ -1231,7 +1258,7 @@ async def execute_provider_endpoint(
                 temperature=temperature,
                 personal_key=personal_key,
                 observation=observation,
-                timeout_ms=timeout_ms,
+                timeout_ms=transport_timeout,
                 **({"local_only": True} if local_only else {}),
                 **({"response_schema": response_schema} if response_schema is not None else {}),
             )
@@ -1429,10 +1456,13 @@ async def stream_provider_endpoint(
     if selected_model:
         payload["model"] = selected_model
 
-    personal_key = (
-        await _resolve_personal_transport_key(endpoint, selected_model, personal_model_grant)
-        if personal_model_grant is not None else None
-    )
+    personal_key = None
+    if personal_model_grant is not None:
+        if local_only:
+            raise ProviderExecutionError("personal_model_transport_denied")
+        personal_key, timeout_ms = await _resolve_personal_transport_key(
+            endpoint, selected_model, personal_model_grant, max_tokens=max_tokens, timeout_ms=timeout_ms,
+        )
     headers = _provider_headers(endpoint, personal_key, accept="text/event-stream")
 
     # The request-level CORTEX budget cannot be extended by an endpoint
