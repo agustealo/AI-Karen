@@ -33,6 +33,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/lib/useAuth';
+import PersonalModelCredentials from './PersonalModelCredentials';
 import { ApiError, apiClient } from '@/lib/api';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
@@ -817,11 +818,18 @@ export default function ModelSettings() {
 
   return (
     <div className="flex flex-col gap-6">
+      {user?.tenant_id && user.user_id && (
+        <PersonalModelCredentials
+          key={user.tenant_id + ':' + user.user_id + ':' + selectedProvider}
+          tenantId={user.tenant_id} userId={user.user_id}
+          provider={selectedProviderDetails}
+        />
+      )}
       {!canManageRuntime && (
         <Alert role="status" className="border-border/60">
           <ShieldCheck className="h-4 w-4" aria-hidden="true" />
           <AlertDescription className="text-sm">
-            Provider connections and API credentials are administered by your workspace.
+            Shared provider connections and shared API credentials are administered by your workspace.
             This panel shows their backend-reported status. You can choose any verified,
             authorized provider and model from your conversation&apos;s model controls;
             contact an administrator to configure additional providers.
@@ -1229,7 +1237,7 @@ export default function ModelSettings() {
                   <section aria-label="Connection authentication" className="space-y-3 rounded-xl border border-border/60 p-4">
                     <h3 className="text-base font-semibold">{selectedProviderLabel} connection</h3>
                     <p className="text-sm">{describeProviderAuthentication(selectedProviderDetails)}</p>
-                    <p className="text-xs text-muted-foreground">Workspace-managed connection. A configured credential does not establish verified model access.</p>
+                    <p className="text-xs text-muted-foreground">Shared connection (not your personal key). A configured credential does not establish verified model access.</p>
                     {selectedProviderDetails.authentication_type === 'oauth' && (
                       <p role="status" className="text-sm text-muted-foreground">Karen does not offer an online authorization flow for this connection in this panel. Review the provider&apos;s official setup instructions.</p>
                     )}
