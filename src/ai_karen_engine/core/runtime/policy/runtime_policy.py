@@ -973,6 +973,46 @@ class RuntimePolicyEnforcer:
             and config.chat_model_visibility.get(model_id, True) is True
         )
 
+    @classmethod
+    async def read_personal_model_connections(
+        cls, *, context: "ChatExecutionContext", limit: int = 50,
+        after: Optional[UUID] = None,
+    ) -> dict[str, Any]:
+        """Current eligible owner locators; observation, not an issuance path."""
+        from ai_karen_engine.core.expression.settings import (
+            get_expression_settings, personal_model_external_policy_allowed,
+        )
+        from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunModelSelection
+        from ai_karen_engine.services.identity_vault.credential_vault_service import get_credential_vault_service
+
+        context.require_authenticated_user()
+        await context.revalidate_runtime_attachment_session()
+        enabled = personal_model_external_policy_allowed(get_expression_settings().policies)
+        connections: list[dict[str, str]] = []
+        if not enabled:
+            return {"policy_enabled": False, "connections": connections, "next_cursor": None,
+                    "runtime_authorized": False}
+        candidates, cursor = await get_credential_vault_service().list_owned_consented_model_key_candidates(
+            context=context, limit=limit, after=after,
+        )
+        for credential_id, provider, model in candidates:
+            try:
+                selection = ChatRunModelSelection("personal", provider, model, credential_id)
+            except ValueError:
+                continue
+            if cls.personal_model_target_eligible(selection.provider, selection.model):
+                connections.append({
+                    "scope": "personal", "provider": selection.provider, "model": selection.model,
+                    "credential_id": str(selection.credential_id),
+                })
+        # Recheck mutable network qualification after metadata access.
+        if not personal_model_external_policy_allowed(get_expression_settings().policies):
+            return {"policy_enabled": False, "connections": [], "next_cursor": None,
+                    "runtime_authorized": False}
+        return {"policy_enabled": True, "connections": connections,
+                "next_cursor": str(cursor) if cursor is not None else None,
+                "runtime_authorized": False}
+
     async def evaluate_personal_model_chat(
         self, *, context: "ChatExecutionContext",
         request: PolicyEvaluationRequest, provider_id: str, model_id: str,

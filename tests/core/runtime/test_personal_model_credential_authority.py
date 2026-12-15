@@ -754,3 +754,49 @@ def test_personal_target_eligibility_reuses_config_and_registry(personal_admissi
     assert f.issuer.personal_model_target_eligible("openai", "selected") is expected
     f.candidate.assert_not_awaited()
     f.session.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["enabled", "disabled", "revoked_session", "policy_changed"])
+async def test_personal_connection_catalog_projects_only_eligible_owner_locators(personal_admission, monkeypatch, case):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from ai_karen_engine.services.identity_vault import credential_vault_service
+
+    f = personal_admission
+    first, hidden, invalid, cursor = (uuid4() for _ in range(4))
+    f.config.chat_model_visibility["hidden"] = False
+    if case == "disabled":
+        f.policies.allow_personal_external_engines = False
+    if case == "revoked_session":
+        f.session.side_effect = PermissionError("revoked")
+    async def read_page(**kwargs):
+        if case == "policy_changed":
+            f.policies.allow_personal_external_engines = False
+        return [(first, "openai", "selected"), (hidden, "openai", "hidden"),
+                (invalid, "openai", "AUTO")], cursor
+    read = AsyncMock(side_effect=read_page)
+    monkeypatch.setattr(credential_vault_service, "get_credential_vault_service", lambda: SimpleNamespace(
+        list_owned_consented_model_key_candidates=read,
+        find_unambiguous_owned_model_key_candidate=f.candidate,
+    ))
+    if case == "revoked_session":
+        with pytest.raises(PermissionError):
+            await f.issuer.read_personal_model_connections(context=f.context, limit=10)
+    else:
+        receipt = await f.issuer.read_personal_model_connections(context=f.context, limit=10)
+        assert receipt == ({
+            "policy_enabled": True, "connections": [{"scope": "personal", "provider": "openai",
+                "model": "selected", "credential_id": str(first)}],
+            "next_cursor": str(cursor), "runtime_authorized": False,
+        } if case == "enabled" else {
+            "policy_enabled": False, "connections": [], "next_cursor": None, "runtime_authorized": False,
+        })
+    if case in {"disabled", "revoked_session"}:
+        read.assert_not_awaited()
+    else:
+        read.assert_awaited_once_with(context=f.context, limit=10, after=None)
+    f.session.assert_awaited_once()
+    f.candidate.assert_not_awaited()
+    assert "_runtime_policy_issuance" not in vars(f.context)

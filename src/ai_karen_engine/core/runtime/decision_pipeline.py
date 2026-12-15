@@ -392,7 +392,8 @@ class RuntimeDecisionPipeline:
         constraints.pop("workload_duration_recommendation", None)
         cognitive = replace(cognitive, policy_constraints=constraints)
         if not (
-            get_expression_settings().policies.adaptive_timeout_enabled is True
+            request.model_connection_scope == "shared"
+            and get_expression_settings().policies.adaptive_timeout_enabled is True
             and cognitive.intent == "general_assist"
             and cognitive.topology == ExecutionTopology.DIRECT
             and cognitive.risk_level == RiskLevel.LOW

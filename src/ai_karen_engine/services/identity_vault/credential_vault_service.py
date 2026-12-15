@@ -1578,6 +1578,77 @@ class CredentialVaultService(BaseService):
             and consent.get("model_id") == model_id
         )
 
+    def _owned_active_model_key_query(self, tenant_id: uuid.UUID, user_id: str):
+        """Single owner/provider/lifecycle predicate for personal metadata reads."""
+        return (
+            self._tenant_query(Credential, tenant_id)
+            .join(
+                ProviderDefinition,
+                Credential.provider_id == ProviderDefinition.id,
+            )
+            .where(
+                Credential.created_by == user_id,
+                Credential.credential_type == self._OWNED_MODEL_CREDENTIAL_TYPE,
+                Credential.status == CredentialStatus.ACTIVE.value,
+                ProviderDefinition.tenant_id == tenant_id,
+                ProviderDefinition.is_system.is_(True),
+                ProviderDefinition.enabled.is_(True),
+                ProviderDefinition.provider_type == ProviderType.API_KEY.value,
+                # JSON (not JSONB) has no equality operator in PostgreSQL.
+                # Compare the canonical managed-for marker as extracted text.
+                ProviderDefinition.config["managed_for"].as_string()
+                == "model_api_key",
+                or_(
+                    Credential.expires_at.is_(None),
+                    Credential.expires_at > datetime.now(timezone.utc),
+                ),
+            )
+        )
+
+    async def list_owned_consented_model_key_candidates(
+        self, *, context: "ChatExecutionContext", limit: int = 50,
+        after: Optional[uuid.UUID] = None,
+    ) -> tuple[list[tuple[uuid.UUID, str, str]], Optional[uuid.UUID]]:
+        """Bounded, stable locator-only page; never selects credential secrets."""
+        from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+
+        if not isinstance(context, ChatExecutionContext):
+            raise PermissionError("Personal model catalog denied")
+        context.require_authenticated_user()
+        tenant_id = uuid.UUID(context.tenant_id)
+        user_id = self._require_credential_owner(context.user_id)
+        if (
+            str(tenant_id) != context.tenant_id
+            or type(limit) is not int or not 1 <= limit <= 100
+            or (after is not None and (type(after) is not uuid.UUID or after.int == 0))
+        ):
+            raise ValueError("Invalid personal model catalog page")
+        statement = self._owned_active_model_key_query(tenant_id, user_id).with_only_columns(
+            Credential.id, ProviderDefinition.provider_id, Credential.credential_metadata,
+        )
+        if after is not None:
+            statement = statement.where(Credential.id > after)
+        statement = statement.order_by(Credential.id).limit(limit + 1)
+        async with self._session_scope() as session:
+            rows = list((await session.execute(statement)).all())
+        candidates = []
+        previous = after
+        for credential_id, provider, metadata in rows[:limit]:
+            if (
+                type(credential_id) is not uuid.UUID or credential_id.int == 0
+                or (previous is not None and credential_id <= previous)
+                or not isinstance(provider, str)
+            ):
+                raise RuntimeError("Invalid personal model catalog row")
+            previous = credential_id
+            consent = metadata.get("personal_model_chat_consent") if isinstance(metadata, dict) else None
+            model = consent.get("model_id") if isinstance(consent, dict) else None
+            if isinstance(model, str) and self._has_personal_model_chat_consent(metadata, model):
+                candidates.append((credential_id, provider, model))
+        # Cursor follows scanned rows, not filtered results. Empty pages can
+        # legitimately have a successor; no global completeness claim.
+        return candidates, previous if len(rows) > limit else None
+
     async def find_unambiguous_owned_model_key_candidate(
         self,
         *,
@@ -1652,32 +1723,9 @@ class CredentialVaultService(BaseService):
         async with self._session_scope() as session:
             # Tenant, subject, verified system provider and lifecycle state
             # must all match. No eager secret relationship and no decrypt.
-            statement = (
-                self._tenant_query(Credential, tenant_id)
-                .join(
-                    ProviderDefinition,
-                    Credential.provider_id == ProviderDefinition.id,
-                )
-                .where(
-                    Credential.created_by == context.user_id,
-                    Credential.credential_type == self._OWNED_MODEL_CREDENTIAL_TYPE,
-                    Credential.status == CredentialStatus.ACTIVE.value,
-                    ProviderDefinition.tenant_id == tenant_id,
-                    ProviderDefinition.provider_id == provider_id,
-                    ProviderDefinition.is_system.is_(True),
-                    ProviderDefinition.enabled.is_(True),
-                    ProviderDefinition.provider_type == ProviderType.API_KEY.value,
-                    # JSON (not JSONB) has no equality operator in PostgreSQL.
-                    # Compare the canonical managed-for marker as extracted text.
-                    ProviderDefinition.config["managed_for"].as_string()
-                    == "model_api_key",
-                    or_(
-                        Credential.expires_at.is_(None),
-                        Credential.expires_at > datetime.now(timezone.utc),
-                    ),
-                )
-                .limit(2)
-            )
+            statement = self._owned_active_model_key_query(tenant_id, context.user_id).where(
+                ProviderDefinition.provider_id == provider_id,
+            ).limit(2)
             if expected_credential_id is not None:
                 statement = statement.where(Credential.id == expected_credential_id)
             rows = list((await session.execute(statement)).scalars().all())

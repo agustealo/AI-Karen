@@ -2693,3 +2693,39 @@ async def test_exact_owned_model_candidate_rejects_invalid_locator_and_missing_m
             )
     session.execute.assert_not_awaited()
     session.commit.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+async def test_owned_consented_model_catalog_uses_same_scope_and_scanned_cursor():
+    from sqlalchemy.dialects import postgresql
+
+    tenant, _, context = _personal_model_owner_fixture()
+    first, second, third = (uuid.UUID(int=i) for i in (2, 3, 4))
+    session = AsyncMock()
+    result = MagicMock()
+    result.all.return_value = [
+        (first, "openai", {"personal_model_chat_consent": {"enabled": True, "model_id": "m1"}}),
+        (second, "openai", {"personal_model_chat_consent": {"enabled": False, "model_id": "m2"}}),
+        (third, "openai", {}),
+    ]
+    session.execute.return_value = result
+    service = CredentialVaultService()
+    service.set_db_session(session)
+    candidates, cursor = await service.list_owned_consented_model_key_candidates(
+        context=context, limit=2, after=uuid.UUID(int=1),
+    )
+    assert candidates == [(first, "openai", "m1")]
+    assert cursor == second
+    statement = session.execute.await_args.args[0]
+    sql = str(statement.compile(dialect=postgresql.dialect()))
+    where = str(statement.whereclause)
+    for fence in ("credentials.tenant_id", "credentials.created_by", "credentials.credential_type",
+                  "credentials.status", "credentials.expires_at", "identity_providers.tenant_id",
+                  "identity_providers.is_system", "identity_providers.enabled",
+                  "identity_providers.provider_type", "identity_providers.config", "credentials.id >"):
+        assert fence in where
+    assert "ORDER BY credentials.id" in sql
+    assert "credential_secrets" not in sql and "encrypted_value" not in sql
+    assert tenant in statement.compile(dialect=postgresql.dialect()).params.values()
+    session.commit.assert_not_awaited()

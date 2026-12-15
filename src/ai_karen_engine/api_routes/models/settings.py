@@ -32,7 +32,8 @@ from ai_karen_engine.auth.rbac_middleware import (
 )
 from ai_karen_engine.services.admin.admin_provider_service import AdminProviderService
 
-from ai_karen_engine.auth.session import get_current_user
+from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
+from fastapi.responses import JSONResponse
 
 
 from ai_karen_engine.config.llm_provider_config import (
@@ -643,6 +644,37 @@ async def list_consumer_model_keys(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/credentials/chat-connections")
+async def list_consumer_chat_connections(
+    limit: int = Query(50, ge=1, le=100),
+    after: Optional[uuid.UUID] = Query(None),
+    current_user: Any = Depends(get_current_user_with_session_witness),
+) -> JSONResponse:
+    """Read-only personal chat candidates, using the original authenticated principal."""
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
+
+    tenant, actor = _consumer_key_identity(current_user)
+    if not isinstance(current_user, UserData):
+        raise HTTPException(status_code=403, detail="Verified authentication required")
+    if after is not None and after.int == 0:
+        raise HTTPException(status_code=422, detail="Invalid connection cursor")
+    context = ChatExecutionContext(
+        user_id=actor, tenant_id=str(tenant), request_id=str(uuid.uuid4()),
+        authenticated_user=current_user,
+    )
+    try:
+        receipt = await RuntimePolicyEnforcer.read_personal_model_connections(
+            context=context, limit=limit, after=after,
+        )
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Personal connections unavailable") from None
+    except Exception as exc:
+        raise _consumer_vault_error(exc) from None
+    return JSONResponse(content=receipt, headers={"Cache-Control": "private, no-store"})
 
 
 @router.post(

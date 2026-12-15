@@ -2542,3 +2542,35 @@ def test_provider_payload_reports_configured_authentication_without_grant(auth_t
     assert payload.model_dump(mode="json")["authentication_type"] == auth_type
     assert payload.healthy is False
     assert payload.is_configured is False
+
+
+
+@pytest.mark.asyncio
+async def test_consumer_chat_connection_route_preserves_original_principal_and_no_store(monkeypatch):
+    import json
+    from uuid import uuid4
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
+
+    principal = UserData(user_id=str(uuid4()), tenant_id=str(uuid4()), is_active=True, is_verified=True)
+    receipt = {"policy_enabled": True, "connections": [], "next_cursor": None, "runtime_authorized": False}
+    read = AsyncMock(return_value=receipt)
+    monkeypatch.setattr(RuntimePolicyEnforcer, "read_personal_model_connections", read)
+    cursor = uuid4()
+    response = await settings_routes.list_consumer_chat_connections(
+        limit=12, after=cursor, current_user=principal,
+    )
+    assert response.headers["cache-control"] == "private, no-store"
+    assert json.loads(response.body) == receipt
+    args = read.await_args.kwargs
+    assert args["context"].authenticated_user is principal
+    assert args["context"].user_id == principal.user_id
+    assert args["context"].tenant_id == principal.tenant_id
+    assert args["limit"] == 12 and args["after"] == cursor
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.list_consumer_chat_connections(
+            limit=12, after=None, current_user=dict(principal),
+        )
+    assert denied.value.status_code == 403
+    read.assert_awaited_once()
