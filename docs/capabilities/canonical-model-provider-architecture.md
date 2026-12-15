@@ -535,3 +535,18 @@ original plan/meter verification and single reservation before release.
 Do not activate this issuer or claim live inference until those boundaries,
 fallback and actual consumer proof are complete. Controlled policy regressions
 authored; exact-head CI and independent review pending. Production HOLD.
+
+### KPROV-02C.2 — Original meter and session at Vault/transport boundary
+
+Extend the same issuer PR. The personal descriptor requires the original
+meter. Vault verifies exact root-plan provenance, current external policy
+and durable session in the same transaction before credential locking.
+Reserve the external attempt and output cap on the original meter before
+decryption; recheck authority/deadline after committed audit. No refund
+or second release after the reservation. Common transport passes actual
+max_tokens, bounds key resolution and HTTP/SSE deadline to remaining
+original time, and denies private-local-only or tool-definition use for
+this direct slice. No caller is activated. Tests use real issuer/meter
+with controlled session/candidate IO; transport tests mock Vault/HTTP.
+Reconcile #1589 publication changes before merge. Exact-head CI/review
+and real concurrency/session proof required. Production HOLD.
