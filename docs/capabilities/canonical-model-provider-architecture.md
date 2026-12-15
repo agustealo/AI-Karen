@@ -510,3 +510,23 @@ required. Next: trusted runtime admission and credential-scoped model
 discovery, followed by consumer connection/preferences UX and real two-user
 execution, rotation, revocation and fallback proof. Do not advertise BYOK
 execution as available until verified.
+
+## KPROV-02C.1 — Personal chat eligibility at candidate and release boundaries
+
+Baseline: `bc95d71e6abc8c889e96306f5704125f299f0825`. Personal key execution is not yet enabled.
+Existing personal vendor projection and final transport checked global provider
+enablement and destination but omitted the current chat publication switch.
+The final shared personal-key resolver also omitted exact model visibility.
+Require explicit chat enablement for the non-shared candidate only, and
+re-read current chat enablement/model visibility at the existing common
+personal transport boundary before Vault access and network handoff.
+Ordinary, structured and SSE personal paths share that boundary. No change
+to general workspace registry projection, shared credentials or generic
+RuntimePolicy denial of untrusted personal grants.
+
+Existing provider registry and personal transport regressions expanded
+(disable/re-enable without shared bearer, exact-model exclusion, malformed
+visibility). These are source candidates; no real provider execution or
+concurrent reconfiguration proof. The original runtime issuer and meter
+witness still need to be carried through the personal transport; do not
+enable personal inference using the older descriptor alone. Production HOLD.
