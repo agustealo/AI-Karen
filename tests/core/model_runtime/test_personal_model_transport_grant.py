@@ -27,7 +27,7 @@ from ai_karen_engine.core.model_runtime.runtime_engine import (
     RuntimeEngine,
 )
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
-from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
+from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan, ExecutionBudgetMeter
 
 
 def _endpoint() -> ProviderEndpoint:
@@ -86,6 +86,7 @@ def _grant(
     return transport.PersonalModelTransportGrant(
         context=context,
         plan=plan,
+        meter=ExecutionBudgetMeter(plan.budget),
         credential_id=credential,
         provider_id="openai",
         model_id=model_id,
@@ -124,6 +125,9 @@ def _fake_vault(monkeypatch: pytest.MonkeyPatch, *, secret="personal-only-token"
 
     async def resolve(**kwargs):
         calls.append(kwargs)
+        assert await kwargs["meter"].reserve_model_execution(
+            external=True, output_token_limit=kwargs["max_tokens"],
+        )
         if isinstance(secret, Exception):
             raise secret
         return secret
@@ -193,6 +197,8 @@ async def test_personal_key_flows_only_to_selected_sync_request(monkeypatch):
     assert len(vault_reads) == 1
     assert vault_reads[0]["context"] is grant.context
     assert vault_reads[0]["plan"] is grant.plan
+    assert vault_reads[0]["meter"] is grant.meter
+    assert vault_reads[0]["max_tokens"] == 32
     assert vault_reads[0]["credential_id"] == grant.credential_id
     assert vault_reads[0]["provider_id"] == "openai"
     assert vault_reads[0]["model_id"] == "authorized-model"
@@ -360,6 +366,32 @@ async def test_current_provider_config_drift_blocks_personal_key_before_vault(
 
 
 @pytest.mark.asyncio
+async def test_personal_local_only_blocks_before_vault(monkeypatch):
+    reads = _fake_vault(monkeypatch)
+    with pytest.raises(transport.ProviderExecutionError, match="personal_model_transport_denied"):
+        await transport.execute_provider_endpoint(
+            _endpoint(), messages=[{"role": "user", "content": "private"}],
+            model="authorized-model", max_tokens=32, temperature=0.1,
+            personal_model_grant=_grant(), local_only=True,
+        )
+    assert reads == []
+
+
+@pytest.mark.asyncio
+async def test_personal_tool_definitions_denied_before_vault(monkeypatch):
+    reads = _fake_vault(monkeypatch)
+    with pytest.raises(transport.ProviderExecutionError, match="personal_model_transport_denied"):
+        await transport.execute_structured_provider_endpoint(
+            replace(_endpoint(), capabilities=("chat_completion", "tools")),
+            messages=[{"role": "user", "content": "private"}],
+            model="authorized-model", max_tokens=32, temperature=0.1,
+            tools=[{"type": "function", "function": {"name": "example"}}],
+            personal_model_grant=_grant(),
+        )
+    assert reads == []
+
+
+@pytest.mark.asyncio
 async def test_model_mismatch_prevents_audit_and_network(monkeypatch):
     vault_reads = _fake_vault(monkeypatch)
     wire = []
@@ -406,6 +438,9 @@ async def test_concurrent_users_same_provider_keep_distinct_bearer_headers(monke
 
     async def resolve(**kwargs):
         reads.append((kwargs["context"].tenant_id, kwargs["credential_id"]))
+        assert await kwargs["meter"].reserve_model_execution(
+            external=True, output_token_limit=kwargs["max_tokens"],
+        )
         await asyncio.sleep(0)
         return "left-only" if kwargs["credential_id"] == left_id else "right-only"
 
