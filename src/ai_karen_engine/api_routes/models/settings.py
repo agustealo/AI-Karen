@@ -13,7 +13,6 @@ import asyncio
 import uuid
 import json
 import logging
-import os
 import time
 from dataclasses import replace
 from copy import deepcopy
@@ -44,6 +43,8 @@ from ai_karen_engine.config.llm_provider_config import (
     ProviderAuthentication,
     ProviderConfig,
     ProviderConfigurationWriteConflict,
+    ProviderCredentialConflict,
+    custom_provider_secret_name,
     ProviderEndpoint,
     ProviderLimits,
     ProviderModel,
@@ -61,7 +62,6 @@ from ai_karen_engine.integrations.providers.ollama_provider import (
 )
 from ai_karen_engine.integrations.llm_registry import get_registry
 from ai_karen_engine.services.formatting.settings_manager import get_settings_manager
-from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
 from ai_karen_engine.config.provider_authentication import (
     AuthenticationStatus,
     get_provider_auth_manager,
@@ -112,27 +112,6 @@ PROVIDER_DOC_URLS = {
     "gmi-cloud": "https://docs.gmicloud.ai/",
     "ollama": "https://github.com/ollama/ollama/blob/main/docs/api.md",
 }
-
-SECRET_NAMES = {
-    "openai": "OPENAI_API_KEY",
-    "gemini": "GEMINI_API_KEY",
-    "anthropic": "ANTHROPIC_API_KEY",
-    "meta": "META_API_KEY",
-    "deepseek": "DEEPSEEK_API_KEY",
-    "azure": "AZURE_OPENAI_API_KEY",
-    "amazon-nova": "AWS_BEDROCK_API_KEY",
-    "moonshot": "MOONSHOT_API_KEY",
-    "mistral": "MISTRAL_API_KEY",
-    "groq": "GROQ_API_KEY",
-    "xai": "XAI_API_KEY",
-    "qwen": "QWEN_API_KEY",
-    "zai": "ZAI_API_KEY",
-    "siliconflow": "SILICONFLOW_API_KEY",
-    "together": "TOGETHER_API_KEY",
-    "fireworks": "FIREWORKS_API_KEY",
-    "nous": "NOUS_API_KEY",
-}
-
 
 class ProviderModelPayload(BaseModel):
     id: str
@@ -976,6 +955,16 @@ async def update_model_settings(
         provider_config = provider_manager.get_provider(provider_id)
         if provider_config is None:
             raise HTTPException(status_code=404, detail="Unknown model provider")
+        credential_secret_name = None
+        if request.api_key is not None or request.clear_api_key:
+            try:
+                credential_secret_name = provider_manager.require_mutable_credential(
+                    provider_id, api_key=request.api_key, clear=request.clear_api_key,
+                )
+            except ProviderCredentialConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            except ValueError:
+                raise HTTPException(status_code=422, detail="Invalid credential operation") from None
         provider_updates: Dict[str, Any] = {}
         if effective_base_url is not None:
             _discovery_url_key(effective_base_url, ollama=provider_id == "ollama")
@@ -1011,16 +1000,17 @@ async def update_model_settings(
             except Exception:
                 logger.warning("provider_cache_invalidation_unavailable")
 
-        if request.api_key is not None or request.clear_api_key:
-            secret_name = SECRET_NAMES.get(provider_id) or f"{provider_id.upper().replace('-', '_')}_API_KEY"
+        if credential_secret_name is not None:
             try:
-                secret_manager = get_secret_manager()
-                if request.clear_api_key:
-                    persisted = secret_manager.delete_secret(secret_name)
-                else:
-                    persisted = secret_manager.set_secret(
-                        secret_name, request.api_key, description=f"{provider_id} API key"
-                    )
+                persisted = provider_manager.mutate_provider_api_key(
+                    provider_id, api_key=request.api_key, clear=request.clear_api_key,
+                    expected_secret_name=credential_secret_name,
+                )
+            except ProviderCredentialConflict:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Credential ownership changed. Provider changes may already be committed; refresh before retrying.",
+                ) from None
             except Exception:
                 persisted = False
             if not persisted:
@@ -1808,28 +1798,11 @@ def _get_provider_override(provider_name: str) -> Dict[str, Any]:
 
 
 def _get_api_key_status(provider_name: str, provider: ProviderConfig) -> str:
-    if not provider.authentication or provider.authentication.type == AuthenticationType.NONE:
+    if provider.authentication and provider.authentication.type == AuthenticationType.NONE:
         return "not_required"
-    
-    secret_manager = get_secret_manager()
-    secret_name = SECRET_NAMES.get(provider_name)
-    if secret_name and secret_manager.get_secret(secret_name):
-        return "configured"
-    
-    # Check env var
-    env_var = provider.authentication.api_key_env_var
-    if env_var and os.getenv(env_var):
-        return "configured"
-        
-    return "missing"
-
-
-def _get_saved_api_key(provider_name: str, provider: ProviderConfig) -> Optional[str]:
-    secret_manager = get_secret_manager()
-    secret_name = SECRET_NAMES.get(provider_name)
-    if secret_name:
-        return secret_manager.get_secret(secret_name)
-    return None
+    # The same owner and current credential resolution are used by canonical
+    # runtime execution. This is configuration presence, not authentication proof.
+    return "configured" if get_provider_config_manager().get_api_key(provider_name) else "missing"
 
 
 def _discovery_url_key(base_url: str, *, ollama: bool = False) -> str:
@@ -1991,7 +1964,7 @@ async def add_custom_openai_provider(
         ),
         authentication=ProviderAuthentication(
             type=AuthenticationType.API_KEY,
-            api_key_env_var=f"{normalized_name.upper().replace('-', '_')}_API_KEY",
+            api_key_env_var=custom_provider_secret_name(normalized_name),
             api_key_header=request.get("api_key_header", "Authorization"),
             api_key_prefix=request.get("api_key_prefix", "Bearer"),
         ),

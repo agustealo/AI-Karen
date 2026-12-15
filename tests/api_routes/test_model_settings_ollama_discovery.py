@@ -2042,10 +2042,21 @@ async def test_credential_failure_does_not_stage_workspace_settings(
     monkeypatch.setattr(module, "get_secret_manager", lambda: object())
     manager = module.SettingsManager(settings_path=path)
     monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: manager)
-    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
-        get_provider=lambda name: SimpleNamespace(endpoint=None, authentication=None),
-    ))
-    monkeypatch.setattr(settings_routes, "get_secret_manager", lambda: SimpleNamespace(set_secret=lambda *a, **kw: False))
+    from ai_karen_engine.config.llm_provider_config import (
+        AuthenticationType, ProviderAuthentication, ProviderConfig,
+    )
+    from ai_karen_engine.core.security.secrets import secrets as secret_module
+
+    provider = ProviderConfig(
+        name="openai", display_name="OpenAI",
+        authentication=ProviderAuthentication(
+            type=AuthenticationType.API_KEY, api_key_env_var="OPENAI_API_KEY",
+        ),
+    )
+    owner = _credential_test_manager(provider)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: owner)
+    monkeypatch.setattr(secret_module, "get_secret_manager", lambda: SimpleNamespace(set_secret=lambda *a, **kw: False))
     with pytest.raises(HTTPException) as exc:
         await settings_routes.update_model_settings(
             settings_routes.ModelSettingsUpdateRequest(provider="openai", model="rejected", api_key="fixture-key"),
@@ -2379,3 +2390,142 @@ def test_equivalent_runtime_labels_preserve_consistent_endpoint_health(
             assert matched.source == expected
             assert matched.available is container_available
 
+
+
+def _credential_test_manager(*providers):
+    import threading
+    from ai_karen_engine.config.llm_provider_config import LLMProviderConfigManager
+
+    owner = object.__new__(LLMProviderConfigManager)
+    owner._config_lock = threading.RLock()
+    owner._providers = {provider.name: provider for provider in providers}
+    return owner
+
+
+def _credential_test_provider(name, secret_name):
+    from ai_karen_engine.config.llm_provider_config import (
+        AuthenticationType, ProviderAuthentication, ProviderConfig,
+    )
+    return ProviderConfig(
+        name=name, display_name=name,
+        authentication=ProviderAuthentication(
+            type=AuthenticationType.API_KEY, api_key_env_var=secret_name,
+        ),
+    )
+
+
+def test_canonical_credential_resolution_and_rotation_use_current_owner(monkeypatch):
+    from ai_karen_engine.core.security.secrets import secrets as secret_module
+    provider = _credential_test_provider("custom", "CUSTOM_LLM_API_KEY")
+    owner = _credential_test_manager(provider)
+    data = {"CUSTOM_LLM_API_KEY": "original", "CUSTOM_API_KEY": "unrelated"}
+    monkeypatch.delenv("CUSTOM_LLM_API_KEY", raising=False)
+    monkeypatch.setattr(secret_module, "get_secret_manager", lambda: SimpleNamespace(
+        get_secret=data.get, has_secret=lambda name: name in data,
+        set_secret=lambda name, key, **kwargs: data.update({name: key}) or True,
+        delete_secret=lambda name: data.pop(name, None) is not None,
+    ))
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: owner)
+    assert owner.get_api_key("custom") == "original"
+    assert settings_routes._get_api_key_status("custom", provider) == "configured"
+    name = owner.require_mutable_credential("custom", api_key="rotated", clear=False)
+    assert name == "CUSTOM_LLM_API_KEY"
+    assert owner.mutate_provider_api_key("custom", api_key="rotated", clear=False, expected_secret_name=name)
+    assert owner.get_api_key("custom") == "rotated"
+    assert owner.mutate_provider_api_key("custom", api_key=None, clear=True, expected_secret_name=name)
+    assert owner.get_api_key("custom") is None
+    assert settings_routes._get_api_key_status("custom", provider) == "missing"
+    assert data == {"CUSTOM_API_KEY": "unrelated"}
+
+
+def test_deployment_key_is_not_cached_or_mutable(monkeypatch):
+    from ai_karen_engine.config.llm_provider_config import ProviderCredentialConflict
+    from ai_karen_engine.core.security.secrets import secrets as secret_module
+
+    provider = _credential_test_provider("example", "EXAMPLE_API_KEY")
+    owner = _credential_test_manager(provider)
+    monkeypatch.setattr(secret_module, "get_secret_manager", lambda: SimpleNamespace(
+        get_secret=lambda name: "stored-key",
+    ))
+    monkeypatch.setenv("EXAMPLE_API_KEY", "initial")
+    owner._apply_env_overrides(provider)
+    assert owner.get_api_key("example") == "initial"
+    monkeypatch.setenv("EXAMPLE_API_KEY", "replacement")
+    assert owner.get_api_key("example") == "replacement"
+    with pytest.raises(ProviderCredentialConflict):
+        owner.require_mutable_credential("example", api_key=None, clear=True)
+    with pytest.raises(ProviderCredentialConflict):
+        owner.require_mutable_credential("example", api_key="new", clear=False)
+    monkeypatch.delenv("EXAMPLE_API_KEY")
+    assert owner.get_api_key("example") == "stored-key"
+
+
+def test_ambiguous_legacy_credential_names_are_denied_even_for_disabled_owner(monkeypatch):
+    from ai_karen_engine.config.llm_provider_config import (
+        ProviderCredentialConflict, custom_provider_secret_name,
+    )
+    from ai_karen_engine.core.security.secrets import secrets as secret_module
+    one = _credential_test_provider("example-one", "EXAMPLE_ONE_API_KEY")
+    two = _credential_test_provider("example_one", "EXAMPLE_ONE_API_KEY")
+    two.enabled = False
+    owner = _credential_test_manager(one, two)
+    monkeypatch.setattr(secret_module, "get_secret_manager", lambda: pytest.fail("Ambiguous owner read"))
+    assert owner.get_api_key(one.name) is None
+    assert owner.get_api_key(two.name) is None
+    with pytest.raises(ProviderCredentialConflict):
+        owner.require_mutable_credential(one.name, api_key="candidate", clear=False)
+    assert custom_provider_secret_name(one.name) != custom_provider_secret_name(two.name)
+
+
+@pytest.mark.parametrize("operation", [
+    {"api_key": "", "clear": False}, {"api_key": " secret", "clear": False},
+    {"api_key": "secret", "clear": True}, {"api_key": None, "clear": False},
+    {"api_key": "line\nfeed", "clear": False},
+])
+def test_invalid_credential_mutation_rejected_before_storage(monkeypatch, operation):
+    from ai_karen_engine.core.security.secrets import secrets as secret_module
+    owner = _credential_test_manager(_credential_test_provider("example", "EXAMPLE_API_KEY"))
+    monkeypatch.setattr(secret_module, "get_secret_manager", lambda: pytest.fail("Invalid mutation reached storage"))
+    with pytest.raises(ValueError):
+        owner.require_mutable_credential("example", **operation)
+
+
+def test_mutation_rechecks_binding_and_rejects_false_readback(monkeypatch):
+    from ai_karen_engine.config.llm_provider_config import ProviderCredentialConflict
+    from ai_karen_engine.core.security.secrets import secrets as secret_module
+    owner = _credential_test_manager(_credential_test_provider("example", "EXAMPLE_API_KEY"))
+    monkeypatch.delenv("EXAMPLE_API_KEY", raising=False)
+    monkeypatch.setattr(secret_module, "get_secret_manager", lambda: SimpleNamespace(
+        set_secret=lambda *args, **kwargs: True,
+        get_secret=lambda name: "wrong",
+        delete_secret=lambda name: True,
+        has_secret=lambda name: True,
+    ))
+    with pytest.raises(ProviderCredentialConflict):
+        owner.mutate_provider_api_key("example", api_key="candidate", clear=False, expected_secret_name="WRONG_API_KEY")
+    assert owner.mutate_provider_api_key("example", api_key="candidate", clear=False, expected_secret_name="EXAMPLE_API_KEY") is False
+    assert owner.mutate_provider_api_key("example", api_key=None, clear=True, expected_secret_name="EXAMPLE_API_KEY") is False
+
+
+@pytest.mark.asyncio
+async def test_deployment_owned_key_denied_before_connection_mutation(
+    monkeypatch, authorized_infrastructure_actor, tenant_model_settings_store,
+):
+    from ai_karen_engine.core.security.secrets import secrets as secret_module
+
+    provider = _credential_test_provider("openai", "OPENAI_API_KEY")
+    owner = _credential_test_manager(provider)
+    monkeypatch.setenv("OPENAI_API_KEY", "deployment")
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: owner)
+    monkeypatch.setattr(settings_routes, "get_settings_manager", lambda: object())
+    monkeypatch.setattr(owner, "update_provider", lambda *a: pytest.fail("Connection mutated before credential preflight"))
+    monkeypatch.setattr(secret_module, "get_secret_manager", lambda: pytest.fail("Deployment key must not be mutated"))
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_model_settings(
+            settings_routes.ModelSettingsUpdateRequest(
+                provider="openai", base_url="https://api.openai.com/v1", clear_api_key=True,
+            ),
+            current_user=authorized_infrastructure_actor,
+        )
+    assert exc.value.status_code == 409
+    assert tenant_model_settings_store == {}

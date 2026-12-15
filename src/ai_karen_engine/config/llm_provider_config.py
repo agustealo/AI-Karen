@@ -13,6 +13,7 @@ import os
 import json
 import logging
 import threading
+import re
 from copy import deepcopy
 from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
@@ -459,6 +460,17 @@ class ProviderConfigurationWriteConflict(RuntimeError):
         super().__init__("provider_configuration_write_conflict")
 
 
+class ProviderCredentialConflict(ValueError):
+    """Credential ownership is ambiguous or controlled by deployment configuration."""
+
+
+def custom_provider_secret_name(provider_id: str) -> str:
+    """Encode the exact registered identifier in the reserved model-key namespace."""
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", provider_id):
+        raise ValueError("Invalid custom provider identifier")
+    return f"KAREN_MODEL_PROVIDER_{provider_id.encode('ascii').hex().upper()}_API_KEY"
+
+
 class LLMProviderConfigManager:
     """
     Manager for LLM provider configurations with comprehensive features:
@@ -854,13 +866,7 @@ class LLMProviderConfigManager:
     def _apply_env_overrides(self, config: ProviderConfig) -> None:
         """Apply environment variable overrides to configuration"""
 
-        # API key override
-        if config.authentication.api_key_env_var:
-            api_key = os.getenv(config.authentication.api_key_env_var)
-            if api_key:
-                # Store API key securely (not in the config object)
-                self._store_api_key(config.name, api_key)
-
+        # Credentials are resolved at use time, never copied into a startup cache.
         # Provider-specific environment variables
         env_prefix = f"KARI_{config.name.upper()}"
 
@@ -899,50 +905,86 @@ class LLMProviderConfigManager:
         if default_model:
             config.default_model = default_model
 
-    def _store_api_key(self, provider_name: str, api_key: str) -> None:
-        """Store API key securely (placeholder for secure storage)"""
-        # In a production system, this would use a secure key store
-        # For now, we'll store in memory with basic obfuscation
-        if not hasattr(self, "_api_keys"):
-            self._api_keys = {}
-        self._api_keys[provider_name] = api_key
+    def credential_secret_name(self, provider_name: str) -> Optional[str]:
+        """Resolve the exact registry-owned key name, denying ambiguous bindings."""
+        with self._config_lock:
+            config = self.get_provider(provider_name)
+            auth = config.authentication if config and config.name == provider_name else None
+            if not auth or auth.type not in {AuthenticationType.API_KEY, AuthenticationType.CUSTOM}:
+                return None
+            name = auth.api_key_env_var
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,191}", name):
+                return None
+            # Include disabled registrations: a disabled owner is still an owner.
+            for other_id, other in self._providers.items():
+                if other_id == provider_name:
+                    continue
+                other_name = getattr(other.authentication, "api_key_env_var", None)
+                if isinstance(other_name, str) and other_name.casefold() == name.casefold():
+                    return None
+            return name
+
+    def require_mutable_credential(
+        self, provider_name: str, *, api_key: Optional[str], clear: bool,
+    ) -> str:
+        """Preflight shared credential changes before any companion writes."""
+        with self._config_lock:
+            if clear == (api_key is not None):
+                raise ValueError("Supply exactly one credential operation")
+            if api_key is not None and (
+                not api_key
+                or api_key != api_key.strip()
+                or len(api_key.encode("utf-8")) > 4096
+                or any(ord(char) < 32 or ord(char) == 127 for char in api_key)
+            ):
+                raise ValueError("Invalid API key format")
+            name = self.credential_secret_name(provider_name)
+            if not name:
+                raise ProviderCredentialConflict("Provider credential ownership is unavailable")
+            if os.getenv(name):
+                raise ProviderCredentialConflict("Provider credential is deployment-managed")
+            return name
+
+    def mutate_provider_api_key(
+        self, provider_name: str, *, api_key: Optional[str], clear: bool,
+        expected_secret_name: str,
+    ) -> bool:
+        """Use the existing encrypted secret owner and confirm exact local readback."""
+        with self._config_lock:
+            name = self.require_mutable_credential(provider_name, api_key=api_key, clear=clear)
+            if name != expected_secret_name:
+                raise ProviderCredentialConflict("Provider credential binding changed")
+            from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
+
+            manager = get_secret_manager()
+            if clear:
+                persisted = manager.delete_secret(name)
+                confirmed = persisted and not manager.has_secret(name)
+            else:
+                persisted = manager.set_secret(name, api_key, description=f"{provider_name} API key")
+                confirmed = persisted and manager.get_secret(name) == api_key
+            # Deployment overrides cannot be silently substituted for a
+            # successful managed-key mutation.
+            return bool(confirmed and not os.getenv(name))
 
     def _read_secret_api_key(self, secret_name: str) -> Optional[str]:
-        """Read a stored API key from the secret manager or environment."""
-        try:
-             from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
-        except Exception:
-            get_secret_manager = None  # type: ignore[assignment]
-
-        if get_secret_manager is not None:
-            try:
-                secret_manager = get_secret_manager()
-                secret_value = secret_manager.get_secret(secret_name)
-                if secret_value:
-                    return secret_value
-            except Exception:
-                logger.debug(
-                    "Secret manager lookup failed for %s", secret_name, exc_info=True
-                )
-
+        """Read the current deployment override, otherwise the encrypted owner."""
         env_value = os.getenv(secret_name)
         if env_value:
             return env_value
+        try:
+            from ai_karen_engine.core.security.secrets.secrets import get_secret_manager
 
-        return None
-
-    def get_api_key(self, provider_name: str) -> Optional[str]:
-        """Get API key for a provider"""
-        if hasattr(self, "_api_keys"):
-            stored_value = self._api_keys.get(provider_name)
-            if stored_value:
-                return stored_value
-
-        config = self.get_provider(provider_name)
-        if not config or not config.authentication.api_key_env_var:
+            return get_secret_manager().get_secret(secret_name) or None
+        except Exception:
+            logger.warning("Provider credential lookup unavailable")
             return None
 
-        return self._read_secret_api_key(config.authentication.api_key_env_var)
+    def get_api_key(self, provider_name: str) -> Optional[str]:
+        """Resolve the current credential, without a stale process-local copy."""
+        with self._config_lock:
+            name = self.credential_secret_name(provider_name)
+            return self._read_secret_api_key(name) if name else None
 
     def has_api_key(self, provider_name: str) -> bool:
         """Return ``True`` when a provider has a configured API key."""
@@ -954,13 +996,15 @@ class LLMProviderConfigManager:
         if not config or not config.enabled:
             return False
 
+        if not config.authentication:
+            return False
         if config.authentication.type in {
             AuthenticationType.API_KEY,
             AuthenticationType.CUSTOM,
         }:
             return self.has_api_key(provider_name)
 
-        return True
+        return config.authentication.type == AuthenticationType.NONE
 
     # ---------- Configuration Validation ----------
 
