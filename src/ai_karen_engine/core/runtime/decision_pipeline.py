@@ -87,7 +87,19 @@ class RuntimeDecisionPipeline:
     async def decide(self, request: ChatExecutionRequest) -> ExecutionDecision:
         self._validate_connection_selection(request)
         preliminary = await self._cortex.decide(request)
-        preliminary = request_memory_formation(request, preliminary)
+        if request.model_connection_scope == "personal":
+            # Personal qualification is direct chat only. Do not automatically
+            # request memory formation, and deny explicit cognitive memory
+            # access before resolving evidence (not after a private read).
+            if (
+                preliminary.memory_recall_required
+                or preliminary.memory_write_allowed
+                or preliminary.policy_constraints.get("memory_write_requested")
+                or {"memory.read", "memory.write"}.intersection(preliminary.required_capabilities)
+            ):
+                raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied")
+        else:
+            preliminary = request_memory_formation(request, preliminary)
         requirements = build_context_requirements(request, preliminary)
         cognitive_context = await self._authorize_context(
             request,
@@ -98,6 +110,19 @@ class RuntimeDecisionPipeline:
             request,
             cognitive_context,
         )
+        if (
+            request.model_connection_scope == "personal"
+            and request.admitted_model_selection() is not None
+            and (
+                "conversation" not in cognitive_context.authorized_sources
+                or "conversation" in cognitive_context.denied_sources
+                or "conversation" in cognitive_context.unresolved_sources
+                or cognitive_context.metadata.get("conversation_history_status") not in {"loaded", "empty"}
+            )
+        ):
+            # A durable personal turn must not silently degrade to unverified
+            # or ingress-only conversation context after denied/failed reads.
+            raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied")
         cognitive = finalize_decision_with_context(preliminary, cognitive_context)
         cognitive = self._recommend_workload_duration(request, cognitive)
         policy = await self._evaluate_execution_policy(request, cognitive)

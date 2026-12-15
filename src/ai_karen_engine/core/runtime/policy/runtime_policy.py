@@ -955,6 +955,24 @@ class RuntimePolicyEnforcer:
                 )
         return decision
 
+    @staticmethod
+    def personal_model_target_eligible(provider_id: str, model_id: str) -> bool:
+        """Read-only configured target eligibility, not health or execution authority."""
+        from ai_karen_engine.config.llm_provider_config import get_provider_config_manager
+        from ai_karen_engine.core.model_runtime.provider_registry_service import (
+            get_provider_registry_service,
+        )
+
+        endpoint = get_provider_registry_service().get_personal_model_provider_endpoint(provider_id)
+        config = get_provider_config_manager().get_provider(provider_id)
+        return bool(
+            endpoint is not None and endpoint.provider_id == provider_id
+            and endpoint.enabled is True and endpoint.fallback_eligible is False
+            and config is not None and config.enabled is True and config.chat_enabled is True
+            and isinstance(config.chat_model_visibility, dict)
+            and config.chat_model_visibility.get(model_id, True) is True
+        )
+
     async def evaluate_personal_model_chat(
         self, *, context: "ChatExecutionContext",
         request: PolicyEvaluationRequest, provider_id: str, model_id: str,
@@ -970,12 +988,8 @@ class RuntimePolicyEnforcer:
         The distinct owner-execution policy and master network restriction remain authoritative.
         """
         from ai_karen_engine.auth.rbac_middleware import get_rbac_manager
-        from ai_karen_engine.config.llm_provider_config import get_provider_config_manager
         from ai_karen_engine.core.expression.settings import (
             get_expression_settings, personal_model_external_policy_allowed,
-        )
-        from ai_karen_engine.core.model_runtime.provider_registry_service import (
-            get_provider_registry_service,
         )
         from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
         from ai_karen_engine.services.identity_vault.credential_vault_service import (
@@ -1008,7 +1022,10 @@ class RuntimePolicyEnforcer:
             or request.provider_constraints is not None
             or request.extension_id or request.plugin_id or request.tool_id
             or request.requested_reasoning_modes
-            or not set(request.requested_capabilities).issubset({"network_access"})
+            # Conversation continuity is an independently governed read,
+            # not a new tool, memory, or external-provider capability.
+            or not set(request.requested_capabilities).issubset({"network_access", "conversation.read"})
+            or ("conversation.read" in request.requested_capabilities and not context.conversation_id)
             or {"network_access", "model.personal_key.execute", "all"}.intersection(request.forbidden_capabilities)
             or not isinstance(topology, dict)
             or any(topology.get(name) for name in (
@@ -1032,15 +1049,7 @@ class RuntimePolicyEnforcer:
             return personal_model_external_policy_allowed(get_expression_settings().policies)
 
         def target_eligible() -> bool:
-            endpoint = get_provider_registry_service().get_personal_model_provider_endpoint(provider_id)
-            config = get_provider_config_manager().get_provider(provider_id)
-            return bool(
-                endpoint is not None and endpoint.provider_id == provider_id
-                and endpoint.enabled is True and endpoint.fallback_eligible is False
-                and config is not None and config.enabled is True and config.chat_enabled is True
-                and isinstance(config.chat_model_visibility, dict)
-                and config.chat_model_visibility.get(model_id, True) is True
-            )
+            return self.personal_model_target_eligible(provider_id, model_id)
 
         if not external_policy_permits_personal() or not target_eligible():
             raise PermissionError(denial)
@@ -1049,6 +1058,12 @@ class RuntimePolicyEnforcer:
         await context.revalidate_runtime_attachment_session()
         if context.require_authenticated_user() is not principal:
             raise PermissionError(denial)
+        if "conversation.read" in request.requested_capabilities:
+            from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
+                get_conversation_runtime_gateway,
+            )
+            # Recheck actual owner; a cognitive capability is not object access.
+            await get_conversation_runtime_gateway().require_owned_conversation(context)
         credential_id = await get_credential_vault_service().find_unambiguous_owned_model_key_candidate(
             context=context, provider_id=provider_id, consented_model_id=model_id,
             **({"expected_credential_id": expected_credential_id}
