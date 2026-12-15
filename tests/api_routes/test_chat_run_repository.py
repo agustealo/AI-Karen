@@ -398,7 +398,7 @@ async def test_attachment_bound_identity_matches_exact_selection(monkeypatch):
     submission = f"draft-v2-3-{digest}"
     assert repository.draft_revision_from_submission_id(submission) == 3
     assert repository.draft_attachment_digest_from_submission_id(submission) == digest
-    transaction = Transaction([True, str(uuid.uuid4()), "same text"])
+    transaction = Transaction([True, str(uuid.uuid4()), "same text", True])
     scoped_transaction(monkeypatch, transaction)
     lease = await repository.SqlChatRunRepository().admit(
         tenant_id=TENANT, user_id=OWNER, conversation_id=THREAD,
@@ -672,3 +672,78 @@ async def test_retry_marker_failure_cannot_commit_draft_advance(monkeypatch):
             submission_id="draft-v1-7", submitted_text="retained", attachment_references=[],
         )
     assert len(transaction.sql) == 3
+
+@pytest.mark.parametrize("scope,provider,model,credential", [
+    ("other", "openai", "m1", None),
+    ("personal", "openai", "m1", None),
+    ("personal", "openai", "m1", uuid.UUID(int=0)),
+    ("shared", "openai", "m1", uuid.uuid4()),
+    ("shared", " auto", "m1", None),
+    ("shared", "openai", "AUTO", None),
+    ("shared", "openai", "m\n1", None),
+])
+def test_run_model_selection_rejects_invalid_locators(scope, provider, model, credential):
+    with pytest.raises(ValueError, match="invalid_chat_run_model_selection"):
+        repository.ChatRunModelSelection(scope, provider, model, credential)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compatible", [True, False, None])
+async def test_draft_retry_model_selection_checks_after_exact_draft_lock(monkeypatch, compatible):
+    import json
+
+    selection = repository.ChatRunModelSelection("personal", "openai", "m1", uuid.uuid4())
+    tx = Transaction([True, str(uuid.uuid4()), "retained", compatible])
+    scoped_transaction(monkeypatch, tx)
+
+    async def invoke():
+        return await repository.SqlChatRunRepository().admit(
+            tenant_id=TENANT, user_id=OWNER, conversation_id=THREAD,
+            transport_run_id="retry-bound", request_id="req", correlation_id="trace",
+            submission_id="draft-v1-8", submitted_text="retained", model_selection=selection,
+        )
+    if compatible is True:
+        lease = await invoke()
+        assert lease.model_selection is selection
+    else:
+        with pytest.raises(repository.DraftSubmissionConflict, match="model_selection_conflict"):
+            await invoke()
+    assert "FOR UPDATE" in tx.sql[3]
+    assert "predecessor.retry_prepared_revision = :revision" in tx.sql[4]
+    assert "IS DISTINCT FROM" in tx.sql[4]
+    assert tx.parameters[4] == {
+        "tenant": TENANT, "owner": OWNER, "conversation": THREAD,
+        "revision": 8, "model_selection": tx.parameters[2]["model_selection"],
+    }
+    assert json.loads(tx.parameters[2]["model_selection"]) == {
+        "scope": "personal", "provider": "openai", "model": "m1",
+        "credential_id": str(selection.credential_id),
+    }
+
+
+@pytest.mark.asyncio
+async def test_omitting_model_selection_cannot_escape_bound_retry(monkeypatch):
+    tx = Transaction([True, str(uuid.uuid4()), "retained", False])
+    scoped_transaction(monkeypatch, tx)
+    with pytest.raises(repository.DraftSubmissionConflict, match="model_selection_conflict"):
+        await repository.SqlChatRunRepository().admit(
+            tenant_id=TENANT, user_id=OWNER, conversation_id=THREAD,
+            transport_run_id="unbound", request_id="req", correlation_id="trace",
+            submission_id="draft-v1-8", submitted_text="retained",
+        )
+    assert tx.parameters[4]["model_selection"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submission", ["opaque-id", None, "draft-v2-1-" + "a" * 64])
+async def test_personal_selection_requires_text_only_durable_draft(monkeypatch, submission):
+    tx = Transaction([])
+    scoped_transaction(monkeypatch, tx)
+    with pytest.raises(ValueError, match="invalid_chat_run_model_selection"):
+        await repository.SqlChatRunRepository().admit(
+            tenant_id=TENANT, user_id=OWNER, conversation_id=THREAD,
+            transport_run_id="personal", request_id="req", correlation_id="trace",
+            submission_id=submission, submitted_text="text",
+            model_selection=repository.ChatRunModelSelection("personal", "openai", "m1", uuid.uuid4()),
+        )
+    assert not tx.sql

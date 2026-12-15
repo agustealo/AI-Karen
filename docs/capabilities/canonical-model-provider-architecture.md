@@ -525,3 +525,23 @@ remain authoritative; no implicit admin grant. Shared connection editor remains
 separate. This is storage only: trusted personal-key chat admission, credential-
 scoped inventory, actual inference and full signed-in acceptance remain open.
 Focused component tests authored; full CI/review required. Production HOLD.
+
+## KPROV-02D.3A — Durable model connection selection (source candidate)
+
+The existing PostgreSQL run ledger records an optional exact provider/model/
+connection-scope/credential locator on admission. This is not an execution
+grant, secret, model discovery receipt or proof of inference. Migration 89
+retains NULL for historical/unbound runs, validates the shape, and prevents
+updates to the admitted binding. The existing coordinator and lease carry the
+typed locator. Personal bindings require a text-only durable draft; no new
+consumer caller is enabled. After the existing exact draft lock, admission
+compares the selection with any causal prepared-retry predecessor in the
+same principal/conversation. Changed or omitted bindings roll back admission;
+historical NULL retries retain legacy unbound behavior and may not become a
+bound retry. No extra run ledger or retry engine. Fresh draft edits remain
+distinct submissions. Schema preflight, contract cases and disposable
+PostgreSQL retry proof authored. RuntimePolicy must still resolve/recheck the
+exact current owned credential/consent and bind this locator to the original
+plan and meter before AG-UI activation; no client credential ID may grant
+execution. Historical/shared automatic requests remain unbound, not certified
+for exact provider replay. Production HOLD; local/CI proof pending.

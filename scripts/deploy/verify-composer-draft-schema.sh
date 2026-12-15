@@ -141,6 +141,24 @@ BEGIN
        OR NOT has_table_privilege(current_user, runs, 'UPDATE') THEN
         RAISE EXCEPTION 'chat_retry_ledger_runtime_privilege_missing';
     END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute WHERE attrelid = runs
+          AND attname = 'model_connection_selection' AND atttypid = 'jsonb'::regtype
+          AND NOT attnotnull AND NOT attisdropped
+    ) OR NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conrelid = runs
+          AND conname = 'ck_runtime_chat_model_connection' AND contype = 'c' AND convalidated
+    ) OR NOT EXISTS (
+        SELECT 1 FROM pg_trigger WHERE tgrelid = runs
+          AND tgname = 'runtime_chat_model_connection_immutable'
+          AND tgenabled IN ('O', 'A') AND NOT tgisinternal
+    ) OR NOT EXISTS (
+        SELECT 1 FROM pg_index WHERE indrelid = runs
+          AND indexrelid = to_regclass('public.runtime_chat_runs_retry_model_idx')
+          AND indisvalid AND indisready AND indislive
+    ) THEN
+        RAISE EXCEPTION 'chat_model_connection_contract_missing: apply canonical migration 89';
+    END IF;
     RAISE NOTICE 'composer_draft_schema_ready';
 END
 $$;
