@@ -510,3 +510,28 @@ required. Next: trusted runtime admission and credential-scoped model
 discovery, followed by consumer connection/preferences UX and real two-user
 execution, rotation, revocation and fallback proof. Do not advertise BYOK
 execution as available until verified.
+
+## KPROV-02C.2 — Issuer-bound personal model admission (source candidate)
+
+Baseline `bc95d71e6abc8c889e96306f5704125f299f0825`. The existing RuntimePolicyEnforcer now has a host-only,
+first-admission contract for explicitly selected, low-risk ordinary direct chat.
+It checks the original authenticated durable session, existing owner-consented
+unambiguous credential candidate, current provider/model publication and
+deployment external inference policy. It never accepts a caller credential ID
+or creates a second decision for an already-bound context. The selected normal
+policy evaluator is reused, with one model call, zero tool/reasoning calls and
+an exact provider/model/credential commitment in its existing frozen issuer
+record. Initial canonical plan binding verifies the full commitment and
+rejects substituted or widened claims; generic policy evaluation continues
+to deny the reserved namespace. No secrets are read or sent.
+
+This initial contract preserves the current operator policy: local-only,
+external disabled, or admin-only external configurations deny personal
+admission. A distinct explicitly governed personal-vs-shared external
+execution policy is still required for the complete consumer design. Do not
+change global defaults to work around this. No ordinary or streaming chat
+caller is wired yet, and the older Vault/transport descriptor still needs
+original plan/meter verification and single reservation before release.
+Do not activate this issuer or claim live inference until those boundaries,
+fallback and actual consumer proof are complete. Controlled policy regressions
+authored; exact-head CI and independent review pending. Production HOLD.
