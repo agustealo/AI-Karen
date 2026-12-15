@@ -15,8 +15,17 @@ type CredentialReceipt = {
   provider: string;
   status: string;
   masked_hint?: string | null;
+  chat_consent_enabled?: boolean;
+  chat_consent_model_id?: string | null;
   runtime_authorized: boolean;
 };
+
+function validModelId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}$/.test(value) &&
+    value.toLowerCase() !== 'auto';
+}
+
+type Discovery = { credentialId: string; provider: string; models: string[] };
 
 function isReceipt(value: unknown): value is CredentialReceipt {
   if (!value || typeof value !== 'object') return false;
@@ -26,7 +35,13 @@ function isReceipt(value: unknown): value is CredentialReceipt {
     typeof row.provider === 'string' && row.provider.length > 0 && row.provider.length <= 64 &&
     typeof row.status === 'string' &&
     ['active', 'refresh_required', 'expired', 'revoked', 'invalid', 'rotating'].includes(row.status) &&
-    typeof row.runtime_authorized === 'boolean';
+    typeof row.runtime_authorized === 'boolean' &&
+    (row.chat_consent_enabled === undefined || typeof row.chat_consent_enabled === 'boolean') &&
+    (row.chat_consent_model_id === undefined || row.chat_consent_model_id === null ||
+      (typeof row.chat_consent_model_id === 'string' && row.chat_consent_model_id.length <= 255 &&
+        row.chat_consent_model_id.trim() === row.chat_consent_model_id &&
+        Array.from(row.chat_consent_model_id).every(ch => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127))) &&
+    (row.chat_consent_enabled !== true || Boolean(row.chat_consent_model_id));
 }
 
 /** Storage only. The existing backend owns eligibility, verification and secrets. */
@@ -44,6 +59,8 @@ export default function PersonalModelCredentials({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [discovery, setDiscovery] = useState<Discovery | null>(null);
+  const [selectedModel, setSelectedModel] = useState('');
   const pending = useRef(false);
   const generation = useRef(0);
   const scopeRef = useRef<ReturnType<typeof captureApiPrincipalScope>>(null);
@@ -75,6 +92,8 @@ export default function PersonalModelCredentials({
       setRows(null);
       setKey('');
       setNotice('');
+      setDiscovery(null);
+      setSelectedModel('');
       setConfirmDelete(null);
       setError('Authentication changed. Refresh personal credentials before making changes.');
     }
@@ -101,6 +120,8 @@ export default function PersonalModelCredentials({
     setBusy(true);
     setError('');
     setConfirmDelete(null);
+    setDiscovery(null);
+    setSelectedModel('');
     try {
       await read(page, revision);
     } catch {
@@ -121,6 +142,8 @@ export default function PersonalModelCredentials({
     setRows(null);
     setKey('');
     setNotice('');
+    setDiscovery(null);
+    setSelectedModel('');
     setError('');
     if (scopeRef.current) void refresh(0);
     else setError('An active authenticated session is required.');
@@ -138,7 +161,7 @@ export default function PersonalModelCredentials({
     provider.authentication_type === 'api_key' &&
     ['external', 'hybrid'].includes(provider.provider_type || ''));
 
-  const mutate = async (operation: 'save' | 'revoke' | 'delete', row?: CredentialReceipt) => {
+  const mutate = async (operation: 'save' | 'revoke' | 'delete' | 'consent' | 'optout', row?: CredentialReceipt) => {
     const scope = scopeRef.current;
     const revision = generation.current;
     if (pending.current || rows === null) return;
@@ -149,11 +172,21 @@ export default function PersonalModelCredentials({
     if (operation === 'save' && (!eligible || !provider || !key || key !== key.trim())) return;
     if (operation !== 'save' && (!row || !rows.some(item => item.id === row.id))) return;
     if (operation === 'delete' && confirmDelete !== row?.id) return;
+    if (operation === 'consent' && (
+      !row || row.status !== 'active' || !eligible || row.provider !== provider?.id ||
+      discovery?.credentialId !== row.id || discovery.provider !== row.provider ||
+      !discovery.models.includes(selectedModel)
+    )) return;
+    if (operation === 'optout' && row?.chat_consent_enabled !== true) return;
     pending.current = true;
     setBusy(true);
     setError('');
     setNotice('');
     setConfirmDelete(null);
+    if (operation !== 'consent' && operation !== 'optout') {
+      setDiscovery(null);
+      setSelectedModel('');
+    }
     const submittedKey = key;
     setKey('');
     try {
@@ -165,7 +198,28 @@ export default function PersonalModelCredentials({
         if (!isReceipt(result) || result.provider !== provider.id || result.status !== 'active') {
           throw new Error('Unconfirmed storage receipt');
         }
+        const observed = (result as CredentialReceipt & { discovered_model_ids?: unknown }).discovered_model_ids;
+        if (Array.isArray(observed) && observed.length <= 200 && observed.every(validModelId) &&
+            observed.every(model => !model.includes(submittedKey))) {
+          setDiscovery({ credentialId: result.id, provider: result.provider, models: [...new Set(observed)] });
+        }
         setNotice('Personal credential saved. Chat execution is not yet available through this connection.');
+      } else if ((operation === 'consent' || operation === 'optout') && row) {
+        const enabled = operation === 'consent';
+        const model = enabled ? selectedModel : null;
+        const result = await apiClient.post<{
+          credential_id: string; consent_enabled: boolean; model_id: string | null; runtime_authorized: boolean;
+        }>(ENDPOINT + '/' + row.id + '/chat-consent', {
+          enabled, model_id: model,
+        }, { redirect: 'error' }, scope);
+        if (!current(revision)) return;
+        if (result?.credential_id !== row.id || result.consent_enabled !== enabled ||
+          result.model_id !== model || result.runtime_authorized !== false) {
+          throw new Error('Unconfirmed consent receipt');
+        }
+        setNotice(enabled
+          ? 'Model consent saved. This is not proof of available chat execution.'
+          : 'Personal chat consent withdrawn.');
       } else if (operation === 'revoke' && row) {
         const result = await apiClient.post<{ locally_revoked: boolean }>(
           ENDPOINT + '/' + row.id + '/revoke', undefined, { redirect: 'error' }, scope,
@@ -241,7 +295,31 @@ export default function PersonalModelCredentials({
               Array.from(row.masked_hint.slice(4)).every(ch => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127) ? ' · ' + row.masked_hint : ''}
           </p>
           <p className="text-xs text-muted-foreground">Stored credential, not a verified chat connection.</p>
+          <p className="text-sm">
+            {row.chat_consent_enabled === true ? 'Saved model consent: ' + row.chat_consent_model_id : 'No personal chat consent saved.'}
+          </p>
+          {row.status === 'active' && eligible && row.provider === provider?.id &&
+            discovery?.credentialId === row.id && discovery.provider === row.provider && discovery.models.length > 0 && (
+            <div className="space-y-2">
+              <Label htmlFor={'personal-model-choice-' + row.id}>Model reported during key verification</Label>
+              <select id={'personal-model-choice-' + row.id} className="w-full rounded-md border bg-background p-2 text-sm"
+                value={selectedModel} disabled={busy} onChange={event => setSelectedModel(event.target.value)}>
+                <option value="">Select a model</option>
+                {discovery.models.map(model => <option key={model} value={model}>{model}</option>)}
+              </select>
+              <p className="text-xs text-muted-foreground">
+                This is a limited, one-time listing from your submitted key, not verified chat compatibility.
+                Personal chat may send messages to this provider and incur charges when execution is authorized.
+              </p>
+              <Button type="button" variant="outline" disabled={busy || !discovery.models.includes(selectedModel)}
+                onClick={() => void mutate('consent', row)}>Save model consent</Button>
+            </div>
+          )}
+          {row.status === 'active' && !(discovery?.credentialId === row.id && discovery.provider === row.provider && discovery.models.length > 0) &&
+            <p className="text-xs text-muted-foreground">No current personal model listing. Discovery for saved keys is not yet available.</p>}
           <div className="flex flex-wrap gap-2">
+            {row.chat_consent_enabled === true && <Button type="button" variant="outline" size="sm"
+              disabled={busy} onClick={() => void mutate('optout', row)}>Withdraw chat consent</Button>}
             {row.status !== 'revoked' && <Button type="button" variant="outline" size="sm"
               disabled={busy} onClick={() => void mutate('revoke', row)}>Revoke in Karen</Button>}
             {confirmDelete === row.id ? <>
