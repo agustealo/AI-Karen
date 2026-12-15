@@ -33,3 +33,106 @@ Rules for the agent are in `/AGENTS.md`. This file is the work queue and evidenc
 
 ## Local team will return
 Browser certification of #1555 on an integrated build (`verify/klocal-03-integrated` = #1549 + #1551–#1555), screenshots and a receipt posted as PR comments.
+
+## P0 recovery continuation — 2026-12-14 (audit at main `53205cc4`, PR #1579)
+
+Implemented in working tree (uncommitted, local-only config untouched):
+1. **Targeted NeuroRecall** (`core/memory/retrieval/neuro_recall.py`): exact
+   personal predicates (one `requested_profile_query` attribute, no unsupported
+   context) run only the profile-predicate source; others receipted `skipped`.
+   No deadline change (still 300 ms default). Full composition unchanged otherwise.
+2. **Profile SQL predicate filter** (`platform/memory/postgres/profile_retriever.py`):
+   resolved attribute now filters in SQL before LIMIT (was ordering-only unless
+   qualifiers). Broad summary queries stay unfiltered.
+3. **Automation continuity** (`core/runtime/direct_capability_executor.py`):
+   continuing an offered `action_proposal.automation.create` now stages the bound
+   confirmation proposal (auto-recommended agent/timezone) instead of re-asking
+   for purpose/agent ID. Persistence still requires the confirm turn.
+
+Verified: 13 new tests pass; 178 recall/sufficiency + 217 planner/automation
+regressions pass; `tests/core/memory` 754 passed / 18 failed, and the same 18
+fail on unmodified baseline (pre-existing). Two collection-error files pre-existing.
+Live in `ai-karen-api` (restarted, `postgres_pool_warmup_ready`): isolated-tenant
+governed formation persisted+projected `favorite_color: black`; targeted recall
+21.7 ms cold-in-process / 15.5 ms warm, `degraded=False`; unknown favorite food
+truthfully empty at 12.7 ms; full summary 88.7 ms. Probe rows cleaned (verified
+zero residue). Frontend: `tsc --noEmit` clean, 31 Personal Facts/context-rail
+tests pass in `ai-karen-web`.
+
+Root-cause note: pool warm-up already used the canonical engine and succeeded;
+the 300 ms failures are consistent with full-composition contention (5 retrievers,
+Hybrid = sequential STM/graph/entity work) plus sufficiency requiring Hybrid
+success in degraded mode. Targeted mode removes both for exact predicates
+without weakening completeness/consent/conflict checks.
+
+Still outstanding (do not close incident): browser automation journey to
+execution/delivery (live persistence probe blocked on provisioned-tenant FK —
+needs a real account fixture); model-assisted extraction dispatch
+(`review_model_memory_candidate_output` + prompt exist, no production caller;
+blocked on a qualified `memory_extraction` model — `qwen2.5-coder:1.5b` remains
+unqualified); Personal Facts durable contradiction workflow. PRODUCTION_HOLD=true.
+
+## KPERSONAL-01H recovery selection correction (PR #1584)
+
+Reconciled main `532d746cb8c4e91cce0fa2257da71c13b97fab0a` without discarding external branch changes.
+Pending and historical scans share one scoped candidate query, applying
+canonical current event consent/validity, valid scoped assertion existence,
+profile payload filtering and terminal/retry exclusion before LIMIT. Replay
+carries the selected event owner and rechecks scoped eligibility before
+projector dispatch. Deterministic event/assertion ordering; no new store.
+Live PostgreSQL selection test covers owner preservation, non-profile
+starvation, revoked scope, expired event/assertion, missing/revoked assertion
+and wrong-owner refusal; projector is a spy, not a live mutation proof.
+**Still blocked:** concurrent revocation/expiry between dispatch and mutation,
+actual governed projection/contradiction lifecycle proof, existing fixture
+memory_id migrations, schema provisioning and live inference. The P1
+mutation-time authorization finding is NOT closed. No actual user data or
+production deployment touched. Fresh exact-head CI/review required.
+
+## KPERSONAL-01H BEL-01..BEL-06 remediation (PR #1584, b75c14d11)
+
+PR #1584 was found CLOSED unmerged (2026-12-15T01:44Z, no merge commit);
+branch commits existed only on `fix/kpersonal-01g-targeted-recall-automation-
+continuity`. Reconciled with main `3686a13c42` (PR #1586) as `a7bed7fce`,
+then completed the caller migration + BEL remediation and reopened the PR.
+
+BEL fixes (canonical owners reused; no parallel authorities):
+- BEL-01: belief-mutating resolutions claim the conflict row durably under
+  its lock (identity, ownership, slot-bound expected revision, claim token)
+  before replay; concurrent/replayed resolutions fail closed; failed
+  mutations release the claim with no receipt.
+- BEL-02: promotion postcondition verified against the projected fact bound
+  to the resolution event (unique current row, expected slot/value,
+  superseding the claim-bound revision); null-deref eliminated.
+- BEL-03: correct_to persists via NeuroVault bound to the conflict's
+  category/cardinality/qualifiers; semantic scope in signal_semantics.
+- BEL-04: slot lookups bind canonical slot identity (cardinality +
+  qualifiers, event provenance); sibling-slot/ambiguous fail closed;
+  active fact revision exposed on payloads and receipts.
+- BEL-05: keep_selected_members unavailable fail-closed (no verified
+  exclusion proof) — accepted-but-unavailable per owner decision.
+- BEL-06: all conflict readers re-filter competing-assertion snapshots by
+  current assertion eligibility + event consent via the canonical
+  consent-filter predicate (`eligible_assertion_event_join`); expired,
+  revoked or deleted evidence never leaks through recall, conflict-service
+  or control-repository payloads.
+
+Verification on live local PostgreSQL (migration 88 applied to dev DB):
+migration 88 double-apply idempotent on scratch DB (constraints, RLS,
+legacy NULL status normalized); 15/15 belief-lifecycle integration tests
+including new exactly-one-winner concurrency, failed-mutation claim
+release, and expired-incoming suppression; 8 new unit governance proofs;
+projection/consent 19/19; governed-scope + automation 141/141; core/memory
+756 passed / 16 failed / 2 collection errors — failures strictly below the
+documented pre-existing baseline (18/2), all in untouched files.
+`tests/platform/memory/test_redis_episode_state.py` 3 failures are
+pre-existing on main (stale `_Redis` fake vs main eb0f51089f), not this
+branch. CI workflow now provisions ContradictionEvent + migration 88 and
+runs the lifecycle proof file-per-process. Local-only files
+(docker-compose.yml, models/llm_registry.json, settings.json) uncommitted.
+
+Still outstanding (incident stays OPEN): browser automation journey to
+execution/delivery (live persistence probe blocked on provisioned-tenant
+FK), model-assisted extraction dispatch (no qualified memory_extraction
+model), CI green + independent review on exact head b75c14d11 before any
+merge. PRODUCTION_HOLD=true.
