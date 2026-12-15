@@ -2379,3 +2379,16 @@ def test_equivalent_runtime_labels_preserve_consistent_endpoint_health(
             assert matched.source == expected
             assert matched.available is container_available
 
+
+
+@pytest.mark.parametrize("auth_type", ["none", "api_key", "oauth", "custom", None])
+def test_provider_payload_reports_configured_authentication_without_grant(auth_type):
+    payload = settings_routes.ProviderPayload(
+        id="example", display_name="Example", description="", type="external",
+        icon_name="example", doc_url="", supports_model_discovery=False,
+        supports_base_url_override=False, api_key_status="missing", models=[],
+        authentication_type=auth_type,
+    )
+    assert payload.model_dump(mode="json")["authentication_type"] == auth_type
+    assert payload.healthy is False
+    assert payload.is_configured is False

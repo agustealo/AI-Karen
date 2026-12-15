@@ -204,6 +204,24 @@ OPENAI_COMPATIBLE_PROVIDER_DEFAULTS: Dict[str, Dict[str, Any]] = {
 }
 
 
+# Fixed vendor destinations are configuration-owned, not inferred from a
+# persisted endpoint override. Reuse the existing compatible catalog defaults.
+FIXED_VENDOR_BASE_URLS: Dict[str, str] = {
+    **{name: item["base_url"] for name, item in OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.items()},
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "deepseek": "https://api.deepseek.com",
+    "huggingface": "https://api-inference.huggingface.co",
+    "anthropic": "https://api.anthropic.com/v1",
+    "meta": "https://llama-api.meta.ai/v1",
+    "mistral": "https://api.mistral.ai/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "xai": "https://api.x.ai/v1",
+    "qwen": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    "moonshot": "https://api.moonshot.ai/v1",
+    "cohere": "https://api.cohere.com/v1",
+}
+
+
 def get_openai_compatible_provider_defaults(provider_name: str) -> Dict[str, Any]:
     """Return catalog defaults for an OpenAI-compatible provider."""
     normalized_name = str(provider_name or "openai").strip().lower()
@@ -1249,7 +1267,7 @@ class LLMProviderConfigManager:
             provider_type=ProviderType.EXTERNAL,
             priority=80,
             endpoint=ProviderEndpoint(
-                base_url="https://api.openai.com/v1",
+                base_url=FIXED_VENDOR_BASE_URLS["openai"],
                 chat_endpoint="/chat/completions",
                 models_endpoint="/models",
                 embeddings_endpoint="/embeddings",
@@ -1317,7 +1335,7 @@ class LLMProviderConfigManager:
             provider_type=ProviderType.EXTERNAL,
             priority=75,
             endpoint=ProviderEndpoint(
-                base_url="https://generativelanguage.googleapis.com/v1beta",
+                base_url=FIXED_VENDOR_BASE_URLS["gemini"],
                 chat_endpoint="/models/{model}:generateContent",
                 models_endpoint="/models",
             ),
@@ -1369,7 +1387,7 @@ class LLMProviderConfigManager:
             provider_type=ProviderType.EXTERNAL,
             priority=70,
             endpoint=ProviderEndpoint(
-                base_url="https://api.deepseek.com",
+                base_url=FIXED_VENDOR_BASE_URLS["deepseek"],
                 chat_endpoint="/chat/completions",
                 models_endpoint="/models",
             ),
@@ -1421,7 +1439,7 @@ class LLMProviderConfigManager:
             provider_type=ProviderType.HYBRID,
             priority=65,
             endpoint=ProviderEndpoint(
-                base_url="https://api-inference.huggingface.co",
+                base_url=FIXED_VENDOR_BASE_URLS["huggingface"],
                 chat_endpoint="/models/{model}",
                 models_endpoint="/api/models",
             ),
@@ -1478,7 +1496,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=78,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.anthropic.com/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["anthropic"],
                     chat_endpoint="/messages",
                     models_endpoint="/models",
                 ),
@@ -1539,7 +1557,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=76,
                 endpoint=ProviderEndpoint(
-                    base_url="https://llama-api.meta.ai/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["meta"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1587,7 +1605,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=74,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.mistral.ai/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["mistral"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                     embeddings_endpoint="/embeddings",
@@ -1645,7 +1663,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=73,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.groq.com/openai/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["groq"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1750,7 +1768,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=72,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.x.ai/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["xai"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1854,7 +1872,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=71,
                 endpoint=ProviderEndpoint(
-                    base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["qwen"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1910,7 +1928,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=69,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.moonshot.ai/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["moonshot"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -1957,7 +1975,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=70,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.z.ai/api/paas/v4",
+                    base_url=FIXED_VENDOR_BASE_URLS["zai"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -2048,7 +2066,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=67,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.together.xyz/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["together"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -2095,7 +2113,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=66,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.fireworks.ai/inference/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["fireworks"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -2145,7 +2163,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=64,
                 endpoint=ProviderEndpoint(
-                    base_url="https://inference-api.nousresearch.com/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["nous"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -2200,7 +2218,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=65,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.deepinfra.com/v1/openai",
+                    base_url=FIXED_VENDOR_BASE_URLS["deepinfra"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -2247,7 +2265,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=64,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.siliconflow.cn/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["siliconflow"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -2293,7 +2311,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=63,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.cohere.com/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["cohere"],
                     chat_endpoint="/chat",
                     models_endpoint="/models",
                 ),
@@ -2340,7 +2358,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=62,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.novita.ai/v3/openai",
+                    base_url=FIXED_VENDOR_BASE_URLS["novita"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),
@@ -2387,7 +2405,7 @@ class LLMProviderConfigManager:
                 provider_type=ProviderType.EXTERNAL,
                 priority=61,
                 endpoint=ProviderEndpoint(
-                    base_url="https://api.gmi-serving.com/v1",
+                    base_url=FIXED_VENDOR_BASE_URLS["gmi-cloud"],
                     chat_endpoint="/chat/completions",
                     models_endpoint="/models",
                 ),

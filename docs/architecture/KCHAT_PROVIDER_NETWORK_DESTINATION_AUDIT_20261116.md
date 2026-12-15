@@ -26,3 +26,27 @@ The registered endpoint's effective URL is classified before the existing canoni
 ## Not certified by this change
 
 This is **not** a complete raw-transport admission contract. Independent code that calls `execute_provider_endpoint`, `stream_provider_endpoint`, or `execute_structured_provider_endpoint` still needs call-site reachability and authenticated plan/meter proof. Effective-URL check/use drift, DNS rebinding, hostname resolution, external NAT or network overlays, intentionally configured explicit proxies, direct sockets, and separately implemented SDK clients remain separate evidence gates. Do not treat source-level proxy isolation as real target-host traffic capture or consumer-ready network egress attestation.
+
+
+## KPROV-01D.1 — Fresh credential destination fence
+
+Pinned baseline `53205cc4bd665bbe4ebfef7c64b69716327be0c2`. Candidate API key validation was pinned only for Nous;
+other fixed vendors could send a newly submitted key to a persisted overridden
+HTTPS endpoint. Reuse config-owned fixed vendor defaults (including the existing
+compatible catalog), and validate the exact base and validation path before
+dispatch. Use a copied configuration snapshot at the probe. Public Azure
+resource host shape and path are constrained; sovereign clouds and alternate
+vendor base URLs are not admitted by this slice. Explicit custom registrations
+retain their existing HTTPS validation path, rather than inheriting vendor
+identity. Unknown non-custom provider types fail closed.
+
+No new connection authority, store, inference permission or endpoint registration.
+This is fresh candidate validation, not a general saved-key transport fence.
+Custom registration authorization, Azure resource ownership, DNS/network
+admission, mutable configuration during storage, and credential name/collision
+and rotation behavior still require proof. Existing Hugging Face validation path
+is retained; no claim that its current upstream supports the models-evidence
+probe. Tests cover all fixed-vendor endpoint overrides, path/identity drift,
+custom and Azure classification and snapshot isolation. Main Quality executes
+the new regression file. Authored tests; exact-head execution pending. Production
+deployment HOLD.
