@@ -2529,3 +2529,16 @@ async def test_deployment_owned_key_denied_before_connection_mutation(
         )
     assert exc.value.status_code == 409
     assert tenant_model_settings_store == {}
+
+
+@pytest.mark.parametrize("auth_type", ["none", "api_key", "oauth", "custom", None])
+def test_provider_payload_reports_configured_authentication_without_grant(auth_type):
+    payload = settings_routes.ProviderPayload(
+        id="example", display_name="Example", description="", type="external",
+        icon_name="example", doc_url="", supports_model_discovery=False,
+        supports_base_url_override=False, api_key_status="missing", models=[],
+        authentication_type=auth_type,
+    )
+    assert payload.model_dump(mode="json")["authentication_type"] == auth_type
+    assert payload.healthy is False
+    assert payload.is_configured is False

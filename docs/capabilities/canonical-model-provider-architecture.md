@@ -452,3 +452,32 @@ Source baseline `56ece3a3694c7a1733efb7e181d574e74d22d0c5`: ordinary text and JS
 Proof candidate: existing Main Quality Gate runs `tests/core/model_runtime/test_provider_execution.py`, which now exercises ordinary text, schema generation, structured tools, SSE, supplied personal grant sentinels, and direct JSON transport with fail-if-called credential/network probes. Authored regressions, not locally executed proof. No inference, policy, registry, or store is added.
 
 Outstanding: explicit registration snapshots can remain enabled when persistent configuration changes. In particular the config owner uses `ollama` while the endpoint registry uses `ollama-local`; resolver and registry mappings differ. This slice does not reconcile that identity, re-read durable cross-worker state, change fallback eligibility, or cancel admitted in-flight work. Follow-on must trace config publication/endpoint projection and actual admission before declaring universal disable enforcement. Production HOLD unchanged.
+
+
+## KPROV-01A/B/C.1 — Provider connection directory and authentication truth
+
+Pinned source: `53205cc4bd665bbe4ebfef7c64b69716327be0c2`. The existing settings response collapsed configured
+OAuth/custom authentication into requires_api_key=false, and ModelSettings
+rendered that as Open. Project the configured AuthenticationType without
+claiming an implemented authorization flow. Normalize the existing backend
+doc_url into the consumer docs_url field. Add searchable inspection of the
+registered inventory, retain the compact selector for compatibility, display
+fixed endpoints and configured header/prefix, and expose existing custom
+registration description/prefix fields. Preserve existing save, verification,
+discovery, eligibility and authorization paths. No new OAuth endpoints,
+credentials authority or inference grants.
+
+The existing personal-key ingress is tenant/owner scoped through Identity Vault,
+with a provisioning prerequisite, provider verification, separate chat consent,
+local revoke and delete. Do not duplicate that owner. Before exposing personal
+management, audit purpose filtering of list/revoke/delete, tenant provisioning
+projection, chat admission and credential destination binding. OAuth enum presence
+is not evidence of callback, token exchange, refresh or runtime support.
+Official adapter and live authorization proof are outstanding. No consumer
+subscription or arbitrary browser credential reuse. Shared credential name
+normalization and custom provider key read/write agreement require separate
+audit. Production HOLD remains in force.
+
+Tests: added payload serialization and frontend directory/authentication state
+regressions. Exact-head CI and browser validation pending; no live provider
+or OAuth test claimed. No migrations or runtime-policy changes.

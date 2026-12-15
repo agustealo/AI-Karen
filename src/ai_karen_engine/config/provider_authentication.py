@@ -21,6 +21,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 import threading
+import re
+from copy import deepcopy
 
 try:
     import keyring
@@ -40,7 +42,8 @@ from ai_karen_engine.config.llm_provider_config import (
     get_provider_config_manager,
     ProviderConfig,
     AuthenticationType,
-    OPENAI_COMPATIBLE_PROVIDER_DEFAULTS,
+    FIXED_VENDOR_BASE_URLS,
+    ProviderType,
 )
 
 logger = logging.getLogger(__name__)
@@ -545,8 +548,8 @@ class ProviderAuthenticationManager:
         and deliberately bypasses the provider authentication cache.
         """
         now = datetime.now()
-        config = self.config_manager.get_provider(provider_name)
-        if not config or not config.enabled:
+        config = deepcopy(self.config_manager.get_provider(provider_name))
+        if not config or not config.enabled or config.name != provider_name:
             return AuthenticationResult(
                 provider_name=provider_name,
                 status=AuthenticationStatus.INVALID,
@@ -570,19 +573,43 @@ class ProviderAuthenticationManager:
         # embedded URL credentials, or a noncanonical validation endpoint.
         base_url = str(getattr(config.endpoint, "base_url", "") or "")
         endpoint = config.authentication.validation_endpoint or "/models"
-        # A previously persisted vendor override must not redirect a fresh
-        # credential test to an untrusted host. Custom endpoints have their
-        # own provider ID and authorization contract.
-        if provider_name == "nous":
-            approved = OPENAI_COMPATIBLE_PROVIDER_DEFAULTS["nous"]["base_url"]
-            if base_url.rstrip("/") != approved.rstrip("/"):
-                return AuthenticationResult(
-                    provider_name=provider_name,
-                    status=AuthenticationStatus.UNKNOWN,
-                    message="Nous Portal requires its approved inference endpoint",
-                    validated_at=now,
-                )
-        parsed = urlsplit(base_url)
+        # Bind fresh vendor credentials to configuration-owned destinations,
+        # not to an arbitrary previously persisted vendor endpoint override.
+        # Custom registrations retain their explicit administrator-owned target.
+        try:
+            parsed = urlsplit(base_url)
+            port = parsed.port
+        except ValueError:
+            return AuthenticationResult(
+                provider_name=provider_name,
+                status=AuthenticationStatus.UNKNOWN,
+                message="Provider has no approved secure validation endpoint",
+                validated_at=now,
+            )
+        approved = FIXED_VENDOR_BASE_URLS.get(provider_name)
+        if approved is not None:
+            destination_allowed = (
+                base_url.rstrip("/") == approved.rstrip("/")
+                and endpoint == ("/api/whoami" if provider_name == "huggingface" else "/models")
+            )
+        elif provider_name == "azure":
+            # Public Azure resources have individual hosts. This does not
+            # establish ownership of a particular Azure account/resource.
+            destination_allowed = bool(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.openai\.azure\.com", parsed.hostname or "")
+                and parsed.path.rstrip("/") == "/openai/v1"
+                and port is None
+                and endpoint == "/models"
+            )
+        else:
+            destination_allowed = getattr(config, "provider_type", None) == ProviderType.CUSTOM
+        if not destination_allowed:
+            return AuthenticationResult(
+                provider_name=provider_name,
+                status=AuthenticationStatus.UNKNOWN,
+                message="Provider has no approved secure validation endpoint",
+                validated_at=now,
+            )
         if (
             parsed.scheme != "https"
             or not parsed.hostname
@@ -590,6 +617,7 @@ class ProviderAuthenticationManager:
             or parsed.password
             or parsed.query
             or parsed.fragment
+            or any(ord(char) < 33 or ord(char) == 127 for char in base_url)
             or not endpoint.startswith("/")
             or endpoint.startswith("//")
             or "?" in endpoint
@@ -603,6 +631,9 @@ class ProviderAuthenticationManager:
                 validated_at=now,
             )
 
+        # The checked snapshot, rather than the mutable manager record,
+        # is passed through to the actual request builder.
+        config.endpoint.base_url = base_url.rstrip("/")
         return await self._validate_api_key_auth(
             config,
             candidate_api_key=api_key.strip(),

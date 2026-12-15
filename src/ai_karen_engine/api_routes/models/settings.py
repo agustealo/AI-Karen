@@ -135,6 +135,8 @@ class ProviderPayload(BaseModel):
     supports_base_url_override: bool
     default_base_url: Optional[str] = None
     requires_api_key: bool = False
+    # Configured scheme, not evidence of a supported authorization flow.
+    authentication_type: Optional[AuthenticationType] = None
     api_key_status: str  # missing, configured, masked
     api_key_configured: bool = False
     api_key_env_var: Optional[str] = None
@@ -1695,6 +1697,7 @@ async def build_model_settings_payload(
             supports_base_url_override=_supports_base_url_override(provider),
             default_base_url=provider.endpoint.base_url if provider.endpoint else None,
             requires_api_key=bool(provider.authentication and provider.authentication.type == AuthenticationType.API_KEY),
+            authentication_type=provider.authentication.type if provider.authentication else None,
             api_key_status=api_key_status,
             api_key_configured=api_key_status == "configured",
             api_key_env_var=provider.authentication.api_key_env_var if provider.authentication else None,

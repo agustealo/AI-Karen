@@ -22,6 +22,8 @@ export interface RuntimeProviderDetails {
   type?: string;
   selectable?: boolean;
   requires_api_key?: boolean;
+  authentication_type?: 'none' | 'api_key' | 'oauth' | 'custom' | null;
+  doc_url?: string | null;
   api_key_configured?: boolean;
   api_key_status?: string;
   api_key_env_var?: string | null;
@@ -397,6 +399,7 @@ export function normalizeModelSettingsResponse(response: RuntimeSettingsResponse
       const diagnostic = provider.safe_diagnostic_metadata || {};
       return {
         ...provider,
+        docs_url: provider.doc_url || provider.docs_url || null,
         provider_type: providerType || provider.provider_type,
         requires_api_key: provider.requires_api_key ?? provider.api_key_status === 'missing',
         api_key_configured: provider.api_key_configured ?? provider.api_key_status === 'configured',
