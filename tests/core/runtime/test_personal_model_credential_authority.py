@@ -109,3 +109,153 @@ def test_cognitive_decision_cannot_inject_personal_key_into_chat_plan() -> None:
     assert plan.matches_execution_scope(
         user_id="user-1", tenant_id="tenant-1", session_id="session-1"
     )
+
+@pytest.fixture
+def personal_admission(monkeypatch):
+    from uuid import uuid4
+    from unittest.mock import AsyncMock
+
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.config import runtime, llm_provider_config
+    from ai_karen_engine.core.expression import settings
+    from ai_karen_engine.core.model_runtime import provider_registry_service
+    from ai_karen_engine.services.identity_vault import credential_vault_service
+
+    principal = UserData(user_id=str(uuid4()), tenant_id=str(uuid4()), roles=["user"])
+    context = ChatExecutionContext(
+        user_id=principal.user_id, tenant_id=principal.tenant_id, session_id="session",
+        request_id="request", correlation_id="correlation", authenticated_user=principal,
+    )
+    request = PolicyEvaluationRequest(
+        user_id=context.user_id, tenant_id=context.tenant_id,
+        session_id=context.session_id, correlation_id=context.correlation_id,
+        action="general_assist", max_model_calls=2,
+        requested_duration_ms=1000, roles=["super_admin"],
+        permissions=["admin"], requested_capabilities=["network_access"],
+    )
+    policies = SimpleNamespace(allow_external_engines=True, require_admin_for_external=False)
+    config = SimpleNamespace(enabled=True, chat_enabled=True, chat_model_visibility={})
+    candidate = AsyncMock(return_value=uuid4())
+    session = AsyncMock()
+    monkeypatch.setattr(runtime, "local_only_mode_enabled", lambda: False)
+    monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(policies=policies))
+    monkeypatch.setattr(llm_provider_config, "get_provider_config_manager",
+                        lambda: SimpleNamespace(get_provider=lambda _id: config))
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service",
+                        lambda: SimpleNamespace(get_personal_model_provider_endpoint=lambda provider: SimpleNamespace(
+                            provider_id=provider, enabled=True, fallback_eligible=False)))
+    monkeypatch.setattr(credential_vault_service, "get_credential_vault_service",
+                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=candidate))
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_attachment_session", session)
+    return SimpleNamespace(
+        context=context, request=request, policies=policies, config=config,
+        candidate=candidate, session=session, issuer=RuntimePolicyEnforcer(),
+    )
+
+
+async def _admit_personal(fixture):
+    return await fixture.issuer.evaluate_personal_model_chat(
+        context=fixture.context, request=fixture.request, provider_id="openai", model_id="selected",
+    )
+
+
+@pytest.mark.asyncio
+async def test_personal_admission_commits_exact_credential_in_original_policy(personal_admission):
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+    f = personal_admission
+    decision = await _admit_personal(f)
+    f.session.assert_awaited_once()
+    f.candidate.assert_awaited_once_with(
+        context=f.context, provider_id="openai", consented_model_id="selected",
+    )
+    plan = decision.to_authorized_plan()
+    assert plan.provider_constraints["personal_model_credential"] == {
+        "credential_id": str(f.candidate.return_value), "provider_id": "openai", "model_id": "selected",
+    }
+    assert plan.budget.max_model_calls == 1
+    assert plan.budget.max_tool_calls == plan.budget.max_reasoning_steps == 0
+    assert plan.budget.max_duration_ms == 1000
+    assert f.issuer.verifies_chat_model_policy(context=f.context, plan=plan)
+    meter = ExecutionBudgetMeter(plan.budget)
+    f.context.bind_runtime_model_authority(plan, meter)
+    assert f.context.original_runtime_model_plan(meter) is plan
+    with pytest.raises(PermissionError):
+        await _admit_personal(f)
+    f.candidate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "no_consent", "disabled", "hidden", "external_disabled", "admin_only",
+    "wrong_actor", "tool", "attachment", "forbidden", "high_risk",
+    "forged_capability", "revoked_session",
+])
+async def test_personal_admission_rejects_unqualified_or_untrusted_requests(personal_admission, case):
+    f = personal_admission
+    if case == "no_consent":
+        f.candidate.return_value = None
+    elif case == "disabled":
+        f.config.chat_enabled = False
+    elif case == "hidden":
+        f.config.chat_model_visibility = {"selected": False}
+    elif case == "external_disabled":
+        f.policies.allow_external_engines = False
+    elif case == "admin_only":
+        f.policies.require_admin_for_external = True
+    elif case == "wrong_actor":
+        f.request.user_id = "another-user"
+    elif case == "tool":
+        f.request.execution_topology = {"tool_requirements": ["search"]}
+    elif case == "attachment":
+        f.request.attachment_references = [{"id": "private"}]
+    elif case == "forbidden":
+        f.request.forbidden_capabilities = ["network_access"]
+    elif case == "high_risk":
+        f.request.risk_signals = {"score": 0.9}
+    elif case == "forged_capability":
+        f.request.requested_capabilities.append("model.personal_key.execute")
+    elif case == "revoked_session":
+        f.session.side_effect = PermissionError("revoked")
+    with pytest.raises(PermissionError):
+        await _admit_personal(f)
+    assert "_runtime_policy_issuance" not in vars(f.context)
+    if case not in {"no_consent", "high_risk"}:
+        f.candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["key", "model", "provider", "fallback", "capability", "budget"])
+async def test_issuer_rejects_substituted_personal_plan_before_initial_binding(personal_admission, change):
+    from uuid import uuid4
+
+    f = personal_admission
+    decision = await _admit_personal(f)
+    plan = decision.to_authorized_plan()
+    if change == "key":
+        plan.provider_constraints["personal_model_credential"]["credential_id"] = str(uuid4())
+    elif change == "model":
+        plan.provider_constraints["model"] = "different"
+    elif change == "provider":
+        plan.provider_constraints["provider"] = "different"
+    elif change == "fallback":
+        plan.provider_constraints["eligible_providers"] = ["openai", "different"]
+    elif change == "capability":
+        plan.allowed_capabilities.remove("model.personal_key.execute")
+    elif change == "budget":
+        plan.budget.max_model_calls = 2
+    assert not f.issuer.verifies_chat_model_policy(context=f.context, plan=plan)
+    assert f.issuer.verifies_chat_model_policy(context=f.context, plan=decision.to_authorized_plan())
+
+
+@pytest.mark.asyncio
+async def test_generic_issuer_cannot_attach_personal_credential_claim(personal_admission):
+    f = personal_admission
+    decision = await f.issuer.evaluate(f.request)
+    f.issuer.bind_chat_model_policy(context=f.context, decision=decision)
+    plan = decision.to_authorized_plan()
+    plan.provider_constraints["personal_model_credential"] = {
+        "provider_id": "openai", "model_id": "selected", "credential_id": "forged",
+    }
+    assert not f.issuer.verifies_chat_model_policy(context=f.context, plan=plan)
+    f.candidate.assert_not_awaited()
