@@ -100,6 +100,8 @@ def _configured_provider():
 
     return SimpleNamespace(
         enabled=True,
+        chat_enabled=True,
+        chat_model_visibility={},
         provider_type=ProviderType.EXTERNAL,
         authentication=SimpleNamespace(
             type=AuthenticationType.API_KEY,
@@ -329,6 +331,9 @@ async def test_personal_grant_refuses_other_target_before_vault_and_network(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", [
     {"enabled": False},
+    {"chat_enabled": False},
+    {"chat_model_visibility": {"authorized-model": False}},
+    {"chat_model_visibility": None},
     {"endpoint": SimpleNamespace(base_url="https://attacker.invalid/v1")},
     {"authentication": SimpleNamespace(type="none", api_key_env_var="OPENAI_API_KEY")},
     {"authentication": SimpleNamespace(type="api_key", api_key_env_var="FOREIGN_KEY")},
