@@ -11,6 +11,8 @@ import logging
 import os
 import shutil
 import tempfile
+from contextlib import contextmanager
+from typing import Iterator
 from cryptography.fernet import Fernet
 from pathlib import Path
 from typing import Dict, Optional, Any
@@ -31,9 +33,10 @@ class SecretManager:
         self._ensure_directory_permissions(self.secrets_dir)
         self.key_file = self.secrets_dir / ".key"
         self.metadata_file = self.secrets_dir / "metadata.json"
-        self._migrate_legacy_secrets_if_needed()
-        self.cipher = self._get_or_create_cipher()
-        self.metadata = self._load_metadata()
+        with self._bootstrap_guard():
+            self._migrate_legacy_secrets_if_needed()
+            self.cipher = self._get_or_create_cipher()
+            self.metadata = self._load_metadata()
 
     def _resolve_secrets_dir(self, secrets_dir: Optional[Path]) -> Path:
         if secrets_dir is not None:
@@ -56,10 +59,10 @@ class SecretManager:
     def _is_directory_writable(self, path: Path) -> bool:
         try:
             path.mkdir(parents=True, exist_ok=True)
-            test_file = path / ".write_test"
-            with open(test_file, "w", encoding="utf-8") as handle:
-                handle.write("ok")
-            test_file.unlink(missing_ok=True)
+            # A fixed probe filename races concurrent initializers and can
+            # incorrectly send a worker to a different credential directory.
+            with tempfile.NamedTemporaryFile(dir=path, prefix=".write-test-") as handle:
+                handle.write(b"ok")
             return True
         except Exception:
             return False
@@ -71,6 +74,43 @@ class SecretManager:
             logger.debug(
                 "Unable to apply secure permissions to %s", path, exc_info=True
             )
+
+    @contextmanager
+    def _bootstrap_guard(self) -> Iterator[None]:
+        """Serialize cooperating initializers on the existing durable directory.
+
+        Never unlink the lock inode; unsupported host locking fails closed,
+        matching the provider configuration persistence contract.
+        """
+        try:
+            import fcntl
+        except ImportError:
+            raise RuntimeError("Secret bootstrap locking unavailable") from None
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+        descriptor = os.open(self.secrets_dir / ".bootstrap.lock", flags, 0o600)
+        with os.fdopen(descriptor, "rb+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def _publish_initial_key(self, key: bytes) -> None:
+        """Publish a complete key, never an in-place partial key file."""
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=self.secrets_dir, prefix=".key-bootstrap-", delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(key)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # Under the stable bootstrap lock; never replace an existing key.
+            os.link(temporary, self.key_file)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _has_unkeyed_artifacts(self) -> bool:
         return self.metadata_file.exists() or any(self.secrets_dir.glob("*.enc"))
@@ -101,7 +141,8 @@ class SecretManager:
         # Validate the encryption key before importing. Publish it last so
         # an interrupted copy cannot be mistaken for successful bootstrap.
         try:
-            Fernet(legacy_key.read_bytes())
+            key = legacy_key.read_bytes()
+            Fernet(key)
             for source in artifacts:
                 target = self.secrets_dir / source.name
                 if target.exists():
@@ -110,8 +151,7 @@ class SecretManager:
                 os.chmod(target, 0o600)
             if self.key_file.exists():
                 raise RuntimeError("Secret bootstrap target changed")
-            shutil.copy2(legacy_key, self.key_file)
-            os.chmod(self.key_file, 0o600)
+            self._publish_initial_key(key)
         except Exception:
             logger.error("Legacy secret bootstrap failed; explicit recovery required")
             raise RuntimeError("Legacy secret bootstrap failed") from None
@@ -126,9 +166,7 @@ class SecretManager:
                 # imported encrypted store.
                 raise RuntimeError("Secret store encryption key missing; explicit recovery required")
             key = Fernet.generate_key()
-            with open(self.key_file, "wb") as f:
-                f.write(key)
-            os.chmod(self.key_file, 0o600)
+            self._publish_initial_key(key)
 
         return Fernet(key)
 

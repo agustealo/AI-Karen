@@ -1,4 +1,4 @@
-"""Serial restart and partial-bootstrap regressions for the existing encrypted store."""
+"""Restart, partial-bootstrap and concurrent initialization regressions."""
 
 from pathlib import Path
 
@@ -89,3 +89,97 @@ def test_failed_legacy_copy_cannot_be_reported_as_initialized_store(tmp_path, mo
     assert (target / "metadata.json").exists()
     with pytest.raises(RuntimeError, match="explicit recovery"):
         secret_module.SecretManager(target)
+
+
+def test_concurrent_fresh_initializers_share_one_key(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, BrokenBarrierError, Lock
+
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "secure"
+    start = Barrier(2)
+    competing_generation = Barrier(2, timeout=1)
+    count_lock = Lock()
+    generated = []
+    generate_key = Fernet.generate_key
+
+    def generate():
+        key = generate_key()
+        with count_lock:
+            generated.append(key)
+        # The previous implementation reaches this barrier from both workers,
+        # generating different keys before either can publish. With the guard,
+        # only one worker can generate; it times out here and then publishes.
+        try:
+            competing_generation.wait()
+        except BrokenBarrierError:
+            pass
+        return key
+
+    monkeypatch.setattr(Fernet, "generate_key", staticmethod(generate))
+
+    def initialize():
+        start.wait(timeout=5)
+        return secret_module.SecretManager(target)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_future = pool.submit(initialize)
+        second_future = pool.submit(initialize)
+        first = first_future.result(timeout=10)
+        second = second_future.result(timeout=10)
+
+    assert len(generated) == 1
+    assert (target / ".key").read_bytes() == generated[0]
+    assert first.set_secret("FIXTURE_API_KEY", "fixture-shared")
+    assert second.get_secret("FIXTURE_API_KEY") == "fixture-shared"
+    assert not list(target.glob(".key-bootstrap-*"))
+
+
+def test_failed_key_publication_leaves_no_partial_key(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "secure"
+
+    def refuse(*args, **kwargs):
+        raise OSError("synthetic key publish failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(secret_module.os, "link", refuse)
+        with pytest.raises(OSError, match="synthetic key publish failure"):
+            secret_module.SecretManager(target)
+    assert not (target / ".key").exists()
+    assert not list(target.glob(".key-bootstrap-*"))
+    restarted = secret_module.SecretManager(target)
+    assert restarted.set_secret("FIXTURE_API_KEY", "fixture-recovered")
+
+
+def test_concurrent_legacy_initializers_share_one_import(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+
+    _legacy_fixture(tmp_path, monkeypatch)
+    target = tmp_path / "secure"
+    start = Barrier(2)
+    copied = []
+    count_lock = Lock()
+    copy = secret_module.shutil.copy2
+
+    def observe(source, destination, *args, **kwargs):
+        with count_lock:
+            copied.append(Path(source).name)
+        return copy(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(secret_module.shutil, "copy2", observe)
+
+    def initialize():
+        start.wait(timeout=5)
+        return secret_module.SecretManager(target)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(initialize) for _ in range(2)]
+        owners = [future.result(timeout=10) for future in futures]
+
+    assert sorted(copied) == ["FIXTURE_API_KEY.enc", "metadata.json"]
+    assert all(owner.get_secret("FIXTURE_API_KEY") == "fixture-old" for owner in owners)
+    assert owners[0].delete_secret("FIXTURE_API_KEY")
+    assert owners[1].get_secret("FIXTURE_API_KEY") is None
+    assert secret_module.SecretManager(target).get_secret("FIXTURE_API_KEY") is None
