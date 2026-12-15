@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope } from "@/lib/api";
+import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
 import { useAuth } from "@/lib/useAuth";
 import { parsePersonalConnectionPage, type PersonalConnectionPage } from "@/lib/chat-model-connection";
 import { isRuntimeProviderOperational } from "@/lib/model-runtime-inventory";
@@ -69,17 +69,28 @@ export function KarenComposerRuntimeCatalog({
   const { user, isAuthenticated } = useAuth();
   const tenantId = isAuthenticated ? user?.tenant_id : undefined;
   const userId = isAuthenticated ? user?.user_id : undefined;
-  const [personalCursor, setPersonalCursor] = useState<string | null>(null);
+  // A cursor and its page belong to the exact authentication revision that
+  // obtained them, not merely to the displayed account or model.
+  const principalRevision = tenantId && userId
+    ? captureApiPrincipalScope(tenantId, userId)?.revision : undefined;
+  const personalScope = principalRevision === undefined ? null
+    : JSON.stringify([tenantId, userId, principalRevision]);
+  const [personalPageRequest, setPersonalPageRequest] = useState<{ scope: string; cursor: string } | null>(null);
+  const personalCursor = personalPageRequest && personalPageRequest.scope === personalScope
+    ? personalPageRequest.cursor : null;
   const [personalGeneration, setPersonalGeneration] = useState(0);
   const [personalState, setPersonalState] = useState<{
-    tenantId: string; userId: string; page: PersonalConnectionPage | null; error: boolean;
+    scope: string; principal: ApiPrincipalScope; cursor: string | null; generation: number;
+    page: PersonalConnectionPage | null; error: boolean;
   } | null>(null);
-  const visiblePersonalState = personalState?.tenantId === tenantId && personalState?.userId === userId
-    ? personalState : null;
+  const visiblePersonalState = personalState && personalState.scope === personalScope &&
+    personalState.cursor === personalCursor && personalState.generation === personalGeneration &&
+    isCurrentApiPrincipalScope(personalState.principal) ? personalState : null;
   useEffect(() => {
-    if (!open || !tenantId || !userId) return;
+    if (!open || !tenantId || !userId || !personalScope) return;
     const principal = captureApiPrincipalScope(tenantId, userId);
-    if (!principal) return;
+    if (!principal || principal.revision !== principalRevision) return;
+    const evidence = { scope: personalScope, principal, cursor: personalCursor, generation: personalGeneration };
     let cancelled = false;
     setPersonalState(null);
     const endpoint = "/api/settings/model/credentials/chat-connections?limit=50" +
@@ -88,13 +99,13 @@ export function KarenComposerRuntimeCatalog({
       if (cancelled || !isCurrentApiPrincipalScope(principal)) return;
       const page = parsePersonalConnectionPage(data, personalCursor);
       if (!page) throw new Error("Invalid personal connection catalog");
-      setPersonalState({ tenantId, userId, page, error: false });
+      setPersonalState({ ...evidence, page, error: false });
     }).catch(() => {
       if (!cancelled && isCurrentApiPrincipalScope(principal))
-        setPersonalState({ tenantId, userId, page: null, error: true });
+        setPersonalState({ ...evidence, page: null, error: true });
     });
     return () => { cancelled = true; };
-  }, [open, tenantId, userId, personalCursor, personalGeneration]);
+  }, [open, tenantId, userId, personalScope, principalRevision, personalCursor, personalGeneration]);
 
   useEffect(() => {
     let cancelled = false;
@@ -150,7 +161,7 @@ export function KarenComposerRuntimeCatalog({
   const label = selection ? (selection.credentialId ? selection.model + " · Personal" : selectedModel?.label || selection.model) : "Automatic";
   const refresh = () => {
     if (disabled || isLoading) return;
-    setPersonalCursor(null);
+    setPersonalPageRequest(null);
     setPersonalGeneration(generation => generation + 1);
     setIsLoading(true);
     setRefreshGeneration((generation) => generation + 1);
@@ -161,7 +172,7 @@ export function KarenComposerRuntimeCatalog({
       setOpen(next);
       if (next) {
         setQuery("");
-        setPersonalCursor(null);
+        setPersonalPageRequest(null);
         setPersonalState(null);
       }
     }}>
@@ -246,7 +257,8 @@ export function KarenComposerRuntimeCatalog({
       )}
       <section aria-label="Personal connections" className="space-y-2 border-t border-border/60 pt-2">
         <h3 className="text-xs font-medium">Personal connections</h3>
-        {!visiblePersonalState ? <p role="status" className="text-xs text-muted-foreground">Checking personal connections…</p>
+        {!personalScope ? <p role="status" className="text-xs text-muted-foreground">Sign in to verify personal connections.</p>
+          : !visiblePersonalState ? <p role="status" className="text-xs text-muted-foreground">Checking personal connections…</p>
           : visiblePersonalState.error ? <p role="status" className="text-xs text-muted-foreground">Personal connection catalog unavailable. Your selection was not changed.</p>
           : !visiblePersonalState.page?.policy_enabled ? <p className="text-xs text-muted-foreground">Personal execution is not enabled.</p>
           : <>
@@ -258,7 +270,7 @@ export function KarenComposerRuntimeCatalog({
               return <button key={row.credential_id} type="button" disabled={disabled}
                 aria-pressed={selected}
                 onClick={() => {
-                  if (disabled || !tenantId || !userId || !captureApiPrincipalScope(tenantId, userId)) return;
+                  if (disabled || !isCurrentApiPrincipalScope(visiblePersonalState.principal)) return;
                   onSelectionChange({ provider: row.provider, model: row.model, credentialId: row.credential_id });
                   setOpen(false);
                 }}
@@ -269,9 +281,13 @@ export function KarenComposerRuntimeCatalog({
             })}
             {!visiblePersonalState.page.connections.length && <p className="text-xs text-muted-foreground">No eligible connections on this page.</p>}
             {visiblePersonalState.page.next_cursor && <button type="button" disabled={disabled}
-              onClick={() => setPersonalCursor(visiblePersonalState.page!.next_cursor)}
+              onClick={() => {
+                const cursor = visiblePersonalState.page?.next_cursor;
+                if (!disabled && personalScope && cursor && isCurrentApiPrincipalScope(visiblePersonalState.principal))
+                  setPersonalPageRequest({ scope: personalScope, cursor });
+              }}
               className="min-h-9 rounded-lg px-3 text-xs hover:bg-muted">Next connections</button>}
-            {personalCursor && <button type="button" disabled={disabled} onClick={() => setPersonalCursor(null)}
+            {personalCursor && <button type="button" disabled={disabled} onClick={() => setPersonalPageRequest(null)}
               className="min-h-9 rounded-lg px-3 text-xs hover:bg-muted">First connections</button>}
           </>}
       </section>

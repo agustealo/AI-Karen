@@ -260,9 +260,11 @@ export function KarenCopilotConsumerChat({
     error: sessionError,
   } = useSession();
   const { user, isAuthenticated } = useAuth();
-  const modelScope = JSON.stringify([isAuthenticated ? user?.tenant_id : null, isAuthenticated ? user?.user_id : null, currentSession?.id]);
+  const modelPrincipal = isAuthenticated && user?.tenant_id && user?.user_id
+    ? captureApiPrincipalScope(user.tenant_id, user.user_id) : null;
+  const modelScope = JSON.stringify([modelPrincipal?.tenant_id, modelPrincipal?.user_id, modelPrincipal?.revision, currentSession?.id]);
   const [scopedModelRequest, setScopedModelRequest] = useState<{ scope: string; request: ComposerModelRequest } | null>(null);
-  const modelRequest = scopedModelRequest?.scope === modelScope ? scopedModelRequest.request : null;
+  const modelRequest = modelPrincipal && scopedModelRequest?.scope === modelScope ? scopedModelRequest.request : null;
   const [runBusy, setRunBusy] = useState(false);
   const busyRef = useRef(false);
   const handleBusyChange = useCallback((busy: boolean) => {
@@ -270,8 +272,9 @@ export function KarenCopilotConsumerChat({
     setRunBusy(busy);
   }, []);
   const handleModelRequest = useCallback((request: ComposerModelRequest) => {
-    if (!busyRef.current) setScopedModelRequest({ scope: modelScope, request });
-  }, [modelScope]);
+    if (!busyRef.current && modelPrincipal && isCurrentApiPrincipalScope(modelPrincipal))
+      setScopedModelRequest({ scope: modelScope, request });
+  }, [modelScope, modelPrincipal]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [navigationError, setNavigationError] = useState<string | null>(null);
   const [navigationBusy, setNavigationBusy] = useState(false);
