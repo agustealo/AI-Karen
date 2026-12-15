@@ -259,3 +259,146 @@ async def test_generic_issuer_cannot_attach_personal_credential_claim(personal_a
     }
     assert not f.issuer.verifies_chat_model_policy(context=f.context, plan=plan)
     f.candidate.assert_not_awaited()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_canonical_gateway_dispatches_only_issued_personal_transport(personal_admission, monkeypatch, stream):
+    from unittest.mock import AsyncMock, MagicMock
+    from ai_karen_engine.core.expression.contracts import ExpressionTask
+    from ai_karen_engine.core.expression.gateway import ExpressionGateway
+    from ai_karen_engine.core.expression.settings import ExpressionSettings
+    from ai_karen_engine.core.expression.engines import openai_compatible_engine as engine_module
+    from ai_karen_engine.core.model_runtime import provider_registry_service
+    from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
+    from ai_karen_engine.core.model_runtime.provider_execution import ProviderExecutionResult
+    from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint, ProviderEndpointType
+    from ai_karen_engine.core.model_runtime.runtime_engine import EndpointKind, EndpointProtocol, RuntimeEngine, Locality
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+    f = personal_admission
+    decision = await _admit_personal(f)
+    plan = decision.to_authorized_plan()
+    meter = ExecutionBudgetMeter(plan.budget)
+    f.context.bind_runtime_model_authority(plan, meter)
+    admission = GovernedToolModelAdmission(
+        plan=plan, meter=meter, user_id=f.context.user_id, tenant_id=f.context.tenant_id,
+        session_id=f.context.session_id, policy_decision_id=plan.policy_decision_id,
+        request_id=f.context.request_id, correlation_id=f.context.correlation_id,
+        authenticated_context=f.context,
+    )
+    endpoint = ProviderEndpoint(
+        provider_id="openai", display_name="OpenAI",
+        endpoint_type=ProviderEndpointType.OPENAI_COMPATIBLE,
+        base_url="https://api.openai.com/v1", api_key_env="OPENAI_API_KEY",
+        kind=EndpointKind.CLOUD_PROVIDER, protocol=EndpointProtocol.OPENAI_COMPATIBLE,
+        runtime_engine=RuntimeEngine.REMOTE_API, locality=Locality.CLOUD,
+        fallback_eligible=False, tenant_scoped=True, supports_streaming=True,
+        capabilities=("chat_completion", "text_generation", "streaming"),
+        metadata={"configuration_owner": "llm_provider_config"},
+    )
+    shared = MagicMock(side_effect=AssertionError("personal plan must not select a shared endpoint"))
+    personal = MagicMock(return_value=endpoint)
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service",
+                        lambda: SimpleNamespace(get_provider_endpoint=shared,
+                            get_personal_model_provider_endpoint=personal))
+    async def external_permission():
+        return f.issuer.authorize_external_provider_execution(
+            context=f.context, plan=plan, expression_policies=f.policies,
+        )
+    sink = AsyncMock() if stream else None
+    task = ExpressionTask(
+        task_id="personal-chat", kind="chat", messages=[{"role": "user", "content": "Hello"}],
+        response_mode="text", required_capabilities=list(plan.allowed_capabilities),
+        forbidden_capabilities=[], preferred_provider="openai", preferred_model="selected",
+        max_tokens=32, temperature=0.1, timeout_ms=1000,
+        request_id=f.context.request_id, correlation_id=f.context.correlation_id,
+        execution_admission=admission, remaining_execution_ms=meter.remaining_duration_ms,
+        authorize_external_engine_attempt=external_permission, token_sink=sink,
+    )
+    # Direct shared admission cannot spend this plan, even for the same target.
+    with pytest.raises(PermissionError, match="personal_model_shared_transport_denied"):
+        await admission.reserve_transport(endpoint, model="selected", max_tokens=32)
+    assert meter.model_calls == 0
+    with pytest.raises(PermissionError, match="personal_model_shared_transport_denied"):
+        await admission.reserve_local_embedding(model="selected")
+    assert meter.model_calls == 0
+
+    receipt = ProviderExecutionResult(
+        text="Verified personal reply.", model="selected", provider_id="openai",
+        runtime_engine=RuntimeEngine.REMOTE_API.value, finish_reason="stop",
+    )
+    calls = []
+    async def transport_once(target, **kwargs):
+        grant = kwargs["personal_model_grant"]
+        assert target is endpoint and grant.context is f.context
+        assert grant.plan is plan and grant.meter is meter
+        assert grant.credential_id == f.candidate.return_value
+        assert grant.model_id == kwargs["model"] == "selected"
+        calls.append(grant)
+        # Controlled transport double represents the Vault's one reservation.
+        assert await meter.reserve_model_execution(external=True, output_token_limit=kwargs["max_tokens"])
+        return receipt
+
+    async def stream_once(target, **kwargs):
+        result = await transport_once(target, **kwargs)
+        yield SimpleNamespace(kind="delta", delta=result.text)
+        yield SimpleNamespace(kind="complete", result=result)
+
+    monkeypatch.setattr(engine_module, "execute_provider_endpoint", transport_once)
+    monkeypatch.setattr(engine_module, "stream_provider_endpoint", stream_once)
+    settings = ExpressionSettings()
+    settings.policies.allow_external_engines = True
+    settings.policies.require_admin_for_external = False
+    settings.engines["cloud"].enabled = True
+    gateway = ExpressionGateway(settings)
+    result = await gateway.generate(task)
+    assert result.text == receipt.text and result.provider == "openai"
+    assert result.model == "selected" and result.metadata["fallback_level"] == 0
+    assert meter.model_calls == 1 and len(calls) == 1
+    personal.assert_called_once_with("openai")
+    shared.assert_not_called()
+    if sink is not None:
+        sink.assert_awaited_once_with(receipt.text)
+    # A changed target is not a preference override and cannot reach transport.
+    task.preferred_model = "different"
+    with pytest.raises(PermissionError):
+        await gateway.generate(task)
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_personal_gateway_does_not_fallback_when_cloud_engine_disabled(personal_admission, monkeypatch):
+    from unittest.mock import MagicMock
+    from ai_karen_engine.core.expression import gateway as gateway_module
+    from ai_karen_engine.core.expression.contracts import ExpressionTask
+    from ai_karen_engine.core.expression.errors import EngineUnavailableError
+    from ai_karen_engine.core.expression.settings import ExpressionSettings
+    from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+    f = personal_admission
+    decision = await _admit_personal(f)
+    plan = decision.to_authorized_plan()
+    meter = ExecutionBudgetMeter(plan.budget)
+    f.context.bind_runtime_model_authority(plan, meter)
+    admission = GovernedToolModelAdmission(
+        plan=plan, meter=meter, user_id=f.context.user_id, tenant_id=f.context.tenant_id,
+        session_id=f.context.session_id, policy_decision_id=plan.policy_decision_id,
+        request_id=f.context.request_id, correlation_id=f.context.correlation_id,
+        authenticated_context=f.context,
+    )
+    task = ExpressionTask(
+        task_id="personal-chat", kind="chat", messages=[], response_mode="text",
+        required_capabilities=list(plan.allowed_capabilities), forbidden_capabilities=[],
+        preferred_provider="openai", preferred_model="selected", max_tokens=32, temperature=0.1,
+        timeout_ms=1000, request_id=f.context.request_id, correlation_id=f.context.correlation_id,
+        execution_admission=admission, remaining_execution_ms=meter.remaining_duration_ms,
+    )
+    forbidden_engine = MagicMock(side_effect=AssertionError("no alternate engine"))
+    monkeypatch.setattr(gateway_module, "get_engine", forbidden_engine)
+    settings = ExpressionSettings()
+    settings.engines["cloud"].enabled = False
+    with pytest.raises(EngineUnavailableError):
+        await gateway_module.ExpressionGateway(settings).generate(task)
+    forbidden_engine.assert_not_called()
+    assert meter.model_calls == 0

@@ -1066,6 +1066,7 @@ class RuntimePolicyEnforcer:
         decision.allowed_capabilities.append("model.personal_key.execute")
         decision.runtime_constraints["max_tool_calls"] = 0
         decision.runtime_constraints["max_reasoning_steps"] = 0
+        decision.runtime_constraints["degraded_allowed"] = False
         decision.runtime_constraints["personal_model_credential"] = {
             "credential_id": str(credential_id), "provider_id": provider_id, "model_id": model_id,
         }
@@ -1311,6 +1312,7 @@ class RuntimePolicyEnforcer:
                 or not isinstance(plan.allowed_capabilities, (list, tuple, set))
                 or set(plan.allowed_capabilities) != set(decision.allowed_capabilities)
                 or plan.topology is not ExecutionTopology.DIRECT
+                or plan.degraded_allowed is not False
                 or plan.resource_scope or plan.approval_requirements
                 or plan.allowed_tools or plan.allowed_plugins or plan.allowed_agents
                 or plan.reasoning_modes or plan.workflow_id

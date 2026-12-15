@@ -15,6 +15,7 @@ from ..errors import (
 from ...model_runtime.provider_execution import (
     execute_provider_endpoint,
     stream_provider_endpoint,
+    PersonalModelTransportGrant,
     ProviderExecutionError,
     ProviderExecutionResult,
     provider_endpoint_requires_external_permission,
@@ -55,7 +56,13 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                 task, started, "structured_response_streaming_unsupported",
                 requested_provider=requested_provider,
             )
-        provider_id = self._resolve_provider(task, is_cloud, registry)
+        personal = (
+            task.execution_admission.personal_transport_grant(task)
+            if isinstance(task.execution_admission, GovernedToolModelAdmission) else None
+        )
+        if personal is not None and not is_cloud:
+            raise PermissionError("personal_model_transport_denied")
+        provider_id = personal.provider_id if personal is not None else self._resolve_provider(task, is_cloud, registry)
         if not provider_id:
             return self._failure_result(
                 task,
@@ -64,7 +71,10 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                 requested_provider=requested_provider,
             )
 
-        endpoint = registry.get_provider_endpoint(provider_id)
+        endpoint = (
+            registry.get_personal_model_provider_endpoint(provider_id)
+            if personal is not None else registry.get_provider_endpoint(provider_id)
+        )
         if endpoint is None:
             return self._failure_result(
                 task,
@@ -139,7 +149,23 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                 if effective_model == "auto":
                     effective_model = None
                 await task.require_remaining_execution_ms()
-                if task.response_schema is not None:
+                if personal is not None:
+                    # Vault charges the single original meter immediately before
+                    # decryption. Do not reserve the shared transport as well.
+                    transport_entered = True
+                    if task.token_sink is not None and endpoint.supports_streaming:
+                        execution, provider_first_delta_ms = await self._stream_text_transport(
+                            task, endpoint, effective_model, attempt_started,
+                            admission=admission, personal=personal,
+                        )
+                    else:
+                        execution = await execute_provider_endpoint(
+                            endpoint, messages=task.messages, model=effective_model,
+                            max_tokens=task.max_tokens, temperature=task.temperature,
+                            timeout_ms=task.timeout_ms, personal_model_grant=personal,
+                        )
+                    await task.require_remaining_execution_ms()
+                elif task.response_schema is not None:
                     # Reservation and issuance are owned by the structured
                     # transport; do not reserve a second time here.
                     transport_entered = True
@@ -343,6 +369,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
         task: ExpressionTask, endpoint: Any, model: str | None,
         attempt_started: float, *,
         admission: GovernedToolModelAdmission | None = None,
+        personal: PersonalModelTransportGrant | None = None,
     ) -> tuple[ProviderExecutionResult, float | None]:
         """Consume one admitted SSE attempt using the canonical transport.
 
@@ -355,6 +382,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
             endpoint, messages=task.messages, model=model,
             max_tokens=task.max_tokens, temperature=task.temperature,
             timeout_ms=task.timeout_ms,
+            **({"personal_model_grant": personal} if personal is not None else {}),
             **({"local_only": True} if task.local_only else {}),
         )) as provider_events:
             async for part in provider_events:

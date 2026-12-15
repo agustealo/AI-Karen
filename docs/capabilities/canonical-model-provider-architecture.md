@@ -586,3 +586,22 @@ this direct slice. No caller is activated. Tests use real issuer/meter
 with controlled session/candidate IO; transport tests mock Vault/HTTP.
 Reconcile #1589 publication changes before merge. Exact-head CI/review
 and real concurrency/session proof required. Production HOLD.
+
+### KPROV-02C.3 — Canonical expression dispatch for a preauthorized personal plan
+
+The existing governed admission projects the exact root personal claim into
+the existing transport descriptor, with no second grant or reservation.
+Generic shared/native/embedding reservations reject personal claims. The
+existing ExpressionGateway selects only the configured cloud engine for this
+claim, and its canonical OpenAI-compatible adapter selects the personal
+registry projection rather than shared credentials or discovery. Vault owns
+the attempt charge for both text and SSE; ordinary shared behavior is unchanged.
+The issuer fixes degraded_allowed=false, and the gateway verifies the exact
+provider/model receipt, without writing personal failures into shared engine
+circuit state. The disabled cloud engine cannot produce a local fallback.
+Controlled gateway/engine tests exercise the real issuer/meter and a mock
+transport; they are not live vendor or signed-in acceptance. ChatRuntime
+still deliberately strips untrusted personal capability requests, and no
+consumer call site selects this issuer yet. Explicit personal connection
+selection, scoped discovery/consent, operator policy separation and actual
+signed-in activation/proof remain required. Production HOLD.
