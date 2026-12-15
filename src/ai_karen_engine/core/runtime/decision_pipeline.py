@@ -509,6 +509,7 @@ class RuntimeDecisionPipeline:
 
     @staticmethod
     def _validate_connection_selection(request: ChatExecutionRequest) -> None:
+        request.admitted_model_selection()
         scope = request.model_connection_scope
         if scope == "shared":
             return
@@ -548,9 +549,12 @@ class RuntimeDecisionPipeline:
             ):
                 raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied")
             try:
+                selection = request.admitted_model_selection()
                 return await self._policy.evaluate_personal_model_chat(
                     context=request.context, request=policy_request,
                     provider_id=request.preferred_provider, model_id=request.preferred_model,
+                    **({"expected_credential_id": selection.credential_id}
+                       if selection is not None else {}),
                 )
             except Exception:
                 # No generic evaluator, approval or shared credential fallback

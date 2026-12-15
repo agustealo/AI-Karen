@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from ai_karen_engine.auth.models import UserData
     from ai_karen_engine.core.runtime.automation_receipt_contract import StandaloneTaskProposalBinding
-    from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunLease
+    from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunLease, ChatRunModelSelection
     from ai_karen_engine.services.database.repositories.artifact_store import VerifiedArtifactText
 
 from ai_karen_engine.utils.chat_helpers import normalize_session_id
@@ -685,6 +685,44 @@ class ChatExecutionRequest:
     # Untrusted explicit connection preference, not a credential locator or
     # execution grant. Never inferred from provider names or generic metadata.
     model_connection_scope: Literal["shared", "personal"] = field(default="shared", kw_only=True)
+
+    def admitted_model_selection(self) -> Optional["ChatRunModelSelection"]:
+        """Read the host-owned lease binding, not a client or cognitive grant."""
+        lease = self.runtime_run_lease
+        if lease is None:
+            # Existing explicitly selected direct HTTP/SSE qualification has
+            # no durable run. AG-UI personal admission always supplies a lease.
+            return None
+        selection = getattr(lease, "model_selection", None)
+        if selection is None and self.model_connection_scope == "shared":
+            return None
+        from ai_karen_engine.persistence.repositories.chat_run_repository import (
+            ChatRunLease, ChatRunModelSelection, draft_revision_from_submission_id,
+            draft_attachment_digest_from_submission_id,
+        )
+
+        ctx = self.context
+        denial = "personal_model_chat_admission_denied"
+        try:
+            if (
+                type(lease) is not ChatRunLease
+                or type(selection) is not ChatRunModelSelection
+                or (lease.tenant_id, lease.user_id, lease.conversation_id,
+                    lease.request_id, lease.correlation_id)
+                != (ctx.tenant_id, ctx.user_id, ctx.conversation_id,
+                    ctx.request_id, ctx.correlation_id)
+                or (selection.scope, selection.provider, selection.model)
+                != (self.model_connection_scope, self.preferred_provider, self.preferred_model)
+                or draft_revision_from_submission_id(lease.submission_id) is None
+                or (selection.scope == "personal" and (
+                    draft_attachment_digest_from_submission_id(lease.submission_id) is not None
+                    or self.attachment_references
+                ))
+            ):
+                raise PersonalModelAdmissionDenied(denial)
+        except (TypeError, ValueError, AttributeError):
+            raise PersonalModelAdmissionDenied(denial) from None
+        return selection
 
 
 @dataclass

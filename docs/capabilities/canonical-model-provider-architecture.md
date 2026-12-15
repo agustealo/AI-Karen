@@ -671,3 +671,25 @@ as prerequisite in communications; cleanup removes the added trigger function.
 No production DDL or assertion change. Fresh exact-head proof pending.
 
 Acceptance follow-up: communications job 152483827564 at 965229c3d5590d281caaeb5dbc78262b87fe8d9b failed applying 79 because migration 44 was also missing. The disposable fixture now applies 44 before 45 and rolls back an aborted explicit migration transaction before cleanup. No production change. Fresh proof required.
+
+### KPROV-02D.3B.2 — Durable AG-UI issuer binding (combined source candidate)
+
+Reconcile pinned #1591 7d2dbfb and #1593 bff6a05 without copying runtimes;
+retain both canonical ledger append histories. AG-UI accepts a bounded explicit
+connection scope and, for personal selection, canonical UUID locator only on
+owned text-only durable draft admissions. Existing local qualification policy
+is required; workspace, attachment, opaque or non-durable personal requests
+are denied. The coordinator verifies session/current owned model consent via
+existing Vault metadata query before durable admission, never reads secrets.
+The lease selection is checked against exact request/owner scope before CORTEX
+and again before policy and plan construction. The original issuer receives
+its exact locator, independently rechecks current consent, and transport
+retains its existing secret-release/one-call meter checks. The run ledger
+rejects omitted/changed bindings on prepared retries. Explicit shared scope
+can persist requested provider/model without claiming exact shared execution
+or disabling ordinary shared fallback. Existing unscoped shared and direct
+qualification callers retain their current paths. No production setting,
+frontend proxy/composer activation, provider secret or deployment change.
+Controlled lifecycle/ingress/issuer regressions authored; combined CI,
+independent review, live multi-user/provider and signed-in browser proof
+required. Production HOLD.

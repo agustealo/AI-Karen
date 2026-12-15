@@ -938,9 +938,14 @@ async def test_retry_coordinator_reauthorizes_before_repository(monkeypatch, mut
     ownership.assert_awaited_once_with(ctx)
 
 @pytest.mark.asyncio
-async def test_coordinator_passes_exact_model_connection_locator_after_ownership():
+@pytest.mark.parametrize("case", ["valid", "replacement", "revoked", "disabled", "session_revoked"])
+async def test_coordinator_passes_exact_model_connection_locator_after_ownership(monkeypatch, case):
     from unittest.mock import AsyncMock
     from uuid import uuid4
+    from types import SimpleNamespace
+    from ai_karen_engine.core.expression import settings
+    from ai_karen_engine.core.runtime.chat_runtime_contract import PersonalModelAdmissionDenied
+    from ai_karen_engine.services.identity_vault import credential_vault_service
     from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunModelSelection
 
     selection = ChatRunModelSelection("personal", "openai", "m1", uuid4())
@@ -953,10 +958,40 @@ async def test_coordinator_passes_exact_model_connection_locator_after_ownership
     )
     repo = AsyncMock()
     repo.admit.return_value = lease
-    assert await ChatRunCoordinator(repo).admit(
-        context(), "bound-run", submission_id="draft-v1-1",
-        submitted_text="Hello", model_selection=selection,
-    ) is lease
+    ctx = context()
+    candidate = AsyncMock(return_value=selection.credential_id)
+    session = AsyncMock()
+    if case == "replacement":
+        candidate.return_value = uuid4()
+    elif case == "revoked":
+        candidate.return_value = None
+    elif case == "session_revoked":
+        session.side_effect = PermissionError("revoked")
+    monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(policies=object()))
+    monkeypatch.setattr(settings, "personal_model_external_policy_allowed", lambda _: case != "disabled")
+    monkeypatch.setattr(credential_vault_service, "get_credential_vault_service",
+                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=candidate))
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_attachment_session", session)
+
+    async def invoke():
+        return await ChatRunCoordinator(repo).admit(
+            ctx, "bound-run", submission_id="draft-v1-1",
+            submitted_text="Hello", model_selection=selection,
+        )
+
+    if case != "valid":
+        with pytest.raises(PersonalModelAdmissionDenied):
+            await invoke()
+        repo.admit.assert_not_awaited()
+        if case in {"disabled", "session_revoked"}:
+            candidate.assert_not_awaited()
+        return
+    assert await invoke() is lease
+    candidate.assert_awaited_once_with(
+        context=ctx, provider_id="openai", consented_model_id="m1",
+        expected_credential_id=selection.credential_id,
+    )
+    session.assert_awaited_once()
     repo.admit.assert_awaited_once_with(
         tenant_id=TENANT_A, user_id=USER_A, conversation_id=THREAD,
         transport_run_id="bound-run", request_id="request-1",
