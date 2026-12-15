@@ -57,10 +57,10 @@ class ExpressionPolicyConfig:
     allow_third_party_engines: bool = True
     allow_external_engines: bool = False
     require_admin_for_external: bool = True
-    # Independent owner-execution opt-in; never an infrastructure permission.
-    allow_personal_external_engines: bool = False
     default_timeout_ms: int = DEFAULT_EXECUTION_TIMEOUT_MS
     adaptive_timeout_enabled: bool = False
+    # Independent owner-execution opt-in; never an infrastructure permission.
+    allow_personal_external_engines: bool = False
 
 
 @dataclass(slots=True)
@@ -244,6 +244,7 @@ def personal_model_external_policy_allowed(policies: object) -> bool:
         and not local_only_mode_enabled()
         and not production_environment_declared()
         and get_runtime_settings().environment in {Environment.LOCAL, Environment.DEVELOPMENT}
+        and get_runtime_settings().deployment_mode in {"local", "development"}
     )
 
 

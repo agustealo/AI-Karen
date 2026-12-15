@@ -1703,11 +1703,24 @@ async def test_owned_model_credential_cannot_manage_plugin_secret():
     session.commit.assert_not_awaited()
 
 
+def _personal_model_owner_fixture(*, tenant=None, credential_id=None):
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+
+    tenant = tenant or uuid.uuid4()
+    credential_id = credential_id or uuid.uuid4()
+    principal = UserData(user_id="alice", tenant_id=str(tenant), roles=["user"])
+    context = ChatExecutionContext(
+        user_id="alice", tenant_id=str(tenant), session_id="session-1",
+        request_id="request-1", correlation_id="correlation-1", authenticated_user=principal,
+    )
+    return tenant, credential_id, context
+
+
 async def _personal_model_resolution_fixture(monkeypatch, *, tenant=None, credential_id=None):
     """Use the real issuer and meter; only session/candidate IO is mocked."""
     from types import SimpleNamespace
-    from ai_karen_engine.auth.models import UserData
-    from ai_karen_engine.config import runtime, llm_provider_config
+     from ai_karen_engine.config import runtime, llm_provider_config
     from ai_karen_engine.core.expression import settings
     from ai_karen_engine.core.model_runtime import provider_registry_service
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
@@ -1717,12 +1730,8 @@ async def _personal_model_resolution_fixture(monkeypatch, *, tenant=None, creden
     )
     from ai_karen_engine.services.identity_vault import credential_vault_service
 
-    tenant = tenant or uuid.uuid4()
-    credential_id = credential_id or uuid.uuid4()
-    principal = UserData(user_id="alice", tenant_id=str(tenant), roles=["user"])
-    context = ChatExecutionContext(
-        user_id="alice", tenant_id=str(tenant), session_id="session-1",
-        request_id="request-1", correlation_id="correlation-1", authenticated_user=principal,
+    tenant, credential_id, context = _personal_model_owner_fixture(
+        tenant=tenant, credential_id=credential_id,
     )
     monkeypatch.setattr(runtime, "local_only_mode_enabled", lambda: False)
     monkeypatch.setattr(runtime, "production_environment_declared", lambda: False)
@@ -2195,7 +2204,7 @@ async def test_personal_model_credential_candidate_requires_unique_owned_active_
     """Only an unambiguous owner record is exposed; a key is never read."""
     from types import SimpleNamespace
 
-    tenant, credential_id, context, _plan = _personal_model_resolution_fixture()
+    tenant, credential_id, context = _personal_model_owner_fixture()
     service = CredentialVaultService()
     session = AsyncMock()
     service.set_db_session(session)
@@ -2240,7 +2249,7 @@ async def test_personal_model_credential_candidate_sql_is_tenant_owner_provider_
     """The query itself proves scope and limits matches to two, not a first key."""
     from sqlalchemy.dialects import postgresql
 
-    _tenant, _credential_id, context, _plan = _personal_model_resolution_fixture()
+    _tenant, _credential_id, context = _personal_model_owner_fixture()
     session = AsyncMock()
     result = MagicMock()
     result.scalars.return_value.all.return_value = []
@@ -2283,7 +2292,7 @@ async def test_personal_model_credential_candidate_sql_is_tenant_owner_provider_
 async def test_personal_model_credential_candidate_denies_unverified_or_forged_subject():
     from ai_karen_engine.auth.models import UserData
 
-    tenant, _credential_id, context, _plan = _personal_model_resolution_fixture()
+    tenant, _credential_id, context = _personal_model_owner_fixture()
     session = AsyncMock()
     service = CredentialVaultService()
     service.set_db_session(session)
@@ -2313,7 +2322,7 @@ async def test_personal_model_credential_candidate_rechecks_returned_row_integri
     """Corrupt/invalid ORM rows must never become execution candidates."""
     from types import SimpleNamespace
 
-    tenant, credential_id, context, _plan = _personal_model_resolution_fixture()
+    tenant, credential_id, context = _personal_model_owner_fixture()
     record = SimpleNamespace(
         id=credential_id, tenant_id=tenant, created_by="alice",
         credential_type="model_api_key", status=CredentialStatus.ACTIVE.value,
@@ -2353,7 +2362,7 @@ async def test_owned_model_chat_consent_is_audited_and_never_releases_a_secret()
     """Only the owner can persist explicit use of one exact provider model."""
     from types import SimpleNamespace
 
-    tenant, credential_id, context, _plan = _personal_model_resolution_fixture()
+    tenant, credential_id, context = _personal_model_owner_fixture()
     provider_id = uuid.uuid4()
     record = SimpleNamespace(
         id=credential_id, tenant_id=tenant, created_by="alice",
@@ -2406,7 +2415,7 @@ async def test_owned_model_chat_consent_opt_out_succeeds_after_provider_disabled
     """An owner can opt out even after provisioning or health was disabled."""
     from types import SimpleNamespace
 
-    tenant, credential_id, _context, _plan = _personal_model_resolution_fixture()
+    tenant, credential_id, _context = _personal_model_owner_fixture()
     record = SimpleNamespace(
         id=credential_id, credential_type="model_api_key",
         provider_id=uuid.uuid4(),
@@ -2438,7 +2447,7 @@ async def test_owned_model_chat_consent_opt_out_succeeds_after_provider_disabled
 
 @pytest.mark.asyncio
 async def test_owned_model_chat_consent_denies_forged_owner_and_invalid_selection():
-    tenant, credential_id, _context, _plan = _personal_model_resolution_fixture()
+    tenant, credential_id, _context = _personal_model_owner_fixture()
     service = CredentialVaultService()
     session = AsyncMock()
     service.set_db_session(session)
@@ -2472,7 +2481,7 @@ async def test_owned_model_chat_consent_denies_inactive_or_wrong_purpose(
     from datetime import timezone
     from types import SimpleNamespace
 
-    tenant, credential_id, _context, _plan = _personal_model_resolution_fixture()
+    tenant, credential_id, _context = _personal_model_owner_fixture()
     provider_id = uuid.uuid4()
     record = SimpleNamespace(
         id=credential_id, credential_type="model_api_key",
@@ -2514,7 +2523,7 @@ async def test_owned_model_chat_consent_denies_inactive_or_wrong_purpose(
 async def test_owned_model_chat_consent_audit_failure_does_not_claim_success():
     from types import SimpleNamespace
 
-    tenant, credential_id, _context, _plan = _personal_model_resolution_fixture()
+    tenant, credential_id, _context = _personal_model_owner_fixture()
     record = SimpleNamespace(
         id=credential_id, credential_type="model_api_key",
         credential_metadata={}, status="active", expires_at=None,
@@ -2548,7 +2557,7 @@ async def test_owned_model_chat_consent_audit_failure_does_not_claim_success():
 async def test_owned_model_candidate_checks_persisted_exact_model_consent():
     from types import SimpleNamespace
 
-    tenant, credential_id, context, _plan = _personal_model_resolution_fixture()
+    tenant, credential_id, context = _personal_model_owner_fixture()
     record = SimpleNamespace(
         id=credential_id, tenant_id=tenant, created_by="alice",
         credential_type="model_api_key", status="active",
@@ -2591,7 +2600,7 @@ async def test_owned_model_candidate_checks_persisted_exact_model_consent():
 async def test_generic_owned_credential_update_cannot_inject_chat_consent():
     from types import SimpleNamespace
 
-    tenant, credential_id, _context, _plan = _personal_model_resolution_fixture()
+    tenant, credential_id, _context = _personal_model_owner_fixture()
     record = SimpleNamespace(
         id=credential_id, credential_type="model_api_key",
         credential_metadata={"unrelated": "value"}, status="active",
