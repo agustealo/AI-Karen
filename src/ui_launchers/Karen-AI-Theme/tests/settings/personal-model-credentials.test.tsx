@@ -82,6 +82,25 @@ describe('personal provider credential storage', () => {
       undefined, { redirect: 'error' }, scope);
   });
 
+  it('discards an old session receipt and permits explicit refresh without replay', async () => {
+    let complete!: (value: unknown) => void;
+    mocks.post.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    mount();
+    await screen.findByText('No personal credentials on this page.');
+    fireEvent.change(screen.getByLabelText('Personal OpenAI API key'), { target: { value: 'synthetic-key' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify and save personal key' }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+    mocks.current.mockReturnValue(false);
+    complete(row);
+    await screen.findByText('Authentication changed. Refresh personal credentials before making changes.');
+    expect(screen.queryByText(/Personal credential saved/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Personal OpenAI API key')).toHaveValue('');
+    mocks.current.mockReturnValue(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh personal credentials' }));
+    await screen.findByText('No personal credentials on this page.');
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
+
   it('never exposes a key entry for a disabled provider', async () => {
     render(<PersonalModelCredentials tenantId="tenant-a" userId="user-a" provider={{ ...provider, chat_enabled: false }} />);
     await screen.findByText('No personal credentials on this page.');
