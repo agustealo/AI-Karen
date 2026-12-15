@@ -69,8 +69,33 @@ export default function PersonalModelCredentials({
     setOffset(page);
   }, [current]);
 
+  const finish = useCallback((revision: number) => {
+    if (generation.current !== revision) return;
+    if (!current(revision)) {
+      setRows(null);
+      setKey('');
+      setNotice('');
+      setConfirmDelete(null);
+      setError('Authentication changed. Refresh personal credentials before making changes.');
+    }
+    pending.current = false;
+    setBusy(false);
+  }, [current]);
+
   const refresh = useCallback(async (page: number) => {
     if (pending.current) return;
+    // Explicit refresh may recover a new session for the same mounted owner.
+    if (!scopeRef.current || !isCurrentApiPrincipalScope(scopeRef.current)) {
+      scopeRef.current = captureApiPrincipalScope(tenantId, userId);
+      setRows(null);
+      setKey('');
+      setNotice('');
+      page = 0;
+    }
+    if (!scopeRef.current) {
+      setError('An active authenticated session is required.');
+      return;
+    }
     pending.current = true;
     const revision = generation.current;
     setBusy(true);
@@ -84,12 +109,9 @@ export default function PersonalModelCredentials({
         setError('Personal credentials could not be loaded. Refresh before making changes.');
       }
     } finally {
-      if (current(revision)) {
-        pending.current = false;
-        setBusy(false);
-      }
+      finish(revision);
     }
-  }, [current, read]);
+  }, [current, finish, read, tenantId, userId]);
 
   useEffect(() => {
     const revision = ++generation.current;
@@ -119,7 +141,11 @@ export default function PersonalModelCredentials({
   const mutate = async (operation: 'save' | 'revoke' | 'delete', row?: CredentialReceipt) => {
     const scope = scopeRef.current;
     const revision = generation.current;
-    if (!scope || !current(revision) || pending.current || rows === null) return;
+    if (pending.current || rows === null) return;
+    if (!scope || !current(revision)) {
+      finish(revision);
+      return;
+    }
     if (operation === 'save' && (!eligible || !provider || !key || key !== key.trim())) return;
     if (operation !== 'save' && (!row || !rows.some(item => item.id === row.id))) return;
     if (operation === 'delete' && confirmDelete !== row?.id) return;
@@ -174,11 +200,10 @@ export default function PersonalModelCredentials({
             setError('Credential list could not be refreshed. Refresh before making another change.');
           }
         } finally {
-          if (current(revision)) {
-            pending.current = false;
-            setBusy(false);
-          }
+          finish(revision);
         }
+      } else {
+        finish(revision);
       }
     }
   };
@@ -195,7 +220,7 @@ export default function PersonalModelCredentials({
       {eligible && provider ? (
         <div className="space-y-2">
           <Label htmlFor="personal-model-api-key">Personal {provider.display_name} API key</Label>
-          <Input id="personal-model-api-key" type="password" autoComplete="off"
+          <Input id="personal-model-api-key" type="password" autoComplete="off" maxLength={4096}
             value={key} onChange={event => setKey(event.target.value)} disabled={busy || rows === null} />
           <Button type="button" disabled={busy || rows === null || !key || key !== key.trim()}
             onClick={() => void mutate('save')}>Verify and save personal key</Button>
@@ -205,14 +230,15 @@ export default function PersonalModelCredentials({
       )}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {notice && <p role="status" className="text-sm">{notice}</p>}
-      <Button type="button" variant="outline" disabled={busy || !scopeRef.current}
+      <Button type="button" variant="outline" disabled={busy}
         onClick={() => void refresh(offset)}>Refresh personal credentials</Button>
       {busy && <p role="status" className="text-sm text-muted-foreground">Checking personal credentials…</p>}
       {rows?.length === 0 && <p className="text-sm">No personal credentials on this page.</p>}
       {rows?.map(row => (
         <div key={row.id} className="space-y-2 border-t pt-3">
           <p className="text-sm font-medium">{row.provider} · {row.status}
-            {typeof row.masked_hint === 'string' && /^••••[^\x00-\x1f\x7f]{1,4}$/u.test(row.masked_hint) ? ' · ' + row.masked_hint : ''}
+            {typeof row.masked_hint === 'string' && row.masked_hint.startsWith('••••') && row.masked_hint.length <= 8 && row.masked_hint.length > 4 &&
+              Array.from(row.masked_hint.slice(4)).every(ch => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127) ? ' · ' + row.masked_hint : ''}
           </p>
           <p className="text-xs text-muted-foreground">Stored credential, not a verified chat connection.</p>
           <div className="flex flex-wrap gap-2">
