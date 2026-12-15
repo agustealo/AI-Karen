@@ -3,7 +3,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { apiClient } from "@/lib/api";
+import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope } from "@/lib/api";
+import { useAuth } from "@/lib/useAuth";
+import { parsePersonalConnectionPage, type PersonalConnectionPage } from "@/lib/chat-model-connection";
 import { isRuntimeProviderOperational } from "@/lib/model-runtime-inventory";
 import type {
   RuntimeProviderCatalogProvider,
@@ -29,7 +31,7 @@ export function getRuntimeProviderStatusLabel(provider: RuntimeProviderCatalogPr
   return available > 0 ? `${available} ready model${available === 1 ? "" : "s"}` : "No verified models";
 }
 
-export type ComposerModelRequest = { provider: string; model: string } | null;
+export type ComposerModelRequest = { provider: string; model: string; credentialId?: string } | null;
 
 function isSelectableProvider(provider: RuntimeProviderCatalogProvider): boolean {
   return provider.enabled === true &&
@@ -64,6 +66,35 @@ export function KarenComposerRuntimeCatalog({
   const [refreshGeneration, setRefreshGeneration] = useState(0);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
+  const { user, isAuthenticated } = useAuth();
+  const tenantId = isAuthenticated ? user?.tenant_id : undefined;
+  const userId = isAuthenticated ? user?.user_id : undefined;
+  const [personalCursor, setPersonalCursor] = useState<string | null>(null);
+  const [personalGeneration, setPersonalGeneration] = useState(0);
+  const [personalState, setPersonalState] = useState<{
+    tenantId: string; userId: string; page: PersonalConnectionPage | null; error: boolean;
+  } | null>(null);
+  const visiblePersonalState = personalState?.tenantId === tenantId && personalState?.userId === userId
+    ? personalState : null;
+  useEffect(() => {
+    if (!open || !tenantId || !userId) return;
+    const principal = captureApiPrincipalScope(tenantId, userId);
+    if (!principal) return;
+    let cancelled = false;
+    setPersonalState(null);
+    const endpoint = "/api/settings/model/credentials/chat-connections?limit=50" +
+      (personalCursor ? "&after=" + encodeURIComponent(personalCursor) : "");
+    apiClient.get<unknown>(endpoint, principal).then((data) => {
+      if (cancelled || !isCurrentApiPrincipalScope(principal)) return;
+      const page = parsePersonalConnectionPage(data, personalCursor);
+      if (!page) throw new Error("Invalid personal connection catalog");
+      setPersonalState({ tenantId, userId, page, error: false });
+    }).catch(() => {
+      if (!cancelled && isCurrentApiPrincipalScope(principal))
+        setPersonalState({ tenantId, userId, page: null, error: true });
+    });
+    return () => { cancelled = true; };
+  }, [open, tenantId, userId, personalCursor, personalGeneration]);
 
   useEffect(() => {
     let cancelled = false;
@@ -88,7 +119,7 @@ export function KarenComposerRuntimeCatalog({
   }, [refreshGeneration]);
 
   useEffect(() => {
-    if (disabled || !catalog || catalog.catalog_version === "bootstrap" || !selection) return;
+    if (disabled || !catalog || catalog.catalog_version === "bootstrap" || !selection || selection.credentialId) return;
     const selected = catalog.providers.find((provider) => provider.id === selection.provider);
     if (!selectableModels(selected).some((model) => model.id === selection.model)) {
       // An inventory change must not leave an obsolete per-message request
@@ -116,9 +147,11 @@ export function KarenComposerRuntimeCatalog({
   const canChoose = validCatalog && !isLoading && !disabled;
   const selectedModel = providers.find((provider) => provider.id === selection?.provider)
     ?.models?.find((model) => model.id === selection?.model);
-  const label = selection ? (selectedModel?.label || selection.model) : "Automatic";
+  const label = selection ? (selection.credentialId ? selection.model + " · Personal" : selectedModel?.label || selection.model) : "Automatic";
   const refresh = () => {
     if (disabled || isLoading) return;
+    setPersonalCursor(null);
+    setPersonalGeneration(generation => generation + 1);
     setIsLoading(true);
     setRefreshGeneration((generation) => generation + 1);
   };
@@ -126,7 +159,11 @@ export function KarenComposerRuntimeCatalog({
   return (
     <Popover open={open} onOpenChange={(next) => {
       setOpen(next);
-      if (next) setQuery("");
+      if (next) {
+        setQuery("");
+        setPersonalCursor(null);
+        setPersonalState(null);
+      }
     }}>
       <PopoverTrigger asChild>
         <button type="button" aria-label={`Model settings: ${label}`}
@@ -186,7 +223,7 @@ export function KarenComposerRuntimeCatalog({
             <section key={provider.id} aria-label={provider.label || provider.id} className="space-y-1">
               <h3 className="px-2 text-xs font-medium text-muted-foreground">{provider.label || provider.id}</h3>
               {models.map((model) => {
-                const selected = selection?.provider === provider.id && selection.model === model.id;
+                const selected = !selection?.credentialId && selection?.provider === provider.id && selection.model === model.id;
                 return (
                   <button key={model.id} type="button" disabled={!canChoose}
                     aria-label={`${model.label || model.id} (${provider.label || provider.id})`}
@@ -207,9 +244,40 @@ export function KarenComposerRuntimeCatalog({
           ))}
         </div>
       )}
+      <section aria-label="Personal connections" className="space-y-2 border-t border-border/60 pt-2">
+        <h3 className="text-xs font-medium">Personal connections</h3>
+        {!visiblePersonalState ? <p role="status" className="text-xs text-muted-foreground">Checking personal connections…</p>
+          : visiblePersonalState.error ? <p role="status" className="text-xs text-muted-foreground">Personal connection catalog unavailable. Your selection was not changed.</p>
+          : !visiblePersonalState.page?.policy_enabled ? <p className="text-xs text-muted-foreground">Personal execution is not enabled.</p>
+          : <>
+            <p className="text-xs text-muted-foreground">Consented connections. Karen checks permission again when you send.</p>
+            {visiblePersonalState.page.connections.filter(row => !needle ||
+              [row.provider, row.model].some(value => value.toLowerCase().includes(needle))).map(row => {
+              const selected = selection?.credentialId === row.credential_id &&
+                selection.provider === row.provider && selection.model === row.model;
+              return <button key={row.credential_id} type="button" disabled={disabled}
+                aria-pressed={selected}
+                onClick={() => {
+                  if (disabled || !tenantId || !userId || !captureApiPrincipalScope(tenantId, userId)) return;
+                  onSelectionChange({ provider: row.provider, model: row.model, credentialId: row.credential_id });
+                  setOpen(false);
+                }}
+                className="flex min-h-11 w-full flex-col items-start rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-muted">
+                <span className="break-all">{row.model}{selected ? " · Selected" : ""}</span>
+                <span className="text-xs text-muted-foreground">{row.provider} · Personal connection {row.credential_id.slice(-8)}</span>
+              </button>;
+            })}
+            {!visiblePersonalState.page.connections.length && <p className="text-xs text-muted-foreground">No eligible connections on this page.</p>}
+            {visiblePersonalState.page.next_cursor && <button type="button" disabled={disabled}
+              onClick={() => setPersonalCursor(visiblePersonalState.page!.next_cursor)}
+              className="min-h-9 rounded-lg px-3 text-xs hover:bg-muted">Next connections</button>}
+            {personalCursor && <button type="button" disabled={disabled} onClick={() => setPersonalCursor(null)}
+              className="min-h-9 rounded-lg px-3 text-xs hover:bg-muted">First connections</button>}
+          </>}
+      </section>
       <p role={selection ? "status" : undefined} data-testid={selection ? "karen-pending-model-preference" : undefined} className="text-xs text-muted-foreground">
         {selection
-          ? `Requested: ${selection.provider} / ${selection.model}. Karen reports the actual model after execution.`
+          ? `Requested: ${selection.provider} / ${selection.model}${selection.credentialId ? " · Personal connection " + selection.credentialId.slice(-8) : ""}. Karen reports the actual model after execution.`
           : "Automatic lets Karen choose an available model. Your preference may change if a model is unavailable."}
       </p>
       {onOpenProviders && (

@@ -259,7 +259,10 @@ export function KarenCopilotConsumerChat({
     isLoadingSessions,
     error: sessionError,
   } = useSession();
-  const [modelRequest, setModelRequest] = useState<ComposerModelRequest>(null);
+  const { user, isAuthenticated } = useAuth();
+  const modelScope = JSON.stringify([isAuthenticated ? user?.tenant_id : null, isAuthenticated ? user?.user_id : null, currentSession?.id]);
+  const [scopedModelRequest, setScopedModelRequest] = useState<{ scope: string; request: ComposerModelRequest } | null>(null);
+  const modelRequest = scopedModelRequest?.scope === modelScope ? scopedModelRequest.request : null;
   const [runBusy, setRunBusy] = useState(false);
   const busyRef = useRef(false);
   const handleBusyChange = useCallback((busy: boolean) => {
@@ -267,8 +270,8 @@ export function KarenCopilotConsumerChat({
     setRunBusy(busy);
   }, []);
   const handleModelRequest = useCallback((request: ComposerModelRequest) => {
-    if (!busyRef.current) setModelRequest(request);
-  }, []);
+    if (!busyRef.current) setScopedModelRequest({ scope: modelScope, request });
+  }, [modelScope]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [navigationError, setNavigationError] = useState<string | null>(null);
   const [navigationBusy, setNavigationBusy] = useState(false);
@@ -286,7 +289,7 @@ export function KarenCopilotConsumerChat({
   }, [historyOpen]);
 
   useEffect(() => {
-    setModelRequest(null);
+    setScopedModelRequest(null);
     setManageOpen(false);
     setEditingTitle(false);
     setDeleteConfirm(false);
@@ -534,6 +537,7 @@ export function KarenCopilotConsumerChat({
         }
         preferredProvider={modelRequest?.provider ?? null}
         preferredModel={modelRequest?.model ?? null}
+        personalCredentialId={modelRequest?.credentialId ?? null}
         workspaceRunId={workspaceRunId}
         onOpenAgents={strictInitialSession ? undefined : onOpenAgents}
         onOpenPlugins={strictInitialSession ? undefined : onOpenPlugins}

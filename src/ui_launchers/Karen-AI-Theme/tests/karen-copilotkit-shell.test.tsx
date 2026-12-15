@@ -160,9 +160,9 @@ describe("Karen CopilotKit chat compatibility shell", () => {
         preferredModel="selected-model"
       />,
     );
-    expect(sdk.provider[0].properties).toEqual({
-      preferred_llm_provider: "local",
-      preferred_model: "selected-model",
+    expect(sdk.provider[0].properties).toBeUndefined();
+    expect(sdk.controlled[0].modelConnection).toEqual({
+      scope: "shared", provider: "local", model: "selected-model", credential_id: null,
     });
     expect(sdk.controlled[0].conversationId).toBe(CONVERSATION);
   });
@@ -192,9 +192,9 @@ describe("Karen CopilotKit chat compatibility shell", () => {
         preferredModel="selected-model"
       />,
     );
-    expect(sdk.provider.at(-1)?.properties).toEqual({
-      preferred_llm_provider: "local",
-      preferred_model: "selected-model",
+    expect(sdk.provider.at(-1)?.properties).toBeUndefined();
+    expect(sdk.controlled.at(-1)?.modelConnection).toEqual({
+      scope: "shared", provider: "local", model: "selected-model", credential_id: null,
     });
     expect(sdk.providerMounts).toBe(1);
     expect(sdk.providerUnmounts).toBe(0);

@@ -17,6 +17,7 @@ import { KarenComposerFileExplorer } from "../KarenComposerFileExplorer";
 import { KarenComposerAgentDiscovery } from "../KarenComposerAgentDiscovery";
 import type { KarenVoiceDraftPort } from "../KarenVoiceDraftPort";
 import { apiClient } from "@/lib/api";
+import { parseConnectionObservation, sameModelConnection, type ModelConnection } from "@/lib/chat-model-connection";
 import { getCopilotRunFailureMessage, isCopilotRunAdmissionConflict, isCopilotRunFinalityUnverified } from "../const/getDegradedResponseMessage";
 
 import { useKarenScopedAgent } from "./KarenCopilotHistoryGate";
@@ -142,6 +143,7 @@ export function KarenCopilotControlledChat({
   onBusyChange,
   personaControls,
   modelControls,
+  modelConnection = null,
   onOpenAgents,
   onOpenPlugins,
   allowCapabilityInspection = false,
@@ -151,6 +153,7 @@ export function KarenCopilotControlledChat({
   onBusyChange?: (busy: boolean) => void;
   personaControls?: ReactNode;
   modelControls?: ReactNode;
+  modelConnection?: ModelConnection | null;
   onOpenAgents?: () => void;
   onOpenPlugins?: () => void;
   /** Presentation affordance only; never a runtime permission grant. */
@@ -448,6 +451,10 @@ export function KarenCopilotControlledChat({
       return;
     }
     const wantsAttachments = attachments.length > 0;
+    if (modelConnection?.scope === "personal" && (!revisionBoundSubmission || wantsAttachments)) {
+      setError("Personal connections require a verified text-only saved draft. No message was sent.");
+      return;
+    }
     const attachmentScope = attachmentAdmissionScope.current;
     if (wantsAttachments && (!revisionBoundSubmission || !attachmentDraftSubmission || !attachmentScope)) {
       setError("Sending attached files is not supported yet. Remove the attachments before sending your message.");
@@ -529,6 +536,44 @@ export function KarenCopilotControlledChat({
             setError("Karen could not verify whether this draft already has a run. No message was sent.");
             return;
           }
+          let connectionEvidence: unknown;
+          try {
+            connectionEvidence = await apiClient.get(
+              "/api/copilotkit/agent/default/submissions/" + conversationId + "/" + submissionId +
+                "/status?view=connection",
+            );
+          } catch {
+            if (current()) setError("Karen could not verify the draft connection. No message was sent.");
+            return;
+          }
+          if (!current()) {
+            if (mounted.current) setError("The draft or conversation changed while checking its connection. No message was sent.");
+            return;
+          }
+          const recovered = parseConnectionObservation(connectionEvidence, submissionId);
+          if (!recovered) {
+            setError("Karen could not verify the draft connection. No message was sent.");
+            return;
+          }
+          if (recovered.binding_source === "admitted") {
+            holdExistingSubmission(submissionId);
+            setError("This draft already has a recorded execution. No message was sent.");
+            return;
+          }
+          if (recovered.binding_source === "prepared_retry") {
+            const original = recovered.model_connection_selection;
+            if (original?.scope === "personal" && recovered.connection_check !== "current_consent") {
+              setError("The original personal connection is unavailable. No message was sent.");
+              return;
+            }
+            if (!sameModelConnection(original, modelConnection)) {
+              const label = original ? original.provider + " / " + original.model +
+                (original.scope === "personal" ? " · Personal connection " + original.credential_id.slice(-8) : " · Workspace connection")
+                : "Automatic (original unbound draft)";
+              setError("Select the original retry connection: " + label + ". No message was sent.");
+              return;
+            }
+          }
           // The final atomic admission/CAS check remains authoritative.
         }
         try {
@@ -560,16 +605,18 @@ export function KarenCopilotControlledChat({
         sdkInvocationPending.current = true;
         setSubmissionPhase("invoking");
         try {
-          if (attachedSubmission) {
-            // Per-run hints only. The backend verifies the v2 identity and
-            // authorizes exact source revisions before document access.
-            await copilotkit.runAgent({
-              agent,
-              forwardedProps: { attachment_references: attachedSubmission.attachmentReferences },
-            });
-          } else {
-            await copilotkit.runAgent({ agent });
-          }
+          const forwardedProps = {
+            ...(modelConnection ? {
+              preferred_llm_provider: modelConnection.provider,
+              preferred_model: modelConnection.model,
+              ...(revisionBoundSubmission ? { model_connection_scope: modelConnection.scope } : {}),
+              ...(modelConnection.scope === "personal" ? { personal_credential_id: modelConnection.credential_id } : {}),
+            } : {}),
+            ...(attachedSubmission ? { attachment_references: attachedSubmission.attachmentReferences } : {}),
+          };
+          // Per-run locator only. Backend owns current consent, policy and
+          // exact draft binding; no client defaults or fallback credentials.
+          await copilotkit.runAgent(Object.keys(forwardedProps).length ? { agent, forwardedProps } : { agent });
         } catch (failure: unknown) {
           if (mounted.current) {
             // addMessage already accepted this user turn. The SDK may have
@@ -606,7 +653,7 @@ export function KarenCopilotControlledChat({
     agent, conversationId, copilotkit, isReady, prepareSubmission,
     draftStatus, readDraftText, setDraftText, failedSubmission, attachments,
     reportBusy, holdUnverifiedRun, holdExistingSubmission, recoveryRun, revisionBoundSubmission, attachmentDraftSubmission,
-    prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft,
+    prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft, modelConnection,
   ]);
 
   const discoverRetainedRun = useCallback(() => {

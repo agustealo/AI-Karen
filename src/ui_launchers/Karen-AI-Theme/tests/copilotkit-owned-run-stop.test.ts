@@ -545,7 +545,7 @@ describe("CopilotKit governed draft retry gateway", () => {
 
 
 describe("owner-scoped connection recovery", () => {
-  it.each(["valid", "invalid_predecessor", "foreign", "invalid_secret", "unbound"])(
+  it.each(["valid", "invalid_predecessor", "foreign", "invalid_secret", "unbound", "invalid_source_type"])(
     "projects only causal connection evidence (%s)", async (outcome) => {
       const calls: string[] = [];
       const endpoint = "/submissions/" + THREAD + "/draft-v1-8/status?view=connection";
@@ -553,7 +553,7 @@ describe("owner-scoped connection recovery", () => {
       const selection = { scope: "personal", provider: "openai", model: "m1",
         credential_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
       const receipt = {
-        submissionId: "draft-v1-8", binding_source: "prepared_retry",
+        submissionId: "draft-v1-8", binding_source: outcome === "invalid_source_type" ? ["prepared_retry"] : "prepared_retry",
         source_submission_id: outcome === "invalid_predecessor" ? "draft-v1-2" : "draft-v1-7",
         model_connection_selection: outcome === "unbound" ? null :
           outcome === "invalid_secret" ? { ...selection, secret: "private" } : selection,

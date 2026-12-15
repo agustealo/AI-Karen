@@ -29,6 +29,7 @@ const sdk = vi.hoisted(() => ({
   post: vi.fn(),
   get: vi.fn(),
   preflight: vi.fn(),
+  connection: vi.fn(),
   refreshHistory: vi.fn(),
   recoveryRun: null as null | { runId: string; submissionId: string | null; status: string },
   subscribe: vi.fn(),
@@ -69,7 +70,8 @@ vi.mock("@/lib/api", () => ({
   apiClient: {
     post: sdk.post,
     get: (path: string, ...args: unknown[]) => path.endsWith("?view=admission")
-      ? sdk.preflight(path, ...args) : sdk.get(path, ...args),
+      ? sdk.preflight(path, ...args) : path.endsWith("?view=connection")
+        ? sdk.connection(path, ...args) : sdk.get(path, ...args),
   },
 }));
 
@@ -164,6 +166,10 @@ beforeEach(() => {
   sdk.recoveryRun = null;
   sdk.preflight.mockReset().mockImplementation(async (path: string) => ({
     status: "not_admitted", submissionId: path.split("/").at(-2),
+  }));
+  sdk.connection.mockReset().mockImplementation(async (path: string) => ({
+    submissionId: path.split("/").at(-2), binding_source: "not_admitted",
+    source_submission_id: null, model_connection_selection: null, connection_check: "not_applicable",
   }));
   sdk.get.mockReset().mockResolvedValue({
     status: "cancelling", cancel_requested: true, cancellation_confirmed: false,
@@ -2079,5 +2085,58 @@ describe("KEXP-042A.6D5 retained run recovery", () => {
     expect(sdk.post).toHaveBeenCalledTimes(1);
     act(() => input().onSubmitMessage(text));
     expect(sdk.runAgent).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+
+describe("immutable per-run connection selection", () => {
+  const personal = { scope: "personal" as const, provider: "openai", model: "m1",
+    credential_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
+  it("sends an explicitly selected personal connection only on a verified draft", async () => {
+    sdk.revisionBoundSubmission = true;
+    render(<KarenCopilotControlledChat conversationId={THREAD} modelConnection={personal} />);
+    act(() => { input().onChange("Hello"); input().onSubmitMessage("Hello"); });
+    await waitFor(() => expect(sdk.runAgent).toHaveBeenCalledTimes(1));
+    expect(sdk.runAgent).toHaveBeenCalledWith({ agent: sdk.agent, forwardedProps: {
+      preferred_llm_provider: "openai", preferred_model: "m1", model_connection_scope: "personal",
+      personal_credential_id: personal.credential_id,
+    }});
+  });
+  it.each(["unavailable", "substituted", "automatic", "malformed", "unbound"])(
+    "retains the draft without sending on unsafe recovery (%s)", async outcome => {
+      sdk.revisionBoundSubmission = true;
+      const chosen = outcome === "automatic" ? null : outcome === "substituted"
+        ? { ...personal, credential_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" } : personal;
+      sdk.connection.mockResolvedValueOnce({
+        submissionId: "draft-v1-7", binding_source: outcome === "malformed" ? ["prepared_retry"] : "prepared_retry",
+        source_submission_id: "draft-v1-6", model_connection_selection: outcome === "unbound" ? null : personal,
+        connection_check: outcome === "unavailable" ? "unavailable" : outcome === "unbound" ? "not_applicable" : "current_consent",
+      });
+      render(<KarenCopilotControlledChat conversationId={THREAD} modelConnection={chosen} />);
+      act(() => { input().onChange("Retained"); input().onSubmitMessage("Retained"); });
+      await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("No message was sent"));
+      expect(input().value).toBe("Retained");
+      expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+      expect(sdk.runAgent).not.toHaveBeenCalled();
+    },
+  );
+  it("permits an explicit matching retry without changing the original credential", async () => {
+    sdk.revisionBoundSubmission = true;
+    sdk.connection.mockResolvedValueOnce({
+      submissionId: "draft-v1-7", binding_source: "prepared_retry", source_submission_id: "draft-v1-6",
+      model_connection_selection: personal, connection_check: "current_consent",
+    });
+    render(<KarenCopilotControlledChat conversationId={THREAD} modelConnection={personal} />);
+    act(() => { input().onChange("Retry"); input().onSubmitMessage("Retry"); });
+    await waitFor(() => expect(sdk.runAgent).toHaveBeenCalledTimes(1));
+    expect(sdk.runAgent.mock.calls[0][0].forwardedProps.personal_credential_id).toBe(personal.credential_id);
+  });
+  it("does not clear or send a personal request on a non-durable transport", async () => {
+    render(<KarenCopilotControlledChat conversationId={THREAD} modelConnection={personal} />);
+    act(() => { input().onChange("Hello"); input().onSubmitMessage("Hello"); });
+    expect(screen.getByRole("alert").textContent).toContain("verified text-only saved draft");
+    expect(sdk.clearDraft).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
   });
 });
