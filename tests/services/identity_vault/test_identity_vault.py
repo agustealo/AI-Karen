@@ -1703,61 +1703,80 @@ async def test_owned_model_credential_cannot_manage_plugin_secret():
     session.commit.assert_not_awaited()
 
 
-def _personal_model_resolution_fixture():
-    """A trusted-runtime grant and a matching authenticated request subject."""
+async def _personal_model_resolution_fixture(monkeypatch, *, tenant=None, credential_id=None):
+    """Use the real issuer and meter; only session/candidate IO is mocked."""
+    from types import SimpleNamespace
     from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.config import runtime, llm_provider_config
+    from ai_karen_engine.core.expression import settings
+    from ai_karen_engine.core.model_runtime import provider_registry_service
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
-    from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+    from ai_karen_engine.core.runtime.policy.runtime_policy import (
+        PolicyEvaluationRequest, RuntimePolicyEnforcer,
+    )
+    from ai_karen_engine.services.identity_vault import credential_vault_service
 
-    tenant = uuid.uuid4()
-    credential_id = uuid.uuid4()
-    principal = UserData(user_id="alice", tenant_id=str(tenant))
+    tenant = tenant or uuid.uuid4()
+    credential_id = credential_id or uuid.uuid4()
+    principal = UserData(user_id="alice", tenant_id=str(tenant), roles=["user"])
     context = ChatExecutionContext(
-        user_id="alice",
-        tenant_id=str(tenant),
-        session_id="session-1",
-        request_id="request-1",
-        correlation_id="correlation-1",
-        authenticated_user=principal,
+        user_id="alice", tenant_id=str(tenant), session_id="session-1",
+        request_id="request-1", correlation_id="correlation-1", authenticated_user=principal,
     )
-    plan = AuthorizedExecutionPlan(
-        execution_id="exec-request-1",
-        policy_decision_id="policy-1",
-        authorized_user_id="alice",
-        authorized_tenant_id=str(tenant),
-        authorized_session_id="session-1",
-        allowed_capabilities=["model.personal_key.execute"],
-        provider_constraints={
-            "external_allowed": True,
-            "local_only": False,
-            "eligible_providers": ["openai"],
-            "forbidden_providers": [],
-            "personal_model_credential": {
-                "provider_id": "openai",
-                "model_id": "gpt-4o-mini",
-                "credential_id": str(credential_id),
-            },
-        },
+    monkeypatch.setattr(runtime, "local_only_mode_enabled", lambda: False)
+    monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(
+        policies=SimpleNamespace(allow_external_engines=True, require_admin_for_external=False),
+    ))
+    config = SimpleNamespace(enabled=True, chat_enabled=True, chat_model_visibility={})
+    monkeypatch.setattr(llm_provider_config, "get_provider_config_manager",
+                        lambda: SimpleNamespace(get_provider=lambda _id: config))
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service",
+                        lambda: SimpleNamespace(get_personal_model_provider_endpoint=lambda provider: SimpleNamespace(
+                            provider_id=provider, enabled=True, fallback_eligible=False)))
+    monkeypatch.setattr(credential_vault_service, "get_credential_vault_service",
+                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=AsyncMock(
+                            return_value=credential_id)))
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_attachment_session", AsyncMock())
+    issuer = RuntimePolicyEnforcer()
+    decision = await issuer.evaluate_personal_model_chat(
+        context=context,
+        request=PolicyEvaluationRequest(
+            user_id=context.user_id, tenant_id=context.tenant_id,
+            session_id=context.session_id, correlation_id=context.correlation_id,
+            max_model_calls=1, requested_duration_ms=30000,
+        ),
+        provider_id="openai", model_id="gpt-4o-mini",
     )
-    return tenant, credential_id, context, plan
-
+    plan = decision.to_authorized_plan()
+    meter = ExecutionBudgetMeter(plan.budget)
+    context.bind_runtime_model_authority(plan, meter)
+    return tenant, credential_id, context, plan, meter
 
 @pytest.mark.asyncio
-async def test_personal_model_credential_resolution_denies_unminted_or_replayed_plans():
+async def test_personal_model_credential_resolution_denies_unminted_or_replayed_plans(monkeypatch):
     """A personal key cannot be resolved via client-supplied IDs or generic plans."""
     from ai_karen_engine.auth.models import UserData
     from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
 
-    tenant, credential_id, context, plan = _personal_model_resolution_fixture()
+    tenant, credential_id, context, plan, meter = await _personal_model_resolution_fixture(monkeypatch)
     session = AsyncMock()
+    session.in_transaction = MagicMock(return_value=True)
     service = CredentialVaultService()
     service.set_db_session(session)
     kwargs = {
-        "context": context, "plan": plan, "credential_id": credential_id,
+        "context": context, "plan": plan, "meter": meter, "max_tokens": 32, "credential_id": credential_id,
         "provider_id": "openai", "model_id": "gpt-4o-mini",
     }
 
+    from dataclasses import replace
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
     unsupported = [
+        ("context", replace(context)),
+        ("plan", replace(plan)),
+        ("meter", ExecutionBudgetMeter(plan.budget)),
+        ("max_tokens", 0),
         ("provider_id", "anthropic"),
         ("model_id", "unapproved-model"),
         ("credential_id", uuid.uuid4()),
@@ -1805,10 +1824,11 @@ async def test_personal_model_credential_resolution_denies_unminted_or_replayed_
 
 
 @pytest.mark.asyncio
-async def test_personal_model_credential_resolution_sql_fences_tenant_owner_provider_and_status():
+async def test_personal_model_credential_resolution_sql_fences_tenant_owner_provider_and_status(monkeypatch):
     """Even a policy grant cannot read another owner, tenant or credential type."""
-    tenant, credential_id, context, plan = _personal_model_resolution_fixture()
+    tenant, credential_id, context, plan, meter = await _personal_model_resolution_fixture(monkeypatch)
     session = AsyncMock()
+    session.in_transaction = MagicMock(return_value=True)
     session.execute.return_value = MagicMock()
     session.execute.return_value.one_or_none.return_value = None
     service = CredentialVaultService()
@@ -1816,7 +1836,7 @@ async def test_personal_model_credential_resolution_sql_fences_tenant_owner_prov
 
     with pytest.raises(PermissionError, match="execution denied"):
         await service.resolve_authorized_personal_model_key(
-            context=context, plan=plan, credential_id=credential_id,
+            context=context, plan=plan, meter=meter, max_tokens=32, credential_id=credential_id,
             provider_id="openai", model_id="gpt-4o-mini",
         )
     statement = session.execute.await_args.args[0]
@@ -1847,7 +1867,7 @@ async def test_personal_model_credential_resolution_audit_commit_precedes_plaint
     from types import SimpleNamespace
     from ai_karen_engine.services.identity_vault import credential_vault_service as vault_module
 
-    tenant, credential_id, context, plan = _personal_model_resolution_fixture()
+    tenant, credential_id, context, plan, meter = await _personal_model_resolution_fixture(monkeypatch)
     provider_db_id = uuid.uuid4()
     secret = SimpleNamespace(
         tenant_id=tenant, credential_id=credential_id,
@@ -1868,6 +1888,7 @@ async def test_personal_model_credential_resolution_audit_commit_precedes_plaint
         config={"managed_for": "model_api_key"},
     )
     session = AsyncMock()
+    session.in_transaction = MagicMock(return_value=True)
     session.execute.return_value = MagicMock()
     session.execute.return_value.one_or_none.return_value = (record, provider)
     events = []
@@ -1883,7 +1904,7 @@ async def test_personal_model_credential_resolution_audit_commit_precedes_plaint
     service._audit = AsyncMock(side_effect=lambda *a, **kw: events.append("audit"))
 
     plaintext = await service.resolve_authorized_personal_model_key(
-        context=context, plan=plan, credential_id=credential_id,
+        context=context, plan=plan, meter=meter, max_tokens=32, credential_id=credential_id,
         provider_id="openai", model_id="gpt-4o-mini",
     )
     assert plaintext == "private-model-key-not-for-logs"
@@ -1897,22 +1918,32 @@ async def test_personal_model_credential_resolution_audit_commit_precedes_plaint
     assert args["credential_id"] == credential_id
     assert "private-model-key-not-for-logs" not in str(args)
 
-    # A failed durable audit commit must deny output, not return the secret.
+    with pytest.raises(PermissionError, match="execution denied"):
+        await service.resolve_authorized_personal_model_key(
+            context=context, plan=plan, meter=meter, max_tokens=32, credential_id=credential_id,
+            provider_id="openai", model_id="gpt-4o-mini",
+        )
+    assert events == ["decrypt", "audit", "commit"]
+
+    # A separate genuine execution with a failed durable audit denies output.
+    tenant, credential_id, context, plan, meter = await _personal_model_resolution_fixture(
+        monkeypatch, tenant=tenant, credential_id=credential_id,
+    )
     session.commit.side_effect = RuntimeError("simulated audit persistence failure")
     with pytest.raises(PermissionError, match="execution denied"):
         await service.resolve_authorized_personal_model_key(
-            context=context, plan=plan, credential_id=credential_id,
+            context=context, plan=plan, meter=meter, max_tokens=32, credential_id=credential_id,
             provider_id="openai", model_id="gpt-4o-mini",
         )
 
 
 @pytest.mark.asyncio
-async def test_personal_model_credential_resolution_rejects_invalid_row_integrity():
+async def test_personal_model_credential_resolution_rejects_invalid_row_integrity(monkeypatch):
     """Expired, revoked, plugin-owned or multi-secret records cannot execute."""
     from datetime import timezone
     from types import SimpleNamespace
 
-    tenant, credential_id, context, plan = _personal_model_resolution_fixture()
+    tenant, credential_id, context, plan, meter = await _personal_model_resolution_fixture(monkeypatch)
     provider_db_id = uuid.uuid4()
     secret = SimpleNamespace(
         tenant_id=tenant, credential_id=credential_id,
@@ -1932,12 +1963,13 @@ async def test_personal_model_credential_resolution_rejects_invalid_row_integrit
         config={"managed_for": "model_api_key"},
     )
     session = AsyncMock()
+    session.in_transaction = MagicMock(return_value=True)
     session.execute.return_value = MagicMock()
     session.execute.return_value.one_or_none.return_value = (record, provider)
     service = CredentialVaultService()
     service.set_db_session(session)
     kwargs = {
-        "context": context, "plan": plan, "credential_id": credential_id,
+        "context": context, "plan": plan, "meter": meter, "max_tokens": 32, "credential_id": credential_id,
         "provider_id": "openai", "model_id": "gpt-4o-mini",
     }
 
@@ -1980,7 +2012,7 @@ async def test_personal_model_key_release_rechecks_current_owner_consent(
     from types import SimpleNamespace
     from ai_karen_engine.services.identity_vault import credential_vault_service as vault_module
 
-    tenant, credential_id, context, plan = _personal_model_resolution_fixture()
+    tenant, credential_id, context, plan, meter = await _personal_model_resolution_fixture(monkeypatch)
     provider_id = uuid.uuid4()
     record = SimpleNamespace(
         id=credential_id, tenant_id=tenant, provider_id=provider_id,
@@ -1997,6 +2029,7 @@ async def test_personal_model_key_release_rechecks_current_owner_consent(
         config={"managed_for": "model_api_key"},
     )
     session = AsyncMock()
+    session.in_transaction = MagicMock(return_value=True)
     session.execute.return_value = MagicMock()
     session.execute.return_value.one_or_none.return_value = (record, provider)
     service = CredentialVaultService()
@@ -2007,7 +2040,7 @@ async def test_personal_model_key_release_rechecks_current_owner_consent(
 
     with pytest.raises(PermissionError, match="execution denied"):
         await service.resolve_authorized_personal_model_key(
-            context=context, plan=plan, credential_id=credential_id,
+            context=context, plan=plan, meter=meter, max_tokens=32, credential_id=credential_id,
             provider_id="openai", model_id="gpt-4o-mini",
         )
     decrypt.assert_not_called()
@@ -2016,12 +2049,32 @@ async def test_personal_model_key_release_rechecks_current_owner_consent(
 
 
 @pytest.mark.asyncio
-async def test_personal_model_key_release_locks_credential_and_provider_rows():
+async def test_personal_model_key_release_denies_revoked_session_before_credential_read(monkeypatch):
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+
+    tenant, credential_id, context, plan, meter = await _personal_model_resolution_fixture(monkeypatch)
+    ChatExecutionContext.revalidate_runtime_attachment_session.side_effect = PermissionError("revoked")
+    service = CredentialVaultService()
+    session = AsyncMock()
+    session.in_transaction = MagicMock(return_value=True)
+    service.set_db_session(session)
+    with pytest.raises(PermissionError, match="execution denied"):
+        await service.resolve_authorized_personal_model_key(
+            context=context, plan=plan, meter=meter, max_tokens=32, credential_id=credential_id,
+            provider_id="openai", model_id="gpt-4o-mini",
+        )
+    session.execute.assert_not_awaited()
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_personal_model_key_release_locks_credential_and_provider_rows(monkeypatch):
     """PostgreSQL must serialize release/audit with revoke, rotate, disable."""
     from sqlalchemy.dialects import postgresql
 
-    tenant, credential_id, context, plan = _personal_model_resolution_fixture()
+    tenant, credential_id, context, plan, meter = await _personal_model_resolution_fixture(monkeypatch)
     session = AsyncMock()
+    session.in_transaction = MagicMock(return_value=True)
     session.execute.return_value = MagicMock()
     session.execute.return_value.one_or_none.return_value = None
 
@@ -2031,6 +2084,8 @@ async def test_personal_model_key_release_locks_credential_and_provider_rows():
         await service.resolve_authorized_personal_model_key(
             context=context,
             plan=plan,
+            meter=meter,
+            max_tokens=32,
             credential_id=credential_id,
             provider_id="openai",
             model_id="gpt-4o-mini",
@@ -2060,6 +2115,7 @@ async def test_mutating_credential_locks_parent_before_secret_or_status_write(
     credential_id = uuid.uuid4()
     tenant_id = uuid.uuid4()
     session = AsyncMock()
+    session.in_transaction = MagicMock(return_value=True)
     session.execute.return_value = MagicMock()
     session.execute.return_value.scalar_one_or_none.return_value = None
 
@@ -2112,6 +2168,7 @@ async def test_credential_metadata_read_does_not_lock_mutable_parent_row():
     tenant_id = uuid.uuid4()
     credential_id = uuid.uuid4()
     session = AsyncMock()
+    session.in_transaction = MagicMock(return_value=True)
     session.execute.return_value = MagicMock()
     session.execute.return_value.scalar_one_or_none.return_value = None
     service = CredentialVaultService()
