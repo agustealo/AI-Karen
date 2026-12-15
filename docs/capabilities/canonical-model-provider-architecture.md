@@ -552,3 +552,5 @@ fixtures omitting migration 89 (jobs 152478044597 and 152478043524; independent
 review corroborated). Both fixtures now apply canonical 79 then 89, with 45
 as prerequisite in communications; cleanup removes the added trigger function.
 No production DDL or assertion change. Fresh exact-head proof pending.
+
+Acceptance follow-up: communications job 152483827564 at 965229c3d5590d281caaeb5dbc78262b87fe8d9b failed applying 79 because migration 44 was also missing. The disposable fixture now applies 44 before 45 and rolls back an aborted explicit migration transaction before cleanup. No production change. Fresh proof required.

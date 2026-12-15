@@ -83,6 +83,7 @@ async def test_communications_inbox_real_postgres(monkeypatch: pytest.MonkeyPatc
         created = True
         for filename in (
             "20261025020000_43_runtime_chat_run_ledger.sql",
+            "20261025030000_44_runtime_chat_replay_identity.sql",
             "20261025040000_45_runtime_chat_replay_digest.sql",
             "20261025050000_46_runtime_chat_event_journal.sql",
             "20261118213000_64_kui_presentation_pin_references.sql",
@@ -585,6 +586,10 @@ async def test_communications_inbox_real_postgres(monkeypatch: pytest.MonkeyPatc
     finally:
         try:
             if created:
+                # Committed migrations own explicit transactions. A failed
+                # migration must not leave cleanup in an aborted transaction.
+                if raw.is_in_transaction():
+                    await raw.execute("ROLLBACK")
                 await raw.execute("""
                     DROP TABLE IF EXISTS public.communications_inbox_entries,
                         public.conversation_presentation_pins, public.runtime_chat_run_events,
