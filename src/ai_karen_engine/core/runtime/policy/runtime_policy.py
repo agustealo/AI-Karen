@@ -958,12 +958,15 @@ class RuntimePolicyEnforcer:
     async def evaluate_personal_model_chat(
         self, *, context: "ChatExecutionContext",
         request: PolicyEvaluationRequest, provider_id: str, model_id: str,
+        expected_credential_id: Optional[UUID] = None,
     ) -> PolicyDecision:
         """Host-only first admission for an exact, consented direct-chat key.
 
-        No caller-supplied credential ID, second policy decision, provider
-        fallback or secret lookup. This initial contract is deliberately
-        limited to low-risk ordinary direct chat during local qualification.
+        A trusted host may narrow admission to an exact credential locator
+        from durable run admission. This never replaces current owner consent
+        or the provider and session checks. No generic metadata credential,
+        second policy decision, provider fallback or secret lookup. Limited
+        to low-risk ordinary direct chat during local qualification.
         The distinct owner-execution policy and master network restriction remain authoritative.
         """
         from ai_karen_engine.auth.rbac_middleware import get_rbac_manager
@@ -1019,6 +1022,9 @@ class RuntimePolicyEnforcer:
                 for value, limit in ((provider_id, 128), (model_id, 255))
             )
             or model_id.casefold() == "auto"
+            or (expected_credential_id is not None and (
+                type(expected_credential_id) is not UUID or expected_credential_id.int == 0
+            ))
         ):
             raise PermissionError(denial)
 
@@ -1045,9 +1051,12 @@ class RuntimePolicyEnforcer:
             raise PermissionError(denial)
         credential_id = await get_credential_vault_service().find_unambiguous_owned_model_key_candidate(
             context=context, provider_id=provider_id, consented_model_id=model_id,
+            **({"expected_credential_id": expected_credential_id}
+               if expected_credential_id is not None else {}),
         )
         if (
             not isinstance(credential_id, UUID) or credential_id.int == 0
+            or (expected_credential_id is not None and credential_id != expected_credential_id)
             or not external_policy_permits_personal() or not target_eligible()
             or context.require_authenticated_user() is not principal
             or "_runtime_policy_issuance" in vars(context)

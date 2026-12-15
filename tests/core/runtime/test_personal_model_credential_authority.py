@@ -510,3 +510,47 @@ async def test_personal_opt_in_never_authorizes_shared_external_plan(personal_ad
         context=f.context, plan=plan, expression_policies=f.policies,
     )
     f.candidate.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["match", "substitution", "unavailable", "string", "zero"])
+async def test_personal_issuer_requires_exact_expected_credential(personal_admission, case):
+    from uuid import UUID, uuid4
+
+    f = personal_admission
+    expected = f.candidate.return_value
+    if case == "substitution":
+        f.candidate.return_value = uuid4()
+    elif case == "unavailable":
+        f.candidate.return_value = None
+    elif case == "string":
+        expected = str(expected)
+    elif case == "zero":
+        expected = UUID(int=0)
+    kwargs = dict(
+        context=f.context, request=f.request, provider_id="openai",
+        model_id="selected", expected_credential_id=expected,
+    )
+    if case == "match":
+        decision = await f.issuer.evaluate_personal_model_chat(**kwargs)
+        plan = decision.to_authorized_plan()
+        assert plan.provider_constraints["personal_model_credential"] == {
+            "credential_id": str(expected), "provider_id": "openai", "model_id": "selected",
+        }
+        assert f.issuer.verifies_chat_model_policy(context=f.context, plan=plan)
+        assert plan.budget.max_model_calls == 1
+        assert plan.budget.max_tool_calls == plan.budget.max_reasoning_steps == 0
+    else:
+        with pytest.raises(PermissionError, match="personal_model_chat_admission_denied"):
+            await f.issuer.evaluate_personal_model_chat(**kwargs)
+        assert "_runtime_policy_issuance" not in vars(f.context)
+        assert "_runtime_model_authority" not in vars(f.context)
+    if case in {"string", "zero"}:
+        f.session.assert_not_awaited()
+        f.candidate.assert_not_awaited()
+    else:
+        f.candidate.assert_awaited_once_with(
+            context=f.context, provider_id="openai", consented_model_id="selected",
+            expected_credential_id=expected,
+        )

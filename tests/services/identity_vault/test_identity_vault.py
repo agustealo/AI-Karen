@@ -2624,3 +2624,72 @@ async def test_generic_owned_credential_update_cannot_inject_chat_consent():
             tenant, "alice",
         )
     session.commit.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+async def test_exact_owned_model_candidate_is_locator_fenced_and_requires_current_consent():
+    from types import SimpleNamespace
+    from sqlalchemy.dialects import postgresql
+
+    tenant, credential_id, context = _personal_model_owner_fixture()
+    record = SimpleNamespace(
+        id=credential_id, tenant_id=tenant, created_by="alice",
+        credential_type="model_api_key", status=CredentialStatus.ACTIVE.value,
+        credential_metadata={"personal_model_chat_consent": {
+            "enabled": True, "model_id": "gpt-4o-mini",
+        }},
+    )
+    session = AsyncMock()
+    row = MagicMock()
+    row.scalars.return_value.all.return_value = [record]
+    session.execute.return_value = row
+    service = CredentialVaultService()
+    service.set_db_session(session)
+
+    kwargs = dict(
+        context=context, provider_id="openai",
+        consented_model_id="gpt-4o-mini", expected_credential_id=credential_id,
+    )
+    assert await service.find_unambiguous_owned_model_key_candidate(**kwargs) == credential_id
+    statement = session.execute.await_args.args[0]
+    compiled = statement.compile(dialect=postgresql.dialect())
+    assert "credentials.id =" in str(statement.whereclause)
+    assert credential_id in compiled.params.values()
+    assert "credentials.tenant_id" in str(statement.whereclause)
+    assert "credentials.created_by" in str(statement.whereclause)
+    assert "identity_providers.provider_id" in str(statement.whereclause)
+    assert not statement._with_options
+
+    # No fallback to a replacement credential, even on inconsistent readback.
+    record.id = uuid.uuid4()
+    assert await service.find_unambiguous_owned_model_key_candidate(**kwargs) is None
+    record.id = credential_id
+    record.created_by = "bob"
+    assert await service.find_unambiguous_owned_model_key_candidate(**kwargs) is None
+    record.created_by = "alice"
+    record.credential_metadata["personal_model_chat_consent"]["enabled"] = False
+    assert await service.find_unambiguous_owned_model_key_candidate(**kwargs) is None
+    row.scalars.return_value.all.return_value = []
+    assert await service.find_unambiguous_owned_model_key_candidate(**kwargs) is None
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exact_owned_model_candidate_rejects_invalid_locator_and_missing_model_before_query():
+    _, credential_id, context = _personal_model_owner_fixture()
+    session = AsyncMock()
+    service = CredentialVaultService()
+    service.set_db_session(session)
+    for locator, model in (
+        (str(credential_id), "gpt-4o-mini"),
+        (uuid.UUID(int=0), "gpt-4o-mini"),
+        (credential_id, None),
+    ):
+        with pytest.raises(PermissionError, match="candidate denied"):
+            await service.find_unambiguous_owned_model_key_candidate(
+                context=context, provider_id="openai", consented_model_id=model,
+                expected_credential_id=locator,
+            )
+    session.execute.assert_not_awaited()
+    session.commit.assert_not_awaited()

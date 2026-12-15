@@ -628,3 +628,17 @@ AG-UI and consumer controls deliberately remain unavailable until scope
 selection is bound to the durable submission/replay contract and credential
 inventory/consent. Controlled request, issuer and rejection tests authored;
 not signed-in vendor acceptance. Production HOLD.
+
+### KPROV-02D.3B.1 — Exact credential locator at the original issuer (source candidate)
+
+The existing Vault candidate lookup and original RuntimePolicy issuer accept
+an optional host-supplied exact UUID locator. The Vault narrows its existing
+principal/provider/lifecycle query and requires current exact model consent;
+it never decrypts or falls back to another credential. The issuer independently
+compares returned identity before freezing the original grant. Omitted locator
+retains the sole-active-key rule for existing direct qualification callers.
+No ingress or generic metadata adopts the parameter, no new registry, policy
+issuer, store, secret release or consumer activation. Seven controlled cases
+(two Vault tests and five issuer cases) authored; fresh exact-head CI/review
+required. AG-UI binding still depends on #1593 and combined integration.
+Production HOLD.

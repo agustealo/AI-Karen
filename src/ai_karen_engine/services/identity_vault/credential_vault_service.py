@@ -1584,8 +1584,9 @@ class CredentialVaultService(BaseService):
         context: "ChatExecutionContext",
         provider_id: str,
         consented_model_id: Optional[str] = None,
+        expected_credential_id: Optional[uuid.UUID] = None,
     ) -> Optional[uuid.UUID]:
-        """Find an owner's sole active personal model key, without reading secrets.
+        """Find an exact or sole active owned model key without reading secrets.
 
         This is a host-only metadata lookup, NOT user consent, an execution
         grant, model availability, or permission to send a request externally.
@@ -1593,11 +1594,12 @@ class CredentialVaultService(BaseService):
         execution. The canonical transport must subsequently resolve and audit
         the selected credential through resolve_authorized_personal_model_key.
 
-        Fail closed when no active credential exists or multiple keys match:
-        never silently choose between credentials and never accept a caller-
-        supplied credential identifier from chat metadata or a plugin payload.
-        When consented_model_id is supplied, require an exact durable owner-
-        selected model opt-in; a request-supplied flag is never authorization.
+        Without an expected credential ID, fail closed on multiple keys.
+        A trusted host may supply an exact locator from the durable admission
+        contract, but only with an exact consented model. The locator narrows
+        the existing owner/provider/lifecycle query; it is never a grant.
+        Never adopt identifiers from generic chat metadata or plugin payloads.
+        Durable owner consent is required whenever consented_model_id is supplied.
         """
         from ai_karen_engine.core.runtime.chat_runtime_contract import (
             ChatExecutionContext,
@@ -1620,6 +1622,14 @@ class CredentialVaultService(BaseService):
                 or provider_id != provider_id.strip()
                 or len(provider_id) > 128
                 or any(ord(char) < 32 or ord(char) == 127 for char in provider_id)
+                or (
+                    expected_credential_id is not None
+                    and (
+                        type(expected_credential_id) is not uuid.UUID
+                        or expected_credential_id.int == 0
+                        or consented_model_id is None
+                    )
+                )
                 or (
                     consented_model_id is not None
                     and (
@@ -1668,6 +1678,8 @@ class CredentialVaultService(BaseService):
                 )
                 .limit(2)
             )
+            if expected_credential_id is not None:
+                statement = statement.where(Credential.id == expected_credential_id)
             rows = list((await session.execute(statement)).scalars().all())
             if len(rows) != 1:
                 return None
@@ -1678,6 +1690,8 @@ class CredentialVaultService(BaseService):
                 or record.credential_type != self._OWNED_MODEL_CREDENTIAL_TYPE
                 or record.status != CredentialStatus.ACTIVE.value
                 or not isinstance(record.id, uuid.UUID)
+                or record.id.int == 0
+                or (expected_credential_id is not None and record.id != expected_credential_id)
             ):
                 return None
             if consented_model_id is not None and not self._has_personal_model_chat_consent(
