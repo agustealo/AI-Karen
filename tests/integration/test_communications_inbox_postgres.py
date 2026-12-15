@@ -83,6 +83,7 @@ async def test_communications_inbox_real_postgres(monkeypatch: pytest.MonkeyPatc
         created = True
         for filename in (
             "20261025020000_43_runtime_chat_run_ledger.sql",
+            "20261025040000_45_runtime_chat_replay_digest.sql",
             "20261025050000_46_runtime_chat_event_journal.sql",
             "20261118213000_64_kui_presentation_pin_references.sql",
         ):
@@ -269,6 +270,16 @@ async def test_communications_inbox_real_postgres(monkeypatch: pytest.MonkeyPatc
             await raw.execute(
                 "UPDATE runtime_chat_runs SET communications_attention_eligible_at=terminal_at "
                 "WHERE execution_id=$1", active_run,
+            )
+
+        # The historical schema-77/78 assertions above precede the current
+        # run-ledger contract required by the real repository below.
+        for filename in (
+            "20261128010000_79_runtime_chat_retry_receipt.sql",
+            "20261215020000_89_runtime_chat_model_connection.sql",
+        ):
+            await raw.execute(
+                (ROOT / "supabase/migrations" / filename).read_text(encoding="utf-8")
             )
 
         # Exercise actual repository and privacy authority through the canonical SQLAlchemy transaction manager
@@ -581,6 +592,7 @@ async def test_communications_inbox_real_postgres(monkeypatch: pytest.MonkeyPatc
                         public.auth_users, public.tenants CASCADE;
                     DROP FUNCTION IF EXISTS public.communications_inbox_lifecycle_guard();
                     DROP FUNCTION IF EXISTS public.runtime_chat_communications_attention_guard();
+                    DROP FUNCTION IF EXISTS public.reject_runtime_chat_model_connection_change();
                 """)
                 if await raw.fetchval(
                     "SELECT 1 FROM pg_roles WHERE rolname=$1", backend

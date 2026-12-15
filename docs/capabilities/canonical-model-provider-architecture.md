@@ -545,3 +545,10 @@ exact current owned credential/consent and bind this locator to the original
 plan and meter before AG-UI activation; no client credential ID may grant
 execution. Historical/shared automatic requests remain unbound, not certified
 for exact provider replay. Production HOLD; local/CI proof pending.
+
+KPROV-02D.3A acceptance repair: exact head f575cf6 failed the convergence
+ledger guard and real stop/replay and communications PostgreSQL proofs due to
+fixtures omitting migration 89 (jobs 152478044597 and 152478043524; independent
+review corroborated). Both fixtures now apply canonical 79 then 89, with 45
+as prerequisite in communications; cleanup removes the added trigger function.
+No production DDL or assertion change. Fresh exact-head proof pending.

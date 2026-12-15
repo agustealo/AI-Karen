@@ -130,6 +130,14 @@ async def test_real_postgres_exact_run_stop_and_terminal_race(monkeypatch):
             / "supabase/migrations/20261125030000_76_runtime_chat_unresolved_run.sql"
         ).read_text(encoding="utf-8")
         await raw.execute(unresolved_migration)
+        for filename in (
+            "20261128010000_79_runtime_chat_retry_receipt.sql",
+            "20261215020000_89_runtime_chat_model_connection.sql",
+        ):
+            await raw.execute(
+                (Path(__file__).resolve().parents[2] / "supabase/migrations" / filename)
+                .read_text(encoding="utf-8")
+            )
         await raw.execute(
             "INSERT INTO public.tenants(id) VALUES($1),($2)",
             uuid.UUID(tenant_a), uuid.UUID(tenant_b),
