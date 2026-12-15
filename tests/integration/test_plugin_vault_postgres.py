@@ -482,10 +482,12 @@ async def test_live_plugin_secret_enrollment_rotation_revoke_and_audit_rollback(
 
         await consent(high_key, True)
         # The first scanned key has no consent, yet the cursor must advance.
-        assert await catalog(limit=1) == ([], low_key)
-        assert await catalog(limit=1, after=low_key) == (
-            [(high_key, "openai", consented_model)], None,
-        )
+        first_page, cursor = await catalog(limit=1)
+        assert first_page == [] and cursor == low_key
+        assert type(cursor) is uuid.UUID
+        second_page, terminal = await catalog(limit=1, after=cursor)
+        assert second_page == [(high_key, "openai", consented_model)] and terminal is None
+        assert type(second_page[0][0]) is uuid.UUID
         assert await catalog(owner_b) == ([], None)
         foreign_owner = ChatExecutionContext(
             user_id="other-personal-owner", tenant_id=str(tenant_a),
@@ -506,7 +508,8 @@ async def test_live_plugin_secret_enrollment_rotation_revoke_and_audit_rollback(
             (high_key, "openai", consented_model),
         ], None)
         assert await exact(low_key) == low_key
-        assert await exact(high_key) == high_key
+        exact_high = await exact(high_key)
+        assert exact_high == high_key and type(exact_high) is uuid.UUID
         assert await vault.find_unambiguous_owned_model_key_candidate(
             context=owner_a, provider_id="openai", consented_model_id=consented_model,
         ) is None

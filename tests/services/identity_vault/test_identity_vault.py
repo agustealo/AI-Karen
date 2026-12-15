@@ -2709,7 +2709,10 @@ async def test_owned_consented_model_catalog_uses_same_scope_and_scanned_cursor(
     from sqlalchemy.dialects import postgresql
 
     tenant, _, context = _personal_model_owner_fixture()
-    first, second, third = (uuid.UUID(int=i) for i in (2, 3, 4))
+    class DriverUUID(uuid.UUID):
+        pass
+
+    first, second, third = (DriverUUID(int=i) for i in (2, 3, 4))
     session = AsyncMock()
     result = MagicMock()
     result.all.return_value = [
@@ -2725,6 +2728,8 @@ async def test_owned_consented_model_catalog_uses_same_scope_and_scanned_cursor(
     )
     assert candidates == [(first, "openai", "m1")]
     assert cursor == second
+    assert type(cursor) is uuid.UUID
+    assert type(candidates[0][0]) is uuid.UUID
     statement = session.execute.await_args.args[0]
     sql = str(statement.compile(dialect=postgresql.dialect()))
     where = str(statement.whereclause)
@@ -2736,4 +2741,19 @@ async def test_owned_consented_model_catalog_uses_same_scope_and_scanned_cursor(
     assert "ORDER BY credentials.id" in sql
     assert "credential_secrets" not in sql and "encrypted_value" not in sql
     assert tenant in statement.compile(dialect=postgresql.dialect()).params.values()
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["00000000-0000-4000-8000-000000000001", uuid.UUID(int=0)])
+async def test_personal_catalog_rejects_invalid_database_locator(invalid):
+    _, _, context = _personal_model_owner_fixture()
+    session = AsyncMock()
+    result = MagicMock()
+    result.all.return_value = [(invalid, "openai", {})]
+    session.execute.return_value = result
+    service = CredentialVaultService()
+    service.set_db_session(session)
+    with pytest.raises(RuntimeError, match="Invalid personal model catalog row"):
+        await service.list_owned_consented_model_key_candidates(context=context)
     session.commit.assert_not_awaited()

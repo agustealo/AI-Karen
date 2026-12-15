@@ -1652,11 +1652,14 @@ class CredentialVaultService(BaseService):
         previous = after
         for credential_id, provider, metadata in rows[:limit]:
             if (
-                type(credential_id) is not uuid.UUID or credential_id.int == 0
+                not isinstance(credential_id, uuid.UUID) or credential_id.int == 0
                 or (previous is not None and credential_id <= previous)
                 or not isinstance(provider, str)
             ):
                 raise RuntimeError("Invalid personal model catalog row")
+            # asyncpg may return a UUID subclass; normalize trusted database
+            # values to the canonical stdlib type before exporting a locator.
+            credential_id = uuid.UUID(int=credential_id.int)
             previous = credential_id
             consent = metadata.get("personal_model_chat_consent") if isinstance(metadata, dict) else None
             model = consent.get("model_id") if isinstance(consent, dict) else None
@@ -1807,7 +1810,7 @@ class CredentialVaultService(BaseService):
                 record.credential_metadata, consented_model_id
             ):
                 return None
-            return record.id, self._personal_credential_revision(record)
+            return uuid.UUID(int=record.id.int), self._personal_credential_revision(record)
 
     async def resolve_authorized_personal_model_key(
         self,
