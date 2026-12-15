@@ -29,12 +29,10 @@ class SecretManager:
         self.secrets_dir = self._resolve_secrets_dir(secrets_dir)
         self.secrets_dir.mkdir(parents=True, exist_ok=True)
         self._ensure_directory_permissions(self.secrets_dir)
-        self._migrate_legacy_secrets_if_needed()
-
         self.key_file = self.secrets_dir / ".key"
-        self.cipher = self._get_or_create_cipher()
-
         self.metadata_file = self.secrets_dir / "metadata.json"
+        self._migrate_legacy_secrets_if_needed()
+        self.cipher = self._get_or_create_cipher()
         self.metadata = self._load_metadata()
 
     def _resolve_secrets_dir(self, secrets_dir: Optional[Path]) -> Path:
@@ -74,33 +72,59 @@ class SecretManager:
                 "Unable to apply secure permissions to %s", path, exc_info=True
             )
 
+    def _has_unkeyed_artifacts(self) -> bool:
+        return self.metadata_file.exists() or any(self.secrets_dir.glob("*.enc"))
+
     def _migrate_legacy_secrets_if_needed(self) -> None:
-        if self.secrets_dir == self.legacy_secrets_dir:
-            return
-        if not self.legacy_secrets_dir.exists():
+        # The existing durable encryption key marks an initialized store.
+        # Missing ciphertext in that store may be an intentional deletion;
+        # it must never trigger an automatic import from a legacy backup.
+        if (
+            self.key_file.exists()
+            or self._has_unkeyed_artifacts()
+            or self.secrets_dir.resolve() == self.legacy_secrets_dir.resolve()
+            or not self.legacy_secrets_dir.exists()
+        ):
             return
 
-        for candidate in [
-            ".key",
-            "metadata.json",
-            *[p.name for p in self.legacy_secrets_dir.glob("*.enc")],
-        ]:
-            source = self.legacy_secrets_dir / candidate
-            target = self.secrets_dir / candidate
-            if not source.exists() or target.exists():
-                continue
-            try:
+        legacy_key = self.legacy_secrets_dir / ".key"
+        candidates = [
+            self.legacy_secrets_dir / "metadata.json",
+            *sorted(self.legacy_secrets_dir.glob("*.enc")),
+        ]
+        artifacts = [source for source in candidates if source.exists()]
+        if not legacy_key.exists():
+            if artifacts:
+                raise RuntimeError("Legacy secret store requires explicit recovery")
+            return
+
+        # Validate the encryption key before importing. Publish it last so
+        # an interrupted copy cannot be mistaken for successful bootstrap.
+        try:
+            Fernet(legacy_key.read_bytes())
+            for source in artifacts:
+                target = self.secrets_dir / source.name
+                if target.exists():
+                    raise RuntimeError("Secret bootstrap target changed")
                 shutil.copy2(source, target)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to migrate legacy secret artifact %s: %s", source, exc
-                )
+                os.chmod(target, 0o600)
+            if self.key_file.exists():
+                raise RuntimeError("Secret bootstrap target changed")
+            shutil.copy2(legacy_key, self.key_file)
+            os.chmod(self.key_file, 0o600)
+        except Exception:
+            logger.error("Legacy secret bootstrap failed; explicit recovery required")
+            raise RuntimeError("Legacy secret bootstrap failed") from None
 
     def _get_or_create_cipher(self) -> Fernet:
         if self.key_file.exists():
             with open(self.key_file, "rb") as f:
                 key = f.read()
         else:
+            if self._has_unkeyed_artifacts():
+                # Never generate an unrelated key for an existing or partially
+                # imported encrypted store.
+                raise RuntimeError("Secret store encryption key missing; explicit recovery required")
             key = Fernet.generate_key()
             with open(self.key_file, "wb") as f:
                 f.write(key)
