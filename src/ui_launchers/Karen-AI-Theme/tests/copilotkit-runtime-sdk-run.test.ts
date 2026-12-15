@@ -43,7 +43,9 @@ afterEach(() => {
 });
 
 describe("CopilotKit v2 run over canonical Karen AG-UI", () => {
-  it.each([false, true])("streams a full AG-UI run without a second model executor (attachment draft: %s)", async (attached) => {
+  it.each(["shared", "attached", "personal"] as const)("streams a full AG-UI run without a second model executor (%s)", async (mode) => {
+    const attached = mode === "attached";
+    const personal = mode === "personal";
     const refs = [
       { source_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", revision: "a".repeat(64) },
       { source_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", revision: "b".repeat(64) },
@@ -51,12 +53,16 @@ describe("CopilotKit v2 run over canonical Karen AG-UI", () => {
     const digest = createHash("sha256").update(JSON.stringify(refs.map(
       ({ revision, source_id }) => ({ revision, source_id }),
     )), "utf8").digest("hex");
-    const submissionId = attached ? "draft-v2-7-" + digest : "user_1";
+    const submissionId = attached ? "draft-v2-7-" + digest : personal ? "draft-v1-7" : "user_1";
     const messages = [{ id: submissionId, role: "user", content: "Check Karen" }];
     const hints = {
-      preferred_llm_provider: "local",
-      preferred_model: "example-local",
+      preferred_llm_provider: personal ? "openai" : "local",
+      preferred_model: personal ? "selected-model" : "example-local",
       ...(attached ? { attachment_references: refs } : {}),
+      ...(personal ? {
+        model_connection_scope: "personal",
+        personal_credential_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      } : {}),
     };
     const calls: { url: string; init?: RequestInit }[] = [];
     const reply = [
@@ -81,7 +87,8 @@ describe("CopilotKit v2 run over canonical Karen AG-UI", () => {
         expect(init?.redirect).toBe("manual");
         expect(new Headers(init?.headers).get("cookie")).toBe("kari_session=verified");
         return Response.json({
-          enabled: true, governed_history: attached, attachment_draft_submission: attached,
+          enabled: true, governed_history: attached || personal, attachment_draft_submission: attached,
+          personal_model_submission: personal,
         });
       }
       if (url === AGENT_ENDPOINT) {
@@ -114,6 +121,36 @@ describe("CopilotKit v2 run over canonical Karen AG-UI", () => {
     expect(stream).toContain("Karen test execution");
     expect(stream).toContain("RUN_FINISHED");
     expect(calls.map((call) => call.url)).toEqual([AUTH_ENDPOINT, CAPABILITIES_ENDPOINT, AGENT_ENDPOINT]);
+  });
+
+  it.each([
+    { governed_history: true },
+    { governed_history: true, personal_model_submission: false },
+    { governed_history: false, personal_model_submission: true },
+    { governed_history: true, personal_model_submission: "true" },
+  ])("rejects unavailable or malformed personal submission capability without invoking an agent (%j)", async (flags) => {
+    const calls: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === AUTH_ENDPOINT) return Response.json({
+        user_id: "user-123", tenant_id: "tenant-456", is_active: true,
+      });
+      if (url === CAPABILITIES_ENDPOINT) return Response.json({ enabled: true, ...flags });
+      throw new Error("Unexpected model request: " + url);
+    }) as typeof fetch;
+    const response = await POST(sdkRun({
+      messages: [{ id: "draft-v1-7", role: "user", content: "Check Karen" }],
+      forwardedProps: {
+        preferred_llm_provider: "openai", preferred_model: "selected-model",
+        model_connection_scope: "personal",
+        personal_credential_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      },
+    }));
+    const malformed = (flags.personal_model_submission === true && !flags.governed_history) ||
+      flags.personal_model_submission === "true";
+    expect(response.status).toBe(malformed ? 503 : 403);
+    expect(calls).toEqual([AUTH_ENDPOINT, CAPABILITIES_ENDPOINT]);
   });
 
   it("cannot start a real SDK run when the backend AG-UI feature is off", async () => {

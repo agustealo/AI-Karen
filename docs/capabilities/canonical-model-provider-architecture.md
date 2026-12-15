@@ -693,3 +693,7 @@ frontend proxy/composer activation, provider secret or deployment change.
 Controlled lifecycle/ingress/issuer regressions authored; combined CI,
 independent review, live multi-user/provider and signed-in browser proof
 required. Production HOLD.
+
+### KPROV-02D.4A — Consumer transport capability (source candidate)
+
+Authenticated AG-UI capabilities now project personal model submission support only when bridge and durable runs are enabled and the existing local qualification external policy permits it. This is not per-credential eligibility, vendor health or an execution grant. The existing CopilotKit gateway rejects explicit personal requests when support is absent, false or inconsistent; it never changes them to shared requests. The existing real SDK/HttpAgent contract test covers forwarding exact scope/locator with verified session headers and denial before agent invocation. No composer selector, persisted retry selection readback, or live provider activation yet. Fresh combined proof required. Production HOLD.

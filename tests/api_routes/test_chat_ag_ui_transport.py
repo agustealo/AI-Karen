@@ -550,12 +550,16 @@ async def test_ag_ui_rejects_unpaired_or_untrusted_model_hints(hints):
 @pytest.mark.asyncio
 async def test_ag_ui_capabilities_are_derived_from_canonical_feature_flag(monkeypatch):
     """Transport discovery is an authenticated config projection, never fake health."""
+    from ai_karen_engine.core.expression import settings
+    monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(policies=object()))
+    monkeypatch.setattr(settings, "personal_model_external_policy_allowed", lambda _: False)
     identity = {"user_id": USER, "tenant_id": TENANT_A}
     assert (
         await chat_ingress.get_ag_ui_transport_capabilities(user=identity)
     ) == {
         "enabled": True, "governed_history": False, "observed_event_journal": False,
         "attachment_draft_submission": False,
+        "personal_model_submission": False,
     }
     monkeypatch.setattr(
         chat_ingress,
@@ -567,6 +571,7 @@ async def test_ag_ui_capabilities_are_derived_from_canonical_feature_flag(monkey
     ) == {
         "enabled": False, "governed_history": False, "observed_event_journal": False,
         "attachment_draft_submission": False,
+        "personal_model_submission": False,
     }
     for bridge in (False, True):
         for durable in (False, True):
@@ -581,6 +586,30 @@ async def test_ag_ui_capabilities_are_derived_from_canonical_feature_flag(monkey
                 capabilities = await chat_ingress.get_ag_ui_transport_capabilities(user=identity)
                 assert capabilities["attachment_draft_submission"] is (bridge and durable and activated)
                 assert capabilities["governed_history"] is (bridge and durable)
+                assert capabilities["personal_model_submission"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge,durable,permitted,expected", [
+    (True, True, True, True),
+    (True, True, False, False),
+    (True, False, True, False),
+    (False, True, True, False),
+    (True, "true", True, False),
+])
+async def test_personal_model_submission_capability_is_config_only(
+    monkeypatch, bridge, durable, permitted, expected,
+):
+    from ai_karen_engine.core.expression import settings
+    monkeypatch.setattr(chat_ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=bridge, enable_ag_ui_durable_runs=durable),
+    ))
+    monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(policies=object()))
+    monkeypatch.setattr(settings, "personal_model_external_policy_allowed", lambda _: permitted)
+    result = await chat_ingress.get_ag_ui_transport_capabilities(
+        user={"user_id": USER, "tenant_id": TENANT_A},
+    )
+    assert result["personal_model_submission"] is expected
 
 
 @pytest.mark.asyncio

@@ -1015,7 +1015,19 @@ async def get_ag_ui_transport_capabilities(
     """
     _require_execution_identity(user)
     features = get_runtime_settings().features
+    from ai_karen_engine.core.expression.settings import (
+        get_expression_settings, personal_model_external_policy_allowed,
+    )
+
+    # Protocol/config support only. Individual connection authorization and
+    # current consent remain in the durable coordinator and original issuer.
+    personal_submission = (
+        features.enable_ag_ui_bridge is True
+        and getattr(features, "enable_ag_ui_durable_runs", False) is True
+        and personal_model_external_policy_allowed(get_expression_settings().policies)
+    )
     return {
+        "personal_model_submission": personal_submission,
         "enabled": bool(features.enable_ag_ui_bridge),
         "governed_history": bool(
             features.enable_ag_ui_bridge
