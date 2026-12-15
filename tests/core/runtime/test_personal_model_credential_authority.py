@@ -239,7 +239,7 @@ async def test_issuer_rejects_substituted_personal_plan_before_initial_binding(p
     elif change == "provider":
         plan.provider_constraints["provider"] = "different"
     elif change == "fallback":
-        plan.provider_constraints["eligible_providers"] = ["openai", "different"]
+        plan.provider_constraints["eligible_providers"].append("different")
     elif change == "capability":
         plan.allowed_capabilities.remove("model.personal_key.execute")
     elif change == "budget":
