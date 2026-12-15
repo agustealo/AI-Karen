@@ -1728,8 +1728,7 @@ class CredentialVaultService(BaseService):
                 return False
             policies = get_expression_settings().policies
             return (
-                policies.require_admin_for_external is False
-                and RuntimePolicyEnforcer.authorize_external_provider_execution(
+                RuntimePolicyEnforcer.authorize_external_provider_execution(
                     context=context, plan=plan, expression_policies=policies,
                 )
             )

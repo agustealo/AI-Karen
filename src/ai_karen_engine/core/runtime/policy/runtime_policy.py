@@ -473,6 +473,25 @@ class RuntimePolicyEnforcer:
             principal = context.require_authenticated_user()
         except (PermissionError, AttributeError):
             return False
+        constraints = plan.provider_constraints
+        capabilities = plan.allowed_capabilities
+        has_personal_claim = isinstance(constraints, dict) and "personal_model_credential" in constraints
+        has_personal_capability = (
+            isinstance(capabilities, (list, tuple, set))
+            and "model.personal_key.execute" in capabilities
+        )
+        if has_personal_claim or has_personal_capability:
+            from ai_karen_engine.core.expression.settings import personal_model_external_policy_allowed
+
+            binding = vars(context).get("_runtime_model_authority")
+            # The owner policy is never an alternative permission for ordinary
+            # shared calls. Require the exact previously bound personal root.
+            return bool(
+                has_personal_claim and has_personal_capability
+                and personal_model_external_policy_allowed(expression_policies)
+                and isinstance(binding, tuple) and len(binding) == 2
+                and context.original_runtime_model_plan(binding[1]) is plan
+            )
         require_admin = getattr(expression_policies, "require_admin_for_external", None)
         if require_admin is False:
             return True
@@ -944,13 +963,14 @@ class RuntimePolicyEnforcer:
 
         No caller-supplied credential ID, second policy decision, provider
         fallback or secret lookup. This initial contract is deliberately
-        limited to low-risk ordinary direct chat, and is not wired to ingress.
-        The existing deployment external-execution policy remains authoritative.
+        limited to low-risk ordinary direct chat during local qualification.
+        The distinct owner-execution policy and master network restriction remain authoritative.
         """
         from ai_karen_engine.auth.rbac_middleware import get_rbac_manager
-        from ai_karen_engine.config.runtime import local_only_mode_enabled
         from ai_karen_engine.config.llm_provider_config import get_provider_config_manager
-        from ai_karen_engine.core.expression.settings import get_expression_settings
+        from ai_karen_engine.core.expression.settings import (
+            get_expression_settings, personal_model_external_policy_allowed,
+        )
         from ai_karen_engine.core.model_runtime.provider_registry_service import (
             get_provider_registry_service,
         )
@@ -1003,14 +1023,7 @@ class RuntimePolicyEnforcer:
             raise PermissionError(denial)
 
         def external_policy_permits_personal() -> bool:
-            policies = get_expression_settings().policies
-            # No implicit bypass of the operator's existing admin-only policy.
-            # A separate personal-vs-shared external policy is future work.
-            return (
-                not local_only_mode_enabled()
-                and policies.allow_external_engines is True
-                and policies.require_admin_for_external is False
-            )
+            return personal_model_external_policy_allowed(get_expression_settings().policies)
 
         def target_eligible() -> bool:
             endpoint = get_provider_registry_service().get_personal_model_provider_endpoint(provider_id)

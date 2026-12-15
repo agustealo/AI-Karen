@@ -605,3 +605,26 @@ still deliberately strips untrusted personal capability requests, and no
 consumer call site selects this issuer yet. Explicit personal connection
 selection, scoped discovery/consent, operator policy separation and actual
 signed-in activation/proof remain required. Production HOLD.
+
+### KPROV-02C.4 — Explicit personal connection selection (local qualification source)
+
+The canonical direct HTTP and SSE requests accept a typed
+`model_connection_scope: "shared" | "personal"` (default shared). A personal
+request must name an exact provider/model; no defaults, aliases, metadata
+grants or inferred credential choice. The canonical decision pipeline
+selects the original personal issuer only for eligible low-risk direct
+chat; denial produces a bounded error without approval or shared fallback.
+ChatRuntime consumes that issuer's exact plan; original meter/Vault and
+transport fences remain. Attachment, explicit memory-save, tool/workflow
+and search selection are outside this initial slice.
+
+Operator policy now distinguishes owner-key external inference from shared
+external inference. Canonical expression config `policies.allow_personal_external`
+defaults false, requires literal true, the existing master `allow_external`
+and local/development (not production or local-only mode). This does not
+change `require_admin_for_external` for shared credentials or authorize
+infrastructure changes. No deployment/default configuration was changed.
+AG-UI and consumer controls deliberately remain unavailable until scope
+selection is bound to the durable submission/replay contract and credential
+inventory/consent. Controlled request, issuer and rejection tests authored;
+not signed-in vendor acceptance. Production HOLD.

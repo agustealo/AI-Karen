@@ -1725,8 +1725,13 @@ async def _personal_model_resolution_fixture(monkeypatch, *, tenant=None, creden
         request_id="request-1", correlation_id="correlation-1", authenticated_user=principal,
     )
     monkeypatch.setattr(runtime, "local_only_mode_enabled", lambda: False)
+    monkeypatch.setattr(runtime, "production_environment_declared", lambda: False)
+    monkeypatch.setattr(runtime, "get_runtime_settings", lambda: runtime.RuntimeSettings(environment=runtime.Environment.LOCAL))
     monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(
-        policies=SimpleNamespace(allow_external_engines=True, require_admin_for_external=False),
+        policies=SimpleNamespace(
+            allow_external_engines=True, require_admin_for_external=True,
+            allow_personal_external_engines=True,
+        ),
     ))
     config = SimpleNamespace(enabled=True, chat_enabled=True, chat_model_visibility={})
     monkeypatch.setattr(llm_provider_config, "get_provider_config_manager",

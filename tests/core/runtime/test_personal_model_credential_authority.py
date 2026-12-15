@@ -133,11 +133,16 @@ def personal_admission(monkeypatch):
         requested_duration_ms=1000, roles=["super_admin"],
         permissions=["admin"], requested_capabilities=["network_access"],
     )
-    policies = SimpleNamespace(allow_external_engines=True, require_admin_for_external=False)
+    policies = SimpleNamespace(
+        allow_external_engines=True, require_admin_for_external=True,
+        allow_personal_external_engines=True,
+    )
     config = SimpleNamespace(enabled=True, chat_enabled=True, chat_model_visibility={})
     candidate = AsyncMock(return_value=uuid4())
     session = AsyncMock()
     monkeypatch.setattr(runtime, "local_only_mode_enabled", lambda: False)
+    monkeypatch.setattr(runtime, "production_environment_declared", lambda: False)
+    monkeypatch.setattr(runtime, "get_runtime_settings", lambda: runtime.RuntimeSettings(environment=runtime.Environment.LOCAL))
     monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(policies=policies))
     monkeypatch.setattr(llm_provider_config, "get_provider_config_manager",
                         lambda: SimpleNamespace(get_provider=lambda _id: config))
@@ -187,7 +192,7 @@ async def test_personal_admission_commits_exact_credential_in_original_policy(pe
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", [
-    "no_consent", "disabled", "hidden", "external_disabled", "admin_only",
+    "no_consent", "disabled", "hidden", "external_disabled", "personal_disabled",
     "wrong_actor", "tool", "attachment", "forbidden", "high_risk",
     "forged_capability", "revoked_session",
 ])
@@ -201,8 +206,8 @@ async def test_personal_admission_rejects_unqualified_or_untrusted_requests(pers
         f.config.chat_model_visibility = {"selected": False}
     elif case == "external_disabled":
         f.policies.allow_external_engines = False
-    elif case == "admin_only":
-        f.policies.require_admin_for_external = True
+    elif case == "personal_disabled":
+        f.policies.allow_personal_external_engines = False
     elif case == "wrong_actor":
         f.request.user_id = "another-user"
     elif case == "tool":
@@ -348,7 +353,8 @@ async def test_canonical_gateway_dispatches_only_issued_personal_transport(perso
     monkeypatch.setattr(engine_module, "stream_provider_endpoint", stream_once)
     settings = ExpressionSettings()
     settings.policies.allow_external_engines = True
-    settings.policies.require_admin_for_external = False
+    settings.policies.require_admin_for_external = True
+    settings.policies.allow_personal_external_engines = True
     settings.engines["cloud"].enabled = True
     gateway = ExpressionGateway(settings)
     result = await gateway.generate(task)
@@ -402,3 +408,92 @@ async def test_personal_gateway_does_not_fallback_when_cloud_engine_disabled(per
         await gateway_module.ExpressionGateway(settings).generate(task)
     forbidden_engine.assert_not_called()
     assert meter.model_calls == 0
+
+@pytest.mark.asyncio
+async def test_explicit_personal_selection_uses_original_issuer_not_cognitive_claim(personal_admission):
+    from ai_karen_engine.core.runtime.decision_pipeline import RuntimeDecisionPipeline
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+    from ai_karen_engine.core.runtime.chat_runtime_contract import PersonalModelAdmissionDenied
+
+    f = personal_admission
+    pipeline = RuntimeDecisionPipeline(policy=f.issuer)
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": "Hello"}], context=f.context,
+        preferred_provider="openai", preferred_model="selected", model_connection_scope="personal",
+    )
+    cognitive = ExecutionDecision(
+        intent="general_assist", required_capabilities=["network_access"],
+        max_model_calls=2, max_steps=0, time_budget_ms=1000,
+    )
+    policy = await pipeline._evaluate_execution_policy(request, cognitive)
+    selected = pipeline._apply_execution_policy(cognitive, policy)
+    plan = ChatRuntime._build_authorized_plan(None, request, selected)
+    meter = ExecutionBudgetMeter(plan.budget)
+    f.context.bind_runtime_model_authority(plan, meter)
+    assert plan.provider_constraints["personal_model_credential"]["credential_id"] == str(f.candidate.return_value)
+    assert plan.degraded_allowed is False
+    assert f.issuer.authorize_external_provider_execution(
+        context=f.context, plan=plan, expression_policies=f.policies,
+    )
+    f.policies.allow_personal_external_engines = False
+    assert not f.issuer.authorize_external_provider_execution(
+        context=f.context, plan=plan, expression_policies=f.policies,
+    )
+    with pytest.raises(PersonalModelAdmissionDenied):
+        await pipeline._evaluate_execution_policy(request, cognitive)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing_model", "not_enabled", "production", "local_only", "attachment", "search", "wrong_topology"])
+async def test_personal_selection_denies_without_generic_policy_fallback(personal_admission, monkeypatch, case):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.config import runtime
+    from ai_karen_engine.core.runtime.decision_pipeline import RuntimeDecisionPipeline
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+    from ai_karen_engine.core.runtime.chat_runtime_contract import PersonalModelAdmissionDenied
+
+    f = personal_admission
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": "Hello"}], context=f.context,
+        preferred_provider="openai", preferred_model="selected", model_connection_scope="personal",
+    )
+    cognitive = ExecutionDecision(intent="general_assist", max_model_calls=1)
+    if case == "missing_model":
+        request.preferred_model = None
+    elif case == "not_enabled":
+        f.policies.allow_personal_external_engines = False
+    elif case == "production":
+        monkeypatch.setattr(runtime, "production_environment_declared", lambda: True)
+    elif case == "local_only":
+        monkeypatch.setattr(runtime, "local_only_mode_enabled", lambda: True)
+    elif case == "attachment":
+        request.attachment_references = [{"id": "attachment"}]
+    elif case == "search":
+        request.search_retrieval_options = object()
+    elif case == "wrong_topology":
+        cognitive.topology = ExecutionTopology.WORKFLOW
+    generic = AsyncMock(side_effect=AssertionError("personal denial must not evaluate shared plan"))
+    monkeypatch.setattr(f.issuer, "evaluate", generic)
+    pipeline = RuntimeDecisionPipeline(policy=f.issuer)
+    with pytest.raises(PersonalModelAdmissionDenied):
+        await pipeline._evaluate_execution_policy(request, cognitive)
+    generic.assert_not_awaited()
+    f.candidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_personal_opt_in_never_authorizes_shared_external_plan(personal_admission):
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+    f = personal_admission
+    decision = await f.issuer.evaluate(f.request)
+    f.issuer.bind_chat_model_policy(context=f.context, decision=decision)
+    plan = decision.to_authorized_plan()
+    meter = ExecutionBudgetMeter(plan.budget)
+    f.context.bind_runtime_model_authority(plan, meter)
+    assert f.policies.require_admin_for_external is True
+    assert not f.issuer.authorize_external_provider_execution(
+        context=f.context, plan=plan, expression_policies=f.policies,
+    )
+    f.candidate.assert_not_awaited()
