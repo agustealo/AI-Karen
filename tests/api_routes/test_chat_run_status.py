@@ -725,3 +725,48 @@ async def test_connection_view_projects_only_owner_binding(monkeypatch, outcome,
     args, kwargs = read.await_args
     assert (args[0].tenant_id, args[0].user_id, args[0].conversation_id) == (TENANT, OWNER, THREAD)
     assert kwargs == {"submission_id": "draft-v1-8"}
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view,outcome", [
+    (None, "ordinary"), ("admission", "ordinary"),
+    ("connection", "same_principal"), ("connection", "foreign"),
+    ("connection", "revoked"),
+])
+async def test_connection_status_dependency_requests_original_session_witness(monkeypatch, view, outcome):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.auth.models import UserData
+
+    ordinary = {"user_id": OWNER, "tenant_id": TENANT}
+    principal = UserData(user_id=OWNER, tenant_id=TENANT, is_active=True, is_verified=True)
+    witness = (principal, object())
+    vars(principal)["_runtime_session_witness"] = witness
+    if outcome == "foreign":
+        principal = UserData(user_id="22222222-2222-2222-2222-222222222222",
+                             tenant_id=TENANT, is_active=True, is_verified=True)
+    authenticate = AsyncMock(return_value=principal,
+                             side_effect=HTTPException(status_code=401, detail="revoked")
+                             if outcome == "revoked" else None)
+    monkeypatch.setattr(ingress, "get_chat_execution_context", authenticate)
+    request = SimpleNamespace()
+    if outcome in {"foreign", "revoked"}:
+        with pytest.raises(HTTPException) as caught:
+            await ingress._ag_ui_submission_status_principal(request, user=ordinary, view=view)
+        assert caught.value.status_code == (403 if outcome == "foreign" else 401)
+    else:
+        result = await ingress._ag_ui_submission_status_principal(request, user=ordinary, view=view)
+        if outcome == "ordinary":
+            assert result is ordinary
+        else:
+            assert result is principal
+            assert vars(result)["_runtime_session_witness"] is witness
+            context = ingress._execution_context(
+                user=result, session_id=THREAD, conversation_id=THREAD,
+                request_id="request", correlation_id="correlation",
+            )
+            assert context.authenticated_user is principal
+    if outcome == "ordinary":
+        authenticate.assert_not_awaited()
+    else:
+        authenticate.assert_awaited_once_with(request)

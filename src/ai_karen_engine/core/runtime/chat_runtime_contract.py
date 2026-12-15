@@ -704,9 +704,12 @@ class ChatExecutionRequest:
         ctx = self.context
         denial = "personal_model_chat_admission_denied"
         try:
+            # Narrow the optional runtime binding before reading its fields.
+            # Keep exact types: subclassed/caller-owned lookalikes are denied.
+            if not isinstance(selection, ChatRunModelSelection) or type(selection) is not ChatRunModelSelection:
+                raise PersonalModelAdmissionDenied(denial)
             if (
                 type(lease) is not ChatRunLease
-                or type(selection) is not ChatRunModelSelection
                 or (lease.tenant_id, lease.user_id, lease.conversation_id,
                     lease.request_id, lease.correlation_id)
                 != (ctx.tenant_id, ctx.user_id, ctx.conversation_id,

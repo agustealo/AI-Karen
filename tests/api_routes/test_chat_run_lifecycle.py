@@ -998,3 +998,58 @@ async def test_coordinator_passes_exact_model_connection_locator_after_ownership
         correlation_id=CORRELATION_ID, submission_id="draft-v1-1",
         submitted_text="Hello", model_selection=selection,
     )
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["current", "revoked", "substitution", "disabled", "session_revoked", "unbound"])
+async def test_connection_recovery_requires_fresh_session_and_exact_current_consent(monkeypatch, case):
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from ai_karen_engine.core.expression import settings
+    from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunModelSelection
+    from ai_karen_engine.services.identity_vault import credential_vault_service
+
+    ctx = context()
+    selection = ChatRunModelSelection("personal", "openai", "m1", uuid4())
+    candidate = AsyncMock(return_value=selection.credential_id)
+    if case == "revoked":
+        candidate.return_value = None
+    elif case == "substitution":
+        candidate.return_value = uuid4()
+    session = AsyncMock(side_effect=PermissionError("revoked") if case == "session_revoked" else None)
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_attachment_session", session)
+    monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(policies=object()))
+    monkeypatch.setattr(settings, "personal_model_external_policy_allowed", lambda _: case != "disabled")
+    monkeypatch.setattr(credential_vault_service, "get_credential_vault_service",
+                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=candidate))
+    repo = SimpleNamespace(read_submission_model_connection=AsyncMock(return_value=(
+        "prepared_retry", "draft-v1-7", None if case == "unbound" else selection,
+    )))
+    coordinator = ChatRunCoordinator(repo)
+    if case == "session_revoked":
+        with pytest.raises(PermissionError):
+            await coordinator.read_submission_model_connection(ctx, submission_id="draft-v1-8")
+        repo.read_submission_model_connection.assert_not_awaited()
+    else:
+        result = await coordinator.read_submission_model_connection(ctx, submission_id="draft-v1-8")
+        assert result["binding_source"] == "prepared_retry"
+        assert result["source_submission_id"] == "draft-v1-7"
+        assert result["model_connection_selection"] is (None if case == "unbound" else selection)
+        assert result["connection_check"] == (
+            "current_consent" if case == "current" else
+            "not_applicable" if case == "unbound" else "unavailable"
+        )
+        repo.read_submission_model_connection.assert_awaited_once_with(
+            tenant_id=TENANT_A, user_id=USER_A, conversation_id=THREAD,
+            submission_id="draft-v1-8",
+        )
+    session.assert_awaited_once()
+    if case in {"disabled", "session_revoked", "unbound"}:
+        candidate.assert_not_awaited()
+    else:
+        candidate.assert_awaited_once_with(
+            context=ctx, provider_id="openai", consented_model_id="m1",
+            expected_credential_id=selection.credential_id,
+        )

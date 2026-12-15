@@ -1945,11 +1945,27 @@ async def get_ag_ui_chat_run_status(
     return await _read_ag_ui_status(thread_id, run_id, user, by_submission=False)
 
 
+async def _ag_ui_submission_status_principal(
+    request: Request,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+    view: Optional[Literal["admission", "connection"]] = None,
+) -> Dict[str, Any]:
+    """Private connection recovery requires the original fresh session witness."""
+    if view != "connection":
+        return user
+    principal = await get_chat_execution_context(request)
+    # Preserve existing ordinary status auth and deny inconsistent identity
+    # across the two canonical authentication observations.
+    if _require_execution_identity(principal) != _require_execution_identity(user):
+        raise HTTPException(status_code=403, detail="Authenticated identity changed")
+    return principal
+
+
 @router.get("/chat/ag-ui/submissions/{thread_id}/{submission_id}/status")
 async def get_ag_ui_chat_submission_status(
     thread_id: str,
     submission_id: str,
-    user: Dict[str, Any] = Depends(bypass_user_context_func),
+    user: Dict[str, Any] = Depends(_ag_ui_submission_status_principal),
     view: Optional[Literal["admission", "connection"]] = None,
 ):
     """Observe the exact original submission without starting another execution."""
