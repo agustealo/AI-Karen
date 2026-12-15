@@ -571,8 +571,13 @@ async def test_live_plugin_secret_enrollment_rotation_revoke_and_audit_rollback(
                 await issue(low_key)
             assert await resolution_count() == 0
 
-            # Rotation removes consent before the old issued plan can use the replacement key.
+            # Restoring identical consent never resurrects an earlier grant.
             await consent(low_key, True)
+            with pytest.raises(PermissionError, match="Personal model credential execution denied"):
+                await vault.resolve_authorized_personal_model_key(**before_opt_out)
+            assert await resolution_count() == 0
+
+            # Rotation removes consent before the old issued plan can use the replacement key.
             before_rotation = await issue(low_key)
             assert await vault.rotate_owned_credential(
                 low_key, [CredentialSecretCreate(secret_type="api_key",
@@ -584,8 +589,15 @@ async def test_live_plugin_secret_enrollment_rotation_revoke_and_audit_rollback(
                 await vault.resolve_authorized_personal_model_key(**before_rotation)
             assert await resolution_count() == 0
 
-            # A different still-consented key cannot replace a revoked locator.
+            # Even re-consenting the same locator/model after rotation must deny
+            # the old unused grant; the replacement remains eligible for NEW issuance.
             await consent(low_key, True)
+            assert await exact(low_key) == low_key
+            with pytest.raises(PermissionError, match="Personal model credential execution denied"):
+                await vault.resolve_authorized_personal_model_key(**before_rotation)
+            assert await resolution_count() == 0
+
+            # A different still-consented key cannot replace a revoked locator.
             before_revoke = await issue(low_key)
             assert await vault.revoke_owned_credential(low_key, tenant_a, owner, reason="catalog_proof") is True
             assert await exact(low_key) is None

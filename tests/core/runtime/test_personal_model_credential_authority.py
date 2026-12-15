@@ -149,8 +149,13 @@ def personal_admission(monkeypatch):
     monkeypatch.setattr(provider_registry_service, "get_provider_registry_service",
                         lambda: SimpleNamespace(get_personal_model_provider_endpoint=lambda provider: SimpleNamespace(
                             provider_id=provider, enabled=True, fallback_eligible=False)))
+    async def snapshot(**kwargs):
+        locator = await candidate(**kwargs)
+        return (locator, "2026-01-01T00:00:00.000000+00:00") if locator is not None else None
+
     monkeypatch.setattr(credential_vault_service, "get_credential_vault_service",
-                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=candidate))
+                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=candidate,
+                                                read_owned_model_key_authorization_snapshot=snapshot))
     monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_attachment_session", session)
     return SimpleNamespace(
         context=context, request=request, policies=policies, config=config,
@@ -178,6 +183,7 @@ async def test_personal_admission_commits_exact_credential_in_original_policy(pe
     assert plan.provider_constraints["personal_model_credential"] == {
         "credential_id": str(f.candidate.return_value), "provider_id": "openai", "model_id": "selected",
     }
+    assert plan.provider_constraints["personal_model_credential_revision"] == "2026-01-01T00:00:00.000000+00:00"
     assert plan.budget.max_model_calls == 1
     assert plan.budget.max_tool_calls == plan.budget.max_reasoning_steps == 0
     assert plan.budget.max_duration_ms == 1000
@@ -230,7 +236,7 @@ async def test_personal_admission_rejects_unqualified_or_untrusted_requests(pers
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["key", "model", "provider", "fallback", "capability", "budget"])
+@pytest.mark.parametrize("change", ["key", "revision", "model", "provider", "fallback", "capability", "budget"])
 async def test_issuer_rejects_substituted_personal_plan_before_initial_binding(personal_admission, change):
     from uuid import uuid4
 
@@ -239,6 +245,8 @@ async def test_issuer_rejects_substituted_personal_plan_before_initial_binding(p
     plan = decision.to_authorized_plan()
     if change == "key":
         plan.provider_constraints["personal_model_credential"]["credential_id"] = str(uuid4())
+    elif change == "revision":
+        plan.provider_constraints["personal_model_credential_revision"] = "substituted"
     elif change == "model":
         plan.provider_constraints["model"] = "different"
     elif change == "provider":

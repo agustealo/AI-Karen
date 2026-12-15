@@ -330,6 +330,7 @@ class PolicyDecision:
                             "personal_model_credential": deepcopy(
                                 self.runtime_constraints["personal_model_credential"]
                             ),
+                            "personal_model_credential_revision": self.runtime_constraints["personal_model_credential_revision"],
                         }
                         if self.allowed and "personal_model_credential" in self.runtime_constraints
                         else {}
@@ -1104,14 +1105,20 @@ class RuntimePolicyEnforcer:
             )
             # Recheck actual owner; a cognitive capability is not object access.
             await get_conversation_runtime_gateway().require_owned_conversation(context)
-        credential_id = await get_credential_vault_service().find_unambiguous_owned_model_key_candidate(
+        snapshot = await get_credential_vault_service().read_owned_model_key_authorization_snapshot(
             context=context, provider_id=provider_id, consented_model_id=model_id,
             **({"expected_credential_id": expected_credential_id}
                if expected_credential_id is not None else {}),
         )
         if (
-            not isinstance(credential_id, UUID) or credential_id.int == 0
-            or (expected_credential_id is not None and credential_id != expected_credential_id)
+            not isinstance(snapshot, tuple) or len(snapshot) != 2
+            or not isinstance(snapshot[0], UUID) or snapshot[0].int == 0
+            or not isinstance(snapshot[1], str) or not snapshot[1] or len(snapshot[1]) > 64
+        ):
+            raise PermissionError(denial)
+        credential_id, credential_revision = snapshot
+        if (
+            (expected_credential_id is not None and credential_id != expected_credential_id)
             or not external_policy_permits_personal() or not target_eligible()
             or context.require_authenticated_user() is not principal
             or "_runtime_policy_issuance" in vars(context)
@@ -1147,6 +1154,7 @@ class RuntimePolicyEnforcer:
         decision.runtime_constraints["personal_model_credential"] = {
             "credential_id": str(credential_id), "provider_id": provider_id, "model_id": model_id,
         }
+        decision.runtime_constraints["personal_model_credential_revision"] = credential_revision
         # Exactly the selected evaluator decision is frozen and bound. The
         # downstream canonical plan/meter must still be bound by ChatRuntime.
         decision = self._finalize_model_policy(request, decision)
@@ -1379,6 +1387,9 @@ class RuntimePolicyEnforcer:
             )
             if personal_claim is None:
                 if has_personal_claim or (
+                    isinstance(proposed_provider, dict)
+                    and "personal_model_credential_revision" in proposed_provider
+                ) or (
                     isinstance(plan.allowed_capabilities, (list, tuple, set))
                     and "model.personal_key.execute" in plan.allowed_capabilities
                 ):

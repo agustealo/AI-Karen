@@ -440,6 +440,11 @@ class CredentialVaultService(BaseService):
         tenant_id: uuid.UUID,
         user_id: str,
     ) -> Credential:
+        if (
+            credential_data.credential_type == self._OWNED_MODEL_CREDENTIAL_TYPE
+            and "personal_model_chat_consent" in credential_data.credential_metadata
+        ):
+            raise PermissionError("Personal model chat consent requires owner confirmation")
         await self._check_rate_limit(tenant_id, user_id, "credential_create")
         async with self._session_scope() as session:
             provider = await self._tenant_entity(
@@ -1200,7 +1205,11 @@ class CredentialVaultService(BaseService):
                     patch["credential_metadata"] = replacement
             for field, value in patch.items():
                 setattr(credential, field, self._enum_value(value))
-            credential.updated_at = datetime.utcnow()
+            credential.updated_at = (
+                self._advance_personal_credential_revision(credential)
+                if credential.credential_type == self._OWNED_MODEL_CREDENTIAL_TYPE
+                else datetime.utcnow()
+            )
             await self._audit(
                 session,
                 tenant_id=tenant_id,
@@ -1297,7 +1306,11 @@ class CredentialVaultService(BaseService):
                 metadata = dict(credential.credential_metadata or {})
                 metadata.pop("personal_model_chat_consent", None)
                 credential.credential_metadata = metadata
-            credential.updated_at = datetime.utcnow()
+            credential.updated_at = (
+                self._advance_personal_credential_revision(credential)
+                if credential.credential_type == self._OWNED_MODEL_CREDENTIAL_TYPE
+                else datetime.utcnow()
+            )
             new_hash = hashlib.sha256(new_secrets[0].encrypted_value.encode()).hexdigest()
             await self._audit(
                 session,
@@ -1342,7 +1355,11 @@ class CredentialVaultService(BaseService):
                 metadata = dict(credential.credential_metadata or {})
                 metadata.pop("personal_model_chat_consent", None)
                 credential.credential_metadata = metadata
-            credential.updated_at = datetime.utcnow()
+            credential.updated_at = (
+                self._advance_personal_credential_revision(credential)
+                if credential.credential_type == self._OWNED_MODEL_CREDENTIAL_TYPE
+                else datetime.utcnow()
+            )
             await self._audit(
                 session,
                 tenant_id=tenant_id,
@@ -1542,7 +1559,7 @@ class CredentialVaultService(BaseService):
             else:
                 metadata.pop("personal_model_chat_consent", None)
             credential.credential_metadata = metadata
-            credential.updated_at = datetime.now(timezone.utc)
+            credential.updated_at = self._advance_personal_credential_revision(credential)
             await self._audit(
                 session,
                 tenant_id=tenant_id,
@@ -1649,14 +1666,58 @@ class CredentialVaultService(BaseService):
         # legitimately have a successor; no global completeness claim.
         return candidates, previous if len(rows) > limit else None
 
+    @staticmethod
+    def _personal_credential_revision(credential: Credential) -> Optional[str]:
+        """Canonical existing mutation marker; never read or hash secret material."""
+        stamp = getattr(credential, "updated_at", None)
+        if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+            return None
+        return stamp.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+    @staticmethod
+    def _advance_personal_credential_revision(credential: Credential) -> datetime:
+        """Advance the locked row monotonically, including clock rollback."""
+        now = datetime.now(timezone.utc)
+        prior = getattr(credential, "updated_at", None)
+        if isinstance(prior, datetime) and prior.utcoffset() is not None:
+            now = max(now, prior.astimezone(timezone.utc) + timedelta(microseconds=1))
+        return now
+
     async def find_unambiguous_owned_model_key_candidate(
+        self, *, context: "ChatExecutionContext", provider_id: str,
+        consented_model_id: Optional[str] = None,
+        expected_credential_id: Optional[uuid.UUID] = None,
+    ) -> Optional[uuid.UUID]:
+        """Locator-only compatibility projection; never grants key release."""
+        snapshot = await self._find_owned_model_key_snapshot(
+            context=context, provider_id=provider_id, consented_model_id=consented_model_id,
+            expected_credential_id=expected_credential_id,
+        )
+        return snapshot[0] if snapshot is not None else None
+
+    async def read_owned_model_key_authorization_snapshot(
+        self, *, context: "ChatExecutionContext", provider_id: str,
+        consented_model_id: str, expected_credential_id: Optional[uuid.UUID] = None,
+    ) -> Optional[tuple[uuid.UUID, str]]:
+        """Host-only exact locator and revision from one consented row observation."""
+        if not isinstance(consented_model_id, str) or not consented_model_id:
+            raise PermissionError("Personal model credential candidate denied")
+        snapshot = await self._find_owned_model_key_snapshot(
+            context=context, provider_id=provider_id, consented_model_id=consented_model_id,
+            expected_credential_id=expected_credential_id,
+        )
+        if snapshot is None or snapshot[1] is None:
+            return None
+        return snapshot[0], snapshot[1]
+
+    async def _find_owned_model_key_snapshot(
         self,
         *,
         context: "ChatExecutionContext",
         provider_id: str,
         consented_model_id: Optional[str] = None,
         expected_credential_id: Optional[uuid.UUID] = None,
-    ) -> Optional[uuid.UUID]:
+    ) -> Optional[tuple[uuid.UUID, Optional[str]]]:
         """Find an exact or sole active owned model key without reading secrets.
 
         This is a host-only metadata lookup, NOT user consent, an execution
@@ -1746,7 +1807,7 @@ class CredentialVaultService(BaseService):
                 record.credential_metadata, consented_model_id
             ):
                 return None
-            return record.id
+            return record.id, self._personal_credential_revision(record)
 
     async def resolve_authorized_personal_model_key(
         self,
@@ -1850,6 +1911,7 @@ class CredentialVaultService(BaseService):
             or "model.personal_key.execute" not in plan.allowed_capabilities
             or not isinstance(constraints, dict)
             or constraints.get("personal_model_credential") != exact_grant
+            or not isinstance(constraints.get("personal_model_credential_revision"), str)
             or constraints.get("external_allowed") is not True
             or constraints.get("local_only") is not False
             or not isinstance(constraints.get("eligible_providers"), (list, tuple, set))
@@ -1915,6 +1977,8 @@ class CredentialVaultService(BaseService):
                 or credential.credential_type != self._OWNED_MODEL_CREDENTIAL_TYPE
                 or credential.status != CredentialStatus.ACTIVE.value
                 or credential.provider_id != provider.id
+                or self._personal_credential_revision(credential)
+                != constraints["personal_model_credential_revision"]
                 # A previously issued plan cannot outlive owner opt-out,
                 # rotation (which clears consent), or a changed model choice.
                 # Check the same locked record before decryption or audit.

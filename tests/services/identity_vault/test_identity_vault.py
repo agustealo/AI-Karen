@@ -1749,8 +1749,8 @@ async def _personal_model_resolution_fixture(monkeypatch, *, tenant=None, creden
                         lambda: SimpleNamespace(get_personal_model_provider_endpoint=lambda provider: SimpleNamespace(
                             provider_id=provider, enabled=True, fallback_eligible=False)))
     monkeypatch.setattr(credential_vault_service, "get_credential_vault_service",
-                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=AsyncMock(
-                            return_value=credential_id)))
+                        lambda: SimpleNamespace(read_owned_model_key_authorization_snapshot=AsyncMock(
+                            return_value=(credential_id, "2026-01-01T00:00:00.000000+00:00"))))
     monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_attachment_session", AsyncMock())
     issuer = RuntimePolicyEnforcer()
     decision = await issuer.evaluate_personal_model_chat(
@@ -1891,6 +1891,7 @@ async def test_personal_model_credential_resolution_audit_commit_precedes_plaint
         id=credential_id, tenant_id=tenant, provider_id=provider_db_id,
         created_by="alice", credential_type="model_api_key", status="active",
         expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        updated_at=datetime.fromisoformat(plan.provider_constraints["personal_model_credential_revision"]),
         credential_metadata={
             "personal_model_chat_consent": {"enabled": True, "model_id": "gpt-4o-mini"},
         },
@@ -1967,6 +1968,7 @@ async def test_personal_model_credential_resolution_rejects_invalid_row_integrit
         id=credential_id, tenant_id=tenant, provider_id=provider_db_id,
         created_by="alice", credential_type="model_api_key", status="active",
         expires_at=None, secrets=[secret],
+        updated_at=datetime.fromisoformat(plan.provider_constraints["personal_model_credential_revision"]),
         credential_metadata={
             "personal_model_chat_consent": {"enabled": True, "model_id": "gpt-4o-mini"},
         },
@@ -1992,6 +1994,11 @@ async def test_personal_model_credential_resolution_rejects_invalid_row_integrit
     with pytest.raises(PermissionError, match="execution denied"):
         await service.resolve_authorized_personal_model_key(**kwargs)
     record.status = original
+    previous_revision = record.updated_at
+    record.updated_at = previous_revision + timedelta(microseconds=1)
+    with pytest.raises(PermissionError, match="execution denied"):
+        await service.resolve_authorized_personal_model_key(**kwargs)
+    record.updated_at = previous_revision
     record.expires_at = datetime.utcnow()  # Naive timestamps are not trusted.
     with pytest.raises(PermissionError, match="execution denied"):
         await service.resolve_authorized_personal_model_key(**kwargs)
@@ -2032,6 +2039,7 @@ async def test_personal_model_key_release_rechecks_current_owner_consent(
         id=credential_id, tenant_id=tenant, provider_id=provider_id,
         created_by="alice", credential_type="model_api_key", status="active",
         expires_at=None, credential_metadata=metadata,
+        updated_at=datetime.fromisoformat(plan.provider_constraints["personal_model_credential_revision"]),
         secrets=[SimpleNamespace(
             tenant_id=tenant, credential_id=credential_id,
             secret_type="api_key", encrypted_value="opaque-encrypted-text",
