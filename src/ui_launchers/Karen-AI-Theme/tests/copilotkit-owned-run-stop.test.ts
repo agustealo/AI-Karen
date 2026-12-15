@@ -541,3 +541,50 @@ describe("CopilotKit governed draft retry gateway", () => {
     expect(seen).toEqual([AUTH, FLAGS]);
   });
 });
+
+
+
+describe("owner-scoped connection recovery", () => {
+  it.each(["valid", "invalid_predecessor", "foreign", "invalid_secret", "unbound"])(
+    "projects only causal connection evidence (%s)", async (outcome) => {
+      const calls: string[] = [];
+      const endpoint = "/submissions/" + THREAD + "/draft-v1-8/status?view=connection";
+      const target = "http://api:8000/api/chat/ag-ui" + endpoint;
+      const selection = { scope: "personal", provider: "openai", model: "m1",
+        credential_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
+      const receipt = {
+        submissionId: "draft-v1-8", binding_source: "prepared_retry",
+        source_submission_id: outcome === "invalid_predecessor" ? "draft-v1-2" : "draft-v1-7",
+        model_connection_selection: outcome === "unbound" ? null :
+          outcome === "invalid_secret" ? { ...selection, secret: "private" } : selection,
+        connection_check: outcome === "unbound" ? "not_applicable" : "unavailable",
+      };
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push(url);
+        expect(init?.redirect).toBe("manual");
+        if (url === AUTH) return Response.json({ user_id: "owner", tenant_id: "tenant", is_active: true });
+        if (url === FLAGS) return Response.json({ enabled: true, governed_history: true });
+        if (url === target) {
+          expect(new Headers(init?.headers).get("cookie")).toBe("kari_session=owner");
+          expect(new Headers(init?.headers).has("x-user-id")).toBe(false);
+          return outcome === "foreign" ? Response.json({ detail: "private" }, { status: 403 })
+            : Response.json(receipt);
+        }
+        throw new Error("Unexpected request " + url);
+      }) as typeof fetch;
+      const response = await GET(new NextRequest("http://localhost:3000/api/copilotkit/agent/default" + endpoint, {
+        headers: { cookie: "kari_session=owner", "x-user-id": "forged" },
+      }));
+      if (outcome === "valid" || outcome === "unbound") {
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual(receipt);
+        expect(response.headers.get("cache-control")).toContain("no-store");
+      } else {
+        expect(response.status).toBe(outcome === "foreign" ? 404 : 503);
+        expect(JSON.stringify(await response.json())).not.toContain("private");
+      }
+      expect(calls).toEqual([AUTH, FLAGS, target]);
+    },
+  );
+});

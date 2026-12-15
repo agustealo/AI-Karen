@@ -1586,6 +1586,75 @@ class SqlChatRunRepository:
             **self._project_run_status(row),
         }
 
+    async def read_submission_model_connection(
+        self, *, tenant_id: str, user_id: str, conversation_id: str,
+        submission_id: str,
+    ) -> tuple[str, Optional[str], Optional[ChatRunModelSelection]]:
+        """Read exact admission or its causal retry predecessor, never a grant."""
+        revision = draft_revision_from_submission_id(submission_id)
+        if revision is None:
+            raise ValueError("invalid_chat_submission_id")
+        digest = draft_attachment_digest_from_submission_id(submission_id)
+        scope = {
+            "tenant": _uuid(tenant_id), "owner": _uuid(user_id),
+            "conversation": _uuid(conversation_id),
+            "submission_id": submission_id, "revision": revision,
+        }
+        # One snapshot: exact admission wins. Otherwise observe the same
+        # predecessor revision fence as admit(), not the latest unrelated run.
+        # Ambiguous predecessors fail closed through one_or_none().
+        async with async_transaction_scope(scope["tenant"], user_id=scope["owner"]) as session:
+            result = await session.execute(text("""
+                SELECT r.submission_id,
+                       CAST(r.model_connection_selection AS text) AS selection_json
+                FROM public.runtime_chat_runs r
+                WHERE r.tenant_id = CAST(:tenant AS uuid)
+                  AND r.user_id = CAST(:owner AS uuid)
+                  AND r.conversation_id = CAST(:conversation AS uuid)
+                  AND (
+                    r.submission_id = :submission_id OR (
+                      r.retry_prepared_revision = :revision AND NOT EXISTS (
+                        SELECT 1 FROM public.runtime_chat_runs exact
+                        WHERE exact.tenant_id = r.tenant_id
+                          AND exact.user_id = r.user_id
+                          AND exact.conversation_id = r.conversation_id
+                          AND exact.submission_id = :submission_id
+                      )
+                    )
+                  )
+                LIMIT 2
+            """), scope)
+            row = result.mappings().one_or_none()
+        if row is None:
+            return ("not_admitted", None, None)
+        source_id = row["submission_id"]
+        try:
+            if source_id == submission_id:
+                source = "admitted"
+            else:
+                if (
+                    draft_revision_from_submission_id(source_id) != revision - 1
+                    or draft_attachment_digest_from_submission_id(source_id) != digest
+                ):
+                    raise ValueError("invalid causal predecessor")
+                source = "prepared_retry"
+            raw = row["selection_json"]
+            selection = None
+            if raw is not None:
+                values = json.loads(raw)
+                if not isinstance(values, dict) or set(values) != {"scope", "provider", "model", "credential_id"}:
+                    raise ValueError("invalid selection")
+                locator = values["credential_id"]
+                credential = None if locator is None else uuid.UUID(locator)
+                if credential is not None and str(credential) != locator:
+                    raise ValueError("invalid locator")
+                selection = ChatRunModelSelection(values["scope"], values["provider"], values["model"], credential)
+                if selection.scope == "personal" and digest is not None:
+                    raise ValueError("invalid personal attachment selection")
+        except (ValueError, TypeError, AttributeError, KeyError) as exc:
+            raise RuntimeError("invalid_durable_model_connection") from exc
+        return (source, source_id, selection)
+
     async def _read_exact_status_row(
         self, *, tenant_id: str, user_id: str, conversation_id: str,
         transport_run_id: Optional[str] = None,

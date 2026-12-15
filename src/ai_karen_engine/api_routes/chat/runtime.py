@@ -1950,13 +1950,76 @@ async def get_ag_ui_chat_submission_status(
     thread_id: str,
     submission_id: str,
     user: Dict[str, Any] = Depends(bypass_user_context_func),
-    view: Optional[Literal["admission"]] = None,
+    view: Optional[Literal["admission", "connection"]] = None,
 ):
     """Observe the exact original submission without starting another execution."""
+    if view == "connection":
+        return await _read_ag_ui_submission_connection(thread_id, submission_id, user)
     return await _read_ag_ui_status(
         thread_id, submission_id, user, by_submission=True,
         observe_absence=view == "admission",
     )
+
+
+async def _read_ag_ui_submission_connection(
+    thread_id: str, submission_id: str, user: Dict[str, Any],
+) -> JSONResponse:
+    features = get_runtime_settings().features
+    if not features.enable_ag_ui_bridge or not getattr(features, "enable_ag_ui_durable_runs", False):
+        raise HTTPException(status_code=404, detail="Connection recovery unavailable")
+    try:
+        thread = str(uuid.UUID(thread_id))
+        revision = draft_revision_from_submission_id(submission_id)
+        if revision is None:
+            raise ValueError("invalid draft identity")
+        digest = draft_attachment_digest_from_submission_id(submission_id)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid draft identity") from exc
+    request_id = str(uuid.uuid4())
+    context = _execution_context(
+        user=user, session_id=thread, conversation_id=thread,
+        request_id=request_id, correlation_id=request_id,
+    )
+    try:
+        receipt = await get_chat_run_coordinator().read_submission_model_connection(
+            context, submission_id=submission_id,
+        )
+        source = receipt["binding_source"]
+        source_id = receipt["source_submission_id"]
+        selection = receipt["model_connection_selection"]
+        check = receipt["connection_check"]
+        if (
+            source not in {"admitted", "prepared_retry", "not_admitted"}
+            or (source == "admitted" and source_id != submission_id)
+            or (source == "prepared_retry" and (
+                draft_revision_from_submission_id(source_id) != revision - 1
+                or draft_attachment_digest_from_submission_id(source_id) != digest
+            ))
+            or (source == "not_admitted" and (source_id is not None or selection is not None))
+            or (selection is not None and type(selection) is not ChatRunModelSelection)
+            or (selection is not None and selection.scope == "personal" and digest is not None)
+            or check not in (
+                {"current_consent", "unavailable"}
+                if selection is not None and selection.scope == "personal"
+                else {"not_applicable"}
+            )
+        ):
+            raise RuntimeError("invalid_connection_recovery_receipt")
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail="Connection recovery unavailable") from exc
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and str(exc) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Connection recovery unavailable") from exc
+        logger.error("Connection recovery unavailable", extra={
+            "correlation_id": request_id, "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Connection recovery unavailable") from exc
+    return JSONResponse(content={
+        "submissionId": submission_id,
+        "binding_source": source, "source_submission_id": source_id,
+        "model_connection_selection": None if selection is None else json.loads(selection.to_json()),
+        "connection_check": check,
+    }, headers={"Cache-Control": "private, no-store"})
 
 
 async def _read_ag_ui_status(

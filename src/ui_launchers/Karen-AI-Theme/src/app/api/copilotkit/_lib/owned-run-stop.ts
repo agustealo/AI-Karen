@@ -160,14 +160,15 @@ export async function readKarenOwnedRunStatus(
     return NextResponse.json({ detail: "Invalid run identity" }, { status: 422 });
   }
   const admissionView = selector === "submissions" && request.nextUrl.search === "?view=admission";
-  if (request.nextUrl.search && !admissionView) {
+  const connectionView = selector === "submissions" && request.nextUrl.search === "?view=connection";
+  if (request.nextUrl.search && !admissionView && !connectionView) {
     return NextResponse.json({ detail: "Unsupported run status view" }, { status: 422 });
   }
   let response: Response;
   try {
     response = await fetch(
       backendBaseUrl + "/api/chat/ag-ui/" + selector + "/" + threadId + "/" + runId + "/status" +
-        (admissionView ? "?view=admission" : ""),
+        (admissionView ? "?view=admission" : connectionView ? "?view=connection" : ""),
       {
         method: "GET",
         headers: verifiedHeaders,
@@ -196,6 +197,45 @@ export async function readKarenOwnedRunStatus(
     return NextResponse.json({ detail: "Invalid run status receipt" }, { status: 503 });
   }
   const record = data as Record<string, unknown>;
+  if (connectionView) {
+    const draft = /^(?:draft-v1-([1-9][0-9]{0,15})|draft-v2-([1-9][0-9]{0,15})-([a-f0-9]{64}))$/.exec(runId);
+    const revision = draft ? Number(draft[1] ?? draft[2]) : NaN;
+    const source = record.binding_source;
+    const sourceId = record.source_submission_id;
+    const selection = record.model_connection_selection;
+    const check = record.connection_check;
+    const previous = draft && revision > 1
+      ? draft[1] ? "draft-v1-" + (revision - 1) : "draft-v2-" + (revision - 1) + "-" + draft[3]
+      : null;
+    const invalid = () => NextResponse.json({ detail: "Invalid connection recovery receipt" }, { status: 503 });
+    if (!draft || !Number.isSafeInteger(revision) || revision > Number.MAX_SAFE_INTEGER - 1 ||
+        record.submissionId !== runId ||
+        !["admitted", "prepared_retry", "not_admitted"].includes(String(source)) ||
+        (source === "admitted" && sourceId !== runId) ||
+        (source === "prepared_retry" && (previous === null || sourceId !== previous)) ||
+        (source === "not_admitted" && (sourceId !== null || selection !== null))) return invalid();
+    let projected: Record<string, unknown> | null = null;
+    if (selection !== null) {
+      if (!selection || typeof selection !== "object" || Array.isArray(selection)) return invalid();
+      const row = selection as Record<string, unknown>;
+      if (Object.keys(row).length !== 4 ||
+          typeof row.provider !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}$/.test(row.provider) ||
+          typeof row.model !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/.test(row.model) ||
+          row.provider.toLowerCase() === "auto" || row.model.toLowerCase() === "auto" ||
+          (row.scope !== "personal" && row.scope !== "shared") ||
+          (row.scope === "shared" && row.credential_id !== null) ||
+          (row.scope === "personal" && (!draft[1] || typeof row.credential_id !== "string" ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.credential_id) ||
+            row.credential_id === "00000000-0000-0000-0000-000000000000"))) return invalid();
+      projected = { scope: row.scope, provider: row.provider, model: row.model, credential_id: row.credential_id };
+    }
+    if (projected?.scope === "personal" ? check !== "current_consent" && check !== "unavailable"
+        : check !== "not_applicable") return invalid();
+    return NextResponse.json({
+      submissionId: runId, binding_source: source, source_submission_id: sourceId,
+      model_connection_selection: projected, connection_check: check,
+    }, { headers: { "Cache-Control": "private, no-store" } });
+  }
   if (admissionView && record.status === "not_admitted" &&
       record.submissionId === runId && Object.keys(record).length === 2) {
     return NextResponse.json({ status: "not_admitted", submissionId: runId }, {
