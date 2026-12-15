@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional
 
 if TYPE_CHECKING:
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
-    from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
+    from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan, ExecutionBudgetMeter
 
 from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1691,6 +1691,8 @@ class CredentialVaultService(BaseService):
         *,
         context: "ChatExecutionContext",
         plan: "AuthorizedExecutionPlan",
+        meter: "ExecutionBudgetMeter",
+        max_tokens: int,
         credential_id: uuid.UUID,
         provider_id: str,
         model_id: str,
@@ -1710,12 +1712,32 @@ class CredentialVaultService(BaseService):
         from ai_karen_engine.core.runtime.chat_runtime_contract import (
             ChatExecutionContext,
         )
-        from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
+        from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan, ExecutionBudgetMeter
+        from ai_karen_engine.core.expression.settings import get_expression_settings
+        from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
 
         denial = "Personal model credential execution denied"
+
+        def original_authority() -> bool:
+            if (
+                not isinstance(context, ChatExecutionContext)
+                or not isinstance(plan, AuthorizedExecutionPlan)
+                or not isinstance(meter, ExecutionBudgetMeter)
+                or context.original_runtime_model_plan(meter) is not plan
+            ):
+                return False
+            policies = get_expression_settings().policies
+            return (
+                policies.require_admin_for_external is False
+                and RuntimePolicyEnforcer.authorize_external_provider_execution(
+                    context=context, plan=plan, expression_policies=policies,
+                )
+            )
+
         if (
-            not isinstance(context, ChatExecutionContext)
-            or not isinstance(plan, AuthorizedExecutionPlan)
+            not original_authority()
+            or type(max_tokens) is not int or max_tokens <= 0
+            or not await meter.check_duration()
         ):
             raise PermissionError(denial)
         try:
@@ -1777,6 +1799,16 @@ class CredentialVaultService(BaseService):
             raise PermissionError(denial)
 
         async with self._session_scope() as session:
+            # AuthService locks account/session before the credential rows.
+            # Use the same PostgreSQL transaction through the audit commit.
+            try:
+                if not session.in_transaction():
+                    await session.begin()
+                await context.revalidate_runtime_attachment_session(db_session=session)
+            except Exception:
+                raise PermissionError(denial) from None
+            if not original_authority() or not await meter.check_duration():
+                raise PermissionError(denial)
             statement = (
                 self._tenant_query(Credential, tenant_id)
                 .join(
@@ -1852,6 +1884,16 @@ class CredentialVaultService(BaseService):
                 or not secret.encrypted_value
             ):
                 raise PermissionError(denial)
+            # The original meter owns the single attempt. Never refund a
+            # failed or cancelled release, or authorize a replacement meter.
+            if (
+                not original_authority()
+                or not await meter.reserve_model_execution(
+                    external=True, output_token_limit=max_tokens,
+                )
+                or await meter.remaining_admitted_duration_ms() <= 0
+            ):
+                raise PermissionError(denial)
             try:
                 plaintext = decrypt_data(secret.encrypted_value.encode("ascii"))
             except Exception:
@@ -1887,6 +1929,8 @@ class CredentialVaultService(BaseService):
                 await session.commit()
             except Exception:
                 raise PermissionError(denial) from None
+            if not original_authority() or await meter.remaining_admitted_duration_ms() <= 0:
+                raise PermissionError(denial)
             return plaintext
 
     async def create_external_account(
