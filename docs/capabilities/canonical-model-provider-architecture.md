@@ -511,6 +511,42 @@ discovery, followed by consumer connection/preferences UX and real two-user
 execution, rotation, revocation and fallback proof. Do not advertise BYOK
 execution as available until verified.
 
+## KPROV-02D.1 — Personal credential storage controls (source candidate)
+
+The existing Models & Providers screen now mounts a separate owner-scoped
+credential panel for authenticated users, without an admin-role requirement.
+Use the already-mounted personal model credential API for list/create/revoke/delete;
+no new backend routes, persistence, registry or secret store. Render only masked
+hints, fence API calls to the original authenticated browser principal, clear
+submitted secrets, suppress raw mutation errors, and require confirmed local
+mutation receipts. Refresh after uncertain outcomes rather than auto-replaying
+mutations. Existing tenant provisioning and server-side provider eligibility
+remain authoritative; no implicit admin grant. Shared connection editor remains
+separate. This is storage only: trusted personal-key chat admission, credential-
+scoped inventory, actual inference and full signed-in acceptance remain open.
+Focused component tests authored; full CI/review required. Production HOLD.
+
+## KPROV-02C.1 — Personal chat eligibility at candidate and release boundaries
+
+Baseline: `bc95d71e6abc8c889e96306f5704125f299f0825`. Personal key execution is not yet enabled.
+Existing personal vendor projection and final transport checked global provider
+enablement and destination but omitted the current chat publication switch.
+The final shared personal-key resolver also omitted exact model visibility.
+Require explicit chat enablement for the non-shared candidate only, and
+re-read current chat enablement/model visibility at the existing common
+personal transport boundary before Vault access and network handoff.
+Ordinary, structured and SSE personal paths share that boundary. No change
+to general workspace registry projection, shared credentials or generic
+RuntimePolicy denial of untrusted personal grants.
+
+Existing provider registry and personal transport regressions expanded
+(disable/re-enable without shared bearer, exact-model exclusion, malformed
+visibility). These are source candidates; no real provider execution or
+concurrent reconfiguration proof. The original runtime issuer and meter
+witness still need to be carried through the personal transport; do not
+enable personal inference using the older descriptor alone. Production HOLD.
+
+
 ## KPROV-02C.2 — Issuer-bound personal model admission (source candidate)
 
 Baseline `bc95d71e6abc8c889e96306f5704125f299f0825`. The existing RuntimePolicyEnforcer now has a host-only,
