@@ -319,8 +319,8 @@ class PolicyDecision:
             allowed_agents=list(self.runtime_constraints.get("allowed_agents") or []),
             provider_constraints=(
                 {
-                    "eligible_providers": self.provider_constraints.eligible_providers,
-                    "forbidden_providers": self.provider_constraints.forbidden_providers,
+                    "eligible_providers": list(self.provider_constraints.eligible_providers),
+                    "forbidden_providers": list(self.provider_constraints.forbidden_providers),
                     "local_only": self.provider_constraints.local_only,
                     "external_allowed": self.provider_constraints.external_allowed,
                     **(
@@ -1300,11 +1300,15 @@ class RuntimePolicyEnforcer:
                 and "personal_model_credential" in proposed_provider
             )
             if personal_claim is None:
-                if has_personal_claim or "model.personal_key.execute" in plan.allowed_capabilities:
+                if has_personal_claim or (
+                    isinstance(plan.allowed_capabilities, (list, tuple, set))
+                    and "model.personal_key.execute" in plan.allowed_capabilities
+                ):
                     return False
             elif (
                 not has_personal_claim
                 or proposed_provider != decision.to_authorized_plan().provider_constraints
+                or not isinstance(plan.allowed_capabilities, (list, tuple, set))
                 or set(plan.allowed_capabilities) != set(decision.allowed_capabilities)
                 or plan.topology is not ExecutionTopology.DIRECT
                 or plan.resource_scope or plan.approval_requirements
