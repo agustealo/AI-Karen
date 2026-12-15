@@ -936,3 +936,30 @@ async def test_retry_coordinator_reauthorizes_before_repository(monkeypatch, mut
             **({"submitted_text": "retained", "attachment_references": []} if mutation else {}),
         )
     ownership.assert_awaited_once_with(ctx)
+
+@pytest.mark.asyncio
+async def test_coordinator_passes_exact_model_connection_locator_after_ownership():
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunModelSelection
+
+    selection = ChatRunModelSelection("personal", "openai", "m1", uuid4())
+    lease = ChatRunLease(
+        execution_id=str(uuid4()), lease_token=str(uuid4()),
+        tenant_id=TENANT_A, user_id=USER_A, conversation_id=THREAD,
+        transport_run_id="bound-run", request_id="request-1",
+        correlation_id=CORRELATION_ID, submission_id="draft-v1-1",
+        model_selection=selection,
+    )
+    repo = AsyncMock()
+    repo.admit.return_value = lease
+    assert await ChatRunCoordinator(repo).admit(
+        context(), "bound-run", submission_id="draft-v1-1",
+        submitted_text="Hello", model_selection=selection,
+    ) is lease
+    repo.admit.assert_awaited_once_with(
+        tenant_id=TENANT_A, user_id=USER_A, conversation_id=THREAD,
+        transport_run_id="bound-run", request_id="request-1",
+        correlation_id=CORRELATION_ID, submission_id="draft-v1-1",
+        submitted_text="Hello", model_selection=selection,
+    )

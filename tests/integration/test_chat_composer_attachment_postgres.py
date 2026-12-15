@@ -162,6 +162,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 "20261125020000_75_runtime_chat_submission_identity.sql",
                 "20261125030000_76_runtime_chat_unresolved_run.sql",
                 "20261128010000_79_runtime_chat_retry_receipt.sql",
+                "20261215020000_89_runtime_chat_model_connection.sql",
             ):
                 await raw.driver_connection.execute(
                     (migrations / name).read_text(encoding="utf-8")
@@ -223,6 +224,55 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
             staticmethod(lambda: False),
         )
         runs = chat_run_repository.SqlChatRunRepository()
+
+        # Independent text-only conversation; real committed retry evidence.
+        connection_thread = str(uuid4())
+        async with engine.begin() as conn:
+            await conn.execute(text(
+                "INSERT INTO conversations (conversation_id, tenant_id, user_id) "
+                "VALUES (CAST(:c AS uuid), CAST(:t AS uuid), CAST(:u AS uuid))"
+            ), {"c": connection_thread, "t": tenant, "u": owner})
+        selection = chat_run_repository.ChatRunModelSelection("personal", "openai", "m1", uuid4())
+        assert (await repo.put_composer_draft(
+            connection_thread, tenant, user_id=owner, content="bound text", expected_revision=0,
+        )).success
+
+        async def connection_admit(run_id, revision, chosen):
+            return await runs.admit(
+                tenant_id=tenant, user_id=owner, conversation_id=connection_thread,
+                transport_run_id=run_id, request_id=run_id, correlation_id=run_id,
+                submission_id=f"draft-v1-{revision}", submitted_text="bound text",
+                model_selection=chosen,
+            )
+
+        original = await connection_admit("connection-original", 1, selection)
+        assert original is not None and original.model_selection == selection
+        assert await runs.finish(original, status="failed", error_code="CHAT_TEST_TERMINAL")
+        assert await runs.advance_failed_draft_revision(
+            tenant_id=tenant, user_id=owner, conversation_id=connection_thread,
+            submission_id=original.submission_id, submitted_text="bound text", attachment_references=[],
+        ) == 2
+        for index, changed in enumerate((
+            None,
+            chat_run_repository.ChatRunModelSelection("shared", "openai", "m1"),
+            chat_run_repository.ChatRunModelSelection("personal", "other", "m1", selection.credential_id),
+            chat_run_repository.ChatRunModelSelection("personal", "openai", "m2", selection.credential_id),
+            chat_run_repository.ChatRunModelSelection("personal", "openai", "m1", uuid4()),
+        )):
+            with pytest.raises(chat_run_repository.DraftSubmissionConflict, match="model_selection_conflict"):
+                await connection_admit(f"connection-mismatch-{index}", 2, changed)
+        successor = await connection_admit("connection-successor", 2, selection)
+        assert successor is not None and successor.model_selection == selection
+        assert await connection_admit("connection-duplicate", 2, selection) is None
+        async with real_scope(tenant, user_id=owner) as session:
+            records = (await session.execute(text("""
+                SELECT model_connection_selection FROM public.runtime_chat_runs
+                WHERE conversation_id = CAST(:conversation AS uuid)
+                ORDER BY created_at
+            """), {"conversation": connection_thread})).scalars().all()
+            import json
+            assert records == [json.loads(selection.to_json()), json.loads(selection.to_json())]
+        assert await runs.finish(successor, status="cancelled")
 
         async def admit(run_id, revision, refs, content="draft", *, principal=owner):
             return await runs.admit(
