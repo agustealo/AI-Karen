@@ -267,7 +267,8 @@ async def test_generic_issuer_cannot_attach_personal_credential_claim(personal_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_canonical_gateway_dispatches_only_issued_personal_transport(personal_admission, monkeypatch, stream):
+@pytest.mark.parametrize("failure", [False, True])
+async def test_canonical_gateway_dispatches_only_issued_personal_transport(personal_admission, monkeypatch, stream, failure):
     from unittest.mock import AsyncMock, MagicMock
     from ai_karen_engine.core.expression.contracts import ExpressionTask
     from ai_karen_engine.core.expression.gateway import ExpressionGateway
@@ -275,7 +276,8 @@ async def test_canonical_gateway_dispatches_only_issued_personal_transport(perso
     from ai_karen_engine.core.expression.engines import openai_compatible_engine as engine_module
     from ai_karen_engine.core.model_runtime import provider_registry_service
     from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
-    from ai_karen_engine.core.model_runtime.provider_execution import ProviderExecutionResult
+    from ai_karen_engine.core.model_runtime.provider_execution import ProviderExecutionError, ProviderExecutionResult
+    from ai_karen_engine.core.expression.errors import EngineUnavailableError
     from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint, ProviderEndpointType
     from ai_karen_engine.core.model_runtime.runtime_engine import EndpointKind, EndpointProtocol, RuntimeEngine, Locality
     from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
@@ -342,6 +344,8 @@ async def test_canonical_gateway_dispatches_only_issued_personal_transport(perso
         calls.append(grant)
         # Controlled transport double represents the Vault's one reservation.
         assert await meter.reserve_model_execution(external=True, output_token_limit=kwargs["max_tokens"])
+        if failure:
+            raise ProviderExecutionError("provider_test_unavailable")
         return receipt
 
     async def stream_once(target, **kwargs):
@@ -357,6 +361,15 @@ async def test_canonical_gateway_dispatches_only_issued_personal_transport(perso
     settings.policies.allow_personal_external_engines = True
     settings.engines["cloud"].enabled = True
     gateway = ExpressionGateway(settings)
+    if failure:
+        with pytest.raises(EngineUnavailableError, match="provider_test_unavailable"):
+            await gateway.generate(task)
+        assert meter.model_calls == 1 and len(calls) == 1
+        personal.assert_called_once_with("openai")
+        shared.assert_not_called()
+        if sink is not None:
+            sink.assert_not_awaited()
+        return
     result = await gateway.generate(task)
     assert result.text == receipt.text and result.provider == "openai"
     assert result.model == "selected" and result.metadata["fallback_level"] == 0

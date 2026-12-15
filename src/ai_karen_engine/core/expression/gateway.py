@@ -493,13 +493,14 @@ class ExpressionGateway:
                     and result.response_source in MODEL_GENERATION_RESPONSE_SOURCES
                 )
 
-                if personal is not None and (
-                    result.provider != personal.provider_id or result.model != personal.model_id
-                    or result.engine_id != "cloud"
-                    or (result.metadata or {}).get("fallback_level") != 0
-                ):
-                    raise PermissionError("personal_model_execution_receipt_mismatch")
                 if has_text and is_valid and has_model_source:
+                    if personal is not None and (
+                        result.provider != personal.provider_id or result.model != personal.model_id
+                        or result.engine_id != "cloud"
+                        or type((result.metadata or {}).get("fallback_level")) is not int
+                        or (result.metadata or {}).get("fallback_level") != 0
+                    ):
+                        raise PermissionError("personal_model_execution_receipt_mismatch")
                     # An engine may have selected a different registered
                     # provider within its own execution (for example when
                     # a preferred endpoint is unavailable). Do not overwrite
