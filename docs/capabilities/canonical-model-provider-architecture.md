@@ -481,3 +481,32 @@ audit. Production HOLD remains in force.
 Tests: added payload serialization and frontend directory/authentication state
 regressions. Exact-head CI and browser validation pending; no live provider
 or OAuth test claimed. No migrations or runtime-policy changes.
+
+## KPROV-02A — Personal model credential consent at release
+
+Baseline: `3686a13c42f0038bb1392235a97f5fcf3dff941a`. Production HOLD.
+
+Personal model settings currently route shared connection edits through the
+deployment-wide provider mutation gate. Keep that gate. The existing owner
+credential methods already fence model_api_key purpose in
+`_credential_owner_clauses`; do not duplicate that ownership. Personal model
+preferences have an existing authenticated model-selection API. Personal
+credential storage, tenant provisioning, registry candidate and transport
+foundations exist, but normal chat cannot yet issue the trusted personal grant.
+
+The missing release-time invariant: the Vault resolver validated the plan,
+credential and provider but not the current persisted exact-model opt-in.
+Reuse the existing consent predicate for candidate selection and locked
+secret release, reject automatic model identifiers, and validate returned
+credential identity. Opt-out, rotation-cleared consent and changed model
+selection must deny decryption even with a previously constructed grant.
+Existing audit-before-release and locking remain. Tests cover invalid consent
+and preserve successful audited release with explicit consent.
+
+No new registry, credential store, API, role change, tenant deletion,
+personal grant issuance, secret migration or deployment. Mocked contract
+regressions are not live concurrency or inference proof. Full CI and review
+required. Next: trusted runtime admission and credential-scoped model
+discovery, followed by consumer connection/preferences UX and real two-user
+execution, rotation, revocation and fallback proof. Do not advertise BYOK
+execution as available until verified.
