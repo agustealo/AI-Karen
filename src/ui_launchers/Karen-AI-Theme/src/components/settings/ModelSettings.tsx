@@ -928,7 +928,7 @@ export default function ModelSettings() {
                         <Input id="c-p-description" value={customProviderForm.description} onChange={(e) => setCustomProviderForm({...customProviderForm, description: e.target.value})} />
                         <Label htmlFor="c-p-prefix">Authentication prefix</Label>
                         <Input id="c-p-prefix" value={customProviderForm.authPrefix} onChange={(e) => setCustomProviderForm({...customProviderForm, authPrefix: e.target.value})} />
-                        <p className="text-xs text-muted-foreground">Use the provider's documented prefix, or leave empty for a raw key header.</p>
+                        <p className="text-xs text-muted-foreground">Use the provider&apos;s documented prefix, or leave empty for a raw key header.</p>
                       </div>
                       <DialogFooter>
                         <Button variant="outline" onClick={() => setIsCustomDialogOpen(false)}>Cancel</Button>
@@ -1231,7 +1231,7 @@ export default function ModelSettings() {
                     <p className="text-sm">{describeProviderAuthentication(selectedProviderDetails)}</p>
                     <p className="text-xs text-muted-foreground">Workspace-managed connection. A configured credential does not establish verified model access.</p>
                     {selectedProviderDetails.authentication_type === 'oauth' && (
-                      <p role="status" className="text-sm text-muted-foreground">Karen does not offer an online authorization flow for this connection in this panel. Review the provider's official setup instructions.</p>
+                      <p role="status" className="text-sm text-muted-foreground">Karen does not offer an online authorization flow for this connection in this panel. Review the provider&apos;s official setup instructions.</p>
                     )}
                     {selectedProviderDetails.docs_url && (
                       <a href={selectedProviderDetails.docs_url} target="_blank" rel="noopener noreferrer"
