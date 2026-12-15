@@ -272,9 +272,10 @@ export function KarenCopilotConsumerChat({
     setRunBusy(busy);
   }, []);
   const handleModelRequest = useCallback((request: ComposerModelRequest) => {
+    if (request?.credentialId && workspaceRunId !== null) return;
     if (!busyRef.current && modelPrincipal && isCurrentApiPrincipalScope(modelPrincipal))
       setScopedModelRequest({ scope: modelScope, request });
-  }, [modelScope, modelPrincipal]);
+  }, [modelScope, modelPrincipal, workspaceRunId]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [navigationError, setNavigationError] = useState<string | null>(null);
   const [navigationBusy, setNavigationBusy] = useState(false);
@@ -535,6 +536,7 @@ export function KarenCopilotConsumerChat({
               onSelectionChange={handleModelRequest}
               onOpenProviders={onOpenProviderSettings}
               disabled={runBusy}
+              personalConnectionsAllowed={workspaceRunId === null}
             />
           </section>
         }

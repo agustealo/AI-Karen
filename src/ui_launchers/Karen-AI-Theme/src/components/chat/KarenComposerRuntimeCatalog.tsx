@@ -54,11 +54,14 @@ export function KarenComposerRuntimeCatalog({
   onSelectionChange,
   onOpenProviders,
   disabled = false,
+  personalConnectionsAllowed = true,
 }: {
   selection: ComposerModelRequest;
   onSelectionChange: (selection: ComposerModelRequest) => void;
   onOpenProviders?: () => void;
   disabled?: boolean;
+  /** UI compatibility only; backend policy remains authoritative. */
+  personalConnectionsAllowed?: boolean;
 }) {
   const [catalog, setCatalog] = useState<RuntimeProviderCatalogResponse | null>(null);
   const [loadError, setLoadError] = useState(false);
@@ -73,7 +76,7 @@ export function KarenComposerRuntimeCatalog({
   // obtained them, not merely to the displayed account or model.
   const principalRevision = tenantId && userId
     ? captureApiPrincipalScope(tenantId, userId)?.revision : undefined;
-  const personalScope = principalRevision === undefined ? null
+  const personalScope = !personalConnectionsAllowed || principalRevision === undefined ? null
     : JSON.stringify([tenantId, userId, principalRevision]);
   const [personalPageRequest, setPersonalPageRequest] = useState<{ scope: string; cursor: string } | null>(null);
   const personalCursor = personalPageRequest && personalPageRequest.scope === personalScope
@@ -87,6 +90,11 @@ export function KarenComposerRuntimeCatalog({
     personalState.cursor === personalCursor && personalState.generation === personalGeneration &&
     isCurrentApiPrincipalScope(personalState.principal) ? personalState : null;
   useEffect(() => {
+    if (!personalConnectionsAllowed) {
+      setPersonalPageRequest(null);
+      setPersonalState(null);
+      return;
+    }
     if (!open || !tenantId || !userId || !personalScope) return;
     const principal = captureApiPrincipalScope(tenantId, userId);
     if (!principal || principal.revision !== principalRevision) return;
@@ -105,7 +113,7 @@ export function KarenComposerRuntimeCatalog({
         setPersonalState({ ...evidence, page: null, error: true });
     });
     return () => { cancelled = true; };
-  }, [open, tenantId, userId, personalScope, principalRevision, personalCursor, personalGeneration]);
+  }, [open, tenantId, userId, personalScope, principalRevision, personalCursor, personalGeneration, personalConnectionsAllowed]);
 
   useEffect(() => {
     let cancelled = false;
@@ -257,7 +265,8 @@ export function KarenComposerRuntimeCatalog({
       )}
       <section aria-label="Personal connections" className="space-y-2 border-t border-border/60 pt-2">
         <h3 className="text-xs font-medium">Personal connections</h3>
-        {!personalScope ? <p role="status" className="text-xs text-muted-foreground">Sign in to verify personal connections.</p>
+        {!personalConnectionsAllowed ? <p role="status" className="text-xs text-muted-foreground">Personal connections are unavailable in an Agent Runtime workspace. Choose Automatic or a workspace model.</p>
+          : !personalScope ? <p role="status" className="text-xs text-muted-foreground">Sign in to verify personal connections.</p>
           : !visiblePersonalState ? <p role="status" className="text-xs text-muted-foreground">Checking personal connections…</p>
           : visiblePersonalState.error ? <p role="status" className="text-xs text-muted-foreground">Personal connection catalog unavailable. Your selection was not changed.</p>
           : !visiblePersonalState.page?.policy_enabled ? <p className="text-xs text-muted-foreground">Personal execution is not enabled.</p>
@@ -270,7 +279,7 @@ export function KarenComposerRuntimeCatalog({
               return <button key={row.credential_id} type="button" disabled={disabled}
                 aria-pressed={selected}
                 onClick={() => {
-                  if (disabled || !isCurrentApiPrincipalScope(visiblePersonalState.principal)) return;
+                  if (disabled || !personalConnectionsAllowed || !isCurrentApiPrincipalScope(visiblePersonalState.principal)) return;
                   onSelectionChange({ provider: row.provider, model: row.model, credentialId: row.credential_id });
                   setOpen(false);
                 }}

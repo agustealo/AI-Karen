@@ -303,3 +303,36 @@ describe("authenticated personal connection catalog", () => {
     expect(change).not.toHaveBeenCalled();
   });
 });
+
+describe("personal connection workspace compatibility", () => {
+  it("does not fetch or offer personal choices in an Agent Runtime workspace", async () => {
+    auth.user = { tenant_id: "tenant-a", user_id: "user-a" };
+    auth.revision = 1;
+    const change = vi.fn();
+    render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} personalConnectionsAllowed={false} />);
+    openModels();
+    await screen.findByRole("button", { name: "Model one (Local provider)" });
+    expect(screen.getByText(/Personal connections are unavailable in an Agent Runtime workspace/)).toBeTruthy();
+    expect(api.get).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Model one (Local provider)" }));
+    expect(change).toHaveBeenCalledExactlyOnceWith({ provider: "local-provider", model: "model-one" });
+  });
+
+  it("withdraws personal choices and ignores pending discovery when a workspace is attached", async () => {
+    auth.user = { tenant_id: "tenant-a", user_id: "user-a" };
+    auth.revision = 1;
+    let resolvePage!: (value: unknown) => void;
+    api.get.mockImplementationOnce(() => new Promise(resolve => { resolvePage = resolve; }));
+    const change = vi.fn();
+    const view = render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} />);
+    openModels();
+    await waitFor(() => expect(api.get).toHaveBeenCalledTimes(1));
+    view.rerender(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} personalConnectionsAllowed={false} />);
+    await act(async () => { resolvePage({ policy_enabled: true, runtime_authorized: false, next_cursor: null,
+      connections: [{ scope: "personal", provider: "openai", model: "late-private-model",
+        credential_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }] }); });
+    expect(screen.queryByRole("button", { name: /late-private-model/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Automatic routing (Karen default)" })).toBeTruthy();
+    expect(change).not.toHaveBeenCalled();
+  });
+});

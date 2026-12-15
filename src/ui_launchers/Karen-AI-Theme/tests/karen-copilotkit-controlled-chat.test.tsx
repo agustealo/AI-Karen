@@ -2140,3 +2140,44 @@ describe("immutable per-run connection selection", () => {
     expect(sdk.runAgent).not.toHaveBeenCalled();
   });
 });
+
+describe("workspace connection recovery without draft loss", () => {
+  const personal = { scope: "personal" as const, provider: "openai", model: "m1",
+    credential_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
+  it("blocks an incompatible send before draft preparation and permits an explicit compatible selection", async () => {
+    sdk.revisionBoundSubmission = true;
+    const view = render(<KarenCopilotControlledChat conversationId={THREAD} modelConnection={personal}
+      workspaceRunId="run_approved_17" />);
+    act(() => { input().onChange("Retained"); input().onSubmitMessage("Retained"); input().onChange(""); });
+    expect(screen.getByRole("alert").textContent).toContain("No message was sent");
+    expect(input().value).toBe("Retained");
+    expect(sdk.clearDraft).not.toHaveBeenCalled();
+    expect(sdk.preflight).not.toHaveBeenCalled();
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} workspaceRunId="run_approved_17" />);
+    expect(input().value).toBe("Retained");
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+    act(() => input().onSubmitMessage("Retained"));
+    await waitFor(() => expect(sdk.runAgent).toHaveBeenCalledExactlyOnceWith({ agent: sdk.agent }));
+  });
+
+  it("does not send an old personal selection when a workspace attaches during recovery readback", async () => {
+    sdk.revisionBoundSubmission = true;
+    let resolveConnection!: (value: unknown) => void;
+    sdk.connection.mockImplementationOnce(() => new Promise(resolve => { resolveConnection = resolve; }));
+    const view = render(<KarenCopilotControlledChat conversationId={THREAD} modelConnection={personal} />);
+    act(() => { input().onChange("Retained"); input().onSubmitMessage("Retained"); });
+    await waitFor(() => expect(sdk.connection).toHaveBeenCalledTimes(1));
+    view.rerender(<KarenCopilotControlledChat conversationId={THREAD} modelConnection={personal}
+      workspaceRunId="run_approved_17" />);
+    await act(async () => { resolveConnection({
+      submissionId: "draft-v1-7", binding_source: "not_admitted", source_submission_id: null,
+      model_connection_selection: null, connection_check: "not_applicable",
+    }); });
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("No message was sent"));
+    expect(input().value).toBe("Retained");
+    expect(sdk.agent.addMessage).not.toHaveBeenCalled();
+    expect(sdk.runAgent).not.toHaveBeenCalled();
+  });
+});

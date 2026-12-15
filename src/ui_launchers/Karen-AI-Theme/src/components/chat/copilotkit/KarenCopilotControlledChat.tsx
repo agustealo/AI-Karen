@@ -144,6 +144,7 @@ export function KarenCopilotControlledChat({
   personaControls,
   modelControls,
   modelConnection = null,
+  workspaceRunId = null,
   onOpenAgents,
   onOpenPlugins,
   allowCapabilityInspection = false,
@@ -154,6 +155,8 @@ export function KarenCopilotControlledChat({
   personaControls?: ReactNode;
   modelControls?: ReactNode;
   modelConnection?: ModelConnection | null;
+  /** Compatibility context only; the shell owns the SDK workspace handoff. */
+  workspaceRunId?: string | null;
   onOpenAgents?: () => void;
   onOpenPlugins?: () => void;
   /** Presentation affordance only; never a runtime permission grant. */
@@ -239,6 +242,15 @@ export function KarenCopilotControlledChat({
     retryScope.current = isReady && revisionBoundSubmission && !recoveryRun && draftStatus === "ready" ? {} : null;
     return () => { retryScope.current = null; };
   }, [agent, conversationId, isReady, revisionBoundSubmission, attachmentDraftSubmission, recoveryRun, draftStatus]);
+  // Preserve a selected personal locator when workspace compatibility changes.
+  // Do not silently substitute Automatic, unmount the chat, or clear its draft.
+  const personalWorkspaceConflict = modelConnection?.scope === "personal" && workspaceRunId !== null;
+  const connectionEpoch = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    connectionEpoch.current = {};
+    return () => { connectionEpoch.current = null; };
+  }, [workspaceRunId, modelConnection?.scope, modelConnection?.provider,
+    modelConnection?.model, modelConnection?.credential_id]);
   const sdkSubmitClearFence = useRef<object | null>(null);
   // CAS and WebCrypto can await while verified history withdraws protocol
   // support or discovers an unresolved run. Fence that eligibility epoch.
@@ -450,6 +462,10 @@ export function KarenCopilotControlledChat({
       setError("The previous run is unverified. Check its status and saved history before sending another message.");
       return;
     }
+    if (personalWorkspaceConflict) {
+      setError("Personal connections cannot run in an Agent Runtime workspace. Choose Automatic or a workspace model. No message was sent.");
+      return;
+    }
     const wantsAttachments = attachments.length > 0;
     if (modelConnection?.scope === "personal" && (!revisionBoundSubmission || wantsAttachments)) {
       setError("Personal connections require a verified text-only saved draft. No message was sent.");
@@ -472,6 +488,7 @@ export function KarenCopilotControlledChat({
       return;
     }
     const submissionScope = retryScope.current;
+    const selectedConnectionEpoch = connectionEpoch.current;
     submitPending.current = true;
     setSubmissionPhase("preparing");
     reportBusy(true);
@@ -500,13 +517,17 @@ export function KarenCopilotControlledChat({
           }
           return;
         }
+        if (revisionBoundSubmission && connectionEpoch.current !== selectedConnectionEpoch) {
+          setError("The requested connection or workspace changed. No message was sent.");
+          return;
+        }
         if (revisionBoundSubmission) {
           // A retained failed draft can survive a reload after the ephemeral
           // failure hold is gone. Check its exact durable identity before
           // adding an SDK message. A 404 cannot attest absence.
           const preparedText = readDraftText();
           const current = () => mounted.current && submissionScope !== null &&
-            retryScope.current === submissionScope && agent.threadId === conversationId &&
+            retryScope.current === submissionScope && connectionEpoch.current === selectedConnectionEpoch && agent.threadId === conversationId &&
             !agent.isRunning && !finalityHoldRef.current && !checkingFinalityRef.current &&
             readDraftText() === preparedText &&
             (!wantsAttachments || attachmentAdmissionScope.current === attachmentScope);
@@ -653,7 +674,7 @@ export function KarenCopilotControlledChat({
     agent, conversationId, copilotkit, isReady, prepareSubmission,
     draftStatus, readDraftText, setDraftText, failedSubmission, attachments,
     reportBusy, holdUnverifiedRun, holdExistingSubmission, recoveryRun, revisionBoundSubmission, attachmentDraftSubmission,
-    prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft, modelConnection,
+    prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft, modelConnection, personalWorkspaceConflict,
   ]);
 
   const discoverRetainedRun = useCallback(() => {
@@ -1111,6 +1132,7 @@ export function KarenCopilotControlledChat({
     <div data-testid="karen-copilot-controlled-chat"
       className="flex min-h-0 min-w-0 flex-1 flex-col">
       {recoveryPanel}
+      {personalWorkspaceConflict && <p role="status" className="border-b border-border px-3 py-2 text-sm">Personal connections are unavailable in this Agent Runtime workspace. Choose Automatic or a workspace model before sending.</p>}
       {error && <p role="alert" className="border-b border-destructive/40 px-3 py-2 text-sm text-destructive">{error}</p>}
       {finalityHold?.conversationId === conversationId && (
         <section aria-label="Unverified run recovery" className="space-y-2 border-b border-border px-3 py-2">

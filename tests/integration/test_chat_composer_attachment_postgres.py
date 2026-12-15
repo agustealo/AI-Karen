@@ -245,13 +245,29 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
                 model_selection=chosen,
             )
 
+        async def observe_connection(revision, *, principal=owner, tenant_scope=tenant):
+            return await runs.read_submission_model_connection(
+                tenant_id=tenant_scope, user_id=principal,
+                conversation_id=connection_thread, submission_id=f"draft-v1-{revision}",
+            )
+
+        assert await observe_connection(1) == ("not_admitted", None, None)
         original = await connection_admit("connection-original", 1, selection)
         assert original is not None and original.model_selection == selection
+        assert await observe_connection(1) == ("admitted", "draft-v1-1", selection)
+        assert await observe_connection(2) == ("not_admitted", None, None)
         assert await runs.finish(original, status="failed", error_code="CHAT_TEST_TERMINAL")
         assert await runs.advance_failed_draft_revision(
             tenant_id=tenant, user_id=owner, conversation_id=connection_thread,
             submission_id=original.submission_id, submitted_text="bound text", attachment_references=[],
         ) == 2
+        # The same read path used by the authenticated recovery coordinator
+        # must observe the exact committed predecessor, not any foreign row.
+        assert await observe_connection(2) == ("prepared_retry", "draft-v1-1", selection)
+        for principal, tenant_scope in ((other_owner, tenant), (owner, other_tenant)):
+            assert await observe_connection(2, principal=principal, tenant_scope=tenant_scope) == (
+                "not_admitted", None, None,
+            )
         for index, changed in enumerate((
             None,
             chat_run_repository.ChatRunModelSelection("shared", "openai", "m1"),
@@ -261,8 +277,11 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
         )):
             with pytest.raises(chat_run_repository.DraftSubmissionConflict, match="model_selection_conflict"):
                 await connection_admit(f"connection-mismatch-{index}", 2, changed)
+        assert await observe_connection(2) == ("prepared_retry", "draft-v1-1", selection)
         successor = await connection_admit("connection-successor", 2, selection)
         assert successor is not None and successor.model_selection == selection
+        assert await observe_connection(2) == ("admitted", "draft-v1-2", selection)
+        assert await observe_connection(3) == ("not_admitted", None, None)
         assert await connection_admit("connection-duplicate", 2, selection) is None
         async with real_scope(tenant, user_id=owner) as session:
             records = (await session.execute(text("""

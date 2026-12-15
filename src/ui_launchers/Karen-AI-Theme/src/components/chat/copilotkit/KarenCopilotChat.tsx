@@ -116,7 +116,7 @@ export function KarenCopilotChat({
       provider: preferredProvider.trim(), model: preferredModel.trim(), credential_id: personalCredentialId,
     }) : null;
   if ((preferredProvider !== null && !modelConnection) ||
-      (personalCredentialId !== null && (!modelConnection || workspaceRunId !== null))) {
+      (personalCredentialId !== null && !modelConnection)) {
     return <p role="alert" className="text-sm text-destructive">Invalid or incompatible model connection.</p>;
   }
   // Model hints belong only to the explicit run gesture; a provider-level
@@ -151,6 +151,7 @@ export function KarenCopilotChat({
               <KarenCopilotControlledChat key={conversationId} conversationId={conversationId} onBusyChange={onBusyChange} onOpenAgents={onOpenAgents} fileExplorerPluginId={fileExplorerPluginId}
                 modelControls={modelControls} onOpenPlugins={onOpenPlugins}
                 modelConnection={modelConnection}
+                workspaceRunId={workspaceRunId}
                 allowCapabilityInspection={allowCapabilityInspection}
                 personaControls={<KarenPersonaSelector onStartNewConversation={onStartNewConversation} />} />
             </div>
