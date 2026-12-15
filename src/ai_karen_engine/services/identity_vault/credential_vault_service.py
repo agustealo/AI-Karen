@@ -1807,7 +1807,11 @@ class CredentialVaultService(BaseService):
                 await context.revalidate_runtime_attachment_session(db_session=session)
             except Exception:
                 raise PermissionError(denial) from None
-            if not original_authority() or not await meter.check_duration():
+            if (
+                not await meter.check_duration()
+                or not original_authority()
+                or context.require_authenticated_user() is not principal
+            ):
                 raise PermissionError(denial)
             statement = (
                 self._tenant_query(Credential, tenant_id)
@@ -1892,6 +1896,8 @@ class CredentialVaultService(BaseService):
                     external=True, output_token_limit=max_tokens,
                 )
                 or await meter.remaining_admitted_duration_ms() <= 0
+                or not original_authority()
+                or context.require_authenticated_user() is not principal
             ):
                 raise PermissionError(denial)
             try:
@@ -1929,7 +1935,11 @@ class CredentialVaultService(BaseService):
                 await session.commit()
             except Exception:
                 raise PermissionError(denial) from None
-            if not original_authority() or await meter.remaining_admitted_duration_ms() <= 0:
+            if (
+                await meter.remaining_admitted_duration_ms() <= 0
+                or not original_authority()
+                or context.require_authenticated_user() is not principal
+            ):
                 raise PermissionError(denial)
             return plaintext
 
