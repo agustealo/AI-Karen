@@ -854,11 +854,94 @@ class ChatRuntime:
         request.persona_snapshot = snapshot
         return snapshot
 
+    @staticmethod
+    async def _apply_personal_model_settings(request: ChatExecutionRequest) -> bool:
+        """Resolve the durable account preference as a routing hint, not a grant."""
+        if request.preferred_provider or request.preferred_model:
+            return False
+        try:
+            principal = request.context.require_authenticated_user()
+            # The account owner stores UUID identities; do not query it using
+            # synthetic, incomplete or caller-supplied request metadata.
+            user_id = str(uuid.UUID(str(principal.user_id)))
+            tenant_id = str(uuid.UUID(str(principal.tenant_id)))
+            if (
+                user_id != principal.user_id
+                or tenant_id != principal.tenant_id
+                or uuid.UUID(user_id).int == 0
+                or uuid.UUID(tenant_id).int == 0
+            ):
+                return False
+        except (AttributeError, PermissionError, TypeError, ValueError):
+            return False
+
+        try:
+            from ai_karen_engine.auth.auth_service import get_auth_service
+            from ai_karen_engine.services.auth.auth_service import UserStatus
+            from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                get_provider_registry_service,
+            )
+
+            auth_service = await get_auth_service()
+            account = await auth_service.get_user_by_id(user_id)
+            if (
+                account is None
+                or str(account.id) != user_id
+                or str(account.tenant_id) != tenant_id
+                or account.status != UserStatus.ACTIVE
+                or account.is_verified is not True
+            ):
+                return False
+            preferences = account.preferences
+            selection = (
+                preferences.get("model_selection")
+                if isinstance(preferences, dict) else None
+            )
+            if not isinstance(selection, dict):
+                return False
+            provider = selection.get("provider")
+            model = selection.get("model")
+            if (
+                not isinstance(provider, str)
+                or not provider
+                or provider != provider.strip()
+                or len(provider) > 100
+                or not isinstance(model, str)
+                or not model
+                or model != model.strip()
+                or model.casefold() == "auto"
+                or len(model) > 250
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in provider + model)
+            ):
+                return False
+            registry = get_provider_registry_service()
+            provider_id = registry.canonicalize_provider_id(provider)
+            endpoint = registry.get_provider_endpoint(provider_id)
+            if endpoint is None or not endpoint.enabled:
+                return False
+            # The normal policy/registry admission and requested-versus-actual
+            # execution path remain authoritative. No secret or grant is issued.
+            request.preferred_provider = provider_id
+            request.preferred_model = model
+            request.metadata["model_selection_source"] = "personal_settings"
+            return True
+        except Exception as exc:
+            logger.warning(
+                "personal_model_selection_unavailable",
+                extra={
+                    "error_type": type(exc).__name__,
+                    "correlation_id": request.context.correlation_id,
+                },
+            )
+            return False
+
     async def _apply_tenant_and_application_model_settings(
         self, request: ChatExecutionRequest
     ) -> None:
-        """Apply durable PostgreSQL tenant defaults first, then deployment defaults."""
+        """Apply account, tenant and deployment defaults in that order."""
         if request.preferred_provider or request.preferred_model:
+            return
+        if await self._apply_personal_model_settings(request):
             return
         raw_tenant = str(getattr(getattr(request, "context", None), "tenant_id", "") or "").strip()
         if raw_tenant and raw_tenant.lower() != "default":
