@@ -26,6 +26,7 @@ on:
       - "tests/integration/test_*memory*.py"
       - "tests/integration/test_live_profile_*.py"
       - "tests/integration/test_live_name_formation_path.py"
+      - "tests/integration/test_live_belief_recovery_selection.py"
       - "tests/integration/test_live_automation_task_claims.py"
       - "tests/integration/test_runtime_chat_stop_concurrency_postgres.py"
       - "tests/api_routes/test_chat_run_event_journal.py"
@@ -200,6 +201,7 @@ jobs:
           from ai_karen_engine.persistence.postgres import get_postgres_engine
           from ai_karen_engine.platform.memory.postgres.ledger_models import (
               Base, MemoryEvent, MemoryAssertion, MemoryEpisode, ProfileFact,
+              ContradictionEvent,
               ProjectionStatus, ConsentScope, RetentionPolicy,
               MemoryUserGoal, MemoryOpenLoop, MemoryProspectiveItem,
               MemoryEntity, MemoryRelation,
@@ -215,6 +217,7 @@ jobs:
                       Base.metadata.create_all,
                       tables=[model.__table__ for model in (
                           MemoryEvent, MemoryAssertion, MemoryEpisode, ProfileFact,
+                          ContradictionEvent,
                           ProjectionStatus, ConsentScope, RetentionPolicy,
                           MemoryUserGoal, MemoryOpenLoop, MemoryProspectiveItem,
                           MemoryEntity, MemoryRelation, MemoryEntityAlias,
@@ -236,6 +239,8 @@ jobs:
               try:
                   sql = Path("supabase/migrations/20261015020000_25_profile_fact_tenant_rls.sql").read_text()
                   await connection.execute(sql)
+                  migration_88 = Path("supabase/migrations/20261215010000_88_belief_conflict_lifecycle.sql").read_text()
+                  await connection.execute(migration_88)
                   checks = await connection.fetchrow("""
                       SELECT relrowsecurity, relforcerowsecurity
                       FROM pg_class WHERE oid = 'public.profile_fact'::regclass
@@ -262,6 +267,8 @@ jobs:
           PY
       - name: Prove live name recall, tenant isolation, and consent revocation
         run: |
+          pytest tests/integration/test_live_belief_recovery_selection.py -q -rs
+          pytest tests/integration/test_live_belief_conflict_lifecycle.py -q -rs
           pytest tests/integration/test_live_profile_memory_roundtrip.py -q -rs
           pytest tests/integration/test_live_name_formation_path.py -q -rs
           pytest tests/integration/test_live_profile_projection_identity.py -q -rs

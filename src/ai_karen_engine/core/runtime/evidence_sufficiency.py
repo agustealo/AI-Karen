@@ -80,6 +80,11 @@ def _profile_batch_incomplete(context: CognitiveContext) -> bool:
         return True
     row = profiles[0]
     count = row.get("candidate_count")
+    # KPERSONAL-01H: committed evidence awaiting belief resolution (or a
+    # failed relational projection) means the belief state is not fully
+    # reconciled. An answer certified from that state would be incomplete.
+    if row.get("projection_pending") is True:
+        return True
     return (
         row.get("candidate_batch_complete") is not True
         or type(count) is not int

@@ -18,12 +18,15 @@ from ai_karen_engine.core.memory.signals import MemorySignal
 from ai_karen_engine.persistence.postgres import get_postgres_engine
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 from ai_karen_engine.platform.memory.postgres.derived_projector import PostgresDerivedMemoryProjector
-from ai_karen_engine.platform.memory.postgres.ledger_models import MemoryEvent, ProfileFact
+from ai_karen_engine.platform.memory.postgres.ledger_models import MemoryAssertion, MemoryEvent, ProfileFact
 from ai_karen_engine.platform.memory.postgres.profile_retriever import PostgresProfileRecallRetriever
 
 
 pytestmark = [
-    pytest.mark.asyncio,
+    # Module-scoped loop: the shared asyncpg engine binds to the first event
+    # loop; mixing function-scoped loops with module-scoped suites in one
+    # pytest process reuses pooled connections across closed loops.
+    pytest.mark.asyncio(loop_scope="module"),
     pytest.mark.skipif(
         os.getenv("KAREN_TEST_POSTGRES_MEMORY") != "1",
         reason="Requires an explicitly enabled, isolated migrated PostgreSQL test database",
@@ -44,6 +47,7 @@ async def test_live_profile_name_roundtrip_scope_and_consent():
     tenant_id, other_tenant = uuid.uuid4(), uuid.uuid4()
     user_id, other_user = uuid.uuid4(), uuid.uuid4()
     event_id = uuid.uuid4()
+    assertion_id = uuid.uuid4()
     value = "RoundtripTestName"
     signal = MemorySignal(
         text=f"My name is {value}",
@@ -84,6 +88,21 @@ async def test_live_profile_name_roundtrip_scope_and_consent():
                     consent_state="granted",
                 )
             )
+            await session.flush()
+            # BEL-09: the projector's mutation boundary revalidates the
+            # actual committed (assertion, event) pair, so the caller must
+            # supply the real canonical assertion identity.
+            session.add(
+                MemoryAssertion(
+                    assertion_id=assertion_id,
+                    event_id=event_id,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    content=signal.text,
+                    confidence=0.98,
+                    consent_state="granted",
+                )
+            )
 
         projector = PostgresDerivedMemoryProjector(projection_manager=None)
         async with async_transaction_scope(tenant_id=str(tenant_id)) as session:
@@ -92,6 +111,7 @@ async def test_live_profile_name_roundtrip_scope_and_consent():
                 tenant_uuid=tenant_id,
                 user_uuid=user_id,
                 event_uuid=event_id,
+                memory_id=str(assertion_id),
                 signal=signal,
                 confidence=0.98,
                 source_type="integration_test",
@@ -118,6 +138,7 @@ async def test_live_profile_name_roundtrip_scope_and_consent():
         # Only delete rows created by this test. Do not touch user-owned records.
         async with async_transaction_scope(tenant_id=str(tenant_id)) as session:
             await session.execute(delete(ProfileFact).where(ProfileFact.event_id == event_id))
+            await session.execute(delete(MemoryAssertion).where(MemoryAssertion.assertion_id == assertion_id))
             await session.execute(delete(MemoryEvent).where(MemoryEvent.event_id == event_id))
 
 async def test_live_memory_infrastructure_readiness_and_connection_failure():
