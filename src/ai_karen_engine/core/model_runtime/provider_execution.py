@@ -374,6 +374,9 @@ async def _resolve_personal_transport_key(
         if (
             config is None
             or not config.enabled
+            or config.chat_enabled is not True
+            or not isinstance(config.chat_model_visibility, dict)
+            or config.chat_model_visibility.get(model, True) is not True
             or config.provider_type != ProviderType.EXTERNAL
             or config.authentication is None
             or config.authentication.type != AuthenticationType.API_KEY
