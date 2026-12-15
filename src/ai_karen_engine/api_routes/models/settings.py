@@ -651,6 +651,28 @@ async def list_consumer_model_keys(
     )
 
 
+@router.get("/credentials/{credential_id}", response_model=ConsumerModelKeyReceipt)
+async def get_consumer_model_key(
+    credential_id: uuid.UUID,
+    current_user: Any = Depends(get_current_user),
+) -> ConsumerModelKeyReceipt:
+    """Read exact owned model-key metadata, independent of list pagination."""
+    tenant, actor = _consumer_key_identity(current_user)
+    vault = get_credential_vault_service()
+    try:
+        record = await vault.get_owned_credential(credential_id, tenant, actor)
+        if record is not None:
+            providers = await vault.list_providers(tenant, limit=1000)
+    except Exception as exc:
+        raise _consumer_vault_error(exc) from None
+    if record is None:
+        raise HTTPException(status_code=404, detail="Personal credential not found")
+    provider_names = {provider.id: provider.provider_id for provider in providers}
+    return _consumer_key_receipt(
+        record, provider_names.get(record.provider_id, "unavailable")
+    )
+
+
 @router.post(
     "/credentials", response_model=ConsumerModelKeyCreationReceipt, status_code=201
 )

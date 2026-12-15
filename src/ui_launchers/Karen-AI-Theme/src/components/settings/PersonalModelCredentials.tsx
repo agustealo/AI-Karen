@@ -54,6 +54,9 @@ export default function PersonalModelCredentials({
 }) {
   const [rows, setRows] = useState<CredentialReceipt[] | null>(null);
   const [offset, setOffset] = useState(0);
+  // An exact owner-scoped readback keeps the newly created key reachable
+  // even when it is outside the current page. Never append to page length.
+  const [pinned, setPinned] = useState<CredentialReceipt | null>(null);
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -70,7 +73,7 @@ export default function PersonalModelCredentials({
     isCurrentApiPrincipalScope(scopeRef.current)
   ), []);
 
-  const read = useCallback(async (page: number, revision: number) => {
+  const read = useCallback(async (page: number, revision: number, focus: Discovery | null = null) => {
     const scope = scopeRef.current;
     if (!scope || !current(revision)) throw new Error('Scope changed');
     const result = await apiClient.get<{
@@ -82,6 +85,16 @@ export default function PersonalModelCredentials({
       result.offset !== page || result.limit !== PAGE_SIZE) {
       throw new Error('Invalid credential list receipt');
     }
+    let exact: CredentialReceipt | null = null;
+    if (focus && !result.credentials.some(row => row.id === focus.credentialId)) {
+      const receipt = await apiClient.get<unknown>(ENDPOINT + '/' + focus.credentialId, scope);
+      if (!current(revision)) return;
+      if (!isReceipt(receipt) || receipt.id !== focus.credentialId || receipt.provider !== focus.provider) {
+        throw new Error('Invalid focused credential receipt');
+      }
+      exact = receipt;
+    }
+    setPinned(exact);
     setRows(result.credentials);
     setOffset(page);
   }, [current]);
@@ -90,6 +103,7 @@ export default function PersonalModelCredentials({
     if (generation.current !== revision) return;
     if (!current(revision)) {
       setRows(null);
+      setPinned(null);
       setKey('');
       setNotice('');
       setDiscovery(null);
@@ -101,7 +115,7 @@ export default function PersonalModelCredentials({
     setBusy(false);
   }, [current]);
 
-  const refresh = useCallback(async (page: number) => {
+  const refresh = useCallback(async (page: number, focus: Discovery | null = null) => {
     if (pending.current) return;
     // Explicit refresh may recover a new session for the same mounted owner.
     if (!scopeRef.current || !isCurrentApiPrincipalScope(scopeRef.current)) {
@@ -109,6 +123,10 @@ export default function PersonalModelCredentials({
       setRows(null);
       setKey('');
       setNotice('');
+      focus = null;
+      setPinned(null);
+      setDiscovery(null);
+      setSelectedModel('');
       page = 0;
     }
     if (!scopeRef.current) {
@@ -120,13 +138,17 @@ export default function PersonalModelCredentials({
     setBusy(true);
     setError('');
     setConfirmDelete(null);
-    setDiscovery(null);
-    setSelectedModel('');
+    if (!focus) {
+      setPinned(null);
+      setDiscovery(null);
+      setSelectedModel('');
+    }
     try {
-      await read(page, revision);
+      await read(page, revision, focus);
     } catch {
       if (current(revision)) {
         setRows(null);
+        setPinned(null);
         setError('Personal credentials could not be loaded. Refresh before making changes.');
       }
     } finally {
@@ -140,6 +162,7 @@ export default function PersonalModelCredentials({
     pending.current = false;
     setBusy(false);
     setRows(null);
+    setPinned(null);
     setKey('');
     setNotice('');
     setDiscovery(null);
@@ -170,7 +193,9 @@ export default function PersonalModelCredentials({
       return;
     }
     if (operation === 'save' && (!eligible || !provider || !key || key !== key.trim())) return;
-    if (operation !== 'save' && (!row || !rows.some(item => item.id === row.id))) return;
+    if (operation !== 'save' && (!row || (
+      !rows.some(item => item.id === row.id) && pinned?.id !== row.id
+    ))) return;
     if (operation === 'delete' && confirmDelete !== row?.id) return;
     if (operation === 'consent' && (
       !row || row.status !== 'active' || !eligible || row.provider !== provider?.id ||
@@ -183,7 +208,9 @@ export default function PersonalModelCredentials({
     setError('');
     setNotice('');
     setConfirmDelete(null);
+    let focus = operation === 'consent' || operation === 'optout' ? discovery : null;
     if (operation !== 'consent' && operation !== 'optout') {
+      setPinned(null);
       setDiscovery(null);
       setSelectedModel('');
     }
@@ -199,10 +226,10 @@ export default function PersonalModelCredentials({
           throw new Error('Unconfirmed storage receipt');
         }
         const observed = (result as CredentialReceipt & { discovered_model_ids?: unknown }).discovered_model_ids;
-        if (Array.isArray(observed) && observed.length <= 200 && observed.every(validModelId) &&
-            observed.every(model => !model.includes(submittedKey))) {
-          setDiscovery({ credentialId: result.id, provider: result.provider, models: [...new Set(observed)] });
-        }
+        const models = Array.isArray(observed) && observed.length <= 200 && observed.every(validModelId) &&
+          observed.every(model => !model.includes(submittedKey)) ? [...new Set(observed)] : [];
+        focus = { credentialId: result.id, provider: result.provider, models };
+        setDiscovery(focus);
         setNotice('Personal credential saved. Chat execution is not yet available through this connection.');
       } else if ((operation === 'consent' || operation === 'optout') && row) {
         const enabled = operation === 'consent';
@@ -247,10 +274,11 @@ export default function PersonalModelCredentials({
     } finally {
       if (current(revision)) {
         try {
-          await read(0, revision);
+          await read(operation === 'consent' || operation === 'optout' ? offset : 0, revision, focus);
         } catch {
           if (current(revision)) {
             setRows(null);
+            setPinned(null);
             setError('Credential list could not be refreshed. Refresh before making another change.');
           }
         } finally {
@@ -261,6 +289,9 @@ export default function PersonalModelCredentials({
       }
     }
   };
+
+  const visibleRows = rows && pinned && !rows.some(row => row.id === pinned.id)
+    ? [pinned, ...rows] : rows;
 
   return (
     <section aria-label="Personal provider credentials" className="space-y-4 rounded-xl border border-border/60 p-4">
@@ -287,9 +318,10 @@ export default function PersonalModelCredentials({
       <Button type="button" variant="outline" disabled={busy}
         onClick={() => void refresh(offset)}>Refresh personal credentials</Button>
       {busy && <p role="status" className="text-sm text-muted-foreground">Checking personal credentials…</p>}
-      {rows?.length === 0 && <p className="text-sm">No personal credentials on this page.</p>}
-      {rows?.map(row => (
+      {visibleRows?.length === 0 && <p className="text-sm">No personal credentials on this page.</p>}
+      {visibleRows?.map(row => (
         <div key={row.id} className="space-y-2 border-t pt-3">
+          {pinned?.id === row.id && <p className="text-xs text-muted-foreground">Newly saved credential (outside this page)</p>}
           <p className="text-sm font-medium">{row.provider} · {row.status}
             {typeof row.masked_hint === 'string' && row.masked_hint.startsWith('••••') && row.masked_hint.length <= 8 && row.masked_hint.length > 4 &&
               Array.from(row.masked_hint.slice(4)).every(ch => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127) ? ' · ' + row.masked_hint : ''}
@@ -334,9 +366,9 @@ export default function PersonalModelCredentials({
       ))}
       {rows && <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" size="sm" disabled={busy || offset === 0}
-          onClick={() => void refresh(Math.max(0, offset - PAGE_SIZE))}>Previous</Button>
+          onClick={() => void refresh(Math.max(0, offset - PAGE_SIZE), discovery)}>Previous</Button>
         <Button type="button" variant="outline" size="sm" disabled={busy || rows.length !== PAGE_SIZE}
-          onClick={() => void refresh(offset + PAGE_SIZE)}>Next</Button>
+          onClick={() => void refresh(offset + PAGE_SIZE, discovery)}>Next</Button>
       </div>}
     </section>
   );

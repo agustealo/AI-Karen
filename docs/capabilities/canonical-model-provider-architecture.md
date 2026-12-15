@@ -548,3 +548,10 @@ governed discovery/refresh path; no stored key is released by this slice.
 No activation in AG-UI or production. Focused backend and frontend
 regressions authored; exact-head CI/review and live acceptance required.
 Production HOLD.
+
+Review repair: exact owner-scoped credential metadata readback keeps the new
+credential reachable outside the first list page. Pagination retains the
+one-time discovery evidence only within the same authenticated scope; an
+explicit refresh, owner/provider/session change, or credential lifecycle
+mutation clears it. The pinned row is not counted as part of the paged list.
+No creation receipt is substituted for current owner metadata.

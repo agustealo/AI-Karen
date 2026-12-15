@@ -2554,3 +2554,37 @@ def test_provider_payload_reports_configured_authentication_without_grant(auth_t
     assert payload.model_dump(mode="json")["authentication_type"] == auth_type
     assert payload.healthy is False
     assert payload.is_configured is False
+
+@pytest.mark.asyncio
+async def test_consumer_model_exact_metadata_lookup_is_owner_scoped(monkeypatch):
+    import uuid
+    from unittest.mock import AsyncMock
+
+    tenant, credential_id, provider_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    record = SimpleNamespace(
+        id=credential_id, provider_id=provider_id, status="active", masked_hint="••••1234",
+        credential_metadata={"personal_model_chat_consent": {"enabled": True, "model_id": "selected"}},
+    )
+    vault = SimpleNamespace(
+        get_owned_credential=AsyncMock(return_value=record),
+        list_providers=AsyncMock(return_value=[SimpleNamespace(id=provider_id, provider_id="openai")]),
+    )
+    monkeypatch.setattr(settings_routes, "get_credential_vault_service", lambda: vault)
+    user = {"tenant_id": str(tenant), "user_id": "alice", "roles": ["user"]}
+    receipt = await settings_routes.get_consumer_model_key(credential_id, current_user=user)
+    vault.get_owned_credential.assert_awaited_once_with(credential_id, tenant, "alice")
+    vault.list_providers.assert_awaited_once_with(tenant, limit=1000)
+    assert receipt.id == credential_id and receipt.provider == "openai"
+    assert receipt.chat_consent_model_id == "selected"
+    assert receipt.runtime_authorized is False
+    assert "discovered_model_ids" not in receipt.model_dump()
+
+    vault.get_owned_credential.return_value = None
+    vault.list_providers.reset_mock()
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.get_consumer_model_key(
+            credential_id, current_user={**user, "user_id": "another-owner"},
+        )
+    assert denied.value.status_code == 404
+    vault.get_owned_credential.assert_awaited_with(credential_id, tenant, "another-owner")
+    vault.list_providers.assert_not_awaited()

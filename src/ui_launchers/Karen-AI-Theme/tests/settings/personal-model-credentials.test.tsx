@@ -123,6 +123,36 @@ describe('personal provider credential storage', () => {
     expect(screen.getByText('Model consent saved. This is not proof of available chat execution.')).toBeInTheDocument();
   });
 
+  it('reads back and keeps a new credential outside the first page reachable for consent', async () => {
+    const older = Array.from({ length: 50 }, (_, i) => ({
+      ...row, id: '00000000-0000-4000-8000-' + String(i + 100).padStart(12, '0'),
+    }));
+    const consented = { ...row, chat_consent_enabled: true, chat_consent_model_id: 'owner-model' };
+    mocks.get.mockResolvedValueOnce(list(older)).mockResolvedValueOnce(list(older)).mockResolvedValueOnce(row)
+      .mockResolvedValueOnce({ credentials: [row], offset: 50, limit: 50 })
+      .mockResolvedValueOnce({ credentials: [consented], offset: 50, limit: 50 });
+    mocks.post.mockResolvedValueOnce({ ...row, discovered_model_ids: ['owner-model'] })
+      .mockResolvedValueOnce({ credential_id: row.id, consent_enabled: true, model_id: 'owner-model', runtime_authorized: false });
+    mount();
+    const save = screen.getByRole('button', { name: 'Verify and save personal key' });
+    await waitFor(() => expect(screen.getByLabelText('Personal OpenAI API key')).toBeEnabled());
+    fireEvent.change(screen.getByLabelText('Personal OpenAI API key'), { target: { value: 'synthetic-key-1234' } });
+    fireEvent.click(save);
+    await screen.findByText('Newly saved credential (outside this page)');
+    expect(mocks.get).toHaveBeenCalledWith('/api/settings/model/credentials/' + row.id, scope);
+    const choice = await screen.findByLabelText('Model reported during key verification');
+    fireEvent.change(choice, { target: { value: 'owner-model' } });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(screen.queryByText('Newly saved credential (outside this page)')).not.toBeInTheDocument());
+    expect(screen.getByLabelText('Model reported during key verification')).toHaveValue('owner-model');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save model consent' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Save model consent' }));
+    await screen.findByText('Saved model consent: owner-model');
+    expect(mocks.post).toHaveBeenNthCalledWith(2, '/api/settings/model/credentials/' + row.id + '/chat-consent',
+      { enabled: true, model_id: 'owner-model' }, { redirect: 'error' }, scope);
+  });
+
   it('withdraws saved consent even when the provider is disabled', async () => {
     mocks.get.mockResolvedValueOnce(list([{ ...row, chat_consent_enabled: true, chat_consent_model_id: 'owner-model' }]))
       .mockResolvedValueOnce(list([{ ...row, chat_consent_enabled: false, chat_consent_model_id: null }]));
