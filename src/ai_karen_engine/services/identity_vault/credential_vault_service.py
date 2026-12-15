@@ -1565,6 +1565,19 @@ class CredentialVaultService(BaseService):
             await session.commit()
             return True
 
+    @staticmethod
+    def _has_personal_model_chat_consent(metadata: Any, model_id: str) -> bool:
+        """Evaluate the durable owner opt-in, not an execution-plan hint."""
+        consent = (
+            metadata.get("personal_model_chat_consent")
+            if isinstance(metadata, dict) else None
+        )
+        return (
+            isinstance(consent, dict)
+            and consent.get("enabled") is True
+            and consent.get("model_id") == model_id
+        )
+
     async def find_unambiguous_owned_model_key_candidate(
         self,
         *,
@@ -1667,17 +1680,10 @@ class CredentialVaultService(BaseService):
                 or not isinstance(record.id, uuid.UUID)
             ):
                 return None
-            if consented_model_id is not None:
-                metadata = record.credential_metadata
-                if not isinstance(metadata, dict):
-                    return None
-                consent = metadata.get("personal_model_chat_consent")
-                if (
-                    not isinstance(consent, dict)
-                    or consent.get("enabled") is not True
-                    or consent.get("model_id") != consented_model_id
-                ):
-                    return None
+            if consented_model_id is not None and not self._has_personal_model_chat_consent(
+                record.credential_metadata, consented_model_id
+            ):
+                return None
             return record.id
 
     async def resolve_authorized_personal_model_key(
@@ -1728,6 +1734,7 @@ class CredentialVaultService(BaseService):
                 or not isinstance(model_id, str)
                 or not model_id
                 or model_id != model_id.strip()
+                or model_id == "auto"
                 or len(model_id) > 255
                 or not isinstance(context.correlation_id, str)
                 or not context.correlation_id
@@ -1805,11 +1812,18 @@ class CredentialVaultService(BaseService):
                 raise PermissionError(denial)
             credential, provider = row
             if (
-                credential.tenant_id != tenant_id
+                credential.id != credential_id
+                or credential.tenant_id != tenant_id
                 or credential.created_by != context.user_id
                 or credential.credential_type != self._OWNED_MODEL_CREDENTIAL_TYPE
                 or credential.status != CredentialStatus.ACTIVE.value
                 or credential.provider_id != provider.id
+                # A previously issued plan cannot outlive owner opt-out,
+                # rotation (which clears consent), or a changed model choice.
+                # Check the same locked record before decryption or audit.
+                or not self._has_personal_model_chat_consent(
+                    credential.credential_metadata, model_id
+                )
                 or provider.tenant_id != tenant_id
                 or provider.provider_id != provider_id
                 or not provider.enabled
