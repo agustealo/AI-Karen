@@ -357,7 +357,9 @@ async def test_missing_or_unavailable_tenant_blocks_settings_read_and_shared_wri
     monkeypatch.setattr(tm_mod, "save_tenant_workspace_model_settings", forbidden)
     monkeypatch.setattr(settings_routes, "get_settings_manager", forbidden)
     monkeypatch.setattr(settings_routes, "get_provider_config_manager", forbidden)
-    monkeypatch.setattr(settings_routes, "get_secret_manager", forbidden)
+    from ai_karen_engine.core.security.secrets import secrets as secret_module
+
+    monkeypatch.setattr(secret_module, "get_secret_manager", forbidden)
     monkeypatch.setattr(settings_routes, "build_model_settings_payload", forbidden)
 
     with pytest.raises(HTTPException) as read:
@@ -365,15 +367,17 @@ async def test_missing_or_unavailable_tenant_blocks_settings_read_and_shared_wri
     assert read.value.status_code == expected
     assert "private fixture details" not in read.value.detail
 
-    with pytest.raises(HTTPException) as write:
-        await settings_routes.update_model_settings(
-            settings_routes.ModelSettingsUpdateRequest(
-                provider="ollama", model="example:latest", base_url="http://ollama:11434",
-            ),
-            current_user=actor,
-        )
-    assert write.value.status_code == expected
-    assert "private fixture details" not in write.value.detail
+    for payload in (
+        settings_routes.ModelSettingsUpdateRequest(
+            provider="ollama", model="example:latest", base_url="http://ollama:11434",
+        ),
+        settings_routes.ModelSettingsUpdateRequest(provider="openai", api_key="fixture-key"),
+        settings_routes.ModelSettingsUpdateRequest(provider="openai", clear_api_key=True),
+    ):
+        with pytest.raises(HTTPException) as write:
+            await settings_routes.update_model_settings(payload, current_user=actor)
+        assert write.value.status_code == expected
+        assert "private fixture details" not in write.value.detail
 
 
 def test_isolated_runtime_settings_commit_preserves_template_and_rejects_failed_write(tmp_path, monkeypatch):

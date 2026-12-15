@@ -40,3 +40,17 @@ secrets changed. No runtime or browser test executed locally.
 Related #1580 and #1581 share files at separate hunks; preserve their exact
 heads and reconcile against whichever merges first. This is not integrated
 acceptance evidence.
+
+## Post-merge tenant denial regression repair
+
+Pinned main: `d1b6be9b3f2e3d93e72916bcff2ec2e12655f9ef`. PR #1582 merged externally before its
+independent P2 test finding could be addressed. The tenant denial regression
+still patched the retired settings-route secret manager import, so pytest
+would fail at fixture setup rather than exercise the authorization boundary.
+Retarget the spy to the existing encrypted SecretManager module, retain the
+provider/configuration/persistence/projection denial spies and 404/503/redaction
+assertions, and also exercise shared API-key save and clear requests. Add the
+existing tenant workspace settings contract suite to Main Quality without
+removing any existing invocation. This is a test and CI repair, not a runtime
+authorization change. Tests require exact-head CI; no local execution or
+production acceptance claimed. Production HOLD remains in force.
