@@ -510,3 +510,18 @@ required. Next: trusted runtime admission and credential-scoped model
 discovery, followed by consumer connection/preferences UX and real two-user
 execution, rotation, revocation and fallback proof. Do not advertise BYOK
 execution as available until verified.
+
+## KPROV-02D.1 — Personal credential storage controls (source candidate)
+
+The existing Models & Providers screen now mounts a separate owner-scoped
+credential panel for authenticated users, without an admin-role requirement.
+Use the already-mounted personal model credential API for list/create/revoke/delete;
+no new backend routes, persistence, registry or secret store. Render only masked
+hints, fence API calls to the original authenticated browser principal, clear
+submitted secrets, suppress raw mutation errors, and require confirmed local
+mutation receipts. Refresh after uncertain outcomes rather than auto-replaying
+mutations. Existing tenant provisioning and server-side provider eligibility
+remain authoritative; no implicit admin grant. Shared connection editor remains
+separate. This is storage only: trusted personal-key chat admission, credential-
+scoped inventory, actual inference and full signed-in acceptance remain open.
+Focused component tests authored; full CI/review required. Production HOLD.
