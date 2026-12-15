@@ -1720,7 +1720,7 @@ def _personal_model_owner_fixture(*, tenant=None, credential_id=None):
 async def _personal_model_resolution_fixture(monkeypatch, *, tenant=None, credential_id=None):
     """Use the real issuer and meter; only session/candidate IO is mocked."""
     from types import SimpleNamespace
-     from ai_karen_engine.config import runtime, llm_provider_config
+    from ai_karen_engine.config import runtime, llm_provider_config
     from ai_karen_engine.core.expression import settings
     from ai_karen_engine.core.model_runtime import provider_registry_service
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
