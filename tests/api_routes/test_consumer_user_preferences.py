@@ -466,3 +466,112 @@ async def test_personal_model_preferences_remain_isolated_across_users_and_reloa
             defaults, _principal(user_id=first_id, tenant_id="tenant-b"),
         )
     assert denied.value.status_code == 403
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [
+    {"provider": "saved-provider"},
+    {"model": "saved-model"},
+    {"provider": "saved-provider", "model": "AUTO"},
+    {"provider": "saved-provider", "model": "bad\nmodel"},
+    {"provider": None, "model": "saved-model"},
+])
+async def test_invalid_saved_model_pair_never_mixes_with_defaults(monkeypatch, selection):
+    service = FakeAuthService(preferences={"model_selection": selection})
+
+    async def fake_get_auth_service():
+        return service
+
+    monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    defaults = SimpleNamespace(
+        preferred_provider="default-provider", preferred_model="default-model",
+        show_degraded_banner=False, degraded_status={}, ui={}, active_profile=None,
+        available_profiles=[], profile_assignments={},
+    )
+    result = await settings_routes.get_settings(defaults, _principal())
+    assert (result["preferred_provider"], result["preferred_model"]) == (
+        "default-provider", "default-model",
+    )
+    assert await settings_routes.get_user_model_selection(_principal()) == {
+        "state": "invalid", "model_selection": {"provider": None, "model": None},
+    }
+
+
+@pytest.mark.asyncio
+async def test_account_model_selection_http_read_and_reset(monkeypatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from ai_karen_engine.config import llm_provider_config
+
+    service = FakeAuthService(preferences={"notifications": {"enabled": False}})
+
+    async def fake_get_auth_service():
+        return service
+
+    monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    monkeypatch.setattr(llm_provider_config, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: SimpleNamespace(enabled=True, models=[])
+        if name == "ollama" else None,
+    ))
+    app = FastAPI()
+    app.include_router(settings_routes.router)
+    app.dependency_overrides[settings_routes.get_current_user] = _principal
+    endpoint = "/api/settings/model-selection"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        before = await client.get(endpoint)
+        assert before.status_code == 200
+        assert before.json() == {
+            "state": "automatic", "model_selection": {"provider": None, "model": None},
+        }
+        for invalid in (
+            {}, {"provider": None}, {"model": None},
+            {"provider": "ollama", "model": None},
+            {"provider": None, "model": "model"},
+            {"provider": "ollama", "model": "AUTO"},
+            {"provider": "ollama", "model": "bad\u007fmodel"},
+            {"provider": "ollama", "model": "model", "credential_id": "untrusted"},
+            {"provider": "ollama", "model": "model", "user_id": "other-owner"},
+        ):
+            denied = await client.put(endpoint, json=invalid)
+            assert denied.status_code == 422
+        assert service.preference_updates == []
+        saved = await client.put(endpoint, json={"provider": "ollama", "model": "model"})
+        read = await client.get(endpoint)
+        cleared = await client.put(endpoint, json={"provider": None, "model": None})
+        after = await client.get(endpoint)
+    for receipt in (before, saved, read, cleared, after):
+        assert receipt.status_code == 200
+        assert receipt.headers["cache-control"] == "private, no-store"
+    assert read.json() == {
+        "state": "saved", "model_selection": {"provider": "ollama", "model": "model"},
+    }
+    assert cleared.json() == {"status": "success", "model_selection": {"provider": None, "model": None}}
+    assert after.json() == before.json()
+    assert service.account.preferences == {
+        "notifications": {"enabled": False},
+        "model_selection": {"provider": None, "model": None},
+    }
+    assert len(service.preference_updates) == 2
+    assert all(row["user_id"] == _principal().user_id and row["merge"] is True
+               for row in service.preference_updates)
+
+
+@pytest.mark.asyncio
+async def test_account_model_reset_does_not_confirm_unpersisted_receipt(monkeypatch):
+    service = FakeAuthService(preferences={
+        "model_selection": {"provider": "ollama", "model": "old-model"},
+    })
+
+    async def fake_get_auth_service():
+        return service
+
+    async def not_persisted(*args, **kwargs):
+        return service.account
+
+    monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    monkeypatch.setattr(service, "update_user_preferences", not_persisted)
+    with pytest.raises(HTTPException) as error:
+        await settings_routes.update_user_model_selection(
+            settings_routes.ModelSelectionSettings(provider=None, model=None), _principal(),
+        )
+    assert error.value.status_code == 503
+    assert service.account.preferences["model_selection"]["model"] == "old-model"
