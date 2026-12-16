@@ -186,3 +186,116 @@ def test_cross_user_context_is_scoped_by_request_identity():
     assert (
         decision.policy_constraints.get("personal_evidence_attribute") is None
     )
+
+
+# ---- KCOG-CTX-02: structured ProfileQueryIntent authority at the decision ----
+
+
+def test_structured_query_authority_preserves_scoped_qualifier():
+    """A scoped question keeps its canonical attribute and project qualifier.
+
+    Even when a contextual interpretation supplies a less precise compound
+    attribute string (the collapse a bare attribute resolver produces), the
+    canonical structured ProfileQueryIntent is authoritative: the decision
+    carries the canonical attribute and the structured qualifier flows.
+    """
+    analyze = AsyncMock(return_value=SimpleNamespace(
+        intent="information_seeking",
+        intent_confidence=0.0,
+        interpretation=_interpretation(
+            # The compound a bare resolver would produce — must NOT win.
+            requested_profile_attribute="favorite_color_for_project_alpha",
+            subject="user",
+            evidence_needs=("memory",),
+        ),
+        topics=[], memory_relevance=0.0,
+        topology_signals={}, risk_signals={}, capability_hints={},
+    ))
+    decider = _decider(analyze)
+    request = ChatExecutionRequest(
+        messages=[
+            {"role": "user", "content": "What is my favorite color for project alpha?"},
+        ],
+        context=_ctx(),
+    )
+    decision = asyncio.run(decider.decide(request))
+    # The structured attribute wins — never the compound.
+    assert (
+        decision.policy_constraints.get("personal_evidence_attribute")
+        == "favorite_color"
+    ), "the canonical structured attribute must override the compound"
+    # The structured qualifier flows.
+    assert (
+        decision.policy_constraints.get("personal_evidence_query_scope")
+        == {"project_id": "alpha"}
+    ), "the structured project qualifier must reach the policy constraints"
+
+
+def test_scoped_project_distinction_flows_to_decision():
+    """Project alpha vs beta vs global keep distinct query scopes."""
+    def _scoped_decision(project: str | None) -> dict:
+        utterance = (
+            f"What is my favorite color for project {project}?"
+            if project else "What is my favorite color?"
+        )
+        analyze = AsyncMock(return_value=SimpleNamespace(
+            intent="information_seeking",
+            intent_confidence=0.0,
+            interpretation=_interpretation(
+                requested_profile_attribute="favorite_color",
+                subject="user",
+                evidence_needs=("memory",),
+            ),
+            topics=[], memory_relevance=0.0,
+            topology_signals={}, risk_signals={}, capability_hints={},
+        ))
+        decider = _decider(analyze)
+        request = ChatExecutionRequest(
+            messages=[{"role": "user", "content": utterance}],
+            context=_ctx(),
+        )
+        return asyncio.run(decider.decide(request)).policy_constraints
+
+    alpha = _scoped_decision("alpha")
+    beta = _scoped_decision("beta")
+    unscoped = _scoped_decision(None)
+    # Canonical attribute identical in all three.
+    assert (
+        alpha.get("personal_evidence_attribute")
+        == beta.get("personal_evidence_attribute")
+        == unscoped.get("personal_evidence_attribute")
+        == "favorite_color"
+    )
+    # Distinct scopes preserved; global has no scope.
+    assert alpha.get("personal_evidence_query_scope") == {"project_id": "alpha"}
+    assert beta.get("personal_evidence_query_scope") == {"project_id": "beta"}
+    assert unscoped.get("personal_evidence_query_scope") is None
+
+
+def test_historical_restriction_flows_to_policy_constraints():
+    """A historical question carries its unsupported-context restriction."""
+    analyze = AsyncMock(return_value=SimpleNamespace(
+        intent="information_seeking",
+        intent_confidence=0.0,
+        interpretation=_interpretation(
+            requested_profile_attribute="residence_location",
+            subject="user",
+            evidence_needs=("memory",),
+        ),
+        topics=[], memory_relevance=0.0,
+        topology_signals={}, risk_signals={}, capability_hints={},
+    ))
+    decider = _decider(analyze)
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": "Where do I live last month?"}],
+        context=_ctx(),
+    )
+    constraints = asyncio.run(decider.decide(request)).policy_constraints
+    assert (
+        constraints.get("personal_evidence_attribute") == "residence_location"
+    )
+    # The structured restriction surfaces — it is never stripped by the
+    # contextual interpretation path.
+    assert (
+        constraints.get("personal_evidence_query_issue") == "historical"
+    ), "the historical unsupported-context restriction must flow"

@@ -97,11 +97,21 @@ def bounded_conversation_context(
 
     Non-dict entries, unknown roles, empty content, and oversize turns are
     dropped or truncated. The original message objects are never retained.
+
+    KCOG-CTX-01 correction: the total character budget is applied
+    **newest-first**. The most recent turns are the ones reference resolution
+    depends on ("What is it?" resolves against the immediately preceding user
+    turn, not the oldest surviving one); when the budget is exhausted, the
+    OLDER turns are the ones dropped. The current (newest) turn is always
+    preserved — it is never dropped and a previous message is never left in
+    its place. Chronological order is restored after the budget is applied.
     """
     if not messages:
         return []
-    bounded: list[dict[str, str]] = []
-    total = 0
+    # Normalize every candidate turn first (role, content, control
+    # characters, per-turn truncation) so budgeting decisions operate on the
+    # same content that will be returned.
+    normalized: list[dict[str, str]] = []
     for item in messages[-MAX_CONTEXT_TURNS:]:
         if not isinstance(item, dict):
             continue
@@ -119,10 +129,24 @@ def bounded_conversation_context(
         if not content:
             continue
         content = content[:MAX_CONTEXT_TURN_CHARS]
-        if total + len(content) > MAX_CONTEXT_TOTAL_CHARS:
-            break
-        total += len(content)
-        bounded.append({"role": role, "content": content})
+        normalized.append({"role": role, "content": content})
+    if not normalized:
+        return []
+    # Apply the total budget newest-first: the current turn (last) is
+    # processed first and is always included — a single turn is capped at
+    # MAX_CONTEXT_TURN_CHARS which is far below MAX_CONTEXT_TOTAL_CHARS, so
+    # the guard below can only ever exclude older turns. If a required
+    # immediate prior reference still cannot fit, the downstream resolvers
+    # abstain (they only bind against the immediately preceding user turn);
+    # an older subject is never silently substituted.
+    bounded: list[dict[str, str]] = []
+    total = 0
+    for item in reversed(normalized):
+        if bounded and total + len(item["content"]) > MAX_CONTEXT_TOTAL_CHARS:
+            break  # older turns are the ones dropped, newest are kept
+        total += len(item["content"])
+        bounded.append(item)
+    bounded.reverse()  # restore chronological order
     return bounded
 
 

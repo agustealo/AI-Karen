@@ -330,19 +330,31 @@ class CortexExecutionDecider:
             requested_profile_query,
         )
         profile_query = requested_profile_query(user_content)
-        # KCOG-CTX-01 convergence: Intelligence's contextual interpretation is
-        # the authoritative resolution when present (it already consumed the
-        # bounded conversation turns); the deterministic local pair remains the
-        # degraded-path fallback, not a second authority.
+        # KCOG-CTX-02 correction: the canonical structured ProfileQueryIntent
+        # is authoritative for predicate, qualifiers and unsupported
+        # historical/scope semantics. The contextual interpretation extends
+        # that contract — it is consumed only when the structured resolution
+        # has no explicit attribute, and a restricted question (historical /
+        # unresolved scope) is never silently resolved into a current/global
+        # attribute by the contextual path.
         interpretation_attribute = analysis.get("requested_profile_attribute")
-        resolved_discourse_attribute = (
-            interpretation_attribute
-            if interpretation_attribute is not None
-            else (
-                profile_query.attribute
-                or referenced_profile_attribute(user_content, request.messages)
+        if profile_query.attribute is not None:
+            # Structured resolution is authoritative: attribute, qualifiers
+            # and unsupported-context restrictions all flow from here.
+            resolved_discourse_attribute = profile_query.attribute
+        elif profile_query.unsupported_context is not None:
+            # Defensive: a restricted question must not fall through to a
+            # contextual resolution that strips the restriction.
+            resolved_discourse_attribute = None
+        elif interpretation_attribute is not None:
+            # Contextual reference only when explicit structured resolution
+            # is absent and the question carries no unsupported-context
+            # restriction.
+            resolved_discourse_attribute = interpretation_attribute
+        else:
+            resolved_discourse_attribute = referenced_profile_attribute(
+                user_content, request.messages
             )
-        )
         personal_recall_query = (
             capability_route.intent != "artifact.code.read"
             and (
@@ -795,10 +807,14 @@ class CortexExecutionDecider:
                 fallback["intent_confidence"] = 0.0
                 from ai_karen_engine.core.intelligence.profile_attribute import (
                     referenced_profile_attribute,
-                    requested_profile_attribute,
+                    requested_profile_query,
                 )
+                # KCOG-CTX-02: the degraded fallback path resolves through
+                # the structured contract too — a bare attribute resolver can
+                # collapse a scoped question into a compound attribute string
+                # that bypasses the structured query scope.
                 fallback["requested_profile_attribute"] = (
-                    requested_profile_attribute(text)
+                    requested_profile_query(text).attribute
                     or referenced_profile_attribute(text, messages or [])
                 )
             if self._personal_recall_query(text) or "location.current" in capability_decision.missing_requirements:

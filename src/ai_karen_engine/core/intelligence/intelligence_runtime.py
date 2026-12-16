@@ -21,7 +21,7 @@ from ai_karen_engine.core.intelligence.contracts import (
 )
 from ai_karen_engine.core.intelligence.profile_attribute import (
     referenced_profile_attribute,
-    requested_profile_attribute,
+    requested_profile_query,
 )
 from ai_karen_engine.core.intelligence.contextual_interpretation import (
     bounded_conversation_context,
@@ -385,11 +385,19 @@ class IntelligenceRuntime:
             )
             else None
         )
-        # KCOG-CTX-01: populate the declared interpretation fields from
-        # attributable deterministic resolution. Explicit attributes win;
-        # possessive/pronoun continuations resolve only against the bounded
-        # preceding user turns. Unknown stays unknown.
-        explicit_attribute = requested_profile_attribute(text)
+        # KCOG-CTX-02 correction: the canonical structured ProfileQueryIntent
+        # is authoritative for predicate, qualifiers and unsupported
+        # historical/scope semantics. Resolving the raw utterance through
+        # the structured contract — rather than the bare attribute resolver
+        # — guarantees a scoped question ("What is my favorite color for
+        # project alpha?") keeps its canonical attribute and qualifier
+        # instead of collapsing into a compound string
+        # ("favorite_color_for_project_alpha") that no projection stores and
+        # that would bypass the structured query scope. Historical and
+        # unresolved-scope restrictions surface downstream through the same
+        # structured intent; the interpretation never strips them.
+        structured_intent = requested_profile_query(text)
+        explicit_attribute = structured_intent.attribute
         resolved_attribute = explicit_attribute
         referenced_resolved = False
         if resolved_attribute is None and bounded_context:
