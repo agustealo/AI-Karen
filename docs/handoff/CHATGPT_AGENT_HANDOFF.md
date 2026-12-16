@@ -136,3 +136,35 @@ execution/delivery (live persistence probe blocked on provisioned-tenant
 FK), model-assisted extraction dispatch (no qualified memory_extraction
 model), CI green + independent review on exact head b75c14d11 before any
 merge. PRODUCTION_HOLD=true.
+
+## KPERSONAL-01H — BEL residual integration reconciliation
+
+Verified integration checkpoint at main `f41b0935bfa772ef4303c7d14d95850470eef81c`.
+This checkpoint supersedes earlier open-PR and pending-integrity-test statuses above;
+those entries remain historical records rather than current acceptance claims.
+
+- PR #1584 merged at `0b351be8685d15a9438f51a660a36a5bd05b0f52`
+  (final PR head `b3ee980111e4b85b23ed7d0299cf5ed5ef8b923a`). The governed
+  belief-conflict lifecycle, mutation-bound revision checks, claim recovery and
+  consent serialization implementation are integrated. The earlier C1–C4 and
+  BEL source-push packages are superseded; do not replay them.
+- PR #1595 merged at `9bd0daee29721e42f405621e2cebb26cfc540a37`
+  (final PR head `892bba941117afedd9cbfe54f03f33a5efab63db`). Its dedicated
+  PostgreSQL integrity step executes `test_live_belief_resolution_integrity.py`,
+  checks the minimum 14-case JUnit inventory without skipped/failing cases, and
+  preserves the evidence artifact. Exact-head run [49632447321](https://github.com/agustealo/AI-Karen/actions/runs/49632447321)
+  recorded 14 passed in 1.80 seconds. Post-merge Main Quality Gate
+  [49652427269](https://github.com/agustealo/AI-Karen/actions/runs/49652427269)
+  completed successfully. These are revision-specific results, not a current
+  deployment or consumer-acceptance certificate.
+- The older BEL workflow patch in [handoff comment 7762027913](https://github.com/agustealo/AI-Karen/pull/1584#issuecomment-7762027913)
+  is superseded by the stronger merged workflow. Its proposed ledger appendix
+  also contains historical pre-merge status. Preserve the historical evidence;
+  use this reconciled checkpoint for current integration status instead.
+- KPERSONAL-02 broad recall and conversational continuity remain open. Verify
+  the actual running revision, authenticated history and retrieval-source health.
+  Local signed-in consumer acceptance, automation execution/delivery and
+  qualified model-assisted extraction remain outstanding. Do not infer readiness
+  from a merged PR or passing database test alone.
+
+PRODUCTION_HOLD=true.
