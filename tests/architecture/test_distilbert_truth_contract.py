@@ -65,8 +65,17 @@ def _uninitialized_distilbert_encoder(*, fallback: bool = False):
 
     encoder = object.__new__(DistilBertSemanticEncoder)
     encoder.config = SimpleNamespace(
-        model_name="distilbert-base-uncased", enable_fallback=True
+        model_name="distilbert-base-uncased",
+        enable_fallback=True,
+        # KCOG-QUAL-02: the encode path's cache key and pooling read these
+        # config fields; the fixture must carry the full current contract.
+        pooling_strategy="mean",
+        max_length=512,
     )
+    # KCOG-QUAL-02: the encoder state contract now carries the checkpoint
+    # identity; fixtures must match the current contract or encode() raises
+    # AttributeError on the missing field.
+    encoder._checkpoint_version = ""
     encoder.lock = threading.RLock()
     encoder.cache = {}
     encoder.model = None if fallback else object()
@@ -75,6 +84,7 @@ def _uninitialized_distilbert_encoder(*, fallback: bool = False):
     encoder._cache_misses = 0
     encoder._error_count = 0
     encoder._last_error = None
+    encoder._processing_times = []
     return encoder
 
 

@@ -75,19 +75,65 @@ def test_advanced_preflight_rejects_unsupported_engine(tmp_path):
     The generic sklearn-path codes (unsupported_engine / unsupported_precision)
     were superseded by fail-closed advanced checks: dependency truth, an
     explicitly selected local base model with accepted license, and CUDA or
-    explicit CPU opt-in. The test asserts the actual rejection contract.
+    explicit CPU opt-in. KCOG-QUAL-03: the dependency and GPU gates are
+    exercised through the existing dependency-availability injection so the
+    tests are deterministic on any host (CPU-only sandbox or a fully
+    provisioned CUDA machine).
     """
     service = AdvancedTrainingWorkbench(_dataset(tmp_path))
-    result = _preflight(service, engine="transformers", precision="bf16")
 
+    # Missing dependency (deterministic: peft injected as unavailable).
+    result = _preflight(
+        service, engine="transformers", precision="bf16",
+        dependency_availability={
+            "torch": True, "transformers": True, "peft": False,
+            "cuda_available": True,
+        },
+    )
+    assert result["ready"] is False
+    codes = {issue["code"] for issue in result["checks"]}
+    assert "missing_dependency" in codes, (
+        "an injected-missing required package must be named"
+    )
+    assert "base_model_missing" in codes
+
+    # Fully provisioned environment (all dependencies + CUDA available):
+    # admission is still rejected because no local base model was selected —
+    # and the dependency/GPU gates must NOT fire.
+    result = _preflight(
+        service, engine="transformers", precision="bf16",
+        dependency_availability={
+            "torch": True, "transformers": True, "peft": True,
+            "cuda_available": True,
+        },
+    )
     assert result["ready"] is False
     codes = {issue["code"] for issue in result["checks"]}
     assert "base_model_missing" in codes, (
         "no local base model was selected; admission must be rejected"
     )
-    # This environment has no peft; the dependency gate must name it. In a
-    # peft-complete environment the GPU gate rejects instead.
-    assert codes & {"missing_dependency", "gpu_unavailable"}, codes
+    assert "missing_dependency" not in codes, (
+        "fully available dependencies must not be reported missing"
+    )
+    assert "gpu_unavailable" not in codes, (
+        "an available CUDA device must not be reported unavailable"
+    )
+
+    # GPU unavailable (deterministic: CUDA injected as unavailable) with all
+    # packages present and no explicit CPU opt-in.
+    result = _preflight(
+        service, engine="transformers", precision="bf16",
+        dependency_availability={
+            "torch": True, "transformers": True, "peft": True,
+            "cuda_available": False,
+        },
+    )
+    assert result["ready"] is False
+    codes = {issue["code"] for issue in result["checks"]}
+    assert "gpu_unavailable" in codes, (
+        "an injected-unavailable CUDA device without CPU opt-in must reject"
+    )
+    assert "missing_dependency" not in codes
 
 
 def test_advanced_preflight_rejects_traversal(tmp_path):

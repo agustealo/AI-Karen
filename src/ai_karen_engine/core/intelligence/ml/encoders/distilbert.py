@@ -127,15 +127,20 @@ class DistilBertSemanticEncoder(SemanticEncoder):
             if self.tokenizer is None or self.model is None:
                 self.fallback_mode = True
             # KCOG-QUAL-01: checkpoint provenance must be the real local
-            # revision, never a placeholder. The canonical downloader and the
-            # HF cache both publish revision-named snapshot directories.
+            # revision, never a placeholder. Identity is established ONLY by
+            # a verified snapshot directory name — the canonical downloader
+            # and the HF cache both publish revision-named (40-char hex
+            # commit hash) snapshot directories. An arbitrary unversioned
+            # directory name (a local alias, a model display name, a
+            # manually copied folder) does NOT establish checkpoint
+            # identity: two different model versions installed under the
+            # same directory name would otherwise silently share a
+            # fabricated identity. Unresolved identity stays empty.
             source = self._loaded_model_source
-            if source is not None:
-                revision = source.name
-                if re.fullmatch(r"[0-9a-f]{40}", revision) or revision not in {
-                    "", "current", "main", "snapshot", "snapshots",
-                }:
-                    self._checkpoint_version = revision
+            if source is not None and re.fullmatch(
+                r"[0-9a-f]{40}", source.name
+            ):
+                self._checkpoint_version = source.name
         except Exception as exc:
             logger.error("Failed to initialize DistilBERT encoder: %s", exc)
             self._last_error = str(exc)

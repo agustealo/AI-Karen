@@ -163,7 +163,7 @@ jobs:
           for partition in baseline calibration evaluation; do
             python scripts/ci/semantic_capability_ranking_live_proof.py \
               --encoder-model-id "$KAREN_PROOF_ENCODER_ID" \
-              --encoder-model-version current \
+              --encoder-model-version "$KAREN_PROOF_ENCODER_REVISION" \
               --artifact-sha256 "$KAREN_PROOF_ARTIFACT_SHA256" \
               --source-revision "$(git rev-parse HEAD)" \
               --partition "$partition" "${options[@]}" | tee "semantic-ranking-$partition.json"
