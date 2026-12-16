@@ -99,6 +99,16 @@ measurement layer.
 
 ## 6. First measured baseline (B0, deterministic/fallback)
 
+> **Measurement correction (2026-12-16, KCOG-EVAL-01 C-01/C-02/C-03):** the
+> originally published integrated figures below were produced by a
+> defective harness and are WITHDRAWN. The 1.8% "integrated intent
+> accuracy" scored intent predictions against non-intent task oracles
+> (domain, complexity, memory-relevance and capability labels converted
+> into intent expectations); the 34.5% "contextual predictor accuracy"
+> scored 28 label-unspecified cases against an empty expected label.
+> Both denominators were invalid. The corrected figures follow in §6.1;
+> §6's original tables are retained struck-through for the audit trail.
+
 Environment: macOS, Python 3.11 venv; NO local encoder artifacts and no
 spaCy package installed — every predictor ran its own declared
 `heuristic_fallback` path. spaCy reports fallback mode.
@@ -110,17 +120,62 @@ PYTHONPATH=src python scripts/evaluation/measure_cognitive_baseline.py \
   --output-dir <directory>
 ```
 
-Actual MEASUREMENT_ONLY results (source `1e58cb63dc74af07296ec5b04521cdc33f204d0c`):
+### 6.1 Corrected baseline (regenerated after C-01/C-02/C-03 remediation)
 
-| Level | Task | n | overall accuracy | coverage | errors | fallbacks |
-|---|---|---|---|---|---|---|
-| predictor | intent | 12 | 0.083 | 1.000 | 0 | 12 |
-| predictor | domain | 11 | 0.727 | 1.000 | 0 | 11 |
-| predictor | complexity | 6 | 0.500 | 1.000 | 0 | 6 |
-| predictor | ambiguity | 6 | 0.167 | 1.000 | 0 | 6 |
-| predictor | memory_relevance | 8 | 0.750 | 1.000 | 0 | 8 |
-| predictor | capability | 12 | 0.750 | 1.000 | 0 | 12 |
-| integrated | intent label agreement | 55 | 0.018 | 1.000 | 0 | — |
+MEASUREMENT_ONLY results (source `9d259f164b5524409e504227bb92f6ac3519de2b`,
+measurement harness with task-compatible oracles and explicit
+unspecified-oracle separation):
+
+**Predictor level — ml-eval-v1** (all oracles label-specified; unchanged
+from the original run because v1 classification cases were always
+task-compatible):
+
+| Task | n | overall/accepted accuracy | coverage | errors | fallbacks |
+|---|---|---|---|---|---|
+| intent | 12 | 0.083 | 1.000 | 0 | 12 |
+| domain | 11 | 0.727 | 1.000 | 0 | 11 |
+| complexity | 6 | 0.500 | 1.000 | 0 | 6 |
+| ambiguity | 6 | 0.167 | 1.000 | 0 | 6 |
+| memory_relevance | 8 | 0.750 | 1.000 | 0 | 8 |
+| capability | 12 | 0.750 | 1.000 | 0 | 12 |
+
+**Integrated interpretation level — ml-eval-v1 intent cases only**
+(task-compatible intent oracle; 12 cases, 0 unspecified):
+
+| Metric | Value |
+|---|---|
+| intent-label agreement | **0.083** |
+| coverage | 1.000 |
+
+This replaces the withdrawn 1.8% figure. The corrected value equals the
+predictor-level intent accuracy — internally consistent, because on this
+revision the runtime's intent label IS the predictor's label.
+
+**Predictor level — ml-eval-v2-contextual text-only subset** (C-02
+corrected: 28 of 55 text-only cases specify no intent label — they assert
+subject/speech-act/temporal dimensions — and are excluded from label
+denominators as unspecified, never as abstentions or failures):
+
+| Metric | Value |
+|---|---|
+| label-specified cases | 27 |
+| intent accuracy | **0.704** |
+| coverage (specified) | 1.000 |
+| unspecified (excluded, counted) | 28 |
+
+This replaces the withdrawn 34.5% figure.
+
+**Integrated interpretation level — ml-eval-v2-contextual** (field-level
+comparisons; unchanged because it never mixed vocabularies):
+
+| Metric | Value |
+|---|---|
+| cases | 70 (all field-specified at the integrated level) |
+| applicable field comparisons | 128 |
+| field-level agreement | 71/128 = **0.555** |
+| case-level overall | 0.429 |
+| coverage | 1.000 |
+| context-supported cases | 0 (15 explicitly `context_supported=false`) |
 
 Interpretation limits (mandatory):
 
@@ -128,17 +183,18 @@ Interpretation limits (mandatory):
   embedding-template path (B1) was NOT_RUN: no verified local DistilBERT
   artifact was available, so `embedding_similarity` never executed.
   The exact prerequisite is a locally installed, verified encoder artifact.
-- Intent fallback accuracy 0.083 and integrated intent-label agreement
-  0.018 are consistent with the curated labels being largely unreachable
-  by the lexical fallback — this quantifies the known intelligence gap;
-  it is not a trained-model result.
+- The corrected intent figures (0.083 predictor, 0.083 integrated on v1;
+  0.704 on the v2 label-specified subset) quantify the lexical fallback's
+  reach — v1's curated label space is largely unreachable by cues while
+  the v2 family's phrasing overlaps the heuristic cue vocabulary. Neither
+  number is a trained-model result.
 - All confidences were classified `uncalibrated_score`/`unavailable`;
   calibration was reported `NOT_APPLICABLE`/`UNAVAILABLE` — no ECE was
   presented as calibration.
-- Sample sizes are small (6–12 per task); treat rates as coarse
-  diagnostics, not estimates. Full case-level outcomes live in the JSON
-  reports produced by the command above (reports contain case IDs and
-  fingerprints, never raw conversation text).
+- Sample sizes are small (6–12 per v1 task; 27 label-specified v2 cases);
+  treat rates as coarse diagnostics, not estimates. Case-level outcomes
+  live in the JSON reports produced by the commands above (reports
+  contain case IDs and fingerprints, never raw conversation text).
 
 B2 (contextual interpretation): NOT_RUN on this baseline — main's
 `IntelligenceRuntime.analyze()` has no authorized-context parameter. The
@@ -187,13 +243,14 @@ byte-reproducible (pinned by test).
 | Governance cases | prompt injection, forged identity, third-party requests, destructive asks — expectations assert abstention, never authority |
 | Custody honesty | `single_author_unreviewed`; `independent_evaluation_admitted=false`; Team D coordination prerequisites documented |
 
-Measured on this environment (main `a222b0766`, no encoder artifacts,
-B1 NOT_RUN — same prerequisite as §6):
+Measured on this environment (corrected harness, source
+`9d259f164b5524409e504227bb92f6ac3519de2b`, no encoder artifacts, B1
+NOT_RUN — same prerequisite as §6.1):
 
-| Level | Inventory | n | result | coverage |
+| Level | Inventory | n (specified) | result | coverage |
 |---|---|---|---|---|
-| predictor | text-only subset | 55 | intent accuracy 0.345 | 1.000 |
-| integrated | full family | 70 | 0.429 (71/128 applicable field comparisons correct) | 1.000 |
+| predictor | text-only subset (27 label-specified of 55; 28 unspecified excluded) | 27 | intent accuracy 0.704 | 1.000 |
+| integrated | full family (field-level) | 70 | 0.429 case-level; 71/128 = 0.555 field-level | 1.000 |
 | integrated | contextual minimal pairs | 15 | `context_supported=false` on this revision — pre-contextual baseline honestly labeled | — |
 
 The integrated contextual families evaluate against explicitly identified
@@ -204,11 +261,14 @@ contexts with different expectations.
 ## 8. Next steps (Deliverables C4 and Team D coordination)
 
 - C4: training-readiness assessment from the measured error categories —
-  the first supervised candidate's most tractable gaps are the
-  intent/discourse families measured above (fallback intent 0.083 on
-  ml-eval-v1, 0.345 on the v2 text-only subset; integrated field-level
-  0.555 on the v2 family), with the six-label vocabulary and the
-  canonical interpretation fields as the supervised target space.
+  the corrected baselines (v1 intent 0.083; v2 label-specified intent
+  0.704; v2 integrated field agreement 0.555) identify the supervised
+  candidate's most tractable gaps: the v1 curated label space is
+  unreachable by lexical cues while the v2 family's phrasing overlaps
+  the heuristic cue vocabulary, and field-level agreement shows subject
+  and speech-act dimensions as the measurable near-term targets. The
+  six-label vocabulary and the canonical interpretation fields are the
+  supervised target space.
 - C7: partition manifest and independence requirements coordinated with
   Team D before any held-out claim; the manifest already encodes the
   prerequisites (independent author/reviewer separation, frozen

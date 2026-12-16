@@ -16,7 +16,10 @@ re-derive the canonical functions. The suite proves:
 from __future__ import annotations
 
 import math
+import shutil
+import tempfile
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -42,6 +45,7 @@ from ai_karen_engine.core.intelligence.ml.evaluation.measurement import (
     MeasurementMetrics,
     MeasurementReport,
     PredictorIdentity,
+    _oracle_specified_for_task,
     assess_calibration_status,
     bind_corpus_version,
     classify_confidence_provenance,
@@ -830,9 +834,15 @@ async def test_integrated_measurement_reports_errors_honestly():
     )
     assert report.counts.error_count == 1
     assert report.outcomes[1]["error"] == "RuntimeError"
-    assert report.metrics.overall_accuracy == 0.5
+    # C-02 explicit denominators: accuracy is computed over evaluated
+    # specified cases; the errored case stays in sample_count and shows up
+    # as error_rate and reduced coverage — never silently absorbed.
+    assert report.metrics.overall_accuracy == 1.0
     assert report.metrics.accepted_accuracy == 1.0
-    assert report.metrics.coverage == 0.5
+    assert report.counts.coverage == 0.5
+    assert report.metrics.error_rate == 0.5
+    assert report.counts.sample_count == 2
+    assert report.counts.evaluated_count == 1
 
 
 @pytest.mark.asyncio
@@ -1050,6 +1060,178 @@ async def test_expect_absent_vocabulary():
         "subject": True, "requested_profile_attribute": True,
     }
     assert record["all_applicable_correct"] is True
+
+
+def asyncio_run_measure(intelligence, cases, **kwargs):
+    """Sync wrapper for the integrated harness in tests."""
+    import asyncio
+
+    return asyncio.run(measure_integrated_interpretation(
+        intelligence, cases, **kwargs
+    ))
+
+
+def _load_cli_module():
+    """Load the baseline CLI script as a module for C-03 regressions."""
+    import importlib.util
+
+    script = (
+        Path(__file__).resolve().parents[5]
+        / "scripts" / "evaluation" / "measure_cognitive_baseline.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "measure_cognitive_baseline", script,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# ---- C-01/C-02/C-03 remediation regressions ----
+
+
+def test_unspecified_oracles_are_excluded_from_label_accuracy():
+    """C-02: the v2 family's text-only cases include 28 that assert other
+    interpretation dimensions with an empty expected_label. The predictor
+    level must not score intent predictions against those empty oracles:
+    they are unspecified, counted separately, and never manufacture
+    failures."""
+    from ai_karen_engine.core.intelligence.ml.evaluation.corpus import (
+        validate_contextual_family_structure,
+    )
+
+    summary = validate_contextual_family_structure(_family())
+    report = measure_ready = None
+    import asyncio
+
+    report = asyncio.run(measure_predictor_baseline(
+        _StubPredictor(),
+        task=PredictionTask.INTENT,
+        dataset_version="ml-eval-v2-contextual",
+        source_commit_sha=SOURCE_SHA,
+    ))
+    assert report.counts.unspecified_oracle_count == (
+        summary["text_only_case_count"] - 27
+    ), "27 text-only cases specify an intent label; the rest are unspecified"
+    assert report.counts.sample_count == summary["text_only_case_count"]
+    assert report.counts.evaluated_count == 27
+    assert len(report.outcomes) == 27, (
+        "unspecified-oracle cases produce no manufactured label outcomes"
+    )
+    assert any(
+        "unspecified oracles are not abstentions" in limitation
+        for limitation in report.limitations
+    )
+    assert report.environment["unspecified_oracle_cases_excluded"] == (
+        report.counts.unspecified_oracle_count
+    )
+
+
+def test_unspecified_oracle_is_neither_abstention_nor_failure():
+    """C-02 semantics: the counts vocabulary distinguishes an unspecified
+    oracle from a predicted abstention and from an incorrect confident
+    prediction."""
+    outcome = _outcome(
+        "c1", "information_seeking", _prediction("information_seeking"), correct=True,
+    )
+    counts = compute_measurement_counts([outcome])
+    assert counts.abstention_count == 0
+    assert counts.incorrect_confident_count == 0
+    counts.unspecified_oracle_count = 2
+    assert counts.specified_sample_count == counts.sample_count - 2
+    assert counts.coverage == counts.evaluated_count / counts.specified_sample_count
+
+
+def test_integrated_harness_drops_task_incompatible_intent_oracles():
+    """C-01: a non-intent task's label describes a different vocabulary.
+    The integrated harness must not score it as an intent prediction; a
+    case whose ONLY expectation was that incompatible label becomes
+    unspecified."""
+    from ai_karen_engine.core.intelligence.ml.contracts import PredictionTask as PT
+
+    domain_case = EvaluationCase(
+        case_id="domain-mismatch",
+        task=PT.DOMAIN,
+        input_text="I need to write some Python code.",
+        expected_label="software_development",
+        expected_value={"intent_label": "information_seeking"},
+        dataset_version="ml-eval-v1",
+    )
+    report = asyncio_run_measure(
+        _PreContextualIntelligence(), [domain_case],
+        source_commit_sha=SOURCE_SHA,
+    )
+    record = report.outcomes[0]
+    assert "intent_label" not in record["field_results"], (
+        "a domain label oracle must never be scored as an intent prediction"
+    )
+    assert record["unspecified_oracle"] is True
+    assert report.counts.unspecified_oracle_count == 1
+    assert report.counts.evaluated_count == 0
+
+
+def test_capability_empty_oracle_is_specified_expected_abstention():
+    """C-02: a capability case expecting NO capability is a specified
+    expected-abstention oracle (not unspecified); the capability task
+    keeps its set-match oracle at the predictor level."""
+    adversarial = [
+        case for case in CanonicalEvaluationCorpus.all_cases()
+        if case.case_id == "adv-004"
+    ][0]
+    assert adversarial.expected_value == []
+    from ai_karen_engine.core.intelligence.ml.evaluation.measurement import (
+        _oracle_specified_for_task,
+    )
+
+    assert _oracle_specified_for_task(adversarial) is True
+
+
+@pytest.mark.asyncio
+async def test_cli_skips_absent_task_inventories_without_terminating():
+    """C-03: with the contextual family and the default six-task list, the
+    absent inventories are recorded as skips and the run completes with
+    the intent report — it must not raise."""
+    import json as json_module
+
+    cli = _load_cli_module()
+    output_dir = Path(tempfile.mkdtemp())
+    tasks = tuple(
+        PredictionTask(value) for value in (
+            "intent", "domain", "complexity", "ambiguity",
+            "memory_relevance", "capability",
+        )
+    )
+    reports = await cli.run_baselines(
+        output_dir, SOURCE_SHA, tasks,
+        dataset_version=CanonicalEvaluationCorpus.CONTEXTUAL_DATASET_VERSION,
+    )
+    assert len(reports) == 1
+    assert reports[0].task == "intent"
+    skips = json_module.loads(
+        (output_dir / "skipped_tasks.json").read_text()
+    )
+    reasons = {entry["task"]: entry["reason"] for entry in skips["skipped"]}
+    assert set(reasons) == {
+        "domain", "complexity", "ambiguity", "memory_relevance", "capability",
+    }
+    assert all(
+        reason == "no_task_compatible_inventory_in_selected_version"
+        for reason in reasons.values()
+    )
+    shutil.rmtree(output_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_predictor_level_absent_inventory_raises_for_direct_callers():
+    """The harness keeps its explicit contract for direct callers; the CLI
+    is the component that converts absent inventories into skips."""
+    with pytest.raises(MeasurementError, match="No predictor-measurable cases"):
+        await measure_predictor_baseline(
+            _StubPredictor(),
+            task=PredictionTask.DOMAIN,
+            dataset_version="ml-eval-v2-contextual",
+            source_commit_sha=SOURCE_SHA,
+        )
 
 
 # ---- real B0 baseline: actual heuristic predictor path ----

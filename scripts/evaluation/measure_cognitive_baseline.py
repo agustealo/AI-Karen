@@ -30,11 +30,13 @@ from pathlib import Path
 from ai_karen_engine.core.intelligence.intelligence_runtime import IntelligenceRuntime
 from ai_karen_engine.core.intelligence.ml.contracts import PredictionTask
 from ai_karen_engine.core.intelligence.ml.evaluation.measurement import (
+    MeasurementError,
     measure_integrated_interpretation,
     measure_predictor_baseline,
     report_to_dict,
     select_versioned_cases,
 )
+from dataclasses import replace
 from ai_karen_engine.core.intelligence.ml.evaluation.corpus import (
     CanonicalEvaluationCorpus,
 )
@@ -84,6 +86,7 @@ async def run_baselines(
     runtime = IntelligenceRuntime()
     await runtime.initialize()
     written = []
+    skipped_tasks: list[dict[str, str]] = []
     limitations = (
         "MEASUREMENT_ONLY: no promotion evaluation, no candidate evidence "
         "persistence, no runtime authorization claims",
@@ -94,19 +97,52 @@ async def run_baselines(
     for task in tasks:
         predictor = runtime._ml_runtime.get_predictor(task)
         if predictor is None:
+            # C-03: a registered-predictor gap is a skip, not a crash.
+            skipped_tasks.append({
+                "task": task.value, "reason": "predictor_not_registered",
+            })
             print(f"[skip] no canonical predictor registered for {task.value}")
             continue
-        report = await measure_predictor_baseline(
-            predictor,
-            task=task,
-            dataset_version=dataset_version,
-            source_commit_sha=source_sha,
-            environment={
-                "python": sys.version.split()[0],
-                "predictor_class": type(predictor).__name__,
-            },
-            limitations=limitations,
+        cases = select_versioned_cases(
+            dataset_version=dataset_version, task=task,
         )
+        measurable = [
+            case for case in cases
+            if not case.features.get("context_messages")
+            and (
+                isinstance(case.expected_value, list)
+                if task is PredictionTask.CAPABILITY
+                else bool(case.expected_label)
+            )
+        ]
+        if not measurable:
+            # C-03: an absent task inventory in the selected family is a
+            # skip, not a crash — the run continues with the other tasks.
+            skipped_tasks.append({
+                "task": task.value,
+                "reason": "no_task_compatible_inventory_in_selected_version",
+                "selected_version_cases": str(len(cases)),
+            })
+            print(f"[skip] no task-compatible inventory for {task.value} in {dataset_version}")
+            continue
+        try:
+            report = await measure_predictor_baseline(
+                predictor,
+                task=task,
+                dataset_version=dataset_version,
+                source_commit_sha=source_sha,
+                environment={
+                    "python": sys.version.split()[0],
+                    "predictor_class": type(predictor).__name__,
+                },
+                limitations=limitations,
+            )
+        except MeasurementError as exc:
+            skipped_tasks.append({
+                "task": task.value, "reason": f"measurement_error: {exc}",
+            })
+            print(f"[skip] {task.value}: {exc}")
+            continue
         path = _write_report(output_dir, report)
         counts = report.counts
         print(
@@ -118,6 +154,14 @@ async def run_baselines(
             f"-> {path.name}"
         )
         written.append(report)
+    if skipped_tasks:
+        skip_path = output_dir / "skipped_tasks.json"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        skip_path.write_text(json.dumps(
+            {"skipped": skipped_tasks, "source_commit_sha": source_sha},
+            indent=2,
+        ))
+        print(f"[skips] {len(skipped_tasks)} task(s) recorded -> {skip_path.name}")
     return written
 
 
@@ -130,30 +174,43 @@ async def run_integrated_baseline(
         # expectations; it is measured directly at the integrated level.
         cases = select_versioned_cases(dataset_version=dataset_version)
     else:
+        # KCOG-EVAL-01 C-01: the integrated level compares interpretation
+        # fields. Only intent-task cases carry a task-compatible intent
+        # oracle — domain, complexity, ambiguity, memory-relevance and
+        # capability labels describe different vocabularies and were
+        # previously mis-scored as intent predictions (the withdrawn 1.8%
+        # figure). Non-intent tasks remain predictor-level measurements.
         corpus = CanonicalEvaluationCorpus()
-        cases = []
-        for task in tasks:
-            cases.extend(select_versioned_cases(
-                dataset_version=dataset_version,
-                task=task, corpus=corpus,
-            ))
-        derived = []
-        for case in cases:
-            derived.append(
-                type(case)(
+        cases = select_versioned_cases(
+            dataset_version=dataset_version,
+            task=PredictionTask.INTENT, corpus=corpus,
+        )
+        # Only intent-task cases with a canonical-vocabulary label carry a
+        # task-compatible intent oracle. The label is projected into the
+        # structured expectation for the interpretation harness; other
+        # tasks' labels describe different vocabularies and were
+        # previously mis-scored as intent predictions (the withdrawn 1.8%
+        # figure). Non-intent tasks remain predictor-level measurements.
+        cases = [
+            replace(case,
                     case_id=f"integrated-{case.case_id}",
-                    task=case.task,
-                    input_text=case.input_text,
-                    expected_label=case.expected_label,
-                    expected_value={"intent_label": case.expected_label}
-                    if case.expected_label else {},
-                    tags=case.tags,
-                    difficulty=case.difficulty,
-                    dataset_version=case.dataset_version,
-                    features={},
-                )
-            )
-        cases = derived
+                    expected_value={"intent_label": case.expected_label},
+                    features={})
+            for case in cases
+            if case.expected_label and case.task is PredictionTask.INTENT
+        ]
+        if not cases:
+            skip_path = output_dir / "skipped_tasks.json"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            skip_path.write_text(json.dumps({
+                "skipped": [{
+                    "task": "integrated_interpretation",
+                    "reason": "no_task_compatible_intent_oracle_in_selected_version",
+                }],
+                "source_commit_sha": source_sha,
+            }, indent=2))
+            print("[skip] integrated interpretation: no intent-compatible oracles")
+            return
     runtime = IntelligenceRuntime()
     await runtime.initialize()
     report = await measure_integrated_interpretation(

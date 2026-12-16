@@ -208,12 +208,21 @@ class MeasurementCounts:
     abstention_count: int
     fallback_count: int
     incorrect_confident_count: int
+    # KCOG-EVAL-01 C-02: cases whose oracle does not specify the compared
+    # field are neither correct nor abstentions — they are unspecified and
+    # are excluded from correctness denominators while remaining counted.
+    unspecified_oracle_count: int = 0
+
+    @property
+    def specified_sample_count(self) -> int:
+        return self.sample_count - self.unspecified_oracle_count
 
     @property
     def coverage(self) -> float:
+        specified = self.specified_sample_count
         return (
-            self.evaluated_count / self.sample_count
-            if self.sample_count else 0.0
+            self.evaluated_count / specified
+            if specified else 0.0
         )
 
 
@@ -606,6 +615,19 @@ async def observe_predictor_identity(
     ), latency_ms
 
 
+def _oracle_specified_for_task(case: EvaluationCase) -> bool:
+    """KCOG-EVAL-01 C-02: task-compatible oracle specification.
+
+    Classification tasks specify through a non-empty expected_label;
+    the capability task specifies through its expected_value list, where
+    an intentionally empty list is a specified expected-abstention oracle
+    rather than an unspecified one.
+    """
+    if case.task is PredictionTask.CAPABILITY:
+        return isinstance(case.expected_value, list)
+    return bool(case.expected_label)
+
+
 async def measure_predictor_baseline(
     predictor: Any,
     *,
@@ -658,11 +680,24 @@ async def measure_predictor_baseline(
             case for case in cases
             if not case.features.get("context_messages")
         ]
+    # KCOG-EVAL-01 C-02: oracle compatibility. A classification case with
+    # an empty expected_label asserts other dimensions (subject, speech
+    # act, temporal reference) and specifies nothing about the predicted
+    # label — scoring the label prediction against "" manufactures
+    # failures. Capability oracles are specified by their expected_value
+    # list, including an intentionally empty one (expected no-capability).
+    def _oracle_specified(case: EvaluationCase) -> bool:
+        return _oracle_specified_for_task(case)
+
+    oracle_specified = [case for case in cases if _oracle_specified(case)]
+    unspecified_oracle_count = len(cases) - len(oracle_specified)
+    cases = oracle_specified
     if not cases:
         raise MeasurementError(
-            "No predictor-measurable cases in the selected inventory; "
+            "No predictor-measurable cases in the selected inventory: "
             f"{contextual_excluded} contextual cases belong to the "
-            "integrated level"
+            f"integrated level and {unspecified_oracle_count} cases carry "
+            "no task-compatible label oracle"
         )
     binding = bind_corpus_version(cases, dataset_version)
     if not binding.bound:
@@ -721,6 +756,13 @@ async def measure_predictor_baseline(
             "the integrated interpretation level and were excluded from "
             "this predictor-level run",
         )
+    if unspecified_oracle_count:
+        limitations = limitations + (
+            f"{unspecified_oracle_count} selected cases specify no "
+            "task-compatible label oracle (they assert other interpretation "
+            "dimensions) and were excluded from label-accuracy "
+            "denominators — unspecified oracles are not abstentions",
+        )
     if not identity_consistent:
         limitations = limitations + (
             "predictor identity changed across outcomes or differs from the "
@@ -728,6 +770,8 @@ async def measure_predictor_baseline(
         )
 
     counts = compute_measurement_counts(outcomes)
+    counts.unspecified_oracle_count = unspecified_oracle_count
+    counts.sample_count += unspecified_oracle_count
     metrics = compute_measurement_metrics(outcomes, task)
     calibration = assess_calibration_status(outcomes)
     fingerprints = {
@@ -765,7 +809,11 @@ async def measure_predictor_baseline(
             **_finite_latency_metrics(outcomes),
             "identity_probe_latency_ms": probe_latency_ms,
         },
-        environment=dict(environment or {}),
+        environment={
+            **(environment or {}),
+            "contextual_cases_excluded": contextual_excluded,
+            "unspecified_oracle_cases_excluded": unspecified_oracle_count,
+        },
         outcomes=[_outcome_record(outcome) for outcome in outcomes],
         limitations=limitations,
         promotion_evaluated=False,
@@ -828,6 +876,7 @@ class InterpretationOutcome:
     all_applicable_correct: bool
     error: str | None
     latency_ms: float
+    expect_absent: tuple[str, ...] = ()
 
 
 async def measure_integrated_interpretation(
@@ -890,6 +939,11 @@ async def measure_integrated_interpretation(
         expect_absent = tuple(
             str(field) for field in (raw_expectations.get("expect_absent") or ())
         )
+        # KCOG-EVAL-01 C-01: an intent_label oracle is task-compatible only
+        # for intent-task cases. Other tasks' labels describe different
+        # vocabularies and must not be scored as intent predictions.
+        if case.task is not PredictionTask.INTENT:
+            expectation.intent_label = None
         applicable = expectation.applicable_fields()
         observed: dict[str, Any] = {}
         field_results: dict[str, bool] = {}
@@ -939,19 +993,31 @@ async def measure_integrated_interpretation(
             ) if error is None else False,
             error=error,
             latency_ms=latency,
+            expect_absent=expect_absent,
         ))
     finished_at = datetime.now(timezone.utc)
 
+    # KCOG-EVAL-01 C-02: cases with no applicable expectation fields and no
+    # expect_absent assertions specify nothing comparable — they are
+    # unspecified, not abstentions, and stay out of correctness
+    # denominators while remaining counted.
+    complete_cases = [outcome for outcome in outcomes if outcome.error is None]
+    specified_cases = [
+        outcome for outcome in complete_cases
+        if outcome.field_results or outcome.expect_absent
+    ]
+    unspecified_oracle_count = len(cases) - len(specified_cases) - (
+        len(outcomes) - len(complete_cases)
+    )
     applicable_total = sum(
-        len(outcome.field_results) for outcome in outcomes
+        len(outcome.field_results) for outcome in specified_cases
     )
     applicable_correct = sum(
         sum(1 for correct in outcome.field_results.values() if correct)
-        for outcome in outcomes
+        for outcome in specified_cases
     )
-    complete_cases = [outcome for outcome in outcomes if outcome.error is None]
     correct_cases = sum(
-        1 for outcome in complete_cases if outcome.all_applicable_correct
+        1 for outcome in specified_cases if outcome.all_applicable_correct
     )
     context_cases = [outcome for outcome in outcomes if outcome.context_supported is not None]
     latencies = sorted(
@@ -977,17 +1043,19 @@ async def measure_integrated_interpretation(
         )
     counts = MeasurementCounts(
         sample_count=len(cases),
-        evaluated_count=len(complete_cases),
+        evaluated_count=len(specified_cases),
         error_count=len(outcomes) - len(complete_cases),
-        missing_count=0,
-        abstention_count=sum(
-            1 for outcome in complete_cases if not outcome.field_results
-        ),
+        missing_count=len(complete_cases) - len(specified_cases),
+        # C-02: a field-comparison level has no predicted-label abstention
+        # concept; unspecified oracles are counted separately, never as
+        # abstentions and never as failures.
+        abstention_count=0,
         fallback_count=0,
         incorrect_confident_count=sum(
-            1 for outcome in complete_cases
-            if outcome.field_results and not outcome.all_applicable_correct
+            1 for outcome in specified_cases
+            if not outcome.all_applicable_correct
         ),
+        unspecified_oracle_count=unspecified_oracle_count,
     )
     report = MeasurementReport(
         report_version=REPORT_VERSION,
@@ -1010,16 +1078,18 @@ async def measure_integrated_interpretation(
         encoder_identity=EncoderIdentity(),
         counts=counts,
         metrics=MeasurementMetrics(
-            overall_accuracy=correct_cases / len(cases) if cases else 0.0,
+            overall_accuracy=(
+                correct_cases / len(specified_cases) if specified_cases else 0.0
+            ),
             accepted_accuracy=(
-                correct_cases / len(complete_cases) if complete_cases else 0.0
+                correct_cases / len(specified_cases) if specified_cases else 0.0
             ),
             coverage=counts.coverage,
             macro_f1=0.0,
             micro_f1=None,
             per_class={},
             confusion_matrix={},
-            abstention_rate=counts.abstention_count / len(cases) if cases else 0.0,
+            abstention_rate=0.0,
             fallback_rate=0.0,
             error_rate=counts.error_count / len(cases) if cases else 0.0,
             unknown_rate=0.0,
@@ -1054,6 +1124,9 @@ async def measure_integrated_interpretation(
                 "field_results": outcome.field_results,
                 "observed": outcome.observed,
                 "all_applicable_correct": outcome.all_applicable_correct,
+                "unspecified_oracle": not (
+                    outcome.field_results or outcome.expect_absent
+                ),
                 "error": outcome.error,
                 "latency_ms": outcome.latency_ms,
             }
@@ -1114,6 +1187,7 @@ __all__ = [
     "MeasurementMetrics",
     "MeasurementReport",
     "PredictorIdentity",
+    "_oracle_specified_for_task",
     "assess_calibration_status",
     "bind_corpus_version",
     "classify_confidence_provenance",
