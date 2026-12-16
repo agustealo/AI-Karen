@@ -55,19 +55,25 @@ def response(attribute, context):
     )
 
 
-def _context_with_saved_memory(*messages, saved=(("residence_location", "Detroit"),)):
-    """Conversation context plus saved memory evidence (A2 sequence)."""
+def _context_with_saved_memory(*messages, saved=(("residence_location", "Detroit"),), memory_incomplete=False):
+    """Conversation context plus saved memory evidence (A2 sequence).
+
+    `memory_incomplete` reproduces a partial saved-retrieval outage: the
+    memory source is authorized but its profile batch is incomplete, so
+    `evaluate_personal_evidence` reports incomplete_memory_retrieval for
+    every attribute."""
     requirements = ContextRequirements(
         request_id="request", correlation_id="correlation",
         tenant_id="tenant", user_id="user", conversation_id="conversation",
     )
     items = []
-    for index, (attribute, value) in enumerate(saved):
-        items.append(ContextEvidence(
-            evidence_id=f"saved-{attribute}", source=EvidenceSource.MEMORY,
-            content=f"{attribute}: {value}",
-            scope=EvidenceScope(tenant_id="tenant", user_id="user"),
-        ))
+    if not memory_incomplete:
+        for index, (attribute, value) in enumerate(saved):
+            items.append(ContextEvidence(
+                evidence_id=f"saved-{attribute}", source=EvidenceSource.MEMORY,
+                content=f"{attribute}: {value}",
+                scope=EvidenceScope(tenant_id="tenant", user_id="user"),
+            ))
     for index, (role, body) in enumerate(messages):
         items.append(ContextEvidence(
             evidence_id=f"conv-{index}", source=EvidenceSource.CONVERSATION,
@@ -76,12 +82,23 @@ def _context_with_saved_memory(*messages, saved=(("residence_location", "Detroit
                 conversation_id="conversation",
             ), metadata={"role": role},
         ))
-    return SimpleNamespace(
+    context = SimpleNamespace(
         tenant_id="tenant", user_id="user", requirements=requirements,
         authorized_sources=["conversation", "memory"],
         denied_sources=[], unresolved_sources=[],
         evidence=items,
     )
+    if memory_incomplete:
+        context.metadata = {
+            "memory_recall_status": "success",
+            "memory_retrieval_health": {"source_health": [{
+                "retriever": "PostgresProfileRecallRetriever",
+                "status": "success",
+                "candidate_count": 1,
+                "candidate_batch_complete": False,
+            }]},
+        }
+    return context
 
 
 # ---- A2: rejected-belief continuity (KPERSONAL-02 / KCOG-CTX-04) ----
@@ -167,6 +184,49 @@ def test_identity_summary_excludes_rejected_saved_value():
     )
 
 
+def test_bare_name_fragment_denial_suppresses_saved_preferred_name():
+    """Reconciles the open P1 review finding: the fragment "My name"
+    followed by "Not anymore." is acknowledged as a denial by CORTEX
+    (canonical "My name" → preferred_name continuation) and must equally
+    suppress the rejected preferred_name value on recall. Binding is the
+    canonical owner's — the evaluator must not miss it."""
+    dialogue = _context_with_saved_memory(
+        ("user", "My name"),
+        ("assistant", "Which name do you mean?"),
+        ("user", "Not anymore."),
+        ("user", "What is my name?"),
+        saved=(("preferred_name", "Karen"),),
+    )
+    result = evaluate_conversation_personal_evidence(
+        dialogue, tenant_id="tenant", user_id="user",
+        attribute="preferred_name",
+    )
+    assert result.status is EvidenceSufficiencyStatus.AMBIGUOUS
+    assert result.reason == "saved_current_value_rejected_in_conversation"
+    answer, meta = response("preferred_name", dialogue)
+    assert "Karen" not in answer
+
+
+def test_scoped_prior_question_denial_does_not_bind():
+    """Reconciles the open P1 review finding: a denial after a scoped or
+    historical question must not bind — the canonical binding refuses
+    scoped/historical antecedents, so an attribute-only denial cannot
+    reject a scoped or historical value."""
+    dialogue = _context_with_saved_memory(
+        ("user", "Where do I live for project alpha?"),
+        ("assistant", "Scoped answers need an exact project reference."),
+        ("user", "Not anymore."),
+        ("user", "Where do I live?"),
+        saved=(("residence_location", "Detroit"),),
+    )
+    result = evaluate_conversation_personal_evidence(
+        dialogue, tenant_id="tenant", user_id="user",
+        attribute="residence_location",
+    )
+    assert result.status is EvidenceSufficiencyStatus.MISSING
+    assert result.reason == "no_user_assertion_in_conversation"
+
+
 def test_conversation_evaluator_flags_bound_denial_as_disputed():
     """Canonical owner: the conversation-evidence evaluator itself marks a
     bound denial as disputed current value."""
@@ -182,6 +242,140 @@ def test_conversation_evaluator_flags_bound_denial_as_disputed():
     )
     assert result.status is EvidenceSufficiencyStatus.AMBIGUOUS
     assert result.reason == "saved_current_value_rejected_in_conversation"
+
+
+def test_unbound_denial_keeps_missing_status():
+    dialogue = ctx(
+        ("user", "Tell me about Einstein."),
+        ("assistant", "He developed relativity."),
+        ("user", "Not anymore."),
+        ("user", "Where do I live?"),
+    )
+    result = evaluate_conversation_personal_evidence(
+        dialogue, tenant_id="tenant", user_id="user",
+        attribute="residence_location",
+    )
+    assert result.status is EvidenceSufficiencyStatus.MISSING
+    assert result.reason == "no_user_assertion_in_conversation"
+
+
+# ---- IDCONT-01 (R01/R02): identity recall during degraded saved retrieval ----
+
+
+def _incident_transcript_context():
+    """The owner-reported transcript as a synthetic owned conversation:
+    broad recall answered with an incomplete-retrieval disclosure, then the
+    user self-identifies, then broad recall again."""
+    return _context_with_saved_memory(
+        ("user", "Who am I?"),
+        ("assistant",
+         "I couldn't complete saved-memory retrieval, so I can't verify "
+         "your identity details right now."),
+        ("user", "I am Zeus, thats my name"),
+        ("assistant", "Glad to hear that you're Zeus!"),
+        ("user", "Who am I?"),
+        memory_incomplete=True,
+    )
+
+
+def test_incident_r01_second_broad_recall_attributes_stated_name():
+    """R01: after the user states their name during a saved-retrieval
+    outage, the repeated broad recall attributes the name to what the user
+    said in this conversation and discloses the incomplete saved retrieval
+    — it must not repeat the outage sentence unchanged."""
+    dialogue = _incident_transcript_context()
+    decision = ExecutionDecision(
+        intent="memory.recall",
+        policy_constraints={"personal_evidence_identity_summary_requested": True},
+    )
+    decision.cognitive_context = dialogue
+    answer, meta = ChatRuntime._grounded_personal_response(
+        decision, tenant_id="tenant", user_id="user",
+    )
+    assert "Zeus" in answer, (
+        "the stated name must be attributed to the conversation"
+    )
+    assert "in this conversation" in answer.casefold()
+    assert "couldn't complete saved-memory retrieval" in answer.casefold(), (
+        "the partial-retrieval disclosure remains truthful"
+    )
+    assert meta["response_source"] == "authorized_conversation_evidence"
+    assert meta["evidence_sufficiency"] == "ambiguous"
+    assert meta["evidence_reason"] == "incomplete_memory_retrieval"
+    assert not meta.get("_grounded_memory_ids"), (
+        "conversation-attributed facts ground no durable memory ids"
+    )
+    assert meta["actual_provider"] is None and meta["actual_model"] is None
+
+
+def test_incident_r02_direct_name_recall_after_assertion():
+    """R02: direct name recall after the assertion uses the same source
+    semantics — conversation-attributed name with the incomplete-retrieval
+    disclosure."""
+    dialogue = _context_with_saved_memory(
+        ("user", "I am Zeus, thats my name"),
+        ("assistant", "Glad to hear that you're Zeus!"),
+        ("user", "What is my name?"),
+        memory_incomplete=True,
+    )
+    answer, meta = response("preferred_name", dialogue)
+    assert "Zeus" in answer
+    assert "in this conversation" in answer.casefold()
+    assert "couldn't complete saved-memory retrieval" in answer.casefold()
+    assert meta["response_source"] == "authorized_conversation_evidence"
+
+
+def test_incident_r03_no_name_and_memory_unavailable_stays_honest():
+    """R03: without any stated name and unavailable saved recall, the
+    response stays honestly unavailable — no guessed or invented name."""
+    dialogue = _context_with_saved_memory(
+        ("user", "Who am I?"),
+        ("assistant",
+         "I couldn't complete saved-memory retrieval, so I can't verify "
+         "your identity details right now."),
+        ("user", "Who am I?"),
+        memory_incomplete=True,
+    )
+    decision = ExecutionDecision(
+        intent="memory.recall",
+        policy_constraints={"personal_evidence_identity_summary_requested": True},
+    )
+    decision.cognitive_context = dialogue
+    answer, meta = ChatRuntime._grounded_personal_response(
+        decision, tenant_id="tenant", user_id="user",
+    )
+    assert "Zeus" not in answer
+    assert "couldn't complete saved-memory retrieval" in answer.casefold()
+    assert meta["evidence_sufficiency"] == "ambiguous"
+
+
+def test_incident_r04_healthy_saved_recall_keeps_existing_eligibility():
+    """R04: with healthy saved evidence, the broad summary keeps its
+    verified-saved path and the existing finality fence — a matching
+    recent assertion adds no duplicate fact and no weaker source."""
+    dialogue = _context_with_saved_memory(
+        ("user", "My name is Karen."),
+        ("assistant", "Noted."),
+        ("user", "Who am I?"),
+        saved=(("preferred_name", "Karen"),),
+    )
+    decision = ExecutionDecision(
+        intent="memory.recall",
+        policy_constraints={"personal_evidence_identity_summary_requested": True},
+    )
+    decision.cognitive_context = dialogue
+    answer, meta = ChatRuntime._grounded_personal_response(
+        decision, tenant_id="tenant", user_id="user",
+    )
+    assert "Karen" in answer
+    assert "Karen" in answer and answer.count("Karen") <= 2, (
+        "no duplicated fact statement"
+    )
+    assert meta["response_source"] == "authorized_memory_evidence"
+    assert meta["evidence_sufficiency"] == "supported"
+    assert meta["_grounded_memory_ids"], (
+        "the verified saved claim keeps its finality fence ids"
+    )
 
 
 def test_unbound_denial_keeps_missing_status():

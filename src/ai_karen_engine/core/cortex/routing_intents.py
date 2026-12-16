@@ -176,7 +176,11 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
             r"^(?:please\s+)?(?:create|give|show)\s+(?:me\s+)?an?\s+example\s+of\s+(?:a\s+)?daily\s+task\s+to\s+(?:showcase|demonstrate)\s+your\s+(?:abilities|capabilities)[?!.]*$",
             r"^(?:please\s+)?(?:(?:give|show)\s+(?:me\s+)?an?\s+example(?:[,:]\s*|\s+and\s+)?)?(?:create|build|make|set\s+up|show)\s+(?:me\s+)?a\s+(?:simple\s+)?(?:demo\s+)?automation(?:\s+as\s+(?:a\s+demo|an\s+example))?[?!.]*$",
             r"^(?:please\s+)?(?:give|show)\s+(?:me\s+)?a\s+(?:simple\s+)?(?:automation|task)\s+(?:demo|example)[?!.]*$",
-            r"^(?:first[,]?\s+)?what\s+are\s+(?:your|karen'?s)\s+(?:(?:unique|current|actual|available)\s+)?(?:capabilities|abilities|tools|features)[?!.]*$",
+            # IDCONT-03: the informal singular-verb variations ("what is
+            # your capabilities", "what's your capabilities") resolve to the
+            # same read-only inspection — still anchored, same noun set,
+            # same compound/mutation exclusions.
+            r"^(?:first[,]?\s+)?what(?:'s|\s+(?:are|is))\s+(?:your|karen'?s)\s+(?:(?:unique|current|actual|available)\s+)?(?:capabilities|abilities|tools|features)[?!.]*$",
             r"^what\s+(?:tools|capabilities|features)\s+do\s+(?:you|karen)\s+(?:(?:currently|actually|right\s+now)\s+)?(?:have|offer|support|have\s+available)(?:\s+(?:available|right\s+now|to\s+me))?[?!.]*$",
             r"^(?:which|what)\s+(?:tools|capabilities)\s+are\s+(?:currently\s+)?(?:available|enabled|accessible)\s+(?:to\s+you|in\s+karen|for\s+karen)[?!.]*$",
             r"^(?:what\s+can\s+(?:you|karen)\s+(?:actually\s+|currently\s+)?(?:do|help(?:\s+me)?\s+with)(?:\s+for\s+me)?|can\s+you\s+access\s+(?:any\s+)?tools)[?!.]*$",

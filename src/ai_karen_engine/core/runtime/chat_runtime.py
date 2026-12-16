@@ -3635,6 +3635,7 @@ class ChatRuntime:
             )
             verified = []
             verified_memory_ids: list[str] = []
+            conversational_keys: set[str] = set()
             conversational = False
             incomplete = False
             for key, _label in fields:
@@ -3643,8 +3644,12 @@ class ChatRuntime:
                     tenant_id=tenant_id, user_id=user_id, attribute=key,
                 )
                 if saved.reason == "incomplete_memory_retrieval":
+                    # KPERSONAL-02 IDCONT-01: incomplete saved retrieval does
+                    # not erase authorized recent evidence — saved and recent
+                    # remain independently assessable. The incomplete flag
+                    # keeps the overall disclosure truthful; conversation-
+                    # attributed facts are never described as saved.
                     incomplete = True
-                    continue
                 recent = evaluate_conversation_personal_evidence(
                     decision.cognitive_context,
                     tenant_id=tenant_id, user_id=user_id, attribute=key,
@@ -3671,6 +3676,18 @@ class ChatRuntime:
                     and recent.status is EvidenceSufficiencyStatus.SUPPORTED
                 ):
                     verified.append((key, recent))
+                    conversational_keys.add(key)
+                    conversational = True
+                elif (
+                    saved.reason == "incomplete_memory_retrieval"
+                    and recent.status is EvidenceSufficiencyStatus.SUPPORTED
+                ):
+                    # IDCONT-01: a supported, non-disputed user assertion
+                    # remains available during incomplete saved retrieval.
+                    # It is attributed to the conversation, never to verified
+                    # durable memory.
+                    verified.append((key, recent))
+                    conversational_keys.add(key)
                     conversational = True
             meta = {
                 "evidence_sufficiency": "ambiguous" if incomplete else ("supported" if verified else "missing"),
@@ -3695,8 +3712,30 @@ class ChatRuntime:
                 compose_identity_summary,
             )
 
-            facts = {key: result.value for key, result in verified}
-            summary = compose_identity_summary(facts)
+            # KPERSONAL-02 IDCONT-01: mixed-source summaries attribute
+            # conversation-only facts in the same idiom the direct-attribute
+            # branch uses — a conversation-attributed claim is never
+            # presented as verified durable memory.
+            saved_results = {
+                key: result for key, result in verified
+                if key not in conversational_keys
+            }
+            recent_results = {
+                key: result for key, result in verified
+                if key in conversational_keys
+            }
+            summary_parts: list[str] = []
+            if saved_results:
+                summary_parts.append(compose_identity_summary(
+                    {key: result.value for key, result in saved_results.items()}
+                ))
+            for key, result in recent_results.items():
+                fact_label = key.removeprefix("personal_relation.").replace("_", " ")
+                summary_parts.append(
+                    f"You told me in this conversation that your {fact_label} "
+                    f"is {result.value}."
+                )
+            summary = " ".join(summary_parts)
             if incomplete:
                 summary += " I couldn't complete saved-memory retrieval, so this summary may be incomplete."
             return summary, meta

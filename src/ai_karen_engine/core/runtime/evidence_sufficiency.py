@@ -367,28 +367,34 @@ def evaluate_personal_evidence(
 def _bound_denial_turns(
     ordered_user_texts: list[str],
     attribute: str | None,
-    is_negation,
-    normalize,
-    resolve_attribute,
 ) -> list[int]:
-    """Turn indices of negated-state continuations bound to the attribute.
+    """Turn indices of denials bound to the attribute via the canonical owner.
 
-    Binding reuses the canonical discourse rule: the denial binds to the
-    immediately preceding USER turn when that turn resolves to the same
-    personal attribute through the structured contract. Assistant turns
-    never break user-turn continuity.
+    Reconciles the open review finding: binding previously reimplemented a
+    raw structured-attribute lookup that missed the canonical "My name"
+    continuation special case and misbound denials after scoped or
+    historical questions. The canonical
+    ``profile_attribute.negated_state_continuation_attribute`` owns the
+    vocabulary, normalization, previous-turn binding (including the bare
+    "My name" → preferred_name continuation), and scoped/historical/
+    truncated reference barriers — it is evaluated over each bounded
+    ordered transcript prefix so every denial binds exactly as the CORTEX
+    acknowledgment path binds it.
     """
+    from ai_karen_engine.core.intelligence.profile_attribute import (
+        negated_state_continuation_attribute,
+    )
+
     denial_turns: list[int] = []
     if not attribute:
         return denial_turns
     for index, text in enumerate(ordered_user_texts):
-        if not is_negation(text):
-            continue
-        previous = ordered_user_texts[index - 1] if index else None
-        if not previous:
-            continue
+        prefix = [
+            {"role": "user", "content": previous}
+            for previous in ordered_user_texts[: index + 1]
+        ]
         try:
-            resolved = resolve_attribute(normalize(previous).strip(" ?.!")).attribute
+            resolved = negated_state_continuation_attribute(text, prefix)
         except Exception:
             resolved = None
         if resolved == attribute:
@@ -419,10 +425,6 @@ def evaluate_conversation_personal_evidence(
         )
     from ai_karen_engine.core.memory.signals.semantic_classifier import (
         classify_explicit_user_memory, is_direct_profile_correction,
-    )
-    from ai_karen_engine.core.intelligence.profile_attribute import (
-        is_negated_state_continuation, normalize_personal_query,
-        requested_profile_query,
     )
     # Ordered user turns for discourse binding (KPERSONAL-02/A2): a
     # negated-state continuation bound to a preceding user question about
@@ -491,11 +493,7 @@ def evaluate_conversation_personal_evidence(
     # bound denial is later than the most recent asserted value (or no
     # value was ever asserted), the current value is disputed — unknown
     # replacement stays unknown, and nothing is deleted here.
-    bound_denial_turns = _bound_denial_turns(
-        ordered_user_texts, attribute,
-        is_negated_state_continuation, normalize_personal_query,
-        requested_profile_query,
-    )
+    bound_denial_turns = _bound_denial_turns(ordered_user_texts, attribute)
     current_value_turn = fact_turn_indices[-1] if facts else -1
     if any(turn > current_value_turn for turn in bound_denial_turns):
         return EvidenceSufficiency(
