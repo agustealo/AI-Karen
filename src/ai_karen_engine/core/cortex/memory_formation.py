@@ -9,7 +9,6 @@ the admission owner; NeuroVault remains the durable mutation boundary.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
 
 from ai_karen_engine.core.cortex.routing_intents import GENERATED_TEXT_ARTIFACT_CAPABILITY
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionRequest
@@ -38,6 +37,14 @@ def request_memory_formation(
 
     constraints = dict(decision.policy_constraints or {})
     if bool(constraints.get("memory_write_denied", False)):
+        return decision
+    # CTX-06-D1: a declared capability prohibition is authoritative. An
+    # unresolved negated-state correction forbids memory.write at the
+    # cognitive decision level; formation must not re-request what CORTEX
+    # has already forbidden — RuntimePolicy would otherwise reject the
+    # whole decision as a capability conflict instead of authorizing the
+    # harmless correction acknowledgment.
+    if "memory.write" in set(decision.forbidden_capabilities or ()):
         return decision
 
     requested = list(decision.required_capabilities)
