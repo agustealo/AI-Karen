@@ -742,7 +742,7 @@ def test_live_ranking_encoder_preflight(health_override, metadata_override, expe
 
 
 @pytest.mark.asyncio
-async def test_encoder_artifact_observation_detects_content_drift(tmp_path):
+async def test_encoder_artifact_observation_detects_content_drift(tmp_path, monkeypatch):
     import hashlib
 
     from ai_karen_engine.core.intelligence.ml.encoders.distilbert import (
@@ -755,9 +755,13 @@ async def test_encoder_artifact_observation_detects_content_drift(tmp_path):
     artifact = source / "config.json"
     artifact.write_bytes(b'{}')
     registry = MLModelRegistry(str(tmp_path / "registry"))
-    encoder = object.__new__(DistilBertSemanticEncoder)
-    encoder.registry = registry
+    from ai_karen_engine.core.model_runtime.model_artifact_identity import observe_snapshot
+
+    # Initialize the actual state contract while injecting only heavyweight load.
+    monkeypatch.setattr(DistilBertSemanticEncoder, "_initialize", lambda self: None)
+    encoder = DistilBertSemanticEncoder(registry=registry)
     encoder._loaded_model_source = source
+    encoder._artifact_observation = observe_snapshot(source)
     encoder.model = object()
     encoder.fallback_mode = False
 
@@ -769,9 +773,13 @@ async def test_encoder_artifact_observation_detects_content_drift(tmp_path):
     assert before == expected
     assert registry.compute_artifact_hash(artifact) == file_digest
     artifact.write_bytes(b'{"changed":true}')
-    after = await encoder.observe_artifact_sha256()
+    # Disk content remains observable, but a loaded encoder may no longer
+    # attribute inference to it after drift.
+    after = observe_snapshot(source).sha256
     assert after is not None and after != before
-    encoder.fallback_mode = True
+    assert await encoder.observe_artifact_sha256() is None
+    assert encoder.fallback_mode is True
+    assert (await encoder.metadata())["model_version"] == ""
     assert await encoder.observe_artifact_sha256() is None
     encoder.fallback_mode = False
     encoder._loaded_model_source = None

@@ -160,7 +160,8 @@ async def test_symlinked_or_outside_installation_path_is_rejected(installation, 
     ("distilbert/distilbert-base-uncased", 768),
     ("sentence-transformers/all-MiniLM-L6-v2", 384),
 ])
-async def test_loaded_identity_single_batch_cache_and_mutation(installation, monkeypatch, tmp_path, model_id, dimension):
+@pytest.mark.parametrize("mutation", ["weights", "detach", "receipt", "corrupt", "deleted_ledger"])
+async def test_loaded_identity_single_batch_cache_and_mutation(installation, monkeypatch, tmp_path, model_id, dimension, mutation):
     from ai_karen_engine.core.intelligence.ml.encoders import distilbert as module
     from ai_karen_engine.core.intelligence.ml.distilbert_config import DistilBertConfig
     from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
@@ -192,9 +193,29 @@ async def test_loaded_identity_single_batch_cache_and_mutation(installation, mon
     assert cached == fresh
     assert cached is not fresh
     assert encoder._generate_embedding.await_count == 1
+    # An unrelated model publication must not invalidate this selected receipt.
+    await installation.orchestrator.replace_registry_entry(
+        "other/model", {"model_id": "other/model", "install_path": str(source.parent / "other")}
+    )
+    assert (await encoder.encode("request")) == fresh
+    assert encoder._generate_embedding.await_count == 1
+
     weights = source / "model.safetensors"
-    weights.unlink()
-    weights.write_bytes(b"replacement")
+    if mutation == "weights":
+        weights.unlink()
+        weights.write_bytes(b"replacement")
+    elif mutation == "detach":
+        await installation.orchestrator.replace_registry_entry(model_id, None)
+    elif mutation == "receipt":
+        entry = await installation.orchestrator.snapshot_registry_entry(model_id)
+        entry["_karen_publication"]["publication_id"] = str(uuid.uuid4())
+        await installation.orchestrator.replace_registry_entry(model_id, entry)
+    elif mutation == "corrupt":
+        installation.registry.write_text("{", encoding="utf-8")
+    elif mutation == "deleted_ledger":
+        installation.registry.unlink()
+    if mutation != "weights":
+        assert weights.read_bytes() == b"model weights"
     failed = await encoder.encode("request")
     assert failed.fallback_used is True
     assert failed.model_version == ""

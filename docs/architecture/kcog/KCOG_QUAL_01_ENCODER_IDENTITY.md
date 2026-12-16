@@ -27,8 +27,12 @@ the publisher, establish immutable storage or authorize inference.
 
 The runtime checks file and directory identity (inode, device, size, mode,
 mtime, ctime, link count) and configuration at load and observation boundaries;
-drift invalidates the cache and degrades the encoder until reload. Ordinary
-inference does not read the weights for hashing. This is not protection from a
+drift invalidates the cache and degrades the encoder until reload. The loaded
+checkpoint also binds the canonical ledger file fingerprint and exact selected
+receipt (including publication identity). A changed ledger is reparsed through
+ModelOrchestratorService; unrelated entries do not invalidate the encoder, but
+detach, changed selected receipt, missing ledger or invalid metadata does.
+Ordinary inference does not read the weights for hashing. This is not protection from a
 privileged concurrent writer who controls the ledger, model files and process.
 Unmanaged HF-cache symlink trees remain unresolved rather than following links
 for trusted digest evidence. Existing artifact replacement/reference admission

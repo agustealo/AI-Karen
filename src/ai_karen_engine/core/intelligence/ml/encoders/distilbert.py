@@ -21,6 +21,7 @@ from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
 from ai_karen_engine.core.model_runtime.model_artifact_identity import (
     ArtifactObservation,
     CheckpointIntegrityError,
+    VerifiedCheckpoint,
     observe_snapshot,
     snapshot_fingerprint,
 )
@@ -113,6 +114,7 @@ class DistilBertSemanticEncoder(SemanticEncoder):
         self._loaded_model_source: Path | None = None
         self._checkpoint_version = ""
         self._artifact_observation: ArtifactObservation | None = None
+        self._verified_checkpoint: VerifiedCheckpoint | None = None
         self._checkpoint_metadata: dict[str, Any] = {}
         self._config_sha256 = ""
         self.device = None
@@ -201,7 +203,10 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                 raise CheckpointIntegrityError("Model artifact changed while loading")
             if self._configuration_digest() != config_sha256:
                 raise CheckpointIntegrityError("Encoder configuration changed while loading")
+            if checkpoint is not None:
+                checkpoint = ModelOrchestratorService.revalidate_checkpoint_receipt(checkpoint)
             self._loaded_model_source = Path(resolved)
+            self._verified_checkpoint = checkpoint
             self._artifact_observation = observation
             self._checkpoint_version = checkpoint.revision if checkpoint else ""
             self._config_sha256 = config_sha256
@@ -283,6 +288,10 @@ class DistilBertSemanticEncoder(SemanticEncoder):
             try:
                 if self._config_sha256 and self._configuration_digest() != self._config_sha256:
                     raise CheckpointIntegrityError("Encoder configuration changed; reload required")
+                if self._verified_checkpoint is not None:
+                    self._verified_checkpoint = ModelOrchestratorService.revalidate_checkpoint_receipt(
+                        self._verified_checkpoint
+                    )
                 if self._artifact_observation is not None and (
                     self._loaded_model_source is None
                     or snapshot_fingerprint(self._loaded_model_source) != self._artifact_observation.fingerprint
@@ -295,6 +304,7 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                 self._checkpoint_version = ""
                 self._checkpoint_metadata = {}
                 self._artifact_observation = None
+                self._verified_checkpoint = None
                 self.cache.clear()
                 self._last_error = "encoder_identity_changed_reload_required"
                 self._error_count += 1

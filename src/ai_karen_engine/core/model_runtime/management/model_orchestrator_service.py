@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ import re
 import uuid
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
@@ -33,6 +34,7 @@ from ai_karen_engine.core.model_runtime.model_artifact_identity import (
     CheckpointIntegrityError,
     VerifiedCheckpoint,
     observe_snapshot,
+    registry_fingerprint,
 )
 from ai_karen_engine.core.model_runtime.model_download_publication_recovery import (
     JOURNAL_SCHEMA_VERSION,
@@ -371,6 +373,9 @@ class ModelOrchestratorService:
 
     def verify_checkpoint(self, repository_id: str, source: Path) -> VerifiedCheckpoint | None:
         """Verify the exact current installation, not an arbitrary SHA-shaped folder."""
+        if not self.registry_path.exists():
+            return None
+        ledger_before = registry_fingerprint(self.registry_path)
         entry = self._load_registry().get(repository_id)
         source = source.absolute()
         if entry is None or entry.get("install_path") != str(source):
@@ -426,9 +431,49 @@ class ModelOrchestratorService:
             raise CheckpointIntegrityError("Installed model artifact digest mismatch")
         # A concurrent publication/removal must not substitute a different receipt
         # while the weight files are being observed.
-        if self._load_registry().get(repository_id) != entry:
+        if (
+            self._load_registry().get(repository_id) != entry
+            or registry_fingerprint(self.registry_path) != ledger_before
+        ):
             raise CheckpointIntegrityError("Installation receipt changed during verification")
-        return VerifiedCheckpoint(repository_id, revision, method, provenance, observed)
+        return VerifiedCheckpoint(
+            repository_id, revision, method, provenance, observed,
+            self.registry_path.absolute(), self.models_root.absolute(),
+            ledger_before, self._checkpoint_receipt_sha256(entry),
+        )
+
+    @staticmethod
+    def _checkpoint_receipt_sha256(entry: Mapping[str, Any]) -> str:
+        # Canonical local receipt equality, not a signature. Includes the
+        # publication identity, so even a byte-identical reinstall is distinct.
+        payload = json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def revalidate_checkpoint_receipt(cls, checkpoint: VerifiedCheckpoint) -> VerifiedCheckpoint:
+        """Recheck ledger identity; parse only on change, never hash model weights.
+
+        Unrelated ledger updates may continue if the exact selected receipt
+        survives unchanged. Detach, replacement or malformed state fails closed.
+        """
+        try:
+            current = registry_fingerprint(checkpoint.registry_path)
+            if current == checkpoint.registry_fingerprint:
+                return checkpoint
+            owner = cls({
+                "models_root": str(checkpoint.registry_root),
+                "registry_path": str(checkpoint.registry_path),
+            })
+            entry = owner._load_registry().get(checkpoint.repository_id)
+            if (
+                entry is None
+                or cls._checkpoint_receipt_sha256(entry) != checkpoint.receipt_sha256
+                or registry_fingerprint(checkpoint.registry_path) != current
+            ):
+                raise CheckpointIntegrityError("Installation receipt changed; reload required")
+            return replace(checkpoint, registry_fingerprint=current)
+        except (OSError, ValueError, TypeError, RuntimeError, ModelOrchestratorError) as exc:
+            raise CheckpointIntegrityError("Installation receipt no longer verifiable") from exc
 
     @staticmethod
     def _json_default(value: Any) -> Any:

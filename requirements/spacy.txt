@@ -1,2 +1,4 @@
 # Shared spaCy runtime/training constraint; upgrade only with tokenizer serialization proof.
 spacy==3.8.11
+# spaCy imports Click; newer Typer no longer guarantees it transitively.
+click>=8,<9

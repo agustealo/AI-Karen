@@ -14,6 +14,7 @@ on:
       - "tests/unit/core/intelligence/ml/**"
       - "tests/architecture/test_distilbert_truth_contract.py"
       - "requirements/ci/runtime-contract.txt"
+      - "requirements/spacy.txt"
       - "scripts/ci/semantic_capability_ranking_live_proof.py"
       - "config_assets/model_download_recommendations.json"
       - ".github/workflows/training-engine-proof.yml"
@@ -30,6 +31,7 @@ on:
       - "tests/unit/core/intelligence/ml/**"
       - "tests/architecture/test_distilbert_truth_contract.py"
       - "requirements/ci/runtime-contract.txt"
+      - "requirements/spacy.txt"
       - "scripts/ci/semantic_capability_ranking_live_proof.py"
       - "config_assets/model_download_recommendations.json"
       - ".github/workflows/training-engine-proof.yml"
@@ -59,6 +61,8 @@ jobs:
         run: |
           python -m pip install -r requirements/ci/runtime-contract.txt
           python -m pip install pytest pytest-asyncio scikit-learn joblib -r requirements/spacy.txt
+      - name: Verify real training dependencies import
+        run: python -c "import spacy; import sklearn"
       - name: Compile training and evaluation modules
         run: python -m compileall -q src/ai_karen_engine/core/intelligence/ml
       - name: Prove durable jobs, real models, and registry integrity

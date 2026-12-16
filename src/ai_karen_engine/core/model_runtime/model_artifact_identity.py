@@ -35,6 +35,10 @@ class VerifiedCheckpoint:
     download_method: str
     provenance: str
     observation: ArtifactObservation
+    registry_path: Path
+    registry_root: Path
+    registry_fingerprint: tuple[str, int, int, int, int, int, int, int]
+    receipt_sha256: str
 
 
 def _stat_entry(relative: str, info: os.stat_result) -> tuple[str, int, int, int, int, int, int, int]:
@@ -42,6 +46,19 @@ def _stat_entry(relative: str, info: os.stat_result) -> tuple[str, int, int, int
         relative, info.st_mode, info.st_dev, info.st_ino, info.st_size,
         info.st_mtime_ns, info.st_ctime_ns, info.st_nlink,
     )
+
+
+def registry_fingerprint(path: Path) -> tuple[str, int, int, int, int, int, int, int]:
+    """Cheap identity of the canonical installation ledger, not model bytes."""
+    path = path.absolute()
+    info = path.lstat()
+    if (
+        path.resolve(strict=True) != path
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+    ):
+        raise CheckpointIntegrityError("Installation ledger path is not canonical")
+    return _stat_entry(".", info)
 
 
 def snapshot_fingerprint(root: Path) -> Fingerprint:
