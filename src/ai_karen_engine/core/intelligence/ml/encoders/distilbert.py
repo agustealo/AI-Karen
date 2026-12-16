@@ -384,7 +384,9 @@ class DistilBertSemanticEncoder(SemanticEncoder):
     async def metadata(self) -> dict[str, Any]:
         return {
             "model_id": self.config.model_name,
-            "model_version": "current",
+            # Match the revision carried by encode() and encode_batch().
+            # An unresolved checkpoint remains empty, never a synthetic version.
+            "model_version": self._checkpoint_version,
             "fallback_used": self.fallback_mode,
             "device": str(self.device) if self.device else "unknown",
         }

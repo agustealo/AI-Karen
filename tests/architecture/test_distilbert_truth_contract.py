@@ -76,6 +76,7 @@ def _uninitialized_distilbert_encoder(*, fallback: bool = False):
     # identity; fixtures must match the current contract or encode() raises
     # AttributeError on the missing field.
     encoder._checkpoint_version = ""
+    encoder.device = "cpu"
     encoder.lock = threading.RLock()
     encoder.cache = {}
     encoder.model = None if fallback else object()
@@ -124,3 +125,31 @@ async def test_missing_encoder_model_never_reports_normalized_vector() -> None:
     assert result.normalized is False
     assert result.fallback_used is True
     assert result.model_id == "unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "revision"),
+    [
+        ("distilbert-base-uncased", "12040accade4e8a0f71eabdb258fecc2e7e948be"),
+        ("sentence-transformers/all-MiniLM-L6-v2", "c9745ed1d9f207416be6d2e6f8de32d1f16199bf"),
+        ("distilbert-base-uncased", ""),
+    ],
+)
+async def test_metadata_and_encoding_share_checkpoint_identity(model_id, revision) -> None:
+    encoder = _uninitialized_distilbert_encoder()
+    encoder.config.model_name = model_id
+    encoder._checkpoint_version = revision
+    encoder._generate_embedding = AsyncMock(return_value=[3.0, 4.0])
+
+    metadata = await encoder.metadata()
+    encoding = await encoder.encode("checkpoint identity")
+    batch = await encoder.encode_batch(["checkpoint identity"])
+
+    assert metadata["model_id"] == encoding.model_id == model_id
+    assert metadata["model_version"] == encoding.model_version == revision
+    assert metadata["fallback_used"] is encoding.fallback_used is False
+    assert len(batch) == 1
+    assert batch[0].model_id == model_id
+    assert batch[0].model_version == revision
+    assert batch[0].fallback_used is False
