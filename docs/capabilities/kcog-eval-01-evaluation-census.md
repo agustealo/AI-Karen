@@ -167,11 +167,52 @@ through the measurement layer.
   baseline (reproduced on a clean worktree) — behavioral-evaluation
   territory, recorded for the lead, not repaired by Team C here.
 
-## 8. Next steps (Deliverables C3/C4)
+## 7. Versioned expansion family (Deliverable C3, ml-eval-v2-contextual)
 
-- C3: versioned expansion families (`ml-eval-v2-*`) as separate canonical
-  corpus families (outside `all_cases()` so ml-eval-v1 stays
-  byte-reproducible), grouped minimal pairs, leakage checks.
-- C4: training-readiness assessment from measured error categories.
+`CanonicalEvaluationCorpus.contextual_interpretation_cases()` introduces a
+new explicitly versioned inventory (`ml-eval-v2-contextual`) that stays
+OUTSIDE `all_cases()`, so the historical ml-eval-v1 inventory remains
+byte-reproducible (pinned by test).
+
+| Property | Value |
+|---|---|
+| Total cases | 70 (54 text-only + 16 contextual minimal pairs) |
+| Task | intent (canonical six-label vocabulary) |
+| Expectation dimensions | intent_label, subject, requested_profile_attribute, speech_act, temporal_reference, expect_absent |
+| Groups | 16 evaluation groups (partition manifest separates development vs evaluation-candidate) |
+| Known regressions | canonical-grammar probe groups + CTX findings encoded as development groups |
+| Structural validation | `validate_contextual_family_structure()` — vocabulary discipline, group+text+context uniqueness, partition coverage |
+| Determinism | explicit case↔context bindings (no randomized hashing); fingerprint stability tested |
+| Dialect coverage | Jamaican Patois and informal phrasing cases with equal-oracle treatment |
+| Governance cases | prompt injection, forged identity, third-party requests, destructive asks — expectations assert abstention, never authority |
+| Custody honesty | `single_author_unreviewed`; `independent_evaluation_admitted=false`; Team D coordination prerequisites documented |
+
+Measured on this environment (main `a222b0766`, no encoder artifacts,
+B1 NOT_RUN — same prerequisite as §6):
+
+| Level | Inventory | n | result | coverage |
+|---|---|---|---|---|
+| predictor | text-only subset | 55 | intent accuracy 0.345 | 1.000 |
+| integrated | full family | 70 | 0.429 (71/128 applicable field comparisons correct) | 1.000 |
+| integrated | contextual minimal pairs | 15 | `context_supported=false` on this revision — pre-contextual baseline honestly labeled | — |
+
+The integrated contextual families evaluate against explicitly identified
+candidate revisions (Team A #1597) once coordinated; on those heads the
+negation minimal pairs exercise the same utterance under different
+contexts with different expectations.
+
+## 8. Next steps (Deliverables C4 and Team D coordination)
+
+- C4: training-readiness assessment from the measured error categories —
+  the first supervised candidate's most tractable gaps are the
+  intent/discourse families measured above (fallback intent 0.083 on
+  ml-eval-v1, 0.345 on the v2 text-only subset; integrated field-level
+  0.555 on the v2 family), with the six-label vocabulary and the
+  canonical interpretation fields as the supervised target space.
 - C7: partition manifest and independence requirements coordinated with
-  Team D before any held-out claim.
+  Team D before any held-out claim; the manifest already encodes the
+  prerequisites (independent author/reviewer separation, frozen
+  expectations before candidate tuning).
+- Team E consumes the measurement report contract as the comparison
+  interface; trusted candidate comparison runs exclusively through
+  `BenchmarkRunner.run()` + `evaluate_promotion()`.

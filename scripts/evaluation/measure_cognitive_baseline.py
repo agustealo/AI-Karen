@@ -77,7 +77,10 @@ def _write_report(directory: Path, report) -> Path:
     return path
 
 
-async def run_baselines(output_dir: Path, source_sha: str, tasks) -> list:
+async def run_baselines(
+    output_dir: Path, source_sha: str, tasks,
+    dataset_version: str = CanonicalEvaluationCorpus.DATASET_VERSION,
+) -> list:
     runtime = IntelligenceRuntime()
     await runtime.initialize()
     written = []
@@ -96,7 +99,7 @@ async def run_baselines(output_dir: Path, source_sha: str, tasks) -> list:
         report = await measure_predictor_baseline(
             predictor,
             task=task,
-            dataset_version=CanonicalEvaluationCorpus.DATASET_VERSION,
+            dataset_version=dataset_version,
             source_commit_sha=source_sha,
             environment={
                 "python": sys.version.split()[0],
@@ -120,42 +123,48 @@ async def run_baselines(output_dir: Path, source_sha: str, tasks) -> list:
 
 async def run_integrated_baseline(
     output_dir: Path, source_sha: str, tasks,
+    dataset_version: str = CanonicalEvaluationCorpus.DATASET_VERSION,
 ) -> None:
-    corpus = CanonicalEvaluationCorpus()
-    cases = []
-    for task in tasks:
-        cases.extend(select_versioned_cases(
-            dataset_version=CanonicalEvaluationCorpus.DATASET_VERSION,
-            task=task, corpus=corpus,
-        ))
-    derived = []
-    for case in cases:
-        derived.append(
-            type(case)(
-                case_id=f"integrated-{case.case_id}",
-                task=case.task,
-                input_text=case.input_text,
-                expected_label=case.expected_label,
-                expected_value={"intent_label": case.expected_label}
-                if case.expected_label else {},
-                tags=case.tags,
-                difficulty=case.difficulty,
-                dataset_version=case.dataset_version,
-                features={},
+    if dataset_version == CanonicalEvaluationCorpus.CONTEXTUAL_DATASET_VERSION:
+        # The versioned family carries structured interpretation
+        # expectations; it is measured directly at the integrated level.
+        cases = select_versioned_cases(dataset_version=dataset_version)
+    else:
+        corpus = CanonicalEvaluationCorpus()
+        cases = []
+        for task in tasks:
+            cases.extend(select_versioned_cases(
+                dataset_version=dataset_version,
+                task=task, corpus=corpus,
+            ))
+        derived = []
+        for case in cases:
+            derived.append(
+                type(case)(
+                    case_id=f"integrated-{case.case_id}",
+                    task=case.task,
+                    input_text=case.input_text,
+                    expected_label=case.expected_label,
+                    expected_value={"intent_label": case.expected_label}
+                    if case.expected_label else {},
+                    tags=case.tags,
+                    difficulty=case.difficulty,
+                    dataset_version=case.dataset_version,
+                    features={},
+                )
             )
-        )
+        cases = derived
     runtime = IntelligenceRuntime()
     await runtime.initialize()
     report = await measure_integrated_interpretation(
         runtime,
-        derived,
+        cases,
         source_commit_sha=source_sha,
         environment={"python": sys.version.split()[0]},
         limitations=(
-            "integrated intent-label comparison over the ml-eval-v1 "
-            "inventory; contextual interpretation families require the "
-            "authorized-context contract and are measured against "
-            "explicitly identified candidate revisions",
+            "integrated interpretation measurement; contextual cases "
+            "require the authorized-context contract and report "
+            "context_supported=false on revisions without it",
         ),
     )
     path = _write_report(output_dir, report)
@@ -174,6 +183,14 @@ def main() -> int:
     parser.add_argument(
         "--tasks", default=",".join(task.value for task in DEFAULT_TASKS),
     )
+    parser.add_argument(
+        "--dataset-version",
+        default=CanonicalEvaluationCorpus.DATASET_VERSION,
+        choices=[
+            CanonicalEvaluationCorpus.DATASET_VERSION,
+            CanonicalEvaluationCorpus.CONTEXTUAL_DATASET_VERSION,
+        ],
+    )
     parser.add_argument("--skip-integrated", action="store_true")
     args = parser.parse_args()
 
@@ -184,9 +201,13 @@ def main() -> int:
     )
     output_dir = Path(args.output_dir)
     started = datetime.now(timezone.utc).isoformat()
-    asyncio.run(run_baselines(output_dir, source_sha, tasks))
+    asyncio.run(run_baselines(
+        output_dir, source_sha, tasks, dataset_version=args.dataset_version,
+    ))
     if not args.skip_integrated:
-        asyncio.run(run_integrated_baseline(output_dir, source_sha, tasks))
+        asyncio.run(run_integrated_baseline(
+            output_dir, source_sha, tasks, dataset_version=args.dataset_version,
+        ))
     print(f"[summary] MEASUREMENT_ONLY run from {started}, source {source_sha}")
     return 0
 

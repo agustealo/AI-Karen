@@ -608,9 +608,16 @@ def test_report_serialization_excludes_raw_input_and_nan():
 
 
 class _InterpretationBehavior:
-    """Shared deterministic interpretation behavior for the stub runtimes."""
+    """Shared deterministic interpretation behavior for the stub runtimes.
+
+    Mirrors the canonical contract shapes closely enough to exercise the
+    harness: the six-label intent vocabulary, context-resolved attributes,
+    the negated-continuation speech act, the closed temporal grammar, and
+    subject via first-person deixis or a resolved attribute.
+    """
 
     def _interpret(self, text: str, messages: list | None):
+        import re
         from types import SimpleNamespace
 
         context_text = " ".join(
@@ -619,24 +626,65 @@ class _InterpretationBehavior:
             if isinstance(message, dict) and message.get("role") == "user"
         ).lower()
         lowered = text.lower()
-        attribute = (
-            "residence_location"
-            if "live" in lowered or "live" in context_text
-            else "work_location" if "work" in lowered else None
+        combined = f"{lowered} {context_text}"
+
+        has_live = "live" in combined
+        has_work = "work" in combined
+        if has_live and has_work:
+            attribute = None  # two conflicting attributes stay unresolvable
+        elif has_live:
+            attribute = "residence_location"
+        elif has_work:
+            attribute = "work_location"
+        elif "name" in combined:
+            attribute = "preferred_name"
+        elif "born" in combined:
+            attribute = "birthplace"
+        elif "grow up" in combined:
+            attribute = "upbringing_location"
+        elif "favorite color" in combined:
+            attribute = "favorite_color"
+        else:
+            attribute = None
+
+        speech_act = None
+        if (
+            attribute
+            and messages
+            and ("not anymore" in lowered or "no longer" in lowered)
+        ):
+            speech_act = "negated_continuation"
+        first_person = any(
+            token in lowered for token in ("i ", "i'", "my ", "mi ", "me ", "we ", "our ")
         )
-        speech_act = (
-            "negated_continuation"
-            if messages and "not anymore" in lowered and attribute
-            else None
-        )
-        subject = "user" if ("i " in lowered or "my " in lowered or messages) else None
+        subject = "user" if (first_person or attribute) else None
+
+        temporal = None
+        if re.search(
+            r"\b(?:yesterday|previously|back\s+then|last\s+(?:year|month|week|night|time)|used\s+to)\b",
+            lowered,
+        ):
+            temporal = "historical"
+        elif re.search(r"\b(?:tomorrow|next\s+(?:year|month|week|time|step)|plan(?:ning)?\s+to)\b", lowered):
+            temporal = "future"
+        elif re.search(r"\b(?:right\s+now|currently|at\s+the\s+moment|these\s+days)\b", lowered):
+            temporal = "current"
+
+        if attribute:
+            intent = "information_seeking"
+        elif any(word in lowered for word in ("what", "how", "why", "when", "where", "who", "explain", "whats", "wah")):
+            intent = "information_seeking"
+        elif any(phrase in lowered for phrase in ("add ", "remind", "set up", "run ", "delete", "can you", "please", "help")):
+            intent = "task_completion"
+        else:
+            intent = "general_assist"
         return SimpleNamespace(
-            intent="memory.recall" if attribute else "general_assist",
+            intent=intent,
             interpretation=SimpleNamespace(
                 subject=subject,
                 requested_profile_attribute=attribute,
                 speech_act=speech_act,
-                temporal_reference=None,
+                temporal_reference=temporal,
             ),
             degraded=False,
         )
@@ -712,7 +760,7 @@ async def test_integrated_measurement_compares_structured_expectations():
             "aff-1", "Where do I live?",
             {
                 "requested_profile_attribute": "residence_location",
-                "intent_label": "memory.recall",
+                "intent_label": "information_seeking",
             },
         ),
         _integrated_case(
@@ -816,6 +864,192 @@ def test_interpretation_expectation_applicable_fields():
     assert expectation.applicable_fields() == {"subject": "user"}, (
         "None expectations are unspecified, not assertions about unknown"
     )
+
+
+# ---- versioned contextual family (ml-eval-v2-contextual) ----
+
+
+def _family():
+    return CanonicalEvaluationCorpus.contextual_interpretation_cases()
+
+
+def test_contextual_family_counts_and_version():
+    from ai_karen_engine.core.intelligence.ml.evaluation.corpus import (
+        validate_contextual_family_structure,
+    )
+
+    cases = _family()
+    summary = validate_contextual_family_structure(cases)
+    assert summary["dataset_version"] == "ml-eval-v2-contextual"
+    assert summary["case_count"] >= 50, "the intent/discourse family targets broad coverage"
+    assert summary["text_only_case_count"] >= 40
+    assert summary["contextual_case_count"] >= 12
+    assert summary["group_count"] >= 12
+    assert summary["independent_evaluation_admitted"] is False
+
+
+def test_contextual_family_stays_outside_ml_eval_v1():
+    v1_ids = {case.case_id for case in CanonicalEvaluationCorpus.all_cases()}
+    family = _family()
+    assert all(case.case_id not in v1_ids for case in family)
+    assert all(
+        case.dataset_version == "ml-eval-v2-contextual" for case in family
+    )
+    # The historical inventory pin still holds byte-for-byte.
+    counts: dict[str, int] = {}
+    for case in CanonicalEvaluationCorpus.all_cases():
+        counts[case.task.value] = counts.get(case.task.value, 0) + 1
+    assert counts["intent"] == 12
+
+
+def test_contextual_family_binding_is_deterministic():
+    """Case↔context bindings and fingerprints are process-independent."""
+    first = _family()
+    second = _family()
+    assert [evaluation_case_sha256(case) for case in first] == [
+        evaluation_case_sha256(case) for case in second
+    ]
+    contexts_first = [case.features.get("context_messages") for case in first]
+    contexts_second = [case.features.get("context_messages") for case in second]
+    assert contexts_first == contexts_second
+
+
+def test_negation_minimal_pair_contexts_are_distinct():
+    """The CTX-04 family exercises the same utterance under different
+    preceding contexts with different oracle expectations."""
+    family = {
+        case.case_id: case for case in _family()
+        if case.evaluation_group_id == "negated-continuation-minimal-pairs"
+    }
+    assert len(family) == 6
+    bound = family["ctx-negated-continuation-minimal-pairs-residence"]
+    unbound = family["ctx-negated-continuation-minimal-pairs-unbound-automation"]
+    assert bound.expected_value["speech_act"] == "negated_continuation"
+    assert bound.expected_value["requested_profile_attribute"] == "residence_location"
+    assert bound.features["context_messages"][0]["content"] == "Where do I live?"
+    assert "speech_act" in unbound.expected_value["expect_absent"]
+    assert unbound.features["context_messages"][0]["content"] != "Where do I live?"
+
+
+def test_contextual_partition_manifest_groups_are_disjoint():
+    manifest = CanonicalEvaluationCorpus.contextual_partition_manifest()
+    development = set(manifest["development_groups"])
+    candidate = set(manifest["evaluation_candidate_groups"])
+    assert development and candidate
+    assert not development & candidate
+    all_groups = {case.evaluation_group_id for case in _family()}
+    assert all_groups <= development | candidate
+    assert manifest["independent_evaluation_admitted"] is False
+    assert manifest["review_status"] == "single_author_unreviewed"
+
+
+def test_recall_case_attributes_cross_check_canonical_grammar():
+    """Asserted personal-recall attributes must actually resolve through the
+    canonical profile-attribute grammar — vocabulary drift fails here."""
+    from ai_karen_engine.core.intelligence.profile_attribute import (
+        requested_profile_query,
+    )
+
+    for case in _family():
+        if case.evaluation_group_id != "personal-recall-questions":
+            continue
+        expected = case.expected_value.get("requested_profile_attribute")
+        if not expected:
+            continue
+        resolved = requested_profile_query(case.input_text).attribute
+        assert resolved == expected, (
+            f"{case.case_id}: canonical grammar resolves {resolved!r}, "
+            f"corpus asserts {expected!r}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_predictor_level_excludes_contextual_cases():
+    report = await measure_predictor_baseline(
+        _StubPredictor(),
+        task=PredictionTask.INTENT,
+        dataset_version="ml-eval-v2-contextual",
+        source_commit_sha=SOURCE_SHA,
+    )
+    assert report.corpus_version == "ml-eval-v2-contextual"
+    assert any(
+        "contextual minimal-pair cases belong to" in limitation
+        for limitation in report.limitations
+    )
+    # The measured inventory is exactly the text-only subset.
+    from ai_karen_engine.core.intelligence.ml.evaluation.corpus import (
+        validate_contextual_family_structure,
+    )
+
+    summary = validate_contextual_family_structure(_family())
+    assert report.counts.sample_count == summary["text_only_case_count"]
+
+
+@pytest.mark.asyncio
+async def test_integrated_level_measures_contextual_family_on_main():
+    """On the pre-contextual baseline revision, contextual cases report
+    context_supported=false and text-only cases measure normally — the
+    B2 baseline is the pre-contextual behavior, honestly labeled."""
+    report = await measure_integrated_interpretation(
+        _PreContextualIntelligence(),
+        _family(),
+        source_commit_sha=SOURCE_SHA,
+    )
+    assert report.corpus_version == "ml-eval-v2-contextual"
+    assert report.environment["analyze_accepts_messages"] is False
+    assert report.environment["context_unsupported_cases"] == 15
+    assert any(
+        "does not accept authorized conversation context" in limitation
+        for limitation in report.limitations
+    )
+    # Text-only cases still measured: sample count covers the whole family.
+    assert report.counts.sample_count == len(_family())
+
+
+@pytest.mark.asyncio
+async def test_integrated_level_measures_contextual_family_with_context():
+    """Against a context-capable revision, the minimal pairs evaluate the
+    actual supplied conversation — the negation bound case must differ
+    from the unbound case on the same utterance."""
+    report = await measure_integrated_interpretation(
+        _ContextualIntelligence(),
+        _family(),
+        source_commit_sha=SOURCE_SHA,
+    )
+    assert report.environment["analyze_accepts_messages"] is True
+    outcomes = {
+        record["case_id"]: record for record in report.outcomes
+    }
+    bound = outcomes["ctx-negated-continuation-minimal-pairs-residence"]
+    unbound = outcomes["ctx-negated-continuation-minimal-pairs-unbound-automation"]
+    assert bound["field_results"]["speech_act"] is True
+    assert bound["field_results"]["requested_profile_attribute"] is True
+    assert unbound["field_results"]["speech_act"] is True, (
+        "the unbound denial must observe no speech act (unknown stays unknown)"
+    )
+    assert unbound["field_results"]["requested_profile_attribute"] is True
+    assert report.environment["context_supported_cases"] == 15
+
+
+@pytest.mark.asyncio
+async def test_expect_absent_vocabulary():
+    """expect_absent asserts the unknown-stays-unknown contract."""
+    cases = [
+        _integrated_case(
+            "absent-1", "It.",
+            {"expect_absent": ("subject", "requested_profile_attribute")},
+        ),
+    ]
+    report = await measure_integrated_interpretation(
+        _PreContextualIntelligence(),
+        cases,
+        source_commit_sha=SOURCE_SHA,
+    )
+    record = report.outcomes[0]
+    assert record["field_results"] == {
+        "subject": True, "requested_profile_attribute": True,
+    }
+    assert record["all_applicable_correct"] is True
 
 
 # ---- real B0 baseline: actual heuristic predictor path ----

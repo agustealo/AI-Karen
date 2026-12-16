@@ -647,6 +647,23 @@ async def measure_predictor_baseline(
         cases = [case for case in cases if any(t in case.tags for t in tags)]
     if case_ids:
         cases = [case for case in cases if case.case_id in case_ids]
+    # Contextual cases (context-bearing minimal pairs) are integrated-level
+    # only: their text alone is not the semantic unit under test, and the
+    # canonical per-case feature construction does not accept context keys.
+    contextual_excluded = sum(
+        1 for case in cases if case.features.get("context_messages")
+    )
+    if contextual_excluded:
+        cases = [
+            case for case in cases
+            if not case.features.get("context_messages")
+        ]
+    if not cases:
+        raise MeasurementError(
+            "No predictor-measurable cases in the selected inventory; "
+            f"{contextual_excluded} contextual cases belong to the "
+            "integrated level"
+        )
     binding = bind_corpus_version(cases, dataset_version)
     if not binding.bound:
         raise MeasurementError(
@@ -698,6 +715,12 @@ async def measure_predictor_baseline(
         f"of {len(outcomes)} measured outcomes as fallback evidence; these "
         "are measurement-only observations",
     )
+    if contextual_excluded:
+        limitations = limitations + (
+            f"{contextual_excluded} contextual minimal-pair cases belong to "
+            "the integrated interpretation level and were excluded from "
+            "this predictor-level run",
+        )
     if not identity_consistent:
         limitations = limitations + (
             "predictor identity changed across outcomes or differs from the "
@@ -772,6 +795,8 @@ class InterpretationExpectation:
     Only fields the canonical ``SemanticInterpretation`` contract declares
     are compared. An expectation field set to ``None`` is not evaluated
     (unspecified), so a case can assert exactly what its oracle supports.
+    ``expect_absent`` asserts the observed value IS None for those fields —
+    the "unknown stays unknown" contract is itself testable.
     """
 
     intent_label: str | None = None
@@ -779,6 +804,7 @@ class InterpretationExpectation:
     requested_profile_attribute: str | None = None
     speech_act: str | None = None
     temporal_reference: str | None = None
+    expect_absent: tuple[str, ...] = ()
 
     def applicable_fields(self) -> dict[str, Any]:
         return {
@@ -851,8 +877,18 @@ async def measure_integrated_interpretation(
     outcomes: list[InterpretationOutcome] = []
     for case in cases:
         context_messages = case.features.get("context_messages")
+        raw_expectations = (
+            dict(case.expected_value) if isinstance(case.expected_value, dict) else {}
+        )
         expectation = InterpretationExpectation(
-            **(case.expected_value if isinstance(case.expected_value, dict) else {})
+            **{
+                key: value
+                for key, value in raw_expectations.items()
+                if key != "expect_absent"
+            }
+        )
+        expect_absent = tuple(
+            str(field) for field in (raw_expectations.get("expect_absent") or ())
         )
         applicable = expectation.applicable_fields()
         observed: dict[str, Any] = {}
@@ -887,6 +923,8 @@ async def measure_integrated_interpretation(
                 )
             for field_name, expected in applicable.items():
                 field_results[field_name] = observed.get(field_name) == expected
+            for field_name in expect_absent:
+                field_results[field_name] = observed.get(field_name) is None
         except Exception as exc:
             latency = (time.perf_counter() - start) * 1000.0
             error = f"{type(exc).__name__}"
