@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - "src/ai_karen_engine/core/intelligence/**"
+      - "src/ai_karen_engine/core/model_runtime/**"
+      - "tests/core/model_runtime/test_model_checkpoint_provenance.py"
+      - "tests/unit/core/intelligence/test_predictors.py"
+      - "tests/unit/core/intelligence/test_ml_inference_closure.py"
       - "tests/core/intelligence/test_*training*"
       - "tests/core/intelligence/test_*worker*"
       - "tests/unit/core/intelligence/ml/**"
@@ -17,6 +21,10 @@ on:
     branches: [main]
     paths:
       - "src/ai_karen_engine/core/intelligence/**"
+      - "src/ai_karen_engine/core/model_runtime/**"
+      - "tests/core/model_runtime/test_model_checkpoint_provenance.py"
+      - "tests/unit/core/intelligence/test_predictors.py"
+      - "tests/unit/core/intelligence/test_ml_inference_closure.py"
       - "tests/core/intelligence/test_*training*"
       - "tests/core/intelligence/test_*worker*"
       - "tests/unit/core/intelligence/ml/**"
@@ -64,6 +72,8 @@ jobs:
           pytest tests/core/intelligence/test_training_fit_observation.py -q --tb=short
           pytest tests/unit/core/intelligence/ml/test_training.py tests/unit/core/intelligence/ml/test_evaluation.py tests/unit/core/intelligence/ml/test_promotion.py -q
           pytest tests/architecture/test_distilbert_truth_contract.py -q
+          pytest tests/unit/core/intelligence/test_predictors.py tests/unit/core/intelligence/test_ml_inference_closure.py -q
+          pytest tests/core/model_runtime/test_model_checkpoint_provenance.py -q
 
 
   semantic-encoder-diagnostic:
@@ -146,12 +156,13 @@ jobs:
           if root.exists() and any(root.iterdir()):
               raise SystemExit("Fixture root is not empty; refusing ambiguous model discovery")
           registry_path = resolve_download_registry_path(load_model_download_settings())
-          if registry_path.exists():
-              raise SystemExit("Fixture installation ledger is not empty")
           orchestrator = ModelOrchestratorService({
               "models_root": str(root.parent),
               "registry_path": str(registry_path),
           })
+          # The tracked historical provider list is not installation evidence.
+          if orchestrator._load_registry():
+              raise SystemExit("Fixture installation ledger is not empty")
           # Use the actual canonical download writer in this disposable fixture.
           # No production job or governed publication receipt is fabricated.
           result = asyncio.run(orchestrator.download_model(DownloadRequest(
