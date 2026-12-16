@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .contextual_interpretation import bounded_conversation_context
 from .preference_relation import requested_favorite_attribute
 from .personal_relation import requested_personal_relation_attribute
 
@@ -176,6 +177,41 @@ _NEGATION_CONTINUATION = frozenset({
 })
 
 
+def _previous_profile_reference(
+    utterance: str, messages: list[dict[str, object]]
+) -> str | None:
+    """Bind only to a complete, immediate, unscoped prior user question.
+
+    All callers, including degraded CORTEX and evidence retrieval, use the
+    same bounds. A truncated turn is a barrier, not an invitation to search
+    older turns. An attribute-only reference cannot carry an inherited scope
+    or historical restriction, so those requests require clarification.
+    """
+    bounded = bounded_conversation_context(messages)
+    if not bounded:
+        return None
+    current = bounded[-1]
+    if (
+        current["role"] not in {"user", "human"}
+        or current.get("truncated") is True
+        or normalize_personal_query(current["content"]).strip(" ?.!").strip() != utterance
+    ):
+        return None
+    for item in reversed(bounded[:-1]):
+        if item["role"] not in {"user", "human"}:
+            continue
+        if item.get("truncated") is True:
+            return None
+        previous = normalize_personal_query(item["content"]).strip(" ?.!")
+        if previous == "my name":
+            return "preferred_name"
+        intent = requested_profile_query(previous)
+        if intent.qualifiers or intent.unsupported_context:
+            return None
+        return intent.attribute
+    return None
+
+
 def _resolve_possessive_continuation(
     utterance: str, messages: list[dict[str, object]]
 ) -> str | None:
@@ -203,15 +239,7 @@ def _resolve_possessive_continuation(
         # cannot fabricate an attribute; it still may inherit a preceding
         # question only when the phrase is a bare pronoun, which it is not.
         return None
-    for item in reversed(messages[:-1]):
-        if str(item.get("role") or "").casefold() == "user":
-            previous = normalize_personal_query(
-                str(item.get("content") or "")
-            ).strip(" ?.!")
-            if previous == "my name":
-                return "preferred_name"
-            return requested_profile_attribute(previous)
-    return None
+    return _previous_profile_reference(utterance, messages)
 
 
 def referenced_profile_attribute(
@@ -244,13 +272,7 @@ def referenced_profile_attribute(
         return contextual_continuation
     # Resolve a pronoun or subject correction against the immediately preceding
     # user turn when it asked about a single personal attribute.
-    for item in reversed(messages[:-1]):
-        if str(item.get("role") or "").casefold() == "user":
-            previous = normalize_personal_query(str(item.get("content") or "")).strip(" ?.!")
-            if previous == "my name":
-                return "preferred_name"
-            return requested_profile_attribute(previous)
-    return None
+    return _previous_profile_reference(utterance, messages)
 
 
 @dataclass(frozen=True, slots=True)

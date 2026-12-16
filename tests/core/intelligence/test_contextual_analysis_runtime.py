@@ -168,3 +168,23 @@ async def test_degraded_utterance_returns_default_without_crash(runtime):
     )
     assert result.degraded is True
     assert result.interpretation is None
+
+
+@pytest.mark.asyncio
+async def test_truncated_prior_question_never_becomes_memory_evidence(runtime):
+    from ai_karen_engine.core.intelligence.contextual_interpretation import MAX_CONTEXT_TURN_CHARS
+
+    prior = "Where do I work? " + "x" * MAX_CONTEXT_TURN_CHARS + " Where do I live?"
+    result = await runtime.analyze(
+        "What is it?",
+        tenant_id="t1",
+        messages=[
+            _turn("user", "What is my name?"),
+            _turn("user", prior),
+            _turn("assistant", "Which one?"),
+            _turn("user", "What is it?"),
+        ],
+    )
+    assert result.interpretation is not None
+    assert result.interpretation.requested_profile_attribute is None
+    assert result.interpretation.evidence_needs == ()

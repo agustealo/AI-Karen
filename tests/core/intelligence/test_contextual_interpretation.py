@@ -446,3 +446,38 @@ def test_structured_query_flags_unresolved_scope():
     )
     if intent.attribute is not None:
         assert intent.unsupported_context == "unresolved_scope"
+
+
+@pytest.mark.parametrize("followup", ["What is it?", "What about mine?", "Not anymore."])
+def test_truncated_prior_question_is_a_reference_barrier(followup):
+    previous = "Where do I work? " + "x" * MAX_CONTEXT_TURN_CHARS + " Where do I live?"
+    messages = [
+        _turn("user", "What is my name?"),
+        _turn("user", previous),
+        _turn("assistant", "Which one?"),
+        _turn("user", followup),
+    ]
+    bounded = bounded_conversation_context(messages)
+    assert bounded[1]["truncated"] is True
+    assert len(bounded[1]["content"]) == MAX_CONTEXT_TURN_CHARS
+    assert bounded_conversation_context(bounded)[1]["truncated"] is True
+    assert referenced_profile_attribute(followup, bounded) is None
+    assert referenced_profile_attribute(followup, messages) is None
+
+
+@pytest.mark.parametrize("previous", [
+    "What is my favorite color for project alpha?",
+    "Where do I live last month?",
+])
+def test_attribute_only_followup_does_not_drop_inherited_scope(previous):
+    messages = [_turn("user", previous), _turn("user", "What is it?")]
+    assert referenced_profile_attribute("What is it?", messages) is None
+
+
+def test_reference_requires_current_user_turn():
+    messages = [
+        _turn("user", "Where do I work?"),
+        _turn("user", "What is it?"),
+        _turn("assistant", "Please clarify."),
+    ]
+    assert referenced_profile_attribute("What is it?", messages) is None

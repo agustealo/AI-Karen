@@ -299,3 +299,20 @@ def test_historical_restriction_flows_to_policy_constraints():
     assert (
         constraints.get("personal_evidence_query_issue") == "historical"
     ), "the historical unsupported-context restriction must flow"
+
+
+def test_degraded_context_resolution_does_not_bypass_turn_truncation():
+    from ai_karen_engine.core.intelligence.contextual_interpretation import MAX_CONTEXT_TURN_CHARS
+
+    prior = "Where do I work? " + "x" * MAX_CONTEXT_TURN_CHARS
+    decider = _decider(AsyncMock(side_effect=RuntimeError("intelligence unavailable")))
+    request = ChatExecutionRequest(
+        messages=[
+            {"role": "user", "content": "What is my name?"},
+            {"role": "user", "content": prior},
+            {"role": "user", "content": "What is it?"},
+        ],
+        context=_ctx(),
+    )
+    decision = asyncio.run(decider.decide(request))
+    assert decision.policy_constraints.get("personal_evidence_attribute") is None

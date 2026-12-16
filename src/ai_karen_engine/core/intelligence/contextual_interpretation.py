@@ -92,7 +92,7 @@ SUBJECT_USER = "user"
 
 def bounded_conversation_context(
     messages: list[dict[str, Any]] | None,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Return the bounded recent user/assistant turns for interpretation.
 
     Non-dict entries, unknown roles, empty content, and oversize turns are
@@ -111,7 +111,7 @@ def bounded_conversation_context(
     # Normalize every candidate turn first (role, content, control
     # characters, per-turn truncation) so budgeting decisions operate on the
     # same content that will be returned.
-    normalized: list[dict[str, str]] = []
+    normalized: list[dict[str, Any]] = []
     for item in messages[-MAX_CONTEXT_TURNS:]:
         if not isinstance(item, dict):
             continue
@@ -128,8 +128,14 @@ def bounded_conversation_context(
         ).strip()
         if not content:
             continue
+        # A clipped prefix is not complete semantic evidence. Preserve the
+        # marker even when an already-bounded turn is normalized again.
+        truncated = item.get("truncated") is True or len(content) > MAX_CONTEXT_TURN_CHARS
         content = content[:MAX_CONTEXT_TURN_CHARS]
-        normalized.append({"role": role, "content": content})
+        turn: dict[str, Any] = {"role": role, "content": content}
+        if truncated:
+            turn["truncated"] = True
+        normalized.append(turn)
     if not normalized:
         return []
     # Apply the total budget newest-first: the current turn (last) is
@@ -139,7 +145,7 @@ def bounded_conversation_context(
     # immediate prior reference still cannot fit, the downstream resolvers
     # abstain (they only bind against the immediately preceding user turn);
     # an older subject is never silently substituted.
-    bounded: list[dict[str, str]] = []
+    bounded: list[dict[str, Any]] = []
     total = 0
     for item in reversed(normalized):
         if bounded and total + len(item["content"]) > MAX_CONTEXT_TOTAL_CHARS:
@@ -151,7 +157,7 @@ def bounded_conversation_context(
 
 
 def conversation_context_summary(
-    bounded: list[dict[str, str]],
+    bounded: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Counts and flags only — raw conversation text never enters features."""
     return {

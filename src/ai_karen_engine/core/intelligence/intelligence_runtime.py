@@ -400,14 +400,12 @@ class IntelligenceRuntime:
         explicit_attribute = structured_intent.attribute
         resolved_attribute = explicit_attribute
         referenced_resolved = False
-        if resolved_attribute is None and bounded_context:
-            resolved_attribute = referenced_profile_attribute(
-                text,
-                [
-                    {"role": item["role"], "content": item["content"]}
-                    for item in bounded_context
-                ],
-            )
+        if (
+            resolved_attribute is None
+            and structured_intent.unsupported_context is None
+            and bounded_context
+        ):
+            resolved_attribute = referenced_profile_attribute(text, bounded_context)
             referenced_resolved = resolved_attribute is not None
         temporal_reference = infer_temporal_reference(text)
         if temporal_reference is not None:

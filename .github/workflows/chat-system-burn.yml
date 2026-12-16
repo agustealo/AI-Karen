@@ -183,7 +183,7 @@ jobs:
         run: pytest tests/core/runtime/test_personal_memory_retrieval_query.py -q
 
       - name: Verify conversation reference resolution
-        run: pytest tests/core/runtime/test_discourse_profile_reference.py -q
+        run: pytest tests/core/runtime/test_discourse_profile_reference.py tests/core/intelligence/test_contextual_interpretation.py tests/core/intelligence/test_contextual_analysis_runtime.py tests/core/cortex/test_contextual_analysis_decision.py -q
 
       - name: Burn generic personal preference formation and queries
         run: pytest tests/core/memory/test_generic_favorite_semantics.py tests/core/memory/test_favorite_color_memory_classification.py tests/core/intelligence/test_profile_attribute_interpretation.py tests/core/memory/test_semantic_memory_classifier.py tests/core/memory/test_open_personal_relation_semantics.py -q
