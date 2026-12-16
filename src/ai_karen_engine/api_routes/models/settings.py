@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse, urlunparse
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from ai_karen_engine.auth.rbac_middleware import (
@@ -624,7 +624,15 @@ def _consumer_vault_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=503, detail="Credential Vault unavailable")
 
 
-@router.get("/credentials", response_model=ConsumerModelKeyList)
+def _personal_credential_no_store(response: Response) -> None:
+    """Keep owner-scoped credential metadata out of intermediary caches."""
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+@router.get(
+    "/credentials", response_model=ConsumerModelKeyList,
+    dependencies=[Depends(_personal_credential_no_store)],
+)
 async def list_consumer_model_keys(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -683,7 +691,10 @@ async def list_consumer_chat_connections(
     return JSONResponse(content=receipt, headers={"Cache-Control": "private, no-store"})
 
 
-@router.get("/credentials/{credential_id}", response_model=ConsumerModelKeyReceipt)
+@router.get(
+    "/credentials/{credential_id}", response_model=ConsumerModelKeyReceipt,
+    dependencies=[Depends(_personal_credential_no_store)],
+)
 async def get_consumer_model_key(
     credential_id: uuid.UUID,
     current_user: Any = Depends(get_current_user),
@@ -706,7 +717,8 @@ async def get_consumer_model_key(
 
 
 @router.post(
-    "/credentials", response_model=ConsumerModelKeyCreationReceipt, status_code=201
+    "/credentials", response_model=ConsumerModelKeyCreationReceipt, status_code=201,
+    dependencies=[Depends(_personal_credential_no_store)],
 )
 async def create_consumer_model_key(
     payload: ConsumerModelKeyCreate,
@@ -784,6 +796,7 @@ async def create_consumer_model_key(
 @router.post(
     "/credentials/{credential_id}/chat-consent",
     response_model=ConsumerModelChatConsentReceipt,
+    dependencies=[Depends(_personal_credential_no_store)],
 )
 async def set_consumer_model_chat_consent(
     credential_id: uuid.UUID,

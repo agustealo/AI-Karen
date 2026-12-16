@@ -44,7 +44,9 @@ describe('personal provider credential storage', () => {
       provider: 'openai', api_key: 'synthetic-key-1234',
     }, { redirect: 'error' }, scope);
     expect(screen.getByLabelText('Personal OpenAI API key')).toHaveValue('');
-    expect(screen.getByText('Personal credential saved. Chat execution is not yet available through this connection.')).toBeInTheDocument();
+    expect(screen.getByText('Personal credential saved. Save model consent, then check Personal connections in chat for eligibility.')).toBeInTheDocument();
+    expect(screen.getByText(/Consent does not authorize execution/)).toBeInTheDocument();
+    expect(screen.queryByText(/personal-key chat execution is not yet available/i)).not.toBeInTheDocument();
   });
 
   it('does not report success or expose raw failures after an ambiguous response', async () => {

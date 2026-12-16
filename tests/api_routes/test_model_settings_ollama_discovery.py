@@ -2635,3 +2635,62 @@ def test_personal_credential_get_routes_preserve_static_catalog_dispatch():
         matches = [route for route in settings_routes.router.routes if route.matches(scope)[0] == Match.FULL]
         assert matches
         assert matches[0].endpoint is expected
+
+
+@pytest.mark.asyncio
+async def test_personal_credential_metadata_http_responses_are_private_no_store(monkeypatch):
+    """Exercise actual router responses without trusting browser cache policy."""
+    import uuid
+    from unittest.mock import AsyncMock
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    tenant, credential_id, provider_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    actor = {"tenant_id": str(tenant), "user_id": "alice", "roles": ["user"]}
+    record = SimpleNamespace(
+        id=credential_id, provider_id=provider_id, status="active", masked_hint="••••1234",
+        credential_metadata={},
+    )
+    provider = SimpleNamespace(
+        name="openai", enabled=True, chat_enabled=True,
+        provider_type=ProviderType.EXTERNAL, chat_model_visibility={},
+        authentication=SimpleNamespace(type=settings_routes.AuthenticationType.API_KEY),
+    )
+    definition = SimpleNamespace(
+        id=provider_id, provider_id="openai", enabled=True, is_system=True,
+        provider_type="api_key", config={"managed_for": "model_api_key"},
+    )
+    vault = SimpleNamespace(
+        list_owned_credentials=AsyncMock(return_value=[record]),
+        get_owned_credential=AsyncMock(return_value=record),
+        list_providers=AsyncMock(return_value=[definition]),
+        get_provider=AsyncMock(return_value=definition),
+        create_owned_credential=AsyncMock(return_value=record),
+        set_owned_personal_model_chat_consent=AsyncMock(return_value=True),
+    )
+    auth = SimpleNamespace(validate_candidate_api_key=AsyncMock(return_value=SimpleNamespace(
+        status=settings_routes.AuthenticationStatus.VALID, candidate_model_ids=("visible-model",),
+    )))
+    monkeypatch.setattr(settings_routes, "get_credential_vault_service", lambda: vault)
+    monkeypatch.setattr(settings_routes, "get_provider_auth_manager", lambda: auth)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: provider if name == "openai" else None,
+    ))
+    app = FastAPI()
+    app.include_router(settings_routes.router)
+    app.dependency_overrides[settings_routes.get_current_user] = lambda: actor
+    root = settings_routes.router.prefix + "/credentials"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = await client.get(root)
+        exact = await client.get(root + "/" + str(credential_id))
+        created = await client.post(root, json={"provider": "openai", "api_key": "synthetic-test-key"})
+        consent = await client.post(root + "/" + str(credential_id) + "/chat-consent",
+                                    json={"enabled": True, "model_id": "visible-model"})
+    assert [r.status_code for r in (listed, exact, created, consent)] == [200, 200, 201, 200]
+    for receipt in (listed, exact, created, consent):
+        assert receipt.headers["cache-control"] == "private, no-store"
+        assert "synthetic-test-key" not in receipt.text
+    assert created.json()["discovered_model_ids"] == ["visible-model"]
+    assert exact.json()["id"] == str(credential_id)
+    assert consent.json()["runtime_authorized"] is False
+    vault.get_owned_credential.assert_awaited_once_with(credential_id, tenant, "alice")
