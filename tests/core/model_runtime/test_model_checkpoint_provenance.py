@@ -160,16 +160,25 @@ async def test_symlinked_or_outside_installation_path_is_rejected(installation, 
     ("distilbert/distilbert-base-uncased", 768),
     ("sentence-transformers/all-MiniLM-L6-v2", 384),
 ])
-@pytest.mark.parametrize("mutation", ["weights", "detach", "receipt", "corrupt", "deleted_ledger"])
+@pytest.mark.parametrize("mutation", ["weights", "detach", "receipt", "corrupt", "deleted_ledger", "authority_switch", "inflight_detach"])
 async def test_loaded_identity_single_batch_cache_and_mutation(installation, monkeypatch, tmp_path, model_id, dimension, mutation):
     from ai_karen_engine.core.intelligence.ml.encoders import distilbert as module
     from ai_karen_engine.core.intelligence.ml.distilbert_config import DistilBertConfig
     from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
 
     source = await installation.provision(model_id)
-    monkeypatch.setattr(ModelOrchestratorService, "verify_local_checkpoint", classmethod(
-        lambda cls, name, path: installation.orchestrator.verify_checkpoint(name, path)
-    ))
+    from ai_karen_engine.core.model_runtime.management import model_orchestrator_service as owner_module
+
+    settings = {"models_root": str(installation.root), "registry_path": str(installation.registry)}
+    monkeypatch.setattr(owner_module, "load_model_download_settings", lambda: dict(settings))
+    # An older SHA directory and unmanaged alias both precede the verified
+    # snapshot in legacy discovery. Neither may shadow the selected receipt.
+    older = source.parent / ("0" * 40)
+    older.mkdir()
+    (older / "config.json").write_text("{}", encoding="utf-8")
+    alias = installation.root / "transformers" / model_id
+    alias.mkdir(parents=True)
+    (alias / "config.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(module, "_ensure_transformers_stack", lambda: True)
     monkeypatch.setattr(module, "torch", None)
     fake_model = MagicMock()
@@ -180,6 +189,8 @@ async def test_loaded_identity_single_batch_cache_and_mutation(installation, mon
         DistilBertConfig(model_name=model_id, local_model_root=str(installation.root / "transformers")),
         registry=MLModelRegistry(str(tmp_path / "ml-registry")),
     )
+    assert encoder._loaded_model_source == source
+    module.AutoModel.from_pretrained.assert_called_once_with(str(source), local_files_only=True)
     encoder._generate_embedding = AsyncMock(return_value=[1.0] * dimension)
     fresh = await encoder.encode("request")
     assert fresh.model_version == REVISION
@@ -214,12 +225,39 @@ async def test_loaded_identity_single_batch_cache_and_mutation(installation, mon
         installation.registry.write_text("{", encoding="utf-8")
     elif mutation == "deleted_ledger":
         installation.registry.unlink()
+    elif mutation == "authority_switch":
+        replacement = installation.root / "new-installation-ledger.json"
+        replacement.write_bytes(installation.registry.read_bytes())
+        settings["registry_path"] = str(replacement)
+        assert installation.registry.exists()
+    elif mutation == "inflight_detach":
+        async def generate_then_detach(_text):
+            await installation.orchestrator.replace_registry_entry(model_id, None)
+            return [1.0] * dimension
+        encoder._generate_embedding.side_effect = generate_then_detach
     if mutation != "weights":
         assert weights.read_bytes() == b"model weights"
-    failed = await encoder.encode("request")
+    failed = await encoder.encode("uncached request" if mutation == "inflight_detach" else "request")
     assert failed.fallback_used is True
     assert failed.model_version == ""
     assert failed.metadata["artifact_digest_verified"] is False
     assert (await encoder.metadata())["model_version"] == ""
     assert not encoder.cache
-    assert encoder._generate_embedding.await_count == 1
+    assert encoder._generate_embedding.await_count == (2 if mutation == "inflight_detach" else 1)
+
+
+@pytest.mark.asyncio
+async def test_selected_invalid_checkpoint_cannot_fall_through_to_alias(installation, monkeypatch):
+    from ai_karen_engine.core.model_runtime.management import model_orchestrator_service as owner_module
+
+    model_id = "distilbert/distilbert-base-uncased"
+    source = await installation.provision(model_id)
+    monkeypatch.setattr(owner_module, "load_model_download_settings", lambda: {
+        "models_root": str(installation.root), "registry_path": str(installation.registry),
+    })
+    alias = installation.root / "transformers" / model_id
+    alias.mkdir(parents=True)
+    (alias / "config.json").write_text("{}", encoding="utf-8")
+    (source / "model.safetensors").write_bytes(b"tampered")
+    with pytest.raises(CheckpointIntegrityError):
+        ModelOrchestratorService.verify_local_checkpoint(model_id)

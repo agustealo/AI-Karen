@@ -35,6 +35,7 @@ class VerifiedCheckpoint:
     download_method: str
     provenance: str
     observation: ArtifactObservation
+    install_path: Path
     registry_path: Path
     registry_root: Path
     registry_fingerprint: tuple[str, int, int, int, int, int, int, int]

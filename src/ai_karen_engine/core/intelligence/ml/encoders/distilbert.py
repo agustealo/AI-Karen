@@ -159,10 +159,14 @@ class DistilBertSemanticEncoder(SemanticEncoder):
 
     def _load_model(self):
         try:
-            resolved = self._resolve_model_source(
-                self.config.model_name,
-                self.config.transformers_cache_dir,
-                self.config.hf_home,
+            checkpoint = ModelOrchestratorService.verify_local_checkpoint(self.config.model_name)
+            resolved = (
+                str(checkpoint.install_path) if checkpoint is not None else
+                self._resolve_model_source(
+                    self.config.model_name,
+                    self.config.transformers_cache_dir,
+                    self.config.hf_home,
+                )
             )
             if resolved is None:
                 logger.warning(
@@ -176,7 +180,6 @@ class DistilBertSemanticEncoder(SemanticEncoder):
             if AutoTokenizer is None or AutoModel is None:
                 raise RuntimeError("Transformers library is unavailable")
             source = Path(resolved).absolute()
-            checkpoint = ModelOrchestratorService.verify_local_checkpoint(self.config.model_name, source)
             observation = checkpoint.observation if checkpoint else None
             if checkpoint is None:
                 try:

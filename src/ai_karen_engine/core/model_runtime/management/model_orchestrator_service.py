@@ -339,12 +339,21 @@ class ModelOrchestratorService:
                 raise
             self._registry = candidate
 
-    @classmethod
-    def verify_local_checkpoint(cls, model_name: str, source: Path) -> VerifiedCheckpoint | None:
-        """Read the configured installation authority, never a model sidecar.
+    @staticmethod
+    def _configured_checkpoint_authority() -> tuple[Path, Path]:
+        settings = load_model_download_settings()
+        root = Path(str(settings.get("models_root") or os.getenv("KAREN_MODELS_ROOT") or "models")).absolute()
+        return root, resolve_download_registry_path(settings)
 
-        Short names may resolve only through an unambiguous canonical catalog
-        entry. A repository-shaped directory does not establish that alias.
+    @classmethod
+    def verify_local_checkpoint(cls, model_name: str) -> VerifiedCheckpoint | None:
+        """Select the current verified installation from the configured authority.
+
+        A current installation receipt takes precedence over directory sorting
+        and unmanaged aliases. Legacy entries have no trusted digest. A
+        registered digest-bearing installation that fails verification is an
+        integrity failure, not permission to silently load an older directory.
+        Short names resolve only through an unambiguous canonical catalog entry.
         """
         repository_id = model_name
         if "/" not in model_name:
@@ -360,16 +369,21 @@ class ModelOrchestratorService:
             if len(candidates) != 1:
                 return None
             repository_id = candidates.pop()
-        settings = load_model_download_settings()
-        root = Path(str(settings.get("models_root") or os.getenv("KAREN_MODELS_ROOT") or "models")).absolute()
-        registry_path = resolve_download_registry_path(settings)
-        if not registry_path.exists():
+        root, registry_path = cls._configured_checkpoint_authority()
+        if not registry_path.exists() and not registry_path.is_symlink():
             return None
-        if registry_path.resolve(strict=True) != registry_path or not registry_path.is_file():
-            raise CheckpointIntegrityError("Installation ledger path is not canonical")
-        return cls({"models_root": str(root), "registry_path": str(registry_path)}).verify_checkpoint(
-            repository_id, source,
-        )
+        before = registry_fingerprint(registry_path)
+        owner = cls({"models_root": str(root), "registry_path": str(registry_path)})
+        entry = owner._load_registry().get(repository_id)
+        if registry_fingerprint(registry_path) != before:
+            raise CheckpointIntegrityError("Installation ledger changed during model selection")
+        if entry is None or "artifact_sha256" not in entry:
+            return None
+        source = Path(entry["install_path"])
+        checkpoint = owner.verify_checkpoint(repository_id, source)
+        if checkpoint is None or checkpoint.registry_fingerprint != before:
+            raise CheckpointIntegrityError("Selected installation changed during verification")
+        return checkpoint
 
     def verify_checkpoint(self, repository_id: str, source: Path) -> VerifiedCheckpoint | None:
         """Verify the exact current installation, not an arbitrary SHA-shaped folder."""
@@ -437,7 +451,7 @@ class ModelOrchestratorService:
         ):
             raise CheckpointIntegrityError("Installation receipt changed during verification")
         return VerifiedCheckpoint(
-            repository_id, revision, method, provenance, observed,
+            repository_id, revision, method, provenance, observed, source,
             self.registry_path.absolute(), self.models_root.absolute(),
             ledger_before, self._checkpoint_receipt_sha256(entry),
         )
@@ -457,6 +471,9 @@ class ModelOrchestratorService:
         survives unchanged. Detach, replacement or malformed state fails closed.
         """
         try:
+            root, registry_path = cls._configured_checkpoint_authority()
+            if (root, registry_path) != (checkpoint.registry_root, checkpoint.registry_path):
+                raise CheckpointIntegrityError("Configured installation authority changed; reload required")
             current = registry_fingerprint(checkpoint.registry_path)
             if current == checkpoint.registry_fingerprint:
                 return checkpoint
@@ -472,7 +489,7 @@ class ModelOrchestratorService:
             ):
                 raise CheckpointIntegrityError("Installation receipt changed; reload required")
             return replace(checkpoint, registry_fingerprint=current)
-        except (OSError, ValueError, TypeError, RuntimeError, ModelOrchestratorError) as exc:
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError, ModelOrchestratorError) as exc:
             raise CheckpointIntegrityError("Installation receipt no longer verifiable") from exc
 
     @staticmethod
