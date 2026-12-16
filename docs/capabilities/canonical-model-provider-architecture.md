@@ -737,3 +737,37 @@ Source audit of 524b0258: original personal plan binds locator/provider/model bu
 ### KPROV-02D.4D.6 — Exact-head gate remediation (source candidate)
 
 2cc323370096975edd1158afc378b6b6a4bca780 completed 24/26 workflows. Plugin Ecosystem 49551548697 job 152567657296 failed at real PostgreSQL first catalog page with Invalid personal model catalog row; strict type identity rejected a database UUID representation (suspected driver UUID subclass). Normalize only validated UUID instances at Vault database output boundary to stdlib UUID, including cursor and exact candidate. Preserve strict incoming locator validation, scope, ordering, nonzero checks, no secret reads. Extend driver-subclass and invalid-row tests and real cursor round-trip. Fresh CI required to confirm diagnosis. Ollama 49551548745 job 152566988868 failed semantic_calibration/direct_support at 30008.04ms, ExecutionDeadlineExceeded, one model call; no change to deadline, model, or semantic gate. Both review threads and parent reconciliation remain open. Prior Vault proof stopped before release lifecycle; no live personal inference or browser proof. PRODUCTION HOLD.
+
+## KPROV-02D.2 — Save-time personal model listing and explicit consent (source candidate)
+
+Reuse the submitted-key authentication probe's existing fixed-vendor
+`/models` response, not shared provider discovery or a new secret-release
+path. A bounded, sanitized, deduplicated sample of reported model IDs for
+supported OpenAI-compatible fixed external vendors is returned only in the
+successful owner credential-creation receipt. Current configured model
+visibility filters the sample; no key material, raw provider payload or
+list evidence is stored or added to the shared registry. A reported model
+ID is not verified chat compatibility, current health or inference access.
+
+The existing personal credential panel uses that one-time receipt for an
+explicit model selection and calls the existing owner-scoped consent API.
+No auto-consent, selection of a shared model, runtime grant or provider
+provisioning bypass. Consent status comes from the durable list/readback;
+withdrawal is available even with provider chat disabled. Listing is
+ephemeral and cleared on explicit refresh, owner/provider change or
+credential lifecycle mutations. Existing saved keys require a separate
+governed discovery/refresh path; no stored key is released by this slice.
+No activation in AG-UI or production. Focused backend and frontend
+regressions authored; exact-head CI/review and live acceptance required.
+Production HOLD.
+
+Review repair: exact owner-scoped credential metadata readback keeps the new
+credential reachable outside the first list page. Pagination retains the
+one-time discovery evidence only within the same authenticated scope; an
+explicit refresh, owner/provider/session change, or credential lifecycle
+mutation clears it. The pinned row is not counted as part of the paged list.
+No creation receipt is substituted for current owner metadata.
+
+### KPROV-02D.4D.11 — Consumer configuration convergence (source candidate)
+
+Reconcile #1592 (985f484dad9036f6bc2d9bb105d898c85225ad4a) with the governed AG-UI connection integration at 59e2bd1a42359052b72ef6031d82800baae7a6bb and current main f41b0935bfa772ef4303c7d14d95850470eef81c. Preserve both source histories, including the static session-witness chat-connections catalog ahead of the new dynamic exact owned credential metadata route. Reuse the original submitted-key verification, bounded ephemeral model sample, explicit durable consent and existing revision-fenced RuntimePolicy/Vault admission; no new registry, secret release, or runtime grant. Retain all existing regressions and add a router matching regression for static versus UUID GET dispatch. Previous separate branch results 25/26 and 4/5 are not combined acceptance. Full exact-head CI, independent review, live personal-provider/browser proof and shared Ollama semantic qualification remain required. #1588 account preference precedence is separate, not incorporated here. PRODUCTION HOLD.

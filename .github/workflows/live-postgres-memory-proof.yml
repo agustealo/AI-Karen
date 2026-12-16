@@ -27,6 +27,8 @@ on:
       - "tests/integration/test_live_profile_*.py"
       - "tests/integration/test_live_name_formation_path.py"
       - "tests/integration/test_live_belief_recovery_selection.py"
+      - "tests/integration/test_live_belief_conflict_lifecycle.py"
+      - "tests/integration/test_live_belief_resolution_integrity.py"
       - "tests/integration/test_live_automation_task_claims.py"
       - "tests/integration/test_runtime_chat_stop_concurrency_postgres.py"
       - "tests/api_routes/test_chat_run_event_journal.py"
@@ -280,6 +282,24 @@ jobs:
           pytest tests/integration/test_live_memory_cross_process_revocation.py -q -rs
           pytest tests/core/runtime/test_chat_runtime_stream_contract.py -k live_postgres_revocation_between_stream_chunks_denies_publication -q -rs
           pytest tests/integration/test_live_automation_task_claims.py -q -rs
+      - name: Prove BEL-07..09 mutation and interrupted-resolution integrity on actual PostgreSQL
+        run: |
+          pytest tests/integration/test_live_belief_resolution_integrity.py -q -rs --junitxml=belief-resolution-integrity-junit.xml
+          python - <<'PY'
+          from xml.etree import ElementTree as ET
+
+          cases = ET.parse("belief-resolution-integrity-junit.xml").findall(".//testcase")
+          assert len(cases) >= 14, "Expected all 14 existing BEL-07..09 integrity cases"
+          assert all(not any(case.find(tag) is not None for tag in ("failure", "error", "skipped")) for case in cases)
+          PY
+      - name: Preserve BEL-07..09 PostgreSQL integrity evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: belief-resolution-integrity-exact-head-proof
+          path: belief-resolution-integrity-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
       - name: Use recovery clients from the running PostgreSQL service
         run: |
           container="ai-karen-postgres-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
