@@ -215,6 +215,7 @@ class IntelligenceRuntime:
                         feature_version="v1",
                         fallback_used=False,
                         encoder_model=semantic_encoding.model_id,
+                        metadata=dict(semantic_encoding.metadata),
                         inference_method="transformer",
                         latency_ms=semantic_encoding.latency_ms,
                     )

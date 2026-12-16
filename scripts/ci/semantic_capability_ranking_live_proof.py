@@ -64,9 +64,16 @@ async def run(
     encoder = intelligence._ml_runtime.get_encoder("default")
     failure = "local_encoder_not_registered"
     if isinstance(encoder, DistilBertSemanticEncoder):
+        metadata = await encoder.metadata()
         failure = encoder_preflight(
-            await encoder.health(), await encoder.metadata(), model_id, model_version,
+            await encoder.health(), metadata, model_id, model_version,
         )
+        if failure is None and (
+            metadata.get("artifact_digest_verified") is not True
+            or metadata.get("artifact_sha256") != artifact_sha256
+            or metadata.get("checkpoint_provenance") not in {"governed_installation", "pinned_transport_observed"}
+        ):
+            failure = "checkpoint_provenance_unverified"
     observed_digest = None
     if failure is None:
         try:

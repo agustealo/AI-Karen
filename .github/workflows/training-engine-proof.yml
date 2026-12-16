@@ -119,11 +119,13 @@ jobs:
           # Reuse bounded transport in an empty runner-owned fixture tree.
           # No application download job, registry publication or credential.
           python - <<'PY'
+          import asyncio
           import json
           import os
           from pathlib import Path
-          from ai_karen_engine.core.model_runtime.management.direct_https_model_transport import download_direct_https
-          from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
+          from ai_karen_engine.config.model_download import load_model_download_settings, resolve_download_registry_path
+          from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import DownloadRequest, ModelOrchestratorService
+          from ai_karen_engine.core.model_runtime.model_artifact_identity import observe_snapshot
           from ai_karen_engine.core.intelligence.ml.distilbert_config import DistilBertConfig
 
           config = DistilBertConfig()
@@ -143,13 +145,25 @@ jobs:
           source = root / model_id.replace("/", "--") / revision
           if root.exists() and any(root.iterdir()):
               raise SystemExit("Fixture root is not empty; refusing ambiguous model discovery")
-          download_direct_https(
-              model_id=model_id, revision=revision, directory=source,
-              include_patterns=item["include_patterns"], exclude_patterns=None, token=None,
-          )
-          digest = MLModelRegistry().compute_artifact_hash(source)
-          if not digest:
-              raise SystemExit("Cannot observe provisioned fixture digest")
+          registry_path = resolve_download_registry_path(load_model_download_settings())
+          if registry_path.exists():
+              raise SystemExit("Fixture installation ledger is not empty")
+          orchestrator = ModelOrchestratorService({
+              "models_root": str(root.parent),
+              "registry_path": str(registry_path),
+          })
+          # Use the actual canonical download writer in this disposable fixture.
+          # No production job or governed publication receipt is fabricated.
+          result = asyncio.run(orchestrator.download_model(DownloadRequest(
+              model_id=model_id, revision=revision, storage_key="transformers",
+              include_patterns=item["include_patterns"], download_method="direct_https",
+          )))
+          if Path(result.install_path) != source.absolute():
+              raise SystemExit("Fixture installation path mismatch")
+          checkpoint = orchestrator.verify_checkpoint(model_id, source)
+          digest = observe_snapshot(source).sha256
+          if checkpoint is None or checkpoint.provenance != "pinned_transport_observed" or checkpoint.observation.sha256 != digest:
+              raise SystemExit("Cannot verify provisioned fixture checkpoint")
           # Baseline of fetched fixture, not independent publisher attestation.
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               env.write(f"KAREN_PROOF_ARTIFACT_SHA256={digest}\n")

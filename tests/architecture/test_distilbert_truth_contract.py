@@ -76,6 +76,9 @@ def _uninitialized_distilbert_encoder(*, fallback: bool = False):
     # identity; fixtures must match the current contract or encode() raises
     # AttributeError on the missing field.
     encoder._checkpoint_version = ""
+    encoder._artifact_observation = None
+    encoder._checkpoint_metadata = {}
+    encoder._config_sha256 = ""
     encoder.device = "cpu"
     encoder.lock = threading.RLock()
     encoder.cache = {}

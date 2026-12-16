@@ -1263,6 +1263,14 @@ class ModelDownloadControlService:
                     raise RuntimeError(
                         f"Staging registry entry missing for promoted model: {claim['model_id']}"
                     )
+                if staging_entry.get("artifact_sha256"):
+                    # Bind the same installation evidence to the existing durable
+                    # completed-job result and its publication recovery journal.
+                    result_payload.update({
+                        "revision": staging_entry["revision"],
+                        "artifact_sha256": staging_entry["artifact_sha256"],
+                        "artifact_digest_schema": staging_entry["artifact_digest_schema"],
+                    })
                 journal = await asyncio.to_thread(
                     self._publication_recovery.create_journal,
                     stage_root=stage_root,

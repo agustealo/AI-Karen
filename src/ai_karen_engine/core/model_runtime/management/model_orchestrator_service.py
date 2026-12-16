@@ -12,6 +12,8 @@ import copy
 import json
 import logging
 import os
+import re
+import uuid
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -23,6 +25,18 @@ from ai_karen_engine.config.model_download import (
     LEGACY_PROVIDER_REGISTRY_PATH,
     legacy_registry_write_paths,
     registry_paths_alias,
+    load_model_download_settings,
+    resolve_download_registry_path,
+)
+from ai_karen_engine.core.model_runtime.model_artifact_identity import (
+    ARTIFACT_DIGEST_SCHEMA,
+    CheckpointIntegrityError,
+    VerifiedCheckpoint,
+    observe_snapshot,
+)
+from ai_karen_engine.core.model_runtime.model_download_publication_recovery import (
+    JOURNAL_SCHEMA_VERSION,
+    REGISTRY_PROVENANCE_KEY,
 )
 
 logger = logging.getLogger(__name__)
@@ -322,6 +336,99 @@ class ModelOrchestratorService:
                     self._registry = candidate
                 raise
             self._registry = candidate
+
+    @classmethod
+    def verify_local_checkpoint(cls, model_name: str, source: Path) -> VerifiedCheckpoint | None:
+        """Read the configured installation authority, never a model sidecar.
+
+        Short names may resolve only through an unambiguous canonical catalog
+        entry. A repository-shaped directory does not establish that alias.
+        """
+        repository_id = model_name
+        if "/" not in model_name:
+            from ai_karen_engine.config.config_asset_loaders import load_model_download_recommendations
+
+            candidates = {
+                item["model_id"]
+                for item in load_model_download_recommendations().get("recommendations", [])
+                if isinstance(item, dict)
+                and isinstance(item.get("model_id"), str)
+                and item["model_id"].rsplit("/", 1)[-1] == model_name
+            }
+            if len(candidates) != 1:
+                return None
+            repository_id = candidates.pop()
+        settings = load_model_download_settings()
+        root = Path(str(settings.get("models_root") or os.getenv("KAREN_MODELS_ROOT") or "models")).absolute()
+        registry_path = resolve_download_registry_path(settings)
+        if not registry_path.exists():
+            return None
+        if registry_path.resolve(strict=True) != registry_path or not registry_path.is_file():
+            raise CheckpointIntegrityError("Installation ledger path is not canonical")
+        return cls({"models_root": str(root), "registry_path": str(registry_path)}).verify_checkpoint(
+            repository_id, source,
+        )
+
+    def verify_checkpoint(self, repository_id: str, source: Path) -> VerifiedCheckpoint | None:
+        """Verify the exact current installation, not an arbitrary SHA-shaped folder."""
+        entry = self._load_registry().get(repository_id)
+        source = source.absolute()
+        if entry is None or entry.get("install_path") != str(source):
+            return None
+        # Legacy records remain discoverable but do not acquire retroactive proof.
+        if "artifact_sha256" not in entry:
+            return None
+        owner, repo = self._split_model_id(repository_id)
+        revision = entry.get("revision")
+        digest = entry.get("artifact_sha256")
+        storage_key = entry.get("storage_key")
+        method = entry.get("download_method")
+        if (
+            entry.get("model_id") != repository_id
+            or entry.get("owner") != owner
+            or entry.get("repository") != repo
+            or not isinstance(revision, str)
+            or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+            or not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or entry.get("artifact_digest_schema") != ARTIFACT_DIGEST_SCHEMA
+            or storage_key not in {"transformers", "embeddings"}
+            or method not in {"hf_hub", "direct_https"}
+        ):
+            raise CheckpointIntegrityError("Installation checkpoint record is invalid")
+        if any(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", part) is None for part in (owner, repo)):
+            raise CheckpointIntegrityError("Installation repository is invalid")
+        slot = self.models_root.absolute() / storage_key / f"{owner}--{repo}"
+        if not source.is_relative_to(slot) or source == slot:
+            raise CheckpointIntegrityError("Installation path escapes repository namespace")
+        if source.resolve(strict=True) != source:
+            raise CheckpointIntegrityError("Installation path contains a symlink")
+        if re.fullmatch(r"[a-fA-F0-9]{40}", source.name) and source.name != revision:
+            raise CheckpointIntegrityError("Installation path and declared revision disagree")
+        publication = entry.get(REGISTRY_PROVENANCE_KEY)
+        provenance = "pinned_transport_observed"
+        if publication is not None:
+            try:
+                valid_publication = (
+                    isinstance(publication, Mapping)
+                    and publication.get("schema_version") == JOURNAL_SCHEMA_VERSION
+                    and uuid.UUID(publication["publication_id"]).int != 0
+                    and isinstance(publication.get("job_id"), str)
+                    and bool(publication["job_id"].strip())
+                )
+            except (AttributeError, KeyError, TypeError, ValueError):
+                valid_publication = False
+            if not valid_publication:
+                raise CheckpointIntegrityError("Installation publication receipt is invalid")
+            provenance = "governed_installation"
+        observed = observe_snapshot(source)
+        if observed.sha256 != digest:
+            raise CheckpointIntegrityError("Installed model artifact digest mismatch")
+        # A concurrent publication/removal must not substitute a different receipt
+        # while the weight files are being observed.
+        if self._load_registry().get(repository_id) != entry:
+            raise CheckpointIntegrityError("Installation receipt changed during verification")
+        return VerifiedCheckpoint(repository_id, revision, method, provenance, observed)
 
     @staticmethod
     def _json_default(value: Any) -> Any:
@@ -689,6 +796,10 @@ class ModelOrchestratorService:
         except OSError as exc:
             raise ModelOrchestratorError(E_DISK, "Failed to create model install directory", {"path": str(install_path), "error": str(exc)}) from exc
 
+        # Only a fresh, pinned transfer establishes a new content baseline.
+        # A pre-existing directory may contain bytes not obtained by this request.
+        fresh_snapshot = not any(install_path.iterdir())
+
         if req.download_method not in {"hf_hub", "direct_https"}:
             raise ModelOrchestratorError(E_INVALID, "Unknown model download method")
         token = (
@@ -770,6 +881,16 @@ class ModelOrchestratorService:
                 "Downloaded model artifact is empty; refusing registry publication",
                 {"model_id": req.model_id, "revision": req.revision},
             )
+        artifact_sha256 = None
+        if (
+            fresh_snapshot
+            and storage_key in {"transformers", "embeddings"}
+            and re.fullmatch(r"[0-9a-f]{40}", revision)
+        ):
+            try:
+                artifact_sha256 = (await asyncio.to_thread(observe_snapshot, install_path)).sha256
+            except (OSError, CheckpointIntegrityError) as exc:
+                raise ModelOrchestratorError(E_VERIFY, "Pinned model artifact could not be verified") from exc
         duration = time.perf_counter() - start
         previous = await self.snapshot_registry_entry(req.model_id)
 
@@ -856,6 +977,11 @@ class ModelOrchestratorService:
         }
         if entry.get("gated") is None:
             entry.pop("gated", None)
+        if artifact_sha256 is not None:
+            if remote_metadata and remote_metadata.revision != revision:
+                raise ModelOrchestratorError(E_VERIFY, "Pinned model source revision mismatch")
+            entry["artifact_sha256"] = artifact_sha256
+            entry["artifact_digest_schema"] = ARTIFACT_DIGEST_SCHEMA
         await self.replace_registry_entry(req.model_id, entry)
 
         return DownloadResult(
