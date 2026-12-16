@@ -156,6 +156,63 @@ _SUBJECT_CORRECTION_FOLLOWUP = re.compile(
     re.IGNORECASE,
 )
 
+# Possessive continuations: the same possessive pronoun applied to whatever
+# single personal attribute the immediately preceding user turn asked about
+# ("Where do I work?" → "What about mine?"). Resolution stays bound to that
+# preceding user turn; an intervening unrelated user turn breaks continuity.
+_POSSESSIVE_CONTINUATION = frozenset({
+    "what about mine", "and mine", "mine too", "what about my one",
+    "what about me",
+})
+_WHAT_ABOUT_MY_PREFIX = re.compile(
+    r"^what\s+about\s+(my\s+.{1,120})$", re.IGNORECASE
+)
+
+# Negated-state continuations: the utterance negates whatever single personal
+# attribute the immediately preceding user turn asked about ("Where do I
+# live?" → "Not anymore."). Same previous-turn binding as possessives.
+_NEGATION_CONTINUATION = frozenset({
+    "not anymore", "no longer", "not now", "not these days",
+})
+
+
+def _resolve_possessive_continuation(
+    utterance: str, messages: list[dict[str, object]]
+) -> str | None:
+    """Resolve a possessive or negated-state continuation against the preceding user turn.
+
+    "What about mine" inherits the attribute of the most recent preceding
+    user turn; "Not anymore" negates it. "What about my name" names the
+    attribute explicitly and is resolved directly without inheriting
+    anything. No match stays None.
+    """
+    if utterance in _POSSESSIVE_CONTINUATION or utterance in _NEGATION_CONTINUATION:
+        remainder = None
+    else:
+        prefix_match = _WHAT_ABOUT_MY_PREFIX.match(utterance)
+        if prefix_match is None:
+            return None
+        remainder = str(prefix_match.group(1))
+        remainder_normalized = normalize_personal_query(remainder).strip(" ?.!")
+        if remainder_normalized == "my name":
+            return "preferred_name"
+        explicit = requested_profile_attribute(remainder)
+        if explicit:
+            return explicit
+        # An unrecognized possessive phrase ("what about my thingamajig")
+        # cannot fabricate an attribute; it still may inherit a preceding
+        # question only when the phrase is a bare pronoun, which it is not.
+        return None
+    for item in reversed(messages[:-1]):
+        if str(item.get("role") or "").casefold() == "user":
+            previous = normalize_personal_query(
+                str(item.get("content") or "")
+            ).strip(" ?.!")
+            if previous == "my name":
+                return "preferred_name"
+            return requested_profile_attribute(previous)
+    return None
+
 
 def referenced_profile_attribute(
     text: str, messages: list[dict[str, object]]
@@ -175,8 +232,16 @@ def referenced_profile_attribute(
         return "preferred_name"
     is_pronoun_followup = utterance in {"what is it", "what's it", "whats it"}
     is_subject_correction = bool(_SUBJECT_CORRECTION_FOLLOWUP.fullmatch(utterance))
-    if not (is_pronoun_followup or is_subject_correction):
+    contextual_continuation = _resolve_possessive_continuation(utterance, messages)
+    if (
+        not (is_pronoun_followup or is_subject_correction)
+        and contextual_continuation is None
+    ):
         return None
+    if contextual_continuation is not None and not (
+        is_pronoun_followup or is_subject_correction
+    ):
+        return contextual_continuation
     # Resolve a pronoun or subject correction against the immediately preceding
     # user turn when it asked about a single personal attribute.
     for item in reversed(messages[:-1]):

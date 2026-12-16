@@ -175,6 +175,7 @@ class CortexExecutionDecider:
         analysis = await self._analyze_request(
             routing_text, ctx, has_search_options=has_search_options,
             **({"research_continuation": True} if research_continuation is not None else {}),
+            messages=list(request.messages or []),
         )
         if research_continuation is not None:
             reason_codes.append(
@@ -329,9 +330,18 @@ class CortexExecutionDecider:
             requested_profile_query,
         )
         profile_query = requested_profile_query(user_content)
+        # KCOG-CTX-01 convergence: Intelligence's contextual interpretation is
+        # the authoritative resolution when present (it already consumed the
+        # bounded conversation turns); the deterministic local pair remains the
+        # degraded-path fallback, not a second authority.
+        interpretation_attribute = analysis.get("requested_profile_attribute")
         resolved_discourse_attribute = (
-            profile_query.attribute
-            or referenced_profile_attribute(user_content, request.messages)
+            interpretation_attribute
+            if interpretation_attribute is not None
+            else (
+                profile_query.attribute
+                or referenced_profile_attribute(user_content, request.messages)
+            )
         )
         personal_recall_query = (
             capability_route.intent != "artifact.code.read"
@@ -562,6 +572,7 @@ class CortexExecutionDecider:
     async def _analyze_request(
         self, text: str, ctx: ChatExecutionContext, has_search_options: bool = False,
         research_continuation: bool = False,
+        messages: List[Dict[str, Any]] | None = None,
     ) -> Dict[str, Any]:
         if not text or not text.strip():
             return self._default_analysis()
@@ -580,6 +591,11 @@ class CortexExecutionDecider:
                 text,
                 {"user_id": ctx.user_id, "session_id": ctx.session_id},
                 tenant_id=str(ctx.tenant_id),
+                # KCOG-CTX-01: bounded server-side conversation context so
+                # interpretation can resolve continuations and subjects that
+                # are undecidable from the utterance alone. The same
+                # request.messages the downstream consumption stage uses.
+                messages=messages,
             )
             intent_value = analysis.intent or "general_assist"
             confidence = analysis.intent_confidence or 0.0
@@ -712,6 +728,14 @@ class CortexExecutionDecider:
                 "reasoning_required": bool(reasoning_modes)
                 or topology.get("reasoning_depth") == "deep",
                 "requested_profile_attribute": getattr(getattr(analysis, "interpretation", None), "requested_profile_attribute", None),
+                "interpretation_subject": getattr(getattr(analysis, "interpretation", None), "subject", None),
+                "interpretation_temporal_reference": getattr(getattr(analysis, "interpretation", None), "temporal_reference", None),
+                "evidence_needs": list(
+                    getattr(getattr(analysis, "interpretation", None), "evidence_needs", ()) or ()
+                ),
+                "candidate_interpretations": list(
+                    getattr(getattr(analysis, "interpretation", None), "candidate_interpretations", ()) or ()
+                ),
                 "memory_recall_required": memory_policy.get("recall_required", False),
                 "memory_write_requested": memory_policy.get("write_requested", False),
                 "memory_write_denied": memory_policy.get("write_denied", False),
@@ -770,9 +794,13 @@ class CortexExecutionDecider:
                 fallback["intent"] = "memory.recall"
                 fallback["intent_confidence"] = 0.0
                 from ai_karen_engine.core.intelligence.profile_attribute import (
+                    referenced_profile_attribute,
                     requested_profile_attribute,
                 )
-                fallback["requested_profile_attribute"] = requested_profile_attribute(text)
+                fallback["requested_profile_attribute"] = (
+                    requested_profile_attribute(text)
+                    or referenced_profile_attribute(text, messages or [])
+                )
             if self._personal_recall_query(text) or "location.current" in capability_decision.missing_requirements:
                 fallback["memory_recall_required"] = True
                 fallback["memory_scope"] = "user"

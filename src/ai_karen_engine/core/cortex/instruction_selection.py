@@ -142,7 +142,12 @@ def recommend_instruction_selection(
         and signal.source_id == "MLPredictor.intent"
         and type(meaning.provenance) is tuple
         and all(type(item) is str for item in meaning.provenance)
-        and meaning.provenance == (signal.source_id,)
+        # KCOG-CTX-01: the canonical contextual interpreter is a server-owned
+        # provenance source; it may accompany the intent signal exactly once.
+        and meaning.provenance in (
+            (signal.source_id,),
+            (signal.source_id, "Intelligence.contextual_interpretation"),
+        )
         and _nonempty_string(signal.model_id)
         and _nonempty_string(signal.model_version)
         and _nonempty_string(signal.feature_version)

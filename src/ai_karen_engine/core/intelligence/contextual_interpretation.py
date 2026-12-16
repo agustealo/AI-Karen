@@ -1,0 +1,221 @@
+"""Deterministic conversational-context interpretation for Intelligence.
+
+Phase B (KCOG-CTX-01): the canonical chat path previously analyzed each
+utterance in isolation. This module gives ``IntelligenceRuntime.analyze``
+a bounded, attributable view of the surrounding conversation so the
+already-declared ``SemanticInterpretation`` fields can be populated
+without inventing meaning.
+
+Contract:
+
+- Context comes from the server-side execution request (the same
+  ``request.messages`` the CORTEX executive and evidence resolver already
+  consume). Client-supplied identity claims and transport metadata are
+  never authority; only turn roles/content are read.
+- Raw conversation text is used transiently for resolution and is never
+  copied into features, receipts, logs, or persisted payloads — summaries
+  carry counts and flags only.
+- Unknown subject, temporal reference, or attribute stays unknown.
+  Assistant-generated claims never establish facts about the user; the
+  underlying resolvers enforce this fail-closed.
+- Nothing here grants memory access, executes recall, or authorizes an
+  action. Interpretation signals are advisory; RuntimePolicy owns
+  authorization.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# Bounded context: recent turns only, hard size caps. These bounds exist to
+# keep analysis latency and payload exposure deterministic, not to hide data
+# from authorized resolvers.
+MAX_CONTEXT_TURNS = 12
+MAX_CONTEXT_TURN_CHARS = 480
+MAX_CONTEXT_TOTAL_CHARS = 4000
+
+_USER_ROLES = frozenset({"user", "human"})
+_ASSISTANT_ROLES = frozenset({"assistant", "ai", "system"})
+
+# Closed temporal vocabulary. Only explicit conversational cues populate the
+# reference; durations and implicit tense stay unresolved rather than guessed.
+_TEMPORAL_HISTORICAL = re.compile(
+    r"\b(?:yesterday|previously|before\s+that|back\s+then|"
+    r"last\s+(?:year|month|week|night|time)|"
+    r"(?:used\s+to|in\s+the\s+past))\b",
+    re.IGNORECASE,
+)
+_TEMPORAL_FUTURE = re.compile(
+    r"\b(?:tomorrow|next\s+(?:year|month|week|time|step)|"
+    r"(?:going\s+to|plan(?:ning)?\s+to|will|shall)\s+\w+|"
+    r"in\s+the\s+future)\b",
+    re.IGNORECASE,
+)
+_TEMPORAL_CURRENT = re.compile(
+    r"\b(?:right\s+now|currently|at\s+the\s+moment|these\s+days|"
+    r"this\s+(?:year|month|week)|nowadays|as\s+of\s+(?:now|late|today))\b",
+    re.IGNORECASE,
+)
+
+TEMPORAL_REFERENCE_VALUES = ("historical", "future", "current")
+
+# Negated-state continuations: the utterance negates whatever single personal
+# attribute the immediately preceding user turn asked about ("Where do I
+# live?" → "Not anymore."). Same previous-turn binding as possessives; an
+# intervening unrelated user turn breaks continuity.
+_NEGATION_CONTINUATION = frozenset({
+    "not anymore", "no longer", "not now", "not these days",
+})
+
+# First-person TOPIC deixis. Dative constructions ("tell me", "show me")
+# address the user without making the user the topic; "What can you tell me
+# about" is incomplete with no resolvable topic subject.
+_FIRST_PERSON_TOPIC = re.compile(
+    r"\b(?:i|i'm|im|i've|ive|i'll|ill|my|mine|myself|we|our|ours)\b",
+    re.IGNORECASE,
+)
+_DATIVE_ME = re.compile(
+    r"\b(?:tell|show|give|send|bring|hand|pass|read|say|ask)\s+me\b",
+    re.IGNORECASE,
+)
+_BARE_ME = re.compile(r"\bme\b", re.IGNORECASE)
+
+
+def _has_topic_first_person(text: str) -> bool:
+    if _FIRST_PERSON_TOPIC.search(text):
+        return True
+    return bool(_BARE_ME.search(text)) and not _DATIVE_ME.search(text)
+
+SUBJECT_USER = "user"
+
+
+def bounded_conversation_context(
+    messages: list[dict[str, Any]] | None,
+) -> list[dict[str, str]]:
+    """Return the bounded recent user/assistant turns for interpretation.
+
+    Non-dict entries, unknown roles, empty content, and oversize turns are
+    dropped or truncated. The original message objects are never retained.
+    """
+    if not messages:
+        return []
+    bounded: list[dict[str, str]] = []
+    total = 0
+    for item in messages[-MAX_CONTEXT_TURNS:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().casefold()
+        if role not in _USER_ROLES and role not in _ASSISTANT_ROLES:
+            continue
+        content = str(item.get("content") or "")
+        if not content.strip():
+            continue
+        # Strip control characters (same policy as credential material):
+        # interpretation never needs them, and they are a log-injection vector.
+        content = "".join(
+            char for char in content if ord(char) >= 32 or char in ("\t",)
+        ).strip()
+        if not content:
+            continue
+        content = content[:MAX_CONTEXT_TURN_CHARS]
+        if total + len(content) > MAX_CONTEXT_TOTAL_CHARS:
+            break
+        total += len(content)
+        bounded.append({"role": role, "content": content})
+    return bounded
+
+
+def conversation_context_summary(
+    bounded: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Counts and flags only — raw conversation text never enters features."""
+    return {
+        "context_turns": len(bounded),
+        "context_user_turns": sum(
+            1 for item in bounded if item["role"] in _USER_ROLES
+        ),
+        "has_prior_context": any(
+            item["role"] in _USER_ROLES for item in bounded[:-1]
+        ) if bounded else False,
+    }
+
+
+def infer_temporal_reference(text: str) -> str | None:
+    """Resolve only explicit temporal cues into the closed vocabulary.
+
+    Multiple conflicting cues stay unresolved: a contradictory utterance is
+    not resolvable by a deterministic rule, and guessing would fabricate
+    temporality that memory formation would then have to distrust.
+    """
+    normalized = str(text or "")
+    historical = bool(_TEMPORAL_HISTORICAL.search(normalized))
+    future = bool(_TEMPORAL_FUTURE.search(normalized))
+    current = bool(_TEMPORAL_CURRENT.search(normalized))
+    if historical and not (future or current):
+        return "historical"
+    if future and not (historical or current):
+        return "future"
+    if current and not (historical or future):
+        return "current"
+    return None
+
+
+def infer_interpretation_subject(
+    text: str,
+    *,
+    resolved_attribute: str | None,
+) -> str | None:
+    """Attributable subject continuity for the interpretation receipt.
+
+    ``user`` requires first-person personal deixis or a resolved personal
+    attribute; questions about other subjects, code, or documents stay
+    unknown. There is deliberately no assistant/other subject inference:
+    assistant statements never establish user facts, and third-person
+    references require governed entity resolution that does not exist yet.
+    """
+    normalized = str(text or "")
+    if resolved_attribute is not None:
+        return SUBJECT_USER
+    if _has_topic_first_person(normalized):
+        return SUBJECT_USER
+    return None
+
+
+def candidate_interpretations_for(
+    *,
+    resolved_attribute: str | None,
+    intent_label: str | None,
+    intent_calibrated: bool,
+    intent_confidence: float | None,
+) -> tuple[str, ...]:
+    """Disclose a memory-recall alternative for uncalibrated personal cues.
+
+    When a personal attribute resolves from context but the intent signal is
+    an uncalibrated similarity/heuristic result, the recall interpretation is
+    disclosed as a candidate instead of silently overriding the label. CORTEX
+    remains the recall decision owner; this only makes the alternative visible.
+    """
+    if resolved_attribute is None:
+        return ()
+    if intent_calibrated and (
+        intent_confidence is not None and intent_confidence > 0.0
+    ):
+        return ()
+    if intent_label == "memory.recall":
+        return ()
+    return ("memory.recall",)
+
+
+__all__ = [
+    "MAX_CONTEXT_TURNS",
+    "MAX_CONTEXT_TURN_CHARS",
+    "MAX_CONTEXT_TOTAL_CHARS",
+    "SUBJECT_USER",
+    "TEMPORAL_REFERENCE_VALUES",
+    "bounded_conversation_context",
+    "conversation_context_summary",
+    "infer_temporal_reference",
+    "infer_interpretation_subject",
+    "candidate_interpretations_for",
+]

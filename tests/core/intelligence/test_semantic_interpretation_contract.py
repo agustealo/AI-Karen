@@ -67,8 +67,19 @@ def test_runtime_builds_interpretation_without_inventing_confidence():
     assert analysis.interpretation is not None
     assert analysis.interpretation.confidence is None
     assert analysis.interpretation.ambiguity is TaskAmbiguity.UNKNOWN
-    assert analysis.interpretation.subject is None
-    assert analysis.interpretation.evidence_needs == ()
+    # KCOG-CTX-01: attributable deterministic evidence populates the declared
+    # fields even when ML is degraded — an explicit personal-attribute question
+    # is subject=user with a memory evidence need. Confidence stays abstinent.
+    assert analysis.interpretation.subject == "user"
+    assert analysis.interpretation.requested_profile_attribute == "upbringing_location"
+    assert analysis.interpretation.evidence_needs == ("memory",)
+    # KCOG-CTX-01: an explicit personal-recall question mislabeled by the
+    # untrained predictor discloses the attributable recall alternative
+    # instead of silently overriding the label.
+    assert analysis.interpretation.candidate_interpretations == ("memory.recall",)
+    assert "Intelligence.contextual_interpretation" not in (
+        analysis.interpretation.provenance
+    ), "text-only resolution carries no contextual provenance entry"
 
     from ai_karen_engine.core.cortex.instruction_selection import (
         InstructionSelectionReason,
