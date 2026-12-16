@@ -13,6 +13,7 @@ from ai_karen_engine.core.context.contracts import (
 from ai_karen_engine.core.runtime.evidence_sufficiency import (
     EvidenceSufficiencyStatus as Status, evaluate_personal_evidence,
 )
+from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
 
 
 def evidence(attribute, value, *, tenant="tenant", user="user", expiry=None, conflict=False):
@@ -528,9 +529,7 @@ def test_healthy_source_does_not_certify_truncated_profile_batch(complete, count
 # ---- KCOG-CTX-04: negated-state correction acknowledgment ----
 
 
-def _negated_decision(attribute: str = "residence_location") -> "ExecutionDecision":
-    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
-
+def _negated_decision(attribute: str = "residence_location") -> ExecutionDecision:
     return ExecutionDecision(
         intent="memory.recall",
         reason_codes=["negated_state_correction_acknowledgment"],
@@ -588,7 +587,6 @@ def test_negated_correction_requires_cortex_routed_recall_intent():
     """An ML or client-supplied issue constraint cannot reach the
     acknowledgment without CORTEX's memory.recall routing."""
     from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
-    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
 
     decision = ExecutionDecision(
         intent="general_assist",
