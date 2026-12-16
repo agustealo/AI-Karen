@@ -252,9 +252,16 @@ def test_governed_trained_model_rejects_fabricated_pass_without_artifact(tmp_pat
         status=ModelStatus.CANDIDATE.value,
     )
     registry.register(candidate)
-    candidate.status = ModelStatus.SHADOW.value
+    # The test's intent is a fabricated benchmark "pass" with a fake artifact
+    # being rejected at SHADOW. The registry gate that enforces this is the
+    # trusted-canonical-receipt check: no evaluation receipt exists, so the
+    # claimed status must be rejected regardless of the metric claim.
+    from dataclasses import replace
+
+    shadow = replace(candidate, status=ModelStatus.SHADOW.value)
     with pytest.raises(ManifestValidationError, match="trusted canonical"):
         registry.register(shadow)
+    assert registry.get(candidate.model_id).status == ModelStatus.CANDIDATE.value
 
 
 def test_manifest_mutation_after_registration_cannot_promote_cached_candidate(tmp_path):

@@ -91,6 +91,22 @@ def test_submit_retraining_job(tmp_path):
         reason="low_accuracy",
         evidence_profile=profile,
     )
-    result = pipeline.submit_retraining_job(trigger)
+    result = pipeline.submit_retraining_job(
+        trigger,
+        base_model="sklearn",
+        dataset_version="retrain-v1",
+    )
     assert result.job.status == "QUEUED"
     assert result.job.metadata.get("trigger_reason") == "low_accuracy"
+    # KCOG-QUAL-01: unusable fabricated defaults are gone; explicit invalid
+    # engine or dataset values fail closed before submission.
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="base_model"):
+        pipeline.submit_retraining_job(
+            trigger, base_model="base", dataset_version="retrain-v1",
+        )
+    with _pytest.raises(ValueError, match="dataset_version"):
+        pipeline.submit_retraining_job(
+            trigger, base_model="sklearn", dataset_version="../escape",
+        )

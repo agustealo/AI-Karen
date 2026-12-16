@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import importlib
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -103,6 +104,7 @@ class DistilBertSemanticEncoder(SemanticEncoder):
         self.tokenizer = None
         self.model = None
         self._loaded_model_source: Path | None = None
+        self._checkpoint_version = ""
         self.device = None
         self.fallback_mode = False
         self.cache = TTLCache(maxsize=self.config.cache_size, ttl=self.config.cache_ttl)
@@ -124,6 +126,16 @@ class DistilBertSemanticEncoder(SemanticEncoder):
             self.tokenizer, self.model = self._load_model()
             if self.tokenizer is None or self.model is None:
                 self.fallback_mode = True
+            # KCOG-QUAL-01: checkpoint provenance must be the real local
+            # revision, never a placeholder. The canonical downloader and the
+            # HF cache both publish revision-named snapshot directories.
+            source = self._loaded_model_source
+            if source is not None:
+                revision = source.name
+                if re.fullmatch(r"[0-9a-f]{40}", revision) or revision not in {
+                    "", "current", "main", "snapshot", "snapshots",
+                }:
+                    self._checkpoint_version = revision
         except Exception as exc:
             logger.error("Failed to initialize DistilBERT encoder: %s", exc)
             self._last_error = str(exc)
@@ -238,7 +250,7 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                     vector=cached.embeddings,
                     dimensions=len(cached.embeddings),
                     model_id=self.config.model_name if not cached.used_fallback else "fallback",
-                    model_version="current",
+                    model_version=self._checkpoint_version,
                     normalized=cached.normalized if hasattr(cached, 'normalized') else False,
                     fallback_used=cached.used_fallback,
                     latency_ms=cached.processing_time * 1000.0,
@@ -264,7 +276,7 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                 vector=embedding,
                 dimensions=len(embedding),
                 model_id=model_id,
-                model_version="current",
+                model_version=self._checkpoint_version,
                 normalized=not used_fallback,
                 fallback_used=used_fallback,
                 latency_ms=latency,
@@ -279,7 +291,7 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                     vector=[],
                     dimensions=0,
                     model_id="unavailable",
-                    model_version="current",
+                    model_version=self._checkpoint_version,
                     fallback_used=True,
                     latency_ms=latency,
                 )

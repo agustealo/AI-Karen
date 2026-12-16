@@ -70,14 +70,24 @@ def test_advanced_preflight_checks_dataset_labels_and_features(tmp_path):
 
 
 def test_advanced_preflight_rejects_unsupported_engine(tmp_path):
+    """Transformers admission is gated by the engine-specific preflight.
+
+    The generic sklearn-path codes (unsupported_engine / unsupported_precision)
+    were superseded by fail-closed advanced checks: dependency truth, an
+    explicitly selected local base model with accepted license, and CUDA or
+    explicit CPU opt-in. The test asserts the actual rejection contract.
+    """
     service = AdvancedTrainingWorkbench(_dataset(tmp_path))
     result = _preflight(service, engine="transformers", precision="bf16")
 
     assert result["ready"] is False
-    assert {issue["code"] for issue in result["checks"]} >= {
-        "unsupported_engine",
-        "unsupported_precision",
-    }
+    codes = {issue["code"] for issue in result["checks"]}
+    assert "base_model_missing" in codes, (
+        "no local base model was selected; admission must be rejected"
+    )
+    # This environment has no peft; the dependency gate must name it. In a
+    # peft-complete environment the GPU gate rejects instead.
+    assert codes & {"missing_dependency", "gpu_unavailable"}, codes
 
 
 def test_advanced_preflight_rejects_traversal(tmp_path):

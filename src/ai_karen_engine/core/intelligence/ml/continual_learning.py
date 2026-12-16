@@ -77,14 +77,44 @@ class ContinualRetrainingPipeline:
                 ))
         return triggers
 
-    def submit_retraining_job(self, trigger: RetrainingTrigger, base_model: str = "base") -> TrainingPipelineResult:
+    def submit_retraining_job(
+        self,
+        trigger: RetrainingTrigger,
+        *,
+        base_model: str,
+        dataset_version: str,
+    ) -> TrainingPipelineResult:
+        """Submit one governed retraining job from evaluated evidence.
+
+        KCOG-QUAL-01: the previous defaults fabricated structurally invalid
+        jobs — ``base_model="base"`` matches no executor dispatch and
+        ``dataset_version="ml-eval-v1"`` is an evaluation-corpus id, not a
+        training dataset. Engine and dataset are now explicit required
+        parameters validated against the governed dispatch keys; automatic
+        retraining remains unactivated (no production caller, and promotion
+        still requires the canonical benchmark evidence).
+        """
+        dispatchable_engines = frozenset({"sklearn", "spacy", "transformers", "timeseries"})
+        if base_model not in dispatchable_engines:
+            raise ValueError(
+                "base_model must name a governed training executor: "
+                + ", ".join(sorted(dispatchable_engines))
+            )
+        if (
+            not dataset_version
+            or not all(
+                c.isascii() and (c.isalnum() or c in "._-")
+                for c in dataset_version
+            )
+            or dataset_version in {".", ".."}
+        ):
+            raise ValueError("dataset_version must name a governed training dataset")
         active = self._registry.get_active(trigger.task.value)
-        base = active.model_id if active else base_model
         job = TrainingJob(
             job_id=f"retrain-{trigger.model_id}-{trigger.task.value}",
             task=trigger.task.value,
-            base_model=base,
-            dataset_version="ml-eval-v1",
+            base_model=base_model,
+            dataset_version=dataset_version,
             training_config_version="continual-v1",
             status=TrainingJobStatus.QUEUED.value,
             metadata={"trigger_reason": trigger.reason, "trigger_model_id": trigger.model_id},

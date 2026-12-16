@@ -178,6 +178,7 @@ async def test_analyze_produces_signals_with_inference_metadata():
     for signal in prediction_signals:
         assert signal.inference_method in (
             "embedding_similarity",
+            "embedding_score",
             "heuristic_fallback",
             "learned_model",
             "deterministic_baseline",

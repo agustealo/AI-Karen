@@ -121,6 +121,12 @@ def import_jsonl_dataset(
         os.link(tmp_name, destination, follow_symlinks=False)
     except FileExistsError as exc:
         raise DatasetImportError("Dataset version already exists") from exc
+    except DatasetImportError:
+        # The specific fail-closed identity of this import's own rejections
+        # (empty, oversized, malformed record) must reach callers intact.
+        # DatasetImportError extends ValueError, so without this re-raise the
+        # generic normalization handler below would rewrap and mask them.
+        raise
     except (TypeError, ValueError, OverflowError) as exc:
         raise DatasetImportError("Dataset contains an invalid JSON value") from exc
     finally:
