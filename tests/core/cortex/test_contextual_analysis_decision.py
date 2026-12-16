@@ -316,3 +316,183 @@ def test_degraded_context_resolution_does_not_bypass_turn_truncation():
     )
     decision = asyncio.run(decider.decide(request))
     assert decision.policy_constraints.get("personal_evidence_attribute") is None
+
+
+# ---- KCOG-CTX-04: negated-state correction is not affirmative recall ----
+
+
+def _negation_messages() -> list[dict[str, str]]:
+    return [
+        {"role": "user", "content": "Where do I live?"},
+        {"role": "assistant", "content": "You live in Detroit."},
+        {"role": "user", "content": "Not anymore."},
+    ]
+
+
+def _negated_interpretation() -> SemanticInterpretation:
+    return _interpretation(
+        requested_profile_attribute="residence_location",
+        subject="user",
+        speech_act="negated_continuation",
+        evidence_needs=(),
+    )
+
+
+def test_negated_correction_routes_acknowledgment_not_affirmative_recall():
+    """Mandatory CTX-04 scenario: "Not anymore." after a residence answer.
+
+    The decision carries the denied attribute but routes the deterministic
+    correction acknowledgment through the governed query-issue vocabulary.
+    It is never affirmative recall: no memory retrieval runs, no stale fact
+    is served as evidence, no replacement value exists, and no durable
+    mutation is requested.
+    """
+    analyze = AsyncMock(return_value=SimpleNamespace(
+        intent="general_assist",
+        intent_confidence=0.0,
+        interpretation=_negated_interpretation(),
+        topics=[], memory_relevance=0.0,
+        topology_signals={}, risk_signals={}, capability_hints={},
+    ))
+    decider = _decider(analyze)
+    request = ChatExecutionRequest(messages=_negation_messages(), context=_ctx())
+    decision = asyncio.run(decider.decide(request))
+    constraints = decision.policy_constraints
+    assert decision.intent == "memory.recall", (
+        "the label routes the governed acknowledgment interception"
+    )
+    assert constraints.get("personal_evidence_attribute") == "residence_location"
+    assert constraints.get("personal_evidence_query_issue") == (
+        "negated_state_correction"
+    )
+    assert decision.memory_recall_required is False
+    assert "negated_state_correction_acknowledgment" in decision.reason_codes
+    assert "explicit_personal_memory_recall" not in decision.reason_codes, (
+        "a denial is not an explicit recall request"
+    )
+    assert constraints.get("memory_write_requested") is not True
+    assert "memory.write" not in decision.required_capabilities
+
+
+def test_negated_correction_survives_degraded_intelligence():
+    """The denial contract holds when Intelligence analysis fails."""
+    decider = _decider(AsyncMock(side_effect=RuntimeError("intelligence unavailable")))
+    request = ChatExecutionRequest(messages=_negation_messages(), context=_ctx())
+    decision = asyncio.run(decider.decide(request))
+    constraints = decision.policy_constraints
+    assert constraints.get("personal_evidence_attribute") == "residence_location"
+    assert constraints.get("personal_evidence_query_issue") == (
+        "negated_state_correction"
+    )
+    assert decision.memory_recall_required is False
+    assert "negated_state_correction_acknowledgment" in decision.reason_codes
+
+
+def test_unbound_negation_does_not_intercept():
+    """"Not anymore." with no resolvable preceding attribute question is an
+    ambiguous denial: no attribute resolves, nothing is intercepted, and no
+    belief is touched."""
+    analyze = AsyncMock(return_value=SimpleNamespace(
+        intent="general_assist",
+        intent_confidence=0.0,
+        interpretation=_interpretation(intent_family="general_assist"),
+        topics=[], memory_relevance=0.0,
+        topology_signals={}, risk_signals={}, capability_hints={},
+    ))
+    decider = _decider(analyze)
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": "Not anymore."}],
+        context=_ctx(),
+    )
+    decision = asyncio.run(decider.decide(request))
+    constraints = decision.policy_constraints
+    assert constraints.get("personal_evidence_attribute") is None
+    assert constraints.get("personal_evidence_query_issue") != (
+        "negated_state_correction"
+    )
+    assert "negated_state_correction_acknowledgment" not in decision.reason_codes
+    assert decision.memory_recall_required is False
+
+
+def test_intervening_unrelated_turn_breaks_negation_continuity():
+    analyze = AsyncMock(return_value=SimpleNamespace(
+        intent="general_assist",
+        intent_confidence=0.0,
+        interpretation=_interpretation(intent_family="general_assist"),
+        topics=[], memory_relevance=0.0,
+        topology_signals={}, risk_signals={}, capability_hints={},
+    ))
+    decider = _decider(analyze)
+    request = ChatExecutionRequest(
+        messages=[
+            {"role": "user", "content": "Where do I live?"},
+            {"role": "assistant", "content": "You live in Detroit."},
+            {"role": "user", "content": "Actually, let's talk about the deploy pipeline."},
+            {"role": "user", "content": "Not anymore."},
+        ],
+        context=_ctx(),
+    )
+    decision = asyncio.run(decider.decide(request))
+    constraints = decision.policy_constraints
+    assert constraints.get("personal_evidence_attribute") is None, (
+        "continuity is broken: the denial must not bind to the older question"
+    )
+    assert constraints.get("personal_evidence_query_issue") != (
+        "negated_state_correction"
+    )
+    assert decision.memory_recall_required is False
+
+
+def test_possessive_continuation_keeps_affirmative_recall_contract():
+    """Regression guard: non-negated continuations still resolve
+    affirmatively with memory evidence — only negated-state continuations
+    are excluded from the recall shortcut."""
+    analyze = AsyncMock(return_value=SimpleNamespace(
+        intent="information_seeking",
+        intent_confidence=0.0,
+        interpretation=_interpretation(
+            requested_profile_attribute="work_location",
+            subject="user",
+            evidence_needs=("memory",),
+            candidate_interpretations=("memory.recall",),
+        ),
+        topics=[], memory_relevance=0.0,
+        topology_signals={}, risk_signals={}, capability_hints={},
+    ))
+    decider = _decider(analyze)
+    request = ChatExecutionRequest(messages=_messages(), context=_ctx())
+    decision = asyncio.run(decider.decide(request))
+    constraints = decision.policy_constraints
+    assert constraints.get("personal_evidence_attribute") == "work_location"
+    assert constraints.get("personal_evidence_query_issue") != (
+        "negated_state_correction"
+    )
+    assert decision.memory_recall_required is True
+    assert "explicit_personal_memory_recall" in decision.reason_codes
+
+
+def test_negated_correction_after_whitespace_preserved_context():
+    """CTX-03 + CTX-04 compose: the preceding question survives line-break
+    normalization intact, so the denial still binds to residence."""
+    analyze = AsyncMock(return_value=SimpleNamespace(
+        intent="general_assist",
+        intent_confidence=0.0,
+        interpretation=_negated_interpretation(),
+        topics=[], memory_relevance=0.0,
+        topology_signals={}, risk_signals={}, capability_hints={},
+    ))
+    decider = _decider(analyze)
+    request = ChatExecutionRequest(
+        messages=[
+            {"role": "user", "content": "Where do I\nlive?"},
+            {"role": "assistant", "content": "You live in Detroit."},
+            {"role": "user", "content": "Not\r\nanymore."},
+        ],
+        context=_ctx(),
+    )
+    decision = asyncio.run(decider.decide(request))
+    constraints = decision.policy_constraints
+    assert constraints.get("personal_evidence_attribute") == "residence_location"
+    assert constraints.get("personal_evidence_query_issue") == (
+        "negated_state_correction"
+    )

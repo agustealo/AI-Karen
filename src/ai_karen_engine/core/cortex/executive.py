@@ -328,6 +328,7 @@ class CortexExecutionDecider:
             is_profile_summary_request,
             is_profile_summary_followup,
             requested_profile_query,
+            negated_state_continuation_attribute,
         )
         profile_query = requested_profile_query(user_content)
         # KCOG-CTX-02 correction: the canonical structured ProfileQueryIntent
@@ -355,6 +356,16 @@ class CortexExecutionDecider:
             resolved_discourse_attribute = referenced_profile_attribute(
                 user_content, request.messages
             )
+        # KCOG-CTX-04: a negated-state continuation ("Not anymore.") bound to
+        # the immediately preceding user turn rejects that attribute's current
+        # value. It is a denial, not an affirmative recall request: it must
+        # never resolve into repeating the stale fact, carries no replacement
+        # value, and requests no memory retrieval. The check runs on the
+        # canonical profile-attribute contract directly so the degraded
+        # Intelligence fallback is covered too.
+        negated_correction_attribute = negated_state_continuation_attribute(
+            user_content, request.messages
+        )
         personal_recall_query = (
             capability_route.intent != "artifact.code.read"
             and (
@@ -369,10 +380,21 @@ class CortexExecutionDecider:
             or needs_location_recall
             or personal_recall_query
         )
+        if negated_correction_attribute is not None:
+            # KCOG-CTX-04: acknowledging a denied value reads no evidence.
+            # No retrieval runs for this turn — nothing is read, nothing is
+            # asserted from saved memories, and nothing is mutated.
+            memory_recall_required = False
         if personal_recall_query:
-            reason_codes.append("explicit_personal_memory_recall")
+            if negated_correction_attribute is None:
+                # KCOG-CTX-04: a negated-state correction is not an explicit
+                # recall request; only an affirmative personal recall turn
+                # carries this reason code.
+                reason_codes.append("explicit_personal_memory_recall")
             # Explicit user-profile recall wins over an unrelated ML intent label.
             # This only routes recall; RuntimePolicy still owns authorization.
+            # For negated-state corrections the label routes the deterministic
+            # correction acknowledgment, never affirmative evidence.
             analysis["intent"] = "memory.recall"
             analysis["intent_confidence"] = 0.0
         memory_write_requested = bool(
@@ -515,7 +537,21 @@ class CortexExecutionDecider:
             resolved_discourse_attribute
             if personal_recall_query else None
         )
-        if personal_recall_query and semantic_attribute:
+        if negated_correction_attribute is not None and personal_recall_query:
+            # KCOG-CTX-04: the attribute names the value being denied. It
+            # routes the deterministic correction acknowledgment through the
+            # governed query-issue vocabulary — it is never affirmative
+            # recall evidence, no replacement value is fabricated, and no
+            # durable mutation is requested here. A subsequent explicit
+            # correction still follows the canonical MemoryFormation path.
+            policy_constraints["personal_evidence_attribute"] = (
+                negated_correction_attribute
+            )
+            policy_constraints["personal_evidence_query_issue"] = (
+                "negated_state_correction"
+            )
+            reason_codes.append("negated_state_correction_acknowledgment")
+        elif personal_recall_query and semantic_attribute:
             policy_constraints["personal_evidence_attribute"] = semantic_attribute
             if profile_query.attribute == semantic_attribute:
                 if profile_query.qualifiers:

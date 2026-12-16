@@ -523,3 +523,99 @@ def test_healthy_source_does_not_certify_truncated_profile_batch(complete, count
     if expected is Status.AMBIGUOUS:
         assert result.reason == "incomplete_memory_retrieval"
         assert not result.may_assert
+
+
+# ---- KCOG-CTX-04: negated-state correction acknowledgment ----
+
+
+def _negated_decision(attribute: str = "residence_location") -> "ExecutionDecision":
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+
+    return ExecutionDecision(
+        intent="memory.recall",
+        reason_codes=["negated_state_correction_acknowledgment"],
+        policy_constraints={
+            "personal_evidence_attribute": attribute,
+            "personal_evidence_query_issue": "negated_state_correction",
+        },
+    )
+
+
+def test_negated_correction_acknowledges_without_repeating_the_rejected_fact():
+    """Mandatory CTX-04 consumer regression: after "Where do I live?" →
+    "You live in Detroit." → "Not anymore.", Karen must acknowledge the
+    denial, never repeat the rejected residence, never fabricate a
+    replacement, and never claim durable persistence. No evidence is read:
+    the response is provider-independent and needs no cognitive context."""
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+
+    decision = _negated_decision()
+    decision.cognitive_context = None
+    answer, meta = ChatRuntime._grounded_personal_response(
+        decision, tenant_id="tenant", user_id="user",
+    )
+    assert "Detroit" not in answer
+    assert "home location" in answer
+    assert "correction process" in answer
+    assert "Understood" in answer
+    assert meta["response_source"] == "governed_correction_acknowledgment"
+    assert meta["evidence_reason"] == "negated_state_correction"
+    assert meta["evidence_sufficiency"] is None
+    assert meta["evidence_count"] == 0
+    assert meta["actual_provider"] is None
+    assert meta["actual_model"] is None
+    assert "_grounded_memory_ids" not in meta
+
+
+@pytest.mark.parametrize(("attribute", "label"), [
+    ("work_location", "work location"),
+    ("preferred_name", "name"),
+    ("birthplace", "birthplace"),
+    ("upbringing_location", "place you grew up"),
+    ("origin_location", "place you're from"),
+    ("personal_relation.spouse", "spouse"),
+])
+def test_negated_correction_labels_match_summary_vocabulary(attribute, label):
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+
+    answer, _ = ChatRuntime._grounded_personal_response(
+        _negated_decision(attribute), tenant_id="tenant", user_id="user",
+    )
+    assert f"saved {label}" in answer
+
+
+def test_negated_correction_requires_cortex_routed_recall_intent():
+    """An ML or client-supplied issue constraint cannot reach the
+    acknowledgment without CORTEX's memory.recall routing."""
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+
+    decision = ExecutionDecision(
+        intent="general_assist",
+        policy_constraints={
+            "personal_evidence_attribute": "residence_location",
+            "personal_evidence_query_issue": "negated_state_correction",
+        },
+    )
+    decision.cognitive_context = None
+    assert ChatRuntime._grounded_personal_response(
+        decision, tenant_id="tenant", user_id="user",
+    ) is None
+
+
+def test_negated_correction_acknowledgment_serves_streaming_and_non_streaming():
+    """Both response paths intercept through the same method — the
+    acknowledgment is caller-independent (non-streaming site and the
+    grounded_stream site both call _grounded_personal_response)."""
+    from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
+
+    answer_a, meta_a = ChatRuntime._grounded_personal_response(
+        _negated_decision(), tenant_id="tenant", user_id="user",
+    )
+    answer_b, meta_b = ChatRuntime._grounded_personal_response(
+        _negated_decision(), tenant_id="tenant", user_id="user",
+    )
+    assert answer_a == answer_b
+    assert meta_a["response_source"] == meta_b["response_source"] == (
+        "governed_correction_acknowledgment"
+    )

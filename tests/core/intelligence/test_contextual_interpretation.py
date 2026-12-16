@@ -22,7 +22,9 @@ from ai_karen_engine.core.intelligence.contextual_interpretation import (
     infer_temporal_reference,
 )
 from ai_karen_engine.core.intelligence.profile_attribute import (
+    negated_state_continuation_attribute,
     referenced_profile_attribute,
+    requested_profile_attribute,
 )
 
 
@@ -481,3 +483,167 @@ def test_reference_requires_current_user_turn():
         _turn("assistant", "Please clarify."),
     ]
     assert referenced_profile_attribute("What is it?", messages) is None
+
+
+# ---- KCOG-CTX-03: semantic whitespace boundaries (mandatory regression) ----
+
+
+def test_newline_separated_conflicting_subjects_stay_two_attributes():
+    """The reported CTX-03 incident.
+
+    "Where do I work? Where do I\\nlive?" asks two conflicting personal
+    attributes. Deleting the newline concatenated "I" and "live" into
+    "Ilive", so the residence half stopped matching and the question
+    silently collapsed into a single-attribute work_location match — the
+    wrong affirmative recall. With the boundary preserved both attributes
+    match, the ambiguity stays unresolvable, and no affirmative recall
+    shortcut fires.
+    """
+    messages = [_turn("user", "Where do I work? Where do I\nlive?")]
+    bounded = bounded_conversation_context(messages)
+    assert bounded[0]["content"] == "Where do I work? Where do I live?"
+    assert requested_profile_attribute(bounded[0]["content"]) is None
+    assert requested_profile_attribute("Where do I work? Where do Ilive?") == (
+        "work_location"
+    ), "documents the pre-CTX-03 concatenation failure mode"
+
+
+@pytest.mark.parametrize("content", [
+    "Where do I\r\nlive?",
+    "Where do I\rlive?",
+    "Where do I\tlive?",
+    "Where do I\u2028live?",
+    "Where do I\u2029live?",
+    "Where do I\x85live?",
+    "Where do I\u00a0live?",
+    "Where do I \t live?",
+])
+def test_whitespace_boundaries_preserve_attribute_resolution(content):
+    """Every supported whitespace control keeps the word boundary intact.
+
+    Line separators are normalized to a space; tab and NBSP are already
+    boundaries. All of them must resolve the residence attribute exactly
+    like the plain-space utterance."""
+    assert requested_profile_attribute(content) == "residence_location"
+
+
+def test_line_break_controls_never_survive_into_the_bounded_carrier():
+    messages = [
+        _turn("user", "Where do I\r\n\u2028live?\nWhere do I\rwork?"),
+    ]
+    bounded = bounded_conversation_context(messages)
+    content = bounded[0]["content"]
+    for control in ("\n", "\r", "\u2028", "\u2029", "\x85"):
+        assert control not in content
+    assert requested_profile_attribute(content) is None, (
+        "two conflicting attributes stay unresolvable after normalization"
+    )
+
+
+@pytest.mark.parametrize("content", [
+    "Where do I\x1b[31mlive?\x1b[0m",
+    "Where do I\x00\x1blive?",
+    "Where do I\x07live?",
+    "Where do I\x7flive?",
+])
+def test_malicious_controls_removed_without_forging_a_boundary(content):
+    """Non-whitespace controls (ESC/ANSI, NUL, BEL, DEL) are removed, never
+    substituted. A removed control must not forge a word boundary: if
+    removal would concatenate words, resolution abstains instead of
+    mis-resolving, and the log-injection vector never reaches the carrier."""
+    bounded = bounded_conversation_context([_turn("user", content)])
+    bounded_content = bounded[0]["content"]
+    for char in content:
+        if ord(char) < 32 and char != "\t" or char == "\x7f":
+            assert char not in bounded_content
+    assert requested_profile_attribute(bounded_content) is None
+
+
+def test_truncation_and_whitespace_normalization_compose():
+    """A newline-bearing turn that also exceeds the per-turn cap is
+    normalized first (boundary preserved, no line separators) and then
+    truncated with its marker intact."""
+    long = "Where do I\nlive? " + ("x" * MAX_CONTEXT_TURN_CHARS)
+    bounded = bounded_conversation_context([_turn("user", long)])
+    turn = bounded[0]
+    assert turn["truncated"] is True
+    assert len(turn["content"]) == MAX_CONTEXT_TURN_CHARS
+    assert "\n" not in turn["content"]
+    assert turn["content"].startswith("Where do I live? ")
+    # Re-normalizing an already-bounded carrier (streaming re-entry) keeps
+    # the marker and stays idempotent.
+    rebounded = bounded_conversation_context(
+        [{"role": turn["role"], "content": turn["content"],
+          **({"truncated": True} if turn.get("truncated") else {})}]
+    )
+    assert rebounded[0]["truncated"] is True
+    assert rebounded[0]["content"] == turn["content"]
+
+
+def test_normalization_never_alters_original_persisted_text():
+    """The bounded carrier is a transient interpretation copy; the original
+    persisted message objects are never modified."""
+    original = "Where do I\nlive?\x1b[31m"
+    messages = [_turn("user", original)]
+    bounded_conversation_context(messages)
+    assert messages[0]["content"] == original
+
+
+def test_whitespace_only_turn_is_dropped_after_normalization():
+    messages = [
+        _turn("user", "\n\r\n\u2028"),
+        _turn("user", "Where do I live?"),
+    ]
+    bounded = bounded_conversation_context(messages)
+    assert bounded == [_turn("user", "Where do I live?")]
+
+
+# ---- KCOG-CTX-04: negated-state correction speech-act discriminator ----
+
+
+def test_negated_continuation_discriminator_binds_the_denied_attribute():
+    messages = [
+        _turn("user", "Where do I live?"),
+        _turn("assistant", "You live in Detroit."),
+        _turn("user", "Not anymore."),
+    ]
+    assert (
+        negated_state_continuation_attribute("Not anymore.", messages)
+        == "residence_location"
+    )
+
+
+@pytest.mark.parametrize("utterance", ["No longer.", "Not now.", "Not these days."])
+def test_negated_continuation_vocabulary_is_bound(utterance):
+    messages = [
+        _turn("user", "Where do I live?"),
+        _turn("user", utterance),
+    ]
+    assert (
+        negated_state_continuation_attribute(utterance, messages)
+        == "residence_location"
+    )
+
+
+@pytest.mark.parametrize("scenario_messages", [
+    # No preceding user turn at all.
+    [_turn("user", "Not anymore.")],
+    # The preceding user turn did not ask about a personal attribute.
+    [
+        _turn("user", "Tell me about Einstein."),
+        _turn("assistant", "He developed relativity."),
+        _turn("user", "Not anymore."),
+    ],
+    # An intervening unrelated user turn breaks discourse continuity.
+    [
+        _turn("user", "Where do I live?"),
+        _turn("assistant", "You live in Detroit."),
+        _turn("user", "Actually, let's talk about the deploy pipeline."),
+        _turn("user", "Not anymore."),
+    ],
+])
+def test_unbound_negation_stays_none(scenario_messages):
+    assert (
+        negated_state_continuation_attribute("Not anymore.", scenario_messages)
+        is None
+    ), "an unbound denial resolves nothing and deletes nothing"

@@ -60,13 +60,15 @@ _TEMPORAL_CURRENT = re.compile(
 
 TEMPORAL_REFERENCE_VALUES = ("historical", "future", "current")
 
-# Negated-state continuations: the utterance negates whatever single personal
-# attribute the immediately preceding user turn asked about ("Where do I
-# live?" → "Not anymore."). Same previous-turn binding as possessives; an
-# intervening unrelated user turn breaks continuity.
-_NEGATION_CONTINUATION = frozenset({
-    "not anymore", "no longer", "not now", "not these days",
-})
+# KCOG-CTX-03: whitespace controls that carry a semantic boundary. Newline,
+# carriage return, and the other supported line/segment separators become a
+# single space during normalization so words never concatenate across a
+# break ("Where do I\nlive?" must not become "Where do Ilive?", which
+# silently flips a conflicting two-attribute question into a single-attribute
+# match). Malicious non-whitespace controls are removed outright, never
+# substituted: a removed control must not forge a word boundary, so if
+# removal would concatenate words, downstream resolution abstains instead.
+_WHITESPACE_CONTROLS = frozenset("\n\r\v\f\x1c\x1d\x1e\x1f\x85\u2028\u2029")
 
 # First-person TOPIC deixis. Dative constructions ("tell me", "show me")
 # address the user without making the user the topic; "What can you tell me
@@ -121,10 +123,20 @@ def bounded_conversation_context(
         content = str(item.get("content") or "")
         if not content.strip():
             continue
-        # Strip control characters (same policy as credential material):
-        # interpretation never needs them, and they are a log-injection vector.
+        # KCOG-CTX-03: normalize with semantic whitespace boundaries. Line
+        # and segment separators become a single space (words never
+        # concatenate across a break); tab is already a word boundary and is
+        # preserved. Remaining non-whitespace control characters (NUL,
+        # ESC/ANSI, DEL) are a log-injection vector and carry no semantic
+        # content — they are removed, never substituted, so a removed control
+        # cannot forge a word boundary.
         content = "".join(
-            char for char in content if ord(char) >= 32 or char in ("\t",)
+            " "
+            if char in _WHITESPACE_CONTROLS
+            else char
+            if (ord(char) >= 32 and char != "\x7f") or char == "\t"
+            else ""
+            for char in content
         ).strip()
         if not content:
             continue

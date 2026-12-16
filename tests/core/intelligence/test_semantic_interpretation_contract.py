@@ -31,6 +31,25 @@ def test_interpretation_keeps_unknown_uncertainty_and_no_authority():
     assert not hasattr(meaning, "memory_read_authorized")
 
 
+def test_speech_act_starts_closed_and_unknown_stays_unknown():
+    """KCOG-CTX-04: the speech-act field exists to distinguish denials from
+    affirmative recall. Unknown stays None — only the bounded negated-state
+    continuation vocabulary populates it, and nothing in the contract grants
+    authorization or memory access."""
+    from dataclasses import fields as dataclass_fields
+
+    assert SemanticInterpretation().speech_act is None
+    denied = SemanticInterpretation(
+        intent_family="personal_recall",
+        subject="user",
+        requested_profile_attribute="residence_location",
+        speech_act="negated_continuation",
+        evidence_needs=(),
+    )
+    assert denied.speech_act == "negated_continuation"
+    assert "speech_act" in {f.name for f in dataclass_fields(SemanticInterpretation)}
+
+
 @pytest.mark.parametrize("confidence", [-0.1, 1.1])
 def test_invalid_confidence_is_rejected(confidence):
     with pytest.raises(ValueError, match="confidence"):

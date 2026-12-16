@@ -3409,6 +3409,17 @@ class ChatRuntime:
         }
         return meta
 
+    # KCOG-CTX-04: consumer-facing labels for correction acknowledgments —
+    # the same vocabulary the identity summary uses, no new attribute names.
+    _PERSONAL_EVIDENCE_ACKNOWLEDGMENT_LABELS = {
+        "preferred_name": "name",
+        "birthplace": "birthplace",
+        "upbringing_location": "place you grew up",
+        "residence_location": "home location",
+        "origin_location": "place you're from",
+        "work_location": "work location",
+    }
+
     @staticmethod
     def _grounded_personal_response(
         decision: ExecutionDecision,
@@ -3486,6 +3497,29 @@ class ChatRuntime:
             # the normal authorized conversation/model path instead.
             return None
         issue = decision.policy_constraints.get("personal_evidence_query_issue")
+        if issue == "negated_state_correction":
+            # KCOG-CTX-04: the user rejected the saved value ("Not anymore.").
+            # Acknowledge the denial without repeating the rejected fact,
+            # without fabricating a replacement, and without claiming
+            # persistence: nothing was mutated here, and a replacement value
+            # exists only after the user states one and it passes canonical
+            # MemoryFormation admission.
+            label = ChatRuntime._PERSONAL_EVIDENCE_ACKNOWLEDGMENT_LABELS.get(
+                attribute,
+                attribute.removeprefix("personal_relation.").replace("_", " "),
+            )
+            return (
+                f"Understood. I won't treat your saved {label} as current "
+                f"anymore. Tell me your current {label} whenever you like "
+                "and it will go through the standard correction process."
+            ), {
+                "evidence_sufficiency": None,
+                "evidence_reason": "negated_state_correction",
+                "evidence_count": 0,
+                "response_source": "governed_correction_acknowledgment",
+                "actual_provider": None,
+                "actual_model": None,
+            }
         if issue in {"historical", "unresolved_scope"}:
             explanation = (
                 "I can't verify the historical value from the current profile. "

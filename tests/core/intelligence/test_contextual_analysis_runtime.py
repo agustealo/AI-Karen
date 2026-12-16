@@ -79,7 +79,14 @@ async def test_continuation_resolves_with_context(runtime):
 
 
 @pytest.mark.asyncio
-async def test_correction_under_context_surfaces_memory_evidence_need(runtime):
+async def test_negated_correction_is_not_an_affirmative_recall_request(runtime):
+    """KCOG-CTX-04 canonical contract: "Not anymore." after "Where do I
+    live?" rejects the remembered value. The attribute resolves (it names
+    what is being denied), but the denial requests no memory evidence,
+    discloses no recall candidate, and carries the negated-continuation
+    speech act. The superseded pre-CTX-04 contract treated the resolved
+    attribute as affirmative recall evidence — that path repeated the
+    rejected fact and is prohibited."""
     result = await runtime.analyze(
         "Not anymore.",
         {"user_id": "u1", "session_id": "s1"},
@@ -92,7 +99,10 @@ async def test_correction_under_context_surfaces_memory_evidence_need(runtime):
     )
     interpretation = result.interpretation
     assert interpretation.requested_profile_attribute == "residence_location"
-    assert interpretation.evidence_needs == ("memory",)
+    assert interpretation.subject == "user"
+    assert interpretation.speech_act == "negated_continuation"
+    assert interpretation.evidence_needs == ()
+    assert "memory.recall" not in interpretation.candidate_interpretations
 
 
 @pytest.mark.asyncio

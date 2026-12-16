@@ -20,6 +20,7 @@ from ai_karen_engine.core.intelligence.contracts import (
     SignalType,
 )
 from ai_karen_engine.core.intelligence.profile_attribute import (
+    negated_state_continuation_attribute,
     referenced_profile_attribute,
     requested_profile_query,
 )
@@ -407,6 +408,17 @@ class IntelligenceRuntime:
         ):
             resolved_attribute = referenced_profile_attribute(text, bounded_context)
             referenced_resolved = resolved_attribute is not None
+        # KCOG-CTX-04: a negated-state continuation ("Not anymore.") bound to
+        # the immediately preceding user turn rejects that attribute's
+        # current value. It is a denial, not an affirmative recall request:
+        # it requests no memory evidence and never discloses a recall
+        # candidate, and the replacement value stays unknown until the user
+        # states one through canonical formation.
+        negated_continuation = (
+            negated_state_continuation_attribute(text, bounded_context)
+            if bounded_context
+            else None
+        )
         temporal_reference = infer_temporal_reference(text)
         if temporal_reference is not None:
             features.temporal_features = {"temporal_reference": temporal_reference}
@@ -414,7 +426,10 @@ class IntelligenceRuntime:
             text, resolved_attribute=resolved_attribute,
         )
         evidence_needs: tuple[str, ...] = ()
-        if resolved_attribute is not None:
+        if resolved_attribute is not None and negated_continuation is None:
+            # KCOG-CTX-04: a resolved affirmative attribute requests memory
+            # evidence; a negated-state continuation denies a remembered
+            # value and requests none.
             evidence_needs = ("memory",)
         candidate_interpretations = candidate_interpretations_for(
             resolved_attribute=resolved_attribute,
@@ -427,6 +442,11 @@ class IntelligenceRuntime:
                 if result.intent_confidence else None
             ),
         )
+        if negated_continuation is not None:
+            candidate_interpretations = tuple(
+                candidate for candidate in candidate_interpretations
+                if candidate != "memory.recall"
+            )
         interpretation_provenance = tuple(
             signal.source_id for signal in signals
             if signal.signal_type == SignalType.INTENT and signal.source_id
@@ -439,6 +459,11 @@ class IntelligenceRuntime:
             intent_family=result.intent or "unknown",
             requested_profile_attribute=resolved_attribute,
             subject=interpretation_subject,
+            speech_act=(
+                "negated_continuation"
+                if negated_continuation is not None
+                else None
+            ),
             temporal_reference=temporal_reference,
             ambiguity=ambiguity,
             candidate_interpretations=candidate_interpretations,

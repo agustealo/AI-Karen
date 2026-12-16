@@ -242,6 +242,25 @@ def _resolve_possessive_continuation(
     return _previous_profile_reference(utterance, messages)
 
 
+def negated_state_continuation_attribute(
+    text: str, messages: list[dict[str, object]]
+) -> str | None:
+    """Speech-act distinction: a negated-state continuation, not a recall.
+
+    "Not anymore." bound to the immediately preceding user turn rejects the
+    CURRENT value of that turn's single personal attribute. This function
+    returns the attribute being denied, or None. A denial is not an
+    affirmative recall request and carries no replacement value: the
+    replacement exists only after the user states it and it passes canonical
+    MemoryFormation admission. No binding (no preceding attribute question,
+    intervening unrelated user turn, truncated turn) stays None.
+    """
+    utterance = normalize_personal_query(text).strip(" ?.!").strip()
+    if utterance not in _NEGATION_CONTINUATION:
+        return None
+    return _previous_profile_reference(utterance, messages)
+
+
 def referenced_profile_attribute(
     text: str, messages: list[dict[str, object]]
 ) -> str | None:
@@ -342,5 +361,5 @@ def requested_profile_query(text: str) -> ProfileQueryIntent:
 
 
 __all__ = ["normalize_personal_query", "requested_profile_attribute", "referenced_profile_attribute", "is_profile_summary_request", "is_profile_summary_followup",
-    "is_profile_summary_expansion_followup", "ProfileQueryIntent",
+    "is_profile_summary_expansion_followup", "negated_state_continuation_attribute", "ProfileQueryIntent",
     "requested_profile_query"]
