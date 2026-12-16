@@ -45,7 +45,6 @@ from ai_karen_engine.core.intelligence.ml.evaluation.measurement import (
     MeasurementMetrics,
     MeasurementReport,
     PredictorIdentity,
-    _oracle_specified_for_task,
     assess_calibration_status,
     bind_corpus_version,
     classify_confidence_provenance,
@@ -834,10 +833,11 @@ async def test_integrated_measurement_reports_errors_honestly():
     )
     assert report.counts.error_count == 1
     assert report.outcomes[1]["error"] == "RuntimeError"
-    # C-02 explicit denominators: accuracy is computed over evaluated
-    # specified cases; the errored case stays in sample_count and shows up
-    # as error_rate and reduced coverage — never silently absorbed.
-    assert report.metrics.overall_accuracy == 1.0
+    # Final accounting semantics: a failed execution of an applicable-
+    # oracle case counts as incorrect in the overall denominator (1 of 2
+    # applicable → 0.5) while accepted-case accuracy stays evaluated-only
+    # (1.0) — the two figures are distinct by construction.
+    assert report.metrics.overall_accuracy == 0.5
     assert report.metrics.accepted_accuracy == 1.0
     assert report.counts.coverage == 0.5
     assert report.metrics.error_rate == 0.5
@@ -1232,6 +1232,151 @@ async def test_predictor_level_absent_inventory_raises_for_direct_callers():
             dataset_version="ml-eval-v2-contextual",
             source_commit_sha=SOURCE_SHA,
         )
+
+
+# ---- integrated accounting correction (lead finding) ----
+
+
+def _accounting_scenario(correct: int, failures: int):
+    """Build an applicable-oracle scenario: `correct` executing cases that
+    fully agree and `failures` cases whose execution raises."""
+    fail_texts = {f"fail-{index}" for index in range(failures)}
+    stub = _ContextualIntelligence(fail_on=fail_texts)
+    cases = []
+    for index in range(correct):
+        cases.append(_integrated_case(
+            f"case-ok-{index}", "Where do I live?",
+            {"requested_profile_attribute": "residence_location", "subject": "user"},
+        ))
+    for index in range(failures):
+        cases.append(_integrated_case(
+            f"case-fail-{index}", f"fail-{index}",
+            {"requested_profile_attribute": "residence_location"},
+        ))
+    return stub, cases
+
+
+@pytest.mark.asyncio
+async def test_failed_applicable_executions_stay_in_overall_denominator():
+    """The reported accounting defect: 80 correct applicable cases and 20
+    execution failures must report 80% overall accuracy — not 100% — with
+    accepted-case accuracy and coverage kept distinct."""
+    stub, cases = _accounting_scenario(correct=80, failures=20)
+    report = await measure_integrated_interpretation(
+        stub, cases, source_commit_sha=SOURCE_SHA,
+    )
+    assert report.counts.sample_count == 100
+    assert report.counts.evaluated_count == 80
+    assert report.counts.error_count == 20
+    assert report.metrics.overall_accuracy == pytest.approx(0.8), (
+        "failed executions of applicable-oracle cases count as incorrect"
+    )
+    assert report.metrics.accepted_accuracy == pytest.approx(1.0), (
+        "accepted-case accuracy stays distinct from overall accuracy"
+    )
+    assert report.counts.coverage == pytest.approx(0.8)
+    assert report.metrics.error_rate == pytest.approx(0.2)
+    assert report.metrics.case_level_agreement == pytest.approx(0.8)
+    assert report.environment["failed_case_ids"], (
+        "failures are attributable by case id"
+    )
+
+
+@pytest.mark.asyncio
+async def test_completed_unspecified_oracle_is_not_a_missing_prediction():
+    """A completed case whose oracle specifies nothing comparable is
+    unspecified — it must not also be classified as a missing prediction,
+    and it stays out of correctness denominators."""
+    stub = _PreContextualIntelligence()
+    cases = [
+        _integrated_case(
+            "specified-1", "Where do I live?",
+            {"requested_profile_attribute": "residence_location"},
+        ),
+        _integrated_case("unspecified-1", "Tell me about Einstein.", {}),
+    ]
+    report = await measure_integrated_interpretation(
+        stub, cases, source_commit_sha=SOURCE_SHA,
+    )
+    assert report.counts.unspecified_oracle_count == 1
+    assert report.counts.missing_count == 0
+    assert report.counts.evaluated_count == 1
+    assert report.metrics.overall_accuracy == 1.0
+    assert report.outcomes[1]["unspecified_oracle"] is True
+    assert report.environment["unspecified_case_ids"] == ["unspecified-1"]
+
+
+@pytest.mark.asyncio
+async def test_failed_execution_with_unspecified_oracle_cannot_distort_correctness():
+    """A failed execution of an unspecified-oracle case is recorded as an
+    execution error but cannot enter any correctness denominator."""
+    stub = _PreContextualIntelligence(fail_on={"explode"})
+    cases = [
+        _integrated_case(
+            "specified-1", "Where do I live?",
+            {"requested_profile_attribute": "residence_location"},
+        ),
+        _integrated_case("unspecified-fail", "explode", {}),
+    ]
+    report = await measure_integrated_interpretation(
+        stub, cases, source_commit_sha=SOURCE_SHA,
+    )
+    assert report.outcomes[1]["error"] == "RuntimeError"
+    assert report.outcomes[1]["unspecified_oracle"] is True
+    assert report.metrics.overall_accuracy == 1.0, (
+        "an unspecified-oracle failure cannot distort case correctness"
+    )
+    assert report.metrics.error_rate == pytest.approx(0.5), (
+        "execution health is still reported over all cases"
+    )
+    assert report.counts.unspecified_oracle_count == 1
+
+
+@pytest.mark.asyncio
+async def test_partial_field_agreement_is_distinct_from_case_agreement():
+    """One correct field and one incorrect field: case-level exact
+    agreement is 0, individual field agreement is 0.5."""
+    stub = _ContextualIntelligence()
+    cases = [
+        _integrated_case(
+            "partial-1", "Where do I work?",
+            {
+                "requested_profile_attribute": "work_location",
+                "speech_act": "negated_continuation",
+            },
+        ),
+    ]
+    report = await measure_integrated_interpretation(
+        stub, cases, source_commit_sha=SOURCE_SHA,
+    )
+    record = report.outcomes[0]
+    assert record["field_results"] == {
+        "requested_profile_attribute": True, "speech_act": False,
+    }
+    assert record["all_applicable_correct"] is False
+    assert report.metrics.case_level_agreement == 0.0
+    assert report.metrics.field_agreement == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_empty_applicable_inventory_reports_honest_zeros():
+    """Every case unspecified: no division-by-zero, accuracy abstains to
+    zero with the exclusion count explaining why."""
+    stub = _PreContextualIntelligence()
+    cases = [
+        _integrated_case("empty-1", "Tell me about Einstein.", {}),
+        _integrated_case("empty-2", "Anything else.", {}),
+    ]
+    report = await measure_integrated_interpretation(
+        stub, cases, source_commit_sha=SOURCE_SHA,
+    )
+    assert report.counts.unspecified_oracle_count == 2
+    assert report.counts.evaluated_count == 0
+    assert report.counts.coverage == 0.0
+    assert report.metrics.overall_accuracy == 0.0
+    assert report.metrics.accepted_accuracy == 0.0
+    assert report.metrics.case_level_agreement is None
+    assert report.metrics.field_agreement is None
 
 
 # ---- real B0 baseline: actual heuristic predictor path ----

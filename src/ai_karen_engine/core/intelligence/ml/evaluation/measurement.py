@@ -250,6 +250,11 @@ class MeasurementMetrics:
     fallback_rate: float
     error_rate: float
     unknown_rate: float
+    # KCOG-EVAL-01 C-02/lead accounting correction: case-level exact
+    # agreement (every applicable field correct) is distinct from
+    # individual field agreement. Populated at the integrated level.
+    case_level_agreement: float | None = None
+    field_agreement: float | None = None
 
 
 def compute_measurement_counts(
@@ -877,6 +882,8 @@ class InterpretationOutcome:
     error: str | None
     latency_ms: float
     expect_absent: tuple[str, ...] = ()
+    specified_oracle: bool = True
+    produced_interpretation: bool = False
 
 
 async def measure_integrated_interpretation(
@@ -922,10 +929,14 @@ async def measure_integrated_interpretation(
         raise MeasurementError("Integrated measurement requires an analyze() path")
     supports_messages = _analyze_supports_messages(analyze)
 
-    started_at = datetime.now(timezone.utc)
-    outcomes: list[InterpretationOutcome] = []
+    # KCOG-CTX accounting correction (lead finding): oracle applicability is
+    # determined BEFORE execution, per case, from the case's own declared
+    # expectations and task compatibility. A failed execution of an
+    # applicable-oracle case is an execution failure of a specified case —
+    # it stays inside the overall correctness denominator — while a failed
+    # execution of an unspecified-oracle case cannot distort correctness.
+    case_plans: list[dict[str, Any]] = []
     for case in cases:
-        context_messages = case.features.get("context_messages")
         raw_expectations = (
             dict(case.expected_value) if isinstance(case.expected_value, dict) else {}
         )
@@ -945,11 +956,28 @@ async def measure_integrated_interpretation(
         if case.task is not PredictionTask.INTENT:
             expectation.intent_label = None
         applicable = expectation.applicable_fields()
+        case_plans.append({
+            "case": case,
+            "expectation": expectation,
+            "expect_absent": expect_absent,
+            "applicable": applicable,
+            "specified": bool(applicable) or bool(expect_absent),
+        })
+
+    started_at = datetime.now(timezone.utc)
+    outcomes: list[InterpretationOutcome] = []
+    for plan in case_plans:
+        case = plan["case"]
+        context_messages = case.features.get("context_messages")
+        expectation = plan["expectation"]
+        expect_absent = plan["expect_absent"]
+        applicable = plan["applicable"]
         observed: dict[str, Any] = {}
         field_results: dict[str, bool] = {}
         error: str | None = None
         degraded = False
         context_supported: bool | None = None
+        produced_interpretation = False
         start = time.perf_counter()
         try:
             kwargs: dict[str, Any] = {}
@@ -965,6 +993,7 @@ async def measure_integrated_interpretation(
             latency = (time.perf_counter() - start) * 1000.0
             degraded = bool(getattr(analysis, "degraded", False))
             interpretation = getattr(analysis, "interpretation", None)
+            produced_interpretation = interpretation is not None
             observed["intent_label"] = getattr(analysis, "intent", None)
             if interpretation is not None:
                 observed["subject"] = getattr(interpretation, "subject", None)
@@ -994,30 +1023,51 @@ async def measure_integrated_interpretation(
             error=error,
             latency_ms=latency,
             expect_absent=expect_absent,
+            specified_oracle=plan["specified"],
+            produced_interpretation=produced_interpretation,
         ))
     finished_at = datetime.now(timezone.utc)
 
-    # KCOG-EVAL-01 C-02: cases with no applicable expectation fields and no
-    # expect_absent assertions specify nothing comparable — they are
-    # unspecified, not abstentions, and stay out of correctness
-    # denominators while remaining counted.
-    complete_cases = [outcome for outcome in outcomes if outcome.error is None]
-    specified_cases = [
-        outcome for outcome in complete_cases
-        if outcome.field_results or outcome.expect_absent
+    # KCOG-CTX accounting correction: oracle applicability was determined
+    # pre-execution. Denominators are explicit:
+    # - applicable = specified-oracle cases; overall accuracy divides by
+    #   ALL of them — failed executions of applicable cases count as
+    #   incorrect and are never silently dropped;
+    # - evaluated = applicable cases that executed successfully and
+    #   produced an interpretation (accepted-case denominator);
+    # - unspecified = no applicable oracle; excluded from correctness,
+    #   never classified as missing predictions;
+    # - case-level exact agreement is reported separately from individual
+    #   field agreement.
+    applicable_outcomes = [o for o in outcomes if o.specified_oracle]
+    unspecified_outcomes = [o for o in outcomes if not o.specified_oracle]
+    unspecified_oracle_count = len(unspecified_outcomes)
+    evaluated_outcomes = [
+        o for o in applicable_outcomes
+        if o.error is None and o.produced_interpretation
     ]
-    unspecified_oracle_count = len(cases) - len(specified_cases) - (
-        len(outcomes) - len(complete_cases)
+    correct_cases = sum(
+        1 for outcome in evaluated_outcomes if outcome.all_applicable_correct
+    )
+    overall_accuracy = (
+        correct_cases / len(applicable_outcomes) if applicable_outcomes else 0.0
+    )
+    accepted_accuracy = (
+        correct_cases / len(evaluated_outcomes) if evaluated_outcomes else 0.0
     )
     applicable_total = sum(
-        len(outcome.field_results) for outcome in specified_cases
+        len(outcome.field_results) for outcome in evaluated_outcomes
     )
     applicable_correct = sum(
         sum(1 for correct in outcome.field_results.values() if correct)
-        for outcome in specified_cases
+        for outcome in evaluated_outcomes
     )
-    correct_cases = sum(
-        1 for outcome in specified_cases if outcome.all_applicable_correct
+    field_agreement = (
+        applicable_correct / applicable_total if applicable_total else None
+    )
+    missing_count = sum(
+        1 for outcome in applicable_outcomes
+        if outcome.error is None and not outcome.produced_interpretation
     )
     context_cases = [outcome for outcome in outcomes if outcome.context_supported is not None]
     latencies = sorted(
@@ -1043,18 +1093,15 @@ async def measure_integrated_interpretation(
         )
     counts = MeasurementCounts(
         sample_count=len(cases),
-        evaluated_count=len(specified_cases),
-        error_count=len(outcomes) - len(complete_cases),
-        missing_count=len(complete_cases) - len(specified_cases),
+        evaluated_count=len(evaluated_outcomes),
+        error_count=sum(1 for outcome in outcomes if outcome.error is not None),
+        missing_count=missing_count,
         # C-02: a field-comparison level has no predicted-label abstention
         # concept; unspecified oracles are counted separately, never as
         # abstentions and never as failures.
         abstention_count=0,
         fallback_count=0,
-        incorrect_confident_count=sum(
-            1 for outcome in specified_cases
-            if not outcome.all_applicable_correct
-        ),
+        incorrect_confident_count=len(evaluated_outcomes) - correct_cases,
         unspecified_oracle_count=unspecified_oracle_count,
     )
     report = MeasurementReport(
@@ -1078,12 +1125,8 @@ async def measure_integrated_interpretation(
         encoder_identity=EncoderIdentity(),
         counts=counts,
         metrics=MeasurementMetrics(
-            overall_accuracy=(
-                correct_cases / len(specified_cases) if specified_cases else 0.0
-            ),
-            accepted_accuracy=(
-                correct_cases / len(specified_cases) if specified_cases else 0.0
-            ),
+            overall_accuracy=overall_accuracy,
+            accepted_accuracy=accepted_accuracy,
             coverage=counts.coverage,
             macro_f1=0.0,
             micro_f1=None,
@@ -1093,6 +1136,8 @@ async def measure_integrated_interpretation(
             fallback_rate=0.0,
             error_rate=counts.error_count / len(cases) if cases else 0.0,
             unknown_rate=0.0,
+            case_level_agreement=overall_accuracy if applicable_outcomes else None,
+            field_agreement=field_agreement,
         ),
         calibration=CalibrationStatus(
             status="UNAVAILABLE",
@@ -1101,12 +1146,23 @@ async def measure_integrated_interpretation(
                 "probability contract; no calibration metric applies"
             ),
             calibrated_prediction_count=0,
-            evaluated_prediction_count=len(complete_cases),
+            evaluated_prediction_count=len(evaluated_outcomes),
         ),
         latency=latency_summary,
         environment={
             **(environment or {}),
             "analyze_accepts_messages": supports_messages,
+            "applicable_case_count": len(applicable_outcomes),
+            "unspecified_case_ids": [
+                outcome.case_id for outcome in unspecified_outcomes
+            ],
+            "failed_case_ids": [
+                outcome.case_id for outcome in outcomes if outcome.error
+            ],
+            "missing_interpretation_case_ids": [
+                outcome.case_id for outcome in applicable_outcomes
+                if outcome.error is None and not outcome.produced_interpretation
+            ],
             "applicable_field_comparisons": applicable_total,
             "applicable_field_correct": applicable_correct,
             "context_supported_cases": sum(
@@ -1124,9 +1180,9 @@ async def measure_integrated_interpretation(
                 "field_results": outcome.field_results,
                 "observed": outcome.observed,
                 "all_applicable_correct": outcome.all_applicable_correct,
-                "unspecified_oracle": not (
-                    outcome.field_results or outcome.expect_absent
-                ),
+                "specified_oracle": outcome.specified_oracle,
+                "produced_interpretation": outcome.produced_interpretation,
+                "unspecified_oracle": not outcome.specified_oracle,
                 "error": outcome.error,
                 "latency_ms": outcome.latency_ms,
             }

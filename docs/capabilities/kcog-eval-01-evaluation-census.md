@@ -122,6 +122,23 @@ PYTHONPATH=src python scripts/evaluation/measure_cognitive_baseline.py \
 
 ### 6.1 Corrected baseline (regenerated after C-01/C-02/C-03 remediation)
 
+> **Accounting correction (2026-12-16, lead review finding):** the
+> integrated harness originally computed overall and accepted accuracy
+> over the same executed-specified denominator, silently dropping failed
+> executions, and double-counted completed unspecified-oracle cases as
+> missing predictions. Oracle applicability is now determined
+> pre-execution; failed executions of applicable-oracle cases count as
+> incorrect in the overall denominator; accepted-case accuracy remains
+> evaluated-only; unspecified cases are never classified as missing;
+> case-level exact agreement and individual field agreement are reported
+> separately; failed/unspecified/missing case identities are attributable
+> in the report. The published §6.1/§7 figures are unaffected because
+> those runs contained zero execution failures — the correction changes
+> failure accounting, not the measured values. Regression scenarios:
+> 80-correct/20-failed (overall 0.80 vs accepted 1.00), completed
+> unspecified, failed unspecified, partial field agreement, and empty
+> applicable inventories.
+
 MEASUREMENT_ONLY results (source `9d259f164b5524409e504227bb92f6ac3519de2b`,
 measurement harness with task-compatible oracles and explicit
 unspecified-oracle separation):
