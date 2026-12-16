@@ -3724,6 +3724,29 @@ class ChatRuntime:
             }
             return "Your saved information and what you said in this conversation disagree, so I can't confirm a single answer.", metadata
         if (
+            result.status is EvidenceSufficiencyStatus.SUPPORTED
+            and recent.status is EvidenceSufficiencyStatus.AMBIGUOUS
+            and recent.reason == "saved_current_value_rejected_in_conversation"
+        ):
+            # KPERSONAL-02/A2: the user rejected the saved current value in
+            # this conversation without supplying a replacement. The saved
+            # value is not reasserted as current truth, no replacement is
+            # fabricated, nothing is deleted, and no persistence is claimed.
+            rejected_label = attribute.removeprefix("personal_relation.").replace("_", " ")
+            return (
+                f"You said the saved information about your {rejected_label} "
+                "is no longer correct, but I don't have your current "
+                f"{rejected_label} yet. Tell me what has changed so I can "
+                "understand the correction."
+            ), {
+                "evidence_sufficiency": "ambiguous",
+                "evidence_reason": "saved_current_value_rejected_in_conversation",
+                "evidence_count": len(result.evidence_ids),
+                "response_source": "authorized_memory_evidence",
+                "actual_provider": None,
+                "actual_model": None,
+            }
+        if (
             result.status in {EvidenceSufficiencyStatus.MISSING, EvidenceSufficiencyStatus.EXPIRED}
             and recent.status is EvidenceSufficiencyStatus.SUPPORTED
         ):

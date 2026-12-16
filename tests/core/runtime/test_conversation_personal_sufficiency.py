@@ -55,6 +55,150 @@ def response(attribute, context):
     )
 
 
+def _context_with_saved_memory(*messages, saved=(("residence_location", "Detroit"),)):
+    """Conversation context plus saved memory evidence (A2 sequence)."""
+    requirements = ContextRequirements(
+        request_id="request", correlation_id="correlation",
+        tenant_id="tenant", user_id="user", conversation_id="conversation",
+    )
+    items = []
+    for index, (attribute, value) in enumerate(saved):
+        items.append(ContextEvidence(
+            evidence_id=f"saved-{attribute}", source=EvidenceSource.MEMORY,
+            content=f"{attribute}: {value}",
+            scope=EvidenceScope(tenant_id="tenant", user_id="user"),
+        ))
+    for index, (role, body) in enumerate(messages):
+        items.append(ContextEvidence(
+            evidence_id=f"conv-{index}", source=EvidenceSource.CONVERSATION,
+            content=body, scope=EvidenceScope(
+                tenant_id="tenant", user_id="user",
+                conversation_id="conversation",
+            ), metadata={"role": role},
+        ))
+    return SimpleNamespace(
+        tenant_id="tenant", user_id="user", requirements=requirements,
+        authorized_sources=["conversation", "memory"],
+        denied_sources=[], unresolved_sources=[],
+        evidence=items,
+    )
+
+
+# ---- A2: rejected-belief continuity (KPERSONAL-02 / KCOG-CTX-04) ----
+
+
+def test_rejected_saved_residence_is_not_reasserted_as_current_truth():
+    """Mandatory A2 sequence: saved residence is answered, rejected with
+    "Not anymore.", then asked for again. The specifically rejected value
+    must never be repeated as verified current truth; the honest response
+    requests the replacement without fabricating one, deleting anything,
+    or claiming persistence."""
+    dialogue = _context_with_saved_memory(
+        ("user", "Where do I live?"),
+        ("assistant", "You live in Detroit."),
+        ("user", "Not anymore."),
+        ("user", "Where do I live?"),
+    )
+    answer, meta = response("residence_location", dialogue)
+    assert answer is not None
+    assert "Detroit" not in answer, (
+        "the specifically rejected value must not be reasserted"
+    )
+    assert "changed" in answer.casefold() or "no longer" in answer.casefold()
+    assert meta["evidence_reason"] == "saved_current_value_rejected_in_conversation"
+    assert meta["evidence_sufficiency"] != "supported"
+    assert not meta.get("_grounded_memory_ids"), (
+        "nothing is asserted from saved memory, so no memory grounding"
+    )
+
+
+def test_denial_with_explicit_replacement_keeps_contradiction_contract():
+    """When the conversation carries a supported replacement, the existing
+    saved-vs-conversation disagreement contract answers — no silent
+    overwrite in either direction."""
+    dialogue = _context_with_saved_memory(
+        ("user", "Where do I live?"),
+        ("assistant", "You live in Detroit."),
+        ("user", "Not anymore."),
+        ("user", "I live in Chicago now."),
+        ("user", "Where do I live?"),
+    )
+    answer, meta = response("residence_location", dialogue)
+    assert "disagree" in answer.casefold()
+    assert meta["evidence_sufficiency"] == "contradictory"
+
+
+def test_unbound_denial_does_not_dispute_unrelated_saved_fact():
+    """A denial bound to an unrelated preceding question must not dispute
+    the saved residence — only the bound attribute is affected."""
+    dialogue = _context_with_saved_memory(
+        ("user", "Tell me about Einstein."),
+        ("assistant", "He developed relativity."),
+        ("user", "Not anymore."),
+        ("user", "Where do I live?"),
+    )
+    answer, meta = response("residence_location", dialogue)
+    assert "Detroit" in answer
+    assert meta["evidence_sufficiency"] == "supported"
+
+
+def test_identity_summary_excludes_rejected_saved_value():
+    """The broad summary path inherits the same protection: the rejected
+    residence is not synthesized into the identity summary while
+    unaffected saved facts remain."""
+    dialogue = _context_with_saved_memory(
+        ("user", "Where do I live?"),
+        ("assistant", "You live in Detroit."),
+        ("user", "Not anymore."),
+        ("user", "What do you know about me?"),
+        saved=(("preferred_name", "Alice"), ("residence_location", "Detroit")),
+    )
+    decision = ExecutionDecision(
+        intent="memory.recall",
+        policy_constraints={"personal_evidence_identity_summary_requested": True},
+    )
+    decision.cognitive_context = dialogue
+    answer, meta = ChatRuntime._grounded_personal_response(
+        decision, tenant_id="tenant", user_id="user",
+    )
+    assert "Alice" in answer
+    assert "Detroit" not in answer, (
+        "the rejected value must not survive through the summary path"
+    )
+
+
+def test_conversation_evaluator_flags_bound_denial_as_disputed():
+    """Canonical owner: the conversation-evidence evaluator itself marks a
+    bound denial as disputed current value."""
+    dialogue = ctx(
+        ("user", "Where do I live?"),
+        ("assistant", "You live in Detroit."),
+        ("user", "Not anymore."),
+        ("user", "Where do I live?"),
+    )
+    result = evaluate_conversation_personal_evidence(
+        dialogue, tenant_id="tenant", user_id="user",
+        attribute="residence_location",
+    )
+    assert result.status is EvidenceSufficiencyStatus.AMBIGUOUS
+    assert result.reason == "saved_current_value_rejected_in_conversation"
+
+
+def test_unbound_denial_keeps_missing_status():
+    dialogue = ctx(
+        ("user", "Tell me about Einstein."),
+        ("assistant", "He developed relativity."),
+        ("user", "Not anymore."),
+        ("user", "Where do I live?"),
+    )
+    result = evaluate_conversation_personal_evidence(
+        dialogue, tenant_id="tenant", user_id="user",
+        attribute="residence_location",
+    )
+    assert result.status is EvidenceSufficiencyStatus.MISSING
+    assert result.reason == "no_user_assertion_in_conversation"
+
+
 def test_user_favorite_is_answered_from_same_conversation_without_fake_save():
     dialogue = ctx(
         ("user", "My favorite color is black."),

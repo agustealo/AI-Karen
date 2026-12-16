@@ -261,6 +261,16 @@ def negated_state_continuation_attribute(
     return _previous_profile_reference(utterance, messages)
 
 
+def is_negated_state_continuation(text: str) -> bool:
+    """True only for the bounded negation-continuation vocabulary.
+
+    Single vocabulary owner for denial detection; consumers (conversation
+    evidence evaluation) must not re-declare the list.
+    """
+    utterance = normalize_personal_query(text).strip(" ?.!").strip()
+    return utterance in _NEGATION_CONTINUATION
+
+
 def referenced_profile_attribute(
     text: str, messages: list[dict[str, object]]
 ) -> str | None:
@@ -361,5 +371,5 @@ def requested_profile_query(text: str) -> ProfileQueryIntent:
 
 
 __all__ = ["normalize_personal_query", "requested_profile_attribute", "referenced_profile_attribute", "is_profile_summary_request", "is_profile_summary_followup",
-    "is_profile_summary_expansion_followup", "negated_state_continuation_attribute", "ProfileQueryIntent",
+    "is_profile_summary_expansion_followup", "negated_state_continuation_attribute", "is_negated_state_continuation", "ProfileQueryIntent",
     "requested_profile_query"]
