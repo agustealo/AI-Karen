@@ -647,3 +647,29 @@ def test_unbound_negation_stays_none(scenario_messages):
         negated_state_continuation_attribute("Not anymore.", scenario_messages)
         is None
     ), "an unbound denial resolves nothing and deletes nothing"
+
+
+@pytest.mark.parametrize("control", ["\x00", "\x07", "\x7f", "\x81"])
+def test_control_removal_cannot_create_an_unambiguous_prior_question(control):
+    messages = [
+        _turn("user", f"Where do I work? Where do I{control}live?"),
+        _turn("user", "What is it?"),
+    ]
+    bounded = bounded_conversation_context(messages)
+    assert bounded[0]["truncated"] is True
+    assert control not in bounded[0]["content"]
+    assert referenced_profile_attribute("What is it?", bounded) is None
+    assert referenced_profile_attribute("What is it?", messages) is None
+
+
+def test_control_only_prior_turn_remains_an_incomplete_reference_barrier():
+    messages = [
+        _turn("user", "Where do I work?"),
+        _turn("user", "\x00\x1b"),
+        _turn("user", "What is it?"),
+    ]
+    bounded = bounded_conversation_context(messages)
+    assert bounded[1] == {"role": "user", "content": "", "truncated": True}
+    assert bounded_conversation_context(bounded) == bounded
+    assert referenced_profile_attribute("What is it?", messages) is None
+    assert referenced_profile_attribute("What is it?", bounded) is None

@@ -26,6 +26,7 @@ Contract:
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 # Bounded context: recent turns only, hard size caps. These bounds exist to
@@ -98,7 +99,9 @@ def bounded_conversation_context(
     """Return the bounded recent user/assistant turns for interpretation.
 
     Non-dict entries, unknown roles, empty content, and oversize turns are
-    dropped or truncated. The original message objects are never retained.
+    dropped or truncated. A user turn made incomplete by control-character
+    removal retains the existing truncation marker, including an empty turn.
+    The original message objects are never retained.
 
     KCOG-CTX-01 correction: the total character budget is applied
     **newest-first**. The most recent turns are the ones reference resolution
@@ -121,28 +124,32 @@ def bounded_conversation_context(
         if role not in _USER_ROLES and role not in _ASSISTANT_ROLES:
             continue
         content = str(item.get("content") or "")
-        if not content.strip():
+        # The existing truncation marker is also an incomplete-evidence
+        # barrier when sanitization removes non-whitespace control characters.
+        # Otherwise a conflicting question can become falsely unambiguous
+        # (or a control-only user turn can disappear and expose an older turn).
+        incomplete = item.get("truncated") is True
+        removed_control = any(
+            unicodedata.category(char) == "Cc"
+            and char not in _WHITESPACE_CONTROLS
+            and char != "\t"
+            for char in content
+        )
+        if not content.strip() and not (incomplete or removed_control):
             continue
-        # KCOG-CTX-03: normalize with semantic whitespace boundaries. Line
-        # and segment separators become a single space (words never
-        # concatenate across a break); tab is already a word boundary and is
-        # preserved. Remaining non-whitespace control characters (NUL,
-        # ESC/ANSI, DEL) are a log-injection vector and carry no semantic
-        # content — they are removed, never substituted, so a removed control
-        # cannot forge a word boundary.
         content = "".join(
             " "
             if char in _WHITESPACE_CONTROLS
             else char
-            if (ord(char) >= 32 and char != "\x7f") or char == "\t"
+            if unicodedata.category(char) != "Cc" or char == "\t"
             else ""
             for char in content
         ).strip()
-        if not content:
+        if not content and not (incomplete or removed_control):
             continue
-        # A clipped prefix is not complete semantic evidence. Preserve the
-        # marker even when an already-bounded turn is normalized again.
-        truncated = item.get("truncated") is True or len(content) > MAX_CONTEXT_TURN_CHARS
+        # Keep even an empty incomplete turn, and preserve its marker on
+        # repeated normalization. It is not evidence for an older reference.
+        truncated = incomplete or removed_control or len(content) > MAX_CONTEXT_TURN_CHARS
         content = content[:MAX_CONTEXT_TURN_CHARS]
         turn: dict[str, Any] = {"role": role, "content": content}
         if truncated:

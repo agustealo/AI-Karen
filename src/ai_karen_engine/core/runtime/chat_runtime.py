@@ -3509,9 +3509,9 @@ class ChatRuntime:
                 attribute.removeprefix("personal_relation.").replace("_", " "),
             )
             return (
-                f"Understood. I won't treat your saved {label} as current "
-                f"anymore. Tell me your current {label} whenever you like "
-                "and it will go through the standard correction process."
+                f"Understood. Do you mean the earlier information about your {label} "
+                "is no longer correct? Tell me what has changed so I can "
+                "understand the correction."
             ), {
                 "evidence_sufficiency": None,
                 "evidence_reason": "negated_state_correction",

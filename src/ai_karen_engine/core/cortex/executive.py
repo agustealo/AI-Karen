@@ -407,7 +407,7 @@ class CortexExecutionDecider:
         memory_write_requested = memory_write_requested or is_explicit_memory_save_request(user_content)
         if analysis.get("memory_write_denied", False):
             memory_write_requested = False
-        if artifact_view:
+        if artifact_view or negated_correction_attribute is not None:
             memory_write_requested = False
 
         memory_scope = (
@@ -464,6 +464,14 @@ class CortexExecutionDecider:
         max_model_calls = int(meta.get("max_model_calls", inferred_model_calls))
 
         requested_capabilities = list(required_capabilities)
+        if negated_correction_attribute is not None:
+            # An unresolved denial supplies no replacement value. A stale
+            # analysis/metadata write hint must not turn acknowledgment into
+            # a durable mutation. RuntimePolicy still owns authorization.
+            requested_capabilities = [
+                cap for cap in requested_capabilities if cap != "memory.write"
+            ]
+            forbidden_capabilities = list(dict.fromkeys([*forbidden_capabilities, "memory.write"]))
         if memory_write_requested and "memory.write" not in requested_capabilities:
             requested_capabilities.append("memory.write")
 

@@ -496,3 +496,21 @@ def test_negated_correction_after_whitespace_preserved_context():
     assert constraints.get("personal_evidence_query_issue") == (
         "negated_state_correction"
     )
+
+
+def test_negated_correction_rejects_incidental_memory_write_hints():
+    decider = _decider(AsyncMock(side_effect=RuntimeError("intelligence unavailable")))
+    request = ChatExecutionRequest(
+        messages=_negation_messages(),
+        context=_ctx(),
+        metadata={
+            "memory_write_requested": True,
+            "required_capabilities": ["memory.write"],
+        },
+    )
+    decision = asyncio.run(decider.decide(request))
+    assert decision.policy_constraints["personal_evidence_query_issue"] == "negated_state_correction"
+    assert decision.policy_constraints["memory_write_requested"] is False
+    assert "memory.write" not in decision.required_capabilities
+    assert "memory.write" in decision.forbidden_capabilities
+    assert decision.memory_recall_required is False

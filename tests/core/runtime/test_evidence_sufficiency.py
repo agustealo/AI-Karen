@@ -555,8 +555,10 @@ def test_negated_correction_acknowledges_without_repeating_the_rejected_fact():
     )
     assert "Detroit" not in answer
     assert "home location" in answer
-    assert "correction process" in answer
+    assert "what has changed" in answer
     assert "Understood" in answer
+    assert "won't treat" not in answer
+    assert "saved" not in answer
     assert meta["response_source"] == "governed_correction_acknowledgment"
     assert meta["evidence_reason"] == "negated_state_correction"
     assert meta["evidence_sufficiency"] is None
@@ -580,7 +582,8 @@ def test_negated_correction_labels_match_summary_vocabulary(attribute, label):
     answer, _ = ChatRuntime._grounded_personal_response(
         _negated_decision(attribute), tenant_id="tenant", user_id="user",
     )
-    assert f"saved {label}" in answer
+    assert f"about your {label}" in answer
+    assert "what has changed" in answer
 
 
 def test_negated_correction_requires_cortex_routed_recall_intent():
