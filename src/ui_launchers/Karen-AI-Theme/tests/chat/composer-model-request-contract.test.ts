@@ -54,7 +54,12 @@ describe("CopilotKit model request transport", () => {
     expect(settings).toContain("initialSection = 'behavior'");
     expect(settings).toContain("render: () => <ModelSettings />");
     const modelSettings = readFileSync(resolve(process.cwd(), "src/components/settings/ModelSettings.tsx"), "utf8");
-    expect(modelSettings).toContain("Provider connections and API credentials are administered by your workspace.");
+    expect(modelSettings).toContain("Shared provider connections and shared API credentials are administered by your workspace.");
+    expect(modelSettings).toContain("<PersonalModelCredentials");
+    const personalCredentials = readFileSync(resolve(process.cwd(), "src/components/settings/PersonalModelCredentials.tsx"), "utf8");
+    expect(personalCredentials).toContain("/api/settings/model/credentials");
+    expect(personalCredentials).not.toContain("apiClient.put");
+    expect(personalCredentials).not.toContain("canManageRuntime");
     expect(modelSettings).toContain("disabled={!canManageRuntime}");
     expect(modelSettings).toContain("Configured by administrator");
   });

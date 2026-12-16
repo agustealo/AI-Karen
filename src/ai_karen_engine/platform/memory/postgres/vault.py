@@ -33,7 +33,7 @@ from ai_karen_engine.core.memory.types import (
     MemoryType,
 )
 
-from .consent_filter import recallable_memory_event
+from .consent_filter import lock_consent_authorization, recallable_memory_event
 from .ledger_models import (
     ConsentScope,
     MemoryAssertion,
@@ -279,6 +279,11 @@ class PostgresNeuroVault(VaultPort):
         user_id: uuid.UUID,
         scope_name: str,
     ) -> bool:
+        # A row lock cannot fence the first consent-scope insertion. Hold
+        # the existing authorization lane through the ledger transaction.
+        await lock_consent_authorization(
+            session, tenant_id=tenant_id, user_id=user_id, scope_name=scope_name,
+        )
         stmt = (
             select(ConsentScope)
             .where(
@@ -738,6 +743,20 @@ class PostgresNeuroVault(VaultPort):
                     raise NeuroVaultAuthorizationError("memory consent scope is revoked")
             else:
                 await session.rollback()
+                # Rollback releases the transaction-scoped consent lock.
+                # Restore only the tenant RLS context on this ordinary
+                # write path; a private authenticated principal must never
+                # be inferred from a VaultContext. Reacquire consent before
+                # any idempotent replay lookup.
+                from ai_karen_engine.persistence.postgres.transactions import (
+                    _apply_tenant_context_async,
+                )
+                await _apply_tenant_context_async(session, str(tenant_uuid))
+                if not await self._consent_granted(
+                    session, tenant_id=tenant_uuid, user_id=user_uuid,
+                    scope_name=consent_scope,
+                ):
+                    raise NeuroVaultAuthorizationError("memory replay no longer authorized")
             existing = await self._find_by_idempotency(
                 session,
                 self._idempotency_key(entry, context),
@@ -807,8 +826,9 @@ class PostgresNeuroVault(VaultPort):
                     "idempotent_replay": True,
                 },
             )
-            if private_standalone:
-                await session.commit()
+            # A standalone replay owns this transaction too, including
+            # the reacquired consent lock after an ordinary rollback.
+            await session.commit()
             return replay
 
         if commit:

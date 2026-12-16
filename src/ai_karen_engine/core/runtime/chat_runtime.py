@@ -892,28 +892,12 @@ class ChatRuntime:
                 or account.is_verified is not True
             ):
                 return False
-            preferences = account.preferences
-            selection = (
-                preferences.get("model_selection")
-                if isinstance(preferences, dict) else None
-            )
-            if not isinstance(selection, dict):
+            from ai_karen_engine.services.user_prefs import parse_account_model_selection
+
+            pair = parse_account_model_selection(account.preferences)
+            if pair is None:
                 return False
-            provider = selection.get("provider")
-            model = selection.get("model")
-            if (
-                not isinstance(provider, str)
-                or not provider
-                or provider != provider.strip()
-                or len(provider) > 100
-                or not isinstance(model, str)
-                or not model
-                or model != model.strip()
-                or model.casefold() == "auto"
-                or len(model) > 250
-                or any(ord(ch) < 32 or ord(ch) == 127 for ch in provider + model)
-            ):
-                return False
+            provider, model = pair
             registry = get_provider_registry_service()
             provider_id = registry.canonicalize_provider_id(provider)
             endpoint = registry.get_provider_endpoint(provider_id)

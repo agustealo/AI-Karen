@@ -16,6 +16,8 @@ from sqlalchemy import func, select
 
 from ai_karen_engine.core.memory.control import MemoryControlPort
 
+from .belief_conflict import eligible_competing_items
+from .consent_filter import lock_consent_authorization
 from .ledger_models import (
     ConsentScope,
     ContradictionEvent,
@@ -166,10 +168,24 @@ class PostgresMemoryControlRepository(MemoryControlPort):
                 contradiction_stmt = contradiction_stmt.where(
                     MemoryEvent.user_id == user_uuid
                 )
+            # KPERSONAL-01H: "open_contradictions" must actually mean open.
+            # The list and the count below both filter the resolution status
+            # explicitly; deferred conflicts stay out of the open set.
+            contradiction_stmt = contradiction_stmt.where(
+                ContradictionEvent.resolution_status == "open"
+            )
             contradiction_result = await session.execute(
                 contradiction_stmt.order_by(ContradictionEvent.created_at.desc()).limit(limit)
             )
             contradictions = list(contradiction_result.scalars().all())
+            # BEL-06: snapshot values must not outlive consent. Filter each
+            # row's competing assertions by current eligibility; rows whose
+            # every assertion is revoked/expired/deleted are omitted from
+            # the payload list (the aggregate count below remains a pure
+            # lifecycle-row count and exposes no values).
+            eligible_items_by_contradiction = await eligible_competing_items(
+                session, contradictions,
+            )
 
             retention_stmt = select(RetentionPolicy)
             if tenant_uuid is not None:
@@ -224,6 +240,9 @@ class PostgresMemoryControlRepository(MemoryControlPort):
                 contradiction_count = contradiction_count.where(
                     MemoryEvent.user_id == user_uuid
                 )
+            contradiction_count = contradiction_count.where(
+                ContradictionEvent.resolution_status == "open"
+            )
             result = await session.execute(contradiction_count)
             counts["contradictions"] = int(result.scalar_one() or 0)
 
@@ -340,16 +359,14 @@ class PostgresMemoryControlRepository(MemoryControlPort):
                 for row in episodes
             ],
             "open_contradictions": [
-                {
-                    "contradiction_id": str(row.contradiction_id),
-                    "event_id": str(row.event_id),
-                    "source_assertion_id": str(row.source_assertion_id),
-                    "target_assertion_id": str(row.target_assertion_id),
-                    "resolution_status": row.resolution_status,
-                    "created_at": self._dt(row.created_at),
-                    "resolved_at": self._dt(row.resolved_at),
-                }
+                self._open_contradiction_payload(
+                    row,
+                    competing_items=eligible_items_by_contradiction.get(
+                        str(row.contradiction_id)
+                    ) or [],
+                )
                 for row in contradictions
+                if eligible_items_by_contradiction.get(str(row.contradiction_id))
             ],
             "consent_scopes": [self._consent_payload(row) for row in consents],
             "retention_policies": [self._retention_payload(row) for row in retentions],
@@ -366,6 +383,48 @@ class PostgresMemoryControlRepository(MemoryControlPort):
                 }
                 for row in projections
             ],
+        }
+
+    @classmethod
+    def _open_contradiction_payload(
+        cls,
+        row: ContradictionEvent,
+        *,
+        competing_items: Any = None,
+    ) -> dict[str, Any]:
+        """Consumer-safe open-conflict payload with attributable values.
+
+        Exposes genuine conflict identity, competing values and the permitted
+        resolution options for its cardinality. Administrative inspector-only
+        internals (raw assertion UUID pairs without values) are not exposed.
+        ``competing_items`` must be the consent-filtered snapshot items
+        (see ``eligible_competing_items``); the raw snapshot is only used
+        when a caller supplies no filtered items.
+        """
+        competing_values = []
+        for item in (row.competing_assertions if competing_items is None else competing_items) or []:
+            if not isinstance(item, dict):
+                continue
+            competing_values.append({
+                "role": item.get("role"),
+                "assertion_id": item.get("assertion_id"),
+                "event_id": item.get("event_id"),
+                "value": item.get("value"),
+                "text": item.get("text"),
+                "source_type": item.get("source_type"),
+            })
+        from .belief_conflict import permitted_resolution_options
+
+        return {
+            "contradiction_id": str(row.contradiction_id),
+            "attribute": row.attribute,
+            "category": row.category,
+            "cardinality": row.cardinality,
+            "conflict_reason": row.conflict_reason,
+            "resolution_status": row.resolution_status,
+            "created_at": cls._dt(row.created_at),
+            "competing_values": competing_values,
+            "permitted_resolutions": permitted_resolution_options(row.cardinality),
         }
 
     @classmethod
@@ -428,6 +487,19 @@ class PostgresMemoryControlRepository(MemoryControlPort):
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         session_factory = self._resolve_session_factory()
         async with session_factory() as session:
+            # BEL-09: consent grant/revocation and belief mutation share one
+            # canonical authorization boundary for this exact
+            # (tenant, user, scope) lane. The advisory transaction lock also
+            # serializes the previously-absent-row insert, which row locks
+            # alone cannot. Taken before the read-modify-write below so the
+            # projector's mutation-time eligibility gate linearizes against
+            # this grant/revoke decision.
+            await lock_consent_authorization(
+                session,
+                tenant_id=tenant_uuid,
+                user_id=user_uuid,
+                scope_name=scope_name,
+            )
             stmt = select(ConsentScope).where(
                 ConsentScope.tenant_id == tenant_uuid,
                 ConsentScope.user_id == user_uuid,

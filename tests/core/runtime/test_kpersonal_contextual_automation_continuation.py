@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from ai_karen_engine.core.cortex.routing_intents import resolve_capability_decision
 from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
 from ai_karen_engine.core.runtime.direct_capability_executor import (
@@ -121,3 +123,104 @@ def test_pending_automation_confirm_accepts_do_this_for_me_please() -> None:
     assert resolved is True
     assert request.metadata["clarification_effective_query"] == canonical_command
     assert request.metadata["clarification_confirmed_proposal_id"] == proposal_id
+
+
+@pytest.mark.asyncio
+async def test_do_this_for_me_stages_bound_proposal_instead_of_reasking_details(monkeypatch):
+    """Continuation must preserve the offered purpose and auto-recommend an
+    eligible agent/timezone, staging confirmation rather than demanding the
+    user restate purpose or pick an internal agent ID."""
+    import uuid
+
+    from ai_karen_engine.core.runtime.chat_runtime_contract import (
+        ChatExecutionContext, ChatExecutionRequest,
+    )
+    from ai_karen_engine.core.runtime.direct_capability_executor import (
+        DirectCapabilityExecutor,
+    )
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.services.automation import definitions
+
+    monkeypatch.setattr(
+        DirectCapabilityExecutor, "_discover_eligible_agents",
+        staticmethod(lambda limit=5: _eligible()),
+    )
+    import ai_karen_engine.core.runtime.direct_capability_executor as executor_module
+
+    monkeypatch.setattr(
+        executor_module, "_propose_iana_timezone",
+        lambda detail, purpose, request: "America/Detroit",
+    )
+
+    async def _eligible():
+        return ["researcher", "default_native_agent"]
+
+    def forbidden():
+        raise AssertionError("Staging a proposal must not persist a schedule")
+
+    monkeypatch.setattr(
+        definitions, "get_automation_definition_service", forbidden,
+    )
+
+    user_id, tenant_id = str(uuid.uuid4()), str(uuid.uuid4())
+    principal = UserData(user_id=user_id, tenant_id=tenant_id)
+    context = ChatExecutionContext(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        session_id="continuation-session",
+        request_id="continuation-transport",
+        correlation_id="continuation-correlation",
+        conversation_id="conv-1",
+        authenticated_user=principal,
+    )
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    request = ChatExecutionRequest(
+        messages=[
+            {"role": "user", "content": "Give me an example, create a simple automation as a demo"},
+            {
+                "role": "assistant",
+                "content": "Here is an example automation proposal...",
+                "metadata": {
+                    "pending_clarification": {
+                        "status": "awaiting_user",
+                        "slot": "action_proposal.automation.create",
+                        "original_request": "Give me an example, create a simple automation as a demo",
+                        "proposal_capability": "automation.create",
+                        "canonical_command": "Create a daily task to prepare a morning briefing of relevant news",
+                        "suggested_purpose": "prepare a morning briefing of relevant news",
+                        "owner_user_id": user_id,
+                        "owner_tenant_id": tenant_id,
+                        "owner_conversation_id": "conv-1",
+                        "expires_at": expires,
+                    }
+                },
+            },
+            {"role": "user", "content": "do this for me please"},
+        ],
+        context=context,
+        metadata={},
+    )
+    assert ChatRuntime._resolve_typed_pending_clarification(request) is True
+    assert request.metadata["clarification_slot"] == "action_proposal.automation.create"
+
+    class Meter:
+        async def consume_tool_call(self):
+            return True
+
+    result = await DirectCapabilityExecutor().execute(
+        request=request,
+        decision=SimpleNamespace(intent="automation.create"),
+        plan=SimpleNamespace(allowed_capabilities=["automation.create"]),
+        meter=Meter(),
+    )
+    assert result.handled is True
+    assert result.success is True
+    assert result.source == "automation_proposal"
+    assert result.payload["status"] == "awaiting_confirmation"
+    assert result.payload["automation_created"] is False
+    proposal = result.payload["automation_proposal"]
+    assert proposal["objective"] == "prepare a morning briefing of relevant news"
+    assert proposal["agent"] == "researcher"
+    assert proposal["timezone_id"] == "America/Detroit"
+    assert proposal["persisted"] is False
+    assert "specify a registered agent" not in result.text.casefold()

@@ -1857,6 +1857,9 @@ async def test_personal_model_credential_resolution_audit_commit_precedes_plaint
         id=credential_id, tenant_id=tenant, provider_id=provider_db_id,
         created_by="alice", credential_type="model_api_key", status="active",
         expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        credential_metadata={
+            "personal_model_chat_consent": {"enabled": True, "model_id": "gpt-4o-mini"},
+        },
         secrets=[secret],
     )
     provider = SimpleNamespace(
@@ -1919,6 +1922,9 @@ async def test_personal_model_credential_resolution_rejects_invalid_row_integrit
         id=credential_id, tenant_id=tenant, provider_id=provider_db_id,
         created_by="alice", credential_type="model_api_key", status="active",
         expires_at=None, secrets=[secret],
+        credential_metadata={
+            "personal_model_chat_consent": {"enabled": True, "model_id": "gpt-4o-mini"},
+        },
     )
     provider = SimpleNamespace(
         id=provider_db_id, tenant_id=tenant, provider_id="openai",
@@ -1955,6 +1961,57 @@ async def test_personal_model_credential_resolution_rejects_invalid_row_integrit
     secret.tenant_id = uuid.uuid4()
     with pytest.raises(PermissionError, match="execution denied"):
         await service.resolve_authorized_personal_model_key(**kwargs)
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [
+    None,
+    {},
+    {"personal_model_chat_consent": None},
+    {"personal_model_chat_consent": {"enabled": False, "model_id": "gpt-4o-mini"}},
+    {"personal_model_chat_consent": {"enabled": 1, "model_id": "gpt-4o-mini"}},
+    {"personal_model_chat_consent": {"enabled": True, "model_id": "different-model"}},
+])
+async def test_personal_model_key_release_rechecks_current_owner_consent(
+    monkeypatch, metadata,
+):
+    """An earlier exact grant does not authorize release after opt-out/rotation."""
+    from types import SimpleNamespace
+    from ai_karen_engine.services.identity_vault import credential_vault_service as vault_module
+
+    tenant, credential_id, context, plan = _personal_model_resolution_fixture()
+    provider_id = uuid.uuid4()
+    record = SimpleNamespace(
+        id=credential_id, tenant_id=tenant, provider_id=provider_id,
+        created_by="alice", credential_type="model_api_key", status="active",
+        expires_at=None, credential_metadata=metadata,
+        secrets=[SimpleNamespace(
+            tenant_id=tenant, credential_id=credential_id,
+            secret_type="api_key", encrypted_value="opaque-encrypted-text",
+        )],
+    )
+    provider = SimpleNamespace(
+        id=provider_id, tenant_id=tenant, provider_id="openai",
+        enabled=True, is_system=True, provider_type="api_key",
+        config={"managed_for": "model_api_key"},
+    )
+    session = AsyncMock()
+    session.execute.return_value = MagicMock()
+    session.execute.return_value.one_or_none.return_value = (record, provider)
+    service = CredentialVaultService()
+    service.set_db_session(session)
+    service._audit = AsyncMock()
+    decrypt = MagicMock(side_effect=AssertionError("Denied consent must not decrypt"))
+    monkeypatch.setattr(vault_module, "decrypt_data", decrypt)
+
+    with pytest.raises(PermissionError, match="execution denied"):
+        await service.resolve_authorized_personal_model_key(
+            context=context, plan=plan, credential_id=credential_id,
+            provider_id="openai", model_id="gpt-4o-mini",
+        )
+    decrypt.assert_not_called()
+    service._audit.assert_not_awaited()
     session.commit.assert_not_awaited()
 
 

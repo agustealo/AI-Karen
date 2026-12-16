@@ -481,3 +481,47 @@ audit. Production HOLD remains in force.
 Tests: added payload serialization and frontend directory/authentication state
 regressions. Exact-head CI and browser validation pending; no live provider
 or OAuth test claimed. No migrations or runtime-policy changes.
+
+## KPROV-02A — Personal model credential consent at release
+
+Baseline: `3686a13c42f0038bb1392235a97f5fcf3dff941a`. Production HOLD.
+
+Personal model settings currently route shared connection edits through the
+deployment-wide provider mutation gate. Keep that gate. The existing owner
+credential methods already fence model_api_key purpose in
+`_credential_owner_clauses`; do not duplicate that ownership. Personal model
+preferences have an existing authenticated model-selection API. Personal
+credential storage, tenant provisioning, registry candidate and transport
+foundations exist, but normal chat cannot yet issue the trusted personal grant.
+
+The missing release-time invariant: the Vault resolver validated the plan,
+credential and provider but not the current persisted exact-model opt-in.
+Reuse the existing consent predicate for candidate selection and locked
+secret release, reject automatic model identifiers, and validate returned
+credential identity. Opt-out, rotation-cleared consent and changed model
+selection must deny decryption even with a previously constructed grant.
+Existing audit-before-release and locking remain. Tests cover invalid consent
+and preserve successful audited release with explicit consent.
+
+No new registry, credential store, API, role change, tenant deletion,
+personal grant issuance, secret migration or deployment. Mocked contract
+regressions are not live concurrency or inference proof. Full CI and review
+required. Next: trusted runtime admission and credential-scoped model
+discovery, followed by consumer connection/preferences UX and real two-user
+execution, rotation, revocation and fallback proof. Do not advertise BYOK
+execution as available until verified.
+
+## KPROV-02D.1 — Personal credential storage controls (source candidate)
+
+The existing Models & Providers screen now mounts a separate owner-scoped
+credential panel for authenticated users, without an admin-role requirement.
+Use the already-mounted personal model credential API for list/create/revoke/delete;
+no new backend routes, persistence, registry or secret store. Render only masked
+hints, fence API calls to the original authenticated browser principal, clear
+submitted secrets, suppress raw mutation errors, and require confirmed local
+mutation receipts. Refresh after uncertain outcomes rather than auto-replaying
+mutations. Existing tenant provisioning and server-side provider eligibility
+remain authoritative; no implicit admin grant. Shared connection editor remains
+separate. This is storage only: trusted personal-key chat admission, credential-
+scoped inventory, actual inference and full signed-in acceptance remain open.
+Focused component tests authored; full CI/review required. Production HOLD.
