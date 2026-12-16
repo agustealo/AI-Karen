@@ -33,6 +33,28 @@ class UserPrefs:
     profile_assignments: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
+def parse_account_model_selection(preferences: object) -> tuple[str, str] | None:
+    """Read an entire saved routing hint or none; never infer half a pair."""
+    selection = preferences.get("model_selection") if isinstance(preferences, dict) else None
+    if not isinstance(selection, dict):
+        return None
+    provider, model = selection.get("provider"), selection.get("model")
+    if (
+        not isinstance(provider, str)
+        or not provider
+        or provider != provider.strip()
+        or len(provider) > 100
+        or not isinstance(model, str)
+        or not model
+        or model != model.strip()
+        or model.casefold() == "auto"
+        or len(model) > 250
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in provider + model)
+    ):
+        return None
+    return provider, model
+
+
 def _get_settings_manager() -> SettingsManager:
     """Return the canonical shared SettingsManager instance without stale caching."""
 

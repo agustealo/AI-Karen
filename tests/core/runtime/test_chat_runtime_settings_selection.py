@@ -486,3 +486,150 @@ def test_kcon771_saved_model_selection_is_independent_of_persona(
     assert calls == [
         "provider", "model", "model_providers.ollama.last_model",
     ]
+
+def _personal_selection_request():
+    import uuid
+    from ai_karen_engine.auth.models import UserData
+
+    principal = UserData(
+        user_id=str(uuid.uuid4()), tenant_id=str(uuid.uuid4()),
+        roles=["user"],
+        # This snapshot may be stale; only the durable record selects the model.
+        preferences={"model_selection": {"provider": "forged", "model": "stale"}},
+    )
+    return ChatExecutionRequest(
+        messages=[{"role": "user", "content": "Hello"}],
+        context=ChatExecutionContext(
+            user_id=principal.user_id, tenant_id=principal.tenant_id,
+            session_id="personal-settings-session", authenticated_user=principal,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_durable_personal_model_preference_precedes_workspace_default(monkeypatch):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.auth import auth_service
+    from ai_karen_engine.services.auth.auth_service import UserStatus
+    from ai_karen_engine.database import tenant_manager
+
+    request = _personal_selection_request()
+    account = SimpleNamespace(
+        id=request.context.user_id, tenant_id=request.context.tenant_id,
+        status=UserStatus.ACTIVE, is_verified=True,
+        preferences={"model_selection": {"provider": "ollama", "model": "personal:latest"}},
+    )
+    service = SimpleNamespace(get_user_by_id=AsyncMock(return_value=account))
+    monkeypatch.setattr(auth_service, "get_auth_service", AsyncMock(return_value=service))
+    registry = SimpleNamespace(
+        canonicalize_provider_id=lambda provider: "ollama-local" if provider == "ollama" else provider,
+        get_provider_endpoint=lambda provider: SimpleNamespace(enabled=True) if provider == "ollama-local" else None,
+    )
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", lambda: registry)
+    monkeypatch.setattr(
+        tenant_manager, "load_tenant_workspace_model_settings",
+        AsyncMock(side_effect=AssertionError("Personal preference wins")),
+    )
+    runtime = object.__new__(ChatRuntime)
+    await runtime._apply_tenant_and_application_model_settings(request)
+    assert request.preferred_provider == "ollama-local"
+    assert request.preferred_model == "personal:latest"
+    assert request.metadata["model_selection_source"] == "personal_settings"
+    service.get_user_by_id.assert_awaited_once_with(request.context.user_id)
+    tenant_manager.load_tenant_workspace_model_settings.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "wrong_user", "wrong_tenant", "inactive", "unverified", "missing",
+    "partial", "auto", "disabled", "malformed",
+])
+async def test_personal_model_preference_does_not_select_ineligible_account_or_target(monkeypatch, case):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.auth import auth_service
+    from ai_karen_engine.services.auth.auth_service import UserStatus
+
+    request = _personal_selection_request()
+    account = SimpleNamespace(
+        id=request.context.user_id, tenant_id=request.context.tenant_id,
+        status=UserStatus.ACTIVE, is_verified=True,
+        preferences={"model_selection": {"provider": "ollama", "model": "personal:latest"}},
+    )
+    if case == "wrong_user":
+        account.id = "other-user"
+    elif case == "wrong_tenant":
+        account.tenant_id = "other-tenant"
+    elif case == "inactive":
+        account.status = UserStatus.INACTIVE
+    elif case == "unverified":
+        account.is_verified = False
+    elif case == "missing":
+        account = None
+    elif case == "partial":
+        account.preferences = {"model_selection": {"provider": "ollama"}}
+    elif case == "auto":
+        account.preferences["model_selection"]["model"] = "auto"
+    elif case == "malformed":
+        account.preferences["model_selection"]["model"] = ["invalid"]
+
+    service = SimpleNamespace(get_user_by_id=AsyncMock(return_value=account))
+    monkeypatch.setattr(auth_service, "get_auth_service", AsyncMock(return_value=service))
+    registry = SimpleNamespace(
+        canonicalize_provider_id=lambda provider: provider,
+        get_provider_endpoint=lambda provider: SimpleNamespace(enabled=case != "disabled"),
+    )
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", lambda: registry)
+    request.metadata["model_selection"] = {"provider": "untrusted", "model": "untrusted"}
+    assert not await ChatRuntime._apply_personal_model_settings(request)
+    assert request.preferred_provider is None
+    assert request.preferred_model is None
+    assert "model_selection_source" not in request.metadata
+
+
+@pytest.mark.asyncio
+async def test_personal_model_lookup_respects_explicit_selection_and_authentication(monkeypatch):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.auth import auth_service
+
+    lookup = AsyncMock(side_effect=AssertionError("Must not load account"))
+    monkeypatch.setattr(auth_service, "get_auth_service", lookup)
+    request = _personal_selection_request()
+    request.preferred_provider = "explicit"
+    request.preferred_model = "explicit-model"
+    runtime = object.__new__(ChatRuntime)
+    await runtime._apply_tenant_and_application_model_settings(request)
+    assert request.preferred_provider == "explicit"
+    assert request.preferred_model == "explicit-model"
+    request = _personal_selection_request()
+    request.context.authenticated_user = None
+    assert not await ChatRuntime._apply_personal_model_settings(request)
+    lookup.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_cleared_account_model_preference_falls_through_to_workspace(monkeypatch):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.auth import auth_service
+    from ai_karen_engine.services.auth.auth_service import UserStatus
+    from ai_karen_engine.database import tenant_manager
+
+    request = _personal_selection_request()
+    account = SimpleNamespace(
+        id=request.context.user_id, tenant_id=request.context.tenant_id,
+        status=UserStatus.ACTIVE, is_verified=True,
+        preferences={"model_selection": {"provider": None, "model": None}},
+    )
+    service = SimpleNamespace(get_user_by_id=AsyncMock(return_value=account))
+    monkeypatch.setattr(auth_service, "get_auth_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", lambda: SimpleNamespace(
+        canonicalize_provider_id=lambda provider: "ollama-local" if provider == "ollama" else provider,
+        get_provider_endpoint=lambda provider: SimpleNamespace(enabled=True),
+    ))
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", AsyncMock(return_value={
+        "provider": "ollama", "model": "workspace:latest",
+        "provider_models": {"ollama": "workspace:latest"},
+    }))
+    runtime = object.__new__(ChatRuntime)
+    await runtime._apply_tenant_and_application_model_settings(request)
+    assert (request.preferred_provider, request.preferred_model) == ("ollama-local", "workspace:latest")
+    assert request.metadata["model_selection_source"] == "tenant_settings"
+    service.get_user_by_id.assert_awaited_once_with(request.context.user_id)
