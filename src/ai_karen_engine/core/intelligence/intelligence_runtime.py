@@ -267,6 +267,8 @@ class IntelligenceRuntime:
                     source_type=(
                         SignalSourceType.FALLBACK
                         if pred.fallback_used
+                        else SignalSourceType.HEURISTIC
+                        if task == PredictionTask.COMPLEXITY
                         else SignalSourceType.TRANSFORMER
                     ),
                     source_id=f"MLPredictor.{task.value}",
@@ -480,6 +482,8 @@ class IntelligenceRuntime:
             "source_type": (
                 SignalSourceType.FALLBACK.value
                 if prediction.fallback_used
+                else SignalSourceType.HEURISTIC.value
+                if prediction_task == PredictionTask.COMPLEXITY
                 else SignalSourceType.TRANSFORMER.value
             ),
             "model_id": prediction.model_id,
