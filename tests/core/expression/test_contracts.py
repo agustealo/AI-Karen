@@ -34,7 +34,7 @@ def test_optional_expression_inheritance(personal, workspace, expected):
     {"mode": "custom"},
     {"mode": "custom", "provider": "local"},
     {"mode": "custom", "provider": "local", "model": " "},
-    {"mode": "custom", "provider": "local", "model": "bad\\nmodel"},
+    {"mode": "custom", "provider": "local", "model": "bad\nmodel"},
     {"mode": "automatic", "provider": "local", "model": "model"},
     {"mode": "disabled", "model": "model"},
     {"mode": "unknown"},
