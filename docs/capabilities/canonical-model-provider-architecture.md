@@ -822,3 +822,24 @@ PR #1602 first candidate `4f89460a1aa6e8ae2c1d6af18f69b6fa2ba0f43f` on main `204
 Reuse `config_manager.read_config_snapshot` (atomic read, no config write/observer notification) and the existing ExpressionSettings normalizer; retire the process-local settings singleton, not the process-wide runtime composition. Strict settings readback reports errors; runtime unreadable/malformed configuration denies generation and external authorization instead of reviving defaults. Capture one routing snapshot per gateway generation; keep existing shared circuit state. Recheck published external permission/admin requirement before a late cloud attempt, and let existing GovernedToolModelAdmission/RuntimePolicy and Vault paths consult the current canonical getter. No new permission, budget, runtime, credential release or registry. Explicit primary provider/model selection remains intact; automatic selection and each logical fallback use their own pair, provider-named legacy engine metadata resolves as that engine's own pair, and concrete provider fallback uses the selected endpoint default rather than another provider's model. Actual observed model is unchanged in receipts; do not recycle a stale requested model as fallback attempt evidence.
 
 Candidate-local evidence: Python compile of changed files; 14 isolated gateway/config cases using actual source and atomic temp-file replacement, controlled engine/admission dependencies; 16 isolated real ASGI request checks with controlled tenant/config stores. Added repository regressions for same-gateway next-request activation, concurrent snapshot isolation, malformed config deny, disallowing a late cloud attempt, paired defaults and same existing governed scope transport revocation, and updated the existing settings route fixtures. Development iterations use focused source checks; heavy merge-gate acceptance is requested only on the reviewed final candidate, and existing automatic path-triggered workflows retain their behavior. Full exact-head CI, independent review, actual authenticated settings-to-runtime/browser proof and semantic calibration remain required. No production activation; no new role schema, decision model, creative backend or Transformers plugin. PRODUCTION HOLD.
+
+
+### KEXPR-01B — Expression boundary (owner approved, 2026-12-18)
+
+An Expression is a discoverable, configurable declaration of how Karen applies
+available intelligence and capabilities to a class of work, within authorized
+runtime policy. It is not a persona, skill, agent, tool, workflow, provider,
+model, memory owner or permission grant. Conversation is foundational and
+retains existing model selection; specialized Expressions are optional.
+First-party and custom definitions share a versioned contract. Identifiers
+are extensible, not a closed enum. Authenticated catalog ownership and scope
+must be established independently of identifiers. Capability references
+must resolve through the existing capability registry; registration is not
+availability, qualification or authorization. CORTEX consumes scoped
+advisory awareness; RuntimePolicy and existing execution owners retain authority.
+Definitions cannot install dependencies or enable execution.
+
+Development checkpoint: definition contract and reference validation added;
+catalog persistence, scoped discovery, foundational lifecycle enforcement,
+runtime consumption and consumer acceptance remain open. Focused tests authored,
+not yet executed. No production activation.

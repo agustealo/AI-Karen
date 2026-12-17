@@ -130,12 +130,52 @@ class EngineHealth:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-# Specialized experience preferences are routing hints, never execution grants.
-# Conversation intentionally has no entry: its existing model selection owns it.
-OptionalExpression = Literal[
-    "coding", "research", "writing", "image", "video", "music",
-    "voice_audio", "data_analysis", "documents", "presentations", "automation",
-]
+# Expressions declare applications of intelligence, not identities or executors.
+# Ownership and visibility must be resolved by the authenticated catalog.
+# An identifier is not proof of ownership or authorization.
+@dataclass(frozen=True, slots=True)
+class ExpressionDefinition:
+    expression_id: str
+    version: int
+    name: str
+    purpose: str
+    required_capabilities: tuple[str, ...] = ()
+    optional_capabilities: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        import re
+
+        if not isinstance(self.expression_id, str) or not re.fullmatch(
+            r"[a-z][a-z0-9_-]{0,95}", self.expression_id
+        ):
+            raise ValueError("Invalid Expression identifier")
+        if type(self.version) is not int or self.version < 1:
+            raise ValueError("Invalid Expression version")
+        for value, limit in ((self.name, 100), (self.purpose, 1000)):
+            if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                raise ValueError("Invalid Expression descriptive field")
+        for group in (self.required_capabilities, self.optional_capabilities):
+            if not isinstance(group, tuple) or len(group) > 32:
+                raise ValueError("Invalid Expression capability references")
+            for capability in group:
+                if not isinstance(capability, str) or not re.fullmatch(
+                    r"[a-z][a-z0-9_.-]{0,127}", capability
+                ):
+                    raise ValueError("Invalid Expression capability reference")
+            if len(set(group)) != len(group):
+                raise ValueError("Duplicate Expression capability reference")
+        if set(self.required_capabilities) & set(self.optional_capabilities):
+            raise ValueError("Required and optional capabilities must be disjoint")
+
+    def validate_capability_references(self, registry: Any) -> None:
+        """Validate against the existing registry; registration is not readiness."""
+        registered = set(registry.ids())
+        if not set(self.required_capabilities + self.optional_capabilities) <= registered:
+            raise ValueError("Expression references an unregistered capability")
+
+
+# Preferences are routing hints, never execution grants.
+# Conversation uses existing model selection, not a second preference.
 ExpressionPreferenceMode = Literal["inherit", "disabled", "automatic", "custom"]
 
 
