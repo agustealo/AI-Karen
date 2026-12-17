@@ -169,3 +169,24 @@ describe('settings UX ownership contract', () => {
     expect(models).not.toContain("localStorage.setItem");
   });
 });
+
+
+describe('Expression shared settings boundary', () => {
+  it('takes write availability from the backend and does not offer phantom engine steps', () => {
+    expect(expression).toContain('exprSettings?.can_manage_runtime === true');
+    expect(expression).not.toContain('user?.roles');
+    expect(expression).not.toContain('Emergency Static Endpoint');
+    expect(expression).not.toContain('value="builtin"');
+    expect(expression).toContain('registeredEngines.map');
+    expect(expression).toContain('No additional fallback configured.');
+  });
+
+  it('does not promote an inspected engine on a provider/model edit', () => {
+    expect(expression).toContain('{ engine_configs: engineConfigs }');
+    expect(expression).toContain('{ fallback_order: newFallbackOrder }');
+    expect(expression).toContain('{ active_engine: activeEngine }');
+    expect(expression).toContain("preferred_provider: val, preferred_model: 'auto'");
+    expect(expression).toContain('selectedProvider?.models || []');
+    expect(expression).toContain('await loadData();');
+  });
+});

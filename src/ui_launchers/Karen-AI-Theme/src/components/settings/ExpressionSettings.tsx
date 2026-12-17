@@ -1,15 +1,12 @@
 "use client";
 
-import { useAuth } from '@/lib/useAuth';
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Bot,
   Loader2,
   Save,
-  Settings2,
   Sparkles,
-  XCircle,
   InfoIcon,
   Activity,
   Cloud,
@@ -19,7 +16,7 @@ import {
 } from 'lucide-react';
 import { Badge } from '../ui/badge';
 import { Label } from '../ui/label';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue, SelectGroup, SelectLabel } from '../ui/select';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select';
 import { Button } from '../ui/button';
 import { Separator } from '../ui/separator';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
@@ -30,7 +27,6 @@ import { normalizeModelSettingsResponse, type RuntimeSettingsResponse } from '@/
 
 interface ExpressionEngineConfig {
   enabled?: boolean;
-  fallback_eligible?: boolean;
   type?: string;
   metadata?: Record<string, unknown>;
   [key: string]: unknown;
@@ -39,14 +35,9 @@ interface ExpressionEngineConfig {
 interface ExpressionSettingsResponse {
   active_engine: string;
   fallback_order?: string[];
+  can_manage_runtime?: boolean;
   engines?: Record<string, ExpressionEngineConfig>;
 }
-
-type EngineGroup = {
-  builtin: Array<ExpressionEngineConfig & { id: string }>;
-  local: Array<ExpressionEngineConfig & { id: string }>;
-  cloud: Array<ExpressionEngineConfig & { id: string }>;
-};
 
 const asString = (value: unknown, fallback = ''): string => {
   return typeof value === 'string' && value.trim() ? value.trim() : fallback;
@@ -59,9 +50,10 @@ const getMetadataString = (value: unknown, fallback = 'auto'): string => {
 export default function ExpressionSettings() {
   const [exprSettings, setExprSettings] = useState<ExpressionSettingsResponse | null>(null);
   const [modelSettings, setModelSettings] = useState<ReturnType<typeof normalizeModelSettingsResponse> | null>(null);
-  const { user } = useAuth();
-  const canManageRuntime = Boolean(user?.roles?.some((role) => role === 'admin' || role === 'super_admin'));
-  const [activeEngine, setActiveEngine] = useState('builtin');
+  // The backend owns deployment-wide authorization, including the verified
+  // single-tenant exception. A tenant admin role alone is not sufficient.
+  const canManageRuntime = exprSettings?.can_manage_runtime === true;
+  const [activeEngine, setActiveEngine] = useState('');
   const [fallbackOrder, setFallbackOrder] = useState<string[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
@@ -99,25 +91,26 @@ export default function ExpressionSettings() {
     if (!canManageRuntime) return;
     setIsSaving(true);
     try {
-      const payload: Record<string, unknown> = {
-        active_engine: activeEngine,
-        fallback_order: newFallbackOrder || fallbackOrder,
-      };
-      if (engineConfigs) {
-        payload.engine_configs = engineConfigs;
-      }
+      // An engine-specific edit must not implicitly change the saved primary
+      // engine or fallback order. Each action writes only its own preference.
+      const payload: Record<string, unknown> = engineConfigs
+        ? { engine_configs: engineConfigs }
+        : newFallbackOrder !== undefined
+          ? { fallback_order: newFallbackOrder }
+          : { active_engine: activeEngine };
       
       const response = await apiClient.put<ExpressionSettingsResponse>('/api/settings/model/expression', payload);
       setExprSettings(response);
-      setActiveEngine(response.active_engine);
-      setFallbackOrder(response.fallback_order || []);
+      setActiveEngine(engineConfigs || newFallbackOrder !== undefined ? activeEngine : response.active_engine);
+      if (newFallbackOrder !== undefined) setFallbackOrder(response.fallback_order || []);
       toast({ title: 'System Updated', description: 'Expression configuration saved.' });
     } catch {
       toast({
         title: 'Update Failed',
-        description: 'The configuration could not be saved.',
+        description: 'The configuration update could not be confirmed.',
         variant: 'destructive',
       });
+      await loadData();
     } finally {
       setIsSaving(false);
     }
@@ -128,85 +121,42 @@ export default function ExpressionSettings() {
     if (value === 'none') {
       newOrder.splice(index, 1);
     } else {
+      if (newOrder.some((id, position) => id === value && position !== index)) return;
       newOrder[index] = value;
     }
     setFallbackOrder(newOrder);
   };
 
   const addSequenceStep = () => {
-    if (fallbackOrder.length >= 4) return;
-    setFallbackOrder([...fallbackOrder, 'builtin']);
+    const next = Object.keys(exprSettings?.engines || {}).find((id) => !fallbackOrder.includes(id));
+    if (!next || fallbackOrder.length >= 5) return;
+    setFallbackOrder([...fallbackOrder, next]);
   };
-
-  // Group engines by their taxonomy class (use expression settings data)
-  const groupedEngines = useMemo<EngineGroup>(() => {
-    if (!exprSettings?.engines) return { builtin: [], local: [], cloud: [] };
-
-    const groups: EngineGroup = { builtin: [], local: [], cloud: [] };
-    Object.entries(exprSettings?.engines || {}).forEach(([engineId, engineConfig]) => {
-      const config = engineConfig as ExpressionEngineConfig;
-      // Determine category based on engine type
-      if (config.type === 'builtin_provider_engine' || engineId === 'builtin') {
-        groups.builtin.push({ id: engineId, ...config });
-      } else if (config.type === 'openai_compatible' && !config.fallback_eligible) {
-        // Local openai-compatible engines (llama_cpp_server, openai_compatible_local)
-        groups.local.push({ id: engineId, ...config });
-      } else if (config.fallback_eligible) {
-        // External engines that support fallback (openai, gemini, glm)
-        groups.cloud.push({ id: engineId, ...config });
-      }
-    });
-    return groups;
-  }, [exprSettings]);
 
   // Group providers by their category (use model settings data)
   const groupedProviders = useMemo(() => {
-    if (!modelSettings) return { builtin: [], local: [], cloud: [] };
+    if (!modelSettings) return { local: [], cloud: [] };
     
     // Use the library's normalization logic to ensure consistent grouping
-    const normalized = normalizeModelSettingsResponse(modelSettings);
+    const normalized = modelSettings;
     
     return {
-      builtin: normalized.builtInProviders || [],
       local: normalized.localProviders || [],
       cloud: [...(normalized.thirdPartyProviders || []), ...(normalized.customProviders || [])]
     };
   }, [modelSettings]);
 
-  const getProviderIcon = (providerId: string) => {
-    if (providerId.startsWith('builtin')) return Settings2;
-    if (groupedEngines.local.find((engine) => engine.id === providerId)) return Activity;
-    if (groupedEngines.cloud.find((engine) => engine.id === providerId)) return Cloud;
-    if (providerId === 'builtin') return Settings2;
-    if (providerId === 'local') return Activity;
-    if (providerId === 'cloud') return Cloud;
+  const getProviderIcon = (engineId: string) => {
+    if (engineId === 'local') return Activity;
+    if (engineId === 'cloud') return Cloud;
     return Bot;
   };
 
   const getProviderLabel = (providerId: string) => {
-    if (providerId === 'builtin') return 'Built-In (Local Runtimes)';
     if (providerId === 'local') return 'Local AI (Ollama/LM Studio)';
     if (providerId === 'cloud') return 'Cloud AI (Managed APIs)';
     const p = modelSettings?.providers?.find((provider) => provider.id === providerId);
     return p?.display_name || providerId;
-  };
-
-  // Helper to get models for a provider
-  const getModelsForProvider = (providerId: string): Array<{ id: string; name: string; family?: string; source?: string }> => {
-    if (providerId === 'builtin') {
-        // Collect models from both vLLM and Transformers
-        const all = [...groupedProviders.builtin.flatMap((provider) => provider.models || [])];
-        // Dedupe
-        return Array.from(new Set(all.map((model) => model.id)))
-          .map((id) => all.find((model) => model.id === id))
-          .filter((model): model is NonNullable<typeof model> => Boolean(model));
-    }
-    
-    if (providerId === 'local') return groupedProviders.local.flatMap((provider) => provider.models || []);
-    if (providerId === 'cloud') return groupedProviders.cloud.flatMap((provider) => provider.models || []);
-    
-    const p = modelSettings?.providers?.find((provider) => provider.id === providerId);
-    return p?.models || [];
   };
 
   if (isLoading) {
@@ -240,9 +190,12 @@ export default function ExpressionSettings() {
     );
   }
 
-  const currentModels = getModelsForProvider(activeEngine);
   const preferredSubProvider = getMetadataString(currentEngineConfig.metadata?.preferred_provider);
   const preferredModel = getMetadataString(currentEngineConfig.metadata?.preferred_model);
+  const selectedProvider = modelSettings.providers.find((provider) => provider.id === preferredSubProvider);
+  const currentModels = selectedProvider?.models || [];
+  const registeredEngines = Object.keys(exprSettings.engines || {});
+  const savedFallbackUnchanged = JSON.stringify(exprSettings.fallback_order || []) === JSON.stringify(fallbackOrder);
 
   return (
     <div className="space-y-6">
@@ -253,7 +206,7 @@ export default function ExpressionSettings() {
               <CardTitle className="text-xl font-bold flex items-center gap-2">
                 <Sparkles className="h-5 w-5 text-primary" /> Expression Engine Management
               </CardTitle>
-              {!canManageRuntime && <p role="status" className="rounded-lg border bg-muted/20 p-3 text-sm text-muted-foreground">Expression routing is shared runtime configuration. You can review it here, but only an administrator can change the primary engine or fallback order.</p>}
+              {!canManageRuntime && <p role="status" className="rounded-lg border bg-muted/20 p-3 text-sm text-muted-foreground">Expression routing is shared runtime configuration. You can review it here, but only an authorized platform administrator can change the primary engine or fallback order.</p>}
               <CardDescription>Configure Karen&apos;s registered expression engines and fallback preferences. Engine activation and runtime health are verified separately.</CardDescription>
             </div>
             <TooltipProvider>
@@ -283,25 +236,16 @@ export default function ExpressionSettings() {
               <div className="space-y-4">
                 <Select
                   value={activeEngine}
+                  disabled={isSaving}
                   onValueChange={setActiveEngine}
                 >
                   <SelectTrigger id="engine-select" className="h-14 border-primary/20 bg-background/50 text-base font-bold focus:ring-primary/20 shadow-sm">
                     <SelectValue placeholder="Choose logic engine..." />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectGroup>
-                      <SelectLabel className="text-[10px] uppercase tracking-widest text-muted-foreground py-2">System Categories</SelectLabel>
-                      <SelectItem value="builtin" className="font-bold">Built-In (Internal)</SelectItem>
-                      <SelectItem value="local" className="font-bold">Local AI (Ollama/Studio)</SelectItem>
-                      <SelectItem value="cloud" className="font-bold">Cloud AI (APIs)</SelectItem>
-                    </SelectGroup>
-                    
-                    <SelectGroup>
-                       <SelectLabel className="text-[10px] uppercase tracking-widest text-muted-foreground py-2 border-t mt-2">Named Providers</SelectLabel>
-                       {modelSettings?.providers?.map((provider) => (
-                         <SelectItem key={provider.id} value={provider.id}>{provider.display_name}</SelectItem>
-                       ))}
-                    </SelectGroup>
+                    {registeredEngines.map((engineId) => (
+                      <SelectItem key={engineId} value={engineId}>{getProviderLabel(engineId)}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
 
@@ -352,18 +296,9 @@ export default function ExpressionSettings() {
                             size="sm" 
                             className={cn("h-7 px-3 text-[9px] font-bold uppercase tracking-widest rounded-lg", currentEngineConfig.enabled ? "text-amber-600 hover:bg-amber-50" : "text-emerald-600 hover:bg-emerald-50")}
                             onClick={() => handleSave({ [activeEngine]: { enabled: !currentEngineConfig.enabled } })}
-                            disabled={!canManageRuntime || isSaving || activeEngine === 'builtin'}
-                          >
-                            {currentEngineConfig.enabled ? "Disable" : "Enable"}
-                          </Button>
-                          <Button 
-                            variant={currentEngineConfig.fallback_eligible ? "ghost" : "ghost"}
-                            size="sm" 
-                            className={cn("h-7 px-3 text-[9px] font-bold uppercase tracking-widest rounded-lg", currentEngineConfig.fallback_eligible ? "text-primary hover:bg-primary/5 shadow-sm bg-background/50" : "text-muted-foreground")}
-                            onClick={() => handleSave({ [activeEngine]: { fallback_eligible: !currentEngineConfig.fallback_eligible } })}
                             disabled={!canManageRuntime || isSaving}
                           >
-                            {currentEngineConfig.fallback_eligible ? "Fallback ON" : "No Fallback"}
+                            {currentEngineConfig.enabled ? "Disable" : "Enable"}
                           </Button>
                         </div>
                       </div>
@@ -372,38 +307,19 @@ export default function ExpressionSettings() {
                     {/* Options Row */}
                     <div className="grid gap-6 md:grid-cols-2">
                        {/* Sub-Provider Selection (Contextual) */}
-                       {activeEngine === 'builtin' && (
-                         <div className="space-y-3">
-                           <Label className="text-[10px] font-bold uppercase tracking-widest text-primary">Runtime Engine</Label>
-                           <Select
-                             value={preferredSubProvider}
-                             onValueChange={(val) => handleSave({ [activeEngine]: { metadata: { preferred_provider: val } } })}
-                           >
-                             <SelectTrigger className="h-11 bg-background border-border/60 font-semibold text-xs">
-                               <SelectValue placeholder="Select internal runtime..." />
-                             </SelectTrigger>
-                             <SelectContent>
-                               <SelectItem value="auto">Automatic (System Choice)</SelectItem>
-                               <SelectItem value="vllm">vLLM (Optimized Performance)</SelectItem>
-                               <SelectItem value="transformers">Transformers (Broad Compatibility)</SelectItem>
-                             </SelectContent>
-                           </Select>
-                           <p className="text-[10px] text-muted-foreground">Force a specific internal backend or let Kari choose based on model requirements.</p>
-                         </div>
-                       )}
-
                        {(activeEngine === 'local' || activeEngine === 'cloud') && (
                          <div className="space-y-3">
                            <Label className="text-[10px] font-bold uppercase tracking-widest text-primary">Preferred Provider</Label>
                            <Select
                              value={preferredSubProvider}
-                             onValueChange={(val) => handleSave({ [activeEngine]: { metadata: { preferred_provider: val } } })}
+                             disabled={!canManageRuntime || isSaving}
+                             onValueChange={(val) => handleSave({ [activeEngine]: { metadata: { preferred_provider: val, preferred_model: 'auto' } } })}
                            >
                              <SelectTrigger className="h-11 bg-background border-border/60 font-semibold text-xs">
                                <SelectValue placeholder="Select provider..." />
                              </SelectTrigger>
                              <SelectContent>
-                               <SelectItem value="auto">Automatic (Healthy Default)</SelectItem>
+                               <SelectItem value="auto">Automatic (Runtime Default)</SelectItem>
                                {(activeEngine === 'local' ? groupedProviders.local : groupedProviders.cloud).map((provider) => (
                                  <SelectItem key={provider.id} value={provider.id}>{provider.display_name}</SelectItem>
                                ))}
@@ -421,7 +337,8 @@ export default function ExpressionSettings() {
                           </div>
                           <Select
                             value={preferredModel}
-                            onValueChange={(val) => handleSave({ [activeEngine]: { metadata: { preferred_model: val } } })}
+                            disabled={!canManageRuntime || isSaving || !selectedProvider}
+                            onValueChange={(val) => handleSave({ [activeEngine]: { metadata: { preferred_provider: preferredSubProvider, preferred_model: val } } })}
                           >
                             <SelectTrigger className="h-11 bg-background border-border/60 font-semibold text-xs">
                               <SelectValue placeholder="Choose a model..." />
@@ -438,7 +355,7 @@ export default function ExpressionSettings() {
                               ))}
                             </SelectContent>
                           </Select>
-                          <p className="text-[10px] text-muted-foreground">The specific model identifier to request from the engine.</p>
+                          <p className="text-[10px] text-muted-foreground">Choose a provider first. This is a configured preference, not proof of model readiness.</p>
                        </div>
                     </div>
                   </div>
@@ -454,7 +371,7 @@ export default function ExpressionSettings() {
             <div className="flex items-center justify-between">
               <div className="space-y-1">
                 <Label className="text-sm font-semibold uppercase tracking-wider text-muted-foreground/80">Automatic Fallback Sequence</Label>
-                <p className="text-xs text-muted-foreground">The order in which Kari attempts engines when the active one fails. (Max 5 steps)</p>
+                <p className="text-xs text-muted-foreground">Configured fallback candidates. Runtime policy, eligibility and budget still apply.</p>
               </div>
               <div className="flex gap-2">
                 <Button 
@@ -462,7 +379,7 @@ export default function ExpressionSettings() {
                   size="sm"
                   className="h-8 text-[10px] font-bold uppercase tracking-widest border-primary/20 hover:bg-primary/5"
                   onClick={addSequenceStep}
-                  disabled={!canManageRuntime || isSaving || fallbackOrder.length >= 4}
+                  disabled={!canManageRuntime || isSaving || fallbackOrder.length >= 5 || registeredEngines.every((id) => fallbackOrder.includes(id))}
                 >
                   Add Step
                 </Button>
@@ -471,11 +388,7 @@ export default function ExpressionSettings() {
                   size="sm"
                   className="h-8 text-[10px] font-bold uppercase tracking-widest shadow-md"
                   onClick={() => handleSave(undefined, fallbackOrder)}
-                  disabled={Boolean(!canManageRuntime || isSaving || (
-                    exprSettings && 
-                    JSON.stringify(exprSettings.fallback_order) === JSON.stringify(fallbackOrder) &&
-                    exprSettings.active_engine === activeEngine
-                  ))}
+                  disabled={!canManageRuntime || isSaving || savedFallbackUnchanged}
                 >
                   {isSaving ? <Loader2 className="h-3 w-3 animate-spin mr-2" /> : <Save className="h-3 w-3 mr-2" />}
                   Save Expression
@@ -486,7 +399,7 @@ export default function ExpressionSettings() {
 
             <div className="space-y-3 max-w-2xl">
               {fallbackOrder.map((id, index) => {
-                const isEnabled = exprSettings?.engines?.[id]?.enabled !== false;
+                const isEnabled = exprSettings?.engines?.[id]?.enabled === true;
                 const Icon = getProviderIcon(id);
                 
                 return (
@@ -503,26 +416,16 @@ export default function ExpressionSettings() {
                         <Icon className="h-4 w-4 text-primary/60" />
                         <Select
                           value={id}
+                          disabled={!canManageRuntime || isSaving}
                           onValueChange={(val) => updateSequence(index, val)}
                         >
                           <SelectTrigger className="h-9 border-none bg-transparent font-bold uppercase tracking-tight text-xs p-0 focus:ring-0">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                             <SelectGroup>
-                               <SelectLabel className="text-[9px] uppercase tracking-tighter opacity-50">Categories</SelectLabel>
-                               <SelectItem value="builtin" className="text-[10px] font-bold">Built-In (Local)</SelectItem>
-                               <SelectItem value="local" className="text-[10px] font-bold">Local AI (Server)</SelectItem>
-                               <SelectItem value="cloud" className="text-[10px] font-bold">Cloud APIs (Remote)</SelectItem>
-                             </SelectGroup>
-                             
-                             <SelectGroup>
-                               <SelectLabel className="text-[9px] uppercase tracking-tighter opacity-50 border-t mt-1">Named Providers</SelectLabel>
-                               {modelSettings?.providers?.map((provider) => (
-                                 <SelectItem key={provider.id} value={provider.id} className="text-[10px] font-bold uppercase">{provider.display_name}</SelectItem>
-                               ))}
-                             </SelectGroup>
-                             
+                             {registeredEngines.filter((engineId) => engineId === id || !fallbackOrder.includes(engineId)).map((engineId) => (
+                               <SelectItem key={engineId} value={engineId}>{getProviderLabel(engineId)}</SelectItem>
+                             ))}
                              <SelectItem value="none" className="text-destructive text-[10px] font-bold uppercase tracking-widest border-t">Remove Step</SelectItem>
                           </SelectContent>
                         </Select>
@@ -541,34 +444,23 @@ export default function ExpressionSettings() {
                       </div>
                     </div>
                     
-                    {index < 4 && (
+                    {index < fallbackOrder.length - 1 && (
                        <ArrowRight className="h-4 w-4 text-muted-foreground/30 shrink-0" />
                     )}
                   </div>
                 );
               })}
               
-              {/* Fixed 5th Step */}
-              <div className="flex items-center gap-3">
-                <div className="flex h-9 w-9 items-center justify-center rounded-full bg-destructive/10 text-destructive border border-destructive/20 text-xs font-mono font-bold shrink-0">
-                  5
-                </div>
-                <div className="flex-1 flex items-center justify-between rounded-xl border border-dashed border-destructive/20 bg-destructive/[0.02] p-3 pl-4">
-                  <div className="flex items-center gap-3">
-                    <XCircle className="h-4 w-4 text-destructive" />
-                    <span className="text-xs font-bold uppercase tracking-tight text-destructive">Emergency Static Endpoint</span>
-                  </div>
-                  <Badge variant="outline" className="h-5 text-[8px] border-destructive/20 text-destructive bg-destructive/5 uppercase font-bold shrink-0">
-                    MANDATORY LAST RESORT
-                  </Badge>
-                </div>
-              </div>
+              {fallbackOrder.length === 0 && (
+                <p className="text-sm text-muted-foreground">No additional fallback configured.</p>
+              )}
+
             </div>
             
             <div className="rounded-xl border bg-muted/5 p-4 max-w-2xl">
               <p className="text-[10px] text-muted-foreground leading-relaxed italic">
                 <InfoIcon className="h-3 w-3 inline mr-1 mb-0.5" />
-                Configure your engines to use specific models and providers above. Kari will automatically apply those preferences when traversing this sequence.
+                These are saved routing preferences, not a guarantee of runtime availability. If all eligible attempts fail, Karen reports the failure.
               </p>
             </div>
           </div>

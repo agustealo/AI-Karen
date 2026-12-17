@@ -2695,3 +2695,249 @@ async def test_personal_credential_metadata_http_responses_are_private_no_store(
     assert consent.json()["runtime_authorized"] is False
     vault.get_owned_credential.assert_awaited_once_with(credential_id, tenant, "alice")
 
+
+
+@pytest.fixture
+def isolated_expression_config(monkeypatch: pytest.MonkeyPatch):
+    """Use real normalization/projection with isolated persisted config."""
+    from copy import deepcopy
+    from importlib import import_module
+
+    module = import_module("ai_karen_engine.config.config_manager")
+    config = {
+        "active_engine": "local",
+        "enabled_engines": ["local"],
+        "fallback_order": ["local", "ollama", "cloud"],
+        "engines": {
+            "local": {
+                "enabled": True,
+                "base_url": "https://private.example/path?secret=CONFIG-SECRET",
+                "note": "SECRET-NOTE",
+                "metadata": {
+                    "preferred_provider": "ollama",
+                    "preferred_model": "qwen2.5:7b",
+                    "api_key": "SECRET-KEY",
+                    "custom_headers": {"Authorization": "SECRET-HEADER"},
+                },
+            },
+        },
+        "policies": {"allow_external": False},
+    }
+    writes = []
+
+    def read(section, default=None):
+        assert section == "expression"
+        return deepcopy(config)
+
+    def write(updates):
+        assert set(updates) == {"expression"}
+        config.clear()
+        config.update(deepcopy(updates["expression"]))
+        writes.append(deepcopy(config))
+        return {"expression": deepcopy(config)}
+
+    monkeypatch.setattr(module.config_manager, "get_config_value", read)
+    monkeypatch.setattr(module, "update_config", write)
+    return config, writes
+
+
+@pytest.mark.parametrize("roles,environment,count,tenant", [
+    (["user"], "development", 1, TEST_TENANT_ID),
+    (["admin"], "production", 1, TEST_TENANT_ID),
+    (["admin"], "development", 2, TEST_TENANT_ID),
+    (["admin"], "development", None, TEST_TENANT_ID),
+    (["super_admin"], "production", 1, "invalid"),
+])
+@pytest.mark.asyncio
+async def test_expression_shared_mutation_denied_before_config_access(
+    monkeypatch, roles, environment, count, tenant,
+):
+    from importlib import import_module
+    from ai_karen_engine.database import tenant_manager
+
+    module = import_module("ai_karen_engine.config.config_manager")
+    monkeypatch.setattr(AuthConfig, "_environment", environment)
+
+    async def tenant_count():
+        if count is None:
+            raise RuntimeError("tenant count unavailable")
+        return count
+
+    def denied(*args, **kwargs):
+        pytest.fail("Denied Expression mutation touched shared configuration")
+
+    monkeypatch.setattr(tenant_manager, "count_active_tenants", tenant_count)
+    monkeypatch.setattr(module.config_manager, "get_config_value", denied)
+    monkeypatch.setattr(module, "update_config", denied)
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_expression_settings(
+            settings_routes.ExpressionSettingsUpdateRequest(active_engine="cloud"),
+            current_user={"roles": roles, "tenant_id": tenant},
+        )
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_expression_shared_mutation_requires_active_tenant(
+    monkeypatch, isolated_expression_config,
+):
+    from ai_karen_engine.database import tenant_manager
+
+    async def missing_tenant(tenant_id):
+        raise tenant_manager.ActiveTenantNotFound(tenant_id)
+
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", missing_tenant)
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_expression_settings(
+            settings_routes.ExpressionSettingsUpdateRequest(active_engine="cloud"),
+            current_user={"roles": ["super_admin"], "tenant_id": TEST_TENANT_ID},
+        )
+    assert exc.value.status_code == 404
+    assert isolated_expression_config[1] == []
+
+
+@pytest.mark.asyncio
+async def test_expression_read_projection_uses_normalized_config_not_raw_metadata(
+    monkeypatch, isolated_expression_config, tenant_model_settings_store,
+):
+    config, writes = isolated_expression_config
+    config["active_engine"] = "builtin"
+    config["fallback_order"] = ["builtin", "local", "removed", "cloud"]
+    monkeypatch.setattr(AuthConfig, "_environment", "production")
+    receipt = await settings_routes.get_expression_settings(
+        current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID},
+    )
+    assert receipt["can_manage_runtime"] is False
+    assert receipt["active_engine"] == "local"
+    assert receipt["enabled_engines"] == ["local"]
+    assert receipt["fallback_order"] == ["local", "cloud"]
+    assert receipt["engines"]["local"]["metadata"] == {
+        "preferred_provider": "ollama", "preferred_model": "qwen2.5:7b"
+    }
+    assert "base_url" not in receipt["engines"]["local"]
+    assert "note" not in receipt["engines"]["local"]
+    assert "SECRET" not in repr(receipt)
+    assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_expression_authorized_pair_and_empty_fallback_are_read_back(
+    isolated_expression_config, authorized_infrastructure_actor, caplog,
+):
+    config, writes = isolated_expression_config
+    request = settings_routes.ExpressionSettingsUpdateRequest(
+        fallback_order=[],
+        engine_configs={
+            "local": {"metadata": {"preferred_provider": "ollama", "preferred_model": "qwen2.5:3b"}}
+        },
+    )
+    receipt = await settings_routes.update_expression_settings(
+        request, current_user=authorized_infrastructure_actor,
+    )
+    assert receipt["can_manage_runtime"] is True
+    assert receipt["active_engine"] == "local"
+    assert receipt["fallback_order"] == []
+    assert receipt["engines"]["local"]["metadata"] == {
+        "preferred_provider": "ollama", "preferred_model": "qwen2.5:3b",
+    }
+    assert config["engines"]["local"]["metadata"]["api_key"] == "SECRET-KEY"
+    assert len(writes) == 1
+    assert "SECRET" not in caplog.text
+    assert "SECRET" not in repr(receipt)
+
+
+@pytest.mark.asyncio
+async def test_expression_availability_updates_both_config_representations(
+    isolated_expression_config, authorized_infrastructure_actor,
+):
+    config, writes = isolated_expression_config
+    receipt = await settings_routes.update_expression_settings(
+        settings_routes.ExpressionSettingsUpdateRequest(
+            engine_configs={"local": {"enabled": False}, "cloud": {"enabled": True}}
+        ),
+        current_user=authorized_infrastructure_actor,
+    )
+    assert receipt["enabled_engines"] == ["cloud"]
+    assert receipt["engines"]["local"]["enabled"] is False
+    assert receipt["engines"]["cloud"]["enabled"] is True
+    assert config["enabled_engines"] == ["cloud"]
+    assert config["policies"]["allow_external"] is False
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("payload", [
+    {"active_engine": "builtin"},
+    {"fallback_order": ["local", "local"]},
+    {"engine_configs": {"unknown": {"enabled": True}}},
+    {"enabled_engines": ["local"], "engine_configs": {"local": {"enabled": False}}},
+    {"engine_configs": {"local": {"metadata": {"preferred_provider": "auto", "preferred_model": "some-model"}}}},
+])
+@pytest.mark.asyncio
+async def test_expression_invalid_configuration_does_not_persist(
+    payload, isolated_expression_config, authorized_infrastructure_actor,
+):
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_expression_settings(
+            settings_routes.ExpressionSettingsUpdateRequest(**payload),
+            current_user=authorized_infrastructure_actor,
+        )
+    assert exc.value.status_code == 422
+    assert isolated_expression_config[1] == []
+
+
+@pytest.mark.parametrize("payload", [
+    {"engine_configs": {"local": {"base_url": "https://untrusted.invalid"}}},
+    {"engine_configs": {"local": {"metadata": {"api_key": "secret"}}}},
+    {"engine_configs": {"local": {"metadata": {"preferred_model": "only-model"}}}},
+    {"engine_configs": {"local": {"enabled": "true"}}},
+    {"allow_external": "true"},
+    {"tenant_id": TEST_TENANT_ID},
+    {"fallback_order": ["local"] * 6},
+])
+def test_expression_request_rejects_unsupported_or_coerced_fields(payload):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        settings_routes.ExpressionSettingsUpdateRequest.model_validate(payload)
+
+
+@pytest.mark.asyncio
+async def test_expression_write_failure_redacts_config_and_exception(
+    monkeypatch, isolated_expression_config, authorized_infrastructure_actor, caplog,
+):
+    from importlib import import_module
+
+    module = import_module("ai_karen_engine.config.config_manager")
+
+    def failed_write(updates):
+        raise RuntimeError("SECRET-EXCEPTION")
+
+    monkeypatch.setattr(module, "update_config", failed_write)
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_expression_settings(
+            settings_routes.ExpressionSettingsUpdateRequest(active_engine="cloud"),
+            current_user=authorized_infrastructure_actor,
+        )
+    assert exc.value.status_code == 503
+    assert "SECRET" not in str(exc.value.detail)
+    assert "SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_expression_read_failure_is_not_default_success(
+    monkeypatch, tenant_model_settings_store, isolated_expression_config, caplog,
+):
+    from importlib import import_module
+    module = import_module("ai_karen_engine.config.config_manager")
+
+    def failed_read(*args, **kwargs):
+        raise RuntimeError("SECRET-READ")
+
+    monkeypatch.setattr(module.config_manager, "get_config_value", failed_read)
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.get_expression_settings(
+            current_user={"roles": ["user"], "tenant_id": TEST_TENANT_ID},
+        )
+    assert exc.value.status_code == 503
+    assert "SECRET" not in str(exc.value.detail)
+    assert "SECRET" not in caplog.text

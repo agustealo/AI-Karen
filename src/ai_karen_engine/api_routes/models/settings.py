@@ -223,13 +223,25 @@ class ProviderSettingsValidationRequest(BaseModel):
     base_url: Optional[str] = None
 
 
+class ExpressionEngineMetadataUpdate(BaseModel):
+    """Only routing preferences belong to shared Expression settings."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    preferred_provider: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    preferred_model: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/@+\-]*$")
+
+
+class ExpressionEngineUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: Optional[bool] = None
+    metadata: Optional[ExpressionEngineMetadataUpdate] = None
+
+
 class ExpressionEngineStatus(BaseModel):
     enabled: bool
     fallback_eligible: bool
     type: str
-    note: Optional[str] = None
-    base_url: Optional[str] = None
-    metadata: Dict[str, Any] = Field(default_factory=dict)
+    metadata: Dict[str, str] = Field(default_factory=dict)
 
 
 class ExpressionSettingsResponse(BaseModel):
@@ -239,62 +251,78 @@ class ExpressionSettingsResponse(BaseModel):
     allow_third_party: bool
     allow_external: bool
     engines: Dict[str, ExpressionEngineStatus]
+    can_manage_runtime: bool
 
 
 class ExpressionSettingsUpdateRequest(BaseModel):
-    active_engine: Optional[str] = None
-    enabled_engines: Optional[List[str]] = None
-    fallback_order: Optional[List[str]] = None
+    model_config = ConfigDict(extra="forbid", strict=True)
+    active_engine: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    enabled_engines: Optional[List[str]] = Field(default=None, max_length=5)
+    fallback_order: Optional[List[str]] = Field(default=None, max_length=5)
     allow_third_party: Optional[bool] = None
     allow_external: Optional[bool] = None
-    engine_configs: Optional[Dict[str, Dict[str, Any]]] = None
+    engine_configs: Optional[Dict[str, ExpressionEngineUpdate]] = Field(default=None, max_length=5)
+
+
+def _project_expression_settings(*, can_manage_runtime: bool) -> Dict[str, Any]:
+    from ai_karen_engine.core.expression.settings import ExpressionSettings
+
+    # Use the same configuration normalization as runtime, never the raw
+    # configuration dictionary. This is saved configuration, not proof of
+    # live engine health, permission or execution on another worker.
+    configured = ExpressionSettings.load_from_config(strict=True)
+    engines = {}
+    for engine_id, cfg in configured.engines.items():
+        metadata = cfg.metadata if isinstance(cfg.metadata, dict) else {}
+        preferences = {
+            key: value for key, limit in (("preferred_provider", 64), ("preferred_model", 255))
+            if isinstance((value := metadata.get(key)), str)
+            and 0 < len(value) <= limit and value == value.strip()
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]*", value)
+            and "://" not in value
+        }
+        engines[engine_id] = {
+            "enabled": cfg.enabled is True,
+            "fallback_eligible": cfg.fallback_eligible is True,
+            "type": cfg.type,
+            "metadata": preferences,
+        }
+    return {
+        "active_engine": configured.active_engine,
+        "enabled_engines": [eid for eid, cfg in engines.items() if cfg["enabled"]],
+        # Unregistered entries cannot be attempted by the gateway. Do not
+        # advertise them as registered choices or an emergency static engine.
+        "fallback_order": [
+            eid for eid in configured.engine_fallback_order if eid in engines
+        ],
+        "allow_third_party": configured.policies.allow_third_party_engines is True,
+        "allow_external": configured.policies.allow_external_engines is True,
+        "engines": engines,
+        "can_manage_runtime": can_manage_runtime,
+    }
 
 
 @router.get("/expression", response_model=ExpressionSettingsResponse)
 async def get_expression_settings(
     current_user: Any = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Get the current expression engine settings."""
+    """Get a bounded, tenant-authenticated view of shared Expression settings."""
+    tenant_id = _require_model_settings_tenant_uuid(current_user)
+    await _load_tenant_model_settings(tenant_id)
     try:
-        from ai_karen_engine.config.config_manager import config_manager
-        from ai_karen_engine.core.expression.settings import ExpressionSettings
+        await _require_shared_provider_mutation(current_user)
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_403_FORBIDDEN:
+            raise
+        can_manage = False
+    else:
+        can_manage = True
 
-        # Always use the standardized defaults as base
-        defaults = ExpressionSettings()
-        expr_cfg = config_manager.get_config_value("expression", default={})
-
-        # Build response, preferring persisted config over code defaults
-        engines_data = {}
-        for eid, cfg in defaults.engines.items():
-            persistent_cfg = expr_cfg.get("engines", {}).get(eid, {})
-            engines_data[eid] = {
-                "enabled": persistent_cfg.get("enabled", cfg.enabled),
-                "fallback_eligible": persistent_cfg.get(
-                    "fallback_eligible", cfg.fallback_eligible
-                ),
-                "type": cfg.type,
-                "note": persistent_cfg.get("note") or cfg.note,
-                "base_url": persistent_cfg.get("base_url") or cfg.base_url,
-                "metadata": persistent_cfg.get("metadata") or cfg.metadata or {},
-            }
-
-        return {
-            "active_engine": expr_cfg.get("active_engine", defaults.active_engine),
-            "enabled_engines": expr_cfg.get(
-                "enabled_engines", [e for e, c in engines_data.items() if c["enabled"]]
-            ),
-            "fallback_order": expr_cfg.get("fallback_order", defaults.engine_fallback_order),
-            "allow_third_party": expr_cfg.get("policies", {}).get(
-                "allow_third_party", defaults.policies.allow_third_party_engines
-            ),
-            "allow_external": expr_cfg.get("policies", {}).get(
-                "allow_external", defaults.policies.allow_external_engines
-            ),
-            "engines": engines_data,
-        }
-    except Exception as e:
-        logger.exception(f"Failed to get expression settings: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    try:
+        return _project_expression_settings(can_manage_runtime=can_manage)
+    except Exception as exc:
+        logger.warning("expression_settings_read_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Expression settings unavailable") from None
 
 
 @router.put("/expression", response_model=ExpressionSettingsResponse)
@@ -302,42 +330,86 @@ async def update_expression_settings(
     request: ExpressionSettingsUpdateRequest,
     current_user: Any = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """Update the expression engine settings."""
-    logger.info(f"Updating expression settings: {request}")
-    # check if user is admin
-    roles = (current_user.get("roles", []) if isinstance(current_user, dict) else getattr(current_user, "roles", []))
-    if "admin" not in roles and "super_admin" not in roles:
-        logger.warning(f"Unauthorized expression settings update attempt by {current_user}")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin privileges required to update expression settings",
-        )
+    """Update shared configuration only under the canonical platform authority."""
+    tenant_id = await _require_shared_provider_mutation(current_user)
+    await _load_tenant_model_settings(tenant_id)
 
-    from ai_karen_engine.config.config_manager import config_manager
-
-    expr_cfg = config_manager.get_config_value("expression", default={})
-    logger.debug(f"Current expression config: {expr_cfg}")
+    from ai_karen_engine.config.config_manager import config_manager, update_config
+    from ai_karen_engine.core.expression.settings import ExpressionSettings
 
     try:
+        expr_cfg = deepcopy(config_manager.get_config_value("expression", default={}))
+        configured = ExpressionSettings.load_from_config(strict=True)
+        known = set(configured.engines)
+        requested_ids = (
+            ([request.active_engine] if request.active_engine is not None else [])
+            + (request.enabled_engines or [])
+            + (request.fallback_order or [])
+            + list(request.engine_configs or {})
+        )
+        if any(eid not in known for eid in requested_ids):
+            raise HTTPException(status_code=422, detail="Unknown expression engine")
+        if any(
+            ids is not None and len(set(ids)) != len(ids)
+            for ids in (request.enabled_engines, request.fallback_order)
+        ):
+            raise HTTPException(status_code=422, detail="Duplicate expression engine")
+
         if request.active_engine is not None:
             expr_cfg["active_engine"] = request.active_engine
 
-        if request.enabled_engines is not None:
-            expr_cfg["enabled_engines"] = request.enabled_engines
+        # The runtime reads both the engine flags and enabled_engines. Keep
+        # them in agreement for an explicit availability change, otherwise
+        # enabled_engines can silently undo a saved toggle.
+        enabled_patches = {
+            eid: patch.enabled for eid, patch in (request.engine_configs or {}).items()
+            if patch.enabled is not None
+        }
+        if request.enabled_engines is not None and enabled_patches:
+            raise HTTPException(status_code=422, detail="Choose one engine availability update")
+        if request.enabled_engines is not None or enabled_patches:
+            enabled = (
+                set(request.enabled_engines) if request.enabled_engines is not None
+                else {eid for eid, cfg in configured.engines.items() if cfg.enabled is True}
+            )
+            for eid, value in enabled_patches.items():
+                if value:
+                    enabled.add(eid)
+                else:
+                    enabled.discard(eid)
+            current_engines = expr_cfg.setdefault("engines", {})
+            for eid in known:
+                current_engines.setdefault(eid, {})["enabled"] = eid in enabled
+            # Older on-disk configurations may still contain the alias.
+            # Keep its availability consistent without reintroducing it in
+            # the API or exposing a new retired-engine option.
+            if "builtin" in current_engines:
+                current_engines["builtin"]["enabled"] = "local" in enabled
+            expr_cfg["enabled_engines"] = [eid for eid in configured.engines if eid in enabled]
 
         if request.fallback_order is not None:
-            # Enforce max 4 engines + Emergency Static rule implicitly in gateway
             expr_cfg["fallback_order"] = request.fallback_order
 
         if request.engine_configs is not None:
             current_engines = expr_cfg.get("engines", {})
-            for eid, updates in request.engine_configs.items():
+            for eid, patch in request.engine_configs.items():
+                if (
+                    patch.metadata is not None
+                    and (
+                        (patch.metadata.preferred_provider == "auto" and patch.metadata.preferred_model != "auto")
+                        or "://" in patch.metadata.preferred_model
+                    )
+                ):
+                    raise HTTPException(status_code=422, detail="Choose a provider for a specific model")
+                updates = patch.model_dump(exclude_unset=True, exclude_none=True)
                 existing = current_engines.get(eid, {})
-                # Deep merge simple fields and metadata
                 current_engines[eid] = {**existing, **updates}
-                if "metadata" in updates and "metadata" in existing:
-                     current_engines[eid]["metadata"] = {**existing["metadata"], **updates["metadata"]}
+                if "metadata" in updates:
+                    current_engines[eid]["metadata"] = {
+                        **existing.get("metadata", {}), **updates["metadata"]
+                    }
             expr_cfg["engines"] = current_engines
+
         if request.allow_third_party is not None or request.allow_external is not None:
             policies = expr_cfg.get("policies", {})
             if request.allow_third_party is not None:
@@ -346,14 +418,15 @@ async def update_expression_settings(
                 policies["allow_external"] = request.allow_external
             expr_cfg["policies"] = policies
 
-        from ai_karen_engine.config.config_manager import update_config
-        logger.info(f"Saving updated expression config: {expr_cfg}")
         update_config({"expression": expr_cfg})
-
-        return await get_expression_settings(current_user=current_user)
-    except Exception as e:
-        logger.exception(f"Failed to update expression settings: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        return _project_expression_settings(can_manage_runtime=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # Configuration and exception messages may contain endpoint secrets.
+        # Never log or return the submitted or persisted configuration.
+        logger.warning("expression_settings_write_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(status_code=503, detail="Expression settings update unavailable") from None
 
 
 class ProviderSettingsValidationResponse(BaseModel):

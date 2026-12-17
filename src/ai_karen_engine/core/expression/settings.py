@@ -95,7 +95,7 @@ class ExpressionSettings:
     deployment_profile: str = "desktop_local"
 
     @classmethod
-    def load_from_config(cls) -> ExpressionSettings:
+    def load_from_config(cls, *, strict: bool = False) -> ExpressionSettings:
         """Load expression settings from the canonical global config manager."""
         try:
             from ai_karen_engine.config.config_manager import config_manager
@@ -123,9 +123,11 @@ class ExpressionSettings:
                 for engine_id in configured_fallbacks
                 if engine_id != "disabled"
             ]
+            # Explicitly clearing fallback is a real preference. Do not
+            # restore default candidates after the user removes every step.
             settings.engine_fallback_order = list(
                 dict.fromkeys(settings.engine_fallback_order)
-            ) or ["local", "cloud"]
+            )
 
             settings.local_first_mode = expr_cfg.get(
                 "local_first_mode", settings.local_first_mode
@@ -210,8 +212,10 @@ class ExpressionSettings:
                 fallback=settings.policies.default_timeout_ms,
             )
             return settings
-        except Exception:
-            logger.exception("Failed to load expression settings; using safe defaults")
+        except Exception as exc:
+            if strict:
+                raise
+            logger.warning("Failed to load expression settings; using safe defaults (%s)", type(exc).__name__)
             return cls()
 
 
