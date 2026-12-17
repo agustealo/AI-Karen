@@ -421,6 +421,20 @@ def test_user_name_is_usable_even_when_durable_memory_is_missing():
     assert meta["evidence_sufficiency"] == "supported"
 
 
+def test_confirmed_self_name_correction_supersedes_previous_conversation_assertion():
+    answer, meta = response(
+        "preferred_name", ctx(
+            ("user", "My name is Alice"),
+            ("user", "correction: i am andrea thats my name"),
+            ("user", "Whats my name?"),
+        ),
+    )
+    assert "andrea" in answer.casefold()
+    assert "alice" not in answer.casefold()
+    assert meta["evidence_sufficiency"] == "supported"
+    assert meta["response_source"] == "authorized_conversation_evidence"
+
+
 @pytest.mark.parametrize("question,attribute", [
     ("what my fav color?", "favorite_color"),
     ("What's my favorite color?", "favorite_color"),

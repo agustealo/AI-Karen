@@ -62,6 +62,32 @@ def test_confirmed_self_name_is_a_direct_preferred_name_attribution():
     )
 
 
+def test_correction_framed_confirmed_self_name_emits_correction_signal():
+    for utterance, expected in (
+        ("correction: i am andrea thats my name", "andrea"),
+        ("Actually I am Andrea thats my name", "Andrea"),
+        ("To correct myself: I am Andrea Smith that's my name", "Andrea Smith"),
+    ):
+        names = [
+            signal for signal in classify_explicit_user_memory(utterance)
+            if signal.metadata.get("attribute") == "preferred_name"
+        ]
+        assert len(names) == 1, utterance
+        assert names[0].metadata["normalized_value"] == expected
+        assert names[0].metadata["explicit_correction"] is True
+        assert not is_explicit_memory_save_request(utterance)
+    for utterance in (
+        "correction: i am not Andrea thats my name",
+        'correction: I said "I am Andrea thats my name"',
+        "correction: i am Andrea and someone else thats my name",
+        "correction: i am Andrea, thats my name",
+    ):
+        assert not any(
+            signal.metadata.get("attribute") == "preferred_name"
+            for signal in classify_explicit_user_memory(utterance)
+        ), utterance
+
+
 def test_unconfirmed_and_hedged_self_statements_are_not_names():
     """R13: bare states, occupations, negatives and hedged claims never
     become asserted preferred_name evidence."""

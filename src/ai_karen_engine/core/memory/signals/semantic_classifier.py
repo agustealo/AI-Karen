@@ -279,6 +279,15 @@ def classify_explicit_user_memory(text: str) -> list[MemorySignal]:
 
     name_match = _NAME.search(normalized)
     confirmed_name_match = _SELF_NAME_WITH_CONFIRMATION.fullmatch(normalized)
+    if confirmed_name_match is None and is_direct_profile_correction(
+        normalized, "preferred_name"
+    ):
+        # The correction grammar already verifies atomic, self-authored
+        # attribution. Reuse its clause rather than classifying a second
+        # independent correction grammar or expanding write authorization.
+        clause = explicit_self_correction_clause(normalized)
+        if clause is not None:
+            confirmed_name_match = _SELF_NAME_WITH_CONFIRMATION.fullmatch(clause)
     if name_match or confirmed_name_match:
         # A trailing request to remember the assertion is an instruction,
         # not part of the person's name.
