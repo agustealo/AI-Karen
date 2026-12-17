@@ -5390,6 +5390,7 @@ class ChatRuntime:
         manufactures its own authorization.
         """
         ctx = request.context
+        selection = request.admitted_model_selection()
         if request.model_connection_scope == "personal":
             from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer, PolicyDecision
 
@@ -5406,6 +5407,11 @@ class ChatRuntime:
                 "model.personal_key.execute" not in plan.allowed_capabilities
                 or plan.provider_constraints.get("provider") != request.preferred_provider
                 or plan.provider_constraints.get("model") != request.preferred_model
+                or (selection is not None and plan.provider_constraints.get("personal_model_credential") != {
+                    "credential_id": str(selection.credential_id),
+                    "provider_id": selection.provider,
+                    "model_id": selection.model,
+                })
                 or plan.degraded_allowed is not False
                 or not issuance[0].verifies_chat_model_policy(context=ctx, plan=plan)
             ):

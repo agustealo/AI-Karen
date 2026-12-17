@@ -21,6 +21,7 @@ from ai_karen_engine.core.logging import get_structured_logger
 from ai_karen_engine.core.model_runtime.provider_contracts import NativeRetirementUnverified
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
+    PersonalModelAdmissionDenied,
     ChatStreamChunk,
     ChatStreamEventType,
 )
@@ -79,6 +80,34 @@ class ChatRunCoordinator:
         # Reauthorize against the canonical repository at run-admission time.
         # Ingress verification alone must not become the execution authority.
         await get_conversation_runtime_gateway().require_owned_conversation(context)
+        if model_selection is not None:
+            if type(model_selection) is not ChatRunModelSelection:
+                raise ValueError("invalid_chat_run_model_selection")
+            if model_selection.scope == "personal":
+                # A requested UUID is only a locator. Verify the current owned,
+                # consented metadata before committing it; policy and secret
+                # release independently revalidate at execution time.
+                from ai_karen_engine.core.expression.settings import (
+                    get_expression_settings, personal_model_external_policy_allowed,
+                )
+                from ai_karen_engine.services.identity_vault.credential_vault_service import (
+                    get_credential_vault_service,
+                )
+
+                denial = "personal_model_chat_admission_denied"
+                if not personal_model_external_policy_allowed(get_expression_settings().policies):
+                    raise PersonalModelAdmissionDenied(denial)
+                try:
+                    await context.revalidate_runtime_attachment_session()
+                    candidate = await get_credential_vault_service().find_unambiguous_owned_model_key_candidate(
+                        context=context, provider_id=model_selection.provider,
+                        consented_model_id=model_selection.model,
+                        expected_credential_id=model_selection.credential_id,
+                    )
+                except PermissionError:
+                    raise PersonalModelAdmissionDenied(denial) from None
+                if candidate != model_selection.credential_id:
+                    raise PersonalModelAdmissionDenied(denial)
         lease = await self._repository.admit(
             tenant_id=context.tenant_id,
             user_id=context.user_id,
@@ -134,6 +163,40 @@ class ChatRunCoordinator:
             conversation_id=context.require_conversation_id(),
             submission_id=submission_id,
         )
+
+    async def read_submission_model_connection(
+        self, context: ChatExecutionContext, *, submission_id: str,
+    ) -> dict[str, Any]:
+        """Owner-only selection recovery; current consent is not model availability."""
+        context.require_authenticated_user()
+        await get_conversation_runtime_gateway().require_owned_conversation(context)
+        # Private credential locator metadata requires a fresh session witness.
+        await context.revalidate_runtime_attachment_session()
+        source, source_id, selection = await self._repository.read_submission_model_connection(
+            tenant_id=context.tenant_id, user_id=context.user_id,
+            conversation_id=context.require_conversation_id(), submission_id=submission_id,
+        )
+        connection_check = "not_applicable"
+        if selection is not None and selection.scope == "personal":
+            from ai_karen_engine.core.expression.settings import (
+                get_expression_settings, personal_model_external_policy_allowed,
+            )
+            from ai_karen_engine.services.identity_vault.credential_vault_service import (
+                get_credential_vault_service,
+            )
+            connection_check = "unavailable"
+            if personal_model_external_policy_allowed(get_expression_settings().policies):
+                candidate = await get_credential_vault_service().find_unambiguous_owned_model_key_candidate(
+                    context=context, provider_id=selection.provider,
+                    consented_model_id=selection.model, expected_credential_id=selection.credential_id,
+                )
+                if candidate == selection.credential_id:
+                    connection_check = "current_consent"
+        return {
+            "binding_source": source, "source_submission_id": source_id,
+            "model_connection_selection": selection,
+            "connection_check": connection_check,
+        }
 
     async def read_failed_draft_revision(
         self, context: ChatExecutionContext, *, submission_id: str,

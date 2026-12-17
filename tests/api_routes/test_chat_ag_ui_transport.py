@@ -550,12 +550,16 @@ async def test_ag_ui_rejects_unpaired_or_untrusted_model_hints(hints):
 @pytest.mark.asyncio
 async def test_ag_ui_capabilities_are_derived_from_canonical_feature_flag(monkeypatch):
     """Transport discovery is an authenticated config projection, never fake health."""
+    from ai_karen_engine.core.expression import settings
+    monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(policies=object()))
+    monkeypatch.setattr(settings, "personal_model_external_policy_allowed", lambda _: False)
     identity = {"user_id": USER, "tenant_id": TENANT_A}
     assert (
         await chat_ingress.get_ag_ui_transport_capabilities(user=identity)
     ) == {
         "enabled": True, "governed_history": False, "observed_event_journal": False,
         "attachment_draft_submission": False,
+        "personal_model_submission": False,
     }
     monkeypatch.setattr(
         chat_ingress,
@@ -567,6 +571,7 @@ async def test_ag_ui_capabilities_are_derived_from_canonical_feature_flag(monkey
     ) == {
         "enabled": False, "governed_history": False, "observed_event_journal": False,
         "attachment_draft_submission": False,
+        "personal_model_submission": False,
     }
     for bridge in (False, True):
         for durable in (False, True):
@@ -581,6 +586,30 @@ async def test_ag_ui_capabilities_are_derived_from_canonical_feature_flag(monkey
                 capabilities = await chat_ingress.get_ag_ui_transport_capabilities(user=identity)
                 assert capabilities["attachment_draft_submission"] is (bridge and durable and activated)
                 assert capabilities["governed_history"] is (bridge and durable)
+                assert capabilities["personal_model_submission"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge,durable,permitted,expected", [
+    (True, True, True, True),
+    (True, True, False, False),
+    (True, False, True, False),
+    (False, True, True, False),
+    (True, "true", True, False),
+])
+async def test_personal_model_submission_capability_is_config_only(
+    monkeypatch, bridge, durable, permitted, expected,
+):
+    from ai_karen_engine.core.expression import settings
+    monkeypatch.setattr(chat_ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=bridge, enable_ag_ui_durable_runs=durable),
+    ))
+    monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(policies=object()))
+    monkeypatch.setattr(settings, "personal_model_external_policy_allowed", lambda _: permitted)
+    result = await chat_ingress.get_ag_ui_transport_capabilities(
+        user={"user_id": USER, "tenant_id": TENANT_A},
+    )
+    assert result["personal_model_submission"] is expected
 
 
 @pytest.mark.asyncio
@@ -1208,7 +1237,7 @@ def test_direct_chat_personal_connection_scope_is_explicit_and_typed():
 
 
 @pytest.mark.asyncio
-async def test_ag_ui_rejects_personal_scope_until_durable_selection_binding(monkeypatch):
+async def test_ag_ui_rejects_personal_scope_without_exact_credential_locator(monkeypatch):
     fake = FakeRuntime()
     monkeypatch.setattr(chat_ingress, "get_chat_runtime", lambda: fake)
     with pytest.raises(HTTPException) as exc:
@@ -1222,3 +1251,100 @@ async def test_ag_ui_rejects_personal_scope_until_durable_selection_binding(monk
         )
     assert exc.value.status_code == 422
     assert fake.requests == []
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "valid", "legacy", "opaque", "missing_draft", "invalid_uuid", "shared_key",
+    "foreign", "revoked", "workspace", "transformed",
+])
+async def test_ag_ui_personal_selection_requires_owned_durable_admission(monkeypatch, case):
+    from uuid import uuid4
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.core.expression import settings
+    from ai_karen_engine.core.runtime import chat_run_lifecycle as lifecycle
+    from ai_karen_engine.core.runtime import conversation_runtime_gateway as gateway
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunLease, ChatRunModelSelection
+    from ai_karen_engine.services.identity_vault import credential_vault_service
+
+    thread, credential = str(uuid4()), uuid4()
+    owned = SimpleNamespace(conversation=SimpleNamespace(id=thread, session_id="owned-session"))
+    ownership = SimpleNamespace(
+        get_owned_snapshot=AsyncMock(return_value=owned),
+        require_owned_conversation=AsyncMock(return_value=owned),
+    )
+    if case == "foreign":
+        ownership.get_owned_snapshot.side_effect = PermissionError("foreign")
+    monkeypatch.setattr(gateway, "get_conversation_runtime_gateway", lambda: ownership)
+    monkeypatch.setattr(lifecycle, "get_conversation_runtime_gateway", lambda: ownership)
+    monkeypatch.setattr(chat_ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=case != "legacy"),
+    ))
+    monkeypatch.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(policies=object()))
+    monkeypatch.setattr(settings, "personal_model_external_policy_allowed", lambda _: True)
+    candidate = AsyncMock(return_value=None if case == "revoked" else credential)
+    monkeypatch.setattr(credential_vault_service, "get_credential_vault_service",
+                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=candidate))
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_attachment_session", AsyncMock())
+    if case == "transformed":
+        monkeypatch.setattr(chat_ingress.SecurityValidator, "validate_user_input",
+                            staticmethod(lambda value, **kwargs: "Transformed"))
+    repo = AsyncMock()
+
+    async def admit(**kwargs):
+        assert kwargs["tenant_id"] == TENANT_A and kwargs["user_id"] == USER
+        assert kwargs["model_selection"] == ChatRunModelSelection("personal", "openai", "m1", credential)
+        return ChatRunLease(
+            execution_id=str(uuid4()), lease_token=str(uuid4()),
+            **{k: v for k, v in kwargs.items()
+               if k not in {"submitted_text", "submitted_attachment_references"}},
+        )
+
+    repo.admit.side_effect = admit
+    coordinator = lifecycle.ChatRunCoordinator(repo)
+    monkeypatch.setattr(chat_ingress, "get_chat_run_coordinator", lambda: coordinator)
+    projected = []
+
+    async def capture(runtime_request, *, thread_id, run_id, run_lease):
+        projected.append(runtime_request)
+        assert runtime_request.runtime_run_lease is run_lease
+        assert runtime_request.admitted_model_selection() == run_lease.model_selection
+        assert runtime_request.model_connection_scope == "personal"
+        assert str(credential) not in str(runtime_request.metadata)
+        yield ": test handoff\n\n"
+
+    monkeypatch.setattr(chat_ingress, "_ag_ui_sse", capture)
+    hints = {
+        "preferred_llm_provider": "openai", "preferred_model": "m1",
+        "model_connection_scope": "shared" if case == "shared_key" else "personal",
+        "personal_credential_id": "invalid" if case == "invalid_uuid" else str(credential),
+    }
+    if case == "workspace":
+        hints["workspace_run_id"] = "unrelated"
+    req = agui_run(
+        threadId="opaque-session" if case == "opaque" else thread,
+        messages=[{"id": "opaque-turn" if case == "missing_draft" else "draft-v1-1",
+                   "role": "user", "content": "Hello"}],
+        forwardedProps=hints,
+    )
+    identity = {"user_id": USER, "tenant_id": TENANT_A, "is_active": True, "is_verified": True}
+    if case == "valid":
+        response = await chat_ingress.stream_ag_ui_chat(
+            request=req, http_request=SimpleNamespace(headers={}), user=identity,
+        )
+        assert "".join([part async for part in response.body_iterator]) == ": test handoff\n\n"
+        assert len(projected) == 1
+        repo.admit.assert_awaited_once()
+        candidate.assert_awaited_once()
+    else:
+        with pytest.raises(HTTPException) as error:
+            await chat_ingress.stream_ag_ui_chat(
+                request=req, http_request=SimpleNamespace(headers={}), user=identity,
+            )
+        assert error.value.status_code == (404 if case == "foreign" else 403 if case == "revoked" else 422)
+        repo.admit.assert_not_awaited()
+        assert not projected
+        if case != "revoked":
+            candidate.assert_not_awaited()

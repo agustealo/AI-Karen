@@ -44,7 +44,7 @@ function isReceipt(value: unknown): value is CredentialReceipt {
     (row.chat_consent_enabled !== true || Boolean(row.chat_consent_model_id));
 }
 
-/** Storage only. The existing backend owns eligibility, verification and secrets. */
+/** Credential storage and consent. The backend owns eligibility and execution authorization. */
 export default function PersonalModelCredentials({
   tenantId, userId, provider,
 }: {
@@ -230,7 +230,7 @@ export default function PersonalModelCredentials({
           observed.every(model => !model.includes(submittedKey)) ? [...new Set(observed)] : [];
         focus = { credentialId: result.id, provider: result.provider, models };
         setDiscovery(focus);
-        setNotice('Personal credential saved. Chat execution is not yet available through this connection.');
+        setNotice('Personal credential saved. Save model consent, then check Personal connections in chat for eligibility.');
       } else if ((operation === 'consent' || operation === 'optout') && row) {
         const enabled = operation === 'consent';
         const model = enabled ? selectedModel : null;
@@ -299,7 +299,7 @@ export default function PersonalModelCredentials({
         <h3 className="font-semibold">My provider credentials</h3>
         <p className="text-sm text-muted-foreground">
           Private API keys belong to your account, not the workspace connection below.
-          Saving a key verifies and stores it; personal-key chat execution is not yet available.
+          Saving a key verifies and stores it. Consent does not authorize execution; Karen checks eligibility in Personal connections and permission again when you send.
         </p>
       </div>
       {eligible && provider ? (

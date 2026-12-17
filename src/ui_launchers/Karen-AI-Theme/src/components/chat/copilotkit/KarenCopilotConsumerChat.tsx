@@ -259,7 +259,12 @@ export function KarenCopilotConsumerChat({
     isLoadingSessions,
     error: sessionError,
   } = useSession();
-  const [modelRequest, setModelRequest] = useState<ComposerModelRequest>(null);
+  const { user, isAuthenticated } = useAuth();
+  const modelPrincipal = isAuthenticated && user?.tenant_id && user?.user_id
+    ? captureApiPrincipalScope(user.tenant_id, user.user_id) : null;
+  const modelScope = JSON.stringify([modelPrincipal?.tenant_id, modelPrincipal?.user_id, modelPrincipal?.revision, currentSession?.id]);
+  const [scopedModelRequest, setScopedModelRequest] = useState<{ scope: string; request: ComposerModelRequest } | null>(null);
+  const modelRequest = modelPrincipal && scopedModelRequest?.scope === modelScope ? scopedModelRequest.request : null;
   const [runBusy, setRunBusy] = useState(false);
   const busyRef = useRef(false);
   const handleBusyChange = useCallback((busy: boolean) => {
@@ -267,8 +272,10 @@ export function KarenCopilotConsumerChat({
     setRunBusy(busy);
   }, []);
   const handleModelRequest = useCallback((request: ComposerModelRequest) => {
-    if (!busyRef.current) setModelRequest(request);
-  }, []);
+    if (request?.credentialId && workspaceRunId !== null) return;
+    if (!busyRef.current && modelPrincipal && isCurrentApiPrincipalScope(modelPrincipal))
+      setScopedModelRequest({ scope: modelScope, request });
+  }, [modelScope, modelPrincipal, workspaceRunId]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [navigationError, setNavigationError] = useState<string | null>(null);
   const [navigationBusy, setNavigationBusy] = useState(false);
@@ -286,7 +293,7 @@ export function KarenCopilotConsumerChat({
   }, [historyOpen]);
 
   useEffect(() => {
-    setModelRequest(null);
+    setScopedModelRequest(null);
     setManageOpen(false);
     setEditingTitle(false);
     setDeleteConfirm(false);
@@ -529,11 +536,13 @@ export function KarenCopilotConsumerChat({
               onSelectionChange={handleModelRequest}
               onOpenProviders={onOpenProviderSettings}
               disabled={runBusy}
+              personalConnectionsAllowed={workspaceRunId === null}
             />
           </section>
         }
         preferredProvider={modelRequest?.provider ?? null}
         preferredModel={modelRequest?.model ?? null}
+        personalCredentialId={modelRequest?.credentialId ?? null}
         workspaceRunId={workspaceRunId}
         onOpenAgents={strictInitialSession ? undefined : onOpenAgents}
         onOpenPlugins={strictInitialSession ? undefined : onOpenPlugins}

@@ -68,9 +68,9 @@ function validateCopilotRoute(request: NextRequest): NextResponse | null {
 }
 
 /** Transport validation only. Final thread ownership belongs to ChatRuntime. */
-async function validateRunEnvelope(request: NextRequest): Promise<NextResponse | null> {
+async function validateRunEnvelope(request: NextRequest): Promise<NextResponse | { personalRequested: boolean }> {
   if (request.method !== "POST" ||
-      request.nextUrl.pathname !== "/api/copilotkit/agent/default/run") return null;
+      request.nextUrl.pathname !== "/api/copilotkit/agent/default/run") return { personalRequested: false };
   let body: string;
   try {
     body = await request.clone().text();
@@ -102,7 +102,11 @@ async function validateRunEnvelope(request: NextRequest): Promise<NextResponse |
           Object.keys(run.state as object).length > 0))) {
     return NextResponse.json({ detail: "Unsupported AG-UI input" }, { status: 422 });
   }
-  return null;
+  const hints = run.forwardedProps;
+  return {
+    personalRequested: Boolean(hints && typeof hints === "object" && !Array.isArray(hints) &&
+      (hints as Record<string, unknown>).model_connection_scope === "personal"),
+  };
 }
 
 /**
@@ -115,6 +119,7 @@ async function readKarenAgUiCapabilities(
   headers: Record<string, string>,
 ): Promise<{
   governedHistory: boolean; observedEvents: boolean; attachmentDraftSubmission?: boolean;
+  personalModelSubmission: boolean;
 } | NextResponse> {
   let response: Response;
   try {
@@ -153,7 +158,13 @@ async function readKarenAgUiCapabilities(
         (attached === true && governed !== true))) {
       return NextResponse.json({ detail: "Invalid Karen transport capability response" }, { status: 503 });
     }
+    const personal = (flags as Record<string, unknown>).personal_model_submission;
+    if (personal !== undefined && (typeof personal !== "boolean" ||
+        (personal === true && governed !== true))) {
+      return NextResponse.json({ detail: "Invalid Karen transport capability response" }, { status: 503 });
+    }
     return {
+      personalModelSubmission: personal === true,
       governedHistory: governed === true, observedEvents: observed === true,
       ...(typeof attached === "boolean" ? { attachmentDraftSubmission: attached } : {}),
     };
@@ -174,8 +185,8 @@ async function verifyKarenAgUiEnabled(
 async function handle(request: NextRequest): Promise<Response> {
   const unavailable = validateCopilotRoute(request);
   if (unavailable) return unavailable;
-  const rejected = await validateRunEnvelope(request);
-  if (rejected) return rejected;
+  const envelope = await validateRunEnvelope(request);
+  if (envelope instanceof NextResponse) return envelope;
   // A missing or ineligible Vercel backend must be reported before attempting
   // session verification or spawning a CopilotKit SDK agent.
   let backendBaseUrl: string;
@@ -225,6 +236,12 @@ async function handle(request: NextRequest): Promise<Response> {
 
   const capabilities = await readKarenAgUiCapabilities(request, backendBaseUrl, auth.headers);
   if (capabilities instanceof NextResponse) return capabilities;
+  if (envelope.personalRequested && !capabilities.personalModelSubmission) {
+    // Never downgrade a personal request to an automatic/shared run.
+    return NextResponse.json({ detail: "Personal model submission is unavailable" }, {
+      status: 403, headers: { "Cache-Control": "no-store" },
+    });
+  }
 
   const retryTarget = ownedDraftRetryTarget(request);
   if (retryTarget && CONVERSATION_UUID.test(retryTarget.threadId)) {

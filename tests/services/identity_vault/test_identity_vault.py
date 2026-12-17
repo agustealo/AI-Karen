@@ -1749,8 +1749,8 @@ async def _personal_model_resolution_fixture(monkeypatch, *, tenant=None, creden
                         lambda: SimpleNamespace(get_personal_model_provider_endpoint=lambda provider: SimpleNamespace(
                             provider_id=provider, enabled=True, fallback_eligible=False)))
     monkeypatch.setattr(credential_vault_service, "get_credential_vault_service",
-                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=AsyncMock(
-                            return_value=credential_id)))
+                        lambda: SimpleNamespace(read_owned_model_key_authorization_snapshot=AsyncMock(
+                            return_value=(credential_id, "2026-01-01T00:00:00.000000+00:00"))))
     monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_attachment_session", AsyncMock())
     issuer = RuntimePolicyEnforcer()
     decision = await issuer.evaluate_personal_model_chat(
@@ -1891,6 +1891,7 @@ async def test_personal_model_credential_resolution_audit_commit_precedes_plaint
         id=credential_id, tenant_id=tenant, provider_id=provider_db_id,
         created_by="alice", credential_type="model_api_key", status="active",
         expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        updated_at=datetime.fromisoformat(plan.provider_constraints["personal_model_credential_revision"]),
         credential_metadata={
             "personal_model_chat_consent": {"enabled": True, "model_id": "gpt-4o-mini"},
         },
@@ -1967,6 +1968,7 @@ async def test_personal_model_credential_resolution_rejects_invalid_row_integrit
         id=credential_id, tenant_id=tenant, provider_id=provider_db_id,
         created_by="alice", credential_type="model_api_key", status="active",
         expires_at=None, secrets=[secret],
+        updated_at=datetime.fromisoformat(plan.provider_constraints["personal_model_credential_revision"]),
         credential_metadata={
             "personal_model_chat_consent": {"enabled": True, "model_id": "gpt-4o-mini"},
         },
@@ -1992,6 +1994,11 @@ async def test_personal_model_credential_resolution_rejects_invalid_row_integrit
     with pytest.raises(PermissionError, match="execution denied"):
         await service.resolve_authorized_personal_model_key(**kwargs)
     record.status = original
+    previous_revision = record.updated_at
+    record.updated_at = previous_revision + timedelta(microseconds=1)
+    with pytest.raises(PermissionError, match="execution denied"):
+        await service.resolve_authorized_personal_model_key(**kwargs)
+    record.updated_at = previous_revision
     record.expires_at = datetime.utcnow()  # Naive timestamps are not trusted.
     with pytest.raises(PermissionError, match="execution denied"):
         await service.resolve_authorized_personal_model_key(**kwargs)
@@ -2032,6 +2039,7 @@ async def test_personal_model_key_release_rechecks_current_owner_consent(
         id=credential_id, tenant_id=tenant, provider_id=provider_id,
         created_by="alice", credential_type="model_api_key", status="active",
         expires_at=None, credential_metadata=metadata,
+        updated_at=datetime.fromisoformat(plan.provider_constraints["personal_model_credential_revision"]),
         secrets=[SimpleNamespace(
             tenant_id=tenant, credential_id=credential_id,
             secret_type="api_key", encrypted_value="opaque-encrypted-text",
@@ -2692,4 +2700,60 @@ async def test_exact_owned_model_candidate_rejects_invalid_locator_and_missing_m
                 expected_credential_id=locator,
             )
     session.execute.assert_not_awaited()
+    session.commit.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+async def test_owned_consented_model_catalog_uses_same_scope_and_scanned_cursor():
+    from sqlalchemy.dialects import postgresql
+
+    tenant, _, context = _personal_model_owner_fixture()
+    class DriverUUID(uuid.UUID):
+        pass
+
+    first, second, third = (DriverUUID(int=i) for i in (2, 3, 4))
+    session = AsyncMock()
+    result = MagicMock()
+    result.all.return_value = [
+        (first, "openai", {"personal_model_chat_consent": {"enabled": True, "model_id": "m1"}}),
+        (second, "openai", {"personal_model_chat_consent": {"enabled": False, "model_id": "m2"}}),
+        (third, "openai", {}),
+    ]
+    session.execute.return_value = result
+    service = CredentialVaultService()
+    service.set_db_session(session)
+    candidates, cursor = await service.list_owned_consented_model_key_candidates(
+        context=context, limit=2, after=uuid.UUID(int=1),
+    )
+    assert candidates == [(first, "openai", "m1")]
+    assert cursor == second
+    assert type(cursor) is uuid.UUID
+    assert type(candidates[0][0]) is uuid.UUID
+    statement = session.execute.await_args.args[0]
+    sql = str(statement.compile(dialect=postgresql.dialect()))
+    where = str(statement.whereclause)
+    for fence in ("credentials.tenant_id", "credentials.created_by", "credentials.credential_type",
+                  "credentials.status", "credentials.expires_at", "identity_providers.tenant_id",
+                  "identity_providers.is_system", "identity_providers.enabled",
+                  "identity_providers.provider_type", "identity_providers.config", "credentials.id >"):
+        assert fence in where
+    assert "ORDER BY credentials.id" in sql
+    assert "credential_secrets" not in sql and "encrypted_value" not in sql
+    assert tenant in statement.compile(dialect=postgresql.dialect()).params.values()
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["00000000-0000-4000-8000-000000000001", uuid.UUID(int=0)])
+async def test_personal_catalog_rejects_invalid_database_locator(invalid):
+    _, _, context = _personal_model_owner_fixture()
+    session = AsyncMock()
+    result = MagicMock()
+    result.all.return_value = [(invalid, "openai", {})]
+    session.execute.return_value = result
+    service = CredentialVaultService()
+    service.set_db_session(session)
+    with pytest.raises(RuntimeError, match="Invalid personal model catalog row"):
+        await service.list_owned_consented_model_key_candidates(context=context)
     session.commit.assert_not_awaited()

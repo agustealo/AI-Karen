@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse, urlunparse
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from ai_karen_engine.auth.rbac_middleware import (
@@ -32,7 +32,8 @@ from ai_karen_engine.auth.rbac_middleware import (
 )
 from ai_karen_engine.services.admin.admin_provider_service import AdminProviderService
 
-from ai_karen_engine.auth.session import get_current_user
+from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
+from fastapi.responses import JSONResponse
 
 
 from ai_karen_engine.config.llm_provider_config import (
@@ -623,7 +624,15 @@ def _consumer_vault_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=503, detail="Credential Vault unavailable")
 
 
-@router.get("/credentials", response_model=ConsumerModelKeyList)
+def _personal_credential_no_store(response: Response) -> None:
+    """Keep owner-scoped credential metadata out of intermediary caches."""
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+@router.get(
+    "/credentials", response_model=ConsumerModelKeyList,
+    dependencies=[Depends(_personal_credential_no_store)],
+)
 async def list_consumer_model_keys(
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -651,7 +660,41 @@ async def list_consumer_model_keys(
     )
 
 
-@router.get("/credentials/{credential_id}", response_model=ConsumerModelKeyReceipt)
+@router.get("/credentials/chat-connections")
+async def list_consumer_chat_connections(
+    limit: int = Query(50, ge=1, le=100),
+    after: Optional[uuid.UUID] = Query(None),
+    current_user: Any = Depends(get_current_user_with_session_witness),
+) -> JSONResponse:
+    """Read-only personal chat candidates, using the original authenticated principal."""
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
+
+    tenant, actor = _consumer_key_identity(current_user)
+    if not isinstance(current_user, UserData):
+        raise HTTPException(status_code=403, detail="Verified authentication required")
+    if after is not None and after.int == 0:
+        raise HTTPException(status_code=422, detail="Invalid connection cursor")
+    context = ChatExecutionContext(
+        user_id=actor, tenant_id=str(tenant), request_id=str(uuid.uuid4()),
+        authenticated_user=current_user,
+    )
+    try:
+        receipt = await RuntimePolicyEnforcer.read_personal_model_connections(
+            context=context, limit=limit, after=after,
+        )
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Personal connections unavailable") from None
+    except Exception as exc:
+        raise _consumer_vault_error(exc) from None
+    return JSONResponse(content=receipt, headers={"Cache-Control": "private, no-store"})
+
+
+@router.get(
+    "/credentials/{credential_id}", response_model=ConsumerModelKeyReceipt,
+    dependencies=[Depends(_personal_credential_no_store)],
+)
 async def get_consumer_model_key(
     credential_id: uuid.UUID,
     current_user: Any = Depends(get_current_user),
@@ -674,7 +717,8 @@ async def get_consumer_model_key(
 
 
 @router.post(
-    "/credentials", response_model=ConsumerModelKeyCreationReceipt, status_code=201
+    "/credentials", response_model=ConsumerModelKeyCreationReceipt, status_code=201,
+    dependencies=[Depends(_personal_credential_no_store)],
 )
 async def create_consumer_model_key(
     payload: ConsumerModelKeyCreate,
@@ -752,6 +796,7 @@ async def create_consumer_model_key(
 @router.post(
     "/credentials/{credential_id}/chat-consent",
     response_model=ConsumerModelChatConsentReceipt,
+    dependencies=[Depends(_personal_credential_no_store)],
 )
 async def set_consumer_model_chat_consent(
     credential_id: uuid.UUID,

@@ -149,8 +149,13 @@ def personal_admission(monkeypatch):
     monkeypatch.setattr(provider_registry_service, "get_provider_registry_service",
                         lambda: SimpleNamespace(get_personal_model_provider_endpoint=lambda provider: SimpleNamespace(
                             provider_id=provider, enabled=True, fallback_eligible=False)))
+    async def snapshot(**kwargs):
+        locator = await candidate(**kwargs)
+        return (locator, "2026-01-01T00:00:00.000000+00:00") if locator is not None else None
+
     monkeypatch.setattr(credential_vault_service, "get_credential_vault_service",
-                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=candidate))
+                        lambda: SimpleNamespace(find_unambiguous_owned_model_key_candidate=candidate,
+                                                read_owned_model_key_authorization_snapshot=snapshot))
     monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_attachment_session", session)
     return SimpleNamespace(
         context=context, request=request, policies=policies, config=config,
@@ -178,6 +183,7 @@ async def test_personal_admission_commits_exact_credential_in_original_policy(pe
     assert plan.provider_constraints["personal_model_credential"] == {
         "credential_id": str(f.candidate.return_value), "provider_id": "openai", "model_id": "selected",
     }
+    assert plan.provider_constraints["personal_model_credential_revision"] == "2026-01-01T00:00:00.000000+00:00"
     assert plan.budget.max_model_calls == 1
     assert plan.budget.max_tool_calls == plan.budget.max_reasoning_steps == 0
     assert plan.budget.max_duration_ms == 1000
@@ -230,7 +236,7 @@ async def test_personal_admission_rejects_unqualified_or_untrusted_requests(pers
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["key", "model", "provider", "fallback", "capability", "budget"])
+@pytest.mark.parametrize("change", ["key", "revision", "model", "provider", "fallback", "capability", "budget"])
 async def test_issuer_rejects_substituted_personal_plan_before_initial_binding(personal_admission, change):
     from uuid import uuid4
 
@@ -239,6 +245,8 @@ async def test_issuer_rejects_substituted_personal_plan_before_initial_binding(p
     plan = decision.to_authorized_plan()
     if change == "key":
         plan.provider_constraints["personal_model_credential"]["credential_id"] = str(uuid4())
+    elif change == "revision":
+        plan.provider_constraints["personal_model_credential_revision"] = "substituted"
     elif change == "model":
         plan.provider_constraints["model"] = "different"
     elif change == "provider":
@@ -554,3 +562,249 @@ async def test_personal_issuer_requires_exact_expected_credential(personal_admis
             context=f.context, provider_id="openai", consented_model_id="selected",
             expected_credential_id=expected,
         )
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "valid", "missing_binding", "foreign_lease", "wrong_model", "shared_substitution",
+    "replacement_credential", "revoked", "changed_lease_after_issuance",
+])
+async def test_personal_pipeline_binds_original_issuer_to_durable_lease(personal_admission, monkeypatch, case):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from ai_karen_engine.core.runtime.chat_runtime_contract import PersonalModelAdmissionDenied
+    from ai_karen_engine.core.runtime.decision_pipeline import RuntimeDecisionPipeline
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+    from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunLease, ChatRunModelSelection
+
+    f = personal_admission
+    f.context.conversation_id = str(uuid4())
+    credential = f.candidate.return_value
+    selection = ChatRunModelSelection("personal", "openai", "selected", credential)
+    lease = ChatRunLease(
+        execution_id=str(uuid4()), lease_token=str(uuid4()),
+        tenant_id=f.context.tenant_id, user_id=f.context.user_id,
+        conversation_id=f.context.conversation_id, transport_run_id="run",
+        request_id=f.context.request_id, correlation_id=f.context.correlation_id,
+        submission_id="draft-v1-1", model_selection=selection,
+    )
+    if case == "missing_binding":
+        lease = replace(lease, model_selection=None)
+    elif case == "foreign_lease":
+        lease = replace(lease, user_id=str(uuid4()))
+    elif case == "replacement_credential":
+        f.candidate.return_value = uuid4()
+    elif case == "revoked":
+        f.candidate.return_value = None
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": "Hello"}], context=f.context,
+        preferred_provider="openai", preferred_model="other" if case == "wrong_model" else "selected",
+        model_connection_scope="shared" if case == "shared_substitution" else "personal",
+        runtime_run_lease=lease,
+    )
+    generic = AsyncMock(side_effect=AssertionError("must not substitute shared policy"))
+    monkeypatch.setattr(f.issuer, "evaluate", generic)
+    pipeline = RuntimeDecisionPipeline(policy=f.issuer)
+    cognitive = ExecutionDecision(
+        intent="general_assist", required_capabilities=["network_access"],
+        max_model_calls=2, max_steps=0, time_budget_ms=1000,
+    )
+    if case in {"valid", "changed_lease_after_issuance"}:
+        decision = await pipeline._evaluate_execution_policy(request, cognitive)
+        selected = pipeline._apply_execution_policy(cognitive, decision)
+        f.candidate.assert_awaited_once_with(
+            context=f.context, provider_id="openai", consented_model_id="selected",
+            expected_credential_id=credential,
+        )
+        if case == "changed_lease_after_issuance":
+            request.runtime_run_lease = replace(lease, model_selection=replace(selection, credential_id=uuid4()))
+            with pytest.raises(PersonalModelAdmissionDenied):
+                ChatRuntime._build_authorized_plan(None, request, selected)
+        else:
+            plan = ChatRuntime._build_authorized_plan(None, request, selected)
+            assert plan.provider_constraints["personal_model_credential"]["credential_id"] == str(credential)
+            assert plan.degraded_allowed is False
+    else:
+        with pytest.raises(PersonalModelAdmissionDenied):
+            await pipeline._evaluate_execution_policy(request, cognitive)
+        assert "_runtime_policy_issuance" not in vars(f.context)
+        if case not in {"replacement_credential", "revoked"}:
+            f.candidate.assert_not_awaited()
+    generic.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "empty", "loaded", "context_denied", "history_rejected", "history_failed",
+    "not_found", "foreign_owner", "memory_read", "memory_write", "forged_capability",
+])
+async def test_full_personal_decision_pipeline_preserves_owned_conversation_only(
+    personal_admission, monkeypatch, case,
+):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from ai_karen_engine.core.runtime import conversation_runtime_gateway
+    from ai_karen_engine.core.runtime.chat_runtime_contract import PersonalModelAdmissionDenied
+    from ai_karen_engine.core.runtime.conversation_runtime_gateway import TranscriptHistoryResult
+    from ai_karen_engine.core.runtime.decision_pipeline import RuntimeDecisionPipeline
+    from ai_karen_engine.core.runtime.evidence_resolver import RuntimeEvidenceResolver
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
+    from ai_karen_engine.core.runtime.policy.runtime_policy import PolicyDecision
+    from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunLease, ChatRunModelSelection
+
+    f = personal_admission
+    f.context.conversation_id = str(uuid4())
+    credential = f.candidate.return_value
+    selection = ChatRunModelSelection("personal", "openai", "selected", credential)
+    lease = ChatRunLease(
+        execution_id=str(uuid4()), lease_token=str(uuid4()),
+        tenant_id=f.context.tenant_id, user_id=f.context.user_id,
+        conversation_id=f.context.conversation_id, transport_run_id="run",
+        request_id=f.context.request_id, correlation_id=f.context.correlation_id,
+        submission_id="draft-v1-1", model_selection=selection,
+    )
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": "Hello"}], context=f.context,
+        preferred_provider="openai", preferred_model="selected",
+        model_connection_scope="personal", runtime_run_lease=lease,
+    )
+    history_state = {
+        "history_rejected": "rejected", "history_failed": "failed",
+        "not_found": "not_found", "loaded": "loaded",
+    }.get(case, "empty")
+    history = AsyncMock(return_value=TranscriptHistoryResult(
+        status=history_state, conversation_id=f.context.conversation_id,
+    ))
+    owner = AsyncMock(side_effect=PermissionError("foreign") if case == "foreign_owner" else None)
+    gateway = SimpleNamespace(load_history=history, require_owned_conversation=owner)
+    monkeypatch.setattr(conversation_runtime_gateway, "get_conversation_runtime_gateway", lambda: gateway)
+    cognitive = ExecutionDecision(
+        intent="general_assist", required_capabilities=["network_access"],
+        max_model_calls=2, max_steps=0, time_budget_ms=1000,
+    )
+    if case == "memory_read":
+        cognitive.memory_recall_required = True
+    elif case == "memory_write":
+        cognitive.policy_constraints["memory_write_requested"] = True
+    elif case == "forged_capability":
+        cognitive.required_capabilities.append("model.personal_key.execute")
+    original_evaluate = f.issuer.evaluate
+
+    async def context_only(policy_request):
+        assert policy_request.action == "context.resolve"
+        assert policy_request.requested_capabilities == ["conversation.read"]
+        if case == "context_denied":
+            return PolicyDecision(
+                decision_id="deny-context", policy_version="v2", allowed=False,
+                denied_capabilities=["conversation.read"],
+            )
+        return await original_evaluate(policy_request)
+
+    context_policy = AsyncMock(side_effect=context_only)
+    monkeypatch.setattr(f.issuer, "evaluate", context_policy)
+    pipeline = RuntimeDecisionPipeline(
+        cortex=SimpleNamespace(decide=AsyncMock(return_value=cognitive)),
+        policy=f.issuer, evidence_resolver=RuntimeEvidenceResolver(conversation_gateway=gateway),
+    )
+    if case in {"empty", "loaded"}:
+        decision = await pipeline.decide(request)
+        plan = ChatRuntime._build_authorized_plan(None, request, decision)
+        assert "conversation.read" in plan.allowed_capabilities
+        assert "memory.write" not in plan.allowed_capabilities
+        assert "memory.read" not in plan.allowed_capabilities
+        assert plan.budget.max_model_calls == 1
+        assert plan.degraded_allowed is False
+        assert plan.provider_constraints["personal_model_credential"]["credential_id"] == str(credential)
+        owner.assert_awaited_once_with(f.context)
+        f.candidate.assert_awaited_once_with(
+            context=f.context, provider_id="openai", consented_model_id="selected",
+            expected_credential_id=credential,
+        )
+    else:
+        with pytest.raises(PersonalModelAdmissionDenied):
+            await pipeline.decide(request)
+        f.candidate.assert_not_awaited()
+        assert "_runtime_policy_issuance" not in vars(f.context)
+    if case in {"memory_read", "memory_write"}:
+        context_policy.assert_not_awaited()
+        history.assert_not_awaited()
+    else:
+        context_policy.assert_awaited_once()
+        if case == "context_denied":
+            history.assert_not_awaited()
+        else:
+            history.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("eligible", True), ("disabled", False), ("chat_disabled", False),
+    ("model_hidden", False), ("fallback", False), ("wrong_provider", False),
+])
+def test_personal_target_eligibility_reuses_config_and_registry(personal_admission, monkeypatch, case, expected):
+    from ai_karen_engine.core.model_runtime import provider_registry_service
+    f = personal_admission
+    if case == "disabled":
+        f.config.enabled = False
+    elif case == "chat_disabled":
+        f.config.chat_enabled = False
+    elif case == "model_hidden":
+        f.config.chat_model_visibility["selected"] = False
+    if case in {"fallback", "wrong_provider"}:
+        monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", lambda: SimpleNamespace(
+            get_personal_model_provider_endpoint=lambda provider: SimpleNamespace(
+                provider_id="other" if case == "wrong_provider" else provider,
+                enabled=True, fallback_eligible=case == "fallback",
+            ),
+        ))
+    assert f.issuer.personal_model_target_eligible("openai", "selected") is expected
+    f.candidate.assert_not_awaited()
+    f.session.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["enabled", "disabled", "revoked_session", "policy_changed"])
+async def test_personal_connection_catalog_projects_only_eligible_owner_locators(personal_admission, monkeypatch, case):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+    from ai_karen_engine.services.identity_vault import credential_vault_service
+
+    f = personal_admission
+    first, hidden, invalid, cursor = (uuid4() for _ in range(4))
+    f.config.chat_model_visibility["hidden"] = False
+    if case == "disabled":
+        f.policies.allow_personal_external_engines = False
+    if case == "revoked_session":
+        f.session.side_effect = PermissionError("revoked")
+    async def read_page(**kwargs):
+        if case == "policy_changed":
+            f.policies.allow_personal_external_engines = False
+        return [(first, "openai", "selected"), (hidden, "openai", "hidden"),
+                (invalid, "openai", "AUTO")], cursor
+    read = AsyncMock(side_effect=read_page)
+    monkeypatch.setattr(credential_vault_service, "get_credential_vault_service", lambda: SimpleNamespace(
+        list_owned_consented_model_key_candidates=read,
+        find_unambiguous_owned_model_key_candidate=f.candidate,
+    ))
+    if case == "revoked_session":
+        with pytest.raises(PermissionError):
+            await f.issuer.read_personal_model_connections(context=f.context, limit=10)
+    else:
+        receipt = await f.issuer.read_personal_model_connections(context=f.context, limit=10)
+        assert receipt == ({
+            "policy_enabled": True, "connections": [{"scope": "personal", "provider": "openai",
+                "model": "selected", "credential_id": str(first)}],
+            "next_cursor": str(cursor), "runtime_authorized": False,
+        } if case == "enabled" else {
+            "policy_enabled": False, "connections": [], "next_cursor": None, "runtime_authorized": False,
+        })
+    if case in {"disabled", "revoked_session"}:
+        read.assert_not_awaited()
+    else:
+        read.assert_awaited_once_with(context=f.context, limit=10, after=None)
+    f.session.assert_awaited_once()
+    f.candidate.assert_not_awaited()
+    assert "_runtime_policy_issuance" not in vars(f.context)

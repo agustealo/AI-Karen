@@ -328,9 +328,12 @@ describe("canonical CopilotKit chat ownership", () => {
     expect(draftHook).toContain('return "draft-v1-" + revision;');
     expect(draftHook).toContain("return clearBeforeSubmit(submittedText)");
     expect(draftHook).toContain("await startSave()");
-    expect(controller).toContain("copilotkit.runAgent({ agent })");
+    expect(controller).toContain("copilotkit.runAgent(Object.keys(forwardedProps).length ? { agent, forwardedProps } : { agent })");
+    expect(controller.match(/\bcopilotkit\.runAgent\(/g)).toHaveLength(1);
     expect(controller).toContain("await prepareAttachmentSubmission(text, attachments)");
-    expect(controller).toContain("forwardedProps: { attachment_references: attachedSubmission.attachmentReferences }");
+    expect(controller).toContain("...(attachedSubmission ? { attachment_references: attachedSubmission.attachmentReferences } : {})");
+    expect(controller).toContain("sameModelConnection(original, modelConnection)");
+    expect(controller).toContain("parseConnectionObservation(connectionEvidence, submissionId)");
     expect(controller).toContain("attachmentAdmissionScope.current !== attachmentScope");
     expect(controller).toContain("validStopReceipt(receipt)");
     expect(controller).toContain("copilotkit.stopAgent({ agent })");
