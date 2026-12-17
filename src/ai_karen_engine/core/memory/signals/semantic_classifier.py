@@ -36,6 +36,17 @@ _NAME = re.compile(
     r"(?i)\b(?:my name is|call me)\s+([A-Za-z][A-Za-z' -]{0,60}?)"
     r"(?=\s+(?:and|but)\s+(?:i(?:'m|'ve|'d|'ll|\s)|my\b)|[.!?,;]|$)"
 )
+# KPERSONAL-02 IDCONT-02: an unambiguous self-designation immediately
+# confirmed by an explicit name-confirming phrase. Both parts are
+# required: the confirming phrase is what makes the preceding token an
+# asserted name, so bare states ("I am tired") and occupations ("I am a
+# developer") never match, and the value stays atomic and name-shaped.
+_SELF_NAME_WITH_CONFIRMATION = re.compile(
+    r"(?i)^\s*i(?:'m|\s+am)\s+"
+    r"(?P<name>[A-Za-z][A-Za-z' -]{0,60}?)"
+    r"\s*[,.;!]?\s*"
+    r"(?:that'?s|thats|that\s+is)\s+my\s+name\s*[.!?,]*\s*$"
+)
 _GOAL_PATTERNS = (
     re.compile(r"(?i)\bmy goal is\s+(.+?)(?=[.!?]|$)"),
     re.compile(r"(?i)\bi(?:'m| am) trying to\s+(.+?)(?=[.!?]|$)"),
@@ -244,7 +255,14 @@ def is_direct_profile_correction(text: str, attribute: str) -> bool:
         return False
     if attribute == "preferred_name":
         match = _NAME.fullmatch(statement)
-        return match is not None and is_atomic_correction_value(match.group(1))
+        if match is not None and is_atomic_correction_value(match.group(1)):
+            return True
+        # IDCONT-02: the confirmed self-name construction is an equally
+        # unambiguous direct preferred_name attribution.
+        confirmed = _SELF_NAME_WITH_CONFIRMATION.fullmatch(statement)
+        return confirmed is not None and is_atomic_correction_value(
+            confirmed.group("name")
+        )
     return is_direct_general_correction_claim(statement, attribute)
 
 
@@ -260,16 +278,32 @@ def classify_explicit_user_memory(text: str) -> list[MemorySignal]:
     signals: list[MemorySignal] = []
 
     name_match = _NAME.search(normalized)
-    if name_match:
+    confirmed_name_match = _SELF_NAME_WITH_CONFIRMATION.fullmatch(normalized)
+    if confirmed_name_match is None and is_direct_profile_correction(
+        normalized, "preferred_name"
+    ):
+        # The correction grammar already verifies atomic, self-authored
+        # attribution. Reuse its clause rather than classifying a second
+        # independent correction grammar or expanding write authorization.
+        clause = explicit_self_correction_clause(normalized)
+        if clause is not None:
+            confirmed_name_match = _SELF_NAME_WITH_CONFIRMATION.fullmatch(clause)
+    if name_match or confirmed_name_match:
         # A trailing request to remember the assertion is an instruction,
         # not part of the person's name.
         raw_name = re.sub(
             r"(?i)\s+(?:please\s+)?remember\s+(?:it|this|that)\s*$",
             "",
-            name_match.group(1),
+            (
+                name_match.group(1) if name_match
+                else confirmed_name_match.group("name")
+            ),
         )
         value = _clean_value(raw_name)
-        if value:
+        if value and (
+            name_match is not None
+            or is_atomic_correction_value(value)
+        ):
             signals.append(
                 MemorySignal(
                     text=f"My name is {value}",

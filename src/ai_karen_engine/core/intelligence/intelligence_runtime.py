@@ -19,7 +19,18 @@ from ai_karen_engine.core.intelligence.contracts import (
     SignalSourceType,
     SignalType,
 )
-from ai_karen_engine.core.intelligence.profile_attribute import requested_profile_attribute
+from ai_karen_engine.core.intelligence.profile_attribute import (
+    negated_state_continuation_attribute,
+    referenced_profile_attribute,
+    requested_profile_query,
+)
+from ai_karen_engine.core.intelligence.contextual_interpretation import (
+    bounded_conversation_context,
+    candidate_interpretations_for,
+    conversation_context_summary,
+    infer_interpretation_subject,
+    infer_temporal_reference,
+)
 from ai_karen_engine.core.intelligence.features import IntelligenceFeatures
 from ai_karen_engine.core.intelligence.linguistic.contracts import ParsedMessage
 from ai_karen_engine.core.intelligence.ml.contracts import PredictionTask
@@ -124,6 +135,7 @@ class IntelligenceRuntime:
         *,
         tenant_id: str | None = None,
         capability_ranking_requested: bool = False,
+        messages: list[dict[str, Any]] | None = None,
     ) -> IntelligenceAnalysisResult:
         start = time.time()
         context = context or {}
@@ -139,6 +151,11 @@ class IntelligenceRuntime:
             text=text, tenant_id=tenant_id,
             capability_ranking_requested=capability_ranking_requested is True,
         )
+        # KCOG-CTX-01: bounded server-side conversation context. Raw turns are
+        # used transiently for deterministic resolution below and never copied
+        # into features, receipts, logs or persisted payloads.
+        bounded_context = bounded_conversation_context(messages)
+        features.conversation_features = conversation_context_summary(bounded_context)
 
         if self._linguistic is not None:
             try:
@@ -372,15 +389,90 @@ class IntelligenceRuntime:
             )
             else None
         )
+        # KCOG-CTX-02 correction: the canonical structured ProfileQueryIntent
+        # is authoritative for predicate, qualifiers and unsupported
+        # historical/scope semantics. Resolving the raw utterance through
+        # the structured contract — rather than the bare attribute resolver
+        # — guarantees a scoped question ("What is my favorite color for
+        # project alpha?") keeps its canonical attribute and qualifier
+        # instead of collapsing into a compound string
+        # ("favorite_color_for_project_alpha") that no projection stores and
+        # that would bypass the structured query scope. Historical and
+        # unresolved-scope restrictions surface downstream through the same
+        # structured intent; the interpretation never strips them.
+        structured_intent = requested_profile_query(text)
+        explicit_attribute = structured_intent.attribute
+        resolved_attribute = explicit_attribute
+        referenced_resolved = False
+        if (
+            resolved_attribute is None
+            and structured_intent.unsupported_context is None
+            and bounded_context
+        ):
+            resolved_attribute = referenced_profile_attribute(text, bounded_context)
+            referenced_resolved = resolved_attribute is not None
+        # KCOG-CTX-04: a negated-state continuation ("Not anymore.") bound to
+        # the immediately preceding user turn rejects that attribute's
+        # current value. It is a denial, not an affirmative recall request:
+        # it requests no memory evidence and never discloses a recall
+        # candidate, and the replacement value stays unknown until the user
+        # states one through canonical formation.
+        negated_continuation = (
+            negated_state_continuation_attribute(text, bounded_context)
+            if bounded_context
+            else None
+        )
+        temporal_reference = infer_temporal_reference(text)
+        if temporal_reference is not None:
+            features.temporal_features = {"temporal_reference": temporal_reference}
+        interpretation_subject = infer_interpretation_subject(
+            text, resolved_attribute=resolved_attribute,
+        )
+        evidence_needs: tuple[str, ...] = ()
+        if resolved_attribute is not None and negated_continuation is None:
+            # KCOG-CTX-04: a resolved affirmative attribute requests memory
+            # evidence; a negated-state continuation denies a remembered
+            # value and requests none.
+            evidence_needs = ("memory",)
+        candidate_interpretations = candidate_interpretations_for(
+            resolved_attribute=resolved_attribute,
+            intent_label=result.intent or None,
+            intent_calibrated=bool(
+                getattr(intent_pred, "calibrated", False) is True
+            ),
+            intent_confidence=(
+                float(result.intent_confidence)
+                if result.intent_confidence else None
+            ),
+        )
+        if negated_continuation is not None:
+            candidate_interpretations = tuple(
+                candidate for candidate in candidate_interpretations
+                if candidate != "memory.recall"
+            )
+        interpretation_provenance = tuple(
+            signal.source_id for signal in signals
+            if signal.signal_type == SignalType.INTENT and signal.source_id
+        )
+        if referenced_resolved:
+            interpretation_provenance = interpretation_provenance + (
+                "Intelligence.contextual_interpretation",
+            )
         result.interpretation = SemanticInterpretation(
             intent_family=result.intent or "unknown",
-            requested_profile_attribute=requested_profile_attribute(text),
-            ambiguity=ambiguity,
-            confidence=interpretation_confidence,
-            provenance=tuple(
-                signal.source_id for signal in signals
-                if signal.signal_type == SignalType.INTENT and signal.source_id
+            requested_profile_attribute=resolved_attribute,
+            subject=interpretation_subject,
+            speech_act=(
+                "negated_continuation"
+                if negated_continuation is not None
+                else None
             ),
+            temporal_reference=temporal_reference,
+            ambiguity=ambiguity,
+            candidate_interpretations=candidate_interpretations,
+            evidence_needs=evidence_needs,
+            confidence=interpretation_confidence,
+            provenance=interpretation_provenance,
         )
         result.signals = signals
         result.latency_ms = (time.time() - start) * 1000.0

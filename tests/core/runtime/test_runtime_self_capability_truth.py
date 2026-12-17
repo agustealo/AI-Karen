@@ -103,6 +103,23 @@ def test_exact_questions_route_to_observation_not_generating_a_guess(text: str) 
 
 
 @pytest.mark.parametrize("text", [
+    # IDCONT-03 (R16): the informal singular-verb variation from the
+    # owner-reported incident routes to the same read-only inspection.
+    "What is your capabilities?",
+    "what is your capabilities",
+    "What's your capabilities?",
+    "What is your actual capabilities?",
+])
+def test_informal_capability_variations_route_to_observation(text: str) -> None:
+    parsed = resolve_capability_decision(text)
+    assert parsed.intent == "runtime.inspect"
+    assert parsed.capability == "runtime.inspect"
+    assert parsed.requires_tool
+    assert parsed.requires_live_data
+    assert not parsed.allow_llm_only
+
+
+@pytest.mark.parametrize("text", [
     "What tools does Python have for this task?",
     "Tell me everything you know about me",
     "Which plugins can you use?",

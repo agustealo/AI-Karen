@@ -364,6 +364,44 @@ def evaluate_personal_evidence(
     )
 
 
+def _bound_denial_turns(
+    ordered_user_texts: list[str],
+    attribute: str | None,
+) -> list[int]:
+    """Turn indices of denials bound to the attribute via the canonical owner.
+
+    Reconciles the open review finding: binding previously reimplemented a
+    raw structured-attribute lookup that missed the canonical "My name"
+    continuation special case and misbound denials after scoped or
+    historical questions. The canonical
+    ``profile_attribute.negated_state_continuation_attribute`` owns the
+    vocabulary, normalization, previous-turn binding (including the bare
+    "My name" → preferred_name continuation), and scoped/historical/
+    truncated reference barriers — it is evaluated over each bounded
+    ordered transcript prefix so every denial binds exactly as the CORTEX
+    acknowledgment path binds it.
+    """
+    from ai_karen_engine.core.intelligence.profile_attribute import (
+        negated_state_continuation_attribute,
+    )
+
+    denial_turns: list[int] = []
+    if not attribute:
+        return denial_turns
+    for index, text in enumerate(ordered_user_texts):
+        prefix = [
+            {"role": "user", "content": previous}
+            for previous in ordered_user_texts[: index + 1]
+        ]
+        try:
+            resolved = negated_state_continuation_attribute(text, prefix)
+        except Exception:
+            resolved = None
+        if resolved == attribute:
+            denial_turns.append(index)
+    return denial_turns
+
+
 def evaluate_conversation_personal_evidence(
     context: CognitiveContext | None, *, tenant_id: str, user_id: str,
     attribute: str | None,
@@ -388,7 +426,13 @@ def evaluate_conversation_personal_evidence(
     from ai_karen_engine.core.memory.signals.semantic_classifier import (
         classify_explicit_user_memory, is_direct_profile_correction,
     )
-    facts: list[tuple[str, str, bool]] = []
+    # Ordered user turns for discourse binding (KPERSONAL-02/A2): a
+    # negated-state continuation bound to a preceding user question about
+    # this attribute rejects the CURRENT saved value even though it
+    # carries no replacement. Assistant turns never break user-turn
+    # continuity, and assistant restatements never establish facts.
+    ordered_user_texts: list[str] = []
+    ordered_user_evidence_ids: list[str] = []
     for item in context.evidence:
         if (
             item.source is not EvidenceSource.CONVERSATION
@@ -398,7 +442,11 @@ def evaluate_conversation_personal_evidence(
             or item.metadata.get("role") != "user"
         ):
             continue
-        user_text = item.content.strip()
+        ordered_user_texts.append(item.content.strip())
+        ordered_user_evidence_ids.append(item.evidence_id)
+    facts: list[tuple[str, str, bool]] = []
+    fact_turn_indices: list[int] = []
+    for turn_index, user_text in enumerate(ordered_user_texts):
         # Classification, not a first-token guess, establishes first-person
         # attribution. This also admits "Black is my favorite color" while
         # rejecting reported speech and quotes via the shared interpreter.
@@ -431,7 +479,7 @@ def evaluate_conversation_personal_evidence(
                 and isinstance(value, str) and 0 < len(value.strip()) <= 120
             ):
                 facts.append((
-                    item.evidence_id,
+                    ordered_user_evidence_ids[turn_index],
                     value.strip(),
                     signal.metadata.get("explicit_correction") is True
                     and signal.metadata.get("source") in {
@@ -439,6 +487,19 @@ def evaluate_conversation_personal_evidence(
                         "explicit_open_relation",
                     },
                 ))
+                fact_turn_indices.append(turn_index)
+    # KPERSONAL-02/A2: a negated-state continuation bound to a preceding
+    # user question about this attribute rejects the CURRENT value. When a
+    # bound denial is later than the most recent asserted value (or no
+    # value was ever asserted), the current value is disputed — unknown
+    # replacement stays unknown, and nothing is deleted here.
+    bound_denial_turns = _bound_denial_turns(ordered_user_texts, attribute)
+    current_value_turn = fact_turn_indices[-1] if facts else -1
+    if any(turn > current_value_turn for turn in bound_denial_turns):
+        return EvidenceSufficiency(
+            EvidenceSufficiencyStatus.AMBIGUOUS, attribute,
+            reason="saved_current_value_rejected_in_conversation",
+        )
     if not facts:
         return EvidenceSufficiency(
             EvidenceSufficiencyStatus.MISSING, attribute,

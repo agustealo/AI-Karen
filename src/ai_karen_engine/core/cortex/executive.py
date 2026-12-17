@@ -175,6 +175,7 @@ class CortexExecutionDecider:
         analysis = await self._analyze_request(
             routing_text, ctx, has_search_options=has_search_options,
             **({"research_continuation": True} if research_continuation is not None else {}),
+            messages=list(request.messages or []),
         )
         if research_continuation is not None:
             reason_codes.append(
@@ -327,11 +328,43 @@ class CortexExecutionDecider:
             is_profile_summary_request,
             is_profile_summary_followup,
             requested_profile_query,
+            negated_state_continuation_attribute,
         )
         profile_query = requested_profile_query(user_content)
-        resolved_discourse_attribute = (
-            profile_query.attribute
-            or referenced_profile_attribute(user_content, request.messages)
+        # KCOG-CTX-02 correction: the canonical structured ProfileQueryIntent
+        # is authoritative for predicate, qualifiers and unsupported
+        # historical/scope semantics. The contextual interpretation extends
+        # that contract — it is consumed only when the structured resolution
+        # has no explicit attribute, and a restricted question (historical /
+        # unresolved scope) is never silently resolved into a current/global
+        # attribute by the contextual path.
+        interpretation_attribute = analysis.get("requested_profile_attribute")
+        if profile_query.attribute is not None:
+            # Structured resolution is authoritative: attribute, qualifiers
+            # and unsupported-context restrictions all flow from here.
+            resolved_discourse_attribute = profile_query.attribute
+        elif profile_query.unsupported_context is not None:
+            # Defensive: a restricted question must not fall through to a
+            # contextual resolution that strips the restriction.
+            resolved_discourse_attribute = None
+        elif interpretation_attribute is not None:
+            # Contextual reference only when explicit structured resolution
+            # is absent and the question carries no unsupported-context
+            # restriction.
+            resolved_discourse_attribute = interpretation_attribute
+        else:
+            resolved_discourse_attribute = referenced_profile_attribute(
+                user_content, request.messages
+            )
+        # KCOG-CTX-04: a negated-state continuation ("Not anymore.") bound to
+        # the immediately preceding user turn rejects that attribute's current
+        # value. It is a denial, not an affirmative recall request: it must
+        # never resolve into repeating the stale fact, carries no replacement
+        # value, and requests no memory retrieval. The check runs on the
+        # canonical profile-attribute contract directly so the degraded
+        # Intelligence fallback is covered too.
+        negated_correction_attribute = negated_state_continuation_attribute(
+            user_content, request.messages
         )
         personal_recall_query = (
             capability_route.intent != "artifact.code.read"
@@ -347,10 +380,21 @@ class CortexExecutionDecider:
             or needs_location_recall
             or personal_recall_query
         )
+        if negated_correction_attribute is not None:
+            # KCOG-CTX-04: acknowledging a denied value reads no evidence.
+            # No retrieval runs for this turn — nothing is read, nothing is
+            # asserted from saved memories, and nothing is mutated.
+            memory_recall_required = False
         if personal_recall_query:
-            reason_codes.append("explicit_personal_memory_recall")
+            if negated_correction_attribute is None:
+                # KCOG-CTX-04: a negated-state correction is not an explicit
+                # recall request; only an affirmative personal recall turn
+                # carries this reason code.
+                reason_codes.append("explicit_personal_memory_recall")
             # Explicit user-profile recall wins over an unrelated ML intent label.
             # This only routes recall; RuntimePolicy still owns authorization.
+            # For negated-state corrections the label routes the deterministic
+            # correction acknowledgment, never affirmative evidence.
             analysis["intent"] = "memory.recall"
             analysis["intent_confidence"] = 0.0
         memory_write_requested = bool(
@@ -363,7 +407,7 @@ class CortexExecutionDecider:
         memory_write_requested = memory_write_requested or is_explicit_memory_save_request(user_content)
         if analysis.get("memory_write_denied", False):
             memory_write_requested = False
-        if artifact_view:
+        if artifact_view or negated_correction_attribute is not None:
             memory_write_requested = False
 
         memory_scope = (
@@ -420,6 +464,14 @@ class CortexExecutionDecider:
         max_model_calls = int(meta.get("max_model_calls", inferred_model_calls))
 
         requested_capabilities = list(required_capabilities)
+        if negated_correction_attribute is not None:
+            # An unresolved denial supplies no replacement value. A stale
+            # analysis/metadata write hint must not turn acknowledgment into
+            # a durable mutation. RuntimePolicy still owns authorization.
+            requested_capabilities = [
+                cap for cap in requested_capabilities if cap != "memory.write"
+            ]
+            forbidden_capabilities = list(dict.fromkeys([*forbidden_capabilities, "memory.write"]))
         if memory_write_requested and "memory.write" not in requested_capabilities:
             requested_capabilities.append("memory.write")
 
@@ -493,7 +545,21 @@ class CortexExecutionDecider:
             resolved_discourse_attribute
             if personal_recall_query else None
         )
-        if personal_recall_query and semantic_attribute:
+        if negated_correction_attribute is not None and personal_recall_query:
+            # KCOG-CTX-04: the attribute names the value being denied. It
+            # routes the deterministic correction acknowledgment through the
+            # governed query-issue vocabulary — it is never affirmative
+            # recall evidence, no replacement value is fabricated, and no
+            # durable mutation is requested here. A subsequent explicit
+            # correction still follows the canonical MemoryFormation path.
+            policy_constraints["personal_evidence_attribute"] = (
+                negated_correction_attribute
+            )
+            policy_constraints["personal_evidence_query_issue"] = (
+                "negated_state_correction"
+            )
+            reason_codes.append("negated_state_correction_acknowledgment")
+        elif personal_recall_query and semantic_attribute:
             policy_constraints["personal_evidence_attribute"] = semantic_attribute
             if profile_query.attribute == semantic_attribute:
                 if profile_query.qualifiers:
@@ -562,6 +628,7 @@ class CortexExecutionDecider:
     async def _analyze_request(
         self, text: str, ctx: ChatExecutionContext, has_search_options: bool = False,
         research_continuation: bool = False,
+        messages: List[Dict[str, Any]] | None = None,
     ) -> Dict[str, Any]:
         if not text or not text.strip():
             return self._default_analysis()
@@ -580,6 +647,11 @@ class CortexExecutionDecider:
                 text,
                 {"user_id": ctx.user_id, "session_id": ctx.session_id},
                 tenant_id=str(ctx.tenant_id),
+                # KCOG-CTX-01: bounded server-side conversation context so
+                # interpretation can resolve continuations and subjects that
+                # are undecidable from the utterance alone. The same
+                # request.messages the downstream consumption stage uses.
+                messages=messages,
             )
             intent_value = analysis.intent or "general_assist"
             confidence = analysis.intent_confidence or 0.0
@@ -712,6 +784,14 @@ class CortexExecutionDecider:
                 "reasoning_required": bool(reasoning_modes)
                 or topology.get("reasoning_depth") == "deep",
                 "requested_profile_attribute": getattr(getattr(analysis, "interpretation", None), "requested_profile_attribute", None),
+                "interpretation_subject": getattr(getattr(analysis, "interpretation", None), "subject", None),
+                "interpretation_temporal_reference": getattr(getattr(analysis, "interpretation", None), "temporal_reference", None),
+                "evidence_needs": list(
+                    getattr(getattr(analysis, "interpretation", None), "evidence_needs", ()) or ()
+                ),
+                "candidate_interpretations": list(
+                    getattr(getattr(analysis, "interpretation", None), "candidate_interpretations", ()) or ()
+                ),
                 "memory_recall_required": memory_policy.get("recall_required", False),
                 "memory_write_requested": memory_policy.get("write_requested", False),
                 "memory_write_denied": memory_policy.get("write_denied", False),
@@ -770,9 +850,17 @@ class CortexExecutionDecider:
                 fallback["intent"] = "memory.recall"
                 fallback["intent_confidence"] = 0.0
                 from ai_karen_engine.core.intelligence.profile_attribute import (
-                    requested_profile_attribute,
+                    referenced_profile_attribute,
+                    requested_profile_query,
                 )
-                fallback["requested_profile_attribute"] = requested_profile_attribute(text)
+                # KCOG-CTX-02: the degraded fallback path resolves through
+                # the structured contract too — a bare attribute resolver can
+                # collapse a scoped question into a compound attribute string
+                # that bypasses the structured query scope.
+                fallback["requested_profile_attribute"] = (
+                    requested_profile_query(text).attribute
+                    or referenced_profile_attribute(text, messages or [])
+                )
             if self._personal_recall_query(text) or "location.current" in capability_decision.missing_requirements:
                 fallback["memory_recall_required"] = True
                 fallback["memory_scope"] = "user"

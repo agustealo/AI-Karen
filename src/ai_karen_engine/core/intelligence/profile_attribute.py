@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .contextual_interpretation import bounded_conversation_context
 from .preference_relation import requested_favorite_attribute
 from .personal_relation import requested_personal_relation_attribute
 
@@ -156,6 +157,119 @@ _SUBJECT_CORRECTION_FOLLOWUP = re.compile(
     re.IGNORECASE,
 )
 
+# Possessive continuations: the same possessive pronoun applied to whatever
+# single personal attribute the immediately preceding user turn asked about
+# ("Where do I work?" → "What about mine?"). Resolution stays bound to that
+# preceding user turn; an intervening unrelated user turn breaks continuity.
+_POSSESSIVE_CONTINUATION = frozenset({
+    "what about mine", "and mine", "mine too", "what about my one",
+    "what about me",
+})
+_WHAT_ABOUT_MY_PREFIX = re.compile(
+    r"^what\s+about\s+(my\s+.{1,120})$", re.IGNORECASE
+)
+
+# Negated-state continuations: the utterance negates whatever single personal
+# attribute the immediately preceding user turn asked about ("Where do I
+# live?" → "Not anymore."). Same previous-turn binding as possessives.
+_NEGATION_CONTINUATION = frozenset({
+    "not anymore", "no longer", "not now", "not these days",
+})
+
+
+def _previous_profile_reference(
+    utterance: str, messages: list[dict[str, object]]
+) -> str | None:
+    """Bind only to a complete, immediate, unscoped prior user question.
+
+    All callers, including degraded CORTEX and evidence retrieval, use the
+    same bounds. A truncated turn is a barrier, not an invitation to search
+    older turns. An attribute-only reference cannot carry an inherited scope
+    or historical restriction, so those requests require clarification.
+    """
+    bounded = bounded_conversation_context(messages)
+    if not bounded:
+        return None
+    current = bounded[-1]
+    if (
+        current["role"] not in {"user", "human"}
+        or current.get("truncated") is True
+        or normalize_personal_query(current["content"]).strip(" ?.!").strip() != utterance
+    ):
+        return None
+    for item in reversed(bounded[:-1]):
+        if item["role"] not in {"user", "human"}:
+            continue
+        if item.get("truncated") is True:
+            return None
+        previous = normalize_personal_query(item["content"]).strip(" ?.!")
+        if previous == "my name":
+            return "preferred_name"
+        intent = requested_profile_query(previous)
+        if intent.qualifiers or intent.unsupported_context:
+            return None
+        return intent.attribute
+    return None
+
+
+def _resolve_possessive_continuation(
+    utterance: str, messages: list[dict[str, object]]
+) -> str | None:
+    """Resolve a possessive or negated-state continuation against the preceding user turn.
+
+    "What about mine" inherits the attribute of the most recent preceding
+    user turn; "Not anymore" negates it. "What about my name" names the
+    attribute explicitly and is resolved directly without inheriting
+    anything. No match stays None.
+    """
+    if utterance in _POSSESSIVE_CONTINUATION or utterance in _NEGATION_CONTINUATION:
+        remainder = None
+    else:
+        prefix_match = _WHAT_ABOUT_MY_PREFIX.match(utterance)
+        if prefix_match is None:
+            return None
+        remainder = str(prefix_match.group(1))
+        remainder_normalized = normalize_personal_query(remainder).strip(" ?.!")
+        if remainder_normalized == "my name":
+            return "preferred_name"
+        explicit = requested_profile_attribute(remainder)
+        if explicit:
+            return explicit
+        # An unrecognized possessive phrase ("what about my thingamajig")
+        # cannot fabricate an attribute; it still may inherit a preceding
+        # question only when the phrase is a bare pronoun, which it is not.
+        return None
+    return _previous_profile_reference(utterance, messages)
+
+
+def negated_state_continuation_attribute(
+    text: str, messages: list[dict[str, object]]
+) -> str | None:
+    """Speech-act distinction: a negated-state continuation, not a recall.
+
+    "Not anymore." bound to the immediately preceding user turn rejects the
+    CURRENT value of that turn's single personal attribute. This function
+    returns the attribute being denied, or None. A denial is not an
+    affirmative recall request and carries no replacement value: the
+    replacement exists only after the user states it and it passes canonical
+    MemoryFormation admission. No binding (no preceding attribute question,
+    intervening unrelated user turn, truncated turn) stays None.
+    """
+    utterance = normalize_personal_query(text).strip(" ?.!").strip()
+    if utterance not in _NEGATION_CONTINUATION:
+        return None
+    return _previous_profile_reference(utterance, messages)
+
+
+def is_negated_state_continuation(text: str) -> bool:
+    """True only for the bounded negation-continuation vocabulary.
+
+    Single vocabulary owner for denial detection; consumers (conversation
+    evidence evaluation) must not re-declare the list.
+    """
+    utterance = normalize_personal_query(text).strip(" ?.!").strip()
+    return utterance in _NEGATION_CONTINUATION
+
 
 def referenced_profile_attribute(
     text: str, messages: list[dict[str, object]]
@@ -175,17 +289,19 @@ def referenced_profile_attribute(
         return "preferred_name"
     is_pronoun_followup = utterance in {"what is it", "what's it", "whats it"}
     is_subject_correction = bool(_SUBJECT_CORRECTION_FOLLOWUP.fullmatch(utterance))
-    if not (is_pronoun_followup or is_subject_correction):
+    contextual_continuation = _resolve_possessive_continuation(utterance, messages)
+    if (
+        not (is_pronoun_followup or is_subject_correction)
+        and contextual_continuation is None
+    ):
         return None
+    if contextual_continuation is not None and not (
+        is_pronoun_followup or is_subject_correction
+    ):
+        return contextual_continuation
     # Resolve a pronoun or subject correction against the immediately preceding
     # user turn when it asked about a single personal attribute.
-    for item in reversed(messages[:-1]):
-        if str(item.get("role") or "").casefold() == "user":
-            previous = normalize_personal_query(str(item.get("content") or "")).strip(" ?.!")
-            if previous == "my name":
-                return "preferred_name"
-            return requested_profile_attribute(previous)
-    return None
+    return _previous_profile_reference(utterance, messages)
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,5 +371,5 @@ def requested_profile_query(text: str) -> ProfileQueryIntent:
 
 
 __all__ = ["normalize_personal_query", "requested_profile_attribute", "referenced_profile_attribute", "is_profile_summary_request", "is_profile_summary_followup",
-    "is_profile_summary_expansion_followup", "ProfileQueryIntent",
+    "is_profile_summary_expansion_followup", "negated_state_continuation_attribute", "is_negated_state_continuation", "ProfileQueryIntent",
     "requested_profile_query"]

@@ -3521,6 +3521,17 @@ class ChatRuntime:
         }
         return meta
 
+    # KCOG-CTX-04: consumer-facing labels for correction acknowledgments —
+    # the same vocabulary the identity summary uses, no new attribute names.
+    _PERSONAL_EVIDENCE_ACKNOWLEDGMENT_LABELS = {
+        "preferred_name": "name",
+        "birthplace": "birthplace",
+        "upbringing_location": "place you grew up",
+        "residence_location": "home location",
+        "origin_location": "place you're from",
+        "work_location": "work location",
+    }
+
     @staticmethod
     def _grounded_personal_response(
         decision: ExecutionDecision,
@@ -3598,6 +3609,29 @@ class ChatRuntime:
             # the normal authorized conversation/model path instead.
             return None
         issue = decision.policy_constraints.get("personal_evidence_query_issue")
+        if issue == "negated_state_correction":
+            # KCOG-CTX-04: the user rejected the saved value ("Not anymore.").
+            # Acknowledge the denial without repeating the rejected fact,
+            # without fabricating a replacement, and without claiming
+            # persistence: nothing was mutated here, and a replacement value
+            # exists only after the user states one and it passes canonical
+            # MemoryFormation admission.
+            label = ChatRuntime._PERSONAL_EVIDENCE_ACKNOWLEDGMENT_LABELS.get(
+                attribute,
+                attribute.removeprefix("personal_relation.").replace("_", " "),
+            )
+            return (
+                f"Understood. Do you mean the earlier information about your {label} "
+                "is no longer correct? Tell me what has changed so I can "
+                "understand the correction."
+            ), {
+                "evidence_sufficiency": None,
+                "evidence_reason": "negated_state_correction",
+                "evidence_count": 0,
+                "response_source": "governed_correction_acknowledgment",
+                "actual_provider": None,
+                "actual_model": None,
+            }
         if issue in {"historical", "unresolved_scope"}:
             explanation = (
                 "I can't verify the historical value from the current profile. "
@@ -3646,6 +3680,7 @@ class ChatRuntime:
             )
             verified = []
             verified_memory_ids: list[str] = []
+            conversational_keys: set[str] = set()
             conversational = False
             incomplete = False
             for key, _label in fields:
@@ -3654,8 +3689,12 @@ class ChatRuntime:
                     tenant_id=tenant_id, user_id=user_id, attribute=key,
                 )
                 if saved.reason == "incomplete_memory_retrieval":
+                    # KPERSONAL-02 IDCONT-01: incomplete saved retrieval does
+                    # not erase authorized recent evidence — saved and recent
+                    # remain independently assessable. The incomplete flag
+                    # keeps the overall disclosure truthful; conversation-
+                    # attributed facts are never described as saved.
                     incomplete = True
-                    continue
                 recent = evaluate_conversation_personal_evidence(
                     decision.cognitive_context,
                     tenant_id=tenant_id, user_id=user_id, attribute=key,
@@ -3682,6 +3721,18 @@ class ChatRuntime:
                     and recent.status is EvidenceSufficiencyStatus.SUPPORTED
                 ):
                     verified.append((key, recent))
+                    conversational_keys.add(key)
+                    conversational = True
+                elif (
+                    saved.reason == "incomplete_memory_retrieval"
+                    and recent.status is EvidenceSufficiencyStatus.SUPPORTED
+                ):
+                    # IDCONT-01: a supported, non-disputed user assertion
+                    # remains available during incomplete saved retrieval.
+                    # It is attributed to the conversation, never to verified
+                    # durable memory.
+                    verified.append((key, recent))
+                    conversational_keys.add(key)
                     conversational = True
             meta = {
                 "evidence_sufficiency": "ambiguous" if incomplete else ("supported" if verified else "missing"),
@@ -3706,8 +3757,30 @@ class ChatRuntime:
                 compose_identity_summary,
             )
 
-            facts = {key: result.value for key, result in verified}
-            summary = compose_identity_summary(facts)
+            # KPERSONAL-02 IDCONT-01: mixed-source summaries attribute
+            # conversation-only facts in the same idiom the direct-attribute
+            # branch uses — a conversation-attributed claim is never
+            # presented as verified durable memory.
+            saved_results = {
+                key: result for key, result in verified
+                if key not in conversational_keys
+            }
+            recent_results = {
+                key: result for key, result in verified
+                if key in conversational_keys
+            }
+            summary_parts: list[str] = []
+            if saved_results:
+                summary_parts.append(compose_identity_summary(
+                    {key: result.value for key, result in saved_results.items()}
+                ))
+            for key, result in recent_results.items():
+                fact_label = key.removeprefix("personal_relation.").replace("_", " ")
+                summary_parts.append(
+                    f"You told me in this conversation that your {fact_label} "
+                    f"is {result.value}."
+                )
+            summary = " ".join(summary_parts)
             if incomplete:
                 summary += " I couldn't complete saved-memory retrieval, so this summary may be incomplete."
             return summary, meta
@@ -3801,6 +3874,29 @@ class ChatRuntime:
                 "actual_provider": None, "actual_model": None,
             }
             return "Your saved information and what you said in this conversation disagree, so I can't confirm a single answer.", metadata
+        if (
+            result.status is EvidenceSufficiencyStatus.SUPPORTED
+            and recent.status is EvidenceSufficiencyStatus.AMBIGUOUS
+            and recent.reason == "saved_current_value_rejected_in_conversation"
+        ):
+            # KPERSONAL-02/A2: the user rejected the saved current value in
+            # this conversation without supplying a replacement. The saved
+            # value is not reasserted as current truth, no replacement is
+            # fabricated, nothing is deleted, and no persistence is claimed.
+            rejected_label = attribute.removeprefix("personal_relation.").replace("_", " ")
+            return (
+                f"You said the saved information about your {rejected_label} "
+                "is no longer correct, but I don't have your current "
+                f"{rejected_label} yet. Tell me what has changed so I can "
+                "understand the correction."
+            ), {
+                "evidence_sufficiency": "ambiguous",
+                "evidence_reason": "saved_current_value_rejected_in_conversation",
+                "evidence_count": len(result.evidence_ids),
+                "response_source": "authorized_memory_evidence",
+                "actual_provider": None,
+                "actual_model": None,
+            }
         if (
             result.status in {EvidenceSufficiencyStatus.MISSING, EvidenceSufficiencyStatus.EXPIRED}
             and recent.status is EvidenceSufficiencyStatus.SUPPORTED

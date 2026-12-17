@@ -75,6 +75,12 @@ class SemanticInterpretation:
     intent_family: str = "unknown"
     requested_profile_attribute: str | None = None
     subject: str | None = None
+    # Closed speech-act vocabulary. "negated_continuation" marks an utterance
+    # ("Not anymore.") that rejects the current value of a context-resolved
+    # attribute: it is not an affirmative recall request and carries no
+    # replacement value. Unknown stays None — a recognized pattern is not a
+    # calibrated speech-act label.
+    speech_act: str | None = None
     predicate: str | None = None
     object_text: str | None = None
     temporal_reference: str | None = None
