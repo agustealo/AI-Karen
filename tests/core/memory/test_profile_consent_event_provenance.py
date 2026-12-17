@@ -11,12 +11,23 @@ from ai_karen_engine.platform.memory.postgres.derived_projector import (
 )
 
 
+class _Scalars:
+    def __init__(self, items):
+        self._items = items
+
+    def all(self):
+        return self._items
+
+
 class _Result:
     def __init__(self, value):
         self.value = value
 
     def scalar_one_or_none(self):
         return self.value
+
+    def scalars(self):
+        return _Scalars([] if self.value is None else [self.value])
 
 
 class _Session:
@@ -25,7 +36,15 @@ class _Session:
         self.statements = []
         self.added = []
 
-    async def execute(self, statement):
+    async def execute(self, statement, *_args, **_kwargs):
+        statement_sql = str(statement)
+        if "pg_advisory_xact_lock" in statement_sql:
+            return _Result(None)
+        if "memory_assertion" in statement_sql and "memory_event" in statement_sql:
+            # BEL-09 mutation-boundary eligibility gate (assertion joined to
+            # its event): observe an eligible pair without consuming the
+            # positional statement queue.
+            return _Result(uuid.uuid4())
         self.statements.append(statement)
         return _Result(None if len(self.statements) == 1 else self.old_row)
 
@@ -42,6 +61,8 @@ async def test_repeat_name_creates_new_event_backed_projection():
     old_fact_id = uuid.uuid4()
     old_row = SimpleNamespace(
         fact_id=old_fact_id,
+        tenant_id=tenant_id,
+        user_id=user_id,
         event_id=old_event,
         value={"value": "Alex"},
         confidence=0.98,
@@ -63,6 +84,7 @@ async def test_repeat_name_creates_new_event_backed_projection():
         tenant_uuid=tenant_id,
         user_uuid=user_id,
         event_uuid=new_event,
+        memory_id=str(uuid.uuid4()),
         signal=signal,
         confidence=0.98,
         source_type="user_chat",
@@ -84,7 +106,9 @@ async def test_replayed_event_remains_idempotent():
     session = _Session(None)
     session.execute_count = 0
 
-    async def execute_existing(_statement):
+    async def execute_existing(statement, *_args, **_kwargs):
+        if "pg_advisory_xact_lock" in str(statement):
+            return _Result(None)
         return _Result(uuid.uuid4())
 
     session.execute = execute_existing
@@ -94,6 +118,7 @@ async def test_replayed_event_remains_idempotent():
         tenant_uuid=uuid.uuid4(),
         user_uuid=uuid.uuid4(),
         event_uuid=event_id,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(text="My name is Alex", signal_type="identity_fact", confidence=0.98, scope="user"),
         confidence=0.98,
         source_type="user_chat",

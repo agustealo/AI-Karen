@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional
 
 if TYPE_CHECKING:
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
-    from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
+    from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan, ExecutionBudgetMeter
 
 from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1584,8 +1584,9 @@ class CredentialVaultService(BaseService):
         context: "ChatExecutionContext",
         provider_id: str,
         consented_model_id: Optional[str] = None,
+        expected_credential_id: Optional[uuid.UUID] = None,
     ) -> Optional[uuid.UUID]:
-        """Find an owner's sole active personal model key, without reading secrets.
+        """Find an exact or sole active owned model key without reading secrets.
 
         This is a host-only metadata lookup, NOT user consent, an execution
         grant, model availability, or permission to send a request externally.
@@ -1593,11 +1594,12 @@ class CredentialVaultService(BaseService):
         execution. The canonical transport must subsequently resolve and audit
         the selected credential through resolve_authorized_personal_model_key.
 
-        Fail closed when no active credential exists or multiple keys match:
-        never silently choose between credentials and never accept a caller-
-        supplied credential identifier from chat metadata or a plugin payload.
-        When consented_model_id is supplied, require an exact durable owner-
-        selected model opt-in; a request-supplied flag is never authorization.
+        Without an expected credential ID, fail closed on multiple keys.
+        A trusted host may supply an exact locator from the durable admission
+        contract, but only with an exact consented model. The locator narrows
+        the existing owner/provider/lifecycle query; it is never a grant.
+        Never adopt identifiers from generic chat metadata or plugin payloads.
+        Durable owner consent is required whenever consented_model_id is supplied.
         """
         from ai_karen_engine.core.runtime.chat_runtime_contract import (
             ChatExecutionContext,
@@ -1620,6 +1622,14 @@ class CredentialVaultService(BaseService):
                 or provider_id != provider_id.strip()
                 or len(provider_id) > 128
                 or any(ord(char) < 32 or ord(char) == 127 for char in provider_id)
+                or (
+                    expected_credential_id is not None
+                    and (
+                        type(expected_credential_id) is not uuid.UUID
+                        or expected_credential_id.int == 0
+                        or consented_model_id is None
+                    )
+                )
                 or (
                     consented_model_id is not None
                     and (
@@ -1668,6 +1678,8 @@ class CredentialVaultService(BaseService):
                 )
                 .limit(2)
             )
+            if expected_credential_id is not None:
+                statement = statement.where(Credential.id == expected_credential_id)
             rows = list((await session.execute(statement)).scalars().all())
             if len(rows) != 1:
                 return None
@@ -1678,6 +1690,8 @@ class CredentialVaultService(BaseService):
                 or record.credential_type != self._OWNED_MODEL_CREDENTIAL_TYPE
                 or record.status != CredentialStatus.ACTIVE.value
                 or not isinstance(record.id, uuid.UUID)
+                or record.id.int == 0
+                or (expected_credential_id is not None and record.id != expected_credential_id)
             ):
                 return None
             if consented_model_id is not None and not self._has_personal_model_chat_consent(
@@ -1691,6 +1705,8 @@ class CredentialVaultService(BaseService):
         *,
         context: "ChatExecutionContext",
         plan: "AuthorizedExecutionPlan",
+        meter: "ExecutionBudgetMeter",
+        max_tokens: int,
         credential_id: uuid.UUID,
         provider_id: str,
         model_id: str,
@@ -1710,12 +1726,31 @@ class CredentialVaultService(BaseService):
         from ai_karen_engine.core.runtime.chat_runtime_contract import (
             ChatExecutionContext,
         )
-        from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan
+        from ai_karen_engine.core.runtime.contracts import AuthorizedExecutionPlan, ExecutionBudgetMeter
+        from ai_karen_engine.core.expression.settings import get_expression_settings
+        from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
 
         denial = "Personal model credential execution denied"
+
+        def original_authority() -> bool:
+            if (
+                not isinstance(context, ChatExecutionContext)
+                or not isinstance(plan, AuthorizedExecutionPlan)
+                or not isinstance(meter, ExecutionBudgetMeter)
+                or context.original_runtime_model_plan(meter) is not plan
+            ):
+                return False
+            policies = get_expression_settings().policies
+            return (
+                RuntimePolicyEnforcer.authorize_external_provider_execution(
+                    context=context, plan=plan, expression_policies=policies,
+                )
+            )
+
         if (
-            not isinstance(context, ChatExecutionContext)
-            or not isinstance(plan, AuthorizedExecutionPlan)
+            not original_authority()
+            or type(max_tokens) is not int or max_tokens <= 0
+            or not await meter.check_duration()
         ):
             raise PermissionError(denial)
         try:
@@ -1777,6 +1812,20 @@ class CredentialVaultService(BaseService):
             raise PermissionError(denial)
 
         async with self._session_scope() as session:
+            # AuthService locks account/session before the credential rows.
+            # Use the same PostgreSQL transaction through the audit commit.
+            try:
+                if not session.in_transaction():
+                    await session.begin()
+                await context.revalidate_runtime_attachment_session(db_session=session)
+            except Exception:
+                raise PermissionError(denial) from None
+            if (
+                not await meter.check_duration()
+                or not original_authority()
+                or context.require_authenticated_user() is not principal
+            ):
+                raise PermissionError(denial)
             statement = (
                 self._tenant_query(Credential, tenant_id)
                 .join(
@@ -1852,6 +1901,18 @@ class CredentialVaultService(BaseService):
                 or not secret.encrypted_value
             ):
                 raise PermissionError(denial)
+            # The original meter owns the single attempt. Never refund a
+            # failed or cancelled release, or authorize a replacement meter.
+            if (
+                not original_authority()
+                or not await meter.reserve_model_execution(
+                    external=True, output_token_limit=max_tokens,
+                )
+                or await meter.remaining_admitted_duration_ms() <= 0
+                or not original_authority()
+                or context.require_authenticated_user() is not principal
+            ):
+                raise PermissionError(denial)
             try:
                 plaintext = decrypt_data(secret.encrypted_value.encode("ascii"))
             except Exception:
@@ -1887,6 +1948,12 @@ class CredentialVaultService(BaseService):
                 await session.commit()
             except Exception:
                 raise PermissionError(denial) from None
+            if (
+                await meter.remaining_admitted_duration_ms() <= 0
+                or not original_authority()
+                or context.require_authenticated_user() is not principal
+            ):
+                raise PermissionError(denial)
             return plaintext
 
     async def create_external_account(

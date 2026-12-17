@@ -10,13 +10,13 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel, ConfigDict, Field
 
 from ai_karen_engine.auth.auth_service import get_auth_service
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.session import get_current_user
-from ai_karen_engine.services.user_prefs import UserPrefs, get_user_prefs
+from ai_karen_engine.services.user_prefs import UserPrefs, get_user_prefs, parse_account_model_selection
 
 logger = logging.getLogger(__name__)
 
@@ -118,15 +118,10 @@ async def get_settings(
     current_user: UserData = Depends(get_current_user),
 ):
     _, account = await _load_authoritative_user(current_user)
-    selections = dict(account.preferences or {}).get("model_selection")
-    selections = selections if isinstance(selections, dict) else {}
-    provider = selections.get("provider")
-    model = selections.get("model")
-    # Explicit, user-scoped selections win over shared runtime defaults.
-    # Actual availability and fallback remain owned by the provider registry
-    # and ChatRuntime; this endpoint does not validate or execute models.
-    preferred_provider = provider.strip() if isinstance(provider, str) and provider.strip() else user.preferred_provider
-    preferred_model = model.strip() if isinstance(model, str) and model.strip() else user.preferred_model
+    # Never combine one saved field with another source's default.
+    preferred_provider, preferred_model = parse_account_model_selection(account.preferences) or (
+        user.preferred_provider, user.preferred_model,
+    )
     return {
         "preferred_provider": preferred_provider,
         "preferred_model": preferred_model,
@@ -320,54 +315,98 @@ async def update_notification_settings(
 
 
 class ModelSelectionSettings(BaseModel):
-    """User selection; never grants runtime access to disabled providers."""
-    provider: str = Field(min_length=1, max_length=100)
-    model: str = Field(min_length=1, max_length=250)
+    """An explicit shared-model routing hint or an explicit Automatic reset."""
+
+    model_config = ConfigDict(extra="forbid")
+    provider: str | None = Field(min_length=1, max_length=100)
+    model: str | None = Field(min_length=1, max_length=250)
 
 
-@router.put("/settings/model-selection")
+def _model_selection_no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+@router.get("/settings/model-selection", dependencies=[Depends(_model_selection_no_store)])
+async def get_user_model_selection(current_user: UserData = Depends(get_current_user)):
+    """Report saved account preference only, not defaults or execution availability."""
+    _, account = await _load_authoritative_user(current_user)
+    preferences = account.preferences
+    pair = parse_account_model_selection(preferences)
+    if pair is not None:
+        return {"state": "saved", "model_selection": {"provider": pair[0], "model": pair[1]}}
+    cleared = {"provider": None, "model": None}
+    automatic = isinstance(preferences, dict) and (
+        "model_selection" not in preferences or preferences["model_selection"] == cleared
+    )
+    return {
+        "state": "automatic" if preferences is None or automatic else "invalid",
+        "model_selection": cleared,
+    }
+
+
+@router.put("/settings/model-selection", dependencies=[Depends(_model_selection_no_store)])
 async def update_user_model_selection(
     selection: ModelSelectionSettings,
     current_user: UserData = Depends(get_current_user),
 ):
-    """Persist a user's requested model separately from installation defaults."""
-    from ai_karen_engine.config.llm_provider_config import get_provider_config_manager
-
+    """Persist a user's requested shared model, or clear both fields together."""
     auth_service, _ = await _load_authoritative_user(current_user)
-    provider = selection.provider.strip()
-    model = selection.model.strip()
-    provider_config = get_provider_config_manager().get_provider(provider) if provider else None
-    if not provider or not model or provider_config is None or not provider_config.enabled:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Provider or model selection is not configured",
-        )
-    # Explicitly catalogued providers must not accept invented model IDs.
-    # An empty catalog is not evidence that a dynamically discovered local
-    # model is unavailable; the canonical runtime still verifies execution.
-    configured_models = {
-        str(item.id).strip()
-        for item in (getattr(provider_config, "models", None) or [])
-        if str(getattr(item, "id", "")).strip()
-    }
-    if configured_models and model not in configured_models:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Model is not in the configured provider catalog",
-        )
+    if selection.provider is None and selection.model is None:
+        payload = {"provider": None, "model": None}
+    else:
+        # Preserve whitespace normalization of the existing write endpoint.
+        payload = {
+            "provider": selection.provider.strip() if selection.provider is not None else None,
+            "model": selection.model.strip() if selection.model is not None else None,
+        }
+        pair = parse_account_model_selection({"model_selection": payload})
+        if pair is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Provider and model must be selected or cleared together",
+            )
+        provider, model = pair
+        from ai_karen_engine.config.llm_provider_config import get_provider_config_manager
+
+        provider_config = get_provider_config_manager().get_provider(provider)
+        if provider_config is None or not provider_config.enabled:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Provider or model selection is not configured",
+            )
+        # Explicit catalogs reject invented models. Dynamic local discovery
+        # remains the runtime registry's responsibility.
+        configured_models = {
+            str(item.id).strip()
+            for item in (getattr(provider_config, "models", None) or [])
+            if str(getattr(item, "id", "")).strip()
+        }
+        if configured_models and model not in configured_models:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Model is not in the configured provider catalog",
+            )
     updated_user = await auth_service.update_user_preferences(
         user_id=str(current_user.user_id),
-        preferences={"model_selection": {"provider": provider, "model": model}},
+        preferences={"model_selection": payload},
         merge=True,
     )
-    if str(updated_user.tenant_id or "").strip() != str(current_user.tenant_id).strip():
+    if (
+        str(updated_user.id) != str(current_user.user_id)
+        or str(updated_user.tenant_id or "").strip() != str(current_user.tenant_id).strip()
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Updated user tenant scope is invalid",
+            detail="Updated user scope is invalid",
+        )
+    preferences = updated_user.preferences
+    if not isinstance(preferences, dict) or preferences.get("model_selection") != payload:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Account model preference could not be confirmed",
         )
     logger.info(
         "settings.model_selection_updated",
         extra={"user_id": current_user.user_id, "tenant_id": current_user.tenant_id},
     )
-    return {"status": "success", "model_selection": {"provider": provider, "model": model}}
-
+    return {"status": "success", "model_selection": payload}

@@ -122,6 +122,7 @@ class ChatRequest(BaseModel):
         return validate_draft_attachment_references(value)
     preferred_llm_provider: Optional[str] = Field(default=None, max_length=100)
     preferred_model: Optional[str] = Field(default=None, max_length=200)
+    model_connection_scope: Literal["shared", "personal"] = "shared"
     provider: Optional[str] = Field(
         default=None,
         max_length=100,
@@ -212,6 +213,7 @@ class ChatStreamRequest(BaseModel):
 
     preferred_llm_provider: Optional[str] = Field(default=None, max_length=100)
     preferred_model: Optional[str] = Field(default=None, max_length=200)
+    model_connection_scope: Literal["shared", "personal"] = "shared"
     temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(
         default=None, ge=1,
@@ -404,6 +406,7 @@ def _stream_execution_request(
         ),
         preferred_provider=request.preferred_llm_provider,
         preferred_model=request.preferred_model,
+        model_connection_scope=request.model_connection_scope,
         temperature=request.temperature,
         max_tokens=request.max_tokens,
         search_retrieval_options=request.search_retrieval_options.to_runtime() if request.search_retrieval_options is not None else None,
@@ -605,8 +608,16 @@ async def create_chat_response(
     try:
         user_id, _ = _require_execution_identity(user)
         session_id = SecurityValidator.sanitize_session_id(request.session_id)
-        preferred_provider = request.preferred_llm_provider or request.provider
-        preferred_model = request.preferred_model or request.model
+        # A personal request must name the explicit canonical pair, rather
+        # than borrowing compatibility aliases or application defaults.
+        preferred_provider = (
+            request.preferred_llm_provider if request.model_connection_scope == "personal"
+            else request.preferred_llm_provider or request.provider
+        )
+        preferred_model = (
+            request.preferred_model if request.model_connection_scope == "personal"
+            else request.preferred_model or request.model
+        )
 
         runtime_request = ChatExecutionRequest(
             messages=_normalize_messages(request.messages),
@@ -619,6 +630,7 @@ async def create_chat_response(
             ),
             preferred_provider=preferred_provider,
             preferred_model=preferred_model,
+            model_connection_scope=request.model_connection_scope,
             temperature=request.temperature,
             max_tokens=request.max_tokens,
             search_retrieval_options=request.search_retrieval_options.to_runtime() if request.search_retrieval_options is not None else None,

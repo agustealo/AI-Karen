@@ -927,10 +927,25 @@ class DirectCapabilityExecutor:
                 isinstance(getattr(request, "metadata", None), Mapping)
                 and request.metadata.get("clarification_from_task_purpose") is True
             )
+            # Continuing a server-bound offered proposal ("Do this for me
+            # please" on a runtime.inspect morning-briefing suggestion) has
+            # already established the purpose in this conversation. Preserve
+            # it: stage the governed confirmation proposal below instead of
+            # re-asking for purpose/time/timezone/agent ID. The metadata flag
+            # is set server-side only after owner/tenant/conversation/expiry
+            # validation in ChatRuntime._resolve_typed_pending_clarification;
+            # staging is inert and persistence still requires the later
+            # bound-confirmation turn plus RuntimePolicy authorization.
+            from_action_proposal = bool(
+                isinstance(getattr(request, "metadata", None), Mapping)
+                and request.metadata.get("clarification_resolved") is True
+                and request.metadata.get("clarification_slot")
+                == "action_proposal.automation.create"
+            )
             can_stage_proposal = (
                 bool(purpose)
                 and daily_explicit
-                and (from_task_purpose or is_natural_or_plural_style)
+                and (from_task_purpose or from_action_proposal or is_natural_or_plural_style)
                 and bool(conversation_id)
             )
             if can_stage_proposal:
@@ -1047,6 +1062,19 @@ class DirectCapabilityExecutor:
                     f"ID (for example '{eligible_agents[0]}' or 'using agent "
                     f"{eligible_agents[0]}'). Available registered agents: "
                     f"{', '.join(eligible_agents)}. No task was scheduled."
+                )
+            elif from_action_proposal and eligible_agents:
+                # The offered proposal already established the purpose and an
+                # eligible agent can be recommended automatically; only the
+                # genuinely missing schedule detail remains to confirm.
+                prompt_text = (
+                    "I kept the proposed task purpose from this conversation "
+                    "and can recommend a verified eligible agent automatically "
+                    "— no agent ID needed. To finish, reply with a daily "
+                    "wall-clock time and an IANA timezone (for example '07:00 "
+                    "in America/Detroit'); the timezone is a scheduling "
+                    "preference, not evidence of physical location. "
+                    "No task was scheduled."
                 )
             else:
                 agent_hint = (

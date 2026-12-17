@@ -239,6 +239,7 @@ def personal_provider_without_workspace_key(monkeypatch):
     )
     settings = SimpleNamespace(
         enabled=True,
+        chat_enabled=True,
         provider_type="external",
         authentication=SimpleNamespace(
             type="api_key", api_key_env_var="OPENAI_API_KEY",
@@ -334,6 +335,22 @@ def test_personal_vendor_projection_rejects_disallowed_config(
     assert registry.get_personal_model_provider_endpoint("openai") is None
     assert registry.get_provider_endpoint("openai") is None
     assert "openai" not in registry._provider_endpoints
+
+
+def test_personal_vendor_projection_honors_current_chat_publication(
+    provider_registry_service_module, personal_provider_without_workspace_key
+):
+    configured, settings = personal_provider_without_workspace_key
+    registry = provider_registry_service_module.ProviderRegistryService()
+    assert registry.get_personal_model_provider_endpoint("openai") is not None
+    settings.chat_enabled = False
+    assert registry.get_personal_model_provider_endpoint("openai") is None
+    # This candidate-only gate must not alter shared registry projection.
+    configured["workspace_key"] = True
+    assert registry.get_provider_endpoint("openai") is not None
+    assert registry.get_personal_model_provider_endpoint("openai") is None
+    settings.chat_enabled = True
+    assert registry.get_personal_model_provider_endpoint("openai") is not None
 
 
 def test_personal_vendor_projection_does_not_include_local_or_unknown_targets(

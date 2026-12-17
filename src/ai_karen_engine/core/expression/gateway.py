@@ -172,9 +172,15 @@ class ExpressionGateway:
             response_mode=task.response_mode,
         )
 
+        from ..model_runtime.governed_model_admission import GovernedToolModelAdmission
+
+        personal = (
+            task.execution_admission.personal_transport_grant(task)
+            if isinstance(task.execution_admission, GovernedToolModelAdmission) else None
+        )
         sequence: list[str] = []
         preferred_id = str(task.preferred_provider or "").strip().lower()
-        if preferred_id and preferred_id != "auto":
+        if personal is None and preferred_id and preferred_id != "auto":
             decision = evaluate_provider_policy(
                 preferred_id,
                 local_enabled=True,
@@ -209,7 +215,9 @@ class ExpressionGateway:
             if engine_id not in sequence and len(sequence) < 5:
                 sequence.append(engine_id)
 
-        sequence = sequence[:5]
+        # Exact personal authorization is not a preference/fallback hint.
+        # No shared provider or local fallback may inherit this billing grant.
+        sequence = ["cloud"] if personal is not None else sequence[:5]
 
         _emit_routing_event(
             RoutingEvents.EVALUATED,
@@ -308,7 +316,7 @@ class ExpressionGateway:
                 )
                 continue
 
-            if self.circuits.is_open(f"expression.engine.{engine_id}"):
+            if personal is None and self.circuits.is_open(f"expression.engine.{engine_id}"):
                 skipped_engines.append(
                     {"engine_id": engine_id, "reason": "circuit_open"}
                 )
@@ -486,6 +494,13 @@ class ExpressionGateway:
                 )
 
                 if has_text and is_valid and has_model_source:
+                    if personal is not None and (
+                        result.provider != personal.provider_id or result.model != personal.model_id
+                        or result.engine_id != "cloud"
+                        or type((result.metadata or {}).get("fallback_level")) is not int
+                        or (result.metadata or {}).get("fallback_level") != 0
+                    ):
+                        raise PermissionError("personal_model_execution_receipt_mismatch")
                     # An engine may have selected a different registered
                     # provider within its own execution (for example when
                     # a preferred endpoint is unavailable). Do not overwrite
@@ -513,7 +528,8 @@ class ExpressionGateway:
                     # Never record a verified success after the shared cap,
                     # including an engine that swallowed deadline cancellation.
                     await require_deadline()
-                    self.circuits.mark_success(f"expression.engine.{engine_id}")
+                    if personal is None:
+                        self.circuits.mark_success(f"expression.engine.{engine_id}")
                     # Provider health is observed by the transport owner.
                     # Engine receipt validation is not another observation.
                     observed_attempt_ms = (time.perf_counter() - attempt_started) * 1000.0
@@ -567,9 +583,10 @@ class ExpressionGateway:
                         degradation_reason=reason,
                     ),
                 )
-                self.circuits.mark_failure(
-                    f"validation.{result.model or engine_id or 'unknown'}"
-                )
+                if personal is None:
+                    self.circuits.mark_failure(
+                        f"validation.{result.model or engine_id or 'unknown'}"
+                    )
                 skipped_engines.append(
                     {"engine_id": engine_id, "reason": reason}
                 )
@@ -598,7 +615,8 @@ class ExpressionGateway:
                 attempt_outcome = "authorization_denied"
                 raise
             except Exception as exc:
-                self.circuits.mark_failure(f"expression.engine.{engine_id}")
+                if personal is None:
+                    self.circuits.mark_failure(f"expression.engine.{engine_id}")
                 if task.stream_started:
                     # Never append a second model's output after visible text.
                     # This is an unrecoverable turn failure, not a fallback

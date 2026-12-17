@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import datetime
+import uuid
 from uuid import UUID
 
 import pytest
@@ -54,6 +55,24 @@ class _Session:
             assert isinstance(params["lock_id"], int)
             self.advisory_locks.append(params["lock_id"])
             return _Result()
+        statement_sql = str(stmt)
+        if "memory_assertion" in statement_sql and "memory_event" in statement_sql:
+            # BEL-09 mutation-boundary eligibility gate (assertion joined to
+            # its event): this fake session has no real assertion rows, so
+            # the gate observes an eligible pair without consuming the
+            # positional queue. The superseded-assertions read selects
+            # memory_assertion alone (no join) and keeps popping.
+            return _Result(uuid.uuid4())
+        if (
+            statement_sql.startswith("SELECT coalesce")
+            and "memory_event" in statement_sql
+        ):
+            # BEL-09 consent-authorization boundary pre-read: the event's
+            # declared consent scope (immutable at formation, rendered as a
+            # single-column coalesce over the memory_event payload). No real
+            # event rows here, so the canonical default scope applies
+            # without consuming the positional queue.
+            return _Result("memory.write")
         return _Result(self.scalars.pop(0) if self.scalars else None)
 
     def add(self, value):
@@ -88,6 +107,7 @@ async def test_identity_fact_projects_current_profile_fact(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="My name is Orlando",
             signal_type="identity_fact",
@@ -115,6 +135,14 @@ async def test_identity_fact_projects_current_profile_fact(monkeypatch):
     assert facts[0].category == "identity"
     assert facts[0].attribute == "preferred_name"
     assert facts[0].value["value"] == "Orlando"
+    from ai_karen_engine.platform.memory.postgres.consent_filter import consent_authorization_lock_id
+    assert session.advisory_locks == [
+        projector._profile_projection_lock_id(
+            tenant_id=str(TENANT), user_id=str(USER), category="identity", attribute="preferred_name",
+        ),
+        consent_authorization_lock_id(tenant_id=str(TENANT), user_id=str(USER), scope_name="memory.write"),
+    ]
+
 
 
 @pytest.mark.asyncio
@@ -131,6 +159,7 @@ async def test_general_profile_fact_projects_to_canonical_profile(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I work at Ford",
             signal_type="profile_fact",
@@ -190,6 +219,7 @@ async def test_new_preference_without_explicit_correction_is_quarantined(monkeyp
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="My favorite color is orange",
             signal_type="preference",
@@ -232,6 +262,7 @@ async def test_goal_projects_to_durable_goal_view(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I'm trying to work out four days a week",
             signal_type="goal",
@@ -268,6 +299,7 @@ async def test_interview_projects_to_prospective_memory(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I have a job interview with Ford Friday at 2 PM",
             signal_type="prospective_event",
@@ -319,6 +351,7 @@ async def test_goal_transition_abandons_matching_durable_goal(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I stopped trying to work out four days a week",
             signal_type="goal_transition",
@@ -368,6 +401,7 @@ async def test_job_offer_completes_single_current_interview(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="They offered me the job",
             signal_type="prospective_transition",
@@ -427,6 +461,7 @@ async def test_ambiguous_multiple_current_interviews_do_not_auto_transition(monk
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="They offered me the job",
             signal_type="prospective_transition",
@@ -461,6 +496,7 @@ async def test_open_loop_projects_and_completion_closes_it(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I still need to send the client the revised estimate",
             signal_type="open_loop",
@@ -493,6 +529,7 @@ async def test_open_loop_projects_and_completion_closes_it(monkeypatch):
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=UUID("00000000-0000-0000-0000-000000000099"),
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I finished sending the client the revised estimate",
             signal_type="open_loop_transition",
@@ -541,6 +578,7 @@ async def test_new_location_without_explicit_correction_preserves_current(monkey
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="I'm from Jamaica",
             signal_type="profile_fact",
@@ -611,6 +649,7 @@ async def test_profile_projector_correction_ingresses_preserve_authored_truth(
         tenant_uuid=TENANT,
         user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="Actually I work at New Company now",
             signal_type="profile_fact",
@@ -654,6 +693,7 @@ async def test_new_profile_correction_cannot_override_nonasserted_modality(monke
     await projector._project_profile_fact(
         session=session, tenant_uuid=TENANT, user_uuid=USER,
         event_uuid=EVENT,
+        memory_id=str(uuid.uuid4()),
         signal=MemorySignal(
             text="Perhaps my favorite genre is jazz",
             signal_type="preference", confidence=0.70,
@@ -664,3 +704,44 @@ async def test_new_profile_correction_cannot_override_nonasserted_modality(monke
     )
     assert not any(isinstance(row, ProfileFact) for row in session.added)
     assert previous.valid_to is None
+
+
+@pytest.mark.asyncio
+async def test_consent_writer_locks_same_scope_before_read_and_commit():
+    from types import SimpleNamespace
+    from ai_karen_engine.platform.memory.postgres.consent_filter import consent_authorization_lock_id
+    from ai_karen_engine.platform.memory.postgres.control_repository import PostgresMemoryControlRepository
+
+    operations = []
+    row = SimpleNamespace(scope_id=uuid.uuid4(), tenant_id=TENANT, user_id=USER,
+                          scope_name="memory.write", is_granted=True,
+                          granted_at=datetime.utcnow(), revoked_at=None)
+
+    class ConsentSession:
+        async def execute(self, stmt, params=None):
+            if params is not None:
+                assert str(stmt) == "SELECT pg_advisory_xact_lock(:lock_id)"
+                assert params == {"lock_id": consent_authorization_lock_id(
+                    tenant_id=str(TENANT), user_id=str(USER), scope_name="memory.write",
+                )}
+                operations.append("lock")
+                return _Result()
+            operations.append("read")
+            return _Result(row)
+
+        async def commit(self):
+            assert row.is_granted is False and row.revoked_at is not None
+            operations.append("commit")
+
+        async def refresh(self, value):
+            assert value is row
+
+    @asynccontextmanager
+    async def scope():
+        yield ConsentSession()
+
+    result = await PostgresMemoryControlRepository(session_factory=scope).set_consent_scope(
+        tenant_id=str(TENANT), user_id=str(USER), scope_name="memory.write", granted=False,
+    )
+    assert result["status"] == "success"
+    assert operations == ["lock", "read", "commit"]

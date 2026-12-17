@@ -257,6 +257,137 @@ async def get_my_personal_facts(
     )
 
 
+class ConflictResolveRequest(ISO8601Model):
+    contradiction_id: str = Field(..., min_length=1)
+    decision: str = Field(..., min_length=1, max_length=50)
+    expected_active_fact_id: Optional[str] = None
+    corrected_value: Optional[str] = Field(None, max_length=120)
+    selected_assertion_ids: List[str] = Field(default_factory=list)
+    resolution_note: Optional[str] = Field(None, max_length=500)
+    conversation_id: Optional[str] = None
+    session_id: Optional[str] = None
+
+
+class ConflictResolveResponse(ISO8601Model):
+    correlation_id: str
+    status: str
+    result: Dict[str, Any] = Field(default_factory=dict)
+
+
+class UserConflictsResponse(ISO8601Model):
+    correlation_id: str
+    status: str
+    tenant_id: str
+    user_id: str
+    count: int = 0
+    conflicts: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+def _belief_conflict_service():
+    """Compose the canonical conflict service over the existing projector."""
+    from ai_karen_engine.core.memory.projections.manager import ProjectionManager
+    from ai_karen_engine.core.memory.projections.memory_graph_worker import MemoryGraphWorker
+    from ai_karen_engine.platform.memory.postgres.conflict_service import (
+        PostgresBeliefConflictService,
+    )
+    from ai_karen_engine.platform.memory.postgres.derived_projector import (
+        PostgresDerivedMemoryProjector,
+    )
+
+    projection_manager = ProjectionManager({"memory_graph": MemoryGraphWorker()})
+    return PostgresBeliefConflictService(
+        PostgresDerivedMemoryProjector(projection_manager)
+    )
+
+
+@router.get("/my-conflicts", response_model=UserConflictsResponse)
+async def get_my_conflicts(
+    request: Request,
+    attribute: Optional[str] = None,
+):
+    """Return the authenticated user's own unresolved belief conflicts."""
+    correlation_id = get_correlation_id(request)
+    await _authorize(request, "memory:read")
+    principal = await get_current_user(request)
+    tenant_id = str(principal.get("tenant_id") or "").strip()
+    user_id = str(principal.get("user_id") or "").strip()
+    if not tenant_id or not user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated user and tenant context required",
+        )
+    result = await _belief_conflict_service().list_user_conflicts(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        attribute=attribute,
+    )
+    _audit_control(
+        correlation_id=correlation_id,
+        action="conflict.list",
+        tenant_id=tenant_id,
+        user_id=user_id,
+    )
+    return UserConflictsResponse(
+        correlation_id=correlation_id,
+        status=str(result.get("status") or "success"),
+        tenant_id=tenant_id,
+        user_id=user_id,
+        count=int(result.get("count") or 0),
+        conflicts=list(result.get("conflicts") or []),
+    )
+
+
+@router.post("/conflicts/resolve", response_model=ConflictResolveResponse)
+async def resolve_belief_conflict(request: Request, body: ConflictResolveRequest):
+    """Apply one governed conflict-resolution decision as the owning user."""
+    correlation_id = get_correlation_id(request)
+    await _authorize(request, "memory:write")
+    principal = await get_current_user(request)
+    tenant_id = str(principal.get("tenant_id") or "").strip()
+    user_id = str(principal.get("user_id") or "").strip()
+    if not tenant_id or not user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated user and tenant context required",
+        )
+    try:
+        result = await _belief_conflict_service().resolve_conflict(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            contradiction_id=body.contradiction_id,
+            decision=body.decision,
+            actor_id=user_id,
+            expected_active_fact_id=body.expected_active_fact_id,
+            corrected_value=body.corrected_value,
+            selected_assertion_ids=list(body.selected_assertion_ids),
+            resolution_note=body.resolution_note,
+            source_conversation_id=body.conversation_id,
+            session_id=body.session_id,
+            request_id=correlation_id,
+        )
+    except PermissionError as exc:
+        _audit_control(
+            correlation_id=correlation_id,
+            action="conflict.resolve.rejected",
+            tenant_id=tenant_id,
+            user_id=user_id,
+        )
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    _audit_control(
+        correlation_id=correlation_id,
+        action="conflict.resolve",
+        tenant_id=tenant_id,
+        user_id=user_id,
+    )
+    return ConflictResolveResponse(
+        correlation_id=correlation_id,
+        status="success",
+        result=result,
+    )
+
+
 @router.get("/inspector", response_model=MemoryInspectorResponse)
 async def inspect_memory(
     request: Request,

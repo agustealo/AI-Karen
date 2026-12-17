@@ -162,6 +162,18 @@ class DownloadValidationRequest(BaseModel):
     exclude_patterns: Optional[List[str]] = None
 
 
+class DownloadLicenseAcceptanceRequest(BaseModel):
+    model_id: str = Field(..., min_length=1, max_length=256)
+    revision: Optional[str] = Field(None, max_length=128)
+    channel_id: Optional[str] = Field(None, max_length=64)
+
+
+class DownloadLicenseAcceptanceResponse(BaseModel):
+    model_id: str
+    license_accepted: bool = True
+    recorded_jobs: List[Dict[str, Any]] = Field(default_factory=list)
+
+
 class DownloadValidationResponse(BaseModel):
     allowed: bool
     channel_id: str
@@ -503,6 +515,55 @@ async def download_model(
     except Exception as exc:
         logger.exception("Failed to start model download for %s", download_request.model_id)
         raise HTTPException(status_code=500, detail="Failed to start model download") from exc
+
+
+@router.post(
+    "/download/license-acceptance",
+    response_model=DownloadLicenseAcceptanceResponse,
+)
+async def record_download_license_acceptance(
+    acceptance_request: DownloadLicenseAcceptanceRequest,
+    current_user: Any = Depends(get_current_user),
+):
+    """Record license acceptance for completed, tenant-owned installs.
+
+    Models whose files completed through a flow that did not persist
+    acceptance could never satisfy governed local-synthesis admission, and
+    the acceptance control had no persisted effect after installation.
+    The record is fail-closed on tenant ownership and completed status;
+    the audit payload carries the actual actor and time.
+    """
+    try:
+        recorded = await _control_service().record_completed_license_acceptance(
+            user=_principal_payload(current_user),
+            model_id=acceptance_request.model_id,
+            revision=acceptance_request.revision,
+            channel_id=acceptance_request.channel_id,
+        )
+        return DownloadLicenseAcceptanceResponse(
+            model_id=acceptance_request.model_id,
+            recorded_jobs=[
+                {
+                    "job_id": str(job.get("job_id") or ""),
+                    "model_id": str(job.get("model_id") or ""),
+                    "revision": job.get("revision"),
+                    "channel_id": str(job.get("channel_id") or ""),
+                }
+                for job in recorded
+            ],
+        )
+    except ModelOrchestratorError as exc:
+        raise handle_orchestrator_error(exc) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "Failed to record license acceptance for %s",
+            acceptance_request.model_id,
+        )
+        raise HTTPException(
+            status_code=500, detail="Failed to record license acceptance"
+        ) from exc
 
 
 @router.delete("/remove/{model_id:path}", response_model=ModelRemoveResponse)

@@ -116,8 +116,13 @@ def _service(
 
 def test_chat_runtime_authorized_plan_binds_request_principal():
     runtime = object.__new__(ChatRuntime)
-    request = SimpleNamespace(
-        context=SimpleNamespace(
+    from ai_karen_engine.core.runtime.chat_runtime_contract import (
+        ChatExecutionContext, ChatExecutionRequest,
+    )
+
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": "Run the authorized plugin"}],
+        context=ChatExecutionContext(
             request_id="request-1",
             correlation_id="corr-1",
             user_id="user-1",

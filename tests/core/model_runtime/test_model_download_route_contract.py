@@ -177,3 +177,184 @@ async def test_setup_domain_errors_keep_status_but_redact_private_details(
     assert captured.value.status_code == 503
     assert secret not in str(captured.value.detail)
     assert isinstance(captured.value.detail, str)
+
+
+# ---- KPERSONAL-02/Pocket: persisted license acceptance for completed installs ----
+
+
+@pytest.mark.asyncio
+async def test_license_acceptance_route_records_completed_tenant_install(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The acceptance route records the model-keyed acceptance through the
+    control service and returns the recorded job identities."""
+    recorded = [{
+        "job_id": "mdl-1", "model_id": "kyutai/pocket-tts",
+        "revision": "rev-1", "channel_id": "audio_local",
+        "tenant_id": "11111111-1111-4111-8111-111111111111",
+    }]
+    service = SimpleNamespace(
+        record_completed_license_acceptance=AsyncMock(return_value=recorded),
+    )
+    monkeypatch.setattr(setup_api, "_control_service", lambda: service)
+    response = await setup_api.record_download_license_acceptance(
+        setup_api.DownloadLicenseAcceptanceRequest(
+            model_id="kyutai/pocket-tts",
+            revision="rev-1",
+            channel_id="audio_local",
+        ),
+        current_user={
+            "tenant_id": "11111111-1111-4111-8111-111111111111",
+            "user_id": "user-1",
+        },
+    )
+    assert response.model_id == "kyutai/pocket-tts"
+    assert response.license_accepted is True
+    assert response.recorded_jobs[0]["job_id"] == "mdl-1"
+    service.record_completed_license_acceptance.assert_awaited_once_with(
+        user={
+            "tenant_id": "11111111-1111-4111-8111-111111111111",
+            "user_id": "user-1",
+        },
+        model_id="kyutai/pocket-tts",
+        revision="rev-1",
+        channel_id="audio_local",
+    )
+
+
+@pytest.mark.asyncio
+async def test_license_acceptance_route_maps_missing_install_to_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No completed tenant-owned installation: 404, never a fabricated
+    acceptance."""
+    service = SimpleNamespace(
+        record_completed_license_acceptance=AsyncMock(
+            side_effect=ModelOrchestratorError(
+                E_NOT_FOUND,
+                "No completed tenant-owned installation found for this model",
+            )
+        ),
+    )
+    monkeypatch.setattr(setup_api, "_control_service", lambda: service)
+    with pytest.raises(HTTPException) as captured:
+        await setup_api.record_download_license_acceptance(
+            setup_api.DownloadLicenseAcceptanceRequest(model_id="kyutai/pocket-tts"),
+            current_user={
+                "tenant_id": "11111111-1111-4111-8111-111111111111",
+                "user_id": "user-1",
+            },
+        )
+    assert captured.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_license_acceptance_route_maps_tenant_denial_to_403(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A service-raised tenant denial (empty/default tenant) maps to 403."""
+    service = SimpleNamespace(
+        record_completed_license_acceptance=AsyncMock(
+            side_effect=ModelOrchestratorError(
+                E_PERM, "Verified tenant context required to record license acceptance"
+            )
+        ),
+    )
+    monkeypatch.setattr(setup_api, "_control_service", lambda: service)
+    with pytest.raises(HTTPException) as captured:
+        await setup_api.record_download_license_acceptance(
+            setup_api.DownloadLicenseAcceptanceRequest(model_id="m"),
+            current_user={"tenant_id": "default"},
+        )
+    assert captured.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user", [
+    {},  # no verified tenant context
+    {"tenant_id": "default"},  # default tenant is not a verified owner
+])
+async def test_license_acceptance_service_requires_verified_tenant(
+    user: dict,
+) -> None:
+    """The real service fails closed before any repository call when the
+    principal lacks a verified tenant."""
+    from ai_karen_engine.core.model_runtime.model_download_control_service import (
+        ModelDownloadControlService,
+    )
+
+    service = ModelDownloadControlService.__new__(ModelDownloadControlService)
+    service._repository = SimpleNamespace(
+        record_license_acceptance=AsyncMock(),
+    )
+    service.initialize = AsyncMock()
+    with pytest.raises(ModelOrchestratorError) as captured:
+        await service.record_completed_license_acceptance(
+            user=user, model_id="kyutai/pocket-tts",
+        )
+    assert captured.value.code == E_PERM
+    service._repository.record_license_acceptance.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tenant_id", [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222",
+])
+async def test_license_acceptance_service_delegates_canonical_owner(
+    monkeypatch: pytest.MonkeyPatch, tenant_id: str,
+) -> None:
+    """The service delegates to the repository's fail-closed owner-scoped
+    UPDATE and propagates the recorded rows."""
+    from ai_karen_engine.core.model_runtime.model_download_control_service import (
+        ModelDownloadControlService,
+    )
+
+    recorded = [{
+        "job_id": "mdl-9", "model_id": "kyutai/pocket-tts",
+        "revision": None, "channel_id": "audio_local", "tenant_id": tenant_id,
+    }]
+    service = ModelDownloadControlService.__new__(ModelDownloadControlService)
+    service._repository = SimpleNamespace(
+        record_license_acceptance=AsyncMock(return_value=recorded),
+    )
+    service.initialize = AsyncMock()
+    monkeypatch.setattr(
+        "ai_karen_engine.core.model_runtime.model_download_control_service.get_model_download_policy",
+        lambda: SimpleNamespace(require_license_acceptance=True),
+        raising=False,
+    )
+    result = await service.record_completed_license_acceptance(
+        user={"tenant_id": tenant_id, "user_id": "user-1"},
+        model_id="kyutai/pocket-tts",
+    )
+    assert result == recorded
+    service._repository.record_license_acceptance.assert_awaited_once_with(
+        tenant_id=tenant_id,
+        model_id="kyutai/pocket-tts",
+        revision=None,
+        channel_id=None,
+        accepted_by="user-1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_license_acceptance_service_fails_closed_without_matches() -> None:
+    from ai_karen_engine.core.model_runtime.model_download_control_service import (
+        ModelDownloadControlService,
+    )
+
+    service = ModelDownloadControlService.__new__(ModelDownloadControlService)
+    service._repository = SimpleNamespace(
+        record_license_acceptance=AsyncMock(return_value=[]),
+    )
+    service.initialize = AsyncMock()
+    with pytest.raises(ModelOrchestratorError) as captured:
+        await service.record_completed_license_acceptance(
+            user={
+                "tenant_id": "11111111-1111-4111-8111-111111111111",
+                "user_id": "user-1",
+            },
+            model_id="kyutai/pocket-tts",
+        )
+    assert captured.value.code == E_NOT_FOUND
