@@ -358,7 +358,8 @@ DEFAULT_CONFIG = {
             "allow_third_party": True,
             "allow_external": False,
             "allow_external_engines": False,
-            "require_admin_for_external": True
+            "require_admin_for_external": True,
+            "allow_personal_external": False
         }
     },
 }

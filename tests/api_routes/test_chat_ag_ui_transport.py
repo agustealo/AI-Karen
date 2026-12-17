@@ -1188,3 +1188,37 @@ async def test_disabled_attachment_retry_mutation_never_reaches_coordinator(monk
         )
     assert error.value.status_code == 404
     coordinator.assert_not_called()
+
+def test_direct_chat_personal_connection_scope_is_explicit_and_typed():
+    from pydantic import ValidationError
+
+    payload = {"message": "Hello", "preferred_llm_provider": "openai", "preferred_model": "selected"}
+    normal = chat_ingress.ChatStreamRequest(**payload)
+    assert normal.model_connection_scope == "shared"
+    request = chat_ingress.ChatStreamRequest(**payload, model_connection_scope="personal")
+    canonical = chat_ingress._stream_execution_request(
+        request=request, user={"user_id": USER, "tenant_id": TENANT_A},
+        session_id="session", correlation_id="correlation", response_id="response",
+    )
+    assert canonical.model_connection_scope == "personal"
+    assert canonical.preferred_provider == "openai" and canonical.preferred_model == "selected"
+    assert "personal_model_credential" not in canonical.metadata
+    with pytest.raises(ValidationError):
+        chat_ingress.ChatStreamRequest(**payload, model_connection_scope="super_admin")
+
+
+@pytest.mark.asyncio
+async def test_ag_ui_rejects_personal_scope_until_durable_selection_binding(monkeypatch):
+    fake = FakeRuntime()
+    monkeypatch.setattr(chat_ingress, "get_chat_runtime", lambda: fake)
+    with pytest.raises(HTTPException) as exc:
+        await chat_ingress.stream_ag_ui_chat(
+            request=agui_run(forwardedProps={
+                "preferred_llm_provider": "openai", "preferred_model": "selected",
+                "model_connection_scope": "personal",
+            }),
+            http_request=SimpleNamespace(headers={}),
+            user={"user_id": USER, "tenant_id": TENANT_A},
+        )
+    assert exc.value.status_code == 422
+    assert fake.requests == []

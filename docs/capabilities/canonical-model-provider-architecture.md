@@ -526,6 +526,123 @@ separate. This is storage only: trusted personal-key chat admission, credential-
 scoped inventory, actual inference and full signed-in acceptance remain open.
 Focused component tests authored; full CI/review required. Production HOLD.
 
+## KPROV-02C.1 — Personal chat eligibility at candidate and release boundaries
+
+Baseline: `bc95d71e6abc8c889e96306f5704125f299f0825`. Personal key execution is not yet enabled.
+Existing personal vendor projection and final transport checked global provider
+enablement and destination but omitted the current chat publication switch.
+The final shared personal-key resolver also omitted exact model visibility.
+Require explicit chat enablement for the non-shared candidate only, and
+re-read current chat enablement/model visibility at the existing common
+personal transport boundary before Vault access and network handoff.
+Ordinary, structured and SSE personal paths share that boundary. No change
+to general workspace registry projection, shared credentials or generic
+RuntimePolicy denial of untrusted personal grants.
+
+Existing provider registry and personal transport regressions expanded
+(disable/re-enable without shared bearer, exact-model exclusion, malformed
+visibility). These are source candidates; no real provider execution or
+concurrent reconfiguration proof. The original runtime issuer and meter
+witness still need to be carried through the personal transport; do not
+enable personal inference using the older descriptor alone. Production HOLD.
+
+
+## KPROV-02C.2 — Issuer-bound personal model admission (source candidate)
+
+Baseline `bc95d71e6abc8c889e96306f5704125f299f0825`. The existing RuntimePolicyEnforcer now has a host-only,
+first-admission contract for explicitly selected, low-risk ordinary direct chat.
+It checks the original authenticated durable session, existing owner-consented
+unambiguous credential candidate, current provider/model publication and
+deployment external inference policy. It never accepts a caller credential ID
+or creates a second decision for an already-bound context. The selected normal
+policy evaluator is reused, with one model call, zero tool/reasoning calls and
+an exact provider/model/credential commitment in its existing frozen issuer
+record. Initial canonical plan binding verifies the full commitment and
+rejects substituted or widened claims; generic policy evaluation continues
+to deny the reserved namespace. No secrets are read or sent.
+
+This initial contract preserves the current operator policy: local-only,
+external disabled, or admin-only external configurations deny personal
+admission. A distinct explicitly governed personal-vs-shared external
+execution policy is still required for the complete consumer design. Do not
+change global defaults to work around this. No ordinary or streaming chat
+caller is wired yet, and the older Vault/transport descriptor still needs
+original plan/meter verification and single reservation before release.
+Do not activate this issuer or claim live inference until those boundaries,
+fallback and actual consumer proof are complete. Controlled policy regressions
+authored; exact-head CI and independent review pending. Production HOLD.
+
+### KPROV-02C.2 — Original meter and session at Vault/transport boundary
+
+Extend the same issuer PR. The personal descriptor requires the original
+meter. Vault verifies exact root-plan provenance, current external policy
+and durable session in the same transaction before credential locking.
+Reserve the external attempt and output cap on the original meter before
+decryption; recheck authority/deadline after committed audit. No refund
+or second release after the reservation. Common transport passes actual
+max_tokens, bounds key resolution and HTTP/SSE deadline to remaining
+original time, and denies private-local-only or tool-definition use for
+this direct slice. No caller is activated. Tests use real issuer/meter
+with controlled session/candidate IO; transport tests mock Vault/HTTP.
+Reconcile #1589 publication changes before merge. Exact-head CI/review
+and real concurrency/session proof required. Production HOLD.
+
+### KPROV-02C.3 — Canonical expression dispatch for a preauthorized personal plan
+
+The existing governed admission projects the exact root personal claim into
+the existing transport descriptor, with no second grant or reservation.
+Generic shared/native/embedding reservations reject personal claims. The
+existing ExpressionGateway selects only the configured cloud engine for this
+claim, and its canonical OpenAI-compatible adapter selects the personal
+registry projection rather than shared credentials or discovery. Vault owns
+the attempt charge for both text and SSE; ordinary shared behavior is unchanged.
+The issuer fixes degraded_allowed=false, and the gateway verifies the exact
+provider/model receipt, without writing personal failures into shared engine
+circuit state. The disabled cloud engine cannot produce a local fallback.
+Controlled gateway/engine tests exercise the real issuer/meter and a mock
+transport; they are not live vendor or signed-in acceptance. ChatRuntime
+still deliberately strips untrusted personal capability requests, and no
+consumer call site selects this issuer yet. Explicit personal connection
+selection, scoped discovery/consent, operator policy separation and actual
+signed-in activation/proof remain required. Production HOLD.
+
+### KPROV-02C.4 — Explicit personal connection selection (local qualification source)
+
+The canonical direct HTTP and SSE requests accept a typed
+`model_connection_scope: "shared" | "personal"` (default shared). A personal
+request must name an exact provider/model; no defaults, aliases, metadata
+grants or inferred credential choice. The canonical decision pipeline
+selects the original personal issuer only for eligible low-risk direct
+chat; denial produces a bounded error without approval or shared fallback.
+ChatRuntime consumes that issuer's exact plan; original meter/Vault and
+transport fences remain. Attachment, explicit memory-save, tool/workflow
+and search selection are outside this initial slice.
+
+Operator policy now distinguishes owner-key external inference from shared
+external inference. Canonical expression config `policies.allow_personal_external`
+defaults false, requires literal true, the existing master `allow_external`
+and local/development (not production or local-only mode). This does not
+change `require_admin_for_external` for shared credentials or authorize
+infrastructure changes. No deployment/default configuration was changed.
+AG-UI and consumer controls deliberately remain unavailable until scope
+selection is bound to the durable submission/replay contract and credential
+inventory/consent. Controlled request, issuer and rejection tests authored;
+not signed-in vendor acceptance. Production HOLD.
+
+### KPROV-02D.3B.1 — Exact credential locator at the original issuer (source candidate)
+
+The existing Vault candidate lookup and original RuntimePolicy issuer accept
+an optional host-supplied exact UUID locator. The Vault narrows its existing
+principal/provider/lifecycle query and requires current exact model consent;
+it never decrypts or falls back to another credential. The issuer independently
+compares returned identity before freezing the original grant. Omitted locator
+retains the sole-active-key rule for existing direct qualification callers.
+No ingress or generic metadata adopts the parameter, no new registry, policy
+issuer, store, secret release or consumer activation. Seven controlled cases
+(two Vault tests and five issuer cases) authored; fresh exact-head CI/review
+required. AG-UI binding still depends on #1593 and combined integration.
+Production HOLD.
+
 ## KPROV-02D.2 — Save-time personal model listing and explicit consent (source candidate)
 
 Reuse the submitted-key authentication probe's existing fixed-vendor

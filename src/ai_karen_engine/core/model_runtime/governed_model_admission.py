@@ -22,7 +22,7 @@ from ai_karen_engine.core.model_runtime.provider_contracts import (
 )
 from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint, ProviderEndpointType
 from ai_karen_engine.core.model_runtime.provider_execution import (
-    ProviderExecutionResult, StructuredTransportCompletion,
+    PersonalModelTransportGrant, ProviderExecutionResult, StructuredTransportCompletion,
     encode_structured_transport_inputs, provider_endpoint_requires_external_permission,
 )
 from ai_karen_engine.core.model_runtime.runtime_engine import (
@@ -222,6 +222,56 @@ class GovernedToolModelAdmission:
                 if external else "governed_model_scope_or_budget_invalid"
             ) from exc
 
+    def personal_transport_grant(self, task: ExpressionTask) -> PersonalModelTransportGrant | None:
+        """Project an existing exact personal plan; never issue or reserve again."""
+        from uuid import UUID
+        from ai_karen_engine.core.expression.contracts import ExpressionTask
+        from ai_karen_engine.core.runtime.contracts import ExecutionTopology
+
+        constraints = self.plan.provider_constraints
+        capabilities = self.plan.allowed_capabilities
+        has_claim = isinstance(constraints, dict) and "personal_model_credential" in constraints
+        has_capability = isinstance(capabilities, (list, tuple, set)) and "model.personal_key.execute" in capabilities
+        if not has_claim and not has_capability:
+            return None
+        denial = "personal_model_transport_denied"
+        self._require_scope(external=True)
+        if not (
+            has_claim and has_capability and type(task) is ExpressionTask
+            and task.execution_admission is self
+            and self.authenticated_context.original_runtime_model_plan(self.meter) is self.plan
+            and task.request_id == self.request_id and task.correlation_id == self.correlation_id
+            and self.plan.topology is ExecutionTopology.DIRECT
+            and self.plan.degraded_allowed is False
+            and task.kind == "chat" and task.response_mode == "text"
+            and not task.local_only and task.response_schema is None
+            and not task.required_provider_capabilities and not task.forbidden_provider_capabilities
+            and not self.plan.allowed_tools and not self.plan.allowed_plugins
+            and not self.plan.allowed_agents and not self.plan.reasoning_modes
+        ):
+            raise PermissionError(denial)
+        claim = constraints["personal_model_credential"]
+        if (
+            not isinstance(claim, dict)
+            or set(claim) != {"provider_id", "model_id", "credential_id"}
+            or claim["provider_id"] != task.preferred_provider
+            or claim["model_id"] != task.preferred_model
+            or not isinstance(claim["credential_id"], str)
+            or not isinstance(claim["provider_id"], str)
+            or not isinstance(claim["model_id"], str)
+        ):
+            raise PermissionError(denial)
+        try:
+            credential = UUID(claim["credential_id"])
+            if credential.int == 0 or str(credential) != claim["credential_id"]:
+                raise ValueError("invalid credential")
+        except (TypeError, ValueError, AttributeError):
+            raise PermissionError(denial) from None
+        return PersonalModelTransportGrant(
+            context=self.authenticated_context, plan=self.plan, meter=self.meter,
+            credential_id=credential, provider_id=claim["provider_id"], model_id=claim["model_id"],
+        )
+
     def _require_provider_constraints(
         self, provider_id: str, model: str | None, *, external: bool,
     ) -> None:
@@ -229,6 +279,14 @@ class GovernedToolModelAdmission:
         constraints = self.plan.provider_constraints
         if not isinstance(constraints, dict):
             raise PermissionError("governed_model_provider_constraints_invalid")
+        # A personal authorization must not reserve a shared provider, SDK,
+        # native model or embedding attempt, even for the same provider ID.
+        # Only the exact Vault/transport path may charge this credential plan.
+        if (
+            "personal_model_credential" in constraints
+            or "model.personal_key.execute" in self.plan.allowed_capabilities
+        ):
+            raise PermissionError("personal_model_shared_transport_denied")
         required = constraints.get("provider")
         eligible = constraints.get("eligible_providers")
         forbidden = constraints.get("forbidden_providers")

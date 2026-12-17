@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ai_karen_engine.auth.models import UserData
@@ -636,6 +636,10 @@ class SearchRetrievalOptions:
         }
 
 
+class PersonalModelAdmissionDenied(PermissionError):
+    """Explicit personal connection cannot be admitted; no fallback or approval."""
+
+
 @dataclass
 class ChatExecutionRequest:
     """Canonical input contract for the chat runtime.
@@ -678,6 +682,9 @@ class ChatExecutionRequest:
     standalone_task_confirmation: Optional["StandaloneTaskProposalBinding"] = field(
         default=None, init=False, repr=False, compare=False,
     )
+    # Untrusted explicit connection preference, not a credential locator or
+    # execution grant. Never inferred from provider names or generic metadata.
+    model_connection_scope: Literal["shared", "personal"] = field(default="shared", kw_only=True)
 
 
 @dataclass
