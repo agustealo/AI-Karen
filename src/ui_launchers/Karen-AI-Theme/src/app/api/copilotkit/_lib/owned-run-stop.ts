@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { parseConnectionObservation } from "@/lib/chat-model-connection";
 
 const MAX_STOP_BYTES = 4096;
 const RUN_ID = /^[A-Za-z0-9_-]{1,100}$/;
@@ -160,14 +161,15 @@ export async function readKarenOwnedRunStatus(
     return NextResponse.json({ detail: "Invalid run identity" }, { status: 422 });
   }
   const admissionView = selector === "submissions" && request.nextUrl.search === "?view=admission";
-  if (request.nextUrl.search && !admissionView) {
+  const connectionView = selector === "submissions" && request.nextUrl.search === "?view=connection";
+  if (request.nextUrl.search && !admissionView && !connectionView) {
     return NextResponse.json({ detail: "Unsupported run status view" }, { status: 422 });
   }
   let response: Response;
   try {
     response = await fetch(
       backendBaseUrl + "/api/chat/ag-ui/" + selector + "/" + threadId + "/" + runId + "/status" +
-        (admissionView ? "?view=admission" : ""),
+        (admissionView ? "?view=admission" : connectionView ? "?view=connection" : ""),
       {
         method: "GET",
         headers: verifiedHeaders,
@@ -196,6 +198,11 @@ export async function readKarenOwnedRunStatus(
     return NextResponse.json({ detail: "Invalid run status receipt" }, { status: 503 });
   }
   const record = data as Record<string, unknown>;
+  if (connectionView) {
+    const observation = parseConnectionObservation(record, runId);
+    if (!observation) return NextResponse.json({ detail: "Invalid connection recovery receipt" }, { status: 503 });
+    return NextResponse.json(observation, { headers: { "Cache-Control": "private, no-store" } });
+  }
   if (admissionView && record.status === "not_admitted" &&
       record.submissionId === runId && Object.keys(record).length === 2) {
     return NextResponse.json({ status: "not_admitted", submissionId: runId }, {

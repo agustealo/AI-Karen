@@ -39,7 +39,6 @@ def test_training_control_plane_includes_advanced_personalization_tasks(tmp_path
     lanes = {lane["lane_id"]: lane for lane in snapshot["lanes"]}
     assert lanes["memory_adaptation"]["available"] is True
     assert lanes["reward_learning"]["available"] is True
-    assert lanes["continual_learning"]["available"] is True
     assert lanes["proactive_forecasting"]["available"] is True
 
 

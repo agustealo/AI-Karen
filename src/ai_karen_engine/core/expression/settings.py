@@ -59,6 +59,8 @@ class ExpressionPolicyConfig:
     require_admin_for_external: bool = True
     default_timeout_ms: int = DEFAULT_EXECUTION_TIMEOUT_MS
     adaptive_timeout_enabled: bool = False
+    # Independent owner-execution opt-in; never an infrastructure permission.
+    allow_personal_external_engines: bool = False
 
 
 @dataclass(slots=True)
@@ -194,6 +196,9 @@ class ExpressionSettings:
                 "require_admin_for_external",
                 settings.policies.require_admin_for_external,
             )
+            settings.policies.allow_personal_external_engines = (
+                policy_cfg.get("allow_personal_external", False) is True
+            )
             settings.policies.adaptive_timeout_enabled = (
                 policy_cfg.get("adaptive_timeout_enabled", False) is True
             )
@@ -219,6 +224,28 @@ def get_expression_settings() -> ExpressionSettings:
     if _expression_settings_instance is None:
         _expression_settings_instance = ExpressionSettings.load_from_config()
     return _expression_settings_instance
+
+
+def personal_model_external_policy_allowed(policies: object) -> bool:
+    """Local qualification only: separate owner use from shared administration.
+
+    The existing installation-wide network restriction remains the master
+    switch. A personal opt-in never authorizes a shared credential or a
+    production deployment, and malformed configuration cannot enable it.
+    """
+    from ai_karen_engine.config.runtime import (
+        Environment, get_runtime_settings, local_only_mode_enabled,
+        production_environment_declared,
+    )
+
+    return (
+        getattr(policies, "allow_external_engines", None) is True
+        and getattr(policies, "allow_personal_external_engines", None) is True
+        and not local_only_mode_enabled()
+        and not production_environment_declared()
+        and get_runtime_settings().environment in {Environment.LOCAL, Environment.DEVELOPMENT}
+        and get_runtime_settings().deployment_mode in {"local", "development"}
+    )
 
 
 def resolve_default_execution_budget_ms(

@@ -33,6 +33,7 @@ class ComplexityPredictor(BasePredictor):
         label = heuristic_label
         confidence = 0.5
         fallback_used = True
+        inference_method = "deterministic_baseline"
 
         if self._semantic_encoder is not None:
             try:
@@ -50,6 +51,8 @@ class ComplexityPredictor(BasePredictor):
                         label = "simple"
                     confidence = score
                     fallback_used = False
+                    # The encoder gates estimator selection; no vector value
+                    # contributes to this deterministic lexical score.
             except Exception as exc:
                 logger.debug("Complexity ML prediction failed: %s", exc)
 
@@ -59,5 +62,5 @@ class ComplexityPredictor(BasePredictor):
             confidence=confidence,
             feature_version=features.feature_version,
             fallback_used=fallback_used,
-            inference_method="heuristic_fallback",
+            inference_method=inference_method,
         )

@@ -38,7 +38,7 @@ from ai_karen_engine.core.cortex.routing_intents import (
     ATTACHED_DOCUMENT_INTENT, parse_attached_document_command,
 )
 from ai_karen_engine.core.cortex.memory_formation import request_memory_formation
-from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionRequest
+from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionRequest, PersonalModelAdmissionDenied
 from ai_karen_engine.core.runtime.policy.runtime_policy import chat_tool_call_limit
 from ai_karen_engine.core.runtime.evidence_resolver import RuntimeEvidenceResolver
 from ai_karen_engine.core.runtime.execution_decision import (
@@ -85,8 +85,21 @@ class RuntimeDecisionPipeline:
         return self._evidence_resolver
 
     async def decide(self, request: ChatExecutionRequest) -> ExecutionDecision:
+        self._validate_connection_selection(request)
         preliminary = await self._cortex.decide(request)
-        preliminary = request_memory_formation(request, preliminary)
+        if request.model_connection_scope == "personal":
+            # Personal qualification is direct chat only. Do not automatically
+            # request memory formation, and deny explicit cognitive memory
+            # access before resolving evidence (not after a private read).
+            if (
+                preliminary.memory_recall_required
+                or preliminary.memory_write_allowed
+                or preliminary.policy_constraints.get("memory_write_requested")
+                or {"memory.read", "memory.write"}.intersection(preliminary.required_capabilities)
+            ):
+                raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied")
+        else:
+            preliminary = request_memory_formation(request, preliminary)
         requirements = build_context_requirements(request, preliminary)
         cognitive_context = await self._authorize_context(
             request,
@@ -97,6 +110,19 @@ class RuntimeDecisionPipeline:
             request,
             cognitive_context,
         )
+        if (
+            request.model_connection_scope == "personal"
+            and request.admitted_model_selection() is not None
+            and (
+                "conversation" not in cognitive_context.authorized_sources
+                or "conversation" in cognitive_context.denied_sources
+                or "conversation" in cognitive_context.unresolved_sources
+                or cognitive_context.metadata.get("conversation_history_status") not in {"loaded", "empty"}
+            )
+        ):
+            # A durable personal turn must not silently degrade to unverified
+            # or ingress-only conversation context after denied/failed reads.
+            raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied")
         cognitive = finalize_decision_with_context(preliminary, cognitive_context)
         cognitive = self._recommend_workload_duration(request, cognitive)
         policy = await self._evaluate_execution_policy(request, cognitive)
@@ -115,7 +141,10 @@ class RuntimeDecisionPipeline:
         constraints = dict(authorized_decision.policy_constraints)
         constraints.pop("response_strategy_policy_probe", None)
         constraints.pop("verification_alternative_readiness", None)
-        if get_runtime_settings().features.enable_verification_strategy_policy_probe:
+        if (
+            request.model_connection_scope != "personal"
+            and get_runtime_settings().features.enable_verification_strategy_policy_probe
+        ):
             direct_plan = (
                 policy.allowed
                 and authorized_decision.intent not in {"automation.task.save", "automation.task.propose"}
@@ -363,7 +392,8 @@ class RuntimeDecisionPipeline:
         constraints.pop("workload_duration_recommendation", None)
         cognitive = replace(cognitive, policy_constraints=constraints)
         if not (
-            get_expression_settings().policies.adaptive_timeout_enabled is True
+            request.model_connection_scope == "shared"
+            and get_expression_settings().policies.adaptive_timeout_enabled is True
             and cognitive.intent == "general_assist"
             and cognitive.topology == ExecutionTopology.DIRECT
             and cognitive.risk_level == RiskLevel.LOW
@@ -503,14 +533,60 @@ class RuntimeDecisionPipeline:
             },
         )
 
+    @staticmethod
+    def _validate_connection_selection(request: ChatExecutionRequest) -> None:
+        request.admitted_model_selection()
+        scope = request.model_connection_scope
+        if scope == "shared":
+            return
+        from ai_karen_engine.core.expression.settings import (
+            get_expression_settings, personal_model_external_policy_allowed,
+        )
+
+        if (
+            scope != "personal"
+            or not personal_model_external_policy_allowed(get_expression_settings().policies)
+            or request.search_retrieval_options is not None
+            or request.attachment_references
+            or request.context.has_runtime_attachment_scope()
+            or request.metadata.get("approval_id")
+            or any(
+                not isinstance(value, str) or not value or value != value.strip()
+                or value.casefold() == "auto"
+                or len(value) > limit or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+                for value, limit in ((request.preferred_provider, 100), (request.preferred_model, 200))
+            )
+        ):
+            raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied")
+
     async def _evaluate_execution_policy(
         self,
         request: ChatExecutionRequest,
         cognitive: ExecutionDecision,
     ) -> PolicyDecision:
-        return await self._policy.evaluate(
-            self._build_execution_policy_request(request, cognitive)
-        )
+        self._validate_connection_selection(request)
+        policy_request = self._build_execution_policy_request(request, cognitive)
+        if request.model_connection_scope == "personal":
+            if (
+                cognitive.topology is not ExecutionTopology.DIRECT
+                or cognitive.execution_mode is not RuntimeExecutionMode.DIRECT
+                or cognitive.memory_write_allowed
+                or cognitive.policy_constraints.get("memory_write_requested")
+            ):
+                raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied")
+            try:
+                selection = request.admitted_model_selection()
+                return await self._policy.evaluate_personal_model_chat(
+                    context=request.context, request=policy_request,
+                    provider_id=request.preferred_provider, model_id=request.preferred_model,
+                    **({"expected_credential_id": selection.credential_id}
+                       if selection is not None else {}),
+                )
+            except Exception:
+                # No generic evaluator, approval or shared credential fallback
+                # after denial, unavailable Vault, or an ambiguous candidate.
+                raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied") from None
+        return await self._policy.evaluate(policy_request)
 
     def _apply_execution_policy(
         self,

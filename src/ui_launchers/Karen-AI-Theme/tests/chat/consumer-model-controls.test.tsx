@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KarenComposerRuntimeCatalog } from "@/components/chat/KarenComposerRuntimeCatalog";
 
@@ -6,7 +6,22 @@ const api = vi.hoisted(() => ({
   getRuntimeProviderCatalog: vi.fn(),
   get: vi.fn(),
 }));
-vi.mock("@/lib/api", () => ({ apiClient: api }));
+const auth = vi.hoisted(() => ({
+  user: null as { tenant_id: string; user_id: string } | null,
+  revision: 0,
+}));
+vi.mock("@/lib/useAuth", () => ({
+  useAuth: () => ({ user: auth.user, isAuthenticated: auth.user !== null }),
+}));
+vi.mock("@/lib/api", () => ({
+  apiClient: api,
+  captureApiPrincipalScope: (tenant_id: string, user_id: string) =>
+    auth.user?.tenant_id === tenant_id && auth.user?.user_id === user_id
+      ? { tenant_id, user_id, revision: auth.revision } : null,
+  isCurrentApiPrincipalScope: (scope: { tenant_id: string; user_id: string; revision: number }) =>
+    auth.user?.tenant_id === scope.tenant_id && auth.user?.user_id === scope.user_id &&
+    auth.revision === scope.revision,
+}));
 
 const inventory = {
   catalog_version: "live",
@@ -36,7 +51,9 @@ const inventory = {
 };
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
+  auth.user = null;
+  auth.revision = 0;
   api.getRuntimeProviderCatalog.mockResolvedValue(inventory);
   api.get.mockResolvedValue({ agents: [] });
 });
@@ -211,5 +228,111 @@ describe("consumer provider and model controls", () => {
     expect(change).not.toHaveBeenCalled();
     view.rerender(<KarenComposerRuntimeCatalog selection={selection} onSelectionChange={change} />);
     await waitFor(() => expect(change).toHaveBeenCalledWith(null));
+  });
+});
+
+describe("authenticated personal connection catalog", () => {
+  const endpoint = "/api/settings/model/credentials/chat-connections?limit=50";
+  const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const next = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const other = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const row = (credential_id: string, model: string) =>
+    ({ scope: "personal", provider: "openai", model, credential_id });
+  const page = (connections: ReturnType<typeof row>[], next_cursor: string | null = null) =>
+    ({ policy_enabled: true, runtime_authorized: false, connections, next_cursor });
+  beforeEach(() => {
+    auth.user = { tenant_id: "tenant-a", user_id: "user-a" };
+    auth.revision = 1;
+  });
+
+  it("loads only on disclosure and forwards the exact explicitly selected connection", async () => {
+    const change = vi.fn();
+    api.get.mockResolvedValue(page([row(id, "private-model")]));
+    render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} />);
+    expect(api.get).not.toHaveBeenCalled();
+    openModels();
+    const choice = await screen.findByRole("button", { name: /private-model.*Personal connection/i });
+    expect(api.get).toHaveBeenCalledWith(endpoint, { ...auth.user, revision: 1 });
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.click(choice);
+    expect(change).toHaveBeenCalledExactlyOnceWith({ provider: "openai", model: "private-model", credentialId: id });
+  });
+
+  it("starts the new principal on page one and discards the previous principal's late page", async () => {
+    let resolveLate!: (value: ReturnType<typeof page>) => void;
+    api.get.mockResolvedValueOnce(page([row(id, "first-model")], next))
+      .mockImplementationOnce(() => new Promise<ReturnType<typeof page>>(resolve => { resolveLate = resolve; }))
+      .mockResolvedValueOnce(page([row(other, "other-model")]));
+    const change = vi.fn();
+    const view = render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} />);
+    openModels();
+    await screen.findByRole("button", { name: /first-model.*Personal connection/i });
+    fireEvent.click(screen.getByRole("button", { name: "Next connections" }));
+    await waitFor(() => expect(api.get).toHaveBeenNthCalledWith(2, endpoint + "&after=" + next,
+      { tenant_id: "tenant-a", user_id: "user-a", revision: 1 }));
+    auth.user = { tenant_id: "tenant-b", user_id: "user-b" };
+    auth.revision = 2;
+    view.rerender(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} />);
+    await screen.findByRole("button", { name: /other-model.*Personal connection/i });
+    expect(api.get).toHaveBeenNthCalledWith(3, endpoint, { ...auth.user, revision: 2 });
+    await act(async () => { resolveLate(page([row(other, "late-old-model")])); });
+    expect(screen.queryByRole("button", { name: /late-old-model|first-model/ })).toBeNull();
+    expect(change).not.toHaveBeenCalled();
+  });
+
+  it("rejects a page purporting to grant runtime execution", async () => {
+    api.get.mockResolvedValue({ ...page([row(id, "forged-model")]), runtime_authorized: true });
+    render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={vi.fn()} />);
+    openModels();
+    await screen.findByText(/Personal connection catalog unavailable/);
+    expect(screen.queryByRole("button", { name: /forged-model/ })).toBeNull();
+  });
+
+  it("invalidates a displayed personal page after same-account authentication changes", async () => {
+    api.get.mockResolvedValueOnce(page([row(id, "old-login-model")]))
+      .mockResolvedValueOnce(page([]));
+    const change = vi.fn();
+    const view = render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} />);
+    openModels();
+    await screen.findByRole("button", { name: /old-login-model/ });
+    auth.revision = 2;
+    view.rerender(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} />);
+    await screen.findByText("No eligible connections on this page.");
+    expect(api.get).toHaveBeenNthCalledWith(2, endpoint, { ...auth.user, revision: 2 });
+    expect(screen.queryByRole("button", { name: /old-login-model/ })).toBeNull();
+    expect(change).not.toHaveBeenCalled();
+  });
+});
+
+describe("personal connection workspace compatibility", () => {
+  it("does not fetch or offer personal choices in an Agent Runtime workspace", async () => {
+    auth.user = { tenant_id: "tenant-a", user_id: "user-a" };
+    auth.revision = 1;
+    const change = vi.fn();
+    render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} personalConnectionsAllowed={false} />);
+    openModels();
+    await screen.findByRole("button", { name: "Model one (Local provider)" });
+    expect(screen.getByText(/Personal connections are unavailable in an Agent Runtime workspace/)).toBeTruthy();
+    expect(api.get).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Model one (Local provider)" }));
+    expect(change).toHaveBeenCalledExactlyOnceWith({ provider: "local-provider", model: "model-one" });
+  });
+
+  it("withdraws personal choices and ignores pending discovery when a workspace is attached", async () => {
+    auth.user = { tenant_id: "tenant-a", user_id: "user-a" };
+    auth.revision = 1;
+    let resolvePage!: (value: unknown) => void;
+    api.get.mockImplementationOnce(() => new Promise(resolve => { resolvePage = resolve; }));
+    const change = vi.fn();
+    const view = render(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} />);
+    openModels();
+    await waitFor(() => expect(api.get).toHaveBeenCalledTimes(1));
+    view.rerender(<KarenComposerRuntimeCatalog selection={null} onSelectionChange={change} personalConnectionsAllowed={false} />);
+    await act(async () => { resolvePage({ policy_enabled: true, runtime_authorized: false, next_cursor: null,
+      connections: [{ scope: "personal", provider: "openai", model: "late-private-model",
+        credential_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }] }); });
+    expect(screen.queryByRole("button", { name: /late-private-model/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Automatic routing (Karen default)" })).toBeTruthy();
+    expect(change).not.toHaveBeenCalled();
   });
 });

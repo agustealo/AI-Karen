@@ -595,6 +595,55 @@ class ModelDownloadControlService:
             limit=limit,
         )
 
+    async def record_completed_license_acceptance(
+        self, *, user: Mapping[str, Any], model_id: str,
+        revision: Optional[str] = None, channel_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """Record license acceptance for completed, tenant-owned installs.
+
+        KPERSONAL-02/Pocket: a model whose files completed through a flow
+        that did not persist acceptance could never satisfy the governed
+        local-synthesis snapshot gate, and the UI's acceptance switch could
+        not record anything after installation. The record is fail-closed
+        on tenant ownership and completed status, and the audit payload
+        carries the actual actor and time — never a backdated claim.
+        """
+        tenant_id = str(user.get("tenant_id") or "").strip()
+        if not tenant_id or tenant_id == "default":
+            raise ModelOrchestratorError(
+                E_PERM, "Verified tenant context required to record license acceptance"
+            )
+        accepted_by = str(
+            user.get("user_id") or user.get("username") or "unknown"
+        ).strip() or "unknown"
+        model_key = str(model_id or "").strip()
+        if not model_key:
+            raise ModelOrchestratorError(E_INVALID, "Model id required")
+        revision_key = (
+            str(revision).strip() if revision and str(revision).strip() else None
+        )
+        channel_key = (
+            str(channel_id).strip() if channel_id and str(channel_id).strip() else None
+        )
+        await self.initialize()
+        recorded = await self._repository.record_license_acceptance(
+            tenant_id=tenant_id,
+            model_id=model_key,
+            revision=revision_key,
+            channel_id=channel_key,
+            accepted_by=accepted_by,
+        )
+        if not recorded:
+            raise ModelOrchestratorError(
+                E_NOT_FOUND,
+                "No completed tenant-owned installation found for this model",
+            )
+        logger.info(
+            "model_download_license_acceptance_recorded model_id=%s jobs=%s",
+            model_key, len(recorded),
+        )
+        return recorded
+
     async def list_owned_jobs(
         self, *, tenant_id: str, user_id: str, limit: int = 50
     ) -> list[dict[str, Any]]:
@@ -1263,6 +1312,14 @@ class ModelDownloadControlService:
                     raise RuntimeError(
                         f"Staging registry entry missing for promoted model: {claim['model_id']}"
                     )
+                if staging_entry.get("artifact_sha256"):
+                    # Bind the same installation evidence to the existing durable
+                    # completed-job result and its publication recovery journal.
+                    result_payload.update({
+                        "revision": staging_entry["revision"],
+                        "artifact_sha256": staging_entry["artifact_sha256"],
+                        "artifact_digest_schema": staging_entry["artifact_digest_schema"],
+                    })
                 journal = await asyncio.to_thread(
                     self._publication_recovery.create_journal,
                     stage_root=stage_root,

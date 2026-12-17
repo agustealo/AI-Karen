@@ -86,19 +86,6 @@ class AdminTrainingControlService:
             "human_like_role": "metacognition",
         },
         {
-            "lane_id": "continual_learning",
-            "title": "Continual retraining",
-            "category": "ml",
-            "authority": "core.intelligence.ml.continual_learning",
-            "module": "ai_karen_engine.core.intelligence.ml.continual_learning",
-            "mode": "evidence_triggered",
-            "description": (
-                "Creates retraining candidates only after enough evidence reveals "
-                "accuracy, calibration, or fallback regressions."
-            ),
-            "human_like_role": "slow_learning",
-        },
-        {
             "lane_id": "shadow_promotion",
             "title": "Shadow evaluation and promotion",
             "category": "governance",

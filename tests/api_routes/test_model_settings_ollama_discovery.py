@@ -982,6 +982,7 @@ async def test_provider_auth_manager_probes_candidate_without_persistence_or_red
     config = ProviderConfig(
         name="openai",
         display_name="OpenAI",
+        provider_type=ProviderType.EXTERNAL,
         endpoint=ProviderEndpoint(base_url="https://api.openai.com/v1"),
         authentication=ProviderAuthentication(type=AuthenticationType.API_KEY, api_key_header=header, api_key_prefix=prefix),
     )
@@ -1001,7 +1002,11 @@ async def test_provider_auth_manager_probes_candidate_without_persistence_or_red
             return None
 
         async def json(self):
-            return {"data": [{"id": "gpt-4o"}]}
+            return {"data": [
+                {"id": "gpt-4o"}, {"id": "gpt-4o"},
+                {"id": "candidate-only"}, {"id": "auto"},
+                {"id": "not a model"}, {"id": "bad\nvalue"}, None,
+            ]}
 
     class FakeSession:
         async def __aenter__(self):
@@ -1024,6 +1029,7 @@ async def test_provider_auth_manager_probes_candidate_without_persistence_or_red
     )
     result = await manager.validate_candidate_api_key("openai", "candidate-only")
     assert result.status == AuthenticationStatus.VALID
+    assert result.candidate_model_ids == ("gpt-4o",)
     assert captured == [(
         "https://api.openai.com/v1/models",
         {"User-Agent": "Kari-AI/1.0", header: f"{prefix} candidate-only" if prefix else "candidate-only"},
@@ -1226,6 +1232,7 @@ async def test_consumer_model_key_rejects_unverified_submission(
     provider = SimpleNamespace(
         name="openai", enabled=True, chat_enabled=True,
         provider_type=ProviderType.EXTERNAL,
+        chat_model_visibility={"hidden-model": False},
         authentication=SimpleNamespace(type=settings_routes.AuthenticationType.API_KEY),
     )
     vault = SimpleNamespace(
@@ -1256,6 +1263,9 @@ async def test_consumer_model_key_rejects_unverified_submission(
     auth.validate_candidate_api_key.return_value.status = (
         settings_routes.AuthenticationStatus.VALID
     )
+    auth.validate_candidate_api_key.return_value.candidate_model_ids = (
+        "visible-model", "hidden-model", "visible-model", "consumer-test-candidate", "auto", "bad model",
+    )
     vault.create_owned_credential.return_value = SimpleNamespace(
         id=uuid.uuid4(), status="active", masked_hint="••••date",
     )
@@ -1264,6 +1274,8 @@ async def test_consumer_model_key_rejects_unverified_submission(
     )
     assert created.provider == "openai"
     assert created.runtime_authorized is False
+    assert created.discovered_model_ids == ["visible-model"]
+    assert created.chat_consent_enabled is False
     assert "consumer-test-candidate" not in created.model_dump_json()
     vault.create_owned_credential.assert_awaited_once()
     args = vault.create_owned_credential.await_args.args
@@ -2542,3 +2554,144 @@ def test_provider_payload_reports_configured_authentication_without_grant(auth_t
     assert payload.model_dump(mode="json")["authentication_type"] == auth_type
     assert payload.healthy is False
     assert payload.is_configured is False
+
+@pytest.mark.asyncio
+async def test_consumer_model_exact_metadata_lookup_is_owner_scoped(monkeypatch):
+    import uuid
+    from unittest.mock import AsyncMock
+
+    tenant, credential_id, provider_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    record = SimpleNamespace(
+        id=credential_id, provider_id=provider_id, status="active", masked_hint="••••1234",
+        credential_metadata={"personal_model_chat_consent": {"enabled": True, "model_id": "selected"}},
+    )
+    vault = SimpleNamespace(
+        get_owned_credential=AsyncMock(return_value=record),
+        list_providers=AsyncMock(return_value=[SimpleNamespace(id=provider_id, provider_id="openai")]),
+    )
+    monkeypatch.setattr(settings_routes, "get_credential_vault_service", lambda: vault)
+    user = {"tenant_id": str(tenant), "user_id": "alice", "roles": ["user"]}
+    receipt = await settings_routes.get_consumer_model_key(credential_id, current_user=user)
+    vault.get_owned_credential.assert_awaited_once_with(credential_id, tenant, "alice")
+    vault.list_providers.assert_awaited_once_with(tenant, limit=1000)
+    assert receipt.id == credential_id and receipt.provider == "openai"
+    assert receipt.chat_consent_model_id == "selected"
+    assert receipt.runtime_authorized is False
+    assert "discovered_model_ids" not in receipt.model_dump()
+
+    vault.get_owned_credential.return_value = None
+    vault.list_providers.reset_mock()
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.get_consumer_model_key(
+            credential_id, current_user={**user, "user_id": "another-owner"},
+        )
+    assert denied.value.status_code == 404
+    vault.get_owned_credential.assert_awaited_with(credential_id, tenant, "another-owner")
+    vault.list_providers.assert_not_awaited()
+
+
+
+@pytest.mark.asyncio
+async def test_consumer_chat_connection_route_preserves_original_principal_and_no_store(monkeypatch):
+    import json
+    from uuid import uuid4
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer
+
+    principal = UserData(user_id=str(uuid4()), tenant_id=str(uuid4()), is_active=True, is_verified=True)
+    receipt = {"policy_enabled": True, "connections": [], "next_cursor": None, "runtime_authorized": False}
+    read = AsyncMock(return_value=receipt)
+    monkeypatch.setattr(RuntimePolicyEnforcer, "read_personal_model_connections", read)
+    cursor = uuid4()
+    response = await settings_routes.list_consumer_chat_connections(
+        limit=12, after=cursor, current_user=principal,
+    )
+    assert response.headers["cache-control"] == "private, no-store"
+    assert json.loads(response.body) == receipt
+    args = read.await_args.kwargs
+    assert args["context"].authenticated_user is principal
+    assert args["context"].user_id == principal.user_id
+    assert args["context"].tenant_id == principal.tenant_id
+    assert args["limit"] == 12 and args["after"] == cursor
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.list_consumer_chat_connections(
+            limit=12, after=None, current_user=dict(principal),
+        )
+    assert denied.value.status_code == 403
+    read.assert_awaited_once()
+
+
+
+def test_personal_credential_get_routes_preserve_static_catalog_dispatch():
+    """The dynamic UUID locator must never shadow the static catalog path."""
+    from starlette.routing import Match
+
+    for suffix, expected in (
+        ("/credentials/chat-connections", settings_routes.list_consumer_chat_connections),
+        ("/credentials/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", settings_routes.get_consumer_model_key),
+    ):
+        scope = {"type": "http", "method": "GET", "path": settings_routes.router.prefix + suffix, "root_path": ""}
+        matches = [route for route in settings_routes.router.routes if route.matches(scope)[0] == Match.FULL]
+        assert matches
+        assert matches[0].endpoint is expected
+
+
+@pytest.mark.asyncio
+async def test_personal_credential_metadata_http_responses_are_private_no_store(monkeypatch):
+    """Exercise actual router responses without trusting browser cache policy."""
+    import uuid
+    from unittest.mock import AsyncMock
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    tenant, credential_id, provider_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    actor = {"tenant_id": str(tenant), "user_id": "alice", "roles": ["user"]}
+    record = SimpleNamespace(
+        id=credential_id, provider_id=provider_id, status="active", masked_hint="••••1234",
+        credential_metadata={},
+    )
+    provider = SimpleNamespace(
+        name="openai", enabled=True, chat_enabled=True,
+        provider_type=ProviderType.EXTERNAL, chat_model_visibility={},
+        authentication=SimpleNamespace(type=settings_routes.AuthenticationType.API_KEY),
+    )
+    definition = SimpleNamespace(
+        id=provider_id, provider_id="openai", enabled=True, is_system=True,
+        provider_type="api_key", config={"managed_for": "model_api_key"},
+    )
+    vault = SimpleNamespace(
+        list_owned_credentials=AsyncMock(return_value=[record]),
+        get_owned_credential=AsyncMock(return_value=record),
+        list_providers=AsyncMock(return_value=[definition]),
+        get_provider=AsyncMock(return_value=definition),
+        create_owned_credential=AsyncMock(return_value=record),
+        set_owned_personal_model_chat_consent=AsyncMock(return_value=True),
+    )
+    auth = SimpleNamespace(validate_candidate_api_key=AsyncMock(return_value=SimpleNamespace(
+        status=settings_routes.AuthenticationStatus.VALID, candidate_model_ids=("visible-model",),
+    )))
+    monkeypatch.setattr(settings_routes, "get_credential_vault_service", lambda: vault)
+    monkeypatch.setattr(settings_routes, "get_provider_auth_manager", lambda: auth)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: provider if name == "openai" else None,
+    ))
+    app = FastAPI()
+    app.include_router(settings_routes.router)
+    app.dependency_overrides[settings_routes.get_current_user] = lambda: actor
+    root = settings_routes.router.prefix + "/credentials"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        listed = await client.get(root)
+        exact = await client.get(root + "/" + str(credential_id))
+        created = await client.post(root, json={"provider": "openai", "api_key": "synthetic-test-key"})
+        consent = await client.post(root + "/" + str(credential_id) + "/chat-consent",
+                                    json={"enabled": True, "model_id": "visible-model"})
+    assert [r.status_code for r in (listed, exact, created, consent)] == [200, 200, 201, 200]
+    for receipt in (listed, exact, created, consent):
+        assert receipt.headers["cache-control"] == "private, no-store"
+        assert "synthetic-test-key" not in receipt.text
+    assert created.json()["discovered_model_ids"] == ["visible-model"]
+    assert exact.json()["id"] == str(credential_id)
+    assert consent.json()["runtime_authorized"] is False
+    vault.get_owned_credential.assert_awaited_once_with(credential_id, tenant, "alice")
+

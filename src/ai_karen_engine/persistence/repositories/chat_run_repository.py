@@ -12,7 +12,7 @@ import re
 import uuid
 from collections.abc import Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from sqlalchemy import text
@@ -71,6 +71,38 @@ _COMMITTED_TRANSCRIPT_EXISTS = """
 
 
 @dataclass(frozen=True)
+class ChatRunModelSelection:
+    """Exact requested connection locator, never a credential grant or secret."""
+
+    scope: str
+    provider: str
+    model: str
+    credential_id: Optional[uuid.UUID] = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.scope) is not str or self.scope not in {"shared", "personal"}
+            or any(
+                type(value) is not str
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0," + str(limit - 1) + r"}", value) is None
+                or value.casefold() == "auto"
+                for value, limit in ((self.provider, 100), (self.model, 200))
+            )
+            or (self.scope == "shared" and self.credential_id is not None)
+            or (self.scope == "personal" and (
+                type(self.credential_id) is not uuid.UUID or self.credential_id.int == 0
+            ))
+        ):
+            raise ValueError("invalid_chat_run_model_selection")
+
+    def to_json(self) -> str:
+        return json.dumps({
+            "scope": self.scope, "provider": self.provider, "model": self.model,
+            "credential_id": str(self.credential_id) if self.credential_id is not None else None,
+        })
+
+
+@dataclass(frozen=True)
 class ChatRunLease:
     """Server-generated execution/lease identity scoped to one authenticated run."""
 
@@ -83,6 +115,7 @@ class ChatRunLease:
     request_id: str
     correlation_id: str
     submission_id: Optional[str] = None
+    model_selection: Optional[ChatRunModelSelection] = field(default=None, repr=False)
 
 
 def draft_revision_from_submission_id(submission_id: Optional[str]) -> Optional[int]:
@@ -190,6 +223,7 @@ class SqlChatRunRepository:
         submission_id: Optional[str] = None,
         submitted_text: Optional[str] = None,
         submitted_attachment_references: Optional[list[dict[str, str]]] = None,
+        model_selection: Optional[ChatRunModelSelection] = None,
     ) -> Optional[ChatRunLease]:
         if submission_id is not None and (
             not isinstance(submission_id, str) or not _RUN_ID_PATTERN.fullmatch(submission_id)
@@ -197,6 +231,13 @@ class SqlChatRunRepository:
             raise ValueError("invalid_chat_submission_id")
         draft_revision = draft_revision_from_submission_id(submission_id)
         attachment_digest = draft_attachment_digest_from_submission_id(submission_id)
+        if model_selection is not None and (
+            type(model_selection) is not ChatRunModelSelection
+            or draft_revision is None
+            or (model_selection.scope == "personal" and attachment_digest is not None)
+        ):
+            raise ValueError("invalid_chat_run_model_selection")
+        selection_json = model_selection.to_json() if model_selection is not None else None
         from ai_karen_engine.services.database.repositories.conversation_repository import (
             draft_attachment_selection_digest,
             validate_draft_attachment_references,
@@ -276,14 +317,16 @@ class SqlChatRunRepository:
                     INSERT INTO public.runtime_chat_runs (
                         execution_id, tenant_id, user_id, conversation_id,
                         transport_run_id, request_id, correlation_id, submission_id,
-                        status, lease_token, lease_expires_at{attention_column}
+                        status, lease_token, lease_expires_at,
+                        model_connection_selection{attention_column}
                     )
                     VALUES (
                         CAST(:execution AS uuid), CAST(:tenant AS uuid),
                         CAST(:owner AS uuid), CAST(:conversation AS uuid),
                         :run_id, :request_id, :correlation_id, :submission_id,
                         'running', CAST(:token AS uuid),
-                        NOW() + make_interval(secs => :ttl){attention_value}
+                        NOW() + make_interval(secs => :ttl),
+                        CAST(:model_selection AS jsonb){attention_value}
                     )
                     -- Transport replay, submission replay and a live
                     -- or unresolved conversation execution prevents admission.
@@ -302,6 +345,7 @@ class SqlChatRunRepository:
                     "correlation_id": correlation_id,
                     "token": token,
                     "ttl": self._lease_seconds(),
+                    "model_selection": selection_json,
                 },
             )
             admitted = result.scalar_one_or_none() is not None
@@ -318,6 +362,24 @@ class SqlChatRunRepository:
                     **({"attachment_references": selected} if selected else {}),
                 ):
                     raise DraftSubmissionConflict("composer_draft_submission_conflict")
+                # Compare after locking the exact retained draft. Retry
+                # preparation must commit before this revision can match.
+                compatible = await session.execute(text("""
+                    SELECT NOT EXISTS (
+                        SELECT 1 FROM public.runtime_chat_runs predecessor
+                        WHERE predecessor.tenant_id = CAST(:tenant AS uuid)
+                          AND predecessor.user_id = CAST(:owner AS uuid)
+                          AND predecessor.conversation_id = CAST(:conversation AS uuid)
+                          AND predecessor.retry_prepared_revision = :revision
+                          AND predecessor.model_connection_selection IS DISTINCT FROM
+                              CAST(:model_selection AS jsonb)
+                    )
+                """), {
+                    "tenant": tenant, "owner": user, "conversation": conversation,
+                    "revision": draft_revision, "model_selection": selection_json,
+                })
+                if compatible.scalar_one_or_none() is not True:
+                    raise DraftSubmissionConflict("composer_draft_model_selection_conflict")
         if attention_enabled and not admitted:
             await self._reconcile_attention(
                 tenant_id=tenant, user_id=user, conversation_id=conversation,
@@ -334,6 +396,7 @@ class SqlChatRunRepository:
             request_id=request_id,
             correlation_id=correlation_id,
             submission_id=submission_id,
+            model_selection=model_selection,
         )
 
     async def renew(self, lease: ChatRunLease) -> bool:
@@ -1522,6 +1585,75 @@ class SqlChatRunRepository:
             "submissionId": submission_id,
             **self._project_run_status(row),
         }
+
+    async def read_submission_model_connection(
+        self, *, tenant_id: str, user_id: str, conversation_id: str,
+        submission_id: str,
+    ) -> tuple[str, Optional[str], Optional[ChatRunModelSelection]]:
+        """Read exact admission or its causal retry predecessor, never a grant."""
+        revision = draft_revision_from_submission_id(submission_id)
+        if revision is None:
+            raise ValueError("invalid_chat_submission_id")
+        digest = draft_attachment_digest_from_submission_id(submission_id)
+        scope = {
+            "tenant": _uuid(tenant_id), "owner": _uuid(user_id),
+            "conversation": _uuid(conversation_id),
+            "submission_id": submission_id, "revision": revision,
+        }
+        # One snapshot: exact admission wins. Otherwise observe the same
+        # predecessor revision fence as admit(), not the latest unrelated run.
+        # Ambiguous predecessors fail closed through one_or_none().
+        async with async_transaction_scope(scope["tenant"], user_id=scope["owner"]) as session:
+            result = await session.execute(text("""
+                SELECT r.submission_id,
+                       CAST(r.model_connection_selection AS text) AS selection_json
+                FROM public.runtime_chat_runs r
+                WHERE r.tenant_id = CAST(:tenant AS uuid)
+                  AND r.user_id = CAST(:owner AS uuid)
+                  AND r.conversation_id = CAST(:conversation AS uuid)
+                  AND (
+                    r.submission_id = :submission_id OR (
+                      r.retry_prepared_revision = :revision AND NOT EXISTS (
+                        SELECT 1 FROM public.runtime_chat_runs exact
+                        WHERE exact.tenant_id = r.tenant_id
+                          AND exact.user_id = r.user_id
+                          AND exact.conversation_id = r.conversation_id
+                          AND exact.submission_id = :submission_id
+                      )
+                    )
+                  )
+                LIMIT 2
+            """), scope)
+            row = result.mappings().one_or_none()
+        if row is None:
+            return ("not_admitted", None, None)
+        source_id = row["submission_id"]
+        try:
+            if source_id == submission_id:
+                source = "admitted"
+            else:
+                if (
+                    draft_revision_from_submission_id(source_id) != revision - 1
+                    or draft_attachment_digest_from_submission_id(source_id) != digest
+                ):
+                    raise ValueError("invalid causal predecessor")
+                source = "prepared_retry"
+            raw = row["selection_json"]
+            selection = None
+            if raw is not None:
+                values = json.loads(raw)
+                if not isinstance(values, dict) or set(values) != {"scope", "provider", "model", "credential_id"}:
+                    raise ValueError("invalid selection")
+                locator = values["credential_id"]
+                credential = None if locator is None else uuid.UUID(locator)
+                if credential is not None and str(credential) != locator:
+                    raise ValueError("invalid locator")
+                selection = ChatRunModelSelection(values["scope"], values["provider"], values["model"], credential)
+                if selection.scope == "personal" and digest is not None:
+                    raise ValueError("invalid personal attachment selection")
+        except (ValueError, TypeError, AttributeError, KeyError) as exc:
+            raise RuntimeError("invalid_durable_model_connection") from exc
+        return (source, source_id, selection)
 
     async def _read_exact_status_row(
         self, *, tenant_id: str, user_id: str, conversation_id: str,

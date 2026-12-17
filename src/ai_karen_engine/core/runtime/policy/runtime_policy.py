@@ -13,6 +13,7 @@ import logging
 import re
 import threading
 import time
+from uuid import UUID
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -318,10 +319,22 @@ class PolicyDecision:
             allowed_agents=list(self.runtime_constraints.get("allowed_agents") or []),
             provider_constraints=(
                 {
-                    "eligible_providers": self.provider_constraints.eligible_providers,
-                    "forbidden_providers": self.provider_constraints.forbidden_providers,
+                    "eligible_providers": list(self.provider_constraints.eligible_providers),
+                    "forbidden_providers": list(self.provider_constraints.forbidden_providers),
                     "local_only": self.provider_constraints.local_only,
                     "external_allowed": self.provider_constraints.external_allowed,
+                    **(
+                        {
+                            "provider": self.runtime_constraints["personal_model_credential"]["provider_id"],
+                            "model": self.runtime_constraints["personal_model_credential"]["model_id"],
+                            "personal_model_credential": deepcopy(
+                                self.runtime_constraints["personal_model_credential"]
+                            ),
+                            "personal_model_credential_revision": self.runtime_constraints["personal_model_credential_revision"],
+                        }
+                        if self.allowed and "personal_model_credential" in self.runtime_constraints
+                        else {}
+                    ),
                 }
                 if self.provider_constraints
                 else {}
@@ -461,6 +474,25 @@ class RuntimePolicyEnforcer:
             principal = context.require_authenticated_user()
         except (PermissionError, AttributeError):
             return False
+        constraints = plan.provider_constraints
+        capabilities = plan.allowed_capabilities
+        has_personal_claim = isinstance(constraints, dict) and "personal_model_credential" in constraints
+        has_personal_capability = (
+            isinstance(capabilities, (list, tuple, set))
+            and "model.personal_key.execute" in capabilities
+        )
+        if has_personal_claim or has_personal_capability:
+            from ai_karen_engine.core.expression.settings import personal_model_external_policy_allowed
+
+            binding = vars(context).get("_runtime_model_authority")
+            # The owner policy is never an alternative permission for ordinary
+            # shared calls. Require the exact previously bound personal root.
+            return bool(
+                has_personal_claim and has_personal_capability
+                and personal_model_external_policy_allowed(expression_policies)
+                and isinstance(binding, tuple) and len(binding) == 2
+                and context.original_runtime_model_plan(binding[1]) is plan
+            )
         require_admin = getattr(expression_policies, "require_admin_for_external", None)
         if require_admin is False:
             return True
@@ -899,6 +931,12 @@ class RuntimePolicyEnforcer:
         cannot issue model execution permission.
         """
         decision = await self._evaluate_policy_request(request)
+        return self._finalize_model_policy(request, decision)
+
+    def _finalize_model_policy(
+        self, request: PolicyEvaluationRequest, decision: PolicyDecision,
+    ) -> PolicyDecision:
+        """Use the same issuer record and deadline for every selected admission."""
         if decision.allowed:
             # Issue the duration once, before freezing the authorization claims.
             # Explicit malformed requests fail closed rather than receiving extra time.
@@ -916,6 +954,211 @@ class RuntimePolicyEnforcer:
                 decision.__dict__["_issued_standalone_search_plan"] = deepcopy(
                     decision.to_authorized_plan()
                 )
+        return decision
+
+    @staticmethod
+    def personal_model_target_eligible(provider_id: str, model_id: str) -> bool:
+        """Read-only configured target eligibility, not health or execution authority."""
+        from ai_karen_engine.config.llm_provider_config import get_provider_config_manager
+        from ai_karen_engine.core.model_runtime.provider_registry_service import (
+            get_provider_registry_service,
+        )
+
+        endpoint = get_provider_registry_service().get_personal_model_provider_endpoint(provider_id)
+        config = get_provider_config_manager().get_provider(provider_id)
+        return bool(
+            endpoint is not None and endpoint.provider_id == provider_id
+            and endpoint.enabled is True and endpoint.fallback_eligible is False
+            and config is not None and config.enabled is True and config.chat_enabled is True
+            and isinstance(config.chat_model_visibility, dict)
+            and config.chat_model_visibility.get(model_id, True) is True
+        )
+
+    @classmethod
+    async def read_personal_model_connections(
+        cls, *, context: "ChatExecutionContext", limit: int = 50,
+        after: Optional[UUID] = None,
+    ) -> dict[str, Any]:
+        """Current eligible owner locators; observation, not an issuance path."""
+        from ai_karen_engine.core.expression.settings import (
+            get_expression_settings, personal_model_external_policy_allowed,
+        )
+        from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunModelSelection
+        from ai_karen_engine.services.identity_vault.credential_vault_service import get_credential_vault_service
+
+        context.require_authenticated_user()
+        await context.revalidate_runtime_attachment_session()
+        enabled = personal_model_external_policy_allowed(get_expression_settings().policies)
+        connections: list[dict[str, str]] = []
+        if not enabled:
+            return {"policy_enabled": False, "connections": connections, "next_cursor": None,
+                    "runtime_authorized": False}
+        candidates, cursor = await get_credential_vault_service().list_owned_consented_model_key_candidates(
+            context=context, limit=limit, after=after,
+        )
+        for credential_id, provider, model in candidates:
+            try:
+                selection = ChatRunModelSelection("personal", provider, model, credential_id)
+            except ValueError:
+                continue
+            if cls.personal_model_target_eligible(selection.provider, selection.model):
+                connections.append({
+                    "scope": "personal", "provider": selection.provider, "model": selection.model,
+                    "credential_id": str(selection.credential_id),
+                })
+        # Recheck mutable network qualification after metadata access.
+        if not personal_model_external_policy_allowed(get_expression_settings().policies):
+            return {"policy_enabled": False, "connections": [], "next_cursor": None,
+                    "runtime_authorized": False}
+        return {"policy_enabled": True, "connections": connections,
+                "next_cursor": str(cursor) if cursor is not None else None,
+                "runtime_authorized": False}
+
+    async def evaluate_personal_model_chat(
+        self, *, context: "ChatExecutionContext",
+        request: PolicyEvaluationRequest, provider_id: str, model_id: str,
+        expected_credential_id: Optional[UUID] = None,
+    ) -> PolicyDecision:
+        """Host-only first admission for an exact, consented direct-chat key.
+
+        A trusted host may narrow admission to an exact credential locator
+        from durable run admission. This never replaces current owner consent
+        or the provider and session checks. No generic metadata credential,
+        second policy decision, provider fallback or secret lookup. Limited
+        to low-risk ordinary direct chat during local qualification.
+        The distinct owner-execution policy and master network restriction remain authoritative.
+        """
+        from ai_karen_engine.auth.rbac_middleware import get_rbac_manager
+        from ai_karen_engine.core.expression.settings import (
+            get_expression_settings, personal_model_external_policy_allowed,
+        )
+        from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+        from ai_karen_engine.services.identity_vault.credential_vault_service import (
+            get_credential_vault_service,
+        )
+
+        denial = "personal_model_chat_admission_denied"
+        if not isinstance(context, ChatExecutionContext) or not isinstance(request, PolicyEvaluationRequest):
+            raise PermissionError(denial)
+        # Detach the cognitive request before any IO; it is not grant authority.
+        request = deepcopy(request)
+        principal = context.require_authenticated_user()
+        topology = request.execution_topology
+        if (
+            "_runtime_policy_issuance" in vars(context)
+            or "_runtime_model_authority" in vars(context)
+            or not context.request_id or not context.correlation_id or not context.session_id
+            or (request.user_id, request.tenant_id, request.session_id, request.correlation_id)
+            != (context.user_id, context.tenant_id, context.session_id, context.correlation_id)
+            or request.action != "general_assist"
+            or self.config.default_level is not RuntimeLevel.FULL
+            or request.runtime_level is not RuntimeLevel.FULL
+            or type(request.max_model_calls) is not int or request.max_model_calls < 1
+            or (request.requested_duration_ms is not None and (
+                type(request.requested_duration_ms) is not int or request.requested_duration_ms <= 0
+            ))
+            or request.attachment_references or request.document_operation is not None
+            or request.standalone_task_proposal_digest is not None
+            or request.resource_scope is not None or request.resource is not None
+            or request.provider_constraints is not None
+            or request.extension_id or request.plugin_id or request.tool_id
+            or request.requested_reasoning_modes
+            # Conversation continuity is an independently governed read,
+            # not a new tool, memory, or external-provider capability.
+            or not set(request.requested_capabilities).issubset({"network_access", "conversation.read"})
+            or ("conversation.read" in request.requested_capabilities and not context.conversation_id)
+            or {"network_access", "model.personal_key.execute", "all"}.intersection(request.forbidden_capabilities)
+            or not isinstance(topology, dict)
+            or any(topology.get(name) for name in (
+                "tool_requirements", "plugin_candidates", "requested_agents",
+                "requires_human_gate", "graph_required", "requires_parallel_execution",
+                "requires_resumability", "reasoning_modes", "workflow_id", "agent_delegation",
+            ))
+            or any(
+                not isinstance(value, str) or not value or value != value.strip()
+                or len(value) > limit or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+                for value, limit in ((provider_id, 128), (model_id, 255))
+            )
+            or model_id.casefold() == "auto"
+            or (expected_credential_id is not None and (
+                type(expected_credential_id) is not UUID or expected_credential_id.int == 0
+            ))
+        ):
+            raise PermissionError(denial)
+
+        def external_policy_permits_personal() -> bool:
+            return personal_model_external_policy_allowed(get_expression_settings().policies)
+
+        def target_eligible() -> bool:
+            return self.personal_model_target_eligible(provider_id, model_id)
+
+        if not external_policy_permits_personal() or not target_eligible():
+            raise PermissionError(denial)
+        # Reuse the existing durable session witness and data-read fence. No
+        # request roles/permissions or client consent flag are trusted.
+        await context.revalidate_runtime_attachment_session()
+        if context.require_authenticated_user() is not principal:
+            raise PermissionError(denial)
+        if "conversation.read" in request.requested_capabilities:
+            from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
+                get_conversation_runtime_gateway,
+            )
+            # Recheck actual owner; a cognitive capability is not object access.
+            await get_conversation_runtime_gateway().require_owned_conversation(context)
+        snapshot = await get_credential_vault_service().read_owned_model_key_authorization_snapshot(
+            context=context, provider_id=provider_id, consented_model_id=model_id,
+            **({"expected_credential_id": expected_credential_id}
+               if expected_credential_id is not None else {}),
+        )
+        if (
+            not isinstance(snapshot, tuple) or len(snapshot) != 2
+            or not isinstance(snapshot[0], UUID) or snapshot[0].int == 0
+            or not isinstance(snapshot[1], str) or not snapshot[1] or len(snapshot[1]) > 64
+        ):
+            raise PermissionError(denial)
+        credential_id, credential_revision = snapshot
+        if (
+            (expected_credential_id is not None and credential_id != expected_credential_id)
+            or not external_policy_permits_personal() or not target_eligible()
+            or context.require_authenticated_user() is not principal
+            or "_runtime_policy_issuance" in vars(context)
+            or "_runtime_model_authority" in vars(context)
+        ):
+            raise PermissionError(denial)
+
+        request = replace(
+            request,
+            roles=list(principal.roles),
+            permissions=sorted(p.value for p in get_rbac_manager().get_user_permissions(principal)),
+            max_model_calls=1,
+            execution_topology={"tool_requirements": [], "max_steps": 0},
+            provider_constraints=ProviderConstraints(
+                eligible_providers=[provider_id], forbidden_providers=[],
+                local_only=False, external_allowed=True,
+            ),
+        )
+        decision = await self._evaluate_policy_request(request)
+        if not decision.allowed or decision.requires_human_gate or decision.risk_level != "low":
+            raise PermissionError(denial)
+        if (
+            not external_policy_permits_personal() or not target_eligible()
+            or context.require_authenticated_user() is not principal
+            or "_runtime_policy_issuance" in vars(context)
+            or "_runtime_model_authority" in vars(context)
+        ):
+            raise PermissionError(denial)
+        decision.allowed_capabilities.append("model.personal_key.execute")
+        decision.runtime_constraints["max_tool_calls"] = 0
+        decision.runtime_constraints["max_reasoning_steps"] = 0
+        decision.runtime_constraints["degraded_allowed"] = False
+        decision.runtime_constraints["personal_model_credential"] = {
+            "credential_id": str(credential_id), "provider_id": provider_id, "model_id": model_id,
+        }
+        decision.runtime_constraints["personal_model_credential_revision"] = credential_revision
+        # Exactly the selected evaluator decision is frozen and bound. The
+        # downstream canonical plan/meter must still be bound by ChatRuntime.
+        decision = self._finalize_model_policy(request, decision)
+        self.bind_chat_model_policy(context=context, decision=decision)
         return decision
 
     @staticmethod
@@ -1136,6 +1379,35 @@ class RuntimePolicyEnforcer:
             ):
                 return False
             constraints = decision.runtime_constraints
+            personal_claim = constraints.get("personal_model_credential")
+            proposed_provider = plan.provider_constraints
+            has_personal_claim = (
+                isinstance(proposed_provider, dict)
+                and "personal_model_credential" in proposed_provider
+            )
+            if personal_claim is None:
+                if has_personal_claim or (
+                    isinstance(proposed_provider, dict)
+                    and "personal_model_credential_revision" in proposed_provider
+                ) or (
+                    isinstance(plan.allowed_capabilities, (list, tuple, set))
+                    and "model.personal_key.execute" in plan.allowed_capabilities
+                ):
+                    return False
+            elif (
+                not has_personal_claim
+                or proposed_provider != decision.to_authorized_plan().provider_constraints
+                or not isinstance(plan.allowed_capabilities, (list, tuple, set))
+                or set(plan.allowed_capabilities) != set(decision.allowed_capabilities)
+                or plan.topology is not ExecutionTopology.DIRECT
+                or plan.degraded_allowed is not False
+                or plan.resource_scope or plan.approval_requirements
+                or plan.allowed_tools or plan.allowed_plugins or plan.allowed_agents
+                or plan.reasoning_modes or plan.workflow_id
+                or plan.budget.max_model_calls != 1
+                or plan.budget.max_tool_calls != 0 or plan.budget.max_reasoning_steps != 0
+            ):
+                return False
             if (
                 constraints.get("authorized_user_id") != context.user_id
                 or constraints.get("authorized_tenant_id") != context.tenant_id
@@ -1404,7 +1676,13 @@ class RuntimePolicyEnforcer:
         # permissions and provider choices can originate at ingress. A later
         # runtime-owned admission step must verify the credential, model and
         # authenticated principal before minting the exact execution grant.
-        if "model.personal_key.execute" in request.requested_capabilities:
+        if any(
+            isinstance(value, str) and (
+                value.strip().lower() == "model.personal_key"
+                or value.strip().lower().startswith("model.personal_key.")
+            )
+            for value in [request.action, *request.requested_capabilities]
+        ):
             return PolicyDecision(
                 decision_id=decision_id,
                 policy_version=policy_version,

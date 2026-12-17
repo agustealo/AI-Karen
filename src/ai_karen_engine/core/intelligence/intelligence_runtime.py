@@ -232,6 +232,7 @@ class IntelligenceRuntime:
                         feature_version="v1",
                         fallback_used=False,
                         encoder_model=semantic_encoding.model_id,
+                        metadata=dict(semantic_encoding.metadata),
                         inference_method="transformer",
                         latency_ms=semantic_encoding.latency_ms,
                     )
@@ -284,6 +285,8 @@ class IntelligenceRuntime:
                     source_type=(
                         SignalSourceType.FALLBACK
                         if pred.fallback_used
+                        else SignalSourceType.HEURISTIC
+                        if task == PredictionTask.COMPLEXITY
                         else SignalSourceType.TRANSFORMER
                     ),
                     source_id=f"MLPredictor.{task.value}",
@@ -572,6 +575,8 @@ class IntelligenceRuntime:
             "source_type": (
                 SignalSourceType.FALLBACK.value
                 if prediction.fallback_used
+                else SignalSourceType.HEURISTIC.value
+                if prediction_task == PredictionTask.COMPLEXITY
                 else SignalSourceType.TRANSFORMER.value
             ),
             "model_id": prediction.model_id,
