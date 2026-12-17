@@ -396,7 +396,53 @@ def test_calibration_applicable_only_for_calibrated_provenance():
     assert status.status == "APPLICABLE"
     assert status.calibration_ece is not None
     assert status.uncalibrated_score_ece_diagnostic is None
-    assert status.reason == "all evaluated predictions carry calibrated=True"
+    assert status.reason == "all evaluated predictions carry calibrated=True and valid calibrated confidence"
+
+
+def test_calibration_ece_uses_calibrated_confidence_without_mutation():
+    pred = replace(_prediction("A", confidence=0.6, calibrated=True), probability=0.9)
+    outcome = _outcome("c1", "A", pred, correct=True)
+    status = assess_calibration_status([outcome])
+    assert status.status == "APPLICABLE"
+    assert status.calibration_ece == pytest.approx(0.4)
+    assert outcome.prediction is pred
+    assert pred.probability == 0.9
+    assert pred.confidence == 0.6
+
+
+def test_calibration_ece_accepts_probability_endpoints_and_excludes_errors():
+    zero = replace(_prediction("A", confidence=0.0, calibrated=True), probability=0.8)
+    one = replace(_prediction("A", confidence=1.0, calibrated=True), probability=0.2)
+    outcomes = [
+        _outcome("zero", "A", zero, correct=True),
+        _outcome("one", "B", one),
+        _outcome("failed", "A", one, error="boom"),
+    ]
+    status = assess_calibration_status(outcomes)
+    assert status.calibration_ece == pytest.approx(1.0)
+    assert status.evaluated_prediction_count == 2
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -0.1, 1.1])
+def test_invalid_calibrated_confidence_cannot_be_reported_as_calibration(invalid):
+    pred = replace(_prediction("A", confidence=invalid, calibrated=True), probability=0.9)
+    status = assess_calibration_status([_outcome("c1", "A", pred, correct=True)])
+    assert status.status == "NOT_APPLICABLE"
+    assert status.calibration_ece is None
+    assert status.uncalibrated_score_ece_diagnostic == pytest.approx(0.1)
+
+
+def test_invalid_raw_diagnostic_and_mixed_provenance_fail_closed():
+    calibrated = replace(_prediction("A", confidence=0.6, calibrated=True), probability=0.9)
+    uncalibrated = replace(_prediction("A"), probability=float("nan"))
+    status = assess_calibration_status([
+        _outcome("c1", "A", calibrated, correct=True),
+        _outcome("c2", "A", uncalibrated, correct=True),
+    ])
+    assert status.status == "NOT_APPLICABLE"
+    assert status.calibration_ece is None
+    assert status.uncalibrated_score_ece_diagnostic is None
+    assert status.evaluated_prediction_count == 2
 
 
 def test_calibration_unavailable_without_evaluated_predictions():

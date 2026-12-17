@@ -37,7 +37,7 @@ from __future__ import annotations
 import inspect
 import math
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Iterable
 from uuid import uuid4
@@ -418,9 +418,9 @@ class CalibrationStatus:
     canonical ECE computed over raw scores is exposed only as an
     ``uncalibrated_score_ece_diagnostic`` and is never a calibration metric.
 
-    ``APPLICABLE`` — every evaluated prediction carried ``calibrated=True``;
-    the canonical ECE value is reported as a calibration metric for that
-    provenance only.
+    ``APPLICABLE`` — every evaluated prediction carried ``calibrated=True``
+    and valid calibrated confidence; canonical ECE scores that confidence,
+    not the original raw probability.
     """
 
     status: str
@@ -431,6 +431,14 @@ class CalibrationStatus:
     uncalibrated_score_ece_diagnostic: float | None = None
     calibration_ece: float | None = None
     brier_score_diagnostic: float | None = None
+
+
+def _valid_probability(value: Any) -> bool:
+    return (
+        type(value) in (int, float)
+        and math.isfinite(value)
+        and 0.0 <= value <= 1.0
+    )
 
 
 def assess_calibration_status(
@@ -445,30 +453,57 @@ def assess_calibration_status(
         if classify_confidence_provenance(outcome.prediction)
         == _CONFIDENCE_PROVENANCE_CALIBRATED
     )
-    if evaluated and calibrated_count == len(evaluated):
-        ece, _ = compute_ece(outcomes)
+    if evaluated and calibrated_count == len(evaluated) and all(
+        _valid_probability(outcome.prediction.confidence) for outcome in evaluated
+    ):
+        # RegistryBackedClassifier retains the raw probability in probability
+        # and the calibrated score in confidence. Reuse canonical ECE on an
+        # immutable scoring view, without rewriting the original receipts.
+        scored = [
+            replace(
+                outcome,
+                prediction=replace(
+                    outcome.prediction, probability=outcome.prediction.confidence,
+                ),
+            )
+            for outcome in evaluated
+        ]
+        ece, _ = compute_ece(scored)
         return CalibrationStatus(
             status="APPLICABLE",
-            reason="all evaluated predictions carry calibrated=True",
+            reason="all evaluated predictions carry calibrated=True and valid calibrated confidence",
             calibrated_prediction_count=calibrated_count,
             evaluated_prediction_count=len(evaluated),
             calibration_ece=_finite_or_none(ece.value),
         )
-    reason = (
-        "no evaluated prediction carries a calibrated probability contract; "
-        "reported scores are heuristic or raw similarity values"
-        if evaluated else
-        "no evaluated predictions; nothing to calibrate"
-    )
-    ece, _ = compute_ece(outcomes)
+    if not evaluated:
+        reason = "no evaluated predictions; nothing to calibrate"
+    elif calibrated_count == len(evaluated):
+        reason = "calibrated confidence is invalid; calibration ECE unavailable"
+    elif calibrated_count:
+        reason = "mixed calibrated and uncalibrated provenance; calibration ECE unavailable"
+    else:
+        reason = "no evaluated prediction carries a calibrated probability contract"
+    # Canonical ECE selects probability when positive, otherwise confidence.
+    # Do not invoke it on malformed or out-of-range scores or report a subset
+    # as if it represented the full evaluated inventory.
+    diagnostic = None
+    if evaluated and all(
+        _valid_probability(outcome.prediction.probability)
+        and (
+            outcome.prediction.probability > 0
+            or _valid_probability(outcome.prediction.confidence)
+        )
+        for outcome in evaluated
+    ):
+        ece, _ = compute_ece(evaluated)
+        diagnostic = _finite_or_none(ece.value)
     return CalibrationStatus(
         status="NOT_APPLICABLE" if evaluated else "UNAVAILABLE",
         reason=reason,
         calibrated_prediction_count=calibrated_count,
         evaluated_prediction_count=len(evaluated),
-        uncalibrated_score_ece_diagnostic=(
-            _finite_or_none(ece.value) if evaluated else None
-        ),
+        uncalibrated_score_ece_diagnostic=diagnostic,
     )
 
 
