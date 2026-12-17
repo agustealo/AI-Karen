@@ -2737,6 +2737,7 @@ def isolated_expression_config(monkeypatch: pytest.MonkeyPatch):
         return {"expression": deepcopy(config)}
 
     monkeypatch.setattr(module.config_manager, "get_config_value", read)
+    monkeypatch.setattr(module, "read_config_snapshot", lambda: {"expression": read("expression")})
     monkeypatch.setattr(module, "update_config", write)
     return config, writes
 
@@ -2768,6 +2769,7 @@ async def test_expression_shared_mutation_denied_before_config_access(
 
     monkeypatch.setattr(tenant_manager, "count_active_tenants", tenant_count)
     monkeypatch.setattr(module.config_manager, "get_config_value", denied)
+    monkeypatch.setattr(module, "read_config_snapshot", denied)
     monkeypatch.setattr(module, "update_config", denied)
     with pytest.raises(HTTPException) as exc:
         await settings_routes.update_expression_settings(
@@ -2934,6 +2936,7 @@ async def test_expression_read_failure_is_not_default_success(
         raise RuntimeError("SECRET-READ")
 
     monkeypatch.setattr(module.config_manager, "get_config_value", failed_read)
+    monkeypatch.setattr(module, "read_config_snapshot", failed_read)
     with pytest.raises(HTTPException) as exc:
         await settings_routes.get_expression_settings(
             current_user={"roles": ["user"], "tenant_id": TEST_TENANT_ID},

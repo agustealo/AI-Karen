@@ -371,3 +371,32 @@ async def test_private_evidence_rejects_destination_substitution_at_transport(mo
                 await provider_execution.execute_provider_endpoint(endpoint, **kwargs)
         post.assert_not_called()
         forbidden.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fallback_provider_uses_its_own_default_without_reusing_requested_model():
+    endpoint = _endpoint("http://127.0.0.1:11434/v1")
+    engine = OpenAICompatibleEngine()
+    engine.engine_id = "local"
+    task = _task()
+    task.preferred_provider = "unavailable-provider"
+    task.preferred_model = "unavailable-provider-specific-model"
+    execution = ProviderExecutionResult(
+        text="Observed fallback generation", model="fallback-default",
+        provider_id=endpoint.provider_id, runtime_engine="custom",
+        usage=None, finish_reason="stop",
+    )
+    with (
+        patch("ai_karen_engine.core.model_runtime.provider_registry_service.get_provider_registry_service",
+              return_value=SimpleNamespace(get_provider_endpoint=lambda _: endpoint)),
+        patch.object(engine, "_resolve_provider", return_value=endpoint.provider_id),
+        patch("ai_karen_engine.core.expression.engines.openai_compatible_engine.execute_provider_endpoint",
+              new_callable=AsyncMock, return_value=execution) as transport,
+    ):
+        result = await engine.generate(task)
+    transport.assert_awaited_once()
+    assert transport.await_args.kwargs["model"] is None
+    assert result.response_source == "fallback_provider_runtime"
+    assert result.model == "fallback-default"
+    assert result.metadata["requested_model"] == "unavailable-provider-specific-model"
+    assert result.attempts[0]["model"] == "fallback-default"

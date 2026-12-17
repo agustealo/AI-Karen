@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -25,8 +25,8 @@ def validate_execution_timeout_ms(
         parsed = int(value)
     except (TypeError, ValueError):
         logger.warning(
-            "Unparseable expression.policies.default_timeout_ms=%r; using %dms",
-            value,
+            "Unparseable expression.policies.default_timeout_ms (%s); using %dms",
+            type(value).__name__,
             fallback,
         )
         return fallback
@@ -93,29 +93,49 @@ class ExpressionSettings:
     provider_fallback_policy: str = "ordered"
     third_party_endpoint_url: str | None = None
     deployment_profile: str = "desktop_local"
+    configuration_available: bool = True
 
     @classmethod
     def load_from_config(cls, *, strict: bool = False) -> ExpressionSettings:
-        """Load expression settings from the canonical global config manager."""
+        """Normalize one atomically published configuration snapshot.
+
+        Runtime reads must not notify configuration observers, write files or
+        reuse a mutable process-wide policy. Strict reads let the Settings API
+        report storage/validation failure rather than display invented defaults.
+        """
         try:
-            from ai_karen_engine.config.config_manager import config_manager
+            from ai_karen_engine.config.config_manager import read_config_snapshot
 
-            expr_cfg = config_manager.get_config_value("expression", default={})
+            expr_cfg = read_config_snapshot().get("expression", {})
+            if not isinstance(expr_cfg, dict):
+                raise ValueError("invalid_expression_configuration")
             settings = cls()
-            if not expr_cfg:
-                return settings
 
-            configured_active = str(
-                expr_cfg.get("active_engine", settings.active_engine)
-            ).strip()
+            def string_list(value: Any) -> list[str]:
+                if not isinstance(value, list) or any(
+                    not isinstance(item, str) or not item.strip() for item in value
+                ):
+                    raise ValueError("invalid_expression_engine_list")
+                return value
+
+            def flag(config: dict[str, Any], key: str, default: bool) -> bool:
+                value = config.get(key, default)
+                if type(value) is not bool:
+                    raise ValueError("invalid_expression_boolean")
+                return value
+
+            configured_active = expr_cfg.get("active_engine", settings.active_engine)
+            if not isinstance(configured_active, str) or not configured_active.strip():
+                raise ValueError("invalid_expression_active_engine")
+            configured_active = configured_active.strip()
             if configured_active == "builtin":
                 logger.warning(
                     "Retired expression engine 'builtin' requested; using 'local'."
                 )
                 configured_active = "local"
-            settings.active_engine = configured_active or "local"
+            settings.active_engine = configured_active
 
-            configured_fallbacks = list(
+            configured_fallbacks = string_list(
                 expr_cfg.get("fallback_order", settings.engine_fallback_order)
             )
             settings.engine_fallback_order = [
@@ -137,9 +157,19 @@ class ExpressionSettings:
             )
 
             persistent_engines = expr_cfg.get("engines", {})
-            enabled_engines = set(expr_cfg.get("enabled_engines", []))
+            if not isinstance(persistent_engines, dict):
+                raise ValueError("invalid_expression_engines")
+            enabled_engines = set(string_list(expr_cfg.get("enabled_engines", [])))
 
-            for raw_engine_id, p_cfg in persistent_engines.items():
+            # An explicit canonical local config wins over the retired alias,
+            # independent of JSON member ordering.
+            entries = sorted(persistent_engines.items(), key=lambda item: item[0] != "builtin")
+            for raw_engine_id, p_cfg in entries:
+                if not isinstance(raw_engine_id, str) or not raw_engine_id.strip() or not isinstance(p_cfg, dict):
+                    raise ValueError("invalid_expression_engine_configuration")
+                metadata = p_cfg.get("metadata", {})
+                if not isinstance(metadata, dict):
+                    raise ValueError("invalid_expression_engine_metadata")
                 engine_id = "local" if raw_engine_id == "builtin" else raw_engine_id
                 if raw_engine_id == "builtin":
                     logger.warning(
@@ -148,22 +178,23 @@ class ExpressionSettings:
 
                 if engine_id not in settings.engines:
                     settings.engines[engine_id] = EngineConfig(
-                        enabled=p_cfg.get("enabled", True),
+                        enabled=flag(p_cfg, "enabled", True),
                         type="openai_compatible",
-                        fallback_eligible=p_cfg.get("fallback_eligible", True),
-                        metadata=p_cfg.get("metadata", {}),
+                        fallback_eligible=flag(p_cfg, "fallback_eligible", True),
+                        metadata=metadata,
                         note=p_cfg.get("note"),
                         base_url=p_cfg.get("base_url"),
                     )
                     continue
 
                 engine_cfg = settings.engines[engine_id]
-                engine_cfg.enabled = p_cfg.get("enabled", engine_cfg.enabled)
+                engine_cfg.enabled = flag(p_cfg, "enabled", engine_cfg.enabled)
                 engine_cfg.type = "openai_compatible"
-                engine_cfg.fallback_eligible = p_cfg.get(
-                    "fallback_eligible", engine_cfg.fallback_eligible
+                engine_cfg.fallback_eligible = flag(
+                    p_cfg, "fallback_eligible", engine_cfg.fallback_eligible
                 )
-                engine_cfg.metadata = p_cfg.get("metadata") or engine_cfg.metadata
+                if "metadata" in p_cfg:
+                    engine_cfg.metadata = metadata
                 engine_cfg.note = p_cfg.get("note", engine_cfg.note)
                 engine_cfg.base_url = p_cfg.get("base_url", engine_cfg.base_url)
 
@@ -175,27 +206,27 @@ class ExpressionSettings:
                 for engine_id, engine_cfg in settings.engines.items():
                     if engine_id in normalized_enabled:
                         engine_cfg.enabled = True
-                    elif engine_id not in persistent_engines:
+                    elif engine_id not in persistent_engines and not (
+                        engine_id == "local" and "builtin" in persistent_engines
+                    ):
                         engine_cfg.enabled = False
 
-            if settings.active_engine not in settings.engines:
-                logger.warning(
-                    "Unknown active expression engine '%s'; using 'local'.",
-                    settings.active_engine,
-                )
-                settings.active_engine = "local"
+            if settings.active_engine not in settings.engines and settings.active_engine != "disabled":
+                raise ValueError("unknown_expression_active_engine")
 
             policy_cfg = expr_cfg.get("policies", {})
-            settings.policies.allow_third_party_engines = policy_cfg.get(
-                "allow_third_party",
+            if not isinstance(policy_cfg, dict):
+                raise ValueError("invalid_expression_policy_configuration")
+            settings.policies.allow_third_party_engines = flag(
+                policy_cfg, "allow_third_party",
                 settings.policies.allow_third_party_engines,
             )
-            settings.policies.allow_external_engines = policy_cfg.get(
-                "allow_external",
+            settings.policies.allow_external_engines = flag(
+                policy_cfg, "allow_external",
                 settings.policies.allow_external_engines,
             )
-            settings.policies.require_admin_for_external = policy_cfg.get(
-                "require_admin_for_external",
+            settings.policies.require_admin_for_external = flag(
+                policy_cfg, "require_admin_for_external",
                 settings.policies.require_admin_for_external,
             )
             settings.policies.allow_personal_external_engines = (
@@ -215,19 +246,21 @@ class ExpressionSettings:
         except Exception as exc:
             if strict:
                 raise
-            logger.warning("Failed to load expression settings; using safe defaults (%s)", type(exc).__name__)
-            return cls()
-
-
-_expression_settings_instance: Optional[ExpressionSettings] = None
+            logger.warning("expression_configuration_unavailable (%s)", type(exc).__name__)
+            # Never revive an enabled engine or previous network authorization
+            # from defaults when the installed configuration cannot be read.
+            return cls(
+                active_engine="disabled",
+                engines={},
+                engine_fallback_order=[],
+                policies=ExpressionPolicyConfig(allow_third_party_engines=False),
+                configuration_available=False,
+            )
 
 
 def get_expression_settings() -> ExpressionSettings:
-    """Get the global expression settings instance."""
-    global _expression_settings_instance
-    if _expression_settings_instance is None:
-        _expression_settings_instance = ExpressionSettings.load_from_config()
-    return _expression_settings_instance
+    """Read current installed settings; no process-local authorization cache."""
+    return ExpressionSettings.load_from_config()
 
 
 def personal_model_external_policy_allowed(policies: object) -> bool:
@@ -313,7 +346,5 @@ def resolve_effective_execution_budget_ms(
 
 
 def reload_expression_settings() -> ExpressionSettings:
-    """Reload expression settings from config."""
-    global _expression_settings_instance
-    _expression_settings_instance = ExpressionSettings.load_from_config()
-    return _expression_settings_instance
+    """Return a fresh snapshot through the canonical expression settings reader."""
+    return get_expression_settings()

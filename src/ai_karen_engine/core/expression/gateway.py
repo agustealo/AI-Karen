@@ -14,7 +14,7 @@ from .errors import (
 from .observability import emit_expression_event
 from .registry import get_engine
 from ai_karen_engine.core.errors.response_validation import validate_response_text
-from ai_karen_engine.core.expression.settings import get_expression_settings
+from ai_karen_engine.core.expression.settings import ExpressionSettings, get_expression_settings
 from ai_karen_engine.core.logging.events import RoutingEvents
 from ..model_runtime.provider_contracts import NativeRetirementUnverified
 from ..model_runtime.provider_policy import evaluate_provider_policy
@@ -37,6 +37,10 @@ def _emit_routing_event(event_name: str, **kwargs: Any) -> None:
     logger.info("%s %s", event_name, kwargs)
 
 
+def _explicit_preference(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value.strip().lower() != "auto"
+
+
 class ExpressionGateway:
     """Route expression tasks to configured model engines.
 
@@ -47,9 +51,18 @@ class ExpressionGateway:
     receives ``EngineUnavailableError`` and owns degraded/error handling.
     """
 
-    def __init__(self, settings: Any | None = None):
-        self.settings = settings or get_expression_settings()
+    def __init__(self, settings: ExpressionSettings | None = None):
+        # Explicit injection is for trusted composition/tests. The production
+        # gateway is long-lived, but its installed configuration is not.
+        self._settings_override = settings
         self.circuits = ExpressionCircuitBreakers()
+
+    @property
+    def settings(self) -> ExpressionSettings:
+        """Read current policy for callers at the existing admission boundary."""
+        if self._settings_override is not None:
+            return self._settings_override
+        return get_expression_settings()
 
     def availability(self) -> tuple[bool, str | None]:
         """Return operational gateway availability without generating model text.
@@ -58,16 +71,19 @@ class ExpressionGateway:
         enabled and not blocked by its circuit breaker. Concrete provider
         registration/credentials remain the provider registry probe's concern.
         """
+        settings = self.settings
+        if not settings.configuration_available:
+            return False, "expression_configuration_unavailable"
         engine_ids: list[str] = []
         active_engine = (
             "local"
-            if self.settings.active_engine == "builtin"
-            else self.settings.active_engine
+            if settings.active_engine == "builtin"
+            else settings.active_engine
         )
         if active_engine != "disabled":
             engine_ids.append(active_engine)
 
-        for configured_engine_id in self.settings.engine_fallback_order:
+        for configured_engine_id in settings.engine_fallback_order:
             if configured_engine_id == "disabled":
                 continue
             engine_id = (
@@ -81,13 +97,13 @@ class ExpressionGateway:
 
         blocked: list[str] = []
         for engine_id in engine_ids[:5]:
-            cfg = self.settings.engines.get(engine_id)
-            if not cfg or not cfg.enabled:
+            cfg = settings.engines.get(engine_id)
+            if not cfg or cfg.enabled is not True:
                 blocked.append(f"{engine_id}:disabled")
                 continue
             # Availability must honor the same installation-level external
             # execution policy as generate(). Enabled does not mean permitted.
-            if engine_id == "cloud" and not self.settings.policies.allow_external_engines:
+            if engine_id == "cloud" and settings.policies.allow_external_engines is not True:
                 blocked.append(f"{engine_id}:external_engines_forbidden")
                 continue
             if self.circuits.is_open(f"expression.engine.{engine_id}"):
@@ -155,8 +171,15 @@ class ExpressionGateway:
                 if loop.time() >= deadline:
                     raise ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
 
+        # Pin routing choices for this generation; concurrent requests must
+        # never mutate or replace each other's plan between awaited attempts.
+        # Mutable external authorization is still re-read below and by the
+        # canonical transport admission.
+        settings = self.settings
+        if not settings.configuration_available:
+            raise EngineUnavailableError("expression_configuration_unavailable")
         active_engine = (
-            "local" if self.settings.active_engine == "builtin" else self.settings.active_engine
+            "local" if settings.active_engine == "builtin" else settings.active_engine
         )
         emit_expression_event(
             "expression.task.started",
@@ -184,7 +207,7 @@ class ExpressionGateway:
             decision = evaluate_provider_policy(
                 preferred_id,
                 local_enabled=True,
-                external_enabled=self.settings.policies.allow_external_engines,
+                external_enabled=settings.policies.allow_external_engines,
             )
             target_engine: str | None = None
             if decision.classification == "local_openai_endpoint":
@@ -195,7 +218,7 @@ class ExpressionGateway:
                 replacement = evaluate_provider_policy(
                     decision.replacement,
                     local_enabled=True,
-                    external_enabled=self.settings.policies.allow_external_engines,
+                    external_enabled=settings.policies.allow_external_engines,
                 )
                 if decision.replacement == "local" or replacement.classification == "local_openai_endpoint":
                     target_engine = "local"
@@ -208,7 +231,7 @@ class ExpressionGateway:
         if active_engine not in sequence:
             sequence.append(active_engine)
 
-        for configured_engine_id in self.settings.engine_fallback_order:
+        for configured_engine_id in settings.engine_fallback_order:
             if configured_engine_id == "disabled":
                 continue
             engine_id = "local" if configured_engine_id == "builtin" else configured_engine_id
@@ -255,10 +278,10 @@ class ExpressionGateway:
             if (task.execution_admission is not None and level > 0
                     and not task.execution_admission.plan.degraded_allowed):
                 break
-            cfg = self.settings.engines.get(engine_id)
+            cfg = settings.engines.get(engine_id)
             logger.debug("Gateway evaluating configured engine %s", engine_id)
 
-            if not cfg or not cfg.enabled:
+            if not cfg or cfg.enabled is not True:
                 skipped_engines.append(
                     {"engine_id": engine_id, "reason": "disabled"}
                 )
@@ -294,7 +317,11 @@ class ExpressionGateway:
             # A configured cloud engine is not an external-execution grant.
             # Enforce the separate policy before reserving a model call,
             # instantiating an engine, or transmitting user prompt context.
-            if engine_id == "cloud" and not self.settings.policies.allow_external_engines:
+            current_external_policy = self.settings.policies if engine_id == "cloud" else None
+            if engine_id == "cloud" and (
+                settings.policies.allow_external_engines is not True
+                or current_external_policy.allow_external_engines is not True
+            ):
                 skipped_engines.append(
                     {"engine_id": engine_id, "reason": "external_engines_forbidden"}
                 )
@@ -334,7 +361,10 @@ class ExpressionGateway:
             # original RuntimePolicy-bound callback immediately before each
             # cloud attempt, including a late fallback. A missing, malformed,
             # or raising callback always denies without another model call.
-            if engine_id == "cloud" and self.settings.policies.require_admin_for_external is not False:
+            if engine_id == "cloud" and (
+                settings.policies.require_admin_for_external is not False
+                or current_external_policy.require_admin_for_external is not False
+            ):
                 permission_reason = "external_admin_permission_required"
                 try:
                     authorized = (
@@ -432,23 +462,36 @@ class ExpressionGateway:
             original_provider = task.preferred_provider
             original_model = task.preferred_model
 
-            if engine_id not in {"local", "cloud"}:
-                decision = evaluate_provider_policy(engine_id)
-                if decision.classification not in {
-                    "unknown",
-                    "removed_internal_provider",
-                    "deprecated_provider_alias",
-                }:
-                    task.preferred_provider = engine_id
-
-            # Configured engine defaults must not silently replace an explicit
-            # user-selected provider/model on the primary attempt. A later
-            # fallback engine may apply its own configured target.
-            if cfg.metadata:
-                if (level > 0 or not original_provider) and cfg.metadata.get("preferred_provider"):
-                    task.preferred_provider = cfg.metadata["preferred_provider"]
-                if (level > 0 or not original_model) and cfg.metadata.get("preferred_model"):
-                    task.preferred_model = cfg.metadata["preferred_model"]
+            # Resolve a provider/model pair as a unit. An explicit primary
+            # request (including intentional provider-only or model-only
+            # selection) is never completed using an unrelated saved field.
+            # Automatic routing and each fallback choose that engine's pair,
+            # not the prior provider's model. Exact personal grants are not
+            # a shared configuration preference.
+            if personal is None and (
+                level > 0 or (
+                    not _explicit_preference(original_provider)
+                    and not _explicit_preference(original_model)
+                )
+            ):
+                provider = cfg.metadata.get("preferred_provider") if cfg.metadata else None
+                model = cfg.metadata.get("preferred_model") if cfg.metadata else None
+                if not _explicit_preference(provider):
+                    provider = None
+                    if engine_id not in {"local", "cloud"}:
+                        decision = evaluate_provider_policy(engine_id)
+                        if decision.classification not in {
+                            "unknown",
+                            "removed_internal_provider",
+                            "deprecated_provider_alias",
+                        }:
+                            provider = engine_id
+                    # A provider-named legacy engine already identifies its
+                    # provider. A generic engine with no provider does not.
+                    if provider is None:
+                        model = None
+                task.preferred_provider = provider
+                task.preferred_model = model if _explicit_preference(model) else None
 
             emit_expression_event(
                 "expression.engine.request.started",

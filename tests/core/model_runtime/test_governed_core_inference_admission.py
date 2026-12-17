@@ -3247,3 +3247,42 @@ async def test_consumer_chat_http_uses_original_admission_for_each_attempt(monke
         assert visible == ([] if mode in {"text", "buffered"} else ["Visible answer"])
     assert meter.external_requests == 0
     assert meter.output_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_existing_governed_transport_scope_rechecks_published_external_revocation(
+    monkeypatch, tmp_path,
+):
+    from importlib import import_module
+    from ai_karen_engine.core.expression.settings import get_expression_settings
+
+    config = import_module("ai_karen_engine.config.config_manager")
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "CONFIG_PATH", path)
+    monkeypatch.delenv("KARI_EXPRESSION", raising=False)
+    monkeypatch.delenv("KAREN_LOCAL_ONLY_MODE", raising=False)
+
+    def publish(allowed):
+        config.atomic_write(path, {"expression": {"policies": {
+            "allow_external": allowed, "require_admin_for_external": False,
+        }}})
+
+    endpoint = ProviderEndpoint(
+        provider_id="external-provider", display_name="External test provider",
+        endpoint_type=ProviderEndpointType.OPENAI_COMPATIBLE,
+        base_url="https://external-model.example/v1", default_model="model-a",
+    )
+    publish(True)
+    positive = _scope()
+    await positive.reserve_transport(endpoint, model="model-a", max_tokens=16)
+    assert positive.meter.external_requests == 1
+
+    # This independently issued scope and its budget existed before revocation.
+    # No transport or second issuance is necessary to prove the admission deny.
+    preexisting = _scope()
+    assert get_expression_settings().policies.allow_external_engines is True
+    publish(False)
+    with pytest.raises(PermissionError, match="governed_external_model_execution_denied"):
+        await preexisting.reserve_transport(endpoint, model="model-a", max_tokens=16)
+    assert preexisting.meter.external_requests == 0
+    assert preexisting.meter.model_calls == 0
