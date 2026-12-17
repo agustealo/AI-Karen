@@ -43,6 +43,7 @@ from ai_karen_engine.config.llm_provider_config import (
     ProviderConfig,
     AuthenticationType,
     FIXED_VENDOR_BASE_URLS,
+    OPENAI_COMPATIBLE_PROVIDER_DEFAULTS,
     ProviderType,
 )
 
@@ -79,6 +80,9 @@ class AuthenticationResult:
     permissions: Set[str] = field(default_factory=set)
     rate_limit_info: Optional[Dict[str, Any]] = None
     user_info: Optional[Dict[str, Any]] = None
+    # Ephemeral evidence from the submitted key's authenticated model listing.
+    # Never a shared registry entry, a stored inventory or an inference grant.
+    candidate_model_ids: tuple[str, ...] = ()
     
     @property
     def is_valid(self) -> bool:
@@ -640,6 +644,36 @@ class ProviderAuthenticationManager:
             require_models_evidence=True,
         )
 
+    @staticmethod
+    def _candidate_model_ids(config: ProviderConfig, data: dict, key: str) -> tuple[str, ...]:
+        """Bound and sanitize model-list evidence for supported fixed vendors."""
+        registered = OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.get(config.name)
+        if (
+            not registered or config.provider_type != ProviderType.EXTERNAL
+            or config.endpoint is None
+            or str(config.endpoint.base_url or "").rstrip("/") != str(registered.get("base_url") or "").rstrip("/")
+            or not config.authentication
+            or (config.authentication.validation_endpoint or "/models") != "/models"
+            or not isinstance(data.get("data"), list)
+        ):
+            return ()
+        identifiers = []
+        seen = set()
+        # The result is a bounded sample, not an exhaustive account inventory.
+        for row in data["data"][:1000]:
+            model = row.get("id") if isinstance(row, dict) else None
+            if (
+                not isinstance(model, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}", model)
+                or model.casefold() == "auto" or key in model or model in seen
+            ):
+                continue
+            identifiers.append(model)
+            seen.add(model)
+            if len(identifiers) == 200:
+                break
+        return tuple(identifiers)
+
     async def _validate_api_key_auth(
         self,
         config: ProviderConfig,
@@ -718,7 +752,12 @@ class ProviderAuthenticationManager:
                                 expires_at=datetime.now() + timedelta(hours=24),  # Assume 24h validity
                                 permissions=permissions,
                                 rate_limit_info=rate_limit_info,
-                                user_info=user_info
+                                user_info=user_info,
+                                candidate_model_ids=(
+                                    self._candidate_model_ids(config, data, api_key)
+                                    if candidate_api_key is not None and require_models_evidence
+                                    else ()
+                                ),
                             )
                         except Exception:
                             # Candidate keys must never be marked valid on a
