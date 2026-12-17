@@ -128,3 +128,52 @@ class EngineHealth:
     latency_ms: float | None = None
     reason: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+# Specialized experience preferences are routing hints, never execution grants.
+# Conversation intentionally has no entry: its existing model selection owns it.
+OptionalExpression = Literal[
+    "coding", "research", "writing", "image", "video", "music",
+    "voice_audio", "data_analysis", "documents", "presentations", "automation",
+]
+ExpressionPreferenceMode = Literal["inherit", "disabled", "automatic", "custom"]
+
+
+@dataclass(frozen=True, slots=True)
+class ExpressionPreference:
+    mode: ExpressionPreferenceMode = "inherit"
+    provider: str | None = None
+    model: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("inherit", "disabled", "automatic", "custom"):
+            raise ValueError("Invalid Expression preference mode")
+        if self.mode != "custom":
+            if self.provider is not None or self.model is not None:
+                raise ValueError("Only custom preferences may specify a model pair")
+            return
+        for value, limit in ((self.provider, 100), (self.model, 250)):
+            if (
+                not isinstance(value, str) or not value.strip()
+                or value != value.strip() or len(value) > limit
+                or any(ord(char) < 32 or ord(char) == 127 for char in value)
+            ):
+                raise ValueError("Custom preference requires a valid provider/model pair")
+
+
+def resolve_expression_preference(
+    personal: ExpressionPreference | None,
+    workspace: ExpressionPreference | None,
+) -> ExpressionPreference:
+    """Resolve preference only; runtime eligibility and authorization are separate.
+
+    Workspace disabled is a conservative ceiling. An absent or inherited
+    preference never activates a specialized experience by itself.
+    """
+    if workspace is not None and workspace.mode == "disabled":
+        return workspace
+    if personal is not None and personal.mode != "inherit":
+        return personal
+    if workspace is not None and workspace.mode != "inherit":
+        return workspace
+    return ExpressionPreference(mode="disabled")
