@@ -1355,7 +1355,10 @@ async def test_partial_field_agreement_is_distinct_from_case_agreement():
     }
     assert record["all_applicable_correct"] is False
     assert report.metrics.case_level_agreement == 0.0
-    assert report.metrics.field_agreement == pytest.approx(0.5)
+    assert report.metrics.accepted_field_agreement == pytest.approx(0.5), (
+        "accepted-field agreement is explicitly conditioned on successful "
+        "evaluation; failures live in error_rate and coverage"
+    )
 
 
 @pytest.mark.asyncio
@@ -1376,7 +1379,7 @@ async def test_empty_applicable_inventory_reports_honest_zeros():
     assert report.metrics.overall_accuracy == 0.0
     assert report.metrics.accepted_accuracy == 0.0
     assert report.metrics.case_level_agreement is None
-    assert report.metrics.field_agreement is None
+    assert report.metrics.accepted_field_agreement is None
 
 
 # ---- real B0 baseline: actual heuristic predictor path ----

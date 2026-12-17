@@ -189,7 +189,7 @@ comparisons; unchanged because it never mixed vocabularies):
 |---|---|
 | cases | 70 (all field-specified at the integrated level) |
 | applicable field comparisons | 128 |
-| field-level agreement | 71/128 = **0.555** |
+| accepted-field agreement | 71/128 = **0.555** (computed over successfully evaluated applicable cases only; execution failures remain visible in error_rate and coverage) |
 | case-level overall | 0.429 |
 | coverage | 1.000 |
 | context-supported cases | 0 (15 explicitly `context_supported=false`) |
@@ -267,7 +267,7 @@ NOT_RUN — same prerequisite as §6.1):
 | Level | Inventory | n (specified) | result | coverage |
 |---|---|---|---|---|
 | predictor | text-only subset (27 label-specified of 55; 28 unspecified excluded) | 27 | intent accuracy 0.704 | 1.000 |
-| integrated | full family (field-level) | 70 | 0.429 case-level; 71/128 = 0.555 field-level | 1.000 |
+| integrated | full family (field-level) | 70 | 0.429 case-level; 71/128 = 0.555 accepted-field agreement | 1.000 |
 | integrated | contextual minimal pairs | 15 | `context_supported=false` on this revision — pre-contextual baseline honestly labeled | — |
 
 The integrated contextual families evaluate against explicitly identified

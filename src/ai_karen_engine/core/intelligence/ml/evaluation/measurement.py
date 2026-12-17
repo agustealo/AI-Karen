@@ -254,7 +254,12 @@ class MeasurementMetrics:
     # agreement (every applicable field correct) is distinct from
     # individual field agreement. Populated at the integrated level.
     case_level_agreement: float | None = None
-    field_agreement: float | None = None
+    # Accepted-field agreement: the field-level rate is computed over
+    # fields of SUCCESSFULLY EVALUATED applicable cases only — failed
+    # executions contribute no fields and cannot inflate it. Execution
+    # failures remain visible in error_rate and reduced coverage; never
+    # present this value as whole-inventory field accuracy.
+    accepted_field_agreement: float | None = None
 
 
 def compute_measurement_counts(
@@ -1062,7 +1067,11 @@ async def measure_integrated_interpretation(
         sum(1 for correct in outcome.field_results.values() if correct)
         for outcome in evaluated_outcomes
     )
-    field_agreement = (
+    # Accepted-field agreement: evaluated cases only. Failed executions of
+    # applicable cases contribute no fields, so this rate is explicitly
+    # conditioned on successful evaluation — the overall denominator lives
+    # in overall_accuracy/case_level_agreement instead.
+    accepted_field_agreement = (
         applicable_correct / applicable_total if applicable_total else None
     )
     missing_count = sum(
@@ -1137,7 +1146,7 @@ async def measure_integrated_interpretation(
             error_rate=counts.error_count / len(cases) if cases else 0.0,
             unknown_rate=0.0,
             case_level_agreement=overall_accuracy if applicable_outcomes else None,
-            field_agreement=field_agreement,
+            accepted_field_agreement=accepted_field_agreement,
         ),
         calibration=CalibrationStatus(
             status="UNAVAILABLE",
