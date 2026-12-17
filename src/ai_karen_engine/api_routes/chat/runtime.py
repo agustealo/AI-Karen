@@ -28,6 +28,7 @@ from ai_karen_engine.core.runtime.owned_history_projection import (
 )
 from ai_karen_engine.persistence.repositories.chat_run_repository import (
     DraftSubmissionConflict,
+    ChatRunModelSelection,
     SqlChatRunRepository,
     draft_revision_from_submission_id,
     draft_attachment_digest_from_submission_id,
@@ -46,6 +47,7 @@ from ai_karen_engine.config.runtime import (
 )
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
+    PersonalModelAdmissionDenied,
     SearchRetrievalOptions,
     ChatExecutionRequest,
     ChatExecutionResult,
@@ -122,6 +124,7 @@ class ChatRequest(BaseModel):
         return validate_draft_attachment_references(value)
     preferred_llm_provider: Optional[str] = Field(default=None, max_length=100)
     preferred_model: Optional[str] = Field(default=None, max_length=200)
+    model_connection_scope: Literal["shared", "personal"] = "shared"
     provider: Optional[str] = Field(
         default=None,
         max_length=100,
@@ -212,6 +215,7 @@ class ChatStreamRequest(BaseModel):
 
     preferred_llm_provider: Optional[str] = Field(default=None, max_length=100)
     preferred_model: Optional[str] = Field(default=None, max_length=200)
+    model_connection_scope: Literal["shared", "personal"] = "shared"
     temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(
         default=None, ge=1,
@@ -404,6 +408,7 @@ def _stream_execution_request(
         ),
         preferred_provider=request.preferred_llm_provider,
         preferred_model=request.preferred_model,
+        model_connection_scope=request.model_connection_scope,
         temperature=request.temperature,
         max_tokens=request.max_tokens,
         search_retrieval_options=request.search_retrieval_options.to_runtime() if request.search_retrieval_options is not None else None,
@@ -605,8 +610,16 @@ async def create_chat_response(
     try:
         user_id, _ = _require_execution_identity(user)
         session_id = SecurityValidator.sanitize_session_id(request.session_id)
-        preferred_provider = request.preferred_llm_provider or request.provider
-        preferred_model = request.preferred_model or request.model
+        # A personal request must name the explicit canonical pair, rather
+        # than borrowing compatibility aliases or application defaults.
+        preferred_provider = (
+            request.preferred_llm_provider if request.model_connection_scope == "personal"
+            else request.preferred_llm_provider or request.provider
+        )
+        preferred_model = (
+            request.preferred_model if request.model_connection_scope == "personal"
+            else request.preferred_model or request.model
+        )
 
         runtime_request = ChatExecutionRequest(
             messages=_normalize_messages(request.messages),
@@ -619,6 +632,7 @@ async def create_chat_response(
             ),
             preferred_provider=preferred_provider,
             preferred_model=preferred_model,
+            model_connection_scope=request.model_connection_scope,
             temperature=request.temperature,
             max_tokens=request.max_tokens,
             search_retrieval_options=request.search_retrieval_options.to_runtime() if request.search_retrieval_options is not None else None,
@@ -1001,7 +1015,19 @@ async def get_ag_ui_transport_capabilities(
     """
     _require_execution_identity(user)
     features = get_runtime_settings().features
+    from ai_karen_engine.core.expression.settings import (
+        get_expression_settings, personal_model_external_policy_allowed,
+    )
+
+    # Protocol/config support only. Individual connection authorization and
+    # current consent remain in the durable coordinator and original issuer.
+    personal_submission = (
+        features.enable_ag_ui_bridge is True
+        and getattr(features, "enable_ag_ui_durable_runs", False) is True
+        and personal_model_external_policy_allowed(get_expression_settings().policies)
+    )
     return {
+        "personal_model_submission": personal_submission,
         "enabled": bool(features.enable_ag_ui_bridge),
         "governed_history": bool(
             features.enable_ag_ui_bridge
@@ -1667,13 +1693,20 @@ async def stream_ag_ui_chat(
     requested_provider = request.forwardedProps.get("preferred_llm_provider")
     requested_model = request.forwardedProps.get("preferred_model")
     selected_attachments = request.forwardedProps.get("attachment_references", [])
+    requested_scope = request.forwardedProps.get("model_connection_scope", "shared")
+    raw_credential_id = request.forwardedProps.get("personal_credential_id")
+    model_selection: Optional[ChatRunModelSelection] = None
     # Only declared request hints are accepted. ChatRuntime remains responsible
     # for provider eligibility, permissions, model routing, and fallback.
     if (
         set(request.forwardedProps) - {
             "workspace_run_id", "preferred_llm_provider", "preferred_model",
-            "attachment_references"
+            "attachment_references", "model_connection_scope", "personal_credential_id",
         }
+        or type(requested_scope) is not str
+        or requested_scope not in {"shared", "personal"}
+        or (requested_scope == "shared" and "personal_credential_id" in request.forwardedProps)
+        or (requested_scope == "personal" and type(raw_credential_id) is not str)
         or (workspace_ref is not None and (
             not isinstance(workspace_ref, str)
             or not 1 <= len(workspace_ref) <= 128
@@ -1693,9 +1726,20 @@ async def stream_ag_ui_chat(
         raise HTTPException(status_code=422, detail="Unsupported AG-UI request hints")
     try:
         selected_attachments = validate_draft_attachment_references(selected_attachments)
-    except ValueError:
+        if "model_connection_scope" in request.forwardedProps:
+            if not isinstance(requested_provider, str) or not isinstance(requested_model, str):
+                raise ValueError("explicit_model_connection_required")
+            credential_id = None
+            if requested_scope == "personal":
+                credential_id = uuid.UUID(raw_credential_id)
+                if str(credential_id) != raw_credential_id:
+                    raise ValueError("invalid_credential_locator")
+            model_selection = ChatRunModelSelection(
+                requested_scope, requested_provider, requested_model, credential_id,
+            )
+    except (ValueError, TypeError, AttributeError):
         raise HTTPException(
-            status_code=422, detail="Invalid attachment references",
+            status_code=422, detail="Invalid attachment references or model connection",
         ) from None
     # Reject ungoverned client-provided tools, shared state and context.
     if request.tools or request.state or request.context:
@@ -1710,6 +1754,13 @@ async def stream_ag_ui_chat(
         submission_id = request.latest_user_submission_id() if durable_runs else None
         draft_revision = draft_revision_from_submission_id(submission_id)
         attachment_digest = draft_attachment_digest_from_submission_id(submission_id)
+        if model_selection is not None and (
+            not durable_runs or draft_revision is None
+            or (model_selection.scope == "personal" and (
+                attachment_digest is not None or selected_attachments or workspace_ref is not None
+            ))
+        ):
+            raise ValueError("durable_model_connection_required")
         # Both reserved draft identity versions require durable admission.
         if not durable_runs and str(request.messages[-1].get("id", "")).startswith(("draft-v1-", "draft-v2-")):
             raise ValueError("durable_draft_submission_unavailable")
@@ -1732,8 +1783,8 @@ async def stream_ag_ui_chat(
         except (TypeError, ValueError):
             # Attachment-bound drafts must already belong to a persisted
             # conversation; never bootstrap one from an opaque session hint.
-            if attachment_digest is not None:
-                raise ValueError("draft_attachment_conversation_required")
+            if attachment_digest is not None or model_selection is not None:
+                raise ValueError("durable_draft_conversation_required")
             # Historical opaque AG-UI session ids retain their existing path.
             pass
         else:
@@ -1795,15 +1846,19 @@ async def stream_ag_ui_chat(
                 workspace_run_id=workspace_ref,
                 preferred_llm_provider=requested_provider,
                 preferred_model=requested_model,
+                model_connection_scope=requested_scope,
             ),
             user=user,
             session_id=session_id,
             correlation_id=correlation_id,
             response_id=response_id,
         )
-        if attachment_digest is not None and canonical_request.messages[-1]["content"] != current_text:
+        if (
+            (attachment_digest is not None or model_selection is not None)
+            and canonical_request.messages[-1]["content"] != current_text
+        ):
             # Do not admit one draft text and execute a transformed turn.
-            raise ValueError("draft_attachment_text_changed")
+            raise ValueError("bound_draft_text_changed")
         if workspace_ref:
             canonical_request.metadata["verified_workspace_run"] = (
                 await _verified_workspace_run_reference(run_id=workspace_ref, user=user)
@@ -1822,8 +1877,13 @@ async def stream_ag_ui_chat(
                 **({"submitted_text": current_text} if draft_revision is not None else {}),
                 **({"submitted_attachment_references": canonical_request.attachment_references}
                    if attachment_digest is not None else {}),
+                **({"model_selection": model_selection} if model_selection is not None else {}),
             )
             canonical_request.runtime_run_lease = run_lease
+        except PersonalModelAdmissionDenied as exc:
+            raise HTTPException(
+                status_code=403, detail="Selected model connection is unavailable or not authorized",
+            ) from exc
         except DraftSubmissionConflict as exc:
             raise HTTPException(
                 status_code=409, detail="Saved draft changed before execution admission",
@@ -1885,18 +1945,97 @@ async def get_ag_ui_chat_run_status(
     return await _read_ag_ui_status(thread_id, run_id, user, by_submission=False)
 
 
+async def _ag_ui_submission_status_principal(
+    request: Request,
+    user: Dict[str, Any] = Depends(bypass_user_context_func),
+    view: Optional[Literal["admission", "connection"]] = None,
+) -> Dict[str, Any]:
+    """Private connection recovery requires the original fresh session witness."""
+    if view != "connection":
+        return user
+    principal = await get_chat_execution_context(request)
+    # Preserve existing ordinary status auth and deny inconsistent identity
+    # across the two canonical authentication observations.
+    if _require_execution_identity(principal) != _require_execution_identity(user):
+        raise HTTPException(status_code=403, detail="Authenticated identity changed")
+    return principal
+
+
 @router.get("/chat/ag-ui/submissions/{thread_id}/{submission_id}/status")
 async def get_ag_ui_chat_submission_status(
     thread_id: str,
     submission_id: str,
-    user: Dict[str, Any] = Depends(bypass_user_context_func),
-    view: Optional[Literal["admission"]] = None,
+    user: Dict[str, Any] = Depends(_ag_ui_submission_status_principal),
+    view: Optional[Literal["admission", "connection"]] = None,
 ):
     """Observe the exact original submission without starting another execution."""
+    if view == "connection":
+        return await _read_ag_ui_submission_connection(thread_id, submission_id, user)
     return await _read_ag_ui_status(
         thread_id, submission_id, user, by_submission=True,
         observe_absence=view == "admission",
     )
+
+
+async def _read_ag_ui_submission_connection(
+    thread_id: str, submission_id: str, user: Dict[str, Any],
+) -> JSONResponse:
+    features = get_runtime_settings().features
+    if not features.enable_ag_ui_bridge or not getattr(features, "enable_ag_ui_durable_runs", False):
+        raise HTTPException(status_code=404, detail="Connection recovery unavailable")
+    try:
+        thread = str(uuid.UUID(thread_id))
+        revision = draft_revision_from_submission_id(submission_id)
+        if revision is None:
+            raise ValueError("invalid draft identity")
+        digest = draft_attachment_digest_from_submission_id(submission_id)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid draft identity") from exc
+    request_id = str(uuid.uuid4())
+    context = _execution_context(
+        user=user, session_id=thread, conversation_id=thread,
+        request_id=request_id, correlation_id=request_id,
+    )
+    try:
+        receipt = await get_chat_run_coordinator().read_submission_model_connection(
+            context, submission_id=submission_id,
+        )
+        source = receipt["binding_source"]
+        source_id = receipt["source_submission_id"]
+        selection = receipt["model_connection_selection"]
+        check = receipt["connection_check"]
+        if (
+            source not in {"admitted", "prepared_retry", "not_admitted"}
+            or (source == "admitted" and source_id != submission_id)
+            or (source == "prepared_retry" and (
+                draft_revision_from_submission_id(source_id) != revision - 1
+                or draft_attachment_digest_from_submission_id(source_id) != digest
+            ))
+            or (source == "not_admitted" and (source_id is not None or selection is not None))
+            or (selection is not None and type(selection) is not ChatRunModelSelection)
+            or (selection is not None and selection.scope == "personal" and digest is not None)
+            or check not in (
+                {"current_consent", "unavailable"}
+                if selection is not None and selection.scope == "personal"
+                else {"not_applicable"}
+            )
+        ):
+            raise RuntimeError("invalid_connection_recovery_receipt")
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail="Connection recovery unavailable") from exc
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and str(exc) == "conversation_not_found":
+            raise HTTPException(status_code=404, detail="Connection recovery unavailable") from exc
+        logger.error("Connection recovery unavailable", extra={
+            "correlation_id": request_id, "error_type": type(exc).__name__,
+        })
+        raise HTTPException(status_code=503, detail="Connection recovery unavailable") from exc
+    return JSONResponse(content={
+        "submissionId": submission_id,
+        "binding_source": source, "source_submission_id": source_id,
+        "model_connection_selection": None if selection is None else json.loads(selection.to_json()),
+        "connection_check": check,
+    }, headers={"Cache-Control": "private, no-store"})
 
 
 async def _read_ag_ui_status(

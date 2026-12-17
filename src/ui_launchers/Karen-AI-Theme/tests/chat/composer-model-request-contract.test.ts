@@ -6,16 +6,26 @@ const root = resolve(process.cwd(), "src/components/chat");
 const read = (file: string): string => readFileSync(resolve(root, file), "utf8");
 
 describe("CopilotKit model request transport", () => {
-  it("routes optional model requests through canonical owned CopilotKit properties", () => {
+  it("routes optional model requests only at the canonical explicit CopilotKit submission boundary", () => {
     const provider = read("copilotkit/KarenCopilotChat.tsx");
     const consumer = read("copilotkit/KarenCopilotConsumerChat.tsx");
-    expect(provider).toContain("preferred_llm_provider: preferredProvider.trim()");
-    expect(provider).toContain("preferred_model: preferredModel.trim()");
+    const controller = read("copilotkit/KarenCopilotControlledChat.tsx");
+    expect(provider).toContain("provider: preferredProvider.trim(), model: preferredModel.trim(), credential_id: personalCredentialId");
+    expect(provider).toContain("modelConnection={modelConnection}");
+    expect(provider).not.toContain("preferred_llm_provider:");
+    expect(provider).not.toContain("preferred_model:");
+    expect(controller).toContain("preferred_llm_provider: modelConnection.provider");
+    expect(controller).toContain("preferred_model: modelConnection.model");
+    expect(controller).toContain("personal_credential_id: modelConnection.credential_id");
+    expect(controller).toContain("model_connection_scope: modelConnection.scope");
+    expect(controller).toContain("sameModelConnection(original, modelConnection)");
+    expect(controller).toContain("copilotkit.runAgent(Object.keys(forwardedProps).length ? { agent, forwardedProps } : { agent })");
     expect(provider).toContain("workspace_run_id: workspaceRunId");
     expect(provider).toContain('runtimeUrl="/api/copilotkit"');
     expect(provider).toContain('agentId="default"');
     expect(consumer).toContain("preferredProvider={modelRequest?.provider ?? null}");
     expect(consumer).toContain("preferredModel={modelRequest?.model ?? null}");
+    expect(consumer).toContain("personalCredentialId={modelRequest?.credentialId ?? null}");
     expect(consumer).toContain("workspaceRunId={workspaceRunId}");
     expect(consumer).toContain("onSelectionChange={handleModelRequest}");
   });

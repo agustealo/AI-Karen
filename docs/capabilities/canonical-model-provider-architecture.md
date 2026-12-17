@@ -525,3 +525,284 @@ remain authoritative; no implicit admin grant. Shared connection editor remains
 separate. This is storage only: trusted personal-key chat admission, credential-
 scoped inventory, actual inference and full signed-in acceptance remain open.
 Focused component tests authored; full CI/review required. Production HOLD.
+
+## KPROV-02D.3A — Durable model connection selection (source candidate)
+
+The existing PostgreSQL run ledger records an optional exact provider/model/
+connection-scope/credential locator on admission. This is not an execution
+grant, secret, model discovery receipt or proof of inference. Migration 89
+retains NULL for historical/unbound runs, validates the shape, and prevents
+updates to the admitted binding. The existing coordinator and lease carry the
+typed locator. Personal bindings require a text-only durable draft; no new
+consumer caller is enabled. After the existing exact draft lock, admission
+compares the selection with any causal prepared-retry predecessor in the
+same principal/conversation. Changed or omitted bindings roll back admission;
+historical NULL retries retain legacy unbound behavior and may not become a
+bound retry. No extra run ledger or retry engine. Fresh draft edits remain
+distinct submissions. Schema preflight, contract cases and disposable
+PostgreSQL retry proof authored. RuntimePolicy must still resolve/recheck the
+exact current owned credential/consent and bind this locator to the original
+plan and meter before AG-UI activation; no client credential ID may grant
+execution. Historical/shared automatic requests remain unbound, not certified
+for exact provider replay. Production HOLD; local/CI proof pending.
+
+KPROV-02D.3A acceptance repair: exact head f575cf6 failed the convergence
+ledger guard and real stop/replay and communications PostgreSQL proofs due to
+fixtures omitting migration 89 (jobs 152478044597 and 152478043524; independent
+review corroborated). Both fixtures now apply canonical 79 then 89, with 45
+as prerequisite in communications; cleanup removes the added trigger function.
+No production DDL or assertion change. Fresh exact-head proof pending.
+
+Acceptance follow-up: communications job 152483827564 at 965229c3d5590d281caaeb5dbc78262b87fe8d9b failed applying 79 because migration 44 was also missing. The disposable fixture now applies 44 before 45 and rolls back an aborted explicit migration transaction before cleanup. No production change. Fresh proof required.
+
+## KPROV-02C.1 — Personal chat eligibility at candidate and release boundaries
+
+Baseline: `bc95d71e6abc8c889e96306f5704125f299f0825`. Personal key execution is not yet enabled.
+Existing personal vendor projection and final transport checked global provider
+enablement and destination but omitted the current chat publication switch.
+The final shared personal-key resolver also omitted exact model visibility.
+Require explicit chat enablement for the non-shared candidate only, and
+re-read current chat enablement/model visibility at the existing common
+personal transport boundary before Vault access and network handoff.
+Ordinary, structured and SSE personal paths share that boundary. No change
+to general workspace registry projection, shared credentials or generic
+RuntimePolicy denial of untrusted personal grants.
+
+Existing provider registry and personal transport regressions expanded
+(disable/re-enable without shared bearer, exact-model exclusion, malformed
+visibility). These are source candidates; no real provider execution or
+concurrent reconfiguration proof. The original runtime issuer and meter
+witness still need to be carried through the personal transport; do not
+enable personal inference using the older descriptor alone. Production HOLD.
+
+
+## KPROV-02C.2 — Issuer-bound personal model admission (source candidate)
+
+Baseline `bc95d71e6abc8c889e96306f5704125f299f0825`. The existing RuntimePolicyEnforcer now has a host-only,
+first-admission contract for explicitly selected, low-risk ordinary direct chat.
+It checks the original authenticated durable session, existing owner-consented
+unambiguous credential candidate, current provider/model publication and
+deployment external inference policy. It never accepts a caller credential ID
+or creates a second decision for an already-bound context. The selected normal
+policy evaluator is reused, with one model call, zero tool/reasoning calls and
+an exact provider/model/credential commitment in its existing frozen issuer
+record. Initial canonical plan binding verifies the full commitment and
+rejects substituted or widened claims; generic policy evaluation continues
+to deny the reserved namespace. No secrets are read or sent.
+
+This initial contract preserves the current operator policy: local-only,
+external disabled, or admin-only external configurations deny personal
+admission. A distinct explicitly governed personal-vs-shared external
+execution policy is still required for the complete consumer design. Do not
+change global defaults to work around this. No ordinary or streaming chat
+caller is wired yet, and the older Vault/transport descriptor still needs
+original plan/meter verification and single reservation before release.
+Do not activate this issuer or claim live inference until those boundaries,
+fallback and actual consumer proof are complete. Controlled policy regressions
+authored; exact-head CI and independent review pending. Production HOLD.
+
+### KPROV-02C.2 — Original meter and session at Vault/transport boundary
+
+Extend the same issuer PR. The personal descriptor requires the original
+meter. Vault verifies exact root-plan provenance, current external policy
+and durable session in the same transaction before credential locking.
+Reserve the external attempt and output cap on the original meter before
+decryption; recheck authority/deadline after committed audit. No refund
+or second release after the reservation. Common transport passes actual
+max_tokens, bounds key resolution and HTTP/SSE deadline to remaining
+original time, and denies private-local-only or tool-definition use for
+this direct slice. No caller is activated. Tests use real issuer/meter
+with controlled session/candidate IO; transport tests mock Vault/HTTP.
+Reconcile #1589 publication changes before merge. Exact-head CI/review
+and real concurrency/session proof required. Production HOLD.
+
+### KPROV-02C.3 — Canonical expression dispatch for a preauthorized personal plan
+
+The existing governed admission projects the exact root personal claim into
+the existing transport descriptor, with no second grant or reservation.
+Generic shared/native/embedding reservations reject personal claims. The
+existing ExpressionGateway selects only the configured cloud engine for this
+claim, and its canonical OpenAI-compatible adapter selects the personal
+registry projection rather than shared credentials or discovery. Vault owns
+the attempt charge for both text and SSE; ordinary shared behavior is unchanged.
+The issuer fixes degraded_allowed=false, and the gateway verifies the exact
+provider/model receipt, without writing personal failures into shared engine
+circuit state. The disabled cloud engine cannot produce a local fallback.
+Controlled gateway/engine tests exercise the real issuer/meter and a mock
+transport; they are not live vendor or signed-in acceptance. ChatRuntime
+still deliberately strips untrusted personal capability requests, and no
+consumer call site selects this issuer yet. Explicit personal connection
+selection, scoped discovery/consent, operator policy separation and actual
+signed-in activation/proof remain required. Production HOLD.
+
+### KPROV-02C.4 — Explicit personal connection selection (local qualification source)
+
+The canonical direct HTTP and SSE requests accept a typed
+`model_connection_scope: "shared" | "personal"` (default shared). A personal
+request must name an exact provider/model; no defaults, aliases, metadata
+grants or inferred credential choice. The canonical decision pipeline
+selects the original personal issuer only for eligible low-risk direct
+chat; denial produces a bounded error without approval or shared fallback.
+ChatRuntime consumes that issuer's exact plan; original meter/Vault and
+transport fences remain. Attachment, explicit memory-save, tool/workflow
+and search selection are outside this initial slice.
+
+Operator policy now distinguishes owner-key external inference from shared
+external inference. Canonical expression config `policies.allow_personal_external`
+defaults false, requires literal true, the existing master `allow_external`
+and local/development (not production or local-only mode). This does not
+change `require_admin_for_external` for shared credentials or authorize
+infrastructure changes. No deployment/default configuration was changed.
+AG-UI and consumer controls deliberately remain unavailable until scope
+selection is bound to the durable submission/replay contract and credential
+inventory/consent. Controlled request, issuer and rejection tests authored;
+not signed-in vendor acceptance. Production HOLD.
+
+### KPROV-02D.3B.1 — Exact credential locator at the original issuer (source candidate)
+
+The existing Vault candidate lookup and original RuntimePolicy issuer accept
+an optional host-supplied exact UUID locator. The Vault narrows its existing
+principal/provider/lifecycle query and requires current exact model consent;
+it never decrypts or falls back to another credential. The issuer independently
+compares returned identity before freezing the original grant. Omitted locator
+retains the sole-active-key rule for existing direct qualification callers.
+No ingress or generic metadata adopts the parameter, no new registry, policy
+issuer, store, secret release or consumer activation. Seven controlled cases
+(two Vault tests and five issuer cases) authored; fresh exact-head CI/review
+required. AG-UI binding still depends on #1593 and combined integration.
+Production HOLD.
+
+## KPROV-02D.3A — Durable model connection selection (source candidate)
+
+The existing PostgreSQL run ledger records an optional exact provider/model/
+connection-scope/credential locator on admission. This is not an execution
+grant, secret, model discovery receipt or proof of inference. Migration 89
+retains NULL for historical/unbound runs, validates the shape, and prevents
+updates to the admitted binding. The existing coordinator and lease carry the
+typed locator. Personal bindings require a text-only durable draft; no new
+consumer caller is enabled. After the existing exact draft lock, admission
+compares the selection with any causal prepared-retry predecessor in the
+same principal/conversation. Changed or omitted bindings roll back admission;
+historical NULL retries retain legacy unbound behavior and may not become a
+bound retry. No extra run ledger or retry engine. Fresh draft edits remain
+distinct submissions. Schema preflight, contract cases and disposable
+PostgreSQL retry proof authored. RuntimePolicy must still resolve/recheck the
+exact current owned credential/consent and bind this locator to the original
+plan and meter before AG-UI activation; no client credential ID may grant
+execution. Historical/shared automatic requests remain unbound, not certified
+for exact provider replay. Production HOLD; local/CI proof pending.
+
+KPROV-02D.3A acceptance repair: exact head f575cf6 failed the convergence
+ledger guard and real stop/replay and communications PostgreSQL proofs due to
+fixtures omitting migration 89 (jobs 152478044597 and 152478043524; independent
+review corroborated). Both fixtures now apply canonical 79 then 89, with 45
+as prerequisite in communications; cleanup removes the added trigger function.
+No production DDL or assertion change. Fresh exact-head proof pending.
+
+Acceptance follow-up: communications job 152483827564 at 965229c3d5590d281caaeb5dbc78262b87fe8d9b failed applying 79 because migration 44 was also missing. The disposable fixture now applies 44 before 45 and rolls back an aborted explicit migration transaction before cleanup. No production change. Fresh proof required.
+
+### KPROV-02D.3B.2 — Durable AG-UI issuer binding (combined source candidate)
+
+Reconcile pinned #1591 7d2dbfb and #1593 bff6a05 without copying runtimes;
+retain both canonical ledger append histories. AG-UI accepts a bounded explicit
+connection scope and, for personal selection, canonical UUID locator only on
+owned text-only durable draft admissions. Existing local qualification policy
+is required; workspace, attachment, opaque or non-durable personal requests
+are denied. The coordinator verifies session/current owned model consent via
+existing Vault metadata query before durable admission, never reads secrets.
+The lease selection is checked against exact request/owner scope before CORTEX
+and again before policy and plan construction. The original issuer receives
+its exact locator, independently rechecks current consent, and transport
+retains its existing secret-release/one-call meter checks. The run ledger
+rejects omitted/changed bindings on prepared retries. Explicit shared scope
+can persist requested provider/model without claiming exact shared execution
+or disabling ordinary shared fallback. Existing unscoped shared and direct
+qualification callers retain their current paths. No production setting,
+frontend proxy/composer activation, provider secret or deployment change.
+Controlled lifecycle/ingress/issuer regressions authored; combined CI,
+independent review, live multi-user/provider and signed-in browser proof
+required. Production HOLD.
+
+### KPROV-02D.4A — Consumer transport capability (source candidate)
+
+Authenticated AG-UI capabilities now project personal model submission support only when bridge and durable runs are enabled and the existing local qualification external policy permits it. This is not per-credential eligibility, vendor health or an execution grant. The existing CopilotKit gateway rejects explicit personal requests when support is absent, false or inconsistent; it never changes them to shared requests. The existing real SDK/HttpAgent contract test covers forwarding exact scope/locator with verified session headers and denial before agent invocation. No composer selector, persisted retry selection readback, or live provider activation yet. Fresh combined proof required. Production HOLD.
+
+### KPROV-02D.4B — Owner-scoped connection recovery (source candidate)
+
+The existing submission status route gains an explicit connection view. A single principal-scoped PostgreSQL snapshot observes the exact admitted selection or causal prepared retry predecessor; historical null stays null and ambiguous or malformed evidence fails closed. The existing coordinator requires ownership and fresh session read permission, and checks personal consent through the existing Vault metadata lookup and local external policy. Current consent is not provider readiness or an execution grant. The existing CopilotKit status relay validates the bounded receipt and projects only locator metadata, never keys, leases or raw errors. No mutation, new store, migration, or selector activation. Controlled SQL/ingress/relay tests authored; combined CI and real PostgreSQL/browser proof pending. Production HOLD.
+
+### KPROV-02D.4B.1 — Recovery acceptance and session-witness repair
+
+Exact-head Main Quality 49534408850 backend mypy rejected four optional lease selection member accesses; explicitly narrow the existing exact type before reading it, without relaxing any denial. Audit also found connection view used ordinary auth without a fresh runtime witness; preserve existing ordinary status dependency and obtain original witness-bearing principal through canonical chat auth only for private connection view, deny identity mismatch, pass original object into context. Controlled auth and current consent/substitution/disabled/revoked/unbound lifecycle tests authored. No new selector, store, authority or configuration; no production activation. Fresh full CI/review required. Production HOLD.
+
+### KPROV-02D.4C.1 — Governed personal conversation admission (source candidate)
+
+Independent P1 review of 1f52efc7 identified ordinary governed conversation.read denial in the personal issuer. Full pipeline audit also found automatic memory formation made ordinary personal turns inadmissible. Preserve canonical context authorization and require a successfully loaded/empty owned durable conversation, recheck owner in original issuer, allow only conversation.read plus network_access, avoid automatic memory formation for personal qualification and deny explicit memory access before resolution. Extract existing target eligibility predicate under RuntimePolicy unchanged for later catalog reuse. Full decision-pipeline controlled regressions and target predicate cases authored; no live provider, composer activation or weakened gates. Production HOLD.
+
+### KPROV-02D.4C.2 — Owner-scoped personal connection catalog (source candidate)
+
+365376ce Main Quality run 49538330557 failed four new full-decision cases at shared-local adaptive timeout projection (incomplete fixture exposed missing connection scope guard). Restrict that projection to shared requests before reading adaptive settings; no budget or gate change. Ollama 49538330767 separate semantic calibration failure remains. Add existing Vault owner/provider/lifecycle query reuse for bounded UUID-keyset pages of consented locator metadata only; no secret columns, no N+1 probes. RuntimePolicy filters using its extracted target predicate and current local external policy, fresh session/RBAC, strict durable locator contract; no execution grant or availability assertion. Existing settings ingress GET /credentials/chat-connections projects private no-store receipt via original session principal; existing settings relay unchanged. Pagination follows scanned rows, not filtered candidates. Controlled SQL/policy/API tests authored. No composer activation, new store, provider probe, or production config. Fresh CI/review and live proof pending. Production HOLD.
+
+### KPROV-02D.4D.1 — Recovery-aware per-run composer (source candidate)
+
+3a258739 exact head 24/25 workflows passed; Main Quality and First-Boot green, Ollama 49541345547 failed; P1 review thread outdated, not resolved. Reuse canonical settings catalog with owner-scoped authenticated page reads; keep personal selection distinct, stable locator and user-visible suffix, no automatic clearing. Move provider preferences from SDK global properties to explicit per-run hints. All governed submissions check existing admission receipt then connection observation before SDK queue; prepared retry requires explicit matching original binding (including null), current personal consent, no silent credential or shared substitution; non-durable/attached personal blocked. Shared strict projection parser for relay/consumer rejects malformed source and extra fields. Existing backend CAS/issuer remains authority. Controlled tests authored, no browser/live proof or activation; production HOLD.
+
+### KPROV-02D.4D.2 — Consumer regression reconciliation (source candidate)
+
+Exact head `87bdf0333ec4652f25919d76e76977a16f0597bc`: DEV_FAST workflow 49546240710 frontend-fast failed (1,949 passed, 12 failed in four files). Existing isolated catalog fixtures lacked auth context; old source contracts required global model hints. Preserve their assertions at the explicit per-run SDK boundary, preserve unrelated shared selection and mobile checks, and add controlled authenticated personal catalog cases for on-demand selection, cursor reset across accounts, late response rejection, same-account auth revision changes, and forged runtime grants. Scope pages, cursors, click evidence and consumer model selection to original authentication revision; no changes to backend authorization or gates. New tests authored, not yet run; real PostgreSQL admission, authenticated browser/reload/revocation and live personal-provider inference remain unproven. Parent reconciliation, unresolved P1 review and exact-head Ollama remain mandatory. PRODUCTION HOLD.
+
+### KPROV-02D.4D.3 — Workspace compatibility recovery and durable readback (source candidate)
+
+Exact head `89592f34c76bd5207acc66c3679221f0d8c88f37`: DEV_FAST 49547297975 frontend 1,965/1,965 tests (157 files), catalog 13/13; Chat System Burn 49547297606 real disposable PostgreSQL migration 89 binding/retry/substitution test passed (1 passed, optional live Storage skipped). Main Quality and First-Boot passed. Independent P2 on 87bdf033 identified incompatible personal selection unmounting the workspace composer. Gate discovery and selection when workspace context is active, preserve original selection and native composer on context transition, block incompatible explicit send before draft preparation; fence revision-bound sends across connection/workspace changes. No auto-substitution or backend authorization changes. Extend controlled catalog, shell, submission and actual PostgreSQL observation regressions (exact admitted/causal predecessor, foreign scope, mismatch preservation, successor precedence). New revision requires fresh CI; browser/reload/revocation, live personal provider and unresolved P1/P2 review, parent reconciliation and Ollama still outstanding. PRODUCTION HOLD.
+
+### KPROV-02D.4D.4 — Restricted-role Vault lifecycle qualification (source candidate)
+
+Exact head `3c1bcd05b2d245c55ac8c56a7cd50559027dc5b9`: DEV_FAST 49549528088 frontend 1,970/1,970 tests (157 files); Chat System Burn 49549528342 actual disposable PostgreSQL recovery readback passed (1 passed; optional live Storage skipped); Main Quality passed. Extend existing Plugin Ecosystem restricted-role Identity Vault PostgreSQL test, not another harness: real locator-only catalog empty scanned page/cursor, tenant and owner exclusion, exact selection under ambiguity, original RuntimePolicy issuer/meter with real Vault SQL and synthetic key, opt-out/rotation/revocation after issuance, no alternate credential, audited positive release and replay denial. Only local qualification config, registry eligibility and session verification are controlled; no external inference, live session or browser proof claimed. New assertions unexecuted until fresh CI. Both review threads, Ollama and parent reconciliation remain open; PRODUCTION HOLD.
+
+### KPROV-02D.4D.5 — Credential revision fencing (source candidate)
+
+Source audit of 524b0258: original personal plan binds locator/provider/model but previously had no mutation revision; renewed consent after opt-out or rotation could revive an unused original grant. Reuse existing Vault updated_at as a normalized host-only revision from the same consented row query; monotonically advance it on locked personal mutations and consent writes, freeze revision in original policy decision/plan and compare under the credential lock before decryption or budget reservation. Locator-only catalog/recovery contracts remain unchanged. Deny generic creation with injected consent. No migration, external call, deployment or new registry. Extend issuer substitution, Vault row integrity and restricted PostgreSQL opt-out/re-consent and rotate/re-consent regressions. New source requires exact-head CI; live authentication/browser/provider and independent reviews remain unproven. PRODUCTION HOLD.
+
+### KPROV-02D.4D.6 — Exact-head gate remediation (source candidate)
+
+2cc323370096975edd1158afc378b6b6a4bca780 completed 24/26 workflows. Plugin Ecosystem 49551548697 job 152567657296 failed at real PostgreSQL first catalog page with Invalid personal model catalog row; strict type identity rejected a database UUID representation (suspected driver UUID subclass). Normalize only validated UUID instances at Vault database output boundary to stdlib UUID, including cursor and exact candidate. Preserve strict incoming locator validation, scope, ordering, nonzero checks, no secret reads. Extend driver-subclass and invalid-row tests and real cursor round-trip. Fresh CI required to confirm diagnosis. Ollama 49551548745 job 152566988868 failed semantic_calibration/direct_support at 30008.04ms, ExecutionDeadlineExceeded, one model call; no change to deadline, model, or semantic gate. Both review threads and parent reconciliation remain open. Prior Vault proof stopped before release lifecycle; no live personal inference or browser proof. PRODUCTION HOLD.
+
+
+## KPROV-02D.2 — Save-time personal model listing and explicit consent (source candidate)
+
+Reuse the submitted-key authentication probe's existing fixed-vendor
+`/models` response, not shared provider discovery or a new secret-release
+path. A bounded, sanitized, deduplicated sample of reported model IDs for
+supported OpenAI-compatible fixed external vendors is returned only in the
+successful owner credential-creation receipt. Current configured model
+visibility filters the sample; no key material, raw provider payload or
+list evidence is stored or added to the shared registry. A reported model
+ID is not verified chat compatibility, current health or inference access.
+
+The existing personal credential panel uses that one-time receipt for an
+explicit model selection and calls the existing owner-scoped consent API.
+No auto-consent, selection of a shared model, runtime grant or provider
+provisioning bypass. Consent status comes from the durable list/readback;
+withdrawal is available even with provider chat disabled. Listing is
+ephemeral and cleared on explicit refresh, owner/provider change or
+credential lifecycle mutations. Existing saved keys require a separate
+governed discovery/refresh path; no stored key is released by this slice.
+No activation in AG-UI or production. Focused backend and frontend
+regressions authored; exact-head CI/review and live acceptance required.
+Production HOLD.
+
+Review repair: exact owner-scoped credential metadata readback keeps the new
+credential reachable outside the first list page. Pagination retains the
+one-time discovery evidence only within the same authenticated scope; an
+explicit refresh, owner/provider/session change, or credential lifecycle
+mutation clears it. The pinned row is not counted as part of the paged list.
+No creation receipt is substituted for current owner metadata.
+
+### KPROV-02D.4D.11 — Consumer configuration convergence (source candidate)
+
+Reconcile #1592 (985f484dad9036f6bc2d9bb105d898c85225ad4a) with the governed AG-UI connection integration at 59e2bd1a42359052b72ef6031d82800baae7a6bb and current main f41b0935bfa772ef4303c7d14d95850470eef81c. Preserve both source histories, including the static session-witness chat-connections catalog ahead of the new dynamic exact owned credential metadata route. Reuse the original submitted-key verification, bounded ephemeral model sample, explicit durable consent and existing revision-fenced RuntimePolicy/Vault admission; no new registry, secret release, or runtime grant. Retain all existing regressions and add a router matching regression for static versus UUID GET dispatch. Previous separate branch results 25/26 and 4/5 are not combined acceptance. Full exact-head CI, independent review, live personal-provider/browser proof and shared Ollama semantic qualification remain required. #1588 account preference precedence is separate, not incorporated here. PRODUCTION HOLD.
+
+### KPROV-02D.4D.14 — Consumer receipt truthfulness and native envelope evidence (source candidate)
+
+Integrated head 2be553c9d94d217bc1e6301b321b99d83fec1ffb completed 25/26 workflows; exact-head Codex receipt 7762229941. Run 49739552732 native comparison job 153224729517: canonical schema A1/A2 deadline-exceeded 30001.584/30001.827 ms; compact B1/B2 observed 26263.597/26735.894 ms, valid synthetic projections and expected label, prompt evaluation 23275.601/23566.287 ms. Same reference manifest, 30 s and 512-token cap. Diagnostic only, not isolated schema cost or governed semantic qualification. Mandatory job 153224729872 still failed direct_support 30016.41 ms after ordinary authenticated chat passed. Preserve binding, policy and acceptance thresholds. Next existing semantic-compact diagnostic covers historical false-support cases and positive control. Correct Settings blanket unavailability wording to distinguish storage, consent, catalog eligibility and execution. Explicit private/no-store response dependency for successful personal credential list/exact/create/consent receipts; existing static catalog and browser proxy retain their no-store path. Add actual ASGI receipt header regression with controlled Vault/auth and update component expectation. Fresh exact-head CI required. Reconcile current main 1e58cb63dc74af07296ec5b04521cdc33f204d0c handoff only. No production activation. PRODUCTION HOLD.
+

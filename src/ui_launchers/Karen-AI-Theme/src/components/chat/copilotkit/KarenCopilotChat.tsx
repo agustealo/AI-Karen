@@ -9,6 +9,7 @@ import { KarenCopilotControlledChat } from "./KarenCopilotControlledChat";
 import { KarenCopilotVerifiedRail } from "./KarenCopilotVerifiedRail";
 import { KarenCopilotPinnedDock } from "./KarenCopilotPinnedDock";
 import { KarenPersonaSelector } from "../KarenPersonaSelector";
+import { parseModelConnection } from "@/lib/chat-model-connection";
 
 const CONVERSATION_UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -37,6 +38,7 @@ export interface KarenCopilotChatProps {
   /** Optional user preference from Karen's backend-owned model catalog. */
   preferredProvider?: string | null;
   preferredModel?: string | null;
+  personalCredentialId?: string | null;
   /** Authorized, session-scoped Agent Runtime handoff, not a routing command. */
   workspaceRunId?: string | null;
   onBusyChange?: (busy: boolean) => void;
@@ -57,6 +59,7 @@ export function KarenCopilotChat({
   conversationId,
   preferredProvider = null,
   preferredModel = null,
+  personalCredentialId = null,
   workspaceRunId = null,
   onBusyChange,
   modelControls,
@@ -107,10 +110,18 @@ export function KarenCopilotChat({
       (typeof workspaceRunId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(workspaceRunId))) {
     return <p role="alert" className="text-sm text-destructive">Invalid Agent Runtime workspace reference.</p>;
   }
+  const modelConnection = preferredProvider !== null && preferredModel !== null
+    ? parseModelConnection({
+      scope: personalCredentialId === null ? "shared" : "personal",
+      provider: preferredProvider.trim(), model: preferredModel.trim(), credential_id: personalCredentialId,
+    }) : null;
+  if ((preferredProvider !== null && !modelConnection) ||
+      (personalCredentialId !== null && !modelConnection)) {
+    return <p role="alert" className="text-sm text-destructive">Invalid or incompatible model connection.</p>;
+  }
+  // Model hints belong only to the explicit run gesture; a provider-level
+  // default could silently replace an immutable recovered connection.
   const properties = {
-    ...(preferredProvider !== null && preferredModel !== null
-      ? { preferred_llm_provider: preferredProvider.trim(), preferred_model: preferredModel.trim() }
-      : {}),
     ...(workspaceRunId !== null ? { workspace_run_id: workspaceRunId } : {}),
   };
   const forwardedProperties = Object.keys(properties).length > 0 ? properties : undefined;
@@ -139,6 +150,8 @@ export function KarenCopilotChat({
               className="flex min-h-0 min-w-0 flex-1 flex-col">
               <KarenCopilotControlledChat key={conversationId} conversationId={conversationId} onBusyChange={onBusyChange} onOpenAgents={onOpenAgents} fileExplorerPluginId={fileExplorerPluginId}
                 modelControls={modelControls} onOpenPlugins={onOpenPlugins}
+                modelConnection={modelConnection}
+                workspaceRunId={workspaceRunId}
                 allowCapabilityInspection={allowCapabilityInspection}
                 personaControls={<KarenPersonaSelector onStartNewConversation={onStartNewConversation} />} />
             </div>

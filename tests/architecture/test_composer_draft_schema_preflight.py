@@ -55,3 +55,11 @@ def test_preflight_requires_causal_retry_ledger_contract() -> None:
     smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")
     assert "bash -s < scripts/deploy/verify-composer-draft-schema.sh" in smoke
     assert smoke.index("bash -s < scripts/deploy/verify-composer-draft-schema.sh") < smoke.index('echo "[smoke] booting production API image"')
+
+def test_preflight_requires_durable_model_connection_contract() -> None:
+    script = PREFLIGHT.read_text(encoding="utf-8")
+    assert "model_connection_selection" in script
+    assert "ck_runtime_chat_model_connection" in script
+    assert "runtime_chat_model_connection_immutable" in script
+    assert "runtime_chat_runs_retry_model_idx" in script
+    assert "chat_model_connection_contract_missing" in script

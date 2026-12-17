@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/api", () => ({ apiClient: api }));
+vi.mock("@/lib/useAuth", () => ({ useAuth: () => ({ user: null, isAuthenticated: false }) }));
 vi.mock("@/components/chat/KarenBrowserDictationCapture", () => ({
   KarenBrowserDictationCapture: () => <button type="button">Optional browser microphone</button>,
 }));

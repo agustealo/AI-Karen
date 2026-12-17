@@ -28,7 +28,7 @@ from ai_karen_engine.services.identity_vault.credential_vault_service import (
 
 
 @pytest.mark.asyncio
-async def test_live_plugin_secret_enrollment_rotation_revoke_and_audit_rollback():
+async def test_live_plugin_secret_enrollment_rotation_revoke_and_audit_rollback(monkeypatch):
     dsn = os.getenv("PLUGIN_VAULT_TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("Dedicated PLUGIN_VAULT_TEST_DATABASE_URL is not configured")
@@ -429,6 +429,207 @@ async def test_live_plugin_secret_enrollment_rotation_revoke_and_audit_rollback(
             "WHERE tenant_id = $1 AND action = 'personal_model_credential_resolved'",
             tenant_a,
         ) == 0
+
+        # KPROV: qualify the actual locator catalog and original policy-to-Vault
+        # release boundary against the same restricted role and disposable DB.
+        # Only session verification and runtime configuration are controlled;
+        # no HTTP provider call or live authenticated browser is claimed.
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from ai_karen_engine.config import runtime, llm_provider_config
+        from ai_karen_engine.core.expression import settings
+        from ai_karen_engine.core.model_runtime import provider_registry_service
+        from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+        from ai_karen_engine.core.runtime.policy.runtime_policy import (
+            PolicyEvaluationRequest, RuntimePolicyEnforcer,
+        )
+        from ai_karen_engine.services.identity_vault import credential_vault_service
+
+        low_key, high_key = sorted((uuid.uuid4(), uuid.uuid4()))
+        synthetic_key = "non-production-catalog-proof-key"
+        for locator in (low_key, high_key):
+            await raw.execute(
+                "INSERT INTO public.credentials "
+                "(id, tenant_id, name, provider_id, status, credential_type, created_by) "
+                "VALUES ($1, $2, 'Catalog proof key', $3, 'active', 'model_api_key', $4)",
+                locator, tenant_a, provider_uuid, owner,
+            )
+            await raw.execute(
+                "INSERT INTO public.credential_secrets "
+                "(id, tenant_id, credential_id, secret_type, encrypted_value) "
+                "VALUES ($1, $2, $3, 'api_key', $4)",
+                uuid.uuid4(), tenant_a, locator,
+                encrypt_data(synthetic_key).decode("ascii"),
+            )
+
+        async def consent(locator, enabled):
+            assert await vault.set_owned_personal_model_chat_consent(
+                credential_id=locator, tenant_id=tenant_a, user_id=owner,
+                model_id=consented_model if enabled else None,
+                enabled=enabled, correlation_id="catalog-consent-proof",
+            ) is True
+
+        async def exact(locator, context=owner_a):
+            return await vault.find_unambiguous_owned_model_key_candidate(
+                context=context, provider_id="openai", consented_model_id=consented_model,
+                expected_credential_id=locator,
+            )
+
+        async def catalog(context=owner_a, *, limit=50, after=None):
+            return await vault.list_owned_consented_model_key_candidates(
+                context=context, limit=limit, after=after,
+            )
+
+        await consent(high_key, True)
+        # The first scanned key has no consent, yet the cursor must advance.
+        first_page, cursor = await catalog(limit=1)
+        assert first_page == [] and cursor == low_key
+        assert type(cursor) is uuid.UUID
+        second_page, terminal = await catalog(limit=1, after=cursor)
+        assert second_page == [(high_key, "openai", consented_model)] and terminal is None
+        assert type(second_page[0][0]) is uuid.UUID
+        assert await catalog(owner_b) == ([], None)
+        foreign_owner = ChatExecutionContext(
+            user_id="other-personal-owner", tenant_id=str(tenant_a),
+            request_id="foreign-candidate", session_id="foreign-session",
+            correlation_id="foreign-candidate",
+            authenticated_user=UserData(
+                user_id="other-personal-owner", tenant_id=str(tenant_a),
+                is_active=True, is_verified=True, roles=["user"],
+            ),
+        )
+        assert await catalog(foreign_owner) == ([], None)
+        assert await exact(high_key, foreign_owner) is None
+        assert await exact(high_key, owner_b) is None
+        assert await exact(low_key) is None
+        await consent(low_key, True)
+        assert await catalog() == ([
+            (low_key, "openai", consented_model),
+            (high_key, "openai", consented_model),
+        ], None)
+        assert await exact(low_key) == low_key
+        exact_high = await exact(high_key)
+        assert exact_high == high_key and type(exact_high) is uuid.UUID
+        assert await vault.find_unambiguous_owned_model_key_candidate(
+            context=owner_a, provider_id="openai", consented_model_id=consented_model,
+        ) is None
+
+        async def resolution_count():
+            return await raw.fetchval(
+                "SELECT count(*) FROM public.credential_audit_events "
+                "WHERE tenant_id=$1 AND action='personal_model_credential_resolved'",
+                tenant_a,
+            )
+
+        assert await resolution_count() == 0
+        with monkeypatch.context() as controlled:
+            controlled.setattr(runtime, "local_only_mode_enabled", lambda: False)
+            controlled.setattr(runtime, "production_environment_declared", lambda: False)
+            controlled.setattr(runtime, "get_runtime_settings", lambda:
+                               runtime.RuntimeSettings(environment=runtime.Environment.LOCAL))
+            controlled.setattr(settings, "get_expression_settings", lambda: SimpleNamespace(
+                policies=SimpleNamespace(allow_external_engines=True,
+                                         require_admin_for_external=True,
+                                         allow_personal_external_engines=True),
+            ))
+            provider_config = SimpleNamespace(enabled=True, chat_enabled=True, chat_model_visibility={})
+            controlled.setattr(llm_provider_config, "get_provider_config_manager",
+                               lambda: SimpleNamespace(get_provider=lambda _id: provider_config))
+            controlled.setattr(provider_registry_service, "get_provider_registry_service",
+                               lambda: SimpleNamespace(
+                                   get_personal_model_provider_endpoint=lambda provider: SimpleNamespace(
+                                       provider_id=provider, enabled=True, fallback_eligible=False)))
+            controlled.setattr(credential_vault_service, "get_credential_vault_service", lambda: vault)
+            controlled.setattr(ChatExecutionContext, "revalidate_runtime_attachment_session", AsyncMock())
+
+            async def issue(locator):
+                ctx = owner_context(tenant_a)
+                ctx.authenticated_user.roles = ["user"]
+                ctx.correlation_id = "vault-proof-" + uuid.uuid4().hex
+                ctx.request_id = ctx.correlation_id
+                issuer = RuntimePolicyEnforcer()
+                decision = await issuer.evaluate_personal_model_chat(
+                    context=ctx, request=PolicyEvaluationRequest(
+                        user_id=ctx.user_id, tenant_id=ctx.tenant_id,
+                        session_id=ctx.session_id, correlation_id=ctx.correlation_id,
+                        action="general_assist", max_model_calls=1, requested_duration_ms=30000,
+                    ), provider_id="openai", model_id=consented_model,
+                    expected_credential_id=locator,
+                )
+                plan = decision.to_authorized_plan()
+                meter = ExecutionBudgetMeter(plan.budget)
+                ctx.bind_runtime_model_authority(plan, meter)
+                assert plan.provider_constraints["personal_model_credential"]["credential_id"] == str(locator)
+                return dict(context=ctx, plan=plan, meter=meter, max_tokens=16,
+                            credential_id=locator, provider_id="openai", model_id=consented_model)
+
+            # An original, valid grant must not survive an owner opt-out.
+            before_opt_out = await issue(low_key)
+            await consent(low_key, False)
+            assert await exact(low_key) is None
+            assert await catalog() == ([(high_key, "openai", consented_model)], None)
+            with pytest.raises(PermissionError, match="Personal model credential execution denied"):
+                await vault.resolve_authorized_personal_model_key(**before_opt_out)
+            with pytest.raises(PermissionError, match="personal_model_chat_admission_denied"):
+                await issue(low_key)
+            assert await resolution_count() == 0
+
+            # Restoring identical consent never resurrects an earlier grant.
+            await consent(low_key, True)
+            with pytest.raises(PermissionError, match="Personal model credential execution denied"):
+                await vault.resolve_authorized_personal_model_key(**before_opt_out)
+            assert await resolution_count() == 0
+
+            # Rotation removes consent before the old issued plan can use the replacement key.
+            before_rotation = await issue(low_key)
+            assert await vault.rotate_owned_credential(
+                low_key, [CredentialSecretCreate(secret_type="api_key",
+                                                  encrypted_value="non-production-rotated-catalog-key")],
+                tenant_a, owner,
+            ) is not None
+            assert await exact(low_key) is None
+            with pytest.raises(PermissionError, match="Personal model credential execution denied"):
+                await vault.resolve_authorized_personal_model_key(**before_rotation)
+            assert await resolution_count() == 0
+
+            # Even re-consenting the same locator/model after rotation must deny
+            # the old unused grant; the replacement remains eligible for NEW issuance.
+            await consent(low_key, True)
+            assert await exact(low_key) == low_key
+            with pytest.raises(PermissionError, match="Personal model credential execution denied"):
+                await vault.resolve_authorized_personal_model_key(**before_rotation)
+            assert await resolution_count() == 0
+
+            # A different still-consented key cannot replace a revoked locator.
+            before_revoke = await issue(low_key)
+            assert await vault.revoke_owned_credential(low_key, tenant_a, owner, reason="catalog_proof") is True
+            assert await exact(low_key) is None
+            assert await catalog() == ([(high_key, "openai", consented_model)], None)
+            with pytest.raises(PermissionError, match="Personal model credential execution denied"):
+                await vault.resolve_authorized_personal_model_key(**before_revoke)
+            assert await resolution_count() == 0
+
+            # Positive control: the remaining explicitly authorized synthetic
+            # key is returned only after a durable audit; the same meter cannot replay.
+            valid = await issue(high_key)
+            assert await vault.resolve_authorized_personal_model_key(**valid) == synthetic_key
+            assert await resolution_count() == 1
+            with pytest.raises(PermissionError, match="Personal model credential execution denied"):
+                await vault.resolve_authorized_personal_model_key(**valid)
+            assert await resolution_count() == 1
+            receipt = await raw.fetchval(
+                "SELECT audit_metadata FROM public.credential_audit_events "
+                "WHERE tenant_id=$1 AND action='personal_model_credential_resolved'",
+                tenant_a,
+            )
+            if isinstance(receipt, str):
+                receipt = json.loads(receipt)
+            assert receipt == {
+                "provider_id": "openai", "model_id": consented_model,
+                "execution_id": valid["plan"].execution_id,
+                "policy_decision_id": valid["plan"].policy_decision_id,
+            }
+            assert synthetic_key not in str(receipt)
 
         # KTELEGRAM-V2-02C: verify the actual channel snapshot boundary
         # with the same restricted role and canonical migrated Vault schema.

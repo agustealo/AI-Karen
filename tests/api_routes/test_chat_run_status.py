@@ -635,3 +635,138 @@ async def test_admission_view_only_attests_authorized_exact_absence(monkeypatch,
         args, kwargs = read.await_args
         assert (args[0].tenant_id, args[0].user_id, args[0].conversation_id) == (TENANT, OWNER, THREAD)
         assert kwargs == {"submission_id": identity}
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_id,raw,expected", [
+    ("draft-v1-8", None, "admitted"),
+    ("draft-v1-7", '{"scope":"personal","provider":"openai","model":"m1","credential_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}', "prepared_retry"),
+    (None, None, "not_admitted"),
+    ("draft-v1-6", None, "invalid"),
+    ("draft-v1-7", '{"scope":"shared","provider":"local","model":"m1","credential_id":null,"secret":"private"}', "invalid"),
+])
+async def test_connection_recovery_is_scoped_and_causal(monkeypatch, source_id, raw, expected):
+    queries = []
+    class Session:
+        async def execute(self, statement, params):
+            queries.append((str(statement), params))
+            row = None if source_id is None else {"submission_id": source_id, "selection_json": raw}
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(one_or_none=lambda: row))
+
+    @asynccontextmanager
+    async def scope(tenant, *, user_id=None):
+        assert (tenant, user_id) == (TENANT, OWNER)
+        yield Session()
+
+    monkeypatch.setattr(repo, "async_transaction_scope", scope)
+    async def invoke():
+        return await repo.SqlChatRunRepository().read_submission_model_connection(
+            tenant_id=TENANT, user_id=OWNER, conversation_id=THREAD, submission_id="draft-v1-8",
+        )
+    if expected == "invalid":
+        with pytest.raises(RuntimeError, match="invalid_durable_model_connection"):
+            await invoke()
+    else:
+        source, original, selection = await invoke()
+        assert (source, original) == (expected, source_id)
+        if raw is None:
+            assert selection is None
+        else:
+            assert selection.scope == "personal"
+            assert str(selection.credential_id) == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    sql, params = queries[0]
+    assert "r.retry_prepared_revision = :revision" in sql
+    assert "exact.submission_id = :submission_id" in sql
+    assert "r.tenant_id = CAST(:tenant AS uuid)" in sql
+    assert "r.user_id = CAST(:owner AS uuid)" in sql
+    assert "r.conversation_id = CAST(:conversation AS uuid)" in sql
+    assert "INSERT" not in sql and "UPDATE" not in sql
+    assert params == {"tenant": TENANT, "owner": OWNER, "conversation": THREAD,
+                      "submission_id": "draft-v1-8", "revision": 8}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome,expected", [("valid", 200), ("foreign", 404), ("malformed", 503)])
+async def test_connection_view_projects_only_owner_binding(monkeypatch, outcome, expected):
+    import json
+    from uuid import UUID
+    from unittest.mock import AsyncMock
+    selection = repo.ChatRunModelSelection("personal", "openai", "m1", UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
+    read = AsyncMock(return_value={
+        "binding_source": "prepared_retry",
+        "source_submission_id": "draft-v1-7" if outcome != "malformed" else "draft-v1-3",
+        "model_connection_selection": selection, "connection_check": "unavailable",
+        "private": "must not escape",
+    }, side_effect=PermissionError("private") if outcome == "foreign" else None)
+    monkeypatch.setattr(ingress, "get_runtime_settings", lambda: SimpleNamespace(
+        features=SimpleNamespace(enable_ag_ui_bridge=True, enable_ag_ui_durable_runs=True),
+    ))
+    monkeypatch.setattr(ingress, "get_chat_run_coordinator", lambda: SimpleNamespace(
+        read_submission_model_connection=read,
+    ))
+    async def invoke():
+        return await ingress.get_ag_ui_chat_submission_status(
+            THREAD, "draft-v1-8", user={"user_id": OWNER, "tenant_id": TENANT}, view="connection",
+        )
+    if expected == 200:
+        response = await invoke()
+        assert response.headers["cache-control"] == "private, no-store"
+        assert json.loads(response.body) == {
+            "submissionId": "draft-v1-8", "binding_source": "prepared_retry",
+            "source_submission_id": "draft-v1-7", "model_connection_selection": json.loads(selection.to_json()),
+            "connection_check": "unavailable",
+        }
+    else:
+        with pytest.raises(HTTPException) as caught:
+            await invoke()
+        assert caught.value.status_code == expected
+        assert "private" not in caught.value.detail
+    args, kwargs = read.await_args
+    assert (args[0].tenant_id, args[0].user_id, args[0].conversation_id) == (TENANT, OWNER, THREAD)
+    assert kwargs == {"submission_id": "draft-v1-8"}
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view,outcome", [
+    (None, "ordinary"), ("admission", "ordinary"),
+    ("connection", "same_principal"), ("connection", "foreign"),
+    ("connection", "revoked"),
+])
+async def test_connection_status_dependency_requests_original_session_witness(monkeypatch, view, outcome):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.auth.models import UserData
+
+    ordinary = {"user_id": OWNER, "tenant_id": TENANT}
+    principal = UserData(user_id=OWNER, tenant_id=TENANT, is_active=True, is_verified=True)
+    witness = (principal, object())
+    vars(principal)["_runtime_session_witness"] = witness
+    if outcome == "foreign":
+        principal = UserData(user_id="22222222-2222-2222-2222-222222222222",
+                             tenant_id=TENANT, is_active=True, is_verified=True)
+    authenticate = AsyncMock(return_value=principal,
+                             side_effect=HTTPException(status_code=401, detail="revoked")
+                             if outcome == "revoked" else None)
+    monkeypatch.setattr(ingress, "get_chat_execution_context", authenticate)
+    request = SimpleNamespace()
+    if outcome in {"foreign", "revoked"}:
+        with pytest.raises(HTTPException) as caught:
+            await ingress._ag_ui_submission_status_principal(request, user=ordinary, view=view)
+        assert caught.value.status_code == (403 if outcome == "foreign" else 401)
+    else:
+        result = await ingress._ag_ui_submission_status_principal(request, user=ordinary, view=view)
+        if outcome == "ordinary":
+            assert result is ordinary
+        else:
+            assert result is principal
+            assert vars(result)["_runtime_session_witness"] is witness
+            context = ingress._execution_context(
+                user=result, session_id=THREAD, conversation_id=THREAD,
+                request_id="request", correlation_id="correlation",
+            )
+            assert context.authenticated_user is principal
+    if outcome == "ordinary":
+        authenticate.assert_not_awaited()
+    else:
+        authenticate.assert_awaited_once_with(request)

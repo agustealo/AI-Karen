@@ -57,7 +57,7 @@ vi.mock("@/components/chat/copilotkit/KarenCopilotVerifiedRail", () => ({
 vi.mock("@/components/chat/copilotkit/KarenCopilotControlledChat", () => ({
   KarenCopilotControlledChat: (props: Record<string, unknown>) => {
     sdk.controlled.push(props);
-    return <div data-testid="copilot-controlled-chat">{props.personaControls as React.ReactNode}</div>;
+    return <div data-testid="copilot-controlled-chat">{props.personaControls as React.ReactNode}{props.modelControls as React.ReactNode}</div>;
   },
 }));
 
@@ -160,9 +160,9 @@ describe("Karen CopilotKit chat compatibility shell", () => {
         preferredModel="selected-model"
       />,
     );
-    expect(sdk.provider[0].properties).toEqual({
-      preferred_llm_provider: "local",
-      preferred_model: "selected-model",
+    expect(sdk.provider[0].properties).toBeUndefined();
+    expect(sdk.controlled[0].modelConnection).toEqual({
+      scope: "shared", provider: "local", model: "selected-model", credential_id: null,
     });
     expect(sdk.controlled[0].conversationId).toBe(CONVERSATION);
   });
@@ -192,9 +192,9 @@ describe("Karen CopilotKit chat compatibility shell", () => {
         preferredModel="selected-model"
       />,
     );
-    expect(sdk.provider.at(-1)?.properties).toEqual({
-      preferred_llm_provider: "local",
-      preferred_model: "selected-model",
+    expect(sdk.provider.at(-1)?.properties).toBeUndefined();
+    expect(sdk.controlled.at(-1)?.modelConnection).toEqual({
+      scope: "shared", provider: "local", model: "selected-model", credential_id: null,
     });
     expect(sdk.providerMounts).toBe(1);
     expect(sdk.providerUnmounts).toBe(0);
@@ -299,5 +299,28 @@ describe("authenticated host feedback admission", () => {
     await act(async () => {});
     expect(screen.getByTestId("history-boundary").getAttribute("data-feedback-enabled")).toBe("false");
     expect(sdk.readCapability).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("workspace model compatibility recovery", () => {
+  it("retains the same owned SDK and model controls when a personal selection becomes incompatible", () => {
+    const controls = <button type="button">Change connection</button>;
+    const view = render(<KarenCopilotChat conversationId={CONVERSATION} preferredProvider="openai"
+      preferredModel="m1" personalCredentialId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" modelControls={controls} />);
+    view.rerender(<KarenCopilotChat conversationId={CONVERSATION} preferredProvider="openai"
+      preferredModel="m1" personalCredentialId="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+      workspaceRunId="run_approved_17" modelControls={controls} />);
+    expect(screen.getByRole("button", { name: "Change connection" })).toBeTruthy();
+    expect(sdk.controlled.at(-1)?.workspaceRunId).toBe("run_approved_17");
+    expect(sdk.controlled.at(-1)?.modelConnection).toEqual({
+      scope: "personal", provider: "openai", model: "m1", credential_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    });
+    expect(sdk.provider.at(-1)?.properties).toEqual({ workspace_run_id: "run_approved_17" });
+    expect(sdk.providerMounts).toBe(1);
+    expect(sdk.providerUnmounts).toBe(0);
+    view.rerender(<KarenCopilotChat conversationId={CONVERSATION} workspaceRunId="run_approved_17" modelControls={controls} />);
+    expect(sdk.controlled.at(-1)?.modelConnection).toBeNull();
+    expect(sdk.providerMounts).toBe(1);
+    expect(sdk.providerUnmounts).toBe(0);
   });
 });

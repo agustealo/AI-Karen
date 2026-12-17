@@ -17,6 +17,7 @@ from ai_karen_engine.core.cortex.routing_intents import ATTACHED_DOCUMENT_INTENT
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
     ChatExecutionRequest,
+    PersonalModelAdmissionDenied,
     SearchRetrievalOptions,
     ChatExecutionResult,
     ChatExecutionStatus,
@@ -854,11 +855,78 @@ class ChatRuntime:
         request.persona_snapshot = snapshot
         return snapshot
 
+    @staticmethod
+    async def _apply_personal_model_settings(request: ChatExecutionRequest) -> bool:
+        """Resolve the durable account preference as a routing hint, not a grant."""
+        if request.preferred_provider or request.preferred_model:
+            return False
+        try:
+            principal = request.context.require_authenticated_user()
+            # The account owner stores UUID identities; do not query it using
+            # synthetic, incomplete or caller-supplied request metadata.
+            user_id = str(uuid.UUID(str(principal.user_id)))
+            tenant_id = str(uuid.UUID(str(principal.tenant_id)))
+            if (
+                user_id != principal.user_id
+                or tenant_id != principal.tenant_id
+                or uuid.UUID(user_id).int == 0
+                or uuid.UUID(tenant_id).int == 0
+            ):
+                return False
+        except (AttributeError, PermissionError, TypeError, ValueError):
+            return False
+
+        try:
+            from ai_karen_engine.auth.auth_service import get_auth_service
+            from ai_karen_engine.services.auth.auth_service import UserStatus
+            from ai_karen_engine.core.model_runtime.provider_registry_service import (
+                get_provider_registry_service,
+            )
+
+            auth_service = await get_auth_service()
+            account = await auth_service.get_user_by_id(user_id)
+            if (
+                account is None
+                or str(account.id) != user_id
+                or str(account.tenant_id) != tenant_id
+                or account.status != UserStatus.ACTIVE
+                or account.is_verified is not True
+            ):
+                return False
+            from ai_karen_engine.services.user_prefs import parse_account_model_selection
+
+            pair = parse_account_model_selection(account.preferences)
+            if pair is None:
+                return False
+            provider, model = pair
+            registry = get_provider_registry_service()
+            provider_id = registry.canonicalize_provider_id(provider)
+            endpoint = registry.get_provider_endpoint(provider_id)
+            if endpoint is None or not endpoint.enabled:
+                return False
+            # The normal policy/registry admission and requested-versus-actual
+            # execution path remain authoritative. No secret or grant is issued.
+            request.preferred_provider = provider_id
+            request.preferred_model = model
+            request.metadata["model_selection_source"] = "personal_settings"
+            return True
+        except Exception as exc:
+            logger.warning(
+                "personal_model_selection_unavailable",
+                extra={
+                    "error_type": type(exc).__name__,
+                    "correlation_id": request.context.correlation_id,
+                },
+            )
+            return False
+
     async def _apply_tenant_and_application_model_settings(
         self, request: ChatExecutionRequest
     ) -> None:
         """Apply durable PostgreSQL tenant defaults first, then deployment defaults."""
-        if request.preferred_provider or request.preferred_model:
+        if request.model_connection_scope != "shared" or request.preferred_provider or request.preferred_model:
+            return
+        if await self._apply_personal_model_settings(request):
             return
         raw_tenant = str(getattr(getattr(request, "context", None), "tenant_id", "") or "").strip()
         if raw_tenant and raw_tenant.lower() != "default":
@@ -1057,7 +1125,24 @@ class ChatRuntime:
             )
 
         decision_started = time.perf_counter()
-        decision = await self._decide(request)
+        try:
+            decision = await self._decide(request)
+        except PersonalModelAdmissionDenied:
+            self._emitter.emit(
+                RuntimeEventType.REQUEST_FAILED, status="denied",
+                metadata={"error_code": "CHAT_PERSONAL_MODEL_ADMISSION_DENIED"},
+            )
+            return ChatExecutionResult(
+                answer="", status=ChatExecutionStatus.ERROR,
+                metadata=ChatRuntimeMetadata(
+                    correlation_id=ctx.correlation_id,
+                    requested_provider=request.preferred_provider,
+                    requested_model=request.preferred_model,
+                    response_source="unavailable", degraded_mode=True,
+                    degradation_reason="personal_model_chat_admission_denied",
+                    extra={"error_code": "CHAT_PERSONAL_MODEL_ADMISSION_DENIED"},
+                ),
+            )
         cortex_duration_ms = (time.perf_counter() - decision_started) * 1000.0
         if not self._search_retrieval_admission(request, decision):
             self._emitter.emit(
@@ -1363,7 +1448,8 @@ class ChatRuntime:
                 # to invoke a different model or persist a fallback answer.
                 fallback = (
                     None
-                    if ChatRuntime._attachment_restriction_required(request)
+                    if request.model_connection_scope == "personal"
+                    or ChatRuntime._attachment_restriction_required(request)
                     or decision.intent == GENERATED_TEXT_ARTIFACT_CAPABILITY
                     or isinstance(exc, (AttachmentAdmissionDenied, ExecutionDeadlineExceeded))
                     or is_llm_fallback_forbidden(decision)
@@ -1939,7 +2025,32 @@ class ChatRuntime:
             return
 
         decision_started = time.perf_counter()
-        decision = await self._decide(request)
+        try:
+            decision = await self._decide(request)
+        except PersonalModelAdmissionDenied:
+            denial = {
+                "status": "error", "error_code": "CHAT_PERSONAL_MODEL_ADMISSION_DENIED",
+                "requested_provider": request.preferred_provider,
+                "requested_model": request.preferred_model,
+                "actual_provider": None, "actual_model": None,
+                "response_source": "unavailable", "fallback_level": 0,
+                "degraded_mode": True, "degradation_reason": "personal_model_chat_admission_denied",
+            }
+            self._emitter.emit(
+                RuntimeEventType.REQUEST_FAILED, status="denied",
+                metadata={"error_code": denial["error_code"]},
+            )
+            for event_type, body in (
+                (ChatStreamEventType.ERROR, "The selected personal connection is unavailable or not authorized."),
+                (ChatStreamEventType.COMPLETE, ""),
+            ):
+                yield self._enrich_chunk(
+                    ChatStreamChunk(type=event_type, content=body,
+                                    correlation_id=ctx.correlation_id, metadata=denial),
+                    sequence, request_id, response_id, conversation_id,
+                )
+                sequence += 1
+            return
         cortex_duration_ms = (time.perf_counter() - decision_started) * 1000.0
         if not self._search_retrieval_admission(request, decision):
             self._emitter.emit(
@@ -2386,6 +2497,7 @@ class ChatRuntime:
                 # never after the authorized execution budget has expired.
                 if (
                     _stream_fallback_allowed(streamed_text)
+                    and request.model_connection_scope != "personal"
                     and not is_llm_fallback_forbidden(decision)
                     and not self._requires_candidate_assessment(decision)
                     and decision.intent != GENERATED_TEXT_ARTIFACT_CAPABILITY
@@ -5124,6 +5236,11 @@ class ChatRuntime:
         }
 
     async def _decide(self, request: ChatExecutionRequest) -> ExecutionDecision:
+        if request.model_connection_scope == "personal" and (
+            self._attachment_restriction_required(request)
+            or self._is_explicit_save_turn(request)
+        ):
+            raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied")
         return await self._composition.cortex.decide(request)
 
     async def _record_user_behavior_observation(
@@ -5273,6 +5390,33 @@ class ChatRuntime:
         manufactures its own authorization.
         """
         ctx = request.context
+        selection = request.admitted_model_selection()
+        if request.model_connection_scope == "personal":
+            from ai_karen_engine.core.runtime.policy.runtime_policy import RuntimePolicyEnforcer, PolicyDecision
+
+            issuance = vars(ctx).get("_runtime_policy_issuance")
+            if (
+                not isinstance(issuance, tuple) or len(issuance) != 2
+                or not isinstance(issuance[0], RuntimePolicyEnforcer)
+                or not isinstance(issuance[1], PolicyDecision)
+                or issuance[1].decision_id != decision.policy_decision_id
+            ):
+                raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied")
+            plan = issuance[1].to_authorized_plan()
+            if (
+                "model.personal_key.execute" not in plan.allowed_capabilities
+                or plan.provider_constraints.get("provider") != request.preferred_provider
+                or plan.provider_constraints.get("model") != request.preferred_model
+                or (selection is not None and plan.provider_constraints.get("personal_model_credential") != {
+                    "credential_id": str(selection.credential_id),
+                    "provider_id": selection.provider,
+                    "model_id": selection.model,
+                })
+                or plan.degraded_allowed is not False
+                or not issuance[0].verifies_chat_model_policy(context=ctx, plan=plan)
+            ):
+                raise PersonalModelAdmissionDenied("personal_model_chat_admission_denied")
+            return plan
         from ai_karen_engine.core.expression.settings import (
             resolve_effective_execution_budget_ms,
         )

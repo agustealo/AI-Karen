@@ -686,6 +686,54 @@ class ModelDownloadRepository:
             )
             return _mapping(result.mappings().first())
 
+    async def record_license_acceptance(
+        self, *, tenant_id: str, model_id: str,
+        revision: Optional[str], channel_id: Optional[str],
+        accepted_by: str,
+    ) -> list[dict[str, Any]]:
+        """Fail-closed tenant-scoped license acceptance for completed installs.
+
+        KPERSONAL-02/Pocket: models whose files completed through a flow
+        that did not persist license acceptance could never satisfy the
+        governed local-synthesis snapshot gate, and the UI's acceptance
+        control had no way to record anything after installation. Records
+        acceptance on every completed, tenant-owned job of the model (the
+        terms are per model, not per revision); the audit payload carries
+        the actual actor and time — never a backdated claim.
+        """
+        statement = text(
+            """
+            UPDATE public.model_download_jobs
+            SET license_accepted = TRUE,
+                result = jsonb_set(
+                    COALESCE(result, '{}'::jsonb),
+                    '{license_acceptance}',
+                    CAST(:acceptance AS jsonb),
+                    TRUE
+                )
+            WHERE tenant_id = :tenant_id
+              AND status = 'completed'
+              AND model_id = :model_id
+              AND (CAST(:revision AS TEXT) IS NULL OR revision = :revision)
+              AND (CAST(:channel_id AS TEXT) IS NULL OR channel_id = :channel_id)
+            RETURNING job_id, model_id, revision, channel_id, tenant_id
+            """
+        )
+        params = {
+            "tenant_id": tenant_id,
+            "model_id": model_id,
+            "revision": revision,
+            "channel_id": channel_id,
+            "acceptance": _json({
+                "accepted": True,
+                "accepted_by": accepted_by,
+                "accepted_at": datetime.now(timezone.utc).isoformat(),
+            }),
+        }
+        async with async_transaction_scope() as session:
+            result = await session.execute(statement, params)
+            return [_mapping(row) for row in result.mappings().all()]
+
     async def cancel_job(self, job_id: str, *, tenant_id: Optional[str] = None, user_id: Optional[str] = None) -> Optional[dict[str, Any]]:
         """Request cancellation without releasing a live execution lease.
 
