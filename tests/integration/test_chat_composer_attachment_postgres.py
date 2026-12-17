@@ -268,6 +268,7 @@ async def _exercise_attachment_draft(monkeypatch, tmp_path, *, live_storage=None
             assert await observe_connection(2, principal=principal, tenant_scope=tenant_scope) == (
                 "not_admitted", None, None,
             )
+
         for index, changed in enumerate((
             None,
             chat_run_repository.ChatRunModelSelection("shared", "openai", "m1"),

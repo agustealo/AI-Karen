@@ -2694,3 +2694,4 @@ async def test_personal_credential_metadata_http_responses_are_private_no_store(
     assert exact.json()["id"] == str(credential_id)
     assert consent.json()["runtime_authorized"] is False
     vault.get_owned_credential.assert_awaited_once_with(credential_id, tenant, "alice")
+

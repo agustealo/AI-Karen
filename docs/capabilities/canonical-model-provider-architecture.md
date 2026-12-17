@@ -526,6 +526,35 @@ separate. This is storage only: trusted personal-key chat admission, credential-
 scoped inventory, actual inference and full signed-in acceptance remain open.
 Focused component tests authored; full CI/review required. Production HOLD.
 
+## KPROV-02D.3A — Durable model connection selection (source candidate)
+
+The existing PostgreSQL run ledger records an optional exact provider/model/
+connection-scope/credential locator on admission. This is not an execution
+grant, secret, model discovery receipt or proof of inference. Migration 89
+retains NULL for historical/unbound runs, validates the shape, and prevents
+updates to the admitted binding. The existing coordinator and lease carry the
+typed locator. Personal bindings require a text-only durable draft; no new
+consumer caller is enabled. After the existing exact draft lock, admission
+compares the selection with any causal prepared-retry predecessor in the
+same principal/conversation. Changed or omitted bindings roll back admission;
+historical NULL retries retain legacy unbound behavior and may not become a
+bound retry. No extra run ledger or retry engine. Fresh draft edits remain
+distinct submissions. Schema preflight, contract cases and disposable
+PostgreSQL retry proof authored. RuntimePolicy must still resolve/recheck the
+exact current owned credential/consent and bind this locator to the original
+plan and meter before AG-UI activation; no client credential ID may grant
+execution. Historical/shared automatic requests remain unbound, not certified
+for exact provider replay. Production HOLD; local/CI proof pending.
+
+KPROV-02D.3A acceptance repair: exact head f575cf6 failed the convergence
+ledger guard and real stop/replay and communications PostgreSQL proofs due to
+fixtures omitting migration 89 (jobs 152478044597 and 152478043524; independent
+review corroborated). Both fixtures now apply canonical 79 then 89, with 45
+as prerequisite in communications; cleanup removes the added trigger function.
+No production DDL or assertion change. Fresh exact-head proof pending.
+
+Acceptance follow-up: communications job 152483827564 at 965229c3d5590d281caaeb5dbc78262b87fe8d9b failed applying 79 because migration 44 was also missing. The disposable fixture now applies 44 before 45 and rolls back an aborted explicit migration transaction before cleanup. No production change. Fresh proof required.
+
 ## KPROV-02C.1 — Personal chat eligibility at candidate and release boundaries
 
 Baseline: `bc95d71e6abc8c889e96306f5704125f299f0825`. Personal key execution is not yet enabled.
@@ -738,6 +767,7 @@ Source audit of 524b0258: original personal plan binds locator/provider/model bu
 
 2cc323370096975edd1158afc378b6b6a4bca780 completed 24/26 workflows. Plugin Ecosystem 49551548697 job 152567657296 failed at real PostgreSQL first catalog page with Invalid personal model catalog row; strict type identity rejected a database UUID representation (suspected driver UUID subclass). Normalize only validated UUID instances at Vault database output boundary to stdlib UUID, including cursor and exact candidate. Preserve strict incoming locator validation, scope, ordering, nonzero checks, no secret reads. Extend driver-subclass and invalid-row tests and real cursor round-trip. Fresh CI required to confirm diagnosis. Ollama 49551548745 job 152566988868 failed semantic_calibration/direct_support at 30008.04ms, ExecutionDeadlineExceeded, one model call; no change to deadline, model, or semantic gate. Both review threads and parent reconciliation remain open. Prior Vault proof stopped before release lifecycle; no live personal inference or browser proof. PRODUCTION HOLD.
 
+
 ## KPROV-02D.2 — Save-time personal model listing and explicit consent (source candidate)
 
 Reuse the submitted-key authentication probe's existing fixed-vendor
@@ -775,3 +805,4 @@ Reconcile #1592 (985f484dad9036f6bc2d9bb105d898c85225ad4a) with the governed AG-
 ### KPROV-02D.4D.14 — Consumer receipt truthfulness and native envelope evidence (source candidate)
 
 Integrated head 2be553c9d94d217bc1e6301b321b99d83fec1ffb completed 25/26 workflows; exact-head Codex receipt 7762229941. Run 49739552732 native comparison job 153224729517: canonical schema A1/A2 deadline-exceeded 30001.584/30001.827 ms; compact B1/B2 observed 26263.597/26735.894 ms, valid synthetic projections and expected label, prompt evaluation 23275.601/23566.287 ms. Same reference manifest, 30 s and 512-token cap. Diagnostic only, not isolated schema cost or governed semantic qualification. Mandatory job 153224729872 still failed direct_support 30016.41 ms after ordinary authenticated chat passed. Preserve binding, policy and acceptance thresholds. Next existing semantic-compact diagnostic covers historical false-support cases and positive control. Correct Settings blanket unavailability wording to distinguish storage, consent, catalog eligibility and execution. Explicit private/no-store response dependency for successful personal credential list/exact/create/consent receipts; existing static catalog and browser proxy retain their no-store path. Add actual ASGI receipt header regression with controlled Vault/auth and update component expectation. Fresh exact-head CI required. Reconcile current main 1e58cb63dc74af07296ec5b04521cdc33f204d0c handoff only. No production activation. PRODUCTION HOLD.
+
