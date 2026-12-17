@@ -26,6 +26,7 @@ from ai_karen_engine.core.runtime.chat_runtime_contract import (
 )
 from ai_karen_engine.persistence.repositories.chat_run_repository import (
     ChatRunLease,
+    ChatRunModelSelection,
     SqlChatRunRepository,
 )
 from ai_karen_engine.core.runtime.conversation_runtime_gateway import (
@@ -72,6 +73,7 @@ class ChatRunCoordinator:
         submission_id: Optional[str] = None,
         submitted_text: Optional[str] = None,
         submitted_attachment_references: Optional[list[dict[str, str]]] = None,
+        model_selection: Optional[ChatRunModelSelection] = None,
     ) -> ChatRunLease:
         context.require_authenticated_user()
         # Reauthorize against the canonical repository at run-admission time.
@@ -88,6 +90,7 @@ class ChatRunCoordinator:
             **({"submitted_text": submitted_text} if submitted_text is not None else {}),
             **({"submitted_attachment_references": submitted_attachment_references}
                if submitted_attachment_references is not None else {}),
+            **({"model_selection": model_selection} if model_selection is not None else {}),
         )
         if lease is None:
             raise ChatRunConflict("chat_run_already_exists")

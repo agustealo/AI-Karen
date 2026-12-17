@@ -526,6 +526,35 @@ separate. This is storage only: trusted personal-key chat admission, credential-
 scoped inventory, actual inference and full signed-in acceptance remain open.
 Focused component tests authored; full CI/review required. Production HOLD.
 
+## KPROV-02D.3A — Durable model connection selection (source candidate)
+
+The existing PostgreSQL run ledger records an optional exact provider/model/
+connection-scope/credential locator on admission. This is not an execution
+grant, secret, model discovery receipt or proof of inference. Migration 89
+retains NULL for historical/unbound runs, validates the shape, and prevents
+updates to the admitted binding. The existing coordinator and lease carry the
+typed locator. Personal bindings require a text-only durable draft; no new
+consumer caller is enabled. After the existing exact draft lock, admission
+compares the selection with any causal prepared-retry predecessor in the
+same principal/conversation. Changed or omitted bindings roll back admission;
+historical NULL retries retain legacy unbound behavior and may not become a
+bound retry. No extra run ledger or retry engine. Fresh draft edits remain
+distinct submissions. Schema preflight, contract cases and disposable
+PostgreSQL retry proof authored. RuntimePolicy must still resolve/recheck the
+exact current owned credential/consent and bind this locator to the original
+plan and meter before AG-UI activation; no client credential ID may grant
+execution. Historical/shared automatic requests remain unbound, not certified
+for exact provider replay. Production HOLD; local/CI proof pending.
+
+KPROV-02D.3A acceptance repair: exact head f575cf6 failed the convergence
+ledger guard and real stop/replay and communications PostgreSQL proofs due to
+fixtures omitting migration 89 (jobs 152478044597 and 152478043524; independent
+review corroborated). Both fixtures now apply canonical 79 then 89, with 45
+as prerequisite in communications; cleanup removes the added trigger function.
+No production DDL or assertion change. Fresh exact-head proof pending.
+
+Acceptance follow-up: communications job 152483827564 at 965229c3d5590d281caaeb5dbc78262b87fe8d9b failed applying 79 because migration 44 was also missing. The disposable fixture now applies 44 before 45 and rolls back an aborted explicit migration transaction before cleanup. No production change. Fresh proof required.
+
 ## KPROV-02C.1 — Personal chat eligibility at candidate and release boundaries
 
 Baseline: `bc95d71e6abc8c889e96306f5704125f299f0825`. Personal key execution is not yet enabled.
