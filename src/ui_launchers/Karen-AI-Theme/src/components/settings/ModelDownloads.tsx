@@ -355,6 +355,7 @@ const ENDPOINTS = {
   catalog: '/api/models/catalog?limit=24',
   validate: '/api/models/download/validate',
   download: '/api/models/download',
+  licenseAcceptance: '/api/models/download/license-acceptance',
 };
 
 function getErrorMessage(error: unknown, fallback: string): string {
@@ -569,6 +570,8 @@ export default function ModelDownloads({
   const [savingModelsRoot, setSavingModelsRoot] = useState(false);
   const [installingRecommended, setInstallingRecommended] = useState<Record<string, boolean>>({});
   const [recommendedLicenseAcceptances, setRecommendedLicenseAcceptances] = useState<Record<string, boolean>>({});
+  const [recordingLicenseAcceptance, setRecordingLicenseAcceptance] = useState<Record<string, boolean>>({});
+  const [licenseAcceptancePersisted, setLicenseAcceptancePersisted] = useState<Record<string, boolean>>({});
   const [installingEssentials, setInstallingEssentials] = useState(false);
 
   const [modelId, setModelId] = useState('');
@@ -1261,6 +1264,51 @@ export default function ModelDownloads({
     ],
   );
 
+  const recordLicenseAcceptance = useCallback(
+    async (item: RecommendedModel) => {
+      setRecordingLicenseAcceptance((current) => ({
+        ...current,
+        [item.id]: true,
+      }));
+      try {
+        await apiClient.post(ENDPOINTS.licenseAcceptance, {
+          model_id: item.model_id,
+          revision: item.resolved_revision || null,
+          channel_id: item.channel_id,
+        });
+        setRecommendedLicenseAcceptances((current) => ({
+          ...current,
+          [recommendationAcceptanceKey(item)]: true,
+        }));
+        setLicenseAcceptancePersisted((current) => ({
+          ...current,
+          [item.id]: true,
+        }));
+        toast({
+          title: 'License acceptance recorded',
+          description: `${item.label} access terms were recorded for this account's completed installation.`,
+        });
+        await refreshAll();
+      } catch (error) {
+        toast({
+          title: `Unable to record license acceptance for ${item.label}`,
+          description: getErrorMessage(
+            error,
+            'Karen could not record this acceptance. Verify the completed installation and your account access, then retry.',
+          ),
+          variant: 'destructive',
+        });
+      } finally {
+        setRecordingLicenseAcceptance((current) => {
+          const next = { ...current };
+          delete next[item.id];
+          return next;
+        });
+      }
+    },
+    [refreshAll, toast],
+  );
+
   const installEssentialModels = useCallback(async () => {
     const essentials = (recommendations?.recommendations ?? []).filter(
       (item) => item.tier === 'essential' && !item.installed,
@@ -1748,7 +1796,9 @@ export default function ModelDownloads({
                             htmlFor={`accept-license-${item.id}`}
                             className="text-xs font-medium"
                           >
-                            I accept the required access terms for {item.label}
+                            {item.installed && licenseAcceptancePersisted[item.id]
+                              ? `Access terms accepted for ${item.label}`
+                              : `I accept the required access terms for ${item.label}`}
                           </Label>
                           <Switch
                             id={`accept-license-${item.id}`}
@@ -1757,12 +1807,23 @@ export default function ModelDownloads({
                                 recommendationAcceptanceKey(item)
                               ],
                             )}
-                            onCheckedChange={(checked) =>
+                            disabled={Boolean(
+                              recordingLicenseAcceptance[item.id],
+                            )}
+                            onCheckedChange={(checked) => {
+                              if (item.installed) {
+                                // KPERSONAL-02/Pocket: for installed models the
+                                // acceptance must be recorded on the backend so
+                                // governed local-synthesis admission can verify
+                                // it — local-only state never persists.
+                                void recordLicenseAcceptance(item);
+                                return;
+                              }
                               setRecommendedLicenseAcceptances((current) => ({
                                 ...current,
                                 [recommendationAcceptanceKey(item)]: checked,
-                              }))
-                            }
+                              }));
+                            }}
                           />
                         </div>
                       )}
