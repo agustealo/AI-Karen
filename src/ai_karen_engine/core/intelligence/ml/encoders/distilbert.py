@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import importlib
 import logging
+import copy
 import threading
 import time
 from pathlib import Path
@@ -17,6 +18,14 @@ from ai_karen_engine.core.intelligence.ml.contracts import (
     SemanticEncoding,
 )
 from ai_karen_engine.core.intelligence.ml.registry import MLModelRegistry
+from ai_karen_engine.core.model_runtime.model_artifact_identity import (
+    ArtifactObservation,
+    CheckpointIntegrityError,
+    VerifiedCheckpoint,
+    observe_snapshot,
+    snapshot_fingerprint,
+)
+from ai_karen_engine.core.model_runtime.management.model_orchestrator_service import ModelOrchestratorService
 
 try:
     from ai_karen_engine.core.memory.signals.nlp_config import DistilBertConfig
@@ -103,6 +112,11 @@ class DistilBertSemanticEncoder(SemanticEncoder):
         self.tokenizer = None
         self.model = None
         self._loaded_model_source: Path | None = None
+        self._checkpoint_version = ""
+        self._artifact_observation: ArtifactObservation | None = None
+        self._verified_checkpoint: VerifiedCheckpoint | None = None
+        self._checkpoint_metadata: dict[str, Any] = {}
+        self._config_sha256 = ""
         self.device = None
         self.fallback_mode = False
         self.cache = TTLCache(maxsize=self.config.cache_size, ttl=self.config.cache_ttl)
@@ -145,10 +159,14 @@ class DistilBertSemanticEncoder(SemanticEncoder):
 
     def _load_model(self):
         try:
-            resolved = self._resolve_model_source(
-                self.config.model_name,
-                self.config.transformers_cache_dir,
-                self.config.hf_home,
+            checkpoint = ModelOrchestratorService.verify_local_checkpoint(self.config.model_name)
+            resolved = (
+                str(checkpoint.install_path) if checkpoint is not None else
+                self._resolve_model_source(
+                    self.config.model_name,
+                    self.config.transformers_cache_dir,
+                    self.config.hf_home,
+                )
             )
             if resolved is None:
                 logger.warning(
@@ -161,7 +179,17 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                 return None, None
             if AutoTokenizer is None or AutoModel is None:
                 raise RuntimeError("Transformers library is unavailable")
-            resolved = str(Path(resolved).resolve(strict=True))
+            source = Path(resolved).absolute()
+            observation = checkpoint.observation if checkpoint else None
+            if checkpoint is None:
+                try:
+                    observation = observe_snapshot(source)
+                except (OSError, CheckpointIntegrityError):
+                    # Local HF-cache symlinks and unmanaged models may still
+                    # execute, but have no verified checkpoint identity.
+                    observation = None
+            resolved = str(source.resolve(strict=True))
+            config_sha256 = self._configuration_digest()
             tokenizer = AutoTokenizer.from_pretrained(
                 resolved,
                 local_files_only=True,
@@ -174,7 +202,30 @@ class DistilBertSemanticEncoder(SemanticEncoder):
             model.eval()
             for param in model.parameters():
                 param.requires_grad = False
+            if observation is not None and snapshot_fingerprint(source) != observation.fingerprint:
+                raise CheckpointIntegrityError("Model artifact changed while loading")
+            if self._configuration_digest() != config_sha256:
+                raise CheckpointIntegrityError("Encoder configuration changed while loading")
+            if checkpoint is not None:
+                checkpoint = ModelOrchestratorService.revalidate_checkpoint_receipt(checkpoint)
             self._loaded_model_source = Path(resolved)
+            self._verified_checkpoint = checkpoint
+            self._artifact_observation = observation
+            self._checkpoint_version = checkpoint.revision if checkpoint else ""
+            self._config_sha256 = config_sha256
+            self._checkpoint_metadata = {
+                "checkpoint_provenance": checkpoint.provenance if checkpoint else "unverified",
+                "repository_id": checkpoint.repository_id if checkpoint else "",
+                "declared_upstream_revision": checkpoint.revision if checkpoint else "",
+                "download_method": checkpoint.download_method if checkpoint else "",
+                "artifact_sha256": observation.sha256 if observation else None,
+                "artifact_digest_verified": checkpoint is not None,
+                "config_sha256": config_sha256,
+                "embedding_dimension": getattr(getattr(model, "config", None), "hidden_size", None),
+                "pooling_strategy": self.config.pooling_strategy,
+                "normalization": "l2",
+                "revision_immutable": False,
+            }
             return tokenizer, model
         except Exception as exc:
             logger.error("Failed to load local DistilBERT model: %s", exc)
@@ -226,23 +277,70 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                             return str(snapshot)
         return None
 
+    def _configuration_digest(self) -> str:
+        # Reuse the canonical diagnostic configuration identity.
+        from ai_karen_engine.core.intelligence.ml.evaluation.contracts import diagnostic_sha256
+
+        return diagnostic_sha256(self.config.model_dump(mode="json"))
+
+    def _ensure_identity_current(self) -> None:
+        """Check cheap filesystem/config identity; never rehash weights per request."""
+        with self.lock:
+            if self.fallback_mode:
+                return
+            try:
+                if self._config_sha256 and self._configuration_digest() != self._config_sha256:
+                    raise CheckpointIntegrityError("Encoder configuration changed; reload required")
+                if self._verified_checkpoint is not None:
+                    self._verified_checkpoint = ModelOrchestratorService.revalidate_checkpoint_receipt(
+                        self._verified_checkpoint
+                    )
+                if self._artifact_observation is not None and (
+                    self._loaded_model_source is None
+                    or snapshot_fingerprint(self._loaded_model_source) != self._artifact_observation.fingerprint
+                ):
+                    raise CheckpointIntegrityError("Model artifact changed; reload required")
+            except (OSError, CheckpointIntegrityError):
+                # Do not relabel old in-memory weights or cached observations
+                # as a replacement model. Reload is an explicit lifecycle step.
+                self.fallback_mode = True
+                self._checkpoint_version = ""
+                self._checkpoint_metadata = {}
+                self._artifact_observation = None
+                self._verified_checkpoint = None
+                self.cache.clear()
+                self._last_error = "encoder_identity_changed_reload_required"
+                self._error_count += 1
+
+    def _identity_metadata(self, fallback: bool = False) -> dict[str, Any]:
+        if fallback:
+            return {"checkpoint_provenance": "unavailable", "artifact_digest_verified": False}
+        return dict(self._checkpoint_metadata)
+
     async def encode(self, text: str) -> SemanticEncoding:
         if not text or not text.strip():
-            return SemanticEncoding(vector=[], dimensions=0, model_id="", model_version="", fallback_used=True)
+            return SemanticEncoding(vector=[], dimensions=0, model_id="", model_version="", fallback_used=True,
+                                    metadata=self._identity_metadata(fallback=True))
+        self._ensure_identity_current()
         cache_key = self._get_cache_key(text)
         with self.lock:
-            if cache_key in self.cache:
+            cached = self.cache.get(cache_key)
+            # Legacy cache observations without their original receipt cannot
+            # acquire the current loaded model identity. No new cache writer.
+            if (
+                not self.fallback_mode
+                and isinstance(cached, SemanticEncoding)
+                and self._checkpoint_version
+                and not cached.fallback_used
+                and cached.normalized
+                and cached.model_id == self.config.model_name
+                and cached.model_version == self._checkpoint_version
+                and cached.metadata == self._identity_metadata()
+                and cached.dimensions == len(cached.vector)
+                and cached.dimensions > 0
+            ):
                 self._cache_hits += 1
-                cached = self.cache[cache_key]
-                return SemanticEncoding(
-                    vector=cached.embeddings,
-                    dimensions=len(cached.embeddings),
-                    model_id=self.config.model_name if not cached.used_fallback else "fallback",
-                    model_version="current",
-                    normalized=cached.normalized if hasattr(cached, 'normalized') else False,
-                    fallback_used=cached.used_fallback,
-                    latency_ms=cached.processing_time * 1000.0,
-                )
+                return copy.deepcopy(cached)
             self._cache_misses += 1
 
         start = time.time()
@@ -257,17 +355,27 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                 embedding = self._normalize_embedding(
                     await self._generate_embedding(text)
                 )
-                used_fallback = False
-                model_id = self.config.model_name
+                self._ensure_identity_current()
+                if self.fallback_mode:
+                    embedding = []
+                    used_fallback = True
+                    model_id = "unavailable"
+                else:
+                    expected_dimension = self._checkpoint_metadata.get("embedding_dimension")
+                    if expected_dimension is not None and expected_dimension != len(embedding):
+                        raise ValueError("Encoder embedding dimension differs from loaded model")
+                    used_fallback = False
+                    model_id = self.config.model_name
             latency = (time.time() - start) * 1000.0
             return SemanticEncoding(
                 vector=embedding,
                 dimensions=len(embedding),
                 model_id=model_id,
-                model_version="current",
+                model_version="" if used_fallback else self._checkpoint_version,
                 normalized=not used_fallback,
                 fallback_used=used_fallback,
                 latency_ms=latency,
+                metadata=self._identity_metadata(fallback=used_fallback),
             )
         except Exception as exc:
             logger.error("Encode failed: %s", exc)
@@ -279,9 +387,10 @@ class DistilBertSemanticEncoder(SemanticEncoder):
                     vector=[],
                     dimensions=0,
                     model_id="unavailable",
-                    model_version="current",
+                    model_version="",
                     fallback_used=True,
                     latency_ms=latency,
+                    metadata=self._identity_metadata(fallback=True),
                 )
             raise
 
@@ -332,10 +441,12 @@ class DistilBertSemanticEncoder(SemanticEncoder):
         return (arr / norm).tolist()
 
     def _get_cache_key(self, text: str) -> str:
-        config_hash = hashlib.md5(f"{self.config.model_name}_{self.config.pooling_strategy}_{self.config.max_length}".encode()).hexdigest()[:8]
-        return f"distilbert:{config_hash}:{hashlib.md5(text.encode()).hexdigest()}"
+        config_hash = self._config_sha256
+        artifact_hash = self._checkpoint_metadata.get("artifact_sha256") or ""
+        return f"distilbert:{config_hash}:{artifact_hash}:{hashlib.sha256(text.encode()).hexdigest()}"
 
     async def health(self) -> dict[str, Any]:
+        self._ensure_identity_current()
         with self.lock:
             cache_total = self._cache_hits + self._cache_misses
             cache_hit_rate = self._cache_hits / cache_total if cache_total > 0 else 0.0
@@ -359,17 +470,27 @@ class DistilBertSemanticEncoder(SemanticEncoder):
         This is an observation of disk content, not an attestation of loaded
         weights or a guarantee against concurrent artifact replacement.
         """
+        self._ensure_identity_current()
         source = self._loaded_model_source
         if source is None or self.model is None or self.fallback_mode:
             return None
-        return await asyncio.to_thread(self.registry.compute_artifact_hash, source)
+        try:
+            observed = await asyncio.to_thread(observe_snapshot, source)
+        except (OSError, CheckpointIntegrityError):
+            return None
+        self._ensure_identity_current()
+        return None if self.fallback_mode else observed.sha256
 
     async def metadata(self) -> dict[str, Any]:
+        self._ensure_identity_current()
         return {
-            "model_id": self.config.model_name,
-            "model_version": "current",
+            "model_id": "unavailable" if self.fallback_mode else self.config.model_name,
+            # Match the revision carried by encode() and encode_batch().
+            # An unresolved checkpoint remains empty, never a synthetic version.
+            "model_version": "" if self.fallback_mode else self._checkpoint_version,
             "fallback_used": self.fallback_mode,
             "device": str(self.device) if self.device else "unknown",
+            **self._identity_metadata(fallback=self.fallback_mode),
         }
 
     def clear_cache(self) -> None:

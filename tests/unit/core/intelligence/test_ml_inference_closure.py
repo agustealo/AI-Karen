@@ -178,11 +178,35 @@ async def test_analyze_produces_signals_with_inference_metadata():
     for signal in prediction_signals:
         assert signal.inference_method in (
             "embedding_similarity",
+            "embedding_score",
             "heuristic_fallback",
             "learned_model",
             "deterministic_baseline",
         )
         assert isinstance(signal.fallback_used, bool)
+
+    complexity = next(s for s in prediction_signals if s.source_id == "MLPredictor.complexity")
+    assert complexity.inference_method == "deterministic_baseline"
+    assert complexity.source_type == (
+        SignalSourceType.FALLBACK if complexity.fallback_used else SignalSourceType.HEURISTIC
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_classify_complexity_receipt_names_lexical_source(fallback):
+    from ai_karen_engine.core.intelligence.ml.predictors.complexity import ComplexityPredictor
+
+    runtime = IntelligenceRuntime()
+    await runtime.initialize()
+    runtime._ml_runtime.register_predictor(
+        PredictionTask.COMPLEXITY, ComplexityPredictor(semantic_encoder=StubEncoder(fallback=fallback))
+    )
+    receipt = await runtime.classify("complexity", "Explain this request")
+    assert receipt["inference_method"] == "deterministic_baseline"
+    assert receipt["fallback_used"] is fallback
+    assert receipt["source_type"] == ("fallback" if fallback else "heuristic")
+    assert receipt["model_id"] == receipt["model_version"] == ""
 
 
 @pytest.mark.asyncio

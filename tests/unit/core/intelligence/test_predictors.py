@@ -39,6 +39,49 @@ async def test_complexity_predictor():
     result = await predictor.predict(features)
     assert result.task.value == "complexity"
     assert result.label in ("simple", "moderate", "complex")
+    assert result.inference_method == "deterministic_baseline"
+    assert result.fallback_used is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vector", [[1.0, 0.0], [-0.5, 0.5], [0.0, 1.0]])
+@pytest.mark.parametrize(
+    ("tokens", "phrases", "label", "score"),
+    [(2, [], "simple", 0.04), (20, [], "moderate", 0.4),
+     (20, ["alpha", "beta"], "complex", 1.0)],
+)
+async def test_complexity_score_depends_on_lexical_features_not_vector(vector, tokens, phrases, label, score):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    encoder = SimpleNamespace(encode=AsyncMock(return_value=SimpleNamespace(vector=vector, fallback_used=False)))
+    prediction = await ComplexityPredictor(semantic_encoder=encoder).predict(
+        IntelligenceFeatures(text="request", token_count=tokens, sentence_count=1, key_phrases=phrases)
+    )
+    assert prediction.label == label
+    assert prediction.confidence == pytest.approx(score)
+    assert prediction.inference_method == "deterministic_baseline"
+    assert prediction.fallback_used is False
+    assert prediction.model_id == prediction.model_version == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["absent", "empty", "degraded", "error"])
+async def test_complexity_degraded_execution_still_has_lexical_attribution(mode):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    encoder = None if mode == "absent" else SimpleNamespace(encode=AsyncMock(
+        return_value=SimpleNamespace(vector=[] if mode == "empty" else [1.0], fallback_used=mode == "degraded"),
+        side_effect=RuntimeError("encoder unavailable") if mode == "error" else None,
+    ))
+    prediction = await ComplexityPredictor(semantic_encoder=encoder).predict(
+        IntelligenceFeatures(text="request", sentence_count=6)
+    )
+    assert prediction.label == "complex"
+    assert prediction.inference_method == "deterministic_baseline"
+    assert prediction.fallback_used is True
+    assert prediction.model_id == prediction.model_version == ""
 
 
 @pytest.mark.asyncio
