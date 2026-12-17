@@ -463,6 +463,7 @@ class MemoryRuntimeManager:
                     item["status"] == "timeout" for item in source_health
                 ),
                 "source_health": source_health,
+                "retrieval_strategy": result.retrieval_strategy,
                 "provenance": list(result.provenance),
                 "hnsw_reported": False,
                 "vector_drift_reported": False,

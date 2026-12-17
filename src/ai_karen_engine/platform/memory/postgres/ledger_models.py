@@ -381,7 +381,12 @@ class ReinforcementEvent(Base):
 
 
 class ContradictionEvent(Base):
-    """Tracks contradiction evidence and resolution state."""
+    """Attributable unresolved belief conflict between eligible assertions.
+
+    One row per idempotent competing-assertion identity. Distinct competing
+    evidence keeps distinct rows; deduplication applies to retries of the
+    same evidence relationship only, never to independent evidence.
+    """
 
     __tablename__ = "contradiction_event"
 
@@ -393,9 +398,26 @@ class ContradictionEvent(Base):
     )
     source_assertion_id = Column(UUID(as_uuid=True), nullable=False)
     target_assertion_id = Column(UUID(as_uuid=True), nullable=False)
-    resolution_status = Column(String(50), default="open")
+    resolution_status = Column(String(50), default="open", nullable=False)
     created_at = Column(DateTime, default=func.now(), nullable=False)
     resolved_at = Column(DateTime, nullable=True)
+
+    # KPERSONAL-01H lifecycle columns (migration 20261215010000_88).
+    tenant_id = Column(UUID(as_uuid=True), nullable=True)
+    user_id = Column(UUID(as_uuid=True), nullable=True)
+    category = Column(String(100), nullable=True)
+    attribute = Column(String(255), nullable=True)
+    conflict_key = Column(String(64), nullable=True)
+    conflict_reason = Column(String(50), nullable=True)
+    cardinality = Column(String(30), nullable=True)
+    slot_qualifiers = Column(JSONB, nullable=False, default=dict)
+    competing_assertions = Column(JSONB, nullable=False, default=list)
+    active_assertion_id = Column(UUID(as_uuid=True), nullable=True)
+    active_event_id = Column(UUID(as_uuid=True), nullable=True)
+    resolution_decision = Column(String(50), nullable=True)
+    resolved_by = Column(String(255), nullable=True)
+    resolution_source_event_id = Column(UUID(as_uuid=True), nullable=True)
+    resolution_note = Column(Text, nullable=True)
 
 
 class ProjectionStatus(Base):

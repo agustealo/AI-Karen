@@ -19,14 +19,16 @@ from ai_karen_engine.persistence.postgres.transactions import async_transaction_
 from ai_karen_engine.platform.memory.postgres.derived_projector import (
     PostgresDerivedMemoryProjector,
 )
-from ai_karen_engine.platform.memory.postgres.ledger_models import MemoryEvent, ProfileFact
+from ai_karen_engine.platform.memory.postgres.ledger_models import MemoryAssertion, MemoryEvent, ProfileFact
 from ai_karen_engine.platform.memory.postgres.profile_retriever import (
     PostgresProfileRecallRetriever,
 )
 
 
 pytestmark = [
-    pytest.mark.asyncio,
+    # Module-scoped loop: see test_live_profile_memory_roundtrip.py — the
+    # shared asyncpg engine must not cross closed event loops.
+    pytest.mark.asyncio(loop_scope="module"),
     pytest.mark.skipif(
         os.getenv("KAREN_TEST_POSTGRES_MEMORY") != "1",
         reason="Requires isolated migrated PostgreSQL test database",
@@ -39,6 +41,7 @@ async def test_profile_projection_canonical_source_and_live_revocation():
         uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     )
     event_id = uuid.uuid4()
+    assertion_id = uuid.uuid4()
     source_ref = f"web-source-{uuid.uuid4().hex}"
     name = f"ProfileRevocation{uuid.uuid4().hex[:8]}"
     signal = MemorySignal(
@@ -86,12 +89,24 @@ async def test_profile_projection_canonical_source_and_live_revocation():
                 payload={"text": signal.text},
                 consent_state="granted",
             ))
+            await session.flush()
+            # BEL-09: the projector's mutation boundary revalidates the
+            # actual committed (assertion, event) pair.
+            session.add(MemoryAssertion(
+                assertion_id=assertion_id,
+                event_id=event_id,
+                tenant_id=tenant,
+                user_id=user,
+                content=signal.text,
+                confidence=0.99,
+                consent_state="granted",
+            ))
         async with async_transaction_scope(tenant_id=str(tenant)) as session:
             await PostgresDerivedMemoryProjector(
                 projection_manager=None
             )._project_profile_fact(
                 session=session, tenant_uuid=tenant, user_uuid=user,
-                event_uuid=event_id, signal=signal, confidence=0.99,
+                event_uuid=event_id, memory_id=str(assertion_id), signal=signal, confidence=0.99,
                 source_type="web", source_ref=source_ref,
                 metadata=dict(signal.metadata),
             )
@@ -141,4 +156,5 @@ async def test_profile_projection_canonical_source_and_live_revocation():
     finally:
         async with async_transaction_scope(tenant_id=str(tenant)) as session:
             await session.execute(delete(ProfileFact).where(ProfileFact.event_id == event_id))
+            await session.execute(delete(MemoryAssertion).where(MemoryAssertion.assertion_id == assertion_id))
             await session.execute(delete(MemoryEvent).where(MemoryEvent.event_id == event_id))

@@ -32,6 +32,7 @@ pytestmark = [
 async def test_reinforcement_disagreement_explicit_correction_and_recall():
     tenant, user = uuid.uuid4(), uuid.uuid4()
     event_ids: list[uuid.UUID] = []
+    assertion_by_event: dict[uuid.UUID, uuid.UUID] = {}
     consent_id = uuid.uuid4()
     projector = PostgresDerivedMemoryProjector(projection_manager=None)
     retriever = PostgresProfileRecallRetriever()
@@ -52,7 +53,9 @@ async def test_reinforcement_disagreement_explicit_correction_and_recall():
         source_type="chat_user", legacy=False,
     ):
         event = uuid.uuid4()
+        assertion = uuid.uuid4()
         event_ids.append(event)
+        assertion_by_event[event] = assertion
         statement = (
             f"Actually my favorite genre is {value} now."
             if correction else f"My favorite genre is {value}."
@@ -70,7 +73,9 @@ async def test_reinforcement_disagreement_explicit_correction_and_recall():
             text=statement, signal_type="preference",
             confidence=0.98, metadata=metadata,
         )
-        # The event is committed before this derived, rebuildable projection.
+        # The event and its canonical assertion are committed before this
+        # derived, rebuildable projection (BEL-09: the projector's mutation
+        # boundary revalidates the actual committed pair).
         async with async_transaction_scope(tenant_id=str(tenant)) as session:
             session.add(MemoryEvent(
                 event_id=event, tenant_id=tenant, user_id=user,
@@ -86,14 +91,14 @@ async def test_reinforcement_disagreement_explicit_correction_and_recall():
             ))
             await session.flush()
             session.add(MemoryAssertion(
-                assertion_id=uuid.uuid4(), event_id=event, tenant_id=tenant,
+                assertion_id=assertion, event_id=event, tenant_id=tenant,
                 user_id=user, content=statement, confidence=0.98,
                 consent_state="granted",
             ))
         async with async_transaction_scope(tenant_id=str(tenant)) as session:
             await projector._project_profile_fact(
                 session=session, tenant_uuid=tenant, user_uuid=user,
-                event_uuid=event, signal=signal, confidence=0.98,
+                event_uuid=event, memory_id=str(assertion), signal=signal, confidence=0.98,
                 source_type=source_type, source_ref=None,
                 metadata=dict(metadata),
             )
@@ -165,7 +170,7 @@ async def test_reinforcement_disagreement_explicit_correction_and_recall():
         async with async_transaction_scope(tenant_id=str(tenant)) as session:
             await projector._project_profile_fact(
                 session=session, tenant_uuid=tenant, user_uuid=user,
-                event_uuid=corrected, signal=replay, confidence=0.98,
+                event_uuid=corrected, memory_id=str(assertion_by_event[corrected]), signal=replay, confidence=0.98,
                 source_type="chat_user", source_ref=None,
                 metadata=dict(replay.metadata),
             )
@@ -269,19 +274,27 @@ async def test_reinforcement_disagreement_explicit_correction_and_recall():
 async def test_distinct_favorite_categories_are_independent():
     tenant, user = uuid.uuid4(), uuid.uuid4()
     events = [uuid.uuid4(), uuid.uuid4()]
+    assertions = [uuid.uuid4(), uuid.uuid4()]
     projector = PostgresDerivedMemoryProjector(projection_manager=None)
     try:
         async with async_transaction_scope(tenant_id=str(tenant)) as session:
-            for event_id in events:
+            for event_id, assertion_id in zip(events, assertions):
                 session.add(MemoryEvent(
                     event_id=event_id, tenant_id=tenant, user_id=user,
                     source_type="chat_user", payload_hash=uuid.uuid4().hex,
                     event_type="memory_persisted", payload={"event_id": str(event_id)},
                     consent_state="granted",
                 ))
-        for event_id, attribute, value in (
-            (events[0], "favorite_food", "jerk chicken"),
-            (events[1], "favorite_genre", "reggae"),
+                await session.flush()
+                session.add(MemoryAssertion(
+                    assertion_id=assertion_id, event_id=event_id,
+                    tenant_id=tenant, user_id=user,
+                    content="profile observation", confidence=0.98,
+                    consent_state="granted",
+                ))
+        for event_id, assertion_id, attribute, value in (
+            (events[0], assertions[0], "favorite_food", "jerk chicken"),
+            (events[1], assertions[1], "favorite_genre", "reggae"),
         ):
             signal = MemorySignal(
                 text=f"My {attribute} is {value}",
@@ -292,7 +305,7 @@ async def test_distinct_favorite_categories_are_independent():
             async with async_transaction_scope(tenant_id=str(tenant)) as session:
                 await projector._project_profile_fact(
                     session=session, tenant_uuid=tenant, user_uuid=user,
-                    event_uuid=event_id, signal=signal, confidence=0.98,
+                    event_uuid=event_id, memory_id=str(assertion_id), signal=signal, confidence=0.98,
                     source_type="chat_user", source_ref=None,
                     metadata=dict(signal.metadata),
                 )
@@ -308,6 +321,9 @@ async def test_distinct_favorite_categories_are_independent():
         async with async_transaction_scope(tenant_id=str(tenant)) as session:
             await session.execute(delete(ProfileFact).where(
                 ProfileFact.event_id.in_(events)
+            ))
+            await session.execute(delete(MemoryAssertion).where(
+                MemoryAssertion.assertion_id.in_(assertions)
             ))
             await session.execute(delete(MemoryEvent).where(
                 MemoryEvent.event_id.in_(events)

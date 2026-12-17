@@ -102,7 +102,7 @@ class MemoryPriority(str, Enum):
 
 
 class MemoryVisibility(str, Enum):
-    """Memory visibility/access control."""
+    """Memory access control."""
 
     PUBLIC = "public"
     PRIVATE = "private"
@@ -165,6 +165,13 @@ class MemoryMetadata:
     context: dict[str, Any] = field(default_factory=dict)
     related_memories: list[str] = field(default_factory=list)
     custom: dict[str, Any] = field(default_factory=dict)
+    # Durable belief-conflict disclosure surfaced by governed PostgreSQL
+    # profile recall. These are retrieval annotations, not persisted state:
+    # the durable authority is contradiction_event, and RuntimePolicy still
+    # owns evidence-use permission.
+    contradiction_status: str | None = None
+    conflicting_evidence_ids: list[str] | None = None
+    contradiction_reason_codes: list[str] | None = None
 
 
 @dataclass
@@ -274,11 +281,22 @@ class RecallCandidateBatch(list[MemoryEntry]):
 
     Only a source that inspects its bounded result may set complete=True.
     This is source coverage, not authorization or final selection completeness.
+    ``source_receipt`` carries additional durable-state observations (for
+    example pending belief projections) into the runtime retrieval health.
     """
 
-    def __init__(self, candidates: list[MemoryEntry], *, complete: bool) -> None:
+    def __init__(
+        self,
+        candidates: list[MemoryEntry],
+        *,
+        complete: bool,
+        source_receipt: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(candidates)
         self.complete = complete
+        self.source_receipt = (
+            dict(source_receipt) if isinstance(source_receipt, dict) else {}
+        )
 
 
 @dataclass
@@ -308,6 +326,12 @@ class MemoryQuery:
     session_id: str | None = None
     rerank: bool = False
     diversity_weight: float = 0.0
+    # KPERSONAL-01H semantic-interpretation convergence: the retrieval
+    # authority resolves the governed profile predicate once and passes it
+    # to retrievers through this contract instead of each retriever
+    # reclassifying the same query text. Transport-supplied values are not
+    # trusted: NeuroRecall derives this field itself.
+    resolved_profile_query: dict[str, Any] | None = None
 
 
 @dataclass

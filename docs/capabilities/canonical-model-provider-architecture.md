@@ -642,3 +642,33 @@ issuer, store, secret release or consumer activation. Seven controlled cases
 (two Vault tests and five issuer cases) authored; fresh exact-head CI/review
 required. AG-UI binding still depends on #1593 and combined integration.
 Production HOLD.
+
+## KPROV-02D.2 — Save-time personal model listing and explicit consent (source candidate)
+
+Reuse the submitted-key authentication probe's existing fixed-vendor
+`/models` response, not shared provider discovery or a new secret-release
+path. A bounded, sanitized, deduplicated sample of reported model IDs for
+supported OpenAI-compatible fixed external vendors is returned only in the
+successful owner credential-creation receipt. Current configured model
+visibility filters the sample; no key material, raw provider payload or
+list evidence is stored or added to the shared registry. A reported model
+ID is not verified chat compatibility, current health or inference access.
+
+The existing personal credential panel uses that one-time receipt for an
+explicit model selection and calls the existing owner-scoped consent API.
+No auto-consent, selection of a shared model, runtime grant or provider
+provisioning bypass. Consent status comes from the durable list/readback;
+withdrawal is available even with provider chat disabled. Listing is
+ephemeral and cleared on explicit refresh, owner/provider change or
+credential lifecycle mutations. Existing saved keys require a separate
+governed discovery/refresh path; no stored key is released by this slice.
+No activation in AG-UI or production. Focused backend and frontend
+regressions authored; exact-head CI/review and live acceptance required.
+Production HOLD.
+
+Review repair: exact owner-scoped credential metadata readback keeps the new
+credential reachable outside the first list page. Pagination retains the
+one-time discovery evidence only within the same authenticated scope; an
+explicit refresh, owner/provider/session change, or credential lifecycle
+mutation clears it. The pinned row is not counted as part of the paged list.
+No creation receipt is substituted for current owner metadata.

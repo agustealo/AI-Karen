@@ -338,3 +338,180 @@ async def test_vault_export_and_tombstone_respect_monotonic_revocation() -> None
                 MemoryEvent.tenant_id == tenant, MemoryEvent.user_id == user,
             ))
             await session.execute(delete(ConsentScope).where(ConsentScope.scope_id == scope_id))
+
+
+@pytest.mark.parametrize("caller_owned", [False, True])
+async def test_vault_first_scope_revocation_serializes_durable_write(monkeypatch, caller_owned):
+    """A previously absent consent row must not race canonical persistence."""
+    import asyncio
+
+    from ai_karen_engine.core.memory.protocols import VaultContext
+    from ai_karen_engine.core.memory.types import MemoryEntry, MemoryMetadata
+    from ai_karen_engine.platform.memory.postgres import vault as module
+    from ai_karen_engine.platform.memory.postgres.consent_filter import lock_consent_authorization
+
+    tenant, user = uuid.uuid4(), uuid.uuid4()
+    scope = "memory.write"
+    context = VaultContext(
+        tenant_id=str(tenant), user_id=str(user),
+        request_id=str(uuid.uuid4()), correlation_id=str(uuid.uuid4()),
+        policy_context={"memory_write_authorized": True},
+    )
+    entry = MemoryEntry(
+        id=str(uuid.uuid4()), content="Synthetic consent contention evidence",
+        metadata=MemoryMetadata(
+            tenant_id=str(tenant), user_id=str(user), source="chat_user",
+            custom={"consent_scope": scope},
+        ),
+    )
+    vault = module.PostgresNeuroVault(
+        session_factory=lambda: async_transaction_scope(tenant_id=str(tenant)),
+    )
+    attempted = asyncio.Event()
+    acquired = asyncio.Event()
+
+    async def observed_lock(session, **kwargs):
+        assert kwargs == {"tenant_id": tenant, "user_id": user, "scope_name": scope}
+        attempted.set()
+        await lock_consent_authorization(session, **kwargs)
+        acquired.set()
+
+    monkeypatch.setattr(module, "lock_consent_authorization", observed_lock)
+
+    async def persist():
+        if caller_owned:
+            async with async_transaction_scope(tenant_id=str(tenant)) as session:
+                return await vault.persist_in_transaction(entry, context=context, session=session)
+        return await vault.persist(entry, context=context)
+
+    task = None
+    try:
+        async with async_transaction_scope(tenant_id=str(tenant)) as blocker:
+            await lock_consent_authorization(
+                blocker, tenant_id=tenant, user_id=user, scope_name=scope,
+            )
+            task = asyncio.create_task(persist())
+            await asyncio.wait_for(attempted.wait(), timeout=10)
+            assert not acquired.is_set()
+            blocker.add(ConsentScope(
+                tenant_id=tenant, user_id=user, scope_name=scope, is_granted=False,
+            ))
+        with pytest.raises(module.NeuroVaultAuthorizationError, match="memory consent scope is revoked"):
+            await asyncio.wait_for(task, timeout=10)
+        assert acquired.is_set()
+        async with async_transaction_scope(tenant_id=str(tenant)) as session:
+            assert (await session.execute(select(MemoryEvent.event_id).where(
+                MemoryEvent.tenant_id == tenant, MemoryEvent.user_id == user,
+            ))).scalars().all() == []
+            assert (await session.execute(select(MemoryAssertion.assertion_id).where(
+                MemoryAssertion.tenant_id == tenant, MemoryAssertion.user_id == user,
+            ))).scalars().all() == []
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        async with async_transaction_scope(tenant_id=str(tenant)) as session:
+            await session.execute(delete(MemoryAssertion).where(
+                MemoryAssertion.tenant_id == tenant, MemoryAssertion.user_id == user,
+            ))
+            await session.execute(delete(MemoryEvent).where(
+                MemoryEvent.tenant_id == tenant, MemoryEvent.user_id == user,
+            ))
+            await session.execute(delete(ConsentScope).where(
+                ConsentScope.tenant_id == tenant, ConsentScope.user_id == user,
+            ))
+
+
+async def test_vault_replay_reacquires_consent_after_duplicate_rollback(monkeypatch):
+    """An actual duplicate write loses its transaction lock on rollback.
+
+    Force the real consent writer to commit in that precise interval and
+    require the replay to deny success without changing the original ledger.
+    """
+    import asyncio
+
+    from ai_karen_engine.core.memory.protocols import VaultContext
+    from ai_karen_engine.core.memory.types import MemoryEntry, MemoryMetadata
+    from ai_karen_engine.platform.memory.postgres import vault as module
+    from ai_karen_engine.platform.memory.postgres.consent_filter import lock_consent_authorization
+    from ai_karen_engine.platform.memory.postgres.control_repository import (
+        PostgresMemoryControlRepository,
+    )
+
+    tenant, user = uuid.uuid4(), uuid.uuid4()
+    scope = "memory.write"
+    context = VaultContext(
+        tenant_id=str(tenant), user_id=str(user),
+        request_id=str(uuid.uuid4()), correlation_id=str(uuid.uuid4()),
+        policy_context={"memory_write_authorized": True, "memory_read_authorized": True},
+    )
+    entry = MemoryEntry(
+        id=str(uuid.uuid4()), content="Synthetic duplicate replay evidence",
+        metadata=MemoryMetadata(
+            tenant_id=str(tenant), user_id=str(user), source="chat_user",
+            custom={"consent_scope": scope},
+        ),
+    )
+
+    def scoped_session():
+        return async_transaction_scope(tenant_id=str(tenant))
+
+    vault = module.PostgresNeuroVault(session_factory=scoped_session)
+    control = PostgresMemoryControlRepository(session_factory=scoped_session)
+    replay_boundary = asyncio.Event()
+    allow_reacquisition = asyncio.Event()
+    calls = 0
+
+    async def observe_lock(session, **kwargs):
+        nonlocal calls
+        assert kwargs == {"tenant_id": tenant, "user_id": user, "scope_name": scope}
+        calls += 1
+        if calls == 2:
+            # The duplicate insert and ordinary rollback have occurred.
+            # Pause before reacquiring authority, not inside a mocked SQL call.
+            replay_boundary.set()
+            await allow_reacquisition.wait()
+        await lock_consent_authorization(session, **kwargs)
+
+    task = None
+    try:
+        first = await vault.persist(entry, context=context)
+        assert first.persisted
+        event_id = uuid.UUID(first.metadata["event_id"])
+        monkeypatch.setattr(module, "lock_consent_authorization", observe_lock)
+        task = asyncio.create_task(vault.persist(entry, context=context))
+        await asyncio.wait_for(replay_boundary.wait(), timeout=10)
+        assert calls == 2
+        # Use the production scope writer, not a direct consent-row edit.
+        # Successful commit proves the duplicate rollback released its lock.
+        result = await asyncio.wait_for(control.set_consent_scope(
+            tenant_id=str(tenant), user_id=str(user), scope_name=scope, granted=False,
+        ), timeout=10)
+        assert result["status"] == "success" and result["is_granted"] is False
+        allow_reacquisition.set()
+        with pytest.raises(module.NeuroVaultAuthorizationError, match="memory replay no longer authorized"):
+            await asyncio.wait_for(task, timeout=10)
+        assert calls == 2
+        assert await vault.export([entry.id], context=context) == []
+        async with async_transaction_scope(tenant_id=str(tenant)) as session:
+            assert (await session.execute(select(MemoryEvent.event_id).where(
+                MemoryEvent.tenant_id == tenant, MemoryEvent.user_id == user,
+            ))).scalars().all() == [event_id]
+            assert (await session.execute(select(MemoryAssertion.assertion_id).where(
+                MemoryAssertion.tenant_id == tenant, MemoryAssertion.user_id == user,
+            ))).scalars().all() == [uuid.UUID(entry.id)]
+    finally:
+        allow_reacquisition.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        async with async_transaction_scope(tenant_id=str(tenant)) as session:
+            await session.execute(delete(MemoryAssertion).where(
+                MemoryAssertion.tenant_id == tenant, MemoryAssertion.user_id == user,
+            ))
+            await session.execute(delete(MemoryEvent).where(
+                MemoryEvent.tenant_id == tenant, MemoryEvent.user_id == user,
+            ))
+            await session.execute(delete(ConsentScope).where(
+                ConsentScope.tenant_id == tenant, ConsentScope.user_id == user,
+            ))

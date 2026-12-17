@@ -24,11 +24,18 @@ class _Result:
 
 class _Session:
     def __init__(self):
-        self.statement = None
+        # The governed profile source now also reads durable conflict and
+        # projection-pending state in the same scoped transaction. The fact
+        # query is the first statement; contract assertions target it.
+        self.statements: list = []
 
     async def execute(self, statement):
-        self.statement = statement
+        self.statements.append(statement)
         return _Result()
+
+    @property
+    def statement(self):
+        return self.statements[0]
 
 
 @pytest.mark.asyncio
@@ -100,13 +107,28 @@ async def test_profile_source_receipt_is_measured_before_filtering(
 ):
     from ai_karen_engine.core.memory.types import MemoryEntry, RecallCandidateBatch
 
-    row = SimpleNamespace(source_type="chat_user", source_ref="source")
+    row = SimpleNamespace(
+        source_type="chat_user", source_ref="source", attribute="preferred_name",
+    )
     rows = [(row, "other" if mismatch else "chat_user", "source")] * size
 
     class Session:
+        def __init__(self):
+            self.calls: list = []
+
         async def execute(self, statement):
-            assert statement._limit_clause.value == 2
-            return SimpleNamespace(all=lambda: rows)
+            self.calls.append(statement)
+            if len(self.calls) == 1:
+                # The fact query keeps its bounded page; the additional
+                # conflict/pending reads are separately bounded reads.
+                assert statement._limit_clause.value == 2
+                return SimpleNamespace(
+                    all=lambda: rows,
+                    scalars=lambda: SimpleNamespace(all=lambda: []),
+                )
+            return SimpleNamespace(
+                all=lambda: [], scalars=lambda: SimpleNamespace(all=lambda: []),
+            )
 
     @asynccontextmanager
     async def scoped_session(*, tenant_id):
@@ -115,7 +137,7 @@ async def test_profile_source_receipt_is_measured_before_filtering(
     monkeypatch.setattr(profile_retriever, "async_transaction_scope", scoped_session)
     monkeypatch.setattr(
         profile_retriever.PostgresProfileRecallRetriever, "_entry",
-        staticmethod(lambda *args: MemoryEntry(id="fact", content="preferred_name: Alice")),
+        staticmethod(lambda *args, **kwargs: MemoryEntry(id="fact", content="preferred_name: Alice")),
     )
     query = SimpleNamespace(
         text="What's my name?", tenant_id=str(uuid.uuid4()),
