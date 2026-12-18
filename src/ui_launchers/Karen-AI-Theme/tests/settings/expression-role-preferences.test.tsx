@@ -66,7 +66,7 @@ describe('Expression role preference editor', () => {
     expect(screen.getByRole('option', { name: 'Coding · System' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'Coding · Personal' })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: 'Conversation · System' })).not.toBeInTheDocument();
-    expect(screen.getByText('Capabilities registered')).toBeInTheDocument();
+    expect(screen.getAllByText('Catalog ready').length).toBeGreaterThan(0);
     expect(screen.getByText('Registration does not verify model qualification or runtime readiness.')).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Preference mode'), { target: { value: 'custom' } });
     fireEvent.change(screen.getByLabelText('Shared provider'), { target: { value: 'ollama' } });
@@ -210,4 +210,13 @@ describe('Expression role preference editor', () => {
     expect(screen.queryByText(/Preference saved/)).not.toBeInTheDocument();
     expect(mocks.put).toHaveBeenCalledTimes(1);
   });
+  it('renders a discoverable catalog while keeping execution truth explicit', async () => {
+    mount();
+    const card = await screen.findByRole('button', { name: 'Coding System Expression' });
+    expect(card).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getAllByText('Preferences only · specialized execution not authorized').length).toBeGreaterThan(0);
+    expect(screen.getByText('Capabilities registered')).toBeInTheDocument();
+    expect(screen.getByLabelText('Expression')).toBeInTheDocument();
+  });
+
 });
