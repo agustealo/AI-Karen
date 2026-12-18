@@ -56,6 +56,13 @@ function registrationTone(definition: ExpressionDefinition): 'success' | 'warnin
   return 'muted';
 }
 
+function registrationCardLabel(definition: ExpressionDefinition): string {
+  if (!definition.enabled) return 'Disabled';
+  if (definition.capability_registration.state === 'registered') return 'Registered';
+  if (definition.capability_registration.state === 'required_missing') return 'Required gaps';
+  return 'Optional gaps';
+}
+
 interface InventoryProps {
   inventory: NormalizedRuntimeInventory | null;
   inventoryLoading: boolean;
@@ -146,6 +153,7 @@ export default function ExpressionRolePreferences({
                   <button
                     key={definitionKey(row)}
                     type="button"
+                    aria-label={row.name + ' ' + SCOPE_LABEL[row.scope] + ' Expression'}
                     aria-pressed={definitionKey(row) === selectedKey}
                     disabled={editorBusy}
                     onClick={() => setSelectedKey(definitionKey(row))}
@@ -160,7 +168,7 @@ export default function ExpressionRolePreferences({
                     </div>
                     <p className="mt-3 text-sm text-muted-foreground">{meta.summary}</p>
                     <Badge variant={tone === 'success' ? 'default' : tone === 'warning' ? 'destructive' : 'secondary'} className="mt-3 text-[10px]">
-                      {registrationLabel(row)}
+                      {registrationCardLabel(row)}
                     </Badge>
                     <p className="mt-2 text-[11px] text-muted-foreground">Preferences only · specialized execution not authorized</p>
                   </button>
