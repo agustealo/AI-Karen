@@ -176,12 +176,39 @@ export function parsePreferenceReceipt(value: unknown, definition: ExpressionDef
     throw new Error('Invalid or changed Expression preference receipt');
   }
   const receipt = value as unknown as PreferenceReceipt;
-  if ((receipt.source === 'personal' || receipt.source === 'workspace') &&
-      (receipt[receipt.source].state !== 'current' ||
-        !samePreference(receipt[receipt.source].choice, receipt.desired))) {
+  if (!hasConsistentDesiredSource(receipt, definition)) {
     throw new Error('Inconsistent desired preference receipt');
   }
   return receipt;
+}
+
+/**
+ * Validate the backend projection's invariants, never choose or activate a
+ * model in the browser. A receipt must not misstate the server's lifecycle,
+ * revision fence, workspace ceiling, or source of the desired value.
+ */
+function hasConsistentDesiredSource(receipt: PreferenceReceipt, definition: ExpressionDefinition): boolean {
+  const { personal, workspace, desired, source } = receipt;
+  // The wire shape has already required disabled desired state for the
+  // non-owner sources, and inherit for absent/not-applicable bindings.
+  if (!definition.enabled) return source === 'definition_disabled';
+  if (personal.state === 'stale' || workspace.state === 'stale') return source === 'stale_binding';
+
+  const workspaceDisabled = workspace.state === 'current' && workspace.choice.mode === 'disabled';
+  switch (source) {
+    case 'personal':
+      return !workspaceDisabled && personal.state === 'current' &&
+        personal.choice.mode !== 'inherit' && samePreference(personal.choice, desired);
+    case 'workspace':
+      return workspace.state === 'current' && workspace.choice.mode !== 'inherit' &&
+        (workspaceDisabled || personal.choice.mode === 'inherit') &&
+        samePreference(workspace.choice, desired);
+    case 'default':
+      return personal.choice.mode === 'inherit' && workspace.choice.mode === 'inherit';
+    default:
+      // Enabled, current definitions cannot claim disabled/stale lifecycle.
+      return false;
+  }
 }
 
 export function canManagePreference(receipt: PreferenceReceipt, scope: PreferenceScope): boolean {

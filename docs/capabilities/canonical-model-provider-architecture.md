@@ -1140,6 +1140,12 @@ qualified specialized selections through canonical CORTEX/RuntimePolicy/
 Model Runtime without granting execution from a preference. PRODUCTION HOLD.
 
 
+### KEXPR-01D2 continuation — desired-state receipt consistency (source candidate)
+
+Pinned main `862688194a77b573d097a84aee23fa41879aaee8`. The specialized Expression UI validated individual binding shapes and a selected source's choice but accepted impossible backend projections, including personal active desired values despite a workspace disabled ceiling or stale binding, and false default/disabled/stale source labels. Validate the existing authenticated receipt against the documented backend projection invariants: definition disabled before stale, stale before owner sources, workspace disabled ceiling, explicit non-inherited source and matching choice, and default only for inherited/absent bindings. Reject the entire contradictory receipt on GET or PUT confirmation, retaining the established reload/recovery behavior. Do not resolve, update or choose a desired value in the browser; no permission, runtime eligibility, provider probe, qualification or execution change. Legitimate saved personal intent under a workspace ceiling remains editable and its committed revision can be confirmed.
+
+Local evidence: version-pinned actual TypeScript contract tests under Node 24.24.0 and a bounded node:assert/strict adapter: baseline 8/10 passed, corrected 10/10 passed with 112 assertions. Cross-check of 506 legitimate projections generated from the actual backend binding reader and resolver (controlled visible definition/owner inputs; no DB) and 9,614 alternate source/choice substitutions: corrected parser accepts all legitimate and rejects all contradictory cases, original parser accepted 1,372 contradictory substitutions. Two React regression cases authored for GET and PUT, not locally executed. Full TypeScript/Vitest, CI, review, and signed-in consumer proof pending. Existing #1605 qualification and #1606 live diagnostic candidates are orthogonal; #1606 reported exact incomplete coverage on required live deadline, not a successful calibration. PRODUCTION_HOLD=true.
+
 ### KEXPR-01D3 — Discovery isolation
 
 Catalog discovery is metadata-only, even when capability registration is
