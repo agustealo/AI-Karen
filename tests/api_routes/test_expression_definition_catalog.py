@@ -59,3 +59,55 @@ async def test_definition_http_contract(monkeypatch):
         failed = await client.put(url + "/personal/editorial", json=payload)
         assert failed.status_code == 503
         assert "private database details" not in failed.text
+
+
+@pytest.mark.asyncio
+async def test_role_preference_http_contract(monkeypatch):
+    from ai_karen_engine.core.expression.catalog import system_expressions
+    from ai_karen_engine.core.expression.catalog_service import ExpressionNotFound
+    from ai_karen_engine.core.expression.preference_bindings import (
+        ExpressionPreferenceConflict, project_preferences,
+    )
+
+    tenant, actor = uuid4(), uuid4()
+    user = UserData(user_id=str(actor), tenant_id=str(tenant), roles=["user"])
+    row = next(record for record in system_expressions() if record.definition.expression_id == "coding")
+    projection = project_preferences(row, personal_container={}, workspace_container={},
+                                     tenant_id=tenant, actor_id=actor)
+    service = SimpleNamespace(get_preferences=AsyncMock(return_value=projection),
+                              put_preference=AsyncMock(return_value=projection))
+    monkeypatch.setattr(routes, "ExpressionCatalogService", lambda: service)
+    app = FastAPI()
+    app.include_router(routes.router, prefix="/settings/model")
+    app.dependency_overrides[routes.get_current_user_with_session_witness] = lambda: user
+    url = "/settings/model/expression/definitions/system/coding/preferences"
+    payload = {"expected_revision": 0, "expected_definition_version": 1, "mode": "automatic"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(url)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+        assert response.json()["desired"]["mode"] == "disabled"
+        assert response.json()["runtime_authorized"] is False
+        for change in ({"expected_revision": True}, {"expected_definition_version": 0},
+                       {"tenant_id": str(uuid4())}, {"user_id": str(uuid4())},
+                       {"provider": "ollama"}, {"mode": "custom"}, {"mode": "other"},
+                       {"mode": "custom", "provider": "ollama", "model": "auto"}):
+            assert (await client.put(url + "/personal", json=payload | change)).status_code == 422
+        assert service.put_preference.await_count == 0
+        assert (await client.put(url + "/personal", json=payload)).status_code == 200
+        args = service.put_preference.await_args.kwargs
+        assert (args["definition_scope"], args["preference_scope"], args["expression_id"]) == (
+            "system", "personal", "coding",
+        )
+        assert args["context"].authenticated_user is user
+        assert args["expected_definition_version"] == 1 and args["expected_revision"] == 0
+        service.put_preference.side_effect = ExpressionPreferenceConflict()
+        assert (await client.put(url + "/personal", json=payload)).status_code == 409
+        service.put_preference.side_effect = PermissionError()
+        assert (await client.put(url + "/workspace", json=payload)).status_code == 403
+        service.get_preferences.side_effect = ExpressionNotFound()
+        assert (await client.get(url)).status_code == 404
+        service.get_preferences.side_effect = RuntimeError("private database details")
+        failed = await client.get(url)
+        assert failed.status_code == 503
+        assert "private database details" not in failed.text

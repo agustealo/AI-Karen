@@ -205,6 +205,8 @@ class ExpressionPreference:
                 or any(ord(char) < 32 or ord(char) == 127 for char in value)
             ):
                 raise ValueError("Custom preference requires a valid provider/model pair")
+        if self.model.casefold() == "auto":
+            raise ValueError("Automatic is a preference mode, not a concrete model")
 
 
 def resolve_expression_preference(

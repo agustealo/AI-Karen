@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from ai_karen_engine.core.expression.preference_bindings import EXPRESSION_MODEL_PREFERENCES_KEY
+
 MODEL_SELECTION_KEY = "model_selection"
 MODEL_SELECTION_REVISION_KEY = "model_selection_revision"
 MAX_MODEL_SELECTION_REVISION = 2**53 - 1
@@ -80,6 +82,8 @@ def patch_account_preferences(
         raise ValueError("Account preference patch must be an object")
     merged = dict(current or {})
     if expected_model_selection_revision is None:
+        if EXPRESSION_MODEL_PREFERENCES_KEY in patch:
+            raise ValueError("Use the Expression preference endpoint to change role preferences")
         if MODEL_SELECTION_KEY in patch or MODEL_SELECTION_REVISION_KEY in patch:
             raise ValueError("Use the account model-selection endpoint to change model preference")
         merged.update(patch)

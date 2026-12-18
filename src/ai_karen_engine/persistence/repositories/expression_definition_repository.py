@@ -1,4 +1,4 @@
-"""PostgreSQL authority for current custom Expression definitions."""
+"""PostgreSQL catalog metadata: custom definitions and scoped role bindings."""
 from __future__ import annotations
 
 import json
@@ -9,8 +9,12 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_karen_engine.core.expression.catalog import ScopedExpression
+from ai_karen_engine.core.expression.catalog import Scope, ScopedExpression
 from ai_karen_engine.core.expression.contracts import ExpressionDefinition, MAX_EXPRESSION_VERSION
+
+from ai_karen_engine.core.expression.preference_bindings import (
+    EXPRESSION_MODEL_PREFERENCES_KEY, PreferenceScope,
+)
 
 MAX_DEFINITIONS_PER_SCOPE = 100
 _COLUMNS = """tenant_id, scope, user_id, expression_id, version, name, purpose,
@@ -123,3 +127,72 @@ class ExpressionDefinitionRepository:
         if row is None:
             raise ExpressionDefinitionConflict("Expression changed; reload before saving")
         return _record(row)
+
+
+    async def get_visible_for_binding(
+        self, session: AsyncSession, *, tenant_id: UUID, actor_id: UUID,
+        scope: Scope, expression_id: str,
+    ) -> ScopedExpression | None:
+        """Lock the exact target version through the scoped preference commit."""
+        if scope not in ("workspace", "personal"):
+            raise ValueError("Expected a durable custom definition")
+        result = await session.execute(text(f"""
+            SELECT {_COLUMNS} FROM public.expression_definitions
+            WHERE {_SCOPE} AND scope = :scope AND expression_id = :expression_id
+            FOR SHARE
+        """), {"tenant": str(tenant_id), "actor": str(actor_id),
+               "scope": scope, "expression_id": expression_id})
+        row = result.mappings().one_or_none()
+        return _record(row) if row is not None else None
+
+    async def read_preference_containers(
+        self, session: AsyncSession, *, tenant_id: UUID, actor_id: UUID,
+    ) -> tuple[object, object]:
+        """Existing account and tenant settings rows, locked by catalog service."""
+        result = await session.execute(text("""
+            SELECT a.preferences, t.settings
+            FROM public.auth_users a JOIN public.tenants t ON t.id = a.tenant_id
+            WHERE a.user_id = CAST(:actor AS uuid) AND t.id = CAST(:tenant AS uuid)
+                AND a.is_active IS TRUE AND t.is_active IS TRUE
+        """), {"tenant": str(tenant_id), "actor": str(actor_id)})
+        row = result.one_or_none()
+        if row is None:
+            raise PermissionError("Expression preference owner unavailable")
+        return row[0], row[1]
+
+    async def write_preference_block(
+        self, session: AsyncSession, *, tenant_id: UUID, actor_id: UUID,
+        preference_scope: PreferenceScope, updated: dict,
+    ) -> None:
+        """Only the specialized role block; never overwrite other preferences.
+
+        Caller retains account/session, tenant and exact definition locks.
+        No other setting field is taken from the patch.
+        """
+        params = {"tenant": str(tenant_id), "actor": str(actor_id),
+                  "key": EXPRESSION_MODEL_PREFERENCES_KEY,
+                  "block": json.dumps(updated[EXPRESSION_MODEL_PREFERENCES_KEY])}
+        if preference_scope == "personal":
+            query = """
+                UPDATE public.auth_users
+                SET preferences = jsonb_set(COALESCE(preferences::jsonb, '{}'::jsonb),
+                    ARRAY[CAST(:key AS text)], CAST(:block AS jsonb), true),
+                    updated_at = clock_timestamp()
+                WHERE user_id = CAST(:actor AS uuid) AND tenant_id = CAST(:tenant AS uuid)
+                    AND is_active IS TRUE
+                RETURNING user_id
+            """
+        elif preference_scope == "workspace":
+            query = """
+                UPDATE public.tenants
+                SET settings = jsonb_set(COALESCE(settings::jsonb, '{}'::jsonb),
+                    ARRAY[CAST(:key AS text)], CAST(:block AS jsonb), true),
+                    updated_at = clock_timestamp()
+                WHERE id = CAST(:tenant AS uuid) AND is_active IS TRUE
+                RETURNING id
+            """
+        else:
+            raise ValueError("Invalid preference scope")
+        result = await session.execute(text(query), params)
+        if result.scalar_one_or_none() is None:
+            raise PermissionError("Expression preference owner unavailable")

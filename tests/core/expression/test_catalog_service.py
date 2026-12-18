@@ -99,7 +99,7 @@ async def test_capability_and_system_mutation_denied(harness):
 async def test_list_reports_foundational_definition_from_system(harness):
     context, _, _, fence, repo, committed = harness
     records = await ExpressionCatalogService(repo).list_visible(context=context)
-    assert [(row.scope, row.definition.expression_id) for row in records] == [
-        ("system", "conversation"),
-    ]
+    assert {(row.scope, row.definition.expression_id) for row in records} == {
+        ("system", name) for name in ("conversation", "coding", "reasoning", "decision", "research", "image-analysis")
+    }
     assert fence.await_count == 1 and committed == [True]

@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from ai_karen_engine.core.expression.preference_bindings import EXPRESSION_MODEL_PREFERENCES_KEY
 from ai_karen_engine.services.account_model_preferences import (
     MAX_MODEL_SELECTION_REVISION,
     parse_model_selection_pair,
@@ -151,10 +152,13 @@ def patch_workspace_model_settings(
 
 def preserve_workspace_model_settings(current: object, replacement: object) -> dict[str, Any]:
     """Guard platform tenant metadata replacement against reserved-block edits."""
-    if not isinstance(replacement, dict) or WORKSPACE_MODEL_SETTINGS_KEY in replacement:
+    if (not isinstance(replacement, dict)
+            or {WORKSPACE_MODEL_SETTINGS_KEY, EXPRESSION_MODEL_PREFERENCES_KEY} & replacement.keys()):
         raise ValueError("Use the workspace model settings endpoint for model preferences")
     _workspace_block(current)
     result = deepcopy(replacement)
-    if isinstance(current, dict) and WORKSPACE_MODEL_SETTINGS_KEY in current:
-        result[WORKSPACE_MODEL_SETTINGS_KEY] = deepcopy(current[WORKSPACE_MODEL_SETTINGS_KEY])
+    if isinstance(current, dict):
+        for key in (WORKSPACE_MODEL_SETTINGS_KEY, EXPRESSION_MODEL_PREFERENCES_KEY):
+            if key in current:
+                result[key] = deepcopy(current[key])
     return result

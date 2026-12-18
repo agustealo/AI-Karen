@@ -12,8 +12,11 @@ from ai_karen_engine.auth.auth_service import get_auth_service
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
 from ai_karen_engine.core.ai_runtime.capability_registry import get_capability_registry
-from ai_karen_engine.core.expression.catalog import ScopedExpression, discover_expressions
-from ai_karen_engine.core.expression.contracts import ExpressionDefinition, MAX_EXPRESSION_VERSION
+from ai_karen_engine.core.expression.catalog import Scope, ScopedExpression, discover_expressions, system_expressions
+from ai_karen_engine.core.expression.contracts import ExpressionDefinition, ExpressionPreference, MAX_EXPRESSION_VERSION
+from ai_karen_engine.core.expression.preference_bindings import (
+    PreferenceProjection, PreferenceScope, patch_binding, project_preferences,
+)
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 from ai_karen_engine.persistence.repositories.expression_definition_repository import (
@@ -36,7 +39,7 @@ def _identity(context: ChatExecutionContext) -> tuple[UUID, UUID]:
 
 async def _authorize(
     session: AsyncSession, context: ChatExecutionContext, *,
-    permission: Permission | None = None,
+    permission: Permission | None = None, workspace_write: bool = False,
 ) -> None:
     # Reuse the original signed-session fence. Keep its account/session locks
     # until the metadata read or write commits; no second auth mechanism.
@@ -58,23 +61,16 @@ async def _authorize(
         if not (manager.has_permission(principal, permission)
                 and manager.has_permission(fresh, permission)):
             raise PermissionError("Expression management permission denied")
-    active = (await session.execute(text("""
+    # Workspace writers take the exclusive tenant lock directly. Never
+    # upgrade two simultaneous shared locks into an exclusive lock.
+    tenant_lock = "FOR UPDATE" if workspace_write else "FOR SHARE"
+    active = (await session.execute(text(f"""
         SELECT id FROM public.tenants
         WHERE id = CAST(:tenant AS uuid) AND is_active IS TRUE
-        FOR SHARE
+        {tenant_lock}
     """), {"tenant": principal.tenant_id})).scalar_one_or_none()
     if active is None:
         raise PermissionError("Tenant unavailable")
-
-
-def system_expressions() -> tuple[ScopedExpression, ...]:
-    """Only the foundational definition; no declaration is runtime readiness."""
-    return (ScopedExpression(
-        ExpressionDefinition(
-            "conversation", 1, "Conversation", "General conversation and assistance",
-            ("chat.generate",),
-        ), "system",
-    ),)
 
 
 class ExpressionCatalogService:
@@ -88,8 +84,14 @@ class ExpressionCatalogService:
             custom = await self._repository.list_visible(
                 session, tenant_id=tenant, actor_id=actor,
             )
+            system = system_expressions()
+            try:
+                for record in system:
+                    record.definition.validate_capability_references(get_capability_registry())
+            except ValueError as exc:
+                raise RuntimeError("System Expression capability registration unavailable") from exc
             return discover_expressions(
-                (*system_expressions(), *custom), tenant_id=tenant, user_id=actor,
+                (*system, *custom), tenant_id=tenant, user_id=actor,
             )
 
     async def put(
@@ -125,3 +127,94 @@ class ExpressionCatalogService:
             "correlation_id": context.correlation_id,
         })
         return saved
+
+
+    async def _binding_target(
+        self, session: AsyncSession, *, tenant: UUID, actor: UUID,
+        definition_scope: Scope, expression_id: str,
+    ) -> ScopedExpression:
+        if definition_scope == "system":
+            record = next((item for item in system_expressions()
+                           if item.definition.expression_id == expression_id), None)
+        else:
+            record = await self._repository.get_visible_for_binding(
+                session, tenant_id=tenant, actor_id=actor,
+                scope=definition_scope, expression_id=expression_id,
+            )
+        if record is None:
+            raise ExpressionNotFound("Expression not found")
+        if record.definition.expression_id == "conversation":
+            raise ValueError("Conversation uses the canonical model selection")
+        return record
+
+    async def get_preferences(
+        self, *, context: ChatExecutionContext, definition_scope: Scope, expression_id: str,
+    ) -> PreferenceProjection:
+        tenant, actor = _identity(context)
+        async with async_transaction_scope(str(tenant), user_id=str(actor)) as session:
+            await _authorize(session, context)
+            record = await self._binding_target(session, tenant=tenant, actor=actor,
+                                               definition_scope=definition_scope, expression_id=expression_id)
+            personal, workspace = await self._repository.read_preference_containers(
+                session, tenant_id=tenant, actor_id=actor,
+            )
+            return project_preferences(record, personal_container=personal, workspace_container=workspace,
+                                       tenant_id=tenant, actor_id=actor)
+
+    async def put_preference(
+        self, *, context: ChatExecutionContext, definition_scope: Scope, expression_id: str,
+        preference_scope: PreferenceScope, expected_definition_version: int,
+        expected_revision: int, preference: ExpressionPreference,
+    ) -> PreferenceProjection:
+        tenant, actor = _identity(context)
+        if preference_scope not in ("personal", "workspace"):
+            raise ValueError("Invalid preference scope")
+        permission = (Permission.EXPRESSION_MANAGE_OWN if preference_scope == "personal"
+                      else Permission.EXPRESSION_MANAGE_WORKSPACE)
+        async with async_transaction_scope(str(tenant), user_id=str(actor)) as session:
+            await _authorize(session, context, permission=permission,
+                             workspace_write=preference_scope == "workspace")
+            record = await self._binding_target(session, tenant=tenant, actor=actor,
+                                               definition_scope=definition_scope, expression_id=expression_id)
+            personal, workspace = await self._repository.read_preference_containers(
+                session, tenant_id=tenant, actor_id=actor,
+            )
+            current = personal if preference_scope == "personal" else workspace
+            updated, binding = patch_binding(
+                current, record, tenant_id=tenant, actor_id=actor, preference_scope=preference_scope,
+                expected_revision=expected_revision, expected_definition_version=expected_definition_version,
+                preference=preference,
+            )
+            if preference.mode in ("automatic", "custom"):
+                record.definition.validate_capability_references(get_capability_registry())
+            if preference.mode == "custom":
+                # This slice accepts configured shared provider IDs only.
+                # Personal Vault connection IDs require their own scoped catalog
+                # integration; never treat an arbitrary ID as a credential grant.
+                from ai_karen_engine.config.llm_provider_config import get_provider_config_manager
+
+                if preference.provider is None:
+                    raise ValueError("Custom Expression preference requires a provider")
+                provider = get_provider_config_manager().get_provider(preference.provider)
+                if provider is None or not provider.enabled:
+                    raise ValueError("Expression provider is not configured or enabled")
+            if preference_scope == "personal":
+                personal = updated
+            else:
+                workspace = updated
+            projection = project_preferences(record, personal_container=personal, workspace_container=workspace,
+                                             tenant_id=tenant, actor_id=actor)
+            await self._repository.write_preference_block(
+                session, tenant_id=tenant, actor_id=actor, preference_scope=preference_scope, updated=updated,
+            )
+        logger.info("expression.preference.committed", extra={
+            "tenant_id": str(tenant), "user_id": str(actor), "scope": preference_scope,
+            "definition_scope": definition_scope, "expression_id": expression_id,
+            "definition_version": projection.definition_version, "revision": binding.revision,
+            "correlation_id": context.correlation_id,
+        })
+        return projection
+
+
+class ExpressionNotFound(LookupError):
+    """No visible exact definition in this principal's catalog."""

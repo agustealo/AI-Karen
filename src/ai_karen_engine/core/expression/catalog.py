@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from typing import Iterable, Literal
 from uuid import UUID
 
+from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
+
 from .contracts import ExpressionDefinition
 
 Scope = Literal["system", "workspace", "personal"]
@@ -67,3 +69,26 @@ def discover_expressions(
     return tuple(sorted(visible.values(), key=lambda item: (
         item.scope, item.definition.expression_id
     )))
+
+
+def system_expressions() -> tuple[ScopedExpression, ...]:
+    """Host-owned definitions, not provider or capability qualification.
+
+    Version these definitions when their meaning or requirements change.
+    Unregistered creative modalities and internal cognitive/embedding jobs
+    are not consumer Expressions. Image analysis is not image generation.
+    """
+    chat = CapabilityId.CHAT_GENERATE.value
+    items = (
+        ("conversation", "Conversation", "General conversation and assistance", (chat,), ()),
+        ("reasoning", "Reasoning", "Analyze complex questions and constraints", (chat,), ()),
+        ("decision", "Decision support", "Compare alternatives and explain tradeoffs", (chat,), ()),
+        ("coding", "Coding", "Assist with software engineering and code", (chat,), ()),
+        ("research", "Research", "Investigate and synthesize authorized evidence", (chat,),
+         (CapabilityId.TEXT_SUMMARIZE.value, CapabilityId.EVIDENCE_RERANK.value)),
+        ("image-analysis", "Image analysis", "Interpret supplied visual input",
+         (CapabilityId.VISION_ANALYZE.value,), ()),
+    )
+    return tuple(ScopedExpression(
+        ExpressionDefinition(identifier, 1, name, purpose, required, optional), "system",
+    ) for identifier, name, purpose, required, optional in items)

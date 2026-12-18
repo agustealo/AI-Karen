@@ -996,3 +996,76 @@ Full applicable exact-head CI, independent review, TypeScript/Vitest,
 real signed-in browser/DB and provider qualification remain merge-stage
 gates. Next: specialized Expression-to-model role assignments with
 personal/workspace precedence and no runtime grants. PRODUCTION HOLD.
+
+
+## KEXPR-01D1 — Scoped, revision-bound specialized Expression preferences (development candidate)
+
+Baseline PR #1602 draft head `f77a4eddd14eb47663ee8a05cd8039ae8530a420`
+on main `204e2d8de5789e66d45fd7ac70d5bc70c0fc7569`. Expand the existing
+host-owned catalog with Coding, Reasoning, Decision support, Research and
+Image analysis. These are applications of registered capabilities, not new
+capabilities, qualified providers, personas, workflow plans or execution
+grants. Decision support is advisory chat generation, not TEv1 integration
+or permission to take an action. Research references registered chat,
+summarization and evidence reranking contracts, not proof of live web access.
+Image analysis references vision analysis, not image generation. The
+currently unregistered image-generation/video/music contracts are NOT
+invented or presented as supported; internal intent/embedding/other cognitive
+functions remain Core-owned. The catalog fails closed if system capability
+registration is missing. Custom definitions keep their exact scope identities;
+same-named system/workspace/personal definitions do not shadow each other.
+
+Extend the existing authenticated catalog router with GET
+`/api/settings/model/expression/definitions/{definition_scope}/{expression_id}/preferences`
+and PUT on that path plus `/{preference_scope}`. The request has the observed
+definition version, observed preference revision and inherit/disabled/
+automatic/custom mode. Custom mode requires a complete concrete model pair,
+and this slice accepts only configured enabled shared-provider IDs, not
+unverified personal Vault connection identifiers, credentials, aliases,
+URLs, install directives or runtime grants. Saved model IDs are desired,
+not proven installed, compatible, healthy or qualified. No model inference,
+download, promotion or new provider integration is initiated.
+
+Reuse the existing `auth_users.preferences` and `tenants.settings` durable
+owners: a reserved `expression_model_preferences` block with exact
+definition-scope + ID keys, tenant and preference-owner IDs, definition
+version, monotonic preference revision, and typed choice. The catalog
+repository exclusively writes this specialized block under the existing
+session/account and active tenant row locks, with an exact custom-definition
+FOR SHARE lock through commit. Workspace writers acquire the exclusive
+tenant lock directly, avoiding a shared-lock upgrade. The PostgreSQL
+transaction is scoped to original authenticated actor and tenant; permission
+is checked against both the original and current locked roles. The
+account/profile and tenant-management generic writers cannot inject or erase
+the reserved block, and Conversation remains in its existing settings
+contract. No new table, migration, settings store, registry or runtime.
+Per-owner cap 256; revisions start at zero, successful writes advance the
+revision including inherit, and stale/replayed edits conflict. Disabled
+definitions cannot receive active assignments. Workspace preferences cannot
+target personal definitions. Workspace disabled is a hard desired-state
+ceiling; absent or inherited specialized preferences default disabled.
+Any stale binding after a definition edit fails closed until an explicit
+version-bound rebind. Corrupt durable state is unavailable, not reset.
+Receipts expose both scope revisions and source of desired selection, with
+`runtime_authorized=false`. No effective runtime result is asserted.
+
+Development evidence: changed Python sources and regression files compiled;
+10 pure binding/ownership/registry/guard tests passed, and 52 controlled
+ASGI request checks across the definition and new role-preference routes
+passed using actual route, service and repository code with controlled
+signed-session, config and SQL dependencies. No real PostgreSQL or model
+execution is asserted. Added focused contract tests and real scoped
+PostgreSQL two-actor workspace CAS/current-role/session revocation and
+custom-version lifecycle regression. Execute the latter against an already
+migrated disposable local database named
+`karen_expression_role_preferences_test` with
+`KAREN_TEST_DISPOSABLE_DATABASE=1` and
+`KAREN_TEST_EXPRESSION_ROLE_PREFERENCES_DATABASE_URL`:
+`pytest tests/integration/test_expression_role_preferences_postgres.py -q`.
+Full applicable exact-head CI, independent review, actual DB/consumer proof,
+and existing qualification remain merge-stage gates. Next: expose the scoped
+catalog and editable preferences in canonical Models & Runtime UI, integrate
+private connection catalog and capability-specific eligibility with existing
+runtime/policy owners, then prove authenticated selection/execution. Do not
+present these definitions on a live composer or claim consumer readiness
+before that evidence. PRODUCTION HOLD.
