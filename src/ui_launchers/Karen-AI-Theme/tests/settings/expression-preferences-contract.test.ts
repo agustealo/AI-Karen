@@ -8,6 +8,7 @@ import {
 const coding: ExpressionDefinition = {
   scope: 'system', expression_id: 'coding', version: 2, name: 'Coding', purpose: 'Engineering assistance',
   required_capabilities: ['chat.generate'], optional_capabilities: [], enabled: true, runtime_authorized: false,
+  capability_registration: { state: 'registered', missing_required: [], missing_optional: [] },
 };
 const conversation = { ...coding, expression_id: 'conversation', name: 'Conversation' };
 const absent = { revision: 0, definition_version: null, state: 'absent' as const,
@@ -26,6 +27,44 @@ describe('scoped Expression preference transport', () => {
       .map(definitionKey)).toEqual(['system:conversation', 'system:coding', 'personal:coding']);
     expect(() => parseExpressionCatalog({ schema_version: 1, definitions: [conversation, coding, coding] })).toThrow();
     expect(() => parseExpressionCatalog({ schema_version: 1, definitions: [coding] })).toThrow();
+  });
+
+  it('preserves registration gaps and disabled-definition precedence without granting execution', () => {
+    const definition = { ...coding, optional_capabilities: ['text.summarize'] };
+    const cases = [
+      { enabled: true, state: 'registered', missing_required: [], missing_optional: [] },
+      { enabled: true, state: 'optional_missing', missing_required: [], missing_optional: ['text.summarize'] },
+      { enabled: true, state: 'required_missing', missing_required: ['chat.generate'], missing_optional: ['text.summarize'] },
+      { enabled: false, state: 'definition_disabled', missing_required: ['chat.generate'], missing_optional: ['text.summarize'] },
+    ];
+    for (const { enabled, ...capability_registration } of cases) {
+      const row = { ...definition, enabled, capability_registration };
+      expect(parseExpressionCatalog({ schema_version: 1, definitions: [conversation, row] })[1]).toEqual(row);
+      expect(parseExpressionCatalog({ schema_version: 1, definitions: [conversation, row] })[1].runtime_authorized).toBe(false);
+    }
+  });
+
+  it('fails closed for missing, malformed, contradictory or unrelated registration gaps', () => {
+    const definition = { ...coding, optional_capabilities: ['text.summarize'] };
+    const registered = coding.capability_registration;
+    const cases = [
+      undefined, null, 'registered', {},
+      { ...registered, state: 'ready' },
+      { ...registered, state: 'definition_disabled' },
+      { ...registered, state: 'required_missing' },
+      { ...registered, missing_required: ['chat.generate'] },
+      { ...registered, state: 'optional_missing', missing_required: ['chat.generate'], missing_optional: ['text.summarize'] },
+      { ...registered, state: 'required_missing', missing_required: ['text.summarize'] },
+      { ...registered, state: 'optional_missing', missing_optional: ['chat.generate'] },
+      { ...registered, state: 'required_missing', missing_required: ['chat.generate', 'chat.generate'] },
+      { ...registered, state: 'optional_missing', missing_optional: ['unknown.capability'] },
+      { ...registered, missing_optional: [42] },
+    ];
+    for (const capability_registration of cases) {
+      expect(() => parseExpressionCatalog({ schema_version: 1, definitions: [conversation, { ...definition, capability_registration }] })).toThrow();
+    }
+    expect(() => parseExpressionCatalog({ schema_version: 1, definitions: [conversation, { ...coding, enabled: false }] })).toThrow();
+    expect(() => parseExpressionCatalog({ schema_version: 1, definitions: [conversation, { ...coding, runtime_authorized: true }] })).toThrow();
   });
 
   it('rejects spoofed scope, version, grant, and missing management truth', () => {

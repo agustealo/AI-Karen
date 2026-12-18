@@ -5,6 +5,14 @@ export type DefinitionScope = 'system' | 'workspace' | 'personal';
 export type PreferenceScope = 'personal' | 'workspace';
 export type PreferenceMode = 'inherit' | 'disabled' | 'automatic' | 'custom';
 export type BindingState = 'absent' | 'current' | 'stale' | 'not_applicable';
+export type CapabilityRegistrationState = 'definition_disabled' | 'required_missing' | 'optional_missing' | 'registered';
+
+/** Registry observation only: no model readiness, qualification or execution grant. */
+export interface CapabilityRegistration {
+  state: CapabilityRegistrationState;
+  missing_required: string[];
+  missing_optional: string[];
+}
 
 export interface ExpressionDefinition {
   scope: DefinitionScope;
@@ -15,6 +23,7 @@ export interface ExpressionDefinition {
   required_capabilities: string[];
   optional_capabilities: string[];
   enabled: boolean;
+  capability_registration: CapabilityRegistration;
   runtime_authorized: false;
 }
 
@@ -78,6 +87,20 @@ function capabilities(value: unknown): value is string[] {
     new Set(value).size === value.length;
 }
 
+function isCapabilityRegistration(
+  value: unknown, enabled: boolean, required: string[], optional: string[],
+): value is CapabilityRegistration {
+  if (!isRecord(value) || !capabilities(value.missing_required) || !capabilities(value.missing_optional) ||
+      !value.missing_required.every(id => required.includes(id)) ||
+      !value.missing_optional.every(id => optional.includes(id))) return false;
+  // Validate the server's disposition against its reported gaps and definition
+  // lifecycle. Never infer actual registration from model inventory or hints.
+  const expected: CapabilityRegistrationState = !enabled ? 'definition_disabled'
+    : value.missing_required.length > 0 ? 'required_missing'
+    : value.missing_optional.length > 0 ? 'optional_missing' : 'registered';
+  return value.state === expected;
+}
+
 export function definitionKey(definition: Pick<ExpressionDefinition, 'scope' | 'expression_id'>): string {
   return definition.scope + ':' + definition.expression_id;
 }
@@ -95,6 +118,8 @@ export function parseExpressionCatalog(value: unknown): ExpressionDefinition[] {
         !capabilities(row.required_capabilities) || !capabilities(row.optional_capabilities) ||
         row.required_capabilities.some(id => (row.optional_capabilities as string[]).includes(id)) ||
         typeof row.enabled !== 'boolean' || row.runtime_authorized !== false ||
+        !isCapabilityRegistration(row.capability_registration, row.enabled,
+          row.required_capabilities, row.optional_capabilities) ||
         (row.expression_id === 'conversation' && (row.scope !== 'system' || !row.enabled))) {
       throw new Error('Invalid Expression definition');
     }

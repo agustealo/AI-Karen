@@ -20,6 +20,7 @@ const coding: ExpressionDefinition = {
   scope: 'system', expression_id: 'coding', name: 'Coding', purpose: 'Engineering assistance',
   version: 1, required_capabilities: ['chat.generate'], optional_capabilities: [],
   enabled: true, runtime_authorized: false,
+  capability_registration: { state: 'registered', missing_required: [], missing_optional: [] },
 };
 const conversation = { ...coding, expression_id: 'conversation', name: 'Conversation' };
 const personal = { ...coding, scope: 'personal' as const };
@@ -65,6 +66,8 @@ describe('Expression role preference editor', () => {
     expect(screen.getByRole('option', { name: 'Coding · System' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'Coding · Personal' })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: 'Conversation · System' })).not.toBeInTheDocument();
+    expect(screen.getByText('Capabilities registered')).toBeInTheDocument();
+    expect(screen.getByText('Registration does not verify model qualification or runtime readiness.')).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Preference mode'), { target: { value: 'custom' } });
     fireEvent.change(screen.getByLabelText('Shared provider'), { target: { value: 'ollama' } });
     expect(screen.queryByRole('option', { name: /Missing/ })).not.toBeInTheDocument();
@@ -75,6 +78,56 @@ describe('Expression role preference editor', () => {
     expect(mocks.put).toHaveBeenCalledExactlyOnceWith(path + '/personal', {
       expected_definition_version: 1, expected_revision: 0, mode: 'custom', provider: 'ollama', model: model.id,
     }, { redirect: 'error' }, principalScope);
+  });
+
+  it('shows required and optional registry gaps while retaining inert preference editing', async () => {
+    const missing: ExpressionDefinition = { ...coding, optional_capabilities: ['text.summarize'],
+      capability_registration: { state: 'required_missing', missing_required: ['chat.generate'], missing_optional: ['text.summarize'] } };
+    mocks.get.mockImplementation((url: string) => Promise.resolve(url === endpoint
+      ? { ...catalog, definitions: [conversation, missing, personal] } : receipt));
+    mount();
+    await screen.findByLabelText('Preference mode');
+    expect(screen.getByText('Required capabilities missing')).toBeInTheDocument();
+    expect(screen.getByText('Missing required: chat.generate')).toBeInTheDocument();
+    expect(screen.getByText('Missing optional: text.summarize')).toBeInTheDocument();
+    expect(screen.queryByText('Capabilities registered')).not.toBeInTheDocument();
+    expect(screen.getByText('Registration does not verify model qualification or runtime readiness.')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Preference mode'), { target: { value: 'automatic' } });
+    expect(screen.getByRole('button', { name: 'Save preference' })).toBeEnabled();
+    expect(mocks.put).not.toHaveBeenCalled();
+  });
+
+  it('shows optional-only gaps and preserves disabled definition restrictions', async () => {
+    const optional: ExpressionDefinition = { ...coding, optional_capabilities: ['text.summarize'],
+      capability_registration: { state: 'optional_missing', missing_required: [], missing_optional: ['text.summarize'] } };
+    const disabled: ExpressionDefinition = { ...personal, enabled: false, capability_registration: {
+      state: 'definition_disabled', missing_required: ['chat.generate'], missing_optional: [],
+    } };
+    const disabledReceipt = { ...receipt, definition_scope: 'personal', source: 'definition_disabled',
+      workspace: { ...absent, state: 'not_applicable' } };
+    mocks.get.mockImplementation((url: string) => Promise.resolve(url === endpoint
+      ? { ...catalog, definitions: [conversation, optional, disabled] }
+      : url.includes('/personal/coding/') ? disabledReceipt : receipt));
+    mount();
+    await screen.findByLabelText('Preference mode');
+    expect(screen.getByText('Optional capabilities missing')).toBeInTheDocument();
+    expect(screen.queryByText(/Missing required:/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Expression'), { target: { value: 'personal:coding' } });
+    await screen.findByLabelText('Preference mode');
+    expect(screen.getByText('Definition disabled')).toBeInTheDocument();
+    expect(screen.getByText('Missing required: chat.generate')).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Automatic' })).toBeDisabled();
+    expect(mocks.put).not.toHaveBeenCalled();
+  });
+
+  it('rejects contradictory registration metadata before loading or editing preferences', async () => {
+    mocks.get.mockResolvedValue({ ...catalog, definitions: [conversation, { ...coding,
+      capability_registration: { state: 'registered', missing_required: ['chat.generate'], missing_optional: [] } }] });
+    mount();
+    await screen.findByText('Expression catalog could not be verified. Reload before editing.');
+    expect(screen.queryByLabelText('Preference mode')).not.toBeInTheDocument();
+    expect(mocks.get).toHaveBeenCalledExactlyOnceWith(endpoint, principalScope);
+    expect(mocks.put).not.toHaveBeenCalled();
   });
 
   it('makes workspace read-only based on server permission, not inferred roles', async () => {

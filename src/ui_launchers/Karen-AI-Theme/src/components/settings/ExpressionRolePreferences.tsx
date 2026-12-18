@@ -26,6 +26,12 @@ const SCOPE_LABEL = { system: 'System', workspace: 'Workspace', personal: 'Perso
 const MODE_LABEL = {
   inherit: 'Inherit defaults', disabled: 'Disabled', automatic: 'Automatic', custom: 'Specific provider and model',
 } as const;
+const REGISTRATION_LABEL = {
+  definition_disabled: 'Definition disabled',
+  required_missing: 'Required capabilities missing',
+  optional_missing: 'Optional capabilities missing',
+  registered: 'Capabilities registered',
+} as const;
 
 function choiceLabel(choice: PreferenceChoice): string {
   return choice.mode === 'custom' ? `${choice.provider} / ${choice.model}` : MODE_LABEL[choice.mode];
@@ -238,6 +244,7 @@ function ExpressionPreferenceEditor({
   );
   const editable = Boolean(receipt && canManagePreference(receipt, scope));
   const saved = receipt?.[scope];
+  const registration = definition.capability_registration;
   const current = isCurrentApiPrincipalScope(principalScope);
   const hasEdits = Boolean(saved && !samePreference(saved.choice, choice));
   const dirty = hasEdits || saved?.state === 'stale';
@@ -344,12 +351,23 @@ function ExpressionPreferenceEditor({
           <h3 className="text-base font-semibold break-words">{definition.name}</h3>
           <p className="mt-1 text-sm text-muted-foreground break-words">{definition.purpose}</p>
         </div>
-        <Badge variant="outline">{definition.enabled ? 'Defined' : 'Definition disabled'}</Badge>
+        <Badge variant="outline" className="max-w-full whitespace-normal">
+          {REGISTRATION_LABEL[registration.state]}
+        </Badge>
       </div>
       <p className="text-xs text-muted-foreground break-words">
         Required capabilities: {definition.required_capabilities.join(', ') || 'None declared'}
         {definition.optional_capabilities.length > 0 && ` · Optional: ${definition.optional_capabilities.join(', ')}`}
       </p>
+      <div role="group" className="space-y-1 text-xs text-muted-foreground break-words" aria-label="Capability registration">
+        {registration.missing_required.length > 0 && (
+          <p>Missing required: {registration.missing_required.join(', ')}</p>
+        )}
+        {registration.missing_optional.length > 0 && (
+          <p>Missing optional: {registration.missing_optional.join(', ')}</p>
+        )}
+        <p>Registration does not verify model qualification or runtime readiness.</p>
+      </div>
       {loading ? <p role="status" className="text-sm">Loading saved preferences…</p>
         : error || !receipt || !current ? (
           <p role="alert" className="text-sm text-destructive">{error || 'Preference state unavailable. Reload Expressions.'}</p>
