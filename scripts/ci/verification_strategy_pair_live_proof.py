@@ -245,6 +245,13 @@ def _observe_inference_deadline(
         raise LiveStrategyProofError(f"{stage}:execution_deadline_exceeded") from None
 
 
+def _calibration_observation_matches(
+    actual: str, expected: str, calls: int, exhausted: bool,
+) -> bool:
+    """Use the same exact verdict and budget predicate in logs and acceptance."""
+    return actual == expected and type(calls) is int and calls == 1 and exhausted is False
+
+
 def semantic_calibration_summary(
     observations: list[tuple[str, str, int, bool]],
     provider_observations: list[tuple[str, str, int, bool]],
@@ -260,8 +267,7 @@ def semantic_calibration_summary(
         for case_id, label, calls, exhausted in rows:
             if (
                 case_id in expected and occurrences[case_id] == 1
-                and label == expected[case_id]
-                and type(calls) is int and calls == 1 and exhausted is False
+                and _calibration_observation_matches(label, expected[case_id], calls, exhausted)
             ):
                 counts[label] += 1
         # Report exact coverage independently of label correctness. A duplicate
@@ -288,6 +294,43 @@ def semantic_calibration_summary(
     }
 
 
+def _emit_semantic_calibration_summary(
+    observations: list[tuple[str, str, int, bool]],
+    provider_observations: list[tuple[str, str, int, bool]],
+    *, manifest_sha256: str | None, interrupted_case_id: str | None = None,
+) -> None:
+    """Expose completed observations even if a later attempted case times out."""
+    print(json.dumps({"semantic_calibration_summary": {
+        **semantic_calibration_summary(observations, provider_observations),
+        "manifest_sha256": manifest_sha256,
+        "interrupted_case_id": (
+            interrupted_case_id
+            if interrupted_case_id in {case[0] for case in SEMANTIC_CALIBRATION_CASES}
+            else None
+        ),
+        "executed_model_revision_proven": False,
+    }}, sort_keys=True), file=sys.stderr)
+
+
+@contextmanager
+def _observe_calibration_deadline(
+    meter: ExecutionBudgetMeter, *, case_id: str,
+    observations: list[tuple[str, str, int, bool]],
+    provider_observations: list[tuple[str, str, int, bool]],
+    manifest_sha256: str | None,
+) -> Iterator[None]:
+    """Retain partial coverage without scoring a failed or incomplete case."""
+    with _observe_inference_deadline("semantic_calibration", meter, case_id=case_id):
+        try:
+            yield
+        except ExecutionDeadlineExceeded:
+            _emit_semantic_calibration_summary(
+                observations, provider_observations, manifest_sha256=manifest_sha256,
+                interrupted_case_id=case_id,
+            )
+            raise
+
+
 def require_semantic_calibration(observations: list[tuple[str, str, int, bool]]) -> None:
     """Require exact case coverage, correct labels and observed single-call budgets."""
     expected = {case[0]: case[3] for case in SEMANTIC_CALIBRATION_CASES}
@@ -295,9 +338,7 @@ def require_semantic_calibration(observations: list[tuple[str, str, int, bool]])
     for case_id, label, calls, exhausted in observations:
         if (
             case_id not in expected or case_id in seen
-            or label != expected[case_id]
-            or type(calls) is not int or calls != 1
-            or exhausted is not False
+            or not _calibration_observation_matches(label, expected[case_id], calls, exhausted)
         ):
             raise LiveStrategyProofError("semantic_calibration_failed")
         seen.add(case_id)
@@ -525,7 +566,11 @@ async def run_pair(
             # Use the canonical authorized assessor; only its real call is charged.
             evidence = []
             assessor_started = time.perf_counter()
-            with _observe_inference_deadline("semantic_calibration", meter, case_id=case_id):
+            with _observe_calibration_deadline(
+                meter, case_id=case_id, observations=calibration_observations,
+                provider_observations=provider_calibration_observations,
+                manifest_sha256=calibration_manifest,
+            ):
                 proposal = await runtime._assess_premise_candidate(
                     request, decision, plan, meter, candidate, binding,
                     execution_evidence=evidence,
@@ -589,8 +634,13 @@ async def run_pair(
                 "model_calls": meter.model_calls,
                 "assessor_elapsed_ms": round(assessor_elapsed_ms, 2),
                 "native_residency": native_residency,
-                "matches": actual == expected and meter.model_calls == 1,
-                "provider_matches": raw == expected and meter.model_calls == 1,
+                "meter_exhausted": meter.exhausted,
+                "matches": _calibration_observation_matches(
+                    actual, expected, meter.model_calls, meter.exhausted,
+                ),
+                "provider_matches": _calibration_observation_matches(
+                    raw, expected, meter.model_calls, meter.exhausted,
+                ),
                 "revision_scope": (
                     "matching_installed_and_post_execution_loaded_manifest"
                     if revision_corroborated else "unverified"
@@ -601,11 +651,10 @@ async def run_pair(
             provider_calibration_observations.append((case_id, raw, meter.model_calls, meter.exhausted))
             # Emit completed calibration diagnostics before pair execution.
             if len(calibration_observations) == len(SEMANTIC_CALIBRATION_CASES):
-                print(json.dumps({"semantic_calibration_summary": {
-                    **semantic_calibration_summary(calibration_observations, provider_calibration_observations),
-                    "manifest_sha256": calibration_manifest,
-                    "executed_model_revision_proven": False,
-                }}, sort_keys=True), file=sys.stderr)
+                _emit_semantic_calibration_summary(
+                    calibration_observations, provider_calibration_observations,
+                    manifest_sha256=calibration_manifest,
+                )
             # Calibration observations never substitute for the existing pair gate.
             continue
         started = time.perf_counter()
