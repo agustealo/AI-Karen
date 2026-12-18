@@ -65,10 +65,13 @@ describe('settings UX ownership contract', () => {
     expect(models).toContain("canSetWorkspaceDefault");
     expect(models).toContain("configuredEndpoint");
     expect(models).toContain("!isEditingApiKey");
-    const saveBranches = models.match(/setWorkspaceDefault\s*\?\s*buildWorkspaceDefaultSavePayload\(\{\s*provider: selectedProvider,\s*model: selectedModel,\s*chatResponseMode,\s*\}\)\s*:\s*(\{[\s\S]*?\n\s*\}),\s*\n\s*\);/);
+    const saveBranches = models.match(/setWorkspaceDefault\s*\?\s*buildWorkspaceDefaultSavePayload\(\{\s*provider: selectedProvider,\s*model: selectedModel,\s*chatResponseMode,\s*revision: workspaceReceipt!\.revision,\s*\}\)\s*:\s*(\{[\s\S]*?\n\s*\}),\s*\{\},\s*scope,\s*\n\s*\);/);
     expect(saveBranches).not.toBeNull();
     expect(models).toContain("model: params.model.trim()");
-    expect(saveBranches?.[1]).not.toMatch(/\bmodel\s*:/);
+    expect(saveBranches?.[1]).not.toMatch(/\b(?:model|workspace_mode|expected_workspace_revision|chat_response_mode)\s*:/);
+    expect(models).toContain("expected_workspace_revision: params.revision");
+    expect(models).toContain("workspace_mode: 'custom' as const");
+    expect(models).toContain("confirmed.revision !== workspaceReceipt!.revision + 1");
     expect(models).toContain("Connection-only saves may store an unverified candidate");
     expect(models).toContain("not verified for chat");
     expect(models).toContain("Ready for chat");
