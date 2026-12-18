@@ -168,3 +168,39 @@ those entries remain historical records rather than current acceptance claims.
   from a merged PR or passing database test alone.
 
 PRODUCTION_HOLD=true.
+
+## KEXPR post-merge settings ownership recovery — 2026-12-18
+
+Verified main `06fbebad384e5b5f5a3964a59ec2602bc30151c9` is the squash merge of
+#1602 (head `aaf185594a54cb2697916492a188f43fdd55f6f9`). The prior failed
+head was merged by another actor; do not represent that as green acceptance.
+Post-merge Main Quality [50253702706](https://github.com/agustealo/AI-Karen/actions/runs/50253702706)
+failed frontend-quality (1,990 passed, one failed); backend-quality,
+classifier-burn and deployment-contract succeeded. Plugin Ecosystem
+50253702960 failed frontend tests; Plugin Backend succeeded. First-Boot
+50253702625 succeeded. Ollama 50253702656 passed authenticated Settings
+discovery/save and ordinary unforced chat on ollama-local/qwen3:4b-instruct
+(14,594.2 ms HTTP), then failed required semantic_calibration/direct_support
+(29,990.19 ms, ExecutionDeadlineExceeded, one model call). That is a failed
+workflow, not qualifying evidence.
+
+Repair commit `9a91b69629547a66d7ddb241e41a389276c026c9` reconciles the stale source-contract
+regex in settings-ux-ownership.test.ts with the actual revision-bound
+workspace save and scoped API call. It explicitly requires the observed
+revision and authenticated scope, forbids mixing model/workspace preference
+fields into the connection-only payload, and checks next-revision readback.
+No application, provider, deadline, CI gate or production config changed.
+Existing behavioral workspace-payload test retained unchanged.
+
+Executed against pinned main's eight actual settings source files using
+Node v24.24.0 and a node:assert/strict adapter for the existing Vitest source
+assertions: original 16 passed/1 failed; corrected 17 passed/0 failed.
+Six negative source mutations (omitted revision, omitted scope, connection
+model/revision/response-mode injection and revision readback regression)
+were each rejected. This is bounded source-contract execution, NOT Vitest,
+React, full repo CI, signed-in browser, or live qualification. Direct Git
+checkout was unavailable (certificate trust failure); use exact-head CI for
+full executable acceptance. No production activation. New PR must receive
+fresh gates and independent review; investigate semantic qualification
+under the canonical owner without lowering the 30-second deadline or any
+acceptance criteria. PRODUCTION_HOLD=true.
