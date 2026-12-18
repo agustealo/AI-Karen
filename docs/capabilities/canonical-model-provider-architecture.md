@@ -879,3 +879,56 @@ merge readiness. Run the PostgreSQL proof on a fresh named
 `KAREN_TEST_EXPRESSION_DATABASE_URL` set to the local postgres DSN:
 `pytest tests/integration/test_expression_definitions_postgres.py -q`.
 Real browser and runtime availability proof pending. PRODUCTION HOLD.
+
+
+## KEXPR-01C1 — Conversation account preference authority (development candidate)
+
+Baseline draft PR #1602 head `6afdcc3a90ffb03c32cf98c98c84c344610d55d8`.
+Continue the existing authenticated account preference endpoint and
+`auth_users.preferences.model_selection`: no second preference table,
+migration, registry or model runtime. A saved pair is a desired routing hint,
+not a provider admission, grant, installed-model assertion or effective runtime
+result. Conversation clearing means inherit (workspace then application
+defaults); the legacy GET state label "automatic" remains for compatibility.
+
+GET /api/settings/model-selection returns role=conversation, revision,
+mode (custom/inherit/invalid) and runtime_authorized=false. Legacy rows
+without the revision start at 0; malformed revisions fail closed rather than
+silently rolling back. PUT requires an observed strict integral
+expected_revision and the existing complete pair or explicit clear. Every
+successful mutation advances the revision, including clear and same-pair
+writes. Stale/replayed writes return 409. Old PUT clients without the revision
+now receive 422; deploy backend and updated frontend together.
+
+Canonical AuthService merges each patch into the freshly row-locked account,
+not an unlocked snapshot. Generic update/profile/compatibility writers cannot
+modify the two reserved model-selection fields; the historic generic
+merge=False patch behavior is retained, not converted to a destructive
+replacement. The model-preference PUT requires the original verified session
+witness; revalidate under the same account/session transaction and verify
+active tenant before the CAS. The chat selector captures the current
+authenticated request scope, reads a revision immediately before the save,
+and validates the persisted receipt before updating local state. This
+protects races after the revision read, not an editor's entire open duration.
+Failed or lost receipts are not automatically retried or treated as success.
+
+Development evidence: changed Python files compiled; 5 pure preference unit
+tests passed; 23 controlled API cases (including actual ASGI transport and
+the existing route regressions) passed with test auth/provider dependencies;
+7 controlled actual AuthService method cases passed with controlled SQL and
+session-fence boundaries. These are not full pytest, frontend, PostgreSQL,
+or real signed-session acceptance. TypeScript component regressions and a
+real PostgreSQL concurrent CAS/generic-patch/revocation regression are authored
+but unexecuted here. Execute
+`pytest tests/integration/test_account_model_preferences_postgres.py -q`
+against an already migrated local disposable database named
+`karen_account_preferences_test` with
+`KAREN_TEST_DISPOSABLE_DATABASE=1` and
+`KAREN_TEST_ACCOUNT_PREFERENCES_DATABASE_URL`; never point it at production.
+Full applicable exact-head checks, independent review, caller/API
+compatibility census, real signed-in browser and runtime verification remain
+merge/acceptance gates. No unrelated provider qualification requested in this
+development slice. Next: canonical workspace preference owner and its
+revision/scoped inheritance projection, followed by specialized Expression
+role mappings. No specialized model binding, inference, plugin, provider,
+or production activation in this slice. PRODUCTION HOLD.

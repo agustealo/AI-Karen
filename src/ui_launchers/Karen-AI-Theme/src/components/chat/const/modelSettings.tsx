@@ -1,5 +1,6 @@
 import { useCallback } from 'react';
-import { apiClient } from '@/lib/api';
+import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope } from '@/lib/api';
+import { authService } from '@/lib/auth';
 import { formatModelSwitchError } from '@/lib/model-switch-errors';
 import type { NormalizedRuntimeInventory } from '@/lib/model-runtime-inventory';
 import type {
@@ -24,6 +25,14 @@ type SetStringState = React.Dispatch<React.SetStateAction<string>>;
 type SetBooleanState = React.Dispatch<React.SetStateAction<boolean>>;
 
 const MODEL_SELECTION_ENDPOINT = '/api/settings/model-selection';
+
+interface ModelSelectionReceipt {
+  role: 'conversation';
+  revision: number;
+  runtime_authorized: false;
+  status?: string;
+  model_selection: { provider: string | null; model: string | null };
+}
 
 const cleanString = (value: unknown): string => {
   return typeof value === 'string' ? value.trim() : '';
@@ -148,13 +157,37 @@ export function useModelSettings() {
       setIsUpdatingModelSelection(true);
 
       try {
-        await apiClient.put<{ status: string; model_selection: { provider: string; model: string } }>(
+        const actor = authService.getCurrentUser();
+        const scope = actor && captureApiPrincipalScope(actor.tenant_id, actor.user_id);
+        if (!scope) throw new Error('Sign in to save your model preference.');
+        const current = await apiClient.get<ModelSelectionReceipt>(MODEL_SELECTION_ENDPOINT, scope);
+        if (!isCurrentApiPrincipalScope(scope)) {
+          throw new Error('Authenticated request scope changed.');
+        }
+        if (current.role !== 'conversation' || current.runtime_authorized !== false ||
+            !Number.isSafeInteger(current.revision) || current.revision < 0 ||
+            current.revision >= Number.MAX_SAFE_INTEGER) {
+          throw new Error('Karen could not verify the current model preference revision.');
+        }
+        const saved = await apiClient.put<ModelSelectionReceipt>(
           MODEL_SELECTION_ENDPOINT,
           {
             provider: requestedProviderId,
             model: requestedModelId,
+            expected_revision: current.revision,
           },
+          {},
+          scope,
         );
+        if (!isCurrentApiPrincipalScope(scope)) {
+          throw new Error('Authenticated request scope changed.');
+        }
+        if (saved.status !== 'success' || saved.role !== 'conversation' ||
+            saved.runtime_authorized !== false || saved.revision !== current.revision + 1 ||
+            saved.model_selection?.provider !== requestedProviderId ||
+            saved.model_selection?.model !== requestedModelId) {
+          throw new Error('Karen could not confirm the saved model preference. Refresh your settings.');
+        }
 
         // This saves user preference only. The backend runtime still owns
         // provider eligibility, actual model selection and fallback reporting.

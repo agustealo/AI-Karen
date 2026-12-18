@@ -22,6 +22,7 @@ from ai_karen_engine.database.models import (
     TenantConversation,
     TenantMemoryEntry,
 )
+from ai_karen_engine.services.account_model_preferences import patch_account_preferences
 from ai_karen_engine.utils.auth import create_session, validate_session
 
 logger = logging.getLogger(__name__)
@@ -198,7 +199,7 @@ class UserService(BaseService):
                     tenant_id=tenant_id,
                     email=email,
                     roles=roles or ["user"],
-                    preferences=preferences or self._get_default_preferences(),
+                    preferences=patch_account_preferences({}, preferences or self._get_default_preferences()),
                     is_active=True,
                 )
 
@@ -327,14 +328,15 @@ class UserService(BaseService):
                 user_id = uuid.UUID(user_id)
 
             with self._get_session() as session:
-                user = session.query(AuthUser).filter(AuthUser.id == user_id).first()
+                user = (
+                    session.query(AuthUser).filter(AuthUser.id == user_id)
+                    .with_for_update().populate_existing().first()
+                )
                 if not user:
                     raise UserNotFoundError(f"AuthUser {user_id} not found")
 
-                # Merge preferences
-                current_preferences = user.preferences or {}
-                current_preferences.update(preferences)
-                user.preferences = current_preferences
+                # Compatibility writer must not bypass the reserved preference CAS.
+                user.preferences = patch_account_preferences(user.preferences, preferences)
                 user.updated_at = datetime.now(timezone.utc)
 
                 session.commit()

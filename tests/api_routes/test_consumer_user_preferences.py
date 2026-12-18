@@ -8,6 +8,10 @@ from fastapi import HTTPException
 
 from ai_karen_engine.api_routes.system import settings as settings_routes
 from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.services.account_model_preferences import (
+    AccountPreferenceScopeError,
+    patch_account_preferences,
+)
 
 
 class FakeAuthService:
@@ -36,7 +40,19 @@ class FakeAuthService:
         preferences: Dict[str, Any],
         *,
         merge: bool = True,
+        expected_tenant_id: str | None = None,
+        expected_model_selection_revision: int | None = None,
+        account_preference_context=None,
     ):
+        if expected_model_selection_revision is not None:
+            assert account_preference_context.require_authenticated_user().user_id == user_id
+            assert account_preference_context.require_authenticated_user().tenant_id == expected_tenant_id
+        if expected_tenant_id is not None and expected_tenant_id != self.account.tenant_id:
+            raise AccountPreferenceScopeError("Account scope changed")
+        current = patch_account_preferences(
+            self.account.preferences, preferences,
+            expected_model_selection_revision=expected_model_selection_revision,
+        )
         self.preference_updates.append(
             {
                 "user_id": user_id,
@@ -44,11 +60,11 @@ class FakeAuthService:
                 "merge": merge,
             }
         )
-        current = dict(self.account.preferences)
-        if merge:
-            current.update(preferences)
-        else:
-            current = dict(preferences)
+        if expected_model_selection_revision is not None:
+            self.preference_updates[-1].update(
+                expected_tenant_id=expected_tenant_id,
+                expected_model_selection_revision=expected_model_selection_revision,
+            )
         self.account.preferences = current
         return self.account
 
@@ -259,7 +275,7 @@ async def test_user_model_selection_save_is_scoped_and_preserves_other_preferenc
         lambda: SimpleNamespace(get_provider=lambda name: SimpleNamespace(enabled=True) if name == "ollama" else None),
     )
     response = await settings_routes.update_user_model_selection(
-        settings_routes.ModelSelectionSettings(provider="ollama", model="local-model"),
+        settings_routes.ModelSelectionSettings(expected_revision=0, provider="ollama", model="local-model"),
         _principal(),
     )
     assert response["status"] == "success"
@@ -267,6 +283,8 @@ async def test_user_model_selection_save_is_scoped_and_preserves_other_preferenc
         "user_id": "11111111-1111-1111-1111-111111111111",
         "preferences": {"model_selection": {"provider": "ollama", "model": "local-model"}},
         "merge": True,
+        "expected_tenant_id": "tenant-a",
+        "expected_model_selection_revision": 0,
     }
     assert service.account.preferences["notifications"]["enabled"] is False
 
@@ -286,7 +304,7 @@ async def test_user_model_selection_rejects_unregistered_provider(monkeypatch):
     )
     with pytest.raises(HTTPException) as exc:
         await settings_routes.update_user_model_selection(
-            settings_routes.ModelSelectionSettings(provider="unknown", model="model"),
+            settings_routes.ModelSelectionSettings(expected_revision=0, provider="unknown", model="model"),
             _principal(),
         )
     assert exc.value.status_code == 422
@@ -310,7 +328,7 @@ async def test_user_model_selection_rejects_disabled_provider(monkeypatch):
     )
     with pytest.raises(HTTPException) as exc:
         await settings_routes.update_user_model_selection(
-            settings_routes.ModelSelectionSettings(provider="disabled", model="model"),
+            settings_routes.ModelSelectionSettings(expected_revision=0, provider="disabled", model="model"),
             _principal(),
         )
     assert exc.value.status_code == 422
@@ -342,8 +360,7 @@ async def test_model_selection_rejects_unknown_model_from_explicit_provider_cata
 
     with pytest.raises(HTTPException) as error:
         await settings_routes.update_user_model_selection(
-            settings_routes.ModelSelectionSettings(
-                provider="cloud-provider", model="invented-model"
+            settings_routes.ModelSelectionSettings(expected_revision=0, provider="cloud-provider", model="invented-model"
             ),
             _principal(),
         )
@@ -375,8 +392,7 @@ async def test_model_selection_accepts_registered_model_without_writing_shared_s
         ),
     )
     response = await settings_routes.update_user_model_selection(
-        settings_routes.ModelSelectionSettings(
-            provider="cloud-provider", model="authorized-model"
+        settings_routes.ModelSelectionSettings(expected_revision=0, provider="cloud-provider", model="authorized-model"
         ),
         _principal(),
     )
@@ -390,6 +406,8 @@ async def test_model_selection_accepts_registered_model_without_writing_shared_s
             }
         },
         "merge": True,
+        "expected_tenant_id": "tenant-a",
+        "expected_model_selection_revision": 0,
     }]
     assert service.account.preferences["behavior"]["memoryDepth"] == "long"
 
@@ -415,10 +433,19 @@ async def test_personal_model_preferences_remain_isolated_across_users_and_reloa
         async def get_user_by_id(self, user_id):
             return records.get(user_id)
 
-        async def update_user_preferences(self, user_id, preferences, *, merge=True):
-            writes.append((user_id, preferences, merge))
+        async def update_user_preferences(
+            self, user_id, preferences, *, merge=True,
+            expected_tenant_id=None, expected_model_selection_revision=None,
+            account_preference_context=None,
+        ):
+            assert account_preference_context.require_authenticated_user().user_id == user_id
             current = records[user_id]
-            current.preferences = {**current.preferences, **preferences}
+            assert expected_tenant_id == current.tenant_id
+            current.preferences = patch_account_preferences(
+                current.preferences, preferences,
+                expected_model_selection_revision=expected_model_selection_revision,
+            )
+            writes.append((user_id, preferences, merge))
             return current
 
     async def fake_get_auth_service():
@@ -443,7 +470,7 @@ async def test_personal_model_preferences_remain_isolated_across_users_and_reloa
     )
 
     await settings_routes.update_user_model_selection(
-        settings_routes.ModelSelectionSettings(provider="ollama", model="model-a"),
+        settings_routes.ModelSelectionSettings(expected_revision=0, provider="ollama", model="model-a"),
         first,
     )
     first_reload = await settings_routes.get_settings(defaults, first)
@@ -492,7 +519,8 @@ async def test_invalid_saved_model_pair_never_mixes_with_defaults(monkeypatch, s
         "default-provider", "default-model",
     )
     assert await settings_routes.get_user_model_selection(_principal()) == {
-        "state": "invalid", "model_selection": {"provider": None, "model": None},
+        "role": "conversation", "revision": 0, "runtime_authorized": False,
+        "state": "invalid", "mode": "invalid", "model_selection": {"provider": None, "model": None},
     }
 
 
@@ -515,12 +543,14 @@ async def test_account_model_selection_http_read_and_reset(monkeypatch):
     app = FastAPI()
     app.include_router(settings_routes.router)
     app.dependency_overrides[settings_routes.get_current_user] = _principal
+    app.dependency_overrides[settings_routes.get_current_user_with_session_witness] = _principal
     endpoint = "/api/settings/model-selection"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         before = await client.get(endpoint)
         assert before.status_code == 200
         assert before.json() == {
-            "state": "automatic", "model_selection": {"provider": None, "model": None},
+            "role": "conversation", "revision": 0, "runtime_authorized": False,
+            "state": "automatic", "mode": "inherit", "model_selection": {"provider": None, "model": None},
         }
         for invalid in (
             {}, {"provider": None}, {"model": None},
@@ -531,24 +561,53 @@ async def test_account_model_selection_http_read_and_reset(monkeypatch):
             {"provider": "ollama", "model": "model", "credential_id": "untrusted"},
             {"provider": "ollama", "model": "model", "user_id": "other-owner"},
         ):
-            denied = await client.put(endpoint, json=invalid)
+            denied = await client.put(endpoint, json={**invalid, "expected_revision": 0})
             assert denied.status_code == 422
         assert service.preference_updates == []
-        saved = await client.put(endpoint, json={"provider": "ollama", "model": "model"})
+        for revision in (None, True, -1, "0", 2**53 - 1):
+            denied = await client.put(endpoint, json={
+                "provider": "ollama", "model": "model", "expected_revision": revision,
+            })
+            assert denied.status_code == 422
+        missing = await client.put(endpoint, json={"provider": "ollama", "model": "model"})
+        assert missing.status_code == 422
+        saved = await client.put(endpoint, json={
+            "provider": "ollama", "model": "model", "expected_revision": 0,
+        })
+        stale = await client.put(endpoint, json={
+            "provider": "ollama", "model": "other", "expected_revision": 0,
+        })
+        assert stale.status_code == 409
+        assert stale.headers["cache-control"] == "private, no-store"
         read = await client.get(endpoint)
-        cleared = await client.put(endpoint, json={"provider": None, "model": None})
+        cleared = await client.put(endpoint, json={
+            "provider": None, "model": None, "expected_revision": 1,
+        })
+        replay = await client.put(endpoint, json={
+            "provider": "ollama", "model": "model", "expected_revision": 0,
+        })
+        assert replay.status_code == 409
         after = await client.get(endpoint)
     for receipt in (before, saved, read, cleared, after):
         assert receipt.status_code == 200
         assert receipt.headers["cache-control"] == "private, no-store"
     assert read.json() == {
-        "state": "saved", "model_selection": {"provider": "ollama", "model": "model"},
+        "role": "conversation", "revision": 1, "runtime_authorized": False,
+        "state": "saved", "mode": "custom", "model_selection": {"provider": "ollama", "model": "model"},
     }
-    assert cleared.json() == {"status": "success", "model_selection": {"provider": None, "model": None}}
-    assert after.json() == before.json()
+    assert saved.json() == {
+        "role": "conversation", "revision": 1, "runtime_authorized": False,
+        "status": "success", "mode": "custom", "model_selection": {"provider": "ollama", "model": "model"},
+    }
+    assert cleared.json() == {
+        "role": "conversation", "revision": 2, "runtime_authorized": False,
+        "status": "success", "mode": "inherit", "model_selection": {"provider": None, "model": None},
+    }
+    assert after.json() == {**before.json(), "revision": 2}
     assert service.account.preferences == {
         "notifications": {"enabled": False},
         "model_selection": {"provider": None, "model": None},
+        "model_selection_revision": 2,
     }
     assert len(service.preference_updates) == 2
     assert all(row["user_id"] == _principal().user_id and row["merge"] is True
@@ -571,7 +630,82 @@ async def test_account_model_reset_does_not_confirm_unpersisted_receipt(monkeypa
     monkeypatch.setattr(service, "update_user_preferences", not_persisted)
     with pytest.raises(HTTPException) as error:
         await settings_routes.update_user_model_selection(
-            settings_routes.ModelSelectionSettings(provider=None, model=None), _principal(),
+            settings_routes.ModelSelectionSettings(expected_revision=0, provider=None, model=None), _principal(),
         )
     assert error.value.status_code == 503
     assert service.account.preferences["model_selection"]["model"] == "old-model"
+
+
+
+@pytest.mark.asyncio
+async def test_model_preference_scope_is_revalidated_by_writer(monkeypatch):
+    service = FakeAuthService()
+    original = service.update_user_preferences
+
+    async def changed_scope(*args, **kwargs):
+        service.account.tenant_id = "tenant-b"
+        return await original(*args, **kwargs)
+
+    async def fake_get_auth_service():
+        return service
+
+    monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    monkeypatch.setattr(service, "update_user_preferences", changed_scope)
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.update_user_model_selection(
+            settings_routes.ModelSelectionSettings(
+                provider=None, model=None, expected_revision=0,
+            ), _principal(),
+        )
+    assert denied.value.status_code == 403
+    assert service.preference_updates == []
+    assert service.account.preferences == {}
+
+
+@pytest.mark.asyncio
+async def test_corrupt_model_preference_revision_cannot_be_reset(monkeypatch):
+    service = FakeAuthService(preferences={"model_selection_revision": True})
+
+    async def fake_get_auth_service():
+        return service
+
+    monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    with pytest.raises(HTTPException) as unavailable:
+        await settings_routes.get_user_model_selection(_principal())
+    assert unavailable.value.status_code == 503
+    with pytest.raises(HTTPException) as rejected:
+        await settings_routes.update_user_model_selection(
+            settings_routes.ModelSelectionSettings(
+                provider=None, model=None, expected_revision=0,
+            ), _principal(),
+        )
+    assert rejected.value.status_code == 503
+    assert service.preference_updates == []
+    assert service.account.preferences == {"model_selection_revision": True}
+
+
+
+@pytest.mark.asyncio
+async def test_model_preference_write_requires_original_session_dependency(monkeypatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    service = FakeAuthService()
+
+    async def fake_get_auth_service():
+        return service
+
+    async def no_verified_session():
+        raise HTTPException(status_code=401, detail="Verified authentication required")
+
+    monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    app = FastAPI()
+    app.include_router(settings_routes.router)
+    app.dependency_overrides[settings_routes.get_current_user] = _principal
+    app.dependency_overrides[settings_routes.get_current_user_with_session_witness] = no_verified_session
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.put("/api/settings/model-selection", json={
+            "provider": None, "model": None, "expected_revision": 0,
+        })
+    assert response.status_code == 401
+    assert service.preference_updates == []
