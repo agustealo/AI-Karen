@@ -1138,3 +1138,13 @@ bindings and existing model capability qualification resolution; implement
 custom definition editing through the existing versioned catalog, then route
 qualified specialized selections through canonical CORTEX/RuntimePolicy/
 Model Runtime without granting execution from a preference. PRODUCTION HOLD.
+
+
+### KEXPR-01D3 — Discovery isolation
+
+Catalog discovery is metadata-only, even when capability registration is
+incomplete. Remove the all-or-nothing system capability check from the
+authenticated list path. Definition mutation validation, preference mutation
+validation, original session fencing and runtime admission remain unchanged.
+This does not establish availability or qualify any model. Regression authored
+for an empty registry and unchanged mutation denial; execution pending.

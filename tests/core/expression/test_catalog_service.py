@@ -131,3 +131,19 @@ async def test_role_management_readback_intersects_current_and_original_roles(ha
     restricted = await service.get_preferences(context=context, definition_scope="personal",
                                                expression_id="editorial")
     assert restricted.can_manage_personal and not restricted.can_manage_workspace
+
+
+@pytest.mark.asyncio
+async def test_discovery_survives_missing_optional_capability_registration(harness, monkeypatch):
+    context, _, _, fence, repo, committed = harness
+    registry = CapabilityRegistry()
+    monkeypatch.setattr(module, "get_capability_registry", lambda: registry)
+    records = await ExpressionCatalogService(repo).list_visible(context=context)
+    assert {row.definition.expression_id for row in records} == {
+        "conversation", "coding", "reasoning", "decision", "research", "image-analysis"
+    }
+    assert fence.await_count == 1 and committed == [True]
+    # Discovery must not relax validation of newly authored references.
+    with pytest.raises(ValueError):
+        await ExpressionCatalogService(repo).put(context=context, **fields())
+    assert not repo.put.await_count

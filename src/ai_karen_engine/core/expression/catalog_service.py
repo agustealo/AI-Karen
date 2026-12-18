@@ -91,12 +91,10 @@ class ExpressionCatalogService:
             custom = await self._repository.list_visible(
                 session, tenant_id=tenant, actor_id=actor,
             )
+            # Discovery is metadata-only. Missing capability registrations
+            # must not hide unrelated definitions or prevent their management.
+            # Mutation validation and runtime admission remain separate.
             system = system_expressions()
-            try:
-                for record in system:
-                    record.definition.validate_capability_references(get_capability_registry())
-            except ValueError as exc:
-                raise RuntimeError("System Expression capability registration unavailable") from exc
             return discover_expressions(
                 (*system, *custom), tenant_id=tenant, user_id=actor,
             )
