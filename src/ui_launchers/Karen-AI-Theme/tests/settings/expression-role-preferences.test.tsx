@@ -66,7 +66,7 @@ describe('Expression role preference editor', () => {
     expect(screen.getByRole('option', { name: 'Coding · System' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'Coding · Personal' })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: 'Conversation · System' })).not.toBeInTheDocument();
-    expect(screen.getByText('Registered')).toBeInTheDocument();
+    expect(screen.getByText('Catalog ready')).toBeInTheDocument();
     expect(screen.getByText('Registration does not verify model qualification or runtime readiness.')).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Preference mode'), { target: { value: 'custom' } });
     fireEvent.change(screen.getByLabelText('Shared provider'), { target: { value: 'ollama' } });
