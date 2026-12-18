@@ -87,7 +87,7 @@ describe('settings UX ownership contract', () => {
 
   it('does not fabricate an enabled expression engine after an unavailable inventory', () => {
     expect(expression).toContain("setLoadError('Karen could not load expression settings");
-    expect(expression).toContain("if (loadError || !exprSettings || !modelSettings)");
+    expect(expression).toContain("if (loadError || inventoryError || !exprSettings || !modelSettings)");
     expect(expression).toContain('Expression settings unavailable');
     expect(expression).toContain('Retry loading expression settings');
     expect(expression).toContain('const currentEngineConfig = exprSettings.engines?.[activeEngine]');
@@ -172,6 +172,15 @@ describe('settings UX ownership contract', () => {
 
 
 describe('Expression shared settings boundary', () => {
+  it('mounts roles under the existing authenticated Expression settings surface and shares inventory', () => {
+    expect(expression).toContain('<ExpressionRolePreferences principalScope={scope} inventory={modelSettings}');
+    expect(expression).toContain('captureApiPrincipalScope(user.tenant_id, user.user_id)');
+    expect(expression).toContain("apiClient.get<RuntimeSettingsResponse>('/api/settings/model', scope)");
+    expect(expression).toContain("apiClient.get<ExpressionSettingsResponse>('/api/settings/model/expression', scope)");
+    expect(expression).toContain('isCurrentApiPrincipalScope(scope)');
+    expect(expression).toContain("{ redirect: 'error' }, scope");
+  });
+
   it('takes write availability from the backend and does not offer phantom engine steps', () => {
     expect(expression).toContain('exprSettings?.can_manage_runtime === true');
     expect(expression).not.toContain('user?.roles');

@@ -122,6 +122,7 @@ async def test_specialized_role_preferences_cas_inheritance_and_fences(monkeypat
         assert contenders[2] is True
         inherited = await get(a)
         assert inherited.workspace.revision == 1 and inherited.desired.mode == "automatic"
+        assert inherited.can_manage_personal and inherited.can_manage_workspace
         assert not await manager.update_tenant(tenant, {"settings": {EXPRESSION_MODEL_PREFERENCES_KEY: {}}})
         await put(a, "automatic", 0, scope="personal")
         assert (await get(b)).personal.state == "absent"

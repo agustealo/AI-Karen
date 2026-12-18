@@ -87,6 +87,8 @@ async def test_role_preference_http_contract(monkeypatch):
         assert response.status_code == 200
         assert response.headers["cache-control"] == "private, no-store"
         assert response.json()["desired"]["mode"] == "disabled"
+        assert response.json()["can_manage_personal"] is False
+        assert response.json()["can_manage_workspace"] is False
         assert response.json()["runtime_authorized"] is False
         for change in ({"expected_revision": True}, {"expected_definition_version": 0},
                        {"tenant_id": str(uuid4())}, {"user_id": str(uuid4())},

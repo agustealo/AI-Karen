@@ -135,7 +135,7 @@ export default function SettingsDialog({
       {
         id: 'expression',
         label: 'Expression',
-        description: 'Review how Karen routes reasoning and responses between configured engines and fallbacks.',
+        description: 'Configure saved Expression preferences for specialized work and review shared engine routing and fallbacks.',
         icon: Sparkles,
         render: () => <ExpressionSettings />,
       },

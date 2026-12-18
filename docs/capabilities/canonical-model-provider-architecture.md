@@ -1069,3 +1069,72 @@ private connection catalog and capability-specific eligibility with existing
 runtime/policy owners, then prove authenticated selection/execution. Do not
 present these definitions on a live composer or claim consumer readiness
 before that evidence. PRODUCTION HOLD.
+
+
+## KEXPR-01D2 — Scoped Expression preference settings UI (development candidate)
+
+Verified baseline draft PR #1602 head
+`19cdf0255b92ec074c2fe8f8b7f2936e006fb136`, base main
+`204e2d8de5789e66d45fd7ac70d5bc70c0fc7569`. Extend the existing
+Models & Runtime / Expression settings page rather than add a composer,
+router, parallel settings authority or navigation owner. The page is keyed
+to the authenticated tenant/user/session revision; both shared engine and
+specialized requests use the existing scoped API client. Verified the
+existing Next catch-all uses the canonical backend proxy, whose retries
+are restricted to safe reads. No new proxy route. Shared engine configuration
+and the role editor share one normalized provider inventory. An engine or
+inventory error does not erase the independent definition catalog; shared
+engine writes use principal-scoped transport and confirm their readback.
+
+The catalog presents exact system/workspace/personal identity, definition
+lifecycle and registered capability references, excludes Conversation
+from specialized edits, and never implies provider qualification. The
+selected role reads its exact current preference receipt, displays
+personal/workspace saved choices and backend-resolved desired preference
+(with source-specific stale/disabled explanations), and edits one scope
+using its observed definition version and preference revision. Inherit,
+disabled, automatic and custom are supported; stale bindings can be explicitly
+rebound. The backend now returns `can_manage_personal` and
+`can_manage_workspace` on preference receipts, calculated from the
+intersection of original and current locked account RBAC claims; workspace
+management is false for a personal definition. These booleans are
+configuration affordances only; mutation revalidates authorization and no
+runtime grant is conveyed. Client rejects missing, contradictory, wrong-scope,
+wrong-version or unconfirmed receipts; no localStorage, browser preference
+authority, blind write retry or duplicate mutation. An ambiguous save
+requires explicit catalog reload. Old principal/role/provider responses
+cannot alter a newly selected context.
+
+Custom choices reuse the existing enabled shared-provider inventory and
+the canonical selected-provider model-discovery endpoint, with Ollama's
+installed-inventory filter and catalog-only notices; discovery runs only
+on explicit refresh. No arbitrary endpoint or credential input, model
+download or inference. Manual model ID entry requires the existing provider
+manual-entry affordance. Unknown saved IDs remain visible as unverified but
+are not treated as discovered models. Policy/qualification/operational
+readiness are separate; saved preference is not the running model.
+Personal Vault connection binding, custom definition creation/edit UI,
+composer activation, qualified role-specific runtime dispatch, decision
+model integration, image/video/music generation and Transformers plugin
+are not delivered by this checkpoint. This remains a settings-only
+development surface under PRODUCTION HOLD.
+
+Focused development proof: modified Python code and regressions compile;
+53 controlled ASGI definition/preference requests pass through actual
+backend routes/service/repository with controlled SQL/auth/config dependencies,
+including original/current-role management projections, personal-target
+workspace denial, and all previous scoped binding cases. Six authored
+frontend transport-contract cases pass using Node's TypeScript type-strip
+execution and an assertion adapter (not TypeScript compiler or Vitest).
+Added React component regressions for scoped exact save, read-only workspace,
+unknown receipt/reload, provider request races and changed principal;
+updated existing source ownership tests and backend service/API/real database
+tests. Frontend dependency installation/typecheck, Vitest jsdom, real
+PostgreSQL and signed-in browser checks are unexecuted in this cloud checkout,
+not passed. No unrelated real provider/Ollama test requested. Full applicable
+exact-head CI, independent review, actual DB/browser and qualification remain
+merge/acceptance gates. Next: integrate only governed personal-connection
+bindings and existing model capability qualification resolution; implement
+custom definition editing through the existing versioned catalog, then route
+qualified specialized selections through canonical CORTEX/RuntimePolicy/
+Model Runtime without granting execution from a preference. PRODUCTION HOLD.

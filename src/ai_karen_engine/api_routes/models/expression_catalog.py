@@ -155,6 +155,8 @@ class PreferenceReceipt(BaseModel):
     workspace: BindingReceipt
     desired: PreferenceChoice
     source: Literal["personal", "workspace", "default", "definition_disabled", "stale_binding"]
+    can_manage_personal: bool
+    can_manage_workspace: bool
     # This is configured intent, not effective model or authorization.
     runtime_authorized: Literal[False] = False
 
@@ -173,7 +175,8 @@ def _preference_receipt(projection: PreferenceProjection) -> PreferenceReceipt:
         definition_scope=projection.definition_scope, expression_id=projection.expression_id,
         definition_version=projection.definition_version, personal=_binding_receipt(projection.personal),
         workspace=_binding_receipt(projection.workspace), desired=_choice(projection.desired),
-        source=projection.source,
+        source=projection.source, can_manage_personal=projection.can_manage_personal,
+        can_manage_workspace=projection.can_manage_workspace,
     )
 
 

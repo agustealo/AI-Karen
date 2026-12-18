@@ -103,3 +103,31 @@ async def test_list_reports_foundational_definition_from_system(harness):
         ("system", name) for name in ("conversation", "coding", "reasoning", "decision", "research", "image-analysis")
     }
     assert fence.await_count == 1 and committed == [True]
+
+
+@pytest.mark.asyncio
+async def test_role_management_readback_intersects_current_and_original_roles(harness):
+    from ai_karen_engine.core.expression.catalog import ScopedExpression
+    from ai_karen_engine.core.expression.contracts import ExpressionDefinition
+
+    context, account, _, _, repo, _ = harness
+    service = ExpressionCatalogService(repo)
+    repo.read_preference_containers = AsyncMock(return_value=({}, {}))
+    base = dict(context=context, definition_scope="system", expression_id="coding")
+    personal = await service.get_preferences(**base)
+    assert personal.can_manage_personal and not personal.can_manage_workspace
+    context.authenticated_user.roles = ["admin", "user"]
+    # An already-issued admin claim is insufficient after demotion.
+    demoted = await service.get_preferences(**base)
+    assert demoted.can_manage_personal and not demoted.can_manage_workspace
+    account.roles = ["admin", "user"]
+    workspace = await service.get_preferences(**base)
+    assert workspace.can_manage_personal and workspace.can_manage_workspace
+    from uuid import UUID
+    repo.get_visible_for_binding = AsyncMock(return_value=ScopedExpression(
+        ExpressionDefinition("editorial", 1, "Editorial", "Write"),
+        "personal", UUID(context.tenant_id), UUID(context.user_id),
+    ))
+    restricted = await service.get_preferences(context=context, definition_scope="personal",
+                                               expression_id="editorial")
+    assert restricted.can_manage_personal and not restricted.can_manage_workspace

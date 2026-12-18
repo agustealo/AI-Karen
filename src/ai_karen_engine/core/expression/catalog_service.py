@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from uuid import UUID
 from typing import Literal
 
@@ -40,12 +41,14 @@ def _identity(context: ChatExecutionContext) -> tuple[UUID, UUID]:
 async def _authorize(
     session: AsyncSession, context: ChatExecutionContext, *,
     permission: Permission | None = None, workspace_write: bool = False,
-) -> None:
+    project_management: bool = False,
+) -> frozenset[Permission]:
     # Reuse the original signed-session fence. Keep its account/session locks
     # until the metadata read or write commits; no second auth mechanism.
     await context.revalidate_runtime_attachment_session(db_session=session)
     principal = context.require_authenticated_user()
-    if permission is not None:
+    allowed: frozenset[Permission] = frozenset()
+    if permission is not None or project_management:
         manager = get_rbac_manager()
         auth = await get_auth_service()
         account = await auth.lock_user_account_in_transaction(
@@ -58,8 +61,11 @@ async def _authorize(
             user_id=str(account.id), tenant_id=str(account.tenant_id),
             roles=[str(getattr(role, "value", role)) for role in account.roles],
         )
-        if not (manager.has_permission(principal, permission)
-                and manager.has_permission(fresh, permission)):
+        allowed = frozenset(
+            candidate for candidate in (Permission.EXPRESSION_MANAGE_OWN, Permission.EXPRESSION_MANAGE_WORKSPACE)
+            if manager.has_permission(principal, candidate) and manager.has_permission(fresh, candidate)
+        )
+        if permission is not None and permission not in allowed:
             raise PermissionError("Expression management permission denied")
     # Workspace writers take the exclusive tenant lock directly. Never
     # upgrade two simultaneous shared locks into an exclusive lock.
@@ -71,6 +77,7 @@ async def _authorize(
     """), {"tenant": principal.tenant_id})).scalar_one_or_none()
     if active is None:
         raise PermissionError("Tenant unavailable")
+    return allowed
 
 
 class ExpressionCatalogService:
@@ -152,14 +159,15 @@ class ExpressionCatalogService:
     ) -> PreferenceProjection:
         tenant, actor = _identity(context)
         async with async_transaction_scope(str(tenant), user_id=str(actor)) as session:
-            await _authorize(session, context)
+            allowed = await _authorize(session, context, project_management=True)
             record = await self._binding_target(session, tenant=tenant, actor=actor,
                                                definition_scope=definition_scope, expression_id=expression_id)
             personal, workspace = await self._repository.read_preference_containers(
                 session, tenant_id=tenant, actor_id=actor,
             )
-            return project_preferences(record, personal_container=personal, workspace_container=workspace,
-                                       tenant_id=tenant, actor_id=actor)
+            projection = project_preferences(record, personal_container=personal, workspace_container=workspace,
+                                             tenant_id=tenant, actor_id=actor)
+            return self._with_management(projection, allowed)
 
     async def put_preference(
         self, *, context: ChatExecutionContext, definition_scope: Scope, expression_id: str,
@@ -172,8 +180,8 @@ class ExpressionCatalogService:
         permission = (Permission.EXPRESSION_MANAGE_OWN if preference_scope == "personal"
                       else Permission.EXPRESSION_MANAGE_WORKSPACE)
         async with async_transaction_scope(str(tenant), user_id=str(actor)) as session:
-            await _authorize(session, context, permission=permission,
-                             workspace_write=preference_scope == "workspace")
+            allowed = await _authorize(session, context, permission=permission,
+                                       workspace_write=preference_scope == "workspace", project_management=True)
             record = await self._binding_target(session, tenant=tenant, actor=actor,
                                                definition_scope=definition_scope, expression_id=expression_id)
             personal, workspace = await self._repository.read_preference_containers(
@@ -213,7 +221,16 @@ class ExpressionCatalogService:
             "definition_version": projection.definition_version, "revision": binding.revision,
             "correlation_id": context.correlation_id,
         })
-        return projection
+        return self._with_management(projection, allowed)
+
+    @staticmethod
+    def _with_management(projection: PreferenceProjection, allowed: frozenset[Permission]) -> PreferenceProjection:
+        return replace(
+            projection,
+            can_manage_personal=Permission.EXPRESSION_MANAGE_OWN in allowed,
+            can_manage_workspace=(projection.definition_scope != "personal"
+                                  and Permission.EXPRESSION_MANAGE_WORKSPACE in allowed),
+        )
 
 
 class ExpressionNotFound(LookupError):

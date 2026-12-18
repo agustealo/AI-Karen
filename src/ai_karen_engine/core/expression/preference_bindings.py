@@ -142,6 +142,10 @@ class PreferenceProjection:
     workspace: PreferenceBinding
     desired: ExpressionPreference
     source: Literal["personal", "workspace", "default", "definition_disabled", "stale_binding"]
+    # Defaults deliberately deny editing; only the authenticated catalog
+    # service may project the current management permissions.
+    can_manage_personal: bool = False
+    can_manage_workspace: bool = False
 
 
 def project_preferences(
