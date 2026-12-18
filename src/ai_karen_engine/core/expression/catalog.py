@@ -29,8 +29,10 @@ class ScopedExpression:
             valid = isinstance(self.tenant_id, UUID) and isinstance(self.user_id, UUID)
         else:
             valid = False
-        if not valid:
+        if not valid or any(value is not None and value.int == 0 for value in (self.tenant_id, self.user_id)):
             raise ValueError("Invalid Expression ownership")
+        if self.definition.expression_id == "automatic":
+            raise ValueError("Automatic is a selection mode, not a definition")
         if self.definition.expression_id == "conversation" and (
             self.scope != "system" or not self.enabled
         ):
@@ -50,7 +52,8 @@ def discover_expressions(
     Visibility does not imply capability availability or execution authorization.
     Duplicate current identities fail closed rather than shadowing definitions.
     """
-    if not isinstance(tenant_id, UUID) or not isinstance(user_id, UUID):
+    if (not isinstance(tenant_id, UUID) or not isinstance(user_id, UUID)
+            or tenant_id.int == 0 or user_id.int == 0):
         raise ValueError("Authenticated scope required")
     visible = {}
     for record in records:

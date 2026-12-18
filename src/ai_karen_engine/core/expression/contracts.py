@@ -130,6 +130,9 @@ class EngineHealth:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+MAX_EXPRESSION_VERSION = 2**53 - 1  # Exact JSON integer in Python and browser clients.
+
+
 # Expressions declare applications of intelligence, not identities or executors.
 # Ownership and visibility must be resolved by the authenticated catalog.
 # An identifier is not proof of ownership or authorization.
@@ -149,10 +152,13 @@ class ExpressionDefinition:
             r"[a-z][a-z0-9_-]{0,95}", self.expression_id
         ):
             raise ValueError("Invalid Expression identifier")
-        if type(self.version) is not int or self.version < 1:
+        if type(self.version) is not int or not 1 <= self.version <= MAX_EXPRESSION_VERSION:
             raise ValueError("Invalid Expression version")
         for value, limit in ((self.name, 100), (self.purpose, 1000)):
-            if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            if (
+                not isinstance(value, str) or not value.strip() or len(value) > limit
+                or any(ord(char) < 32 or ord(char) == 127 for char in value)
+            ):
                 raise ValueError("Invalid Expression descriptive field")
         for group in (self.required_capabilities, self.optional_capabilities):
             if not isinstance(group, tuple) or len(group) > 32:

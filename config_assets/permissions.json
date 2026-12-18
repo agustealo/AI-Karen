@@ -31,6 +31,8 @@
         "audit:read",
         "card_studio:read",
         "card_studio:write",
+        "expression:manage_own",
+        "expression:manage_workspace",
         "channel.activate",
         "channel.deactivate",
         "channel.inspect",
@@ -75,6 +77,7 @@
       "permissions": [
         "card_studio:read",
         "card_studio:write",
+        "expression:manage_own",
         "channel.consent",
         "channel.link",
         "chat:use",

@@ -80,7 +80,10 @@ from ai_karen_engine.services.identity_vault.credential_vault_service import (
     get_credential_vault_service,
 )
 
+from ai_karen_engine.api_routes.models.expression_catalog import router as expression_catalog_router
+
 router = APIRouter(prefix="/settings/model", tags=["model-settings"])
+router.include_router(expression_catalog_router)
 LEGACY_OLLAMA_IN_STACK_URL = "http://ollama:11434"
 OLLAMA_HOST_RUNTIME = "host"
 OLLAMA_CONTAINER_RUNTIME = "container"

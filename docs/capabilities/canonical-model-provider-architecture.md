@@ -843,3 +843,39 @@ Development checkpoint: definition contract and reference validation added;
 catalog persistence, scoped discovery, foundational lifecycle enforcement,
 runtime consumption and consumer acceptance remain open. Focused tests authored,
 not yet executed. No production activation.
+
+## KEXPR-01B — Scoped durable Expression definitions (development candidate)
+
+Baseline PR #1602 head `a9254325ef7658e3730bd99987f2b5d74dc9a067`; main
+`204e2d8de5789e66d45fd7ac70d5bc70c0fc7569`. Reuse canonical PostgreSQL
+transactions, original signed-session witness, current locked account scope, and
+central RBAC. Migration 90 stores only current custom personal/workspace
+definition metadata, scoped by tenant and owner. Separate permissions authorize
+personal edits and workspace edits; the system Conversation definition is
+host-owned and Automatic is a selection mode. New definitions start at version
+1, updates compare-and-swap the observed version; disabling updates metadata
+rather than deleting or resetting the version. Limit 100 per scope. No direct
+Supabase client access, no second engine registry or model selection store,
+no credential/URL/permission payload. Canonical lifespan registers existing
+capability definitions before requests; registration is not readiness.
+
+GET /api/settings/model/expression/definitions and PUT
+/api/settings/model/expression/definitions/{scope}/{expression_id} return
+inert metadata with runtime_authorized=false. No composer activation, custom
+prompt instruction execution, role model preference, extension lifecycle,
+model download, or inference change. Only current revisions are retained;
+there is no historical-version or idempotent replay API. A lost successful
+response must be reconciled via GET, not blindly retried. Disabled metadata
+remains visible to the authorized settings catalog.
+
+Development evidence: Python compilation and permissions JSON validation;
+25 controlled ASGI checks using actual catalog service, repository and transport
+with a controlled session/SQL boundary. No real PostgreSQL or signed session
+proof claimed. Auth/RBAC, API and disposable PostgreSQL migration/RLS/CAS
+regressions authored; execute full applicable CI and independent review at
+merge readiness. Run the PostgreSQL proof on a fresh named
+`karen_expression_test` database only with
+`KAREN_TEST_DISPOSABLE_DATABASE=1` and
+`KAREN_TEST_EXPRESSION_DATABASE_URL` set to the local postgres DSN:
+`pytest tests/integration/test_expression_definitions_postgres.py -q`.
+Real browser and runtime availability proof pending. PRODUCTION HOLD.

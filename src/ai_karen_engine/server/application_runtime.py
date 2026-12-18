@@ -355,6 +355,11 @@ def create_application_lifespan(settings: Any):
             environment=str(getattr(settings, "environment", "development")),
         )
         try:
+            # Register existing declarative capability contracts before any
+            # extension or request can reference them. No model is loaded.
+            from ai_karen_engine.core.ai_runtime.default_capabilities import register_default_capabilities
+
+            register_default_capabilities()
             await on_startup(settings, app)
             # One Redis singleton, initialized before memory or session users
             # are attached to the application Runtime.

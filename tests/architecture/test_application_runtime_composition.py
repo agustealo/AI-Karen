@@ -61,3 +61,8 @@ def test_legacy_server_app_only_reexports_canonical_factory() -> None:
     assert "FastAPI(" not in source
     assert "create_application_lifespan" not in source
     assert "wire_routers(" not in source
+
+
+def test_application_registers_capability_definitions_before_request_admission() -> None:
+    source = APPLICATION_RUNTIME.read_text(encoding="utf-8")
+    assert source.index("register_default_capabilities()") < source.index("await on_startup(settings, app)")
