@@ -31,6 +31,12 @@ from ai_karen_engine.auth.rbac_middleware import (
     require_shared_provider_mutation as _require_shared_provider_mutation,
 )
 from ai_karen_engine.services.admin.admin_provider_service import AdminProviderService
+from ai_karen_engine.services.account_model_preferences import MAX_MODEL_SELECTION_REVISION, parse_model_selection_pair
+from ai_karen_engine.services.workspace_model_preferences import (
+    WorkspacePreferenceConflict,
+    WorkspacePreferenceStateError,
+    workspace_model_preference,
+)
 
 from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
 from fastapi.responses import JSONResponse
@@ -173,7 +179,16 @@ class ProviderPayload(BaseModel):
     safe_diagnostic_metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
+class WorkspaceModelPreferenceReceipt(BaseModel):
+    role: Literal["conversation"] = "conversation"
+    revision: int
+    mode: Literal["custom", "inherit", "invalid"]
+    model_selection: Dict[str, str | None]
+    runtime_authorized: Literal[False] = False
+
+
 class ModelSettingsResponse(BaseModel):
+    workspace_preference: WorkspaceModelPreferenceReceipt
     providers: List[ProviderPayload]
     selected_provider: str
     selected_model: str
@@ -186,6 +201,11 @@ class ModelSettingsResponse(BaseModel):
 
 
 class ModelSettingsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_workspace_revision: Optional[int] = Field(
+        default=None, strict=True, ge=0, lt=MAX_MODEL_SELECTION_REVISION,
+    )
+    workspace_mode: Optional[Literal["custom", "inherit"]] = None
     provider: Optional[str] = None
     model: Optional[str] = None
     base_url: Optional[str] = None
@@ -1003,7 +1023,11 @@ async def _build_payload_for_tenant(tenant_model_settings: Optional[Dict[str, An
     return await build_model_settings_payload()
 
 
-@router.get("", response_model=ModelSettingsResponse)
+def _workspace_settings_no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "private, no-store"
+
+
+@router.get("", response_model=ModelSettingsResponse, dependencies=[Depends(_workspace_settings_no_store)])
 async def get_model_settings(
     current_user: Any = Depends(get_current_user),
 ) -> Dict[str, Any]:
@@ -1026,10 +1050,10 @@ def _provider_write_conflict(manager: Any, provider_id: str) -> HTTPException:
     )
 
 
-@router.put("", response_model=ModelSettingsResponse)
+@router.put("", response_model=ModelSettingsResponse, dependencies=[Depends(_workspace_settings_no_store)])
 async def update_model_settings(
     request: ModelSettingsUpdateRequest,
-    current_user: Any = Depends(get_current_user),
+    current_user: Any = Depends(get_current_user_with_session_witness),
 ) -> Dict[str, Any]:
     """Update primary provider, model, or specific provider settings."""
 
@@ -1056,11 +1080,21 @@ async def update_model_settings(
     # A missing tenant claim never grants infrastructure mutation authority.
     # Production and multi-tenant deployments require super_admin regardless
     # of whether the authenticated principal carries a tenant UUID.
+    mutates_workspace = (
+        request.model is not None or request.workspace_mode is not None
+        or request.chat_response_mode is not None
+    )
+    # Validate permissions before rejecting the mixed shape; a tenant-only
+    # administrator still cannot request shared infrastructure changes.
     if mutates_global_infra:
         await _require_shared_provider_mutation(current_user)
+        if mutates_workspace or request.expected_workspace_revision is not None:
+            raise HTTPException(status_code=422, detail="Save workspace and provider connection settings separately")
         # Verify the authenticated tenant actually exists before touching any
         # shared provider, credential or deployment settings owner.
         await _load_tenant_model_settings(tenant_id)
+    elif not mutates_workspace or request.expected_workspace_revision is None:
+        raise HTTPException(status_code=422, detail="An observed workspace revision and workspace change are required")
 
     settings = get_settings_manager()
     provider_manager = get_provider_config_manager()
@@ -1096,15 +1130,26 @@ async def update_model_settings(
     # Workspace defaults are always tenant-owned. A settings request cannot
     # fall back to deployment-global preferences when identity is malformed.
     tenant_updates: Dict[str, Any] = {}
-    if request.provider and request.model:
-        normalized_provider = _normalize_provider_id(request.provider)
-        tenant_updates["provider"] = normalized_provider
-        tenant_updates["provider_models"] = {normalized_provider: request.model}
-    if request.chat_response_mode is not None:
-        tenant_updates["chat_response_mode"] = request.chat_response_mode
-    if request.model:
-        tenant_updates["model"] = request.model
-        tenant_updates["last_selected_model"] = request.model
+    if mutates_workspace:
+        if request.workspace_mode == "inherit":
+            if request.provider is not None or request.model is not None:
+                raise HTTPException(status_code=422, detail="Inherit mode does not accept a provider or model")
+            tenant_updates.update(provider=None, model=None)
+        elif request.model is not None or request.workspace_mode == "custom" or request.provider is not None:
+            if not request.provider or request.model is None:
+                raise HTTPException(status_code=422, detail="Provider and model must be selected together")
+            pair = parse_model_selection_pair({
+                "provider": _normalize_provider_id(request.provider),
+                "model": request.model.strip(),
+            })
+            if pair is None:
+                raise HTTPException(status_code=422, detail="Invalid workspace provider/model pair")
+            provider_config = provider_manager.get_provider(pair[0])
+            if provider_config is None or not provider_config.enabled:
+                raise HTTPException(status_code=422, detail="Workspace provider is not configured or enabled")
+            tenant_updates.update(provider=pair[0], model=pair[1])
+        if request.chat_response_mode is not None:
+            tenant_updates["chat_response_mode"] = request.chat_response_mode
 
     # Validate provider-owned connection changes before publishing settings
     # aliases or touching credentials. A provider write must not be swallowed.
@@ -1202,22 +1247,36 @@ async def update_model_settings(
 
     persisted_tenant_settings: Optional[Dict[str, Any]] = None
     if tenant_updates:
+        from ai_karen_engine.auth.models import UserData
+        from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
         from ai_karen_engine.database.tenant_manager import save_tenant_workspace_model_settings
 
         try:
+            principal = UserData.ensure(current_user)
             persisted_tenant_settings = await save_tenant_workspace_model_settings(
-                tenant_id, tenant_updates
+                tenant_id, tenant_updates,
+                expected_revision=request.expected_workspace_revision,
+                context=ChatExecutionContext(
+                    user_id=principal.user_id, tenant_id=tenant_id,
+                    request_id=str(uuid.uuid4()), authenticated_user=principal,
+                ),
             )
+        except WorkspacePreferenceConflict:
+            raise HTTPException(status_code=409, detail="Workspace settings changed; refresh before saving") from None
+        except WorkspacePreferenceStateError:
+            raise HTTPException(status_code=503, detail="Workspace model preference state is unavailable") from None
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="Workspace management permission denied") from None
         except LookupError:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=("Active tenant not found. Shared provider changes may already be committed; refresh before retrying."
                         if mutates_global_infra else "Active tenant not found"),
             ) from None
-        except ValueError as exc:
+        except ValueError:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(exc),
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid workspace model preference",
             ) from None
         except Exception:
             logger.warning(
@@ -1229,8 +1288,8 @@ async def update_model_settings(
                 detail=("Tenant model settings persistence unavailable. Shared provider changes may already be committed; refresh before retrying."
                         if mutates_global_infra else "Tenant model settings persistence unavailable"),
             ) from None
-    # Final global invalidation to be sure
-    if request.provider:
+    # Only connection changes invalidate deployment-wide provider state.
+    if mutates_global_infra and request.provider:
         try:
             get_registry().invalidate_provider_cache(_normalize_provider_id(request.provider))
         except: pass
@@ -1675,10 +1734,22 @@ async def build_model_settings_payload(
     health_monitor = canonical_registry.health_monitor
 
     all_providers = provider_manager.list_providers()
-    active_provider_id = _normalize_provider_id(
-        tenant_ws.get("provider") or settings.get_setting("provider")
-    )
-    active_model = tenant_ws.get("model") or settings.get_setting("model")
+    workspace_preference = workspace_model_preference(tenant_ws)
+    workspace_pair = workspace_preference["model_selection"]
+    application_pair = parse_model_selection_pair({
+        "provider": settings.get_setting("provider"), "model": settings.get_setting("model"),
+    })
+    if workspace_preference["mode"] == "custom":
+        active_provider_id = _normalize_provider_id(workspace_pair["provider"])
+        active_model = workspace_pair["model"]
+    elif application_pair is not None:
+        active_provider_id = _normalize_provider_id(application_pair[0])
+        active_model = application_pair[1]
+    else:
+        # The deployment provider can still be displayed with Automatic;
+        # never combine a workspace fragment with a deployment model.
+        active_provider_id = _normalize_provider_id(settings.get_setting("provider")) or "builtin_transformers"
+        active_model = "auto"
 
     providers_payload = []
     for provider in all_providers:
@@ -1910,6 +1981,7 @@ async def build_model_settings_payload(
         ))
 
     return {
+        "workspace_preference": workspace_preference,
         "providers": providers_payload,
         "selected_provider": str(active_provider_id or "builtin_transformers"),
         "selected_model": str(active_model or "auto"),

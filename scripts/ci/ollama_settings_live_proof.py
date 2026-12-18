@@ -471,12 +471,22 @@ def run(
     infrastructure = {
         "provider": "ollama", "base_url": backend_ollama_url, "runtime_source": "host",
     }
+    receipt = before.get("workspace_preference")
+    if not isinstance(receipt, dict) or receipt.get("role") != "conversation" or (
+        receipt.get("runtime_authorized") is not False
+        or type(receipt.get("revision")) is not int
+        or not 0 <= receipt["revision"] < 2**53 - 1
+    ):
+        raise LiveProofError("Workspace model preference revision unavailable")
     update = {
         "provider": "ollama", "model": selected, "chat_response_mode": "non_streaming",
+        "workspace_mode": "custom", "expected_workspace_revision": receipt["revision"],
     }
 
     def workspace_snapshot(payload):
-        return tuple(payload.get(key) for key in ("selected_provider", "selected_model", "chat_response_mode"))
+        return tuple(payload.get(key) for key in (
+            "selected_provider", "selected_model", "chat_response_mode", "workspace_preference",
+        ))
 
     def connection_snapshot(payload):
         row = next((p for p in payload.get("providers", []) if p.get("id") == "ollama"), None)
@@ -516,6 +526,13 @@ def run(
     assert_saved_selection(saved, selected, expected_base_url=backend_ollama_url)
     reloaded = _request(f"{api}/api/settings/model", timeout=timeout, cookies=cookie_file)
     assert_saved_selection(reloaded, selected, expected_base_url=backend_ollama_url)
+    expected_receipt = {
+        "role": "conversation", "revision": receipt["revision"] + 1,
+        "mode": "custom", "model_selection": {"provider": "ollama", "model": selected},
+        "runtime_authorized": False,
+    }
+    if saved.get("workspace_preference") != expected_receipt or reloaded.get("workspace_preference") != expected_receipt:
+        raise LiveProofError("Workspace revision did not round-trip")
 
     chat_catalog = _request(
         f"{api}/api/runtime/providers", timeout=timeout, cookies=cookie_file,

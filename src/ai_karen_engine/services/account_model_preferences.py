@@ -43,6 +43,11 @@ def parse_account_model_selection(preferences: object) -> tuple[str, str] | None
     except AccountPreferenceStateError:
         return None
     selection = preferences.get(MODEL_SELECTION_KEY) if isinstance(preferences, dict) else None
+    return parse_model_selection_pair(selection)
+
+
+def parse_model_selection_pair(selection: object) -> tuple[str, str] | None:
+    """Validate a complete desired provider/model pair across preference scopes."""
     if not isinstance(selection, dict):
         return None
     provider, model = selection.get("provider"), selection.get("model")

@@ -932,3 +932,67 @@ development slice. Next: canonical workspace preference owner and its
 revision/scoped inheritance projection, followed by specialized Expression
 role mappings. No specialized model binding, inference, plugin, provider,
 or production activation in this slice. PRODUCTION HOLD.
+
+
+## KEXPR-01C2 — Versioned workspace Conversation preference and inheritance (development candidate)
+
+Baseline draft PR #1602 head `d6d0680423a90bb80b0daa4a2d13f143a06dda5f`.
+The existing PostgreSQL `public.tenants.settings.workspace_model_settings`
+block remains the sole workspace preference owner. Its new revision starts
+at zero for legacy records; every workspace mutation, including an explicit
+inherit reset or response-mode save, increments it under the existing tenant
+row lock. Invalid revisions fail closed; incomplete or mismatched saved
+provider/model pairs project as invalid, with neither half exposed to the
+runtime. Valid legacy selections must still agree with the per-provider map.
+The per-provider map is preserved as browsing history when the default is
+cleared; clearing removes the active pair and its last-selected alias.
+No migration, second preference store, or ChatRuntime execution change.
+
+GET /api/settings/model adds a bounded `workspace_preference` receipt:
+role=conversation, revision, mode=custom/inherit/invalid, complete pair or
+null pair, runtime_authorized=false. The retained selected/active display
+projection falls back to the application pair without blending sources and
+is not execution evidence. PUT on that same existing route requires
+expected_workspace_revision for tenant preference mutations. A custom
+selection requires a complete provider/model pair; workspace_mode=inherit
+clears both. A response-mode-only update leaves the model choice untouched.
+Shared provider connection operations must be submitted separately and
+cannot carry a workspace revision or preference. Unauthorized mixed
+infrastructure requests retain the existing 403 boundary; even authorized
+mixed requests are rejected before persistence rather than partially
+committing across owners. Unknown request fields are rejected. Deploy the
+updated backend and clients together.
+
+Reuses the original authenticated session witness, tenant/user-scoped
+transaction, current workspace management permission, fresh account lock,
+active tenant row lock and canonical RBAC. Generic platform tenant metadata
+replacement cannot inject or erase the reserved block, and tenant creation
+cannot seed it through the generic settings payload. Existing model runtime
+admission, capability/health/license checks and fallback remain authoritative.
+The canonical settings component binds saves to its loaded principal and
+revision, distinguishes saved workspace selection from inherited application
+settings, confirms receipts and offers explicit inherit and response-mode
+actions. The mounted duplicate Fallback Models admin tab had submitted
+unsupported timeout/auto-download fields and mixed writes; its verified
+admin settings reference is removed in favor of the existing canonical
+Models & Runtime tab. Broader final reference/CI verification remains
+required. A stored response-mode preference is not proof that chat transport
+honors it.
+
+Development evidence: Python compile; 6 pure workspace preference unit tests;
+14 controlled real ASGI requests through the actual route definitions with
+controlled auth/provider/data dependencies; 7 controlled tenant writer cases
+with actual writer code and fake transaction/session fence. Updated the
+existing Ollama switching smoke contract for versioned workspace receipts
+and exercised its 17 mocked cases (no provider requests or actual inference).
+Added real database concurrency/role/session revocation and metadata
+preservation regression; unexecuted here. Execute
+`pytest tests/integration/test_workspace_model_preferences_postgres.py -q`
+against an already migrated local disposable database named
+`karen_workspace_preferences_test`, with
+`KAREN_TEST_DISPOSABLE_DATABASE=1` and
+`KAREN_TEST_WORKSPACE_PREFERENCES_DATABASE_URL`.
+Full applicable exact-head CI, independent review, TypeScript/Vitest,
+real signed-in browser/DB and provider qualification remain merge-stage
+gates. Next: specialized Expression-to-model role assignments with
+personal/workspace precedence and no runtime grants. PRODUCTION HOLD.

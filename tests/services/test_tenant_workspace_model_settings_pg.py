@@ -22,6 +22,7 @@ from ai_karen_engine.core.runtime.chat_runtime_contract import (
 )
 from ai_karen_engine.database import tenant_manager as tm_mod
 from ai_karen_engine.services import user_prefs
+from ai_karen_engine.services.workspace_model_preferences import sanitize_workspace_model_updates
 from ai_karen_engine.services.formatting import settings_manager as sm_mod
 from ai_karen_engine.services.formatting.settings_manager import SettingsManager
 
@@ -38,7 +39,7 @@ from ai_karen_engine.services.formatting.settings_manager import SettingsManager
 )
 def test_workspace_model_settings_rejects_secrets_and_unknown_fields(bad_payload: dict) -> None:
     with pytest.raises(ValueError):
-        tm_mod._sanitize_workspace_model_updates(bad_payload)
+        sanitize_workspace_model_updates(bad_payload)
 
 
 @pytest.mark.parametrize("bad_id", ["", "   ", "default", "not-a-uuid", "00000000-0000-0000-0000-000000000000"])
@@ -101,13 +102,14 @@ async def test_multi_tenant_check_fails_closed_on_db_error(
 async def test_db_write_failure_returns_503_never_false_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def broken_save(tenant_id, updates):
+    async def broken_save(tenant_id, updates, *, expected_revision, context):
+        assert expected_revision == 0
         raise RuntimeError("postgres down")
 
     monkeypatch.setattr(tm_mod, "save_tenant_workspace_model_settings", broken_save)
     with pytest.raises(HTTPException) as exc:
         await settings_routes.update_model_settings(
-            settings_routes.ModelSettingsUpdateRequest(chat_response_mode="non_streaming"),
+            settings_routes.ModelSettingsUpdateRequest(chat_response_mode="non_streaming", expected_workspace_revision=0),
             current_user={"roles": ["admin"], "tenant_id": str(uuid.uuid4())},
         )
     assert exc.value.status_code == 503
@@ -117,13 +119,14 @@ async def test_db_write_failure_returns_503_never_false_success(
 async def test_inactive_or_missing_tenant_returns_404_never_creates_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def missing_save(tenant_id, updates):
+    async def missing_save(tenant_id, updates, *, expected_revision, context):
+        assert expected_revision == 0
         raise LookupError("Active tenant not found")
 
     monkeypatch.setattr(tm_mod, "save_tenant_workspace_model_settings", missing_save)
     with pytest.raises(HTTPException) as exc:
         await settings_routes.update_model_settings(
-            settings_routes.ModelSettingsUpdateRequest(chat_response_mode="non_streaming"),
+            settings_routes.ModelSettingsUpdateRequest(chat_response_mode="non_streaming", expected_workspace_revision=0),
             current_user={"roles": ["admin"], "tenant_id": str(uuid.uuid4())},
         )
     assert exc.value.status_code == 404
@@ -369,7 +372,7 @@ async def test_missing_or_unavailable_tenant_blocks_settings_read_and_shared_wri
 
     for payload in (
         settings_routes.ModelSettingsUpdateRequest(
-            provider="ollama", model="example:latest", base_url="http://ollama:11434",
+            provider="ollama", base_url="http://ollama:11434",
         ),
         settings_routes.ModelSettingsUpdateRequest(provider="openai", api_key="fixture-key"),
         settings_routes.ModelSettingsUpdateRequest(provider="openai", clear_api_key=True),

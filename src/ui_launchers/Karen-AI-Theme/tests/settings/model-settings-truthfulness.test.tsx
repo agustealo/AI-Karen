@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildWorkspaceDefaultSavePayload,
+  isWorkspacePreferenceReceipt,
   describeProviderAuthentication,
   filterProviderDirectory,
   providerConnectionSummary,
@@ -36,7 +37,7 @@ describe('D3 ModelSettings workspace default truthfulness', () => {
     });
     expect(res.isVerified).toBe(false);
     expect(res.verifiedDefaultModel).toBe('');
-    expect(res.label).toContain('Automatic routing');
+    expect(res.label).toContain('saved;');
     expect(res.label).toContain('not verified in live inventory');
   });
 
@@ -76,9 +77,10 @@ describe('tenant workspace default payload isolation', () => {
     const payload = buildWorkspaceDefaultSavePayload({
       provider: 'ollama',
       model: ' qwen2.5-coder:1.5b ',
-      chatResponseMode: 'streaming_first',
+      chatResponseMode: 'streaming_first', revision: 7,
     });
     expect(payload).toEqual({
+      workspace_mode: 'custom', expected_workspace_revision: 7,
       provider: 'ollama',
       model: 'qwen2.5-coder:1.5b',
       chat_response_mode: 'streaming_first',
@@ -114,5 +116,19 @@ describe('provider connection directory truthfulness', () => {
     expect(providerConnectionSummary(configured)).toContain('health unconfirmed');
     expect(providerConnectionSummary({ ...configured, healthy: true, health_status: 'unknown' })).toContain('health unconfirmed');
     expect(providerConnectionSummary({ ...configured, healthy: true, health_status: 'healthy' })).toBe('Health observed; verify models');
+  });
+});
+
+describe('workspace preference receipt', () => {
+  it('distinguishes stored inheritance from configured application defaults', () => {
+    expect(isWorkspacePreferenceReceipt({
+      role: 'conversation', mode: 'inherit', revision: 2, runtime_authorized: false,
+      model_selection: { provider: null, model: null },
+    })).toBe(true);
+    expect(isWorkspacePreferenceReceipt({
+      role: 'conversation', mode: 'inherit', revision: 2, runtime_authorized: false,
+      model_selection: { provider: 'ollama', model: 'model' },
+    })).toBe(false);
+    expect(isWorkspacePreferenceReceipt(undefined)).toBe(false);
   });
 });

@@ -162,7 +162,7 @@ describe('settings UX ownership contract', () => {
   });
 
   it('uses the canonical backend and runtime inventory instead of fabricated options', () => {
-    expect(models).toContain("apiClient.get<ModelSettingsResponse>('/api/settings/model')");
+    expect(models).toContain("apiClient.get<ModelSettingsResponse>('/api/settings/model', scope)");
     expect(models).toContain("normalizeModelSettingsResponse");
     expect(models).toContain("canSetWorkspaceDefault");
     expect(models).toContain("verifiedModels.some((model) => model.id === selectedModel)");
