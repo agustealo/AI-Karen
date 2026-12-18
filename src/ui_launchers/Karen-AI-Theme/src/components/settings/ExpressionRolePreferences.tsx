@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { Loader2, RefreshCw } from 'lucide-react';
+import { CheckCircle2, CircleAlert, Loader2, LockKeyhole, RefreshCw, Sparkles } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -34,7 +34,26 @@ const REGISTRATION_LABEL = {
 } as const;
 
 function choiceLabel(choice: PreferenceChoice): string {
-  return choice.mode === 'custom' ? `${choice.provider} / ${choice.model}` : MODE_LABEL[choice.mode];
+  return choice.mode === 'custom' ? String(choice.provider) + ' / ' + String(choice.model) : MODE_LABEL[choice.mode];
+}
+
+const EXPRESSION_META: Record<string, { summary: string; category: string }> = {
+  coding: { summary: 'Software engineering and code assistance', category: 'Build' },
+  reasoning: { summary: 'Complex questions, constraints, and analysis', category: 'Think' },
+  decision: { summary: 'Compare alternatives and explain tradeoffs', category: 'Decide' },
+  research: { summary: 'Synthesize authorized evidence with sources', category: 'Research' },
+  'image-analysis': { summary: 'Interpret visual input you provide', category: 'Understand' },
+};
+
+function registrationLabel(definition: ExpressionDefinition): string {
+  if (!definition.enabled) return REGISTRATION_LABEL.definition_disabled;
+  return REGISTRATION_LABEL[definition.capability_registration.state];
+}
+
+function registrationTone(definition: ExpressionDefinition): 'success' | 'warning' | 'muted' {
+  if (!definition.enabled || definition.capability_registration.state === 'required_missing') return 'warning';
+  if (definition.capability_registration.state === 'registered') return 'success';
+  return 'muted';
 }
 
 interface InventoryProps {
@@ -96,8 +115,15 @@ export default function ExpressionRolePreferences({
   return (
     <Card>
       <CardHeader className="border-b bg-muted/10">
-        <CardTitle>Expression preferences</CardTitle>
-        <CardDescription>Customize desired models for specialized work. Conversation keeps its existing model selection. These preferences do not enable specialized runtime execution.</CardDescription>
+        <div className="flex items-start gap-3">
+          <div className="mt-0.5 rounded-lg border border-primary/20 bg-primary/10 p-2 text-primary">
+            <Sparkles className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <div>
+            <CardTitle>Expression catalog</CardTitle>
+            <CardDescription>Choose the kind of work you want to configure. Automatic behavior remains the default; saved choices are routing preferences, not execution permission.</CardDescription>
+          </div>
+        </div>
       </CardHeader>
       <CardContent className="space-y-5 pt-5">
         {!current ? <p role="alert">Authentication changed. Reopen Expression settings.</p> : loading ? (
@@ -111,6 +137,36 @@ export default function ExpressionRolePreferences({
           <p className="text-sm text-muted-foreground">No specialized Expressions are registered.</p>
         ) : (
           <>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3" aria-label="Expression catalog">
+              {definitions.map(row => {
+                const meta = EXPRESSION_META[row.expression_id] || { summary: row.purpose, category: 'Specialized' };
+                const tone = registrationTone(row);
+                const Icon = tone === 'success' ? CheckCircle2 : tone === 'warning' ? CircleAlert : LockKeyhole;
+                return (
+                  <button
+                    key={definitionKey(row)}
+                    type="button"
+                    aria-pressed={definitionKey(row) === selectedKey}
+                    disabled={editorBusy}
+                    onClick={() => setSelectedKey(definitionKey(row))}
+                    className={"rounded-xl border p-4 text-left transition-colors hover:border-primary/50 hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring " + (definitionKey(row) === selectedKey ? 'border-primary bg-primary/5' : 'border-border/60')}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <p className="font-semibold">{row.name}</p>
+                        <p className="mt-1 text-xs uppercase tracking-wide text-muted-foreground">{meta.category} · {SCOPE_LABEL[row.scope]}</p>
+                      </div>
+                      <Icon className={"h-4 w-4 " + (tone === 'success' ? 'text-emerald-600' : tone === 'warning' ? 'text-amber-600' : 'text-muted-foreground')} aria-hidden="true" />
+                    </div>
+                    <p className="mt-3 text-sm text-muted-foreground">{meta.summary}</p>
+                    <Badge variant={tone === 'success' ? 'default' : tone === 'warning' ? 'destructive' : 'secondary'} className="mt-3 text-[10px]">
+                      {registrationLabel(row)}
+                    </Badge>
+                    <p className="mt-2 text-[11px] text-muted-foreground">Preferences only · specialized execution not authorized</p>
+                  </button>
+                );
+              })}
+            </div>
             <div className="flex flex-wrap items-end gap-3">
               <div className="min-w-0 flex-1 space-y-2">
                 <Label htmlFor={selectorId}>Expression</Label>
