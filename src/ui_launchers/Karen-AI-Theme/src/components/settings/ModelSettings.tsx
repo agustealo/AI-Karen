@@ -34,7 +34,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/lib/useAuth';
 import PersonalModelCredentials from './PersonalModelCredentials';
-import { ApiError, apiClient } from '@/lib/api';
+import { ApiError, apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from '@/lib/api';
+import { authService } from '@/lib/auth';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
 import {
@@ -61,9 +62,28 @@ interface ProviderModel {
   artifact_kind?: string | null;
 }
 
+interface WorkspacePreferenceReceipt {
+  role: 'conversation';
+  revision: number;
+  mode: 'custom' | 'inherit' | 'invalid';
+  model_selection: { provider: string | null; model: string | null };
+  runtime_authorized: false;
+}
+
 type ModelSettingsResponse = RuntimeSettingsResponse & {
   chat_response_mode?: unknown;
+  workspace_preference?: WorkspacePreferenceReceipt;
 };
+
+export function isWorkspacePreferenceReceipt(value: WorkspacePreferenceReceipt | undefined): value is WorkspacePreferenceReceipt {
+  if (!value || value.role !== 'conversation' || value.runtime_authorized !== false ||
+      !Number.isSafeInteger(value.revision) || value.revision < 0 ||
+      !value.model_selection) return false;
+  const { provider, model } = value.model_selection;
+  return value.mode === 'custom'
+    ? typeof provider === 'string' && provider.trim().length > 0 && typeof model === 'string' && model.trim().length > 0 && model.toLowerCase() !== 'auto'
+    : (value.mode === 'inherit' || value.mode === 'invalid') && provider === null && model === null;
+}
 
 type ChatResponseMode = 'streaming_first' | 'auto' | 'non_streaming';
 
@@ -163,8 +183,11 @@ export function buildWorkspaceDefaultSavePayload(params: {
   provider: string;
   model: string;
   chatResponseMode: ChatResponseMode;
+  revision: number;
 }) {
   return {
+    workspace_mode: 'custom' as const,
+    expected_workspace_revision: params.revision,
     provider: params.provider,
     model: params.model.trim(),
     chat_response_mode: params.chatResponseMode,
@@ -236,7 +259,7 @@ export function resolveWorkspaceDefaultPresentation(params: {
     }
     return {
       verifiedDefaultModel: '',
-      label: `Automatic routing (${savedProvider} / ${rawSavedModel} not verified in live inventory)`,
+      label: `${savedProvider} / ${rawSavedModel} (saved; not verified in live inventory)`,
       isVerified: false,
     };
   }
@@ -290,6 +313,10 @@ export default function ModelSettings() {
   const validationRequestId = useRef(0);
   const { toast } = useToast();
   const { user } = useAuth();
+  const settingsScopeRef = useRef<ApiPrincipalScope | null>(null);
+  const rawWorkspaceReceipt = settings?.workspace_preference;
+  const workspaceReceipt = isWorkspacePreferenceReceipt(rawWorkspaceReceipt)
+    ? rawWorkspaceReceipt : null;
   const canManageRuntime = Boolean(user?.roles?.some((role) => role === 'admin' || role === 'super_admin'));
 
   const normalizedSettings = useMemo(
@@ -322,31 +349,41 @@ export default function ModelSettings() {
     ),
   ), [availableModels, selectedProviderDetails?.chat_model_visibility]);
 
-  const workspaceDefault = useMemo(
-    () => resolveWorkspaceDefaultPresentation({
-      savedProvider: normalizedSettings?.selected_provider,
-      savedModel: settings?.selected_model,
-      normalizedSelectedModel: normalizedSettings?.selected_model,
+  const workspaceDefault = useMemo<WorkspaceDefaultPresentation>(() => {
+    if (!workspaceReceipt) return {
+      label: 'Saved workspace preference unavailable', isVerified: false, verifiedDefaultModel: '',
+    };
+    if (workspaceReceipt.mode === 'inherit') return {
+      label: 'Inherit application defaults', isVerified: false, verifiedDefaultModel: '',
+    };
+    if (workspaceReceipt.mode === 'invalid') return {
+      label: 'Invalid saved preference — select a model or inherit application defaults',
+      isVerified: false, verifiedDefaultModel: '',
+    };
+    const pair = workspaceReceipt.model_selection;
+    return resolveWorkspaceDefaultPresentation({
+      savedProvider: pair.provider,
+      savedModel: pair.model,
+      normalizedSelectedModel: normalizedSettings?.selected_provider === pair.provider &&
+        normalizedSettings?.selected_model === pair.model ? normalizedSettings.selected_model : '',
       inspectedProvider: selectedProvider,
       verifiedModels,
       isLoadingModels,
       modelDiscoveryError,
-    }),
-    [
-      isLoadingModels,
-      modelDiscoveryError,
-      normalizedSettings?.selected_model,
-      normalizedSettings?.selected_provider,
-      selectedProvider,
-      settings?.selected_model,
-      verifiedModels,
-    ],
-  );
+    });
+  }, [workspaceReceipt, normalizedSettings, selectedProvider, verifiedModels, isLoadingModels, modelDiscoveryError]);
 
   const hasUnsavedSelection = Boolean(normalizedSettings && selectedModel && (
-    selectedProvider !== normalizedSettings.selected_provider ||
-    selectedModel !== workspaceDefault.verifiedDefaultModel
+    selectedProvider !== (workspaceReceipt?.model_selection.provider ?? normalizedSettings.selected_provider) ||
+    selectedModel !== (workspaceReceipt?.model_selection.model ?? normalizedSettings.selected_model)
   ));
+
+  const canSaveProviderConnection = Boolean(
+    selectedProviderDetails?.supports_base_url_override ||
+    (selectedProviderDetails?.runtime_options?.length && runtimeSource) ||
+    selectedProviderDetails?.supports_custom_auth ||
+    isEditingApiKey
+  );
 
   const providerReadyForChat = Boolean(
     selectedProviderDetails?.enabled === true &&
@@ -414,8 +451,16 @@ export default function ModelSettings() {
   const loadSettings = useCallback(async () => {
     setIsLoading(true);
     setSettingsLoadError('');
+    settingsScopeRef.current = null;
+    modelDiscoveryRequestId.current += 1;
+    setIsLoadingModels(false);
     try {
-      const response = await apiClient.get<ModelSettingsResponse>('/api/settings/model');
+      const actor = authService.getCurrentUser();
+      const scope = actor && captureApiPrincipalScope(actor.tenant_id, actor.user_id);
+      if (!scope) throw new Error('Sign in to load model settings.');
+      const response = await apiClient.get<ModelSettingsResponse>('/api/settings/model', scope);
+      if (!isCurrentApiPrincipalScope(scope)) return;
+      settingsScopeRef.current = scope;
       applyNormalizedSettings(response);
     } catch (error) {
       const message = formatErrorMessage(error, 'Karen could not load the saved model configuration.');
@@ -434,22 +479,23 @@ export default function ModelSettings() {
     providerId: string,
     providerBaseUrl?: string,
   ) => {
-    if (!providerId) return;
+    const scope = settingsScopeRef.current;
+    if (!providerId || !scope || !isCurrentApiPrincipalScope(scope)) return;
     const requestId = ++modelDiscoveryRequestId.current;
     setModelDiscoveryError('');
     setModelDiscoveryNotice('');
     setIsLoadingModels(true);
     try {
       const query = providerBaseUrl?.trim() ? `?base_url=${encodeURIComponent(providerBaseUrl.trim())}` : '';
-      const response = await apiClient.get<ProviderModelsResponse>(`/api/settings/model/providers/${encodeURIComponent(providerId)}/models${query}`);
-      if (requestId !== modelDiscoveryRequestId.current) return;
+      const response = await apiClient.get<ProviderModelsResponse>(`/api/settings/model/providers/${encodeURIComponent(providerId)}/models${query}`, scope);
+      if (requestId !== modelDiscoveryRequestId.current || !isCurrentApiPrincipalScope(scope)) return;
       const discovered = normalizeDiscoveredProviderModels(providerId, response.models || []);
       setModelDiscoveryNotice(getProviderModelDiscoveryNotice(response));
       setAvailableModels(discovered);
       // Discovery refresh is read-only. It must not silently select a new
       // workspace default or turn an unavailable saved model into a draft.
     } catch (error) {
-      if (requestId !== modelDiscoveryRequestId.current) return;
+      if (requestId !== modelDiscoveryRequestId.current || !isCurrentApiPrincipalScope(scope)) return;
       const message = formatErrorMessage(error, `Karen could not refresh models for ${providerId}.`);
       setModelDiscoveryError(message);
       // A failed endpoint is never evidence that a managed model is
@@ -469,7 +515,7 @@ export default function ModelSettings() {
     }
   }, [toast]);
 
-  useEffect(() => { void loadSettings(); }, [loadSettings]);
+  useEffect(() => { void loadSettings(); }, [loadSettings, user?.tenant_id, user?.user_id]);
 
   useEffect(() => {
     if (!selectedProviderDetails) return;
@@ -635,6 +681,11 @@ export default function ModelSettings() {
       return;
     }
 
+    const scope = settingsScopeRef.current;
+    if (!scope || !isCurrentApiPrincipalScope(scope)) {
+      toast({ title: 'Reload model settings', description: 'Authenticated settings scope changed.', variant: 'destructive' });
+      return;
+    }
     setIsSaving(true);
     try {
       const submittedApiKey = isEditingApiKey ? apiKey.trim() : '';
@@ -655,8 +706,11 @@ export default function ModelSettings() {
       // Connection-only saves may store an unverified candidate. It remains
       // ineligible for chat until backend health and live inventory confirm it.
 
-      // Connection edits never send a model identifier: the existing API
-      // preserves the saved global choice until "Set as default" is explicit.
+      if (!isCurrentApiPrincipalScope(scope)) throw new Error('Authenticated settings scope changed. Reload settings.');
+      if (setWorkspaceDefault && (!workspaceReceipt || workspaceReceipt.revision >= Number.MAX_SAFE_INTEGER)) {
+        throw new Error('Workspace preference revision unavailable. Reload settings.');
+      }
+      // Connection edits never send workspace settings or model choices.
       const response = await apiClient.put<ModelSettingsResponse>(
         '/api/settings/model',
         setWorkspaceDefault
@@ -664,6 +718,7 @@ export default function ModelSettings() {
               provider: selectedProvider,
               model: selectedModel,
               chatResponseMode,
+              revision: workspaceReceipt!.revision,
             })
           : {
               // Infrastructure edits are a separate super-admin-gated action
@@ -675,10 +730,20 @@ export default function ModelSettings() {
               api_key: submittedApiKey || undefined,
               api_key_header: selectedProviderDetails.supports_custom_auth ? apiKeyHeader.trim() : undefined,
               api_key_prefix: selectedProviderDetails.supports_custom_auth ? apiKeyPrefix : undefined,
-              chat_response_mode: chatResponseMode,
             },
+        {},
+        scope,
       );
+      if (!isCurrentApiPrincipalScope(scope)) return;
       if (setWorkspaceDefault) {
+        const confirmed = response.workspace_preference;
+        if (!isWorkspacePreferenceReceipt(confirmed) ||
+            confirmed.revision !== workspaceReceipt!.revision + 1 || confirmed.mode !== 'custom' ||
+            confirmed.model_selection.provider !== selectedProvider ||
+            confirmed.model_selection.model !== selectedModel.trim() ||
+            response.chat_response_mode !== chatResponseMode) {
+          throw new Error('Workspace preference save could not be confirmed. Refresh settings.');
+        }
         applyNormalizedSettings(response);
       } else {
         setSettings(response);
@@ -711,15 +776,51 @@ export default function ModelSettings() {
     }
   };
 
+  const handleWorkspacePreference = async (inherit: boolean) => {
+    const scope = settingsScopeRef.current;
+    if (!canManageRuntime || !workspaceReceipt || isSaving) return;
+    if (!scope || !isCurrentApiPrincipalScope(scope) || workspaceReceipt.revision >= Number.MAX_SAFE_INTEGER) {
+      toast({ title: 'Reload model settings', description: 'Workspace preference or authenticated scope changed.', variant: 'destructive' });
+      return;
+    }
+    setIsSaving(true);
+    try {
+      const response = await apiClient.put<ModelSettingsResponse>('/api/settings/model', {
+        expected_workspace_revision: workspaceReceipt.revision,
+        ...(inherit ? { workspace_mode: 'inherit' } : { chat_response_mode: chatResponseMode }),
+      }, {}, scope);
+      if (!isCurrentApiPrincipalScope(scope)) return;
+      const receipt = response.workspace_preference;
+      if (!isWorkspacePreferenceReceipt(receipt) || receipt.revision !== workspaceReceipt.revision + 1 ||
+          (inherit ? receipt.mode !== 'inherit' :
+            receipt.mode !== workspaceReceipt.mode ||
+            receipt.model_selection.provider !== workspaceReceipt.model_selection.provider ||
+            receipt.model_selection.model !== workspaceReceipt.model_selection.model ||
+            response.chat_response_mode !== chatResponseMode)) {
+        throw new Error('Workspace preference save could not be confirmed. Refresh settings.');
+      }
+      applyNormalizedSettings(response);
+      toast({ title: inherit ? 'Workspace now inherits application defaults' : 'Response mode saved' });
+    } catch (error) {
+      toast({ title: 'Save not confirmed', description: formatErrorMessage(error, 'Refresh settings and try again.'), variant: 'destructive' });
+      await loadSettings();
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   const handleClearApiKey = async () => {
     if (!canManageRuntime) return;
     if (!selectedProviderDetails?.api_key_configured) return;
+    const scope = settingsScopeRef.current;
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
     setIsClearingKey(true);
     try {
       const response = await apiClient.put<ModelSettingsResponse>('/api/settings/model', {
         provider: selectedProvider,
         clear_api_key: true,
-      });
+      }, {}, scope);
+      if (!isCurrentApiPrincipalScope(scope)) return;
       applyNormalizedSettings(response);
       setApiKey('');
       toast({ title: 'API key removed', description: `${selectedProviderLabel || selectedProviderDetails.display_name} credentials cleared.` });
@@ -736,12 +837,15 @@ export default function ModelSettings() {
     model_enabled?: boolean;
   }) => {
     if (!canManageRuntime || !selectedProviderDetails || isUpdatingChatAccess) return;
+    const scope = settingsScopeRef.current;
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
     setIsUpdatingChatAccess(true);
     try {
       const confirmed = await apiClient.patch<ModelSettingsResponse>(
         `/api/settings/model/providers/${encodeURIComponent(selectedProviderDetails.id)}/chat-access`,
-        change,
+        change, {}, scope,
       );
+      if (!isCurrentApiPrincipalScope(scope)) return;
       // The server is the only source of persisted configuration truth.
       // Do not silently change the workspace's selected provider or model.
       setSettings(confirmed);
@@ -767,6 +871,8 @@ export default function ModelSettings() {
       toast({ title: 'Missing details', description: 'All fields except description are required.', variant: 'destructive' });
       return;
     }
+    const scope = settingsScopeRef.current;
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
     setIsAddingCustom(true);
     try {
       const response = await apiClient.post<ModelSettingsResponse>('/api/settings/model/providers/custom', {
@@ -777,7 +883,8 @@ export default function ModelSettings() {
         model: customProviderForm.model.trim(),
         api_key_header: customProviderForm.authHeader.trim() || undefined,
         api_key_prefix: customProviderForm.authPrefix,
-      });
+      }, {}, scope);
+      if (!isCurrentApiPrincipalScope(scope)) return;
       applyNormalizedSettings(response);
       setIsCustomDialogOpen(false);
       setCustomProviderForm({ name: '', displayName: '', description: '', baseUrl: '', model: '', authHeader: 'Authorization', authPrefix: 'Bearer' });
@@ -837,7 +944,15 @@ export default function ModelSettings() {
         </Alert>
       )}
       <div role="status" className="rounded-xl border border-border/60 bg-muted/20 px-4 py-3 text-sm">
-        <p className="font-semibold">Workspace default: {workspaceDefault.label}</p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="font-semibold">Workspace default: {workspaceDefault.label}</p>
+          {canManageRuntime && workspaceReceipt && workspaceReceipt.mode !== 'inherit' && (
+            <Button size="sm" variant="outline" disabled={isSaving}
+              onClick={() => void handleWorkspacePreference(true)}>
+              Inherit application defaults
+            </Button>
+          )}
+        </div>
         <p className="mt-1 text-muted-foreground">
           {hasUnsavedSelection
             ? 'New default chosen but not saved. Use Set as workspace default after this model becomes ready.'
@@ -1185,7 +1300,7 @@ export default function ModelSettings() {
                         </Button>
                       </TooltipTrigger>
                       <TooltipContent className="max-w-xs">
-                        Controls how Karen delivers responses. Streaming first provides real-time tokens. Non-streaming waits for complete responses.
+                        Save the workspace response-mode preference. Actual delivery depends on the runtime and chat client.
                       </TooltipContent>
                     </Tooltip>
                   </TooltipProvider>
@@ -1227,6 +1342,13 @@ export default function ModelSettings() {
                     </SelectItem>
                   </SelectContent>
                 </Select>
+                {canManageRuntime && (
+                  <Button size="sm" variant="outline"
+                    disabled={isSaving || !workspaceReceipt || chatResponseMode === normalizeChatResponseMode(settings?.chat_response_mode)}
+                    onClick={() => void handleWorkspacePreference(false)}>
+                    Save response mode
+                  </Button>
+                )}
               </div>
 
               <Separator className="bg-border/30" />
@@ -1485,7 +1607,7 @@ export default function ModelSettings() {
                     <Button
                       variant="outline"
                       onClick={() => void handleSave(false)}
-                      disabled={!canManageRuntime || isSaving}
+                      disabled={!canManageRuntime || isSaving || !canSaveProviderConnection}
                       className="h-11 w-full sm:w-auto"
                     >
                       {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
@@ -1493,7 +1615,7 @@ export default function ModelSettings() {
                     </Button>
                     <Button
                       onClick={() => void handleSave(true)}
-                      disabled={!canManageRuntime || isSaving || !canSetWorkspaceDefault}
+                      disabled={!canManageRuntime || isSaving || !canSetWorkspaceDefault || !workspaceReceipt}
                       className="h-11 w-full sm:w-auto px-6 font-semibold"
                     >
                       Set as workspace default

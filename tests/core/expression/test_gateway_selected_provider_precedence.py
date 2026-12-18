@@ -510,3 +510,234 @@ async def test_structured_gateway_never_invokes_incompatible_engine(streaming):
         ):
             await ExpressionGateway(settings).generate(task)
         factory.assert_not_called()
+
+
+@pytest.fixture
+def live_expression_config(monkeypatch, tmp_path):
+    """Use the real atomically replaced config file, not a gateway refresh hook."""
+    from importlib import import_module
+
+    config_module = import_module("ai_karen_engine.config.config_manager")
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config_module, "CONFIG_PATH", path)
+    monkeypatch.delenv("KARI_EXPRESSION", raising=False)
+
+    def publish(*, provider="ollama-local", model="model-a", enabled=True,
+                fallback=False, allow_external=False, admin_required=True):
+        config_module.atomic_write(path, {
+            "expression": {
+                "active_engine": "local",
+                "enabled_engines": ["local"] * enabled + ["cloud"] * fallback,
+                "fallback_order": ["cloud"] if fallback else [],
+                "engines": {
+                    "local": {"enabled": enabled, "fallback_eligible": True,
+                              "metadata": {"preferred_provider": provider, "preferred_model": model}},
+                    "cloud": {"enabled": fallback,
+                              "metadata": {"preferred_provider": "openai", "preferred_model": "cloud-model"}},
+                },
+                "policies": {"allow_external": allow_external,
+                             "require_admin_for_external": admin_required},
+            },
+        })
+
+    publish()
+    return publish, path
+
+
+def _snapshot_task(task_id, *, provider=None, model=None):
+    return ExpressionTask(
+        task_id=task_id, kind="chat",
+        messages=[{"role": "user", "content": "Hello"}],
+        response_mode="text", required_capabilities=[], forbidden_capabilities=[],
+        preferred_provider=provider, preferred_model=model,
+    )
+
+
+def _snapshot_result(task, engine_id="local"):
+    return ExpressionResult(
+        task_id=task.task_id, text="An observed test response.",
+        provider=task.preferred_provider or "ollama-local",
+        model=task.preferred_model or "provider-default",
+        engine_id=engine_id, engine_mode=engine_id, runtime_engine="local",
+        response_source="model", attempts=[], skipped=[], latency_ms=1.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_existing_gateway_uses_next_published_pair_and_disabled_state(
+    monkeypatch, live_expression_config,
+):
+    publish, _ = live_expression_config
+    gateway = ExpressionGateway()
+    observed = []
+
+    class Engine:
+        async def generate(self, task):
+            observed.append((task.preferred_provider, task.preferred_model))
+            return _snapshot_result(task)
+
+    monkeypatch.setattr(
+        "ai_karen_engine.core.expression.gateway.get_engine", lambda *_: Engine(),
+    )
+    assert gateway.availability() == (True, None)
+    assert (await gateway.generate(_snapshot_task("first", provider="auto", model="auto"))).model == "model-a"
+    publish(model="model-b")
+    assert (await gateway.generate(_snapshot_task("second"))).model == "model-b"
+    publish(enabled=False, fallback=False)
+    assert gateway.availability()[0] is False
+    with pytest.raises(EngineUnavailableError):
+        await gateway.generate(_snapshot_task("disabled"))
+    assert observed == [("ollama-local", "model-a"), ("ollama-local", "model-b")]
+
+
+@pytest.mark.asyncio
+async def test_generation_keeps_its_pair_when_other_request_reads_new_configuration(
+    monkeypatch, live_expression_config,
+):
+    import asyncio
+
+    publish, _ = live_expression_config
+    first_entered, release_first = asyncio.Event(), asyncio.Event()
+    gateway = ExpressionGateway()
+
+    class Engine:
+        async def generate(self, task):
+            if task.task_id == "first":
+                first_entered.set()
+                await release_first.wait()
+            return _snapshot_result(task)
+
+    monkeypatch.setattr(
+        "ai_karen_engine.core.expression.gateway.get_engine", lambda *_: Engine(),
+    )
+    old_task = asyncio.create_task(gateway.generate(_snapshot_task("first")))
+    await asyncio.wait_for(first_entered.wait(), timeout=2)
+    try:
+        publish(provider="lm-studio", model="model-b")
+        new_result = await gateway.generate(_snapshot_task("second"))
+    finally:
+        release_first.set()
+        old_result = await old_task
+    assert (old_result.provider, old_result.model) == ("ollama-local", "model-a")
+    assert (new_result.provider, new_result.model) == ("lm-studio", "model-b")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed", [
+    '{"expression": {"policies": {"allow_external": "false"}}}',
+    '{"expression": {"fallback_order": "cloud"}}',
+    '{"expression": {"active_engine": "not-a-registered-engine"}}',
+    '{"expression": {"engines": {"local": {"enabled": "false"}}}}',
+    "not-json",
+])
+async def test_configuration_read_or_validation_failure_disables_generation_without_reusing_old_policy(
+    monkeypatch, live_expression_config, malformed,
+):
+    from ai_karen_engine.core.expression.settings import get_expression_settings
+
+    publish, path = live_expression_config
+    publish(allow_external=True)
+    gateway = ExpressionGateway()
+    assert gateway.settings.policies.allow_external_engines is True
+    path.write_text(malformed, encoding="utf-8")
+    current = get_expression_settings()
+    assert current.configuration_available is False
+    assert current.policies.allow_external_engines is False
+    assert current.engines == {}
+    assert gateway.availability() == (False, "expression_configuration_unavailable")
+
+    def unexpected(*_):
+        pytest.fail("Unreadable configuration must not attempt an engine")
+
+    monkeypatch.setattr("ai_karen_engine.core.expression.gateway.get_engine", unexpected)
+    with pytest.raises(EngineUnavailableError, match="expression_configuration_unavailable"):
+        await gateway.generate(_snapshot_task("malformed"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_allow,next_admin", [(False, False), (True, True)])
+async def test_late_cloud_fallback_rechecks_revocation_or_new_admin_requirement(
+    monkeypatch, live_expression_config, next_allow, next_admin,
+):
+    publish, _ = live_expression_config
+    publish(fallback=True, allow_external=True, admin_required=False)
+    gateway = ExpressionGateway()
+    attempted = []
+
+    class Local:
+        async def generate(self, task):
+            publish(fallback=True, allow_external=next_allow, admin_required=next_admin)
+            raise RuntimeError("local provider unavailable")
+
+    def engine_for(engine_id, _):
+        attempted.append(engine_id)
+        if engine_id != "local":
+            pytest.fail("Changed external policy must deny cloud before engine instantiation")
+        return Local()
+
+    monkeypatch.setattr("ai_karen_engine.core.expression.gateway.get_engine", engine_for)
+    with pytest.raises(EngineUnavailableError):
+        await gateway.generate(_snapshot_task("late-fallback"))
+    assert attempted == ["local"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "model", "expected"), [
+    ("ollama", None, ("ollama", "provider-default")),
+    (None, "explicit-model", ("ollama-local", "explicit-model")),
+    ("auto", "auto", ("ollama-local", "model-a")),
+])
+async def test_primary_preferences_never_borrow_an_unrelated_saved_field(
+    monkeypatch, live_expression_config, provider, model, expected,
+):
+    class Engine:
+        async def generate(self, task):
+            return _snapshot_result(task)
+
+    monkeypatch.setattr("ai_karen_engine.core.expression.gateway.get_engine", lambda *_: Engine())
+    result = await ExpressionGateway().generate(_snapshot_task("selection", provider=provider, model=model))
+    assert (result.provider, result.model) == expected
+
+
+@pytest.mark.asyncio
+async def test_fallback_engine_without_pair_does_not_inherit_previous_model(monkeypatch):
+    settings = ExpressionSettings(active_engine="local", engine_fallback_order=["cloud"])
+    settings.engines["local"].fallback_eligible = True
+    settings.engines["cloud"].enabled = True
+    settings.policies.allow_external_engines = True
+    settings.policies.require_admin_for_external = False
+    seen = []
+
+    class Engine:
+        def __init__(self, name):
+            self.name = name
+
+        async def generate(self, task):
+            seen.append((self.name, task.preferred_provider, task.preferred_model))
+            if self.name == "local":
+                raise RuntimeError("local provider unavailable")
+            return _snapshot_result(task, self.name)
+
+    monkeypatch.setattr("ai_karen_engine.core.expression.gateway.get_engine", lambda name, _: Engine(name))
+    task = _snapshot_task("fallback-pair", provider="ollama-local", model="local-specific")
+    await ExpressionGateway(settings).generate(task)
+    assert seen == [("local", "ollama-local", "local-specific"), ("cloud", None, None)]
+    assert (task.preferred_provider, task.preferred_model) == ("ollama-local", "local-specific")
+
+
+@pytest.mark.asyncio
+async def test_provider_named_engine_resolves_model_only_metadata_as_its_own_pair(monkeypatch):
+    # The tracked legacy configuration has an Ollama-named engine with
+    # preferred_model but no separate preferred_provider field.
+    settings = ExpressionSettings(active_engine="ollama", engine_fallback_order=[])
+    settings.engines["ollama"] = EngineConfig(
+        enabled=True, metadata={"preferred_model": "installed-model"},
+    )
+
+    class Engine:
+        async def generate(self, task):
+            return _snapshot_result(task, "ollama")
+
+    monkeypatch.setattr("ai_karen_engine.core.expression.gateway.get_engine", lambda *_: Engine())
+    result = await ExpressionGateway(settings).generate(_snapshot_task("named"))
+    assert (result.provider, result.model) == ("ollama", "installed-model")

@@ -11,9 +11,16 @@ from sqlalchemy.exc import IntegrityError
 
 from ai_karen_engine.database.client import MultiTenantPostgresClient
 from ai_karen_engine.database.models import AuditLog, Tenant
+from ai_karen_engine.services.workspace_model_preferences import (
+    extract_workspace_model_settings,
+    patch_workspace_model_settings,
+    preserve_workspace_model_settings,
+    sanitize_workspace_model_updates,
+)
 
 if TYPE_CHECKING:
     from ai_karen_engine.core.model_runtime.embedding_manager import EmbeddingManager
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +149,7 @@ class TenantManager:
                     slug=config.slug,
                     subscription_tier=config.subscription_tier,
                     settings={
-                        **config.settings,
+                        **preserve_workspace_model_settings({}, config.settings),
                         "features": config.features,
                         "limits": config.limits,
                     },
@@ -233,6 +240,15 @@ class TenantManager:
     ) -> bool:
         try:
             async with self.db_client.get_async_session() as session:
+                updates = dict(updates)
+                if "settings" in updates:
+                    # Serialize generic metadata replacement with workspace CAS.
+                    row = (await session.execute(
+                        select(Tenant.settings).where(Tenant.id == tenant_id).with_for_update()
+                    )).first()
+                    if row is None:
+                        return False
+                    updates["settings"] = preserve_workspace_model_settings(row[0], updates["settings"])
                 await session.execute(
                     update(Tenant)
                     .where(Tenant.id == tenant_id)
@@ -448,16 +464,6 @@ class ActiveTenantNotFound(LookupError):
     """The requested tenant has no active durable row."""
 
 
-WORKSPACE_MODEL_SETTINGS_KEY = "workspace_model_settings"
-_ALLOWED_WORKSPACE_MODEL_SCALARS = frozenset(
-    {"provider", "model", "last_selected_model", "chat_response_mode"}
-)
-_ALLOWED_WORKSPACE_MODEL_FIELDS = _ALLOWED_WORKSPACE_MODEL_SCALARS | frozenset(
-    {"provider_models"}
-)
-_FORBIDDEN_SECRET_TOKENS = ("api_key", "secret", "token", "password", "credential", "authorization")
-
-
 def _parse_canonical_tenant_uuid(tenant_id: Union[str, uuid.UUID]) -> uuid.UUID:
     raw = str(tenant_id or "").strip()
     if not raw or raw.lower() == "default":
@@ -466,58 +472,6 @@ def _parse_canonical_tenant_uuid(tenant_id: Union[str, uuid.UUID]) -> uuid.UUID:
     if parsed.int == 0:
         raise ValueError("Explicit non-zero tenant UUID is required")
     return parsed
-
-
-def _sanitize_workspace_model_updates(updates: Dict[str, Any]) -> Dict[str, Any]:
-    """Allow only typed workspace model defaults; reject secrets and unknown keys."""
-    if not isinstance(updates, dict):
-        raise ValueError("Workspace model settings update must be a mapping")
-    cleaned: Dict[str, Any] = {}
-    for key, value in updates.items():
-        key_str = str(key or "").strip()
-        key_lower = key_str.lower()
-        if any(tok in key_lower for tok in _FORBIDDEN_SECRET_TOKENS):
-            raise ValueError(f"Secret-bearing field '{key_str}' cannot be stored in tenant settings")
-        if key_str not in _ALLOWED_WORKSPACE_MODEL_FIELDS:
-            raise ValueError(f"Unsupported workspace model setting field: {key_str}")
-        if key_str == "provider_models":
-            if not isinstance(value, dict):
-                raise ValueError("provider_models must be a mapping of provider_id to model_id")
-            pm: Dict[str, str] = {}
-            for pid, mid in value.items():
-                pid_s = str(pid or "").strip()
-                mid_s = str(mid or "").strip()
-                if not pid_s or any(tok in pid_s.lower() for tok in _FORBIDDEN_SECRET_TOKENS):
-                    raise ValueError("Invalid provider key in provider_models")
-                if mid_s:
-                    pm[pid_s] = mid_s
-            cleaned["provider_models"] = pm
-        else:
-            val_s = str(value or "").strip()
-            if val_s:
-                cleaned[key_str] = val_s
-    return cleaned
-
-
-def _extract_workspace_model_settings(raw_settings: Any) -> Dict[str, Any]:
-    if not isinstance(raw_settings, dict):
-        return {}
-    block = raw_settings.get(WORKSPACE_MODEL_SETTINGS_KEY)
-    if not isinstance(block, dict):
-        return {}
-    result: Dict[str, Any] = {}
-    for key in _ALLOWED_WORKSPACE_MODEL_SCALARS:
-        val = block.get(key)
-        if isinstance(val, str) and val.strip():
-            result[key] = val.strip()
-    raw_pm = block.get("provider_models")
-    if isinstance(raw_pm, dict):
-        result["provider_models"] = {
-            str(k).strip(): str(v).strip()
-            for k, v in raw_pm.items()
-            if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
-        }
-    return result
 
 
 async def load_tenant_workspace_model_settings(
@@ -543,26 +497,54 @@ async def load_tenant_workspace_model_settings(
         ).first()
     if row is None:
         raise ActiveTenantNotFound("Active tenant not found")
-    return _extract_workspace_model_settings(row[0])
+    return extract_workspace_model_settings(row[0])
 
 
 async def save_tenant_workspace_model_settings(
     tenant_id: Union[str, uuid.UUID],
     updates: Dict[str, Any],
+    *,
+    expected_revision: int,
+    context: ChatExecutionContext,
 ) -> Dict[str, Any]:
-    """Atomically merge tenant workspace model defaults in PostgreSQL under row lock.
-
-    Uses SELECT ... FOR UPDATE on the canonical public.tenants row so concurrent
-    multi-process writes serialize cleanly without lost updates or file races.
-    """
-    import copy
+    """Commit a revision-bound workspace patch through the existing tenant row."""
     import json
+
+    from ai_karen_engine.auth.auth_service import get_auth_service
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
     from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 
     tenant_uuid = _parse_canonical_tenant_uuid(tenant_id)
-    cleaned = _sanitize_workspace_model_updates(updates)
+    cleaned = sanitize_workspace_model_updates(updates)
+    if not isinstance(context, ChatExecutionContext):
+        raise PermissionError("Verified account required")
+    principal = context.require_authenticated_user()
+    if str(principal.tenant_id) != str(tenant_uuid):
+        raise PermissionError("Workspace scope mismatch")
+    actor = uuid.UUID(str(principal.user_id))
+    if actor.int == 0:
+        raise PermissionError("Verified account required")
+    manager = get_rbac_manager()
+    if not manager.has_permission(principal, Permission.EXPRESSION_MANAGE_WORKSPACE):
+        raise PermissionError("Workspace management permission denied")
 
-    async with async_transaction_scope(tenant_id=str(tenant_uuid)) as session:
+    async with async_transaction_scope(tenant_id=str(tenant_uuid), user_id=str(actor)) as session:
+        # Keep canonical original-session/account locks through the tenant CAS.
+        await context.revalidate_runtime_attachment_session(db_session=session)
+        issuer = await get_auth_service()
+        account = await issuer.lock_user_account_in_transaction(
+            user_id=str(actor), tenant_id=str(tenant_uuid), db_session=session,
+        )
+        if account is None:
+            raise PermissionError("Account unavailable")
+        fresh = UserData(
+            user_id=str(account.id), tenant_id=str(account.tenant_id),
+            roles=[str(getattr(role, "value", role)) for role in account.roles],
+        )
+        if not manager.has_permission(fresh, Permission.EXPRESSION_MANAGE_WORKSPACE):
+            raise PermissionError("Workspace management permission denied")
         row = (
             await session.execute(
                 text(
@@ -574,20 +556,7 @@ async def save_tenant_workspace_model_settings(
         ).first()
         if row is None:
             raise ActiveTenantNotFound("Active tenant not found")
-
-        current_settings = copy.deepcopy(row[0]) if isinstance(row[0], dict) else {}
-        ws = _extract_workspace_model_settings(current_settings)
-        provider_models = dict(ws.get("provider_models") or {})
-
-        for key in _ALLOWED_WORKSPACE_MODEL_SCALARS:
-            if key in cleaned:
-                ws[key] = cleaned[key]
-        if "provider_models" in cleaned:
-            provider_models.update(cleaned["provider_models"])
-        if provider_models:
-            ws["provider_models"] = provider_models
-
-        current_settings[WORKSPACE_MODEL_SETTINGS_KEY] = ws
+        updated = patch_workspace_model_settings(row[0], cleaned, expected_revision=expected_revision)
         await session.execute(
             text(
                 "UPDATE public.tenants "
@@ -596,10 +565,15 @@ async def save_tenant_workspace_model_settings(
             ),
             {
                 "tenant_id": tenant_uuid,
-                "settings_json": json.dumps(current_settings, ensure_ascii=False),
+                "settings_json": json.dumps(updated, ensure_ascii=False),
             },
         )
-    return ws
+        saved = extract_workspace_model_settings(updated)
+    logger.info("workspace_model_settings.committed", extra={
+        "tenant_id": str(tenant_uuid), "user_id": str(actor), "revision": saved["revision"],
+        "correlation_id": context.correlation_id,
+    })
+    return saved
 
 
 async def count_active_tenants() -> int:

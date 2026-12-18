@@ -806,3 +806,350 @@ Reconcile #1592 (985f484dad9036f6bc2d9bb105d898c85225ad4a) with the governed AG-
 
 Integrated head 2be553c9d94d217bc1e6301b321b99d83fec1ffb completed 25/26 workflows; exact-head Codex receipt 7762229941. Run 49739552732 native comparison job 153224729517: canonical schema A1/A2 deadline-exceeded 30001.584/30001.827 ms; compact B1/B2 observed 26263.597/26735.894 ms, valid synthetic projections and expected label, prompt evaluation 23275.601/23566.287 ms. Same reference manifest, 30 s and 512-token cap. Diagnostic only, not isolated schema cost or governed semantic qualification. Mandatory job 153224729872 still failed direct_support 30016.41 ms after ordinary authenticated chat passed. Preserve binding, policy and acceptance thresholds. Next existing semantic-compact diagnostic covers historical false-support cases and positive control. Correct Settings blanket unavailability wording to distinguish storage, consent, catalog eligibility and execution. Explicit private/no-store response dependency for successful personal credential list/exact/create/consent receipts; existing static catalog and browser proxy retain their no-store path. Add actual ASGI receipt header regression with controlled Vault/auth and update component expectation. Fresh exact-head CI required. Reconcile current main 1e58cb63dc74af07296ec5b04521cdc33f204d0c handoff only. No production activation. PRODUCTION HOLD.
 
+
+
+### KEXPR-01A — Shared Expression configuration authority (source candidate)
+
+Base audited: `204e2d8de5789e66d45fd7ac70d5bc70c0fc7569`. Reuse Models Settings ingress, the existing deployment-wide provider mutation guard, active tenant validation, ExpressionSettings configuration owner, and the existing Expression settings page. Tenant administrators do not inherit shared infrastructure write authority. Return an explicit server-derived management affordance and a whitelisted expression configuration projection; reject unknown patch fields, unsupported engine IDs, malformed provider/model pairs, and duplicate fallbacks before persistence. Explicit empty fallback is valid. Separate engine editing from primary selection, retain persisted unrelated configuration, and remove retired or misleading static-engine controls. No new registry, provider, model, inference path, plugin runtime, authorization grant, or consumer credential release.
+
+Proof at candidate stage: isolated ASGI boundary probe with controlled tenant/config dependencies passed 16 HTTP assertions; modified Python sources compile. Focused repository backend regression cases and frontend ownership source guards authored; full repository suite, exact-head CI, independent review and signed-in browser acceptance outstanding. Configuration readback is not proof of live gateway activation. Next: trace and verify gateway configuration refresh and request-boundary policy/authorization, then role-aware Expression routing through the existing model runtime and qualified providers. Do not treat decision-model experiments, media profiles, or plugins as qualified or delivered by this slice. PRODUCTION HOLD.
+
+
+### KEXPR-01A continuation — published configuration and generation coherence (source candidate)
+
+PR #1602 first candidate `4f89460a1aa6e8ae2c1d6af18f69b6fa2ba0f43f` on main `204e2d8de5789e66d45fd7ac70d5bc70c0fc7569`: independent Codex receipt no findings, Main Quality Gate and Production First-Boot accepted on that head. Real Ollama Settings discovery, save/reload, shared infrastructure denial and authenticated unforced chat passed in run 50132696368/job 154584032198 (actual `ollama-local`/`qwen3:4b-instruct`, HTTP 14707.76 ms); the later required semantic calibration case `direct_support` failed at 30017.05 ms. Baseline main run 50053334973/job 154305300913 passed the same ordinary chat journey and failed the same semantic calibration case at 30005.63 ms. This is a reproduced pre-existing acceptance failure, NOT a passed job or grounds to waive the gate. No timeout, model, schema, qualification threshold or CI condition changed.
+
+Reuse `config_manager.read_config_snapshot` (atomic read, no config write/observer notification) and the existing ExpressionSettings normalizer; retire the process-local settings singleton, not the process-wide runtime composition. Strict settings readback reports errors; runtime unreadable/malformed configuration denies generation and external authorization instead of reviving defaults. Capture one routing snapshot per gateway generation; keep existing shared circuit state. Recheck published external permission/admin requirement before a late cloud attempt, and let existing GovernedToolModelAdmission/RuntimePolicy and Vault paths consult the current canonical getter. No new permission, budget, runtime, credential release or registry. Explicit primary provider/model selection remains intact; automatic selection and each logical fallback use their own pair, provider-named legacy engine metadata resolves as that engine's own pair, and concrete provider fallback uses the selected endpoint default rather than another provider's model. Actual observed model is unchanged in receipts; do not recycle a stale requested model as fallback attempt evidence.
+
+Candidate-local evidence: Python compile of changed files; 14 isolated gateway/config cases using actual source and atomic temp-file replacement, controlled engine/admission dependencies; 16 isolated real ASGI request checks with controlled tenant/config stores. Added repository regressions for same-gateway next-request activation, concurrent snapshot isolation, malformed config deny, disallowing a late cloud attempt, paired defaults and same existing governed scope transport revocation, and updated the existing settings route fixtures. Development iterations use focused source checks; heavy merge-gate acceptance is requested only on the reviewed final candidate, and existing automatic path-triggered workflows retain their behavior. Full exact-head CI, independent review, actual authenticated settings-to-runtime/browser proof and semantic calibration remain required. No production activation; no new role schema, decision model, creative backend or Transformers plugin. PRODUCTION HOLD.
+
+
+### KEXPR-01B — Expression boundary (owner approved, 2026-12-18)
+
+An Expression is a discoverable, configurable declaration of how Karen applies
+available intelligence and capabilities to a class of work, within authorized
+runtime policy. It is not a persona, skill, agent, tool, workflow, provider,
+model, memory owner or permission grant. Conversation is foundational and
+retains existing model selection; specialized Expressions are optional.
+First-party and custom definitions share a versioned contract. Identifiers
+are extensible, not a closed enum. Authenticated catalog ownership and scope
+must be established independently of identifiers. Capability references
+must resolve through the existing capability registry; registration is not
+availability, qualification or authorization. CORTEX consumes scoped
+advisory awareness; RuntimePolicy and existing execution owners retain authority.
+Definitions cannot install dependencies or enable execution.
+
+Development checkpoint: definition contract and reference validation added;
+catalog persistence, scoped discovery, foundational lifecycle enforcement,
+runtime consumption and consumer acceptance remain open. Focused tests authored,
+not yet executed. No production activation.
+
+## KEXPR-01B — Scoped durable Expression definitions (development candidate)
+
+Baseline PR #1602 head `a9254325ef7658e3730bd99987f2b5d74dc9a067`; main
+`204e2d8de5789e66d45fd7ac70d5bc70c0fc7569`. Reuse canonical PostgreSQL
+transactions, original signed-session witness, current locked account scope, and
+central RBAC. Migration 90 stores only current custom personal/workspace
+definition metadata, scoped by tenant and owner. Separate permissions authorize
+personal edits and workspace edits; the system Conversation definition is
+host-owned and Automatic is a selection mode. New definitions start at version
+1, updates compare-and-swap the observed version; disabling updates metadata
+rather than deleting or resetting the version. Limit 100 per scope. No direct
+Supabase client access, no second engine registry or model selection store,
+no credential/URL/permission payload. Canonical lifespan registers existing
+capability definitions before requests; registration is not readiness.
+
+GET /api/settings/model/expression/definitions and PUT
+/api/settings/model/expression/definitions/{scope}/{expression_id} return
+inert metadata with runtime_authorized=false. No composer activation, custom
+prompt instruction execution, role model preference, extension lifecycle,
+model download, or inference change. Only current revisions are retained;
+there is no historical-version or idempotent replay API. A lost successful
+response must be reconciled via GET, not blindly retried. Disabled metadata
+remains visible to the authorized settings catalog.
+
+Development evidence: Python compilation and permissions JSON validation;
+25 controlled ASGI checks using actual catalog service, repository and transport
+with a controlled session/SQL boundary. No real PostgreSQL or signed session
+proof claimed. Auth/RBAC, API and disposable PostgreSQL migration/RLS/CAS
+regressions authored; execute full applicable CI and independent review at
+merge readiness. Run the PostgreSQL proof on a fresh named
+`karen_expression_test` database only with
+`KAREN_TEST_DISPOSABLE_DATABASE=1` and
+`KAREN_TEST_EXPRESSION_DATABASE_URL` set to the local postgres DSN:
+`pytest tests/integration/test_expression_definitions_postgres.py -q`.
+Real browser and runtime availability proof pending. PRODUCTION HOLD.
+
+
+## KEXPR-01C1 — Conversation account preference authority (development candidate)
+
+Baseline draft PR #1602 head `6afdcc3a90ffb03c32cf98c98c84c344610d55d8`.
+Continue the existing authenticated account preference endpoint and
+`auth_users.preferences.model_selection`: no second preference table,
+migration, registry or model runtime. A saved pair is a desired routing hint,
+not a provider admission, grant, installed-model assertion or effective runtime
+result. Conversation clearing means inherit (workspace then application
+defaults); the legacy GET state label "automatic" remains for compatibility.
+
+GET /api/settings/model-selection returns role=conversation, revision,
+mode (custom/inherit/invalid) and runtime_authorized=false. Legacy rows
+without the revision start at 0; malformed revisions fail closed rather than
+silently rolling back. PUT requires an observed strict integral
+expected_revision and the existing complete pair or explicit clear. Every
+successful mutation advances the revision, including clear and same-pair
+writes. Stale/replayed writes return 409. Old PUT clients without the revision
+now receive 422; deploy backend and updated frontend together.
+
+Canonical AuthService merges each patch into the freshly row-locked account,
+not an unlocked snapshot. Generic update/profile/compatibility writers cannot
+modify the two reserved model-selection fields; the historic generic
+merge=False patch behavior is retained, not converted to a destructive
+replacement. The model-preference PUT requires the original verified session
+witness; revalidate under the same account/session transaction and verify
+active tenant before the CAS. The chat selector captures the current
+authenticated request scope, reads a revision immediately before the save,
+and validates the persisted receipt before updating local state. This
+protects races after the revision read, not an editor's entire open duration.
+Failed or lost receipts are not automatically retried or treated as success.
+
+Development evidence: changed Python files compiled; 5 pure preference unit
+tests passed; 23 controlled API cases (including actual ASGI transport and
+the existing route regressions) passed with test auth/provider dependencies;
+7 controlled actual AuthService method cases passed with controlled SQL and
+session-fence boundaries. These are not full pytest, frontend, PostgreSQL,
+or real signed-session acceptance. TypeScript component regressions and a
+real PostgreSQL concurrent CAS/generic-patch/revocation regression are authored
+but unexecuted here. Execute
+`pytest tests/integration/test_account_model_preferences_postgres.py -q`
+against an already migrated local disposable database named
+`karen_account_preferences_test` with
+`KAREN_TEST_DISPOSABLE_DATABASE=1` and
+`KAREN_TEST_ACCOUNT_PREFERENCES_DATABASE_URL`; never point it at production.
+Full applicable exact-head checks, independent review, caller/API
+compatibility census, real signed-in browser and runtime verification remain
+merge/acceptance gates. No unrelated provider qualification requested in this
+development slice. Next: canonical workspace preference owner and its
+revision/scoped inheritance projection, followed by specialized Expression
+role mappings. No specialized model binding, inference, plugin, provider,
+or production activation in this slice. PRODUCTION HOLD.
+
+
+## KEXPR-01C2 — Versioned workspace Conversation preference and inheritance (development candidate)
+
+Baseline draft PR #1602 head `d6d0680423a90bb80b0daa4a2d13f143a06dda5f`.
+The existing PostgreSQL `public.tenants.settings.workspace_model_settings`
+block remains the sole workspace preference owner. Its new revision starts
+at zero for legacy records; every workspace mutation, including an explicit
+inherit reset or response-mode save, increments it under the existing tenant
+row lock. Invalid revisions fail closed; incomplete or mismatched saved
+provider/model pairs project as invalid, with neither half exposed to the
+runtime. Valid legacy selections must still agree with the per-provider map.
+The per-provider map is preserved as browsing history when the default is
+cleared; clearing removes the active pair and its last-selected alias.
+No migration, second preference store, or ChatRuntime execution change.
+
+GET /api/settings/model adds a bounded `workspace_preference` receipt:
+role=conversation, revision, mode=custom/inherit/invalid, complete pair or
+null pair, runtime_authorized=false. The retained selected/active display
+projection falls back to the application pair without blending sources and
+is not execution evidence. PUT on that same existing route requires
+expected_workspace_revision for tenant preference mutations. A custom
+selection requires a complete provider/model pair; workspace_mode=inherit
+clears both. A response-mode-only update leaves the model choice untouched.
+Shared provider connection operations must be submitted separately and
+cannot carry a workspace revision or preference. Unauthorized mixed
+infrastructure requests retain the existing 403 boundary; even authorized
+mixed requests are rejected before persistence rather than partially
+committing across owners. Unknown request fields are rejected. Deploy the
+updated backend and clients together.
+
+Reuses the original authenticated session witness, tenant/user-scoped
+transaction, current workspace management permission, fresh account lock,
+active tenant row lock and canonical RBAC. Generic platform tenant metadata
+replacement cannot inject or erase the reserved block, and tenant creation
+cannot seed it through the generic settings payload. Existing model runtime
+admission, capability/health/license checks and fallback remain authoritative.
+The canonical settings component binds saves to its loaded principal and
+revision, distinguishes saved workspace selection from inherited application
+settings, confirms receipts and offers explicit inherit and response-mode
+actions. The mounted duplicate Fallback Models admin tab had submitted
+unsupported timeout/auto-download fields and mixed writes; its verified
+admin settings reference is removed in favor of the existing canonical
+Models & Runtime tab. Broader final reference/CI verification remains
+required. A stored response-mode preference is not proof that chat transport
+honors it.
+
+Development evidence: Python compile; 6 pure workspace preference unit tests;
+14 controlled real ASGI requests through the actual route definitions with
+controlled auth/provider/data dependencies; 7 controlled tenant writer cases
+with actual writer code and fake transaction/session fence. Updated the
+existing Ollama switching smoke contract for versioned workspace receipts
+and exercised its 17 mocked cases (no provider requests or actual inference).
+Added real database concurrency/role/session revocation and metadata
+preservation regression; unexecuted here. Execute
+`pytest tests/integration/test_workspace_model_preferences_postgres.py -q`
+against an already migrated local disposable database named
+`karen_workspace_preferences_test`, with
+`KAREN_TEST_DISPOSABLE_DATABASE=1` and
+`KAREN_TEST_WORKSPACE_PREFERENCES_DATABASE_URL`.
+Full applicable exact-head CI, independent review, TypeScript/Vitest,
+real signed-in browser/DB and provider qualification remain merge-stage
+gates. Next: specialized Expression-to-model role assignments with
+personal/workspace precedence and no runtime grants. PRODUCTION HOLD.
+
+
+## KEXPR-01D1 — Scoped, revision-bound specialized Expression preferences (development candidate)
+
+Baseline PR #1602 draft head `f77a4eddd14eb47663ee8a05cd8039ae8530a420`
+on main `204e2d8de5789e66d45fd7ac70d5bc70c0fc7569`. Expand the existing
+host-owned catalog with Coding, Reasoning, Decision support, Research and
+Image analysis. These are applications of registered capabilities, not new
+capabilities, qualified providers, personas, workflow plans or execution
+grants. Decision support is advisory chat generation, not TEv1 integration
+or permission to take an action. Research references registered chat,
+summarization and evidence reranking contracts, not proof of live web access.
+Image analysis references vision analysis, not image generation. The
+currently unregistered image-generation/video/music contracts are NOT
+invented or presented as supported; internal intent/embedding/other cognitive
+functions remain Core-owned. The catalog fails closed if system capability
+registration is missing. Custom definitions keep their exact scope identities;
+same-named system/workspace/personal definitions do not shadow each other.
+
+Extend the existing authenticated catalog router with GET
+`/api/settings/model/expression/definitions/{definition_scope}/{expression_id}/preferences`
+and PUT on that path plus `/{preference_scope}`. The request has the observed
+definition version, observed preference revision and inherit/disabled/
+automatic/custom mode. Custom mode requires a complete concrete model pair,
+and this slice accepts only configured enabled shared-provider IDs, not
+unverified personal Vault connection identifiers, credentials, aliases,
+URLs, install directives or runtime grants. Saved model IDs are desired,
+not proven installed, compatible, healthy or qualified. No model inference,
+download, promotion or new provider integration is initiated.
+
+Reuse the existing `auth_users.preferences` and `tenants.settings` durable
+owners: a reserved `expression_model_preferences` block with exact
+definition-scope + ID keys, tenant and preference-owner IDs, definition
+version, monotonic preference revision, and typed choice. The catalog
+repository exclusively writes this specialized block under the existing
+session/account and active tenant row locks, with an exact custom-definition
+FOR SHARE lock through commit. Workspace writers acquire the exclusive
+tenant lock directly, avoiding a shared-lock upgrade. The PostgreSQL
+transaction is scoped to original authenticated actor and tenant; permission
+is checked against both the original and current locked roles. The
+account/profile and tenant-management generic writers cannot inject or erase
+the reserved block, and Conversation remains in its existing settings
+contract. No new table, migration, settings store, registry or runtime.
+Per-owner cap 256; revisions start at zero, successful writes advance the
+revision including inherit, and stale/replayed edits conflict. Disabled
+definitions cannot receive active assignments. Workspace preferences cannot
+target personal definitions. Workspace disabled is a hard desired-state
+ceiling; absent or inherited specialized preferences default disabled.
+Any stale binding after a definition edit fails closed until an explicit
+version-bound rebind. Corrupt durable state is unavailable, not reset.
+Receipts expose both scope revisions and source of desired selection, with
+`runtime_authorized=false`. No effective runtime result is asserted.
+
+Development evidence: changed Python sources and regression files compiled;
+10 pure binding/ownership/registry/guard tests passed, and 52 controlled
+ASGI request checks across the definition and new role-preference routes
+passed using actual route, service and repository code with controlled
+signed-session, config and SQL dependencies. No real PostgreSQL or model
+execution is asserted. Added focused contract tests and real scoped
+PostgreSQL two-actor workspace CAS/current-role/session revocation and
+custom-version lifecycle regression. Execute the latter against an already
+migrated disposable local database named
+`karen_expression_role_preferences_test` with
+`KAREN_TEST_DISPOSABLE_DATABASE=1` and
+`KAREN_TEST_EXPRESSION_ROLE_PREFERENCES_DATABASE_URL`:
+`pytest tests/integration/test_expression_role_preferences_postgres.py -q`.
+Full applicable exact-head CI, independent review, actual DB/consumer proof,
+and existing qualification remain merge-stage gates. Next: expose the scoped
+catalog and editable preferences in canonical Models & Runtime UI, integrate
+private connection catalog and capability-specific eligibility with existing
+runtime/policy owners, then prove authenticated selection/execution. Do not
+present these definitions on a live composer or claim consumer readiness
+before that evidence. PRODUCTION HOLD.
+
+
+## KEXPR-01D2 — Scoped Expression preference settings UI (development candidate)
+
+Verified baseline draft PR #1602 head
+`19cdf0255b92ec074c2fe8f8b7f2936e006fb136`, base main
+`204e2d8de5789e66d45fd7ac70d5bc70c0fc7569`. Extend the existing
+Models & Runtime / Expression settings page rather than add a composer,
+router, parallel settings authority or navigation owner. The page is keyed
+to the authenticated tenant/user/session revision; both shared engine and
+specialized requests use the existing scoped API client. Verified the
+existing Next catch-all uses the canonical backend proxy, whose retries
+are restricted to safe reads. No new proxy route. Shared engine configuration
+and the role editor share one normalized provider inventory. An engine or
+inventory error does not erase the independent definition catalog; shared
+engine writes use principal-scoped transport and confirm their readback.
+
+The catalog presents exact system/workspace/personal identity, definition
+lifecycle and registered capability references, excludes Conversation
+from specialized edits, and never implies provider qualification. The
+selected role reads its exact current preference receipt, displays
+personal/workspace saved choices and backend-resolved desired preference
+(with source-specific stale/disabled explanations), and edits one scope
+using its observed definition version and preference revision. Inherit,
+disabled, automatic and custom are supported; stale bindings can be explicitly
+rebound. The backend now returns `can_manage_personal` and
+`can_manage_workspace` on preference receipts, calculated from the
+intersection of original and current locked account RBAC claims; workspace
+management is false for a personal definition. These booleans are
+configuration affordances only; mutation revalidates authorization and no
+runtime grant is conveyed. Client rejects missing, contradictory, wrong-scope,
+wrong-version or unconfirmed receipts; no localStorage, browser preference
+authority, blind write retry or duplicate mutation. An ambiguous save
+requires explicit catalog reload. Old principal/role/provider responses
+cannot alter a newly selected context.
+
+Custom choices reuse the existing enabled shared-provider inventory and
+the canonical selected-provider model-discovery endpoint, with Ollama's
+installed-inventory filter and catalog-only notices; discovery runs only
+on explicit refresh. No arbitrary endpoint or credential input, model
+download or inference. Manual model ID entry requires the existing provider
+manual-entry affordance. Unknown saved IDs remain visible as unverified but
+are not treated as discovered models. Policy/qualification/operational
+readiness are separate; saved preference is not the running model.
+Personal Vault connection binding, custom definition creation/edit UI,
+composer activation, qualified role-specific runtime dispatch, decision
+model integration, image/video/music generation and Transformers plugin
+are not delivered by this checkpoint. This remains a settings-only
+development surface under PRODUCTION HOLD.
+
+Focused development proof: modified Python code and regressions compile;
+53 controlled ASGI definition/preference requests pass through actual
+backend routes/service/repository with controlled SQL/auth/config dependencies,
+including original/current-role management projections, personal-target
+workspace denial, and all previous scoped binding cases. Six authored
+frontend transport-contract cases pass using Node's TypeScript type-strip
+execution and an assertion adapter (not TypeScript compiler or Vitest).
+Added React component regressions for scoped exact save, read-only workspace,
+unknown receipt/reload, provider request races and changed principal;
+updated existing source ownership tests and backend service/API/real database
+tests. Frontend dependency installation/typecheck, Vitest jsdom, real
+PostgreSQL and signed-in browser checks are unexecuted in this cloud checkout,
+not passed. No unrelated real provider/Ollama test requested. Full applicable
+exact-head CI, independent review, actual DB/browser and qualification remain
+merge/acceptance gates. Next: integrate only governed personal-connection
+bindings and existing model capability qualification resolution; implement
+custom definition editing through the existing versioned catalog, then route
+qualified specialized selections through canonical CORTEX/RuntimePolicy/
+Model Runtime without granting execution from a preference. PRODUCTION HOLD.
+
+
+### KEXPR-01D3 — Discovery isolation
+
+Catalog discovery is metadata-only, even when capability registration is
+incomplete. Remove the all-or-nothing system capability check from the
+authenticated list path. Definition mutation validation, preference mutation
+validation, original session fencing and runtime admission remain unchanged.
+This does not establish availability or qualify any model. Regression authored
+for an empty registry and unchanged mutation denial; execution pending.
+
+
+KEXPR-01D3 registration assessment: per-definition snapshot of enabled capability IDs, with separate required and optional gaps and definition-disabled precedence. Disabled/deprecated registry entries do not satisfy references. This pure projection is not provider health, model qualification, authorization or runtime wiring. Six regression cases authored; execution pending.
+
+KEXPR-01D3: authenticated definition receipts now include capability_registration (state, required and optional gaps), additive schema v1 metadata only. Existing runtime_authorized remains false. HTTP regression authored; not executed. Consumer rendering and model qualification remain open.

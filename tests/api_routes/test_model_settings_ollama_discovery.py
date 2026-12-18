@@ -27,9 +27,17 @@ def tenant_model_settings_store(monkeypatch: pytest.MonkeyPatch) -> dict:
         assert tenant_id == TEST_TENANT_ID
         return dict(state)
 
-    async def save(tenant_id, updates):
+    async def save(tenant_id, updates, *, expected_revision, context):
+        from ai_karen_engine.services.workspace_model_preferences import (
+            WORKSPACE_MODEL_SETTINGS_KEY, patch_workspace_model_settings,
+        )
         assert tenant_id == TEST_TENANT_ID
-        state.update(updates)
+        assert context.tenant_id == TEST_TENANT_ID
+        next_settings = patch_workspace_model_settings(
+            {WORKSPACE_MODEL_SETTINGS_KEY: state}, updates, expected_revision=expected_revision,
+        )
+        state.clear()
+        state.update(next_settings[WORKSPACE_MODEL_SETTINGS_KEY])
         return dict(state)
 
     monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", load)
@@ -198,9 +206,15 @@ async def test_ollama_runtime_source_and_response_mode_are_durably_saved(
     result = await settings_routes.update_model_settings(
         settings_routes.ModelSettingsUpdateRequest(
             provider="ollama",
-            model="qwen2.5:7b",
             runtime_source="host",
-            chat_response_mode="non_streaming",
+        ),
+        current_user=authorized_infrastructure_actor,
+    )
+    assert result == {"saved": True}
+    result = await settings_routes.update_model_settings(
+        settings_routes.ModelSettingsUpdateRequest(
+            provider="ollama", model="qwen2.5:7b",
+            chat_response_mode="non_streaming", expected_workspace_revision=0,
         ),
         current_user=authorized_infrastructure_actor,
     )
@@ -326,7 +340,6 @@ async def test_runtime_switch_rejects_invalid_endpoint_before_any_write(
         await settings_routes.update_model_settings(
             settings_routes.ModelSettingsUpdateRequest(
                 provider="ollama", runtime_source="container", base_url=invalid_endpoint,
-                model="other-model:latest", chat_response_mode="streaming_first",
             ),
             current_user=authorized_infrastructure_actor,
         )
@@ -360,12 +373,12 @@ async def test_connection_settings_save_never_switches_workspace_model(
     monkeypatch.setattr(settings_routes, "build_model_settings_payload", saved)
     result = await settings_routes.update_model_settings(
         settings_routes.ModelSettingsUpdateRequest(
-            provider="openai", chat_response_mode="auto"
+            chat_response_mode="auto", expected_workspace_revision=0
         ),
         current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID},
     )
     assert result == {"selected_provider": "ollama", "selected_model": "qwen3:4b"}
-    assert tenant_model_settings_store == {"chat_response_mode": "auto"}
+    assert tenant_model_settings_store == {"chat_response_mode": "auto", "revision": 1}
     assert writes == {}
     assert commits == []
 
@@ -397,7 +410,6 @@ async def test_unavailable_runtime_is_rejected_before_persistence(
         await settings_routes.update_model_settings(
             settings_routes.ModelSettingsUpdateRequest(
                 provider="ollama",
-                model="qwen2.5:7b",
                 runtime_source="host",
             ),
             current_user=authorized_infrastructure_actor,
@@ -438,7 +450,7 @@ async def test_hyphenated_provider_selection_persists_under_canonical_id(
     monkeypatch.setattr(
         settings_routes,
         "get_provider_config_manager",
-        lambda: SimpleNamespace(),
+        lambda: SimpleNamespace(get_provider=lambda name: SimpleNamespace(enabled=True)),
     )
     monkeypatch.setattr(
         settings_routes,
@@ -452,7 +464,7 @@ async def test_hyphenated_provider_selection_persists_under_canonical_id(
     monkeypatch.setattr(settings_routes, "build_model_settings_payload", settings_response)
     result = await settings_routes.update_model_settings(
         settings_routes.ModelSettingsUpdateRequest(
-            provider="gmi-cloud", model="meta-llama/Llama-3.1-70B-Instruct",
+            provider="gmi-cloud", model="meta-llama/Llama-3.1-70B-Instruct", expected_workspace_revision=0,
         ),
         current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID},
     )
@@ -1853,12 +1865,12 @@ async def test_compatibility_provider_switches_share_persistent_owner(tmp_path, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["provider", "companion", "tenant"])
-async def test_mixed_settings_reports_failed_boundary_without_shared_staging(
+async def test_separate_settings_report_failed_boundary_without_shared_staging(
     monkeypatch, authorized_infrastructure_actor, tenant_model_settings_store, boundary,
 ):
     from ai_karen_engine.database import tenant_manager
     endpoint = SimpleNamespace(base_url="http://host.docker.internal:11434")
-    provider = SimpleNamespace(endpoint=endpoint, authentication=None)
+    provider = SimpleNamespace(endpoint=endpoint, authentication=None, enabled=True)
     committed = []
     invalidated = []
 
@@ -1877,7 +1889,7 @@ async def test_mixed_settings_reports_failed_boundary_without_shared_staging(
         committed.append("companion")
         return True
 
-    async def save(tenant_id, updates):
+    async def save(tenant_id, updates, *, expected_revision, context):
         assert tenant_id == TEST_TENANT_ID
         assert committed == ["provider", "companion"]
         raise RuntimeError("private database failure")
@@ -1891,20 +1903,34 @@ async def test_mixed_settings_reports_failed_boundary_without_shared_staging(
     ))
     monkeypatch.setattr(settings_routes, "get_registry", lambda: SimpleNamespace(invalidate_provider_cache=invalidated.append))
     monkeypatch.setattr(tenant_manager, "save_tenant_workspace_model_settings", save)
-    with pytest.raises(HTTPException) as denied:
-        await settings_routes.update_model_settings(
-            settings_routes.ModelSettingsUpdateRequest(
-                provider="ollama", model="new-model", base_url="http://ollama:11434",
-            ), current_user=authorized_infrastructure_actor,
+    async def settings_response():
+        return {"saved": True}
+
+    monkeypatch.setattr(settings_routes, "build_model_settings_payload", settings_response)
+    connection = settings_routes.ModelSettingsUpdateRequest(
+        provider="ollama", base_url="http://ollama:11434",
+    )
+    if boundary == "tenant":
+        assert await settings_routes.update_model_settings(
+            connection, current_user=authorized_infrastructure_actor,
+        ) == {"saved": True}
+        operation = settings_routes.ModelSettingsUpdateRequest(
+            provider="ollama", model="new-model", expected_workspace_revision=0,
         )
+    else:
+        operation = connection
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.update_model_settings(operation, current_user=authorized_infrastructure_actor)
     assert denied.value.status_code == 503
     assert "private" not in denied.value.detail
     assert tenant_model_settings_store == {}
     assert committed == {"provider": [], "companion": ["provider"], "tenant": ["provider", "companion"]}[boundary]
     assert endpoint.base_url == "http://host.docker.internal:11434"
-    assert invalidated == ([] if boundary == "provider" else ["ollama"])
-    if boundary != "provider":
+    assert set(invalidated) == (set() if boundary == "provider" else {"ollama"})
+    if boundary == "companion":
         assert "already be committed" in denied.value.detail
+    if boundary == "tenant":
+        assert "already be committed" not in denied.value.detail
 
 @pytest.mark.parametrize("route", ["connection", "chat_access"])
 @pytest.mark.parametrize("conflict", [True, False])
@@ -1943,7 +1969,7 @@ async def test_provider_persistence_failure_is_not_success(
         if route == "connection":
             await settings_routes.update_model_settings(
                 settings_routes.ModelSettingsUpdateRequest(
-                    provider="ollama", base_url="http://localhost:11434", model="test",
+                    provider="ollama", base_url="http://localhost:11434",
                 ),
                 current_user=authorized_infrastructure_actor,
             )
@@ -2028,7 +2054,7 @@ async def test_rejected_settings_do_not_survive_refresh_or_later_save(
         with pytest.raises(HTTPException) as exc:
             await settings_routes.update_model_settings(
                 settings_routes.ModelSettingsUpdateRequest(
-                    provider="ollama", model="rejected", base_url="http://localhost:11434",
+                    provider="ollama", base_url="http://localhost:11434",
                 ),
                 current_user=authorized_infrastructure_actor,
             )
@@ -2071,7 +2097,7 @@ async def test_credential_failure_does_not_stage_workspace_settings(
     monkeypatch.setattr(secret_module, "get_secret_manager", lambda: SimpleNamespace(set_secret=lambda *a, **kw: False))
     with pytest.raises(HTTPException) as exc:
         await settings_routes.update_model_settings(
-            settings_routes.ModelSettingsUpdateRequest(provider="openai", model="rejected", api_key="fixture-key"),
+            settings_routes.ModelSettingsUpdateRequest(provider="openai", api_key="fixture-key"),
             current_user=authorized_infrastructure_actor,
         )
     assert exc.value.status_code == 503
@@ -2214,7 +2240,7 @@ async def test_partial_provider_commit_projects_new_endpoint_after_companion_fai
     monkeypatch.setattr(module.os, "replace", fail_replace)
     with pytest.raises(HTTPException) as error:
         await settings_routes.update_model_settings(
-            settings_routes.ModelSettingsUpdateRequest(provider="ollama", model="rejected", base_url="http://ollama:11434"),
+            settings_routes.ModelSettingsUpdateRequest(provider="ollama", base_url="http://ollama:11434"),
             current_user=authorized_infrastructure_actor,
         )
     assert error.value.status_code == 503
@@ -2695,3 +2721,252 @@ async def test_personal_credential_metadata_http_responses_are_private_no_store(
     assert consent.json()["runtime_authorized"] is False
     vault.get_owned_credential.assert_awaited_once_with(credential_id, tenant, "alice")
 
+
+
+@pytest.fixture
+def isolated_expression_config(monkeypatch: pytest.MonkeyPatch):
+    """Use real normalization/projection with isolated persisted config."""
+    from copy import deepcopy
+    from importlib import import_module
+
+    module = import_module("ai_karen_engine.config.config_manager")
+    config = {
+        "active_engine": "local",
+        "enabled_engines": ["local"],
+        "fallback_order": ["local", "ollama", "cloud"],
+        "engines": {
+            "local": {
+                "enabled": True,
+                "base_url": "https://private.example/path?secret=CONFIG-SECRET",
+                "note": "SECRET-NOTE",
+                "metadata": {
+                    "preferred_provider": "ollama",
+                    "preferred_model": "qwen2.5:7b",
+                    "api_key": "SECRET-KEY",
+                    "custom_headers": {"Authorization": "SECRET-HEADER"},
+                },
+            },
+        },
+        "policies": {"allow_external": False},
+    }
+    writes = []
+
+    def read(section, default=None):
+        assert section == "expression"
+        return deepcopy(config)
+
+    def write(updates):
+        assert set(updates) == {"expression"}
+        config.clear()
+        config.update(deepcopy(updates["expression"]))
+        writes.append(deepcopy(config))
+        return {"expression": deepcopy(config)}
+
+    monkeypatch.setattr(module.config_manager, "get_config_value", read)
+    monkeypatch.setattr(module, "read_config_snapshot", lambda: {"expression": read("expression")})
+    monkeypatch.setattr(module, "update_config", write)
+    return config, writes
+
+
+@pytest.mark.parametrize("roles,environment,count,tenant", [
+    (["user"], "development", 1, TEST_TENANT_ID),
+    (["admin"], "production", 1, TEST_TENANT_ID),
+    (["admin"], "development", 2, TEST_TENANT_ID),
+    (["admin"], "development", None, TEST_TENANT_ID),
+    (["super_admin"], "production", 1, "invalid"),
+])
+@pytest.mark.asyncio
+async def test_expression_shared_mutation_denied_before_config_access(
+    monkeypatch, roles, environment, count, tenant,
+):
+    from importlib import import_module
+    from ai_karen_engine.database import tenant_manager
+
+    module = import_module("ai_karen_engine.config.config_manager")
+    monkeypatch.setattr(AuthConfig, "_environment", environment)
+
+    async def tenant_count():
+        if count is None:
+            raise RuntimeError("tenant count unavailable")
+        return count
+
+    def denied(*args, **kwargs):
+        pytest.fail("Denied Expression mutation touched shared configuration")
+
+    monkeypatch.setattr(tenant_manager, "count_active_tenants", tenant_count)
+    monkeypatch.setattr(module.config_manager, "get_config_value", denied)
+    monkeypatch.setattr(module, "read_config_snapshot", denied)
+    monkeypatch.setattr(module, "update_config", denied)
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_expression_settings(
+            settings_routes.ExpressionSettingsUpdateRequest(active_engine="cloud"),
+            current_user={"roles": roles, "tenant_id": tenant},
+        )
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_expression_shared_mutation_requires_active_tenant(
+    monkeypatch, isolated_expression_config,
+):
+    from ai_karen_engine.database import tenant_manager
+
+    async def missing_tenant(tenant_id):
+        raise tenant_manager.ActiveTenantNotFound(tenant_id)
+
+    monkeypatch.setattr(tenant_manager, "load_tenant_workspace_model_settings", missing_tenant)
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_expression_settings(
+            settings_routes.ExpressionSettingsUpdateRequest(active_engine="cloud"),
+            current_user={"roles": ["super_admin"], "tenant_id": TEST_TENANT_ID},
+        )
+    assert exc.value.status_code == 404
+    assert isolated_expression_config[1] == []
+
+
+@pytest.mark.asyncio
+async def test_expression_read_projection_uses_normalized_config_not_raw_metadata(
+    monkeypatch, isolated_expression_config, tenant_model_settings_store,
+):
+    config, writes = isolated_expression_config
+    config["active_engine"] = "builtin"
+    config["fallback_order"] = ["builtin", "local", "removed", "cloud"]
+    monkeypatch.setattr(AuthConfig, "_environment", "production")
+    receipt = await settings_routes.get_expression_settings(
+        current_user={"roles": ["admin"], "tenant_id": TEST_TENANT_ID},
+    )
+    assert receipt["can_manage_runtime"] is False
+    assert receipt["active_engine"] == "local"
+    assert receipt["enabled_engines"] == ["local"]
+    assert receipt["fallback_order"] == ["local", "cloud"]
+    assert receipt["engines"]["local"]["metadata"] == {
+        "preferred_provider": "ollama", "preferred_model": "qwen2.5:7b"
+    }
+    assert "base_url" not in receipt["engines"]["local"]
+    assert "note" not in receipt["engines"]["local"]
+    assert "SECRET" not in repr(receipt)
+    assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_expression_authorized_pair_and_empty_fallback_are_read_back(
+    isolated_expression_config, authorized_infrastructure_actor, caplog,
+):
+    config, writes = isolated_expression_config
+    request = settings_routes.ExpressionSettingsUpdateRequest(
+        fallback_order=[],
+        engine_configs={
+            "local": {"metadata": {"preferred_provider": "ollama", "preferred_model": "qwen2.5:3b"}}
+        },
+    )
+    receipt = await settings_routes.update_expression_settings(
+        request, current_user=authorized_infrastructure_actor,
+    )
+    assert receipt["can_manage_runtime"] is True
+    assert receipt["active_engine"] == "local"
+    assert receipt["fallback_order"] == []
+    assert receipt["engines"]["local"]["metadata"] == {
+        "preferred_provider": "ollama", "preferred_model": "qwen2.5:3b",
+    }
+    assert config["engines"]["local"]["metadata"]["api_key"] == "SECRET-KEY"
+    assert len(writes) == 1
+    assert "SECRET" not in caplog.text
+    assert "SECRET" not in repr(receipt)
+
+
+@pytest.mark.asyncio
+async def test_expression_availability_updates_both_config_representations(
+    isolated_expression_config, authorized_infrastructure_actor,
+):
+    config, writes = isolated_expression_config
+    receipt = await settings_routes.update_expression_settings(
+        settings_routes.ExpressionSettingsUpdateRequest(
+            engine_configs={"local": {"enabled": False}, "cloud": {"enabled": True}}
+        ),
+        current_user=authorized_infrastructure_actor,
+    )
+    assert receipt["enabled_engines"] == ["cloud"]
+    assert receipt["engines"]["local"]["enabled"] is False
+    assert receipt["engines"]["cloud"]["enabled"] is True
+    assert config["enabled_engines"] == ["cloud"]
+    assert config["policies"]["allow_external"] is False
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("payload", [
+    {"active_engine": "builtin"},
+    {"fallback_order": ["local", "local"]},
+    {"engine_configs": {"unknown": {"enabled": True}}},
+    {"enabled_engines": ["local"], "engine_configs": {"local": {"enabled": False}}},
+    {"engine_configs": {"local": {"metadata": {"preferred_provider": "auto", "preferred_model": "some-model"}}}},
+])
+@pytest.mark.asyncio
+async def test_expression_invalid_configuration_does_not_persist(
+    payload, isolated_expression_config, authorized_infrastructure_actor,
+):
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_expression_settings(
+            settings_routes.ExpressionSettingsUpdateRequest(**payload),
+            current_user=authorized_infrastructure_actor,
+        )
+    assert exc.value.status_code == 422
+    assert isolated_expression_config[1] == []
+
+
+@pytest.mark.parametrize("payload", [
+    {"engine_configs": {"local": {"base_url": "https://untrusted.invalid"}}},
+    {"engine_configs": {"local": {"metadata": {"api_key": "secret"}}}},
+    {"engine_configs": {"local": {"metadata": {"preferred_model": "only-model"}}}},
+    {"engine_configs": {"local": {"enabled": "true"}}},
+    {"allow_external": "true"},
+    {"tenant_id": TEST_TENANT_ID},
+    {"fallback_order": ["local"] * 6},
+])
+def test_expression_request_rejects_unsupported_or_coerced_fields(payload):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        settings_routes.ExpressionSettingsUpdateRequest.model_validate(payload)
+
+
+@pytest.mark.asyncio
+async def test_expression_write_failure_redacts_config_and_exception(
+    monkeypatch, isolated_expression_config, authorized_infrastructure_actor, caplog,
+):
+    from importlib import import_module
+
+    module = import_module("ai_karen_engine.config.config_manager")
+
+    def failed_write(updates):
+        raise RuntimeError("SECRET-EXCEPTION")
+
+    monkeypatch.setattr(module, "update_config", failed_write)
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.update_expression_settings(
+            settings_routes.ExpressionSettingsUpdateRequest(active_engine="cloud"),
+            current_user=authorized_infrastructure_actor,
+        )
+    assert exc.value.status_code == 503
+    assert "SECRET" not in str(exc.value.detail)
+    assert "SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_expression_read_failure_is_not_default_success(
+    monkeypatch, tenant_model_settings_store, isolated_expression_config, caplog,
+):
+    from importlib import import_module
+    module = import_module("ai_karen_engine.config.config_manager")
+
+    def failed_read(*args, **kwargs):
+        raise RuntimeError("SECRET-READ")
+
+    monkeypatch.setattr(module.config_manager, "get_config_value", failed_read)
+    monkeypatch.setattr(module, "read_config_snapshot", failed_read)
+    with pytest.raises(HTTPException) as exc:
+        await settings_routes.get_expression_settings(
+            current_user={"roles": ["user"], "tenant_id": TEST_TENANT_ID},
+        )
+    assert exc.value.status_code == 503
+    assert "SECRET" not in str(exc.value.detail)
+    assert "SECRET" not in caplog.text

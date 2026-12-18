@@ -84,13 +84,16 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                 requested_provider=requested_provider,
             )
 
-        if (
-            task.execution_admission is not None
-            and not task.execution_admission.plan.degraded_allowed
-            and requested_provider.lower() != "auto"
+        provider_changed = (
+            requested_provider.lower() != "auto"
             and not self._provider_ids_equivalent(
                 requested_provider, endpoint.provider_id, registry,
             )
+        )
+        if (
+            task.execution_admission is not None
+            and not task.execution_admission.plan.degraded_allowed
+            and provider_changed
         ):
             raise PermissionError("governed_model_fallback_not_authorized")
 
@@ -131,7 +134,11 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                 )
 
         model = task.preferred_model
-        if model == "auto":
+        # A model ID belongs to the selected provider. An eligible fallback
+        # target must use its own model default, never a different provider's
+        # explicit or saved model ID. The original request stays in receipts;
+        # governed constraints still decide whether this fallback may execute.
+        if model == "auto" or provider_changed:
             model = None
 
         attempt_started = time.perf_counter()
@@ -270,7 +277,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                 attempts=[
                     {
                         "provider": provider_id,
-                        "model": model or requested_model,
+                        "model": model or endpoint.default_model,
                         "status": "failed",
                         "error_type": type(exc).__name__,
                         "latency_ms": (time.perf_counter() - attempt_started) * 1000,
@@ -311,7 +318,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
         attempts = [
             {
                 "provider": actual_provider,
-                "model": actual_model or model or requested_model,
+                "model": actual_model,
                 "status": "success" if has_text else "empty",
                 "latency_ms": (time.perf_counter() - attempt_started) * 1000,
             }

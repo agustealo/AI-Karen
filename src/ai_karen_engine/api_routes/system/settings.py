@@ -9,14 +9,24 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Dict, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from ai_karen_engine.auth.auth_service import get_auth_service
 from ai_karen_engine.auth.models import UserData
-from ai_karen_engine.auth.session import get_current_user
-from ai_karen_engine.services.user_prefs import UserPrefs, get_user_prefs, parse_account_model_selection
+from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
+from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+from ai_karen_engine.services.user_prefs import UserPrefs, get_user_prefs
+from ai_karen_engine.services.account_model_preferences import (
+    AccountPreferenceConflict,
+    AccountPreferenceScopeError,
+    AccountPreferenceStateError,
+    MAX_MODEL_SELECTION_REVISION,
+    model_selection_revision,
+    parse_account_model_selection,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +91,7 @@ async def _load_authoritative_user(current_user: UserData):
             detail="Authenticated user record was not found",
         )
 
-    if str(account.tenant_id or "").strip() != tenant_id:
+    if str(account.id) != user_id or str(account.tenant_id or "").strip() != tenant_id:
         logger.error(
             "settings.user_tenant_mismatch",
             extra={
@@ -320,10 +330,26 @@ class ModelSelectionSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     provider: str | None = Field(min_length=1, max_length=100)
     model: str | None = Field(min_length=1, max_length=250)
+    expected_revision: int = Field(strict=True, ge=0, lt=MAX_MODEL_SELECTION_REVISION)
 
 
 def _model_selection_no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "private, no-store"
+
+
+def _selection_revision(preferences: object) -> int:
+    try:
+        return model_selection_revision(preferences)
+    except AccountPreferenceStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Account model preference revision is unavailable",
+            headers={"Cache-Control": "private, no-store"},
+        ) from exc
+
+
+def _selection_metadata(revision: int) -> dict[str, Any]:
+    return {"role": "conversation", "revision": revision, "runtime_authorized": False}
 
 
 @router.get("/settings/model-selection", dependencies=[Depends(_model_selection_no_store)])
@@ -331,15 +357,22 @@ async def get_user_model_selection(current_user: UserData = Depends(get_current_
     """Report saved account preference only, not defaults or execution availability."""
     _, account = await _load_authoritative_user(current_user)
     preferences = account.preferences
+    metadata = _selection_metadata(_selection_revision(preferences))
     pair = parse_account_model_selection(preferences)
     if pair is not None:
-        return {"state": "saved", "model_selection": {"provider": pair[0], "model": pair[1]}}
+        return {
+            **metadata, "state": "saved", "mode": "custom",
+            "model_selection": {"provider": pair[0], "model": pair[1]},
+        }
     cleared = {"provider": None, "model": None}
     automatic = isinstance(preferences, dict) and (
         "model_selection" not in preferences or preferences["model_selection"] == cleared
     )
+    inherited = preferences is None or automatic
     return {
-        "state": "automatic" if preferences is None or automatic else "invalid",
+        **metadata,
+        "state": "automatic" if inherited else "invalid",
+        "mode": "inherit" if inherited else "invalid",
         "model_selection": cleared,
     }
 
@@ -347,7 +380,7 @@ async def get_user_model_selection(current_user: UserData = Depends(get_current_
 @router.put("/settings/model-selection", dependencies=[Depends(_model_selection_no_store)])
 async def update_user_model_selection(
     selection: ModelSelectionSettings,
-    current_user: UserData = Depends(get_current_user),
+    current_user: UserData = Depends(get_current_user_with_session_witness),
 ):
     """Persist a user's requested shared model, or clear both fields together."""
     auth_service, _ = await _load_authoritative_user(current_user)
@@ -386,11 +419,36 @@ async def update_user_model_selection(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Model is not in the configured provider catalog",
             )
-    updated_user = await auth_service.update_user_preferences(
-        user_id=str(current_user.user_id),
-        preferences={"model_selection": payload},
-        merge=True,
-    )
+    try:
+        updated_user = await auth_service.update_user_preferences(
+            user_id=str(current_user.user_id),
+            preferences={"model_selection": payload},
+            merge=True,
+            expected_tenant_id=str(current_user.tenant_id).strip(),
+            expected_model_selection_revision=selection.expected_revision,
+            account_preference_context=ChatExecutionContext(
+                user_id=str(current_user.user_id), tenant_id=str(current_user.tenant_id),
+                request_id=str(uuid4()), authenticated_user=current_user,
+            ),
+        )
+    except AccountPreferenceConflict as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Model preference changed; refresh before saving",
+            headers={"Cache-Control": "private, no-store"},
+        ) from exc
+    except AccountPreferenceScopeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account scope changed",
+            headers={"Cache-Control": "private, no-store"},
+        ) from exc
+    except AccountPreferenceStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Account model preference is unavailable",
+            headers={"Cache-Control": "private, no-store"},
+        ) from exc
     if (
         str(updated_user.id) != str(current_user.user_id)
         or str(updated_user.tenant_id or "").strip() != str(current_user.tenant_id).strip()
@@ -400,7 +458,11 @@ async def update_user_model_selection(
             detail="Updated user scope is invalid",
         )
     preferences = updated_user.preferences
-    if not isinstance(preferences, dict) or preferences.get("model_selection") != payload:
+    if (
+        not isinstance(preferences, dict)
+        or preferences.get("model_selection") != payload
+        or _selection_revision(preferences) != selection.expected_revision + 1
+    ):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Account model preference could not be confirmed",
@@ -409,4 +471,9 @@ async def update_user_model_selection(
         "settings.model_selection_updated",
         extra={"user_id": current_user.user_id, "tenant_id": current_user.tenant_id},
     )
-    return {"status": "success", "model_selection": payload}
+    return {
+        **_selection_metadata(selection.expected_revision + 1),
+        "status": "success",
+        "mode": "inherit" if payload["provider"] is None else "custom",
+        "model_selection": payload,
+    }

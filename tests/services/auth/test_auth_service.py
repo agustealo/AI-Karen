@@ -368,7 +368,10 @@ class TestAuthServicePublicApi:
             "user-1", {"theme": "light"}, merge=True
         )
 
-        assert auth_service.update_user.called
+        auth_service.get_user_by_id.assert_not_awaited()
+        auth_service.update_user.assert_awaited_once_with(
+            "user-1", preferences={"theme": "light"},
+        )
 
     @pytest.mark.asyncio
     async def test_update_user_preferences_replace(self, auth_service):
@@ -381,7 +384,9 @@ class TestAuthServicePublicApi:
             "user-1", {"only": "this"}, merge=False
         )
 
-        assert auth_service.update_user.called
+        auth_service.update_user.assert_awaited_once_with(
+            "user-1", preferences={"only": "this"},
+        )
 
 
 class TestAuthenticatedPrincipal:

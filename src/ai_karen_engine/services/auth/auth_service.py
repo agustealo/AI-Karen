@@ -17,7 +17,7 @@ import weakref
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple, AsyncGenerator, Callable
+from typing import Any, Dict, List, Optional, Tuple, AsyncGenerator, Callable, TYPE_CHECKING
 from dataclasses import dataclass, field
 from enum import Enum
 from contextvars import ContextVar
@@ -31,7 +31,14 @@ from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.database.client import MultiTenantPostgresClient
 from ai_karen_engine.database.models import AuthUser, AuthSession, Tenant
 from ai_karen_engine.database.models.session_security import AuthRefreshTokenHistory
+from ai_karen_engine.services.account_model_preferences import (
+    AccountPreferenceScopeError,
+    patch_account_preferences,
+)
 from ai_karen_engine.services.auth.config import AuthConfig, load_auth_config
+
+if TYPE_CHECKING:
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
 
 logger = get_logger(__name__)
 
@@ -1816,7 +1823,10 @@ class AuthService(BaseService):
             if not user_uuid:
                 return None, "Invalid user ID"
             async with self._session_scope() as session:
-                result = await session.execute(select(AuthUser).where(AuthUser.user_id == user_uuid))
+                result = await session.execute(
+                    select(AuthUser).where(AuthUser.user_id == user_uuid)
+                    .with_for_update().execution_options(populate_existing=True)
+                )
                 auth_user = result.scalar_one_or_none()
                 if not auth_user:
                     return None, "User not found"
@@ -1827,6 +1837,11 @@ class AuthService(BaseService):
                 # address binding, so it cannot authorize this mutation.
                 if email is not None and email.lower() != str(auth_user.email).lower():
                     return None, "Email change requires verified ownership"
+                # Validate reserved preference keys before any profile mutation.
+                updated_preferences = (
+                    patch_account_preferences(auth_user.preferences, preferences)
+                    if preferences is not None else None
+                )
                 if username is not None:
                     existing_user = await session.execute(
                         select(AuthUser).where(AuthUser.username == username, AuthUser.user_id != user_uuid)
@@ -1836,13 +1851,10 @@ class AuthService(BaseService):
                     auth_user.username = username
                 if full_name is not None:
                     auth_user.full_name = full_name
-                if preferences is not None:
-                    if not auth_user.preferences:
-                        auth_user.preferences = {}
-                    if isinstance(preferences, dict):
-                        auth_user.preferences.update(preferences)
-                        from sqlalchemy.orm.attributes import flag_modified
-                        flag_modified(auth_user, "preferences")
+                if updated_preferences is not None:
+                    auth_user.preferences = updated_preferences
+                    from sqlalchemy.orm.attributes import flag_modified
+                    flag_modified(auth_user, "preferences")
                 auth_user.updated_at = datetime.utcnow()
                 await session.flush()
                 await session.refresh(auth_user)
@@ -1918,16 +1930,70 @@ class AuthService(BaseService):
         preferences: Optional[Dict[str, Any]] = None,
         is_active: Optional[bool] = None,
         is_verified: Optional[bool] = None,
+        expected_tenant_id: Optional[str] = None,
+        expected_model_selection_revision: Optional[int] = None,
+        account_preference_context: Optional["ChatExecutionContext"] = None,
     ) -> UserAccount:
+        if expected_model_selection_revision is not None and (
+            not expected_tenant_id or preferences is None or account_preference_context is None
+            or any(value is not None for value in (full_name, roles, is_active, is_verified))
+        ):
+            raise ValueError("Model preference mutation requires its own account-scoped patch")
         try:
             user_uuid = uuid.UUID(str(user_id))
         except ValueError as exc:
             raise ValueError("Invalid user ID") from exc
         async with self._session_scope() as session:
-            result = await session.execute(select(AuthUser).where(AuthUser.user_id == user_uuid))
+            result = await session.execute(
+                select(AuthUser).where(AuthUser.user_id == user_uuid)
+                .with_for_update().execution_options(populate_existing=True)
+            )
             auth_user = result.scalar_one_or_none()
             if not auth_user:
+                if expected_tenant_id is not None:
+                    raise AccountPreferenceScopeError("Account scope changed")
                 raise ValueError("User not found")
+            if expected_tenant_id is not None and (
+                str(auth_user.tenant_id) != expected_tenant_id
+                or not auth_user.is_active
+                or not auth_user.is_verified
+                or (auth_user.locked_until is not None and auth_user.locked_until > datetime.utcnow())
+            ):
+                raise AccountPreferenceScopeError("Account scope changed")
+            if expected_model_selection_revision is not None:
+                # Reuse the exact authenticated-session fence used by the
+                # Expression catalog. Account -> session lock order matches
+                # revocation/password changes; no inference grant is created.
+                from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+
+                if not isinstance(account_preference_context, ChatExecutionContext):
+                    raise AccountPreferenceScopeError("Account scope changed")
+                try:
+                    principal = account_preference_context.require_authenticated_user()
+                    if (
+                        str(principal.user_id) != str(user_uuid)
+                        or str(principal.tenant_id) != expected_tenant_id
+                    ):
+                        raise PermissionError("Account scope changed")
+                    await account_preference_context.revalidate_runtime_attachment_session(
+                        db_session=session,
+                    )
+                except PermissionError as exc:
+                    raise AccountPreferenceScopeError("Account session changed") from exc
+                tenant = (await session.execute(
+                    select(Tenant.id).where(
+                        Tenant.id == auth_user.tenant_id, Tenant.is_active.is_(True),
+                    ).with_for_update(read=True)
+                )).scalar_one_or_none()
+                if tenant is None:
+                    raise AccountPreferenceScopeError("Account tenant unavailable")
+            updated_preferences = (
+                patch_account_preferences(
+                    auth_user.preferences, preferences,
+                    expected_model_selection_revision=expected_model_selection_revision,
+                )
+                if preferences is not None else None
+            )
             if full_name is not None:
                 auth_user.full_name = full_name
             if roles is not None:
@@ -1936,10 +2002,8 @@ class AuthService(BaseService):
                 ]
                 from sqlalchemy.orm.attributes import flag_modified
                 flag_modified(auth_user, "roles")
-            if preferences is not None:
-                current_preferences = dict(auth_user.preferences or {})
-                current_preferences.update(preferences)
-                auth_user.preferences = current_preferences
+            if updated_preferences is not None:
+                auth_user.preferences = updated_preferences
                 from sqlalchemy.orm.attributes import flag_modified
                 flag_modified(auth_user, "preferences")
             if is_active is not None:
@@ -1950,27 +2014,27 @@ class AuthService(BaseService):
             await session.flush()
             await session.refresh(auth_user)
             user_account = self._build_user_account(auth_user)
-            self._user_cache[str(auth_user.user_id)] = user_account
-            await self._emit_audit_event(
-                action="auth.user.updated",
-                actor_user_id=None,
-                target_user_id=user_id,
-                status="success",
-                metadata={
-                    "updated_fields": [
-                        k
-                        for k, v in {
-                            "full_name": full_name,
-                            "roles": roles,
-                            "preferences": preferences,
-                            "is_active": is_active,
-                            "is_verified": is_verified,
-                        }.items()
-                        if v is not None
-                    ]
-                },
-            )
-            return user_account
+        self._user_cache[str(user_uuid)] = user_account
+        await self._emit_audit_event(
+            action="auth.user.updated",
+            actor_user_id=None,
+            target_user_id=user_id,
+            status="success",
+            metadata={
+                "updated_fields": [
+                    k
+                    for k, v in {
+                        "full_name": full_name,
+                        "roles": roles,
+                        "preferences": preferences,
+                        "is_active": is_active,
+                        "is_verified": is_verified,
+                    }.items()
+                    if v is not None
+                ]
+            },
+        )
+        return user_account
 
     async def set_user_status(
         self,
@@ -2016,14 +2080,21 @@ class AuthService(BaseService):
         preferences: Dict[str, Any],
         *,
         merge: bool = True,
+        expected_tenant_id: Optional[str] = None,
+        expected_model_selection_revision: Optional[int] = None,
+        account_preference_context: Optional["ChatExecutionContext"] = None,
     ) -> UserAccount:
-        if merge:
-            existing = await self.get_user_by_id(user_id)
-            if existing:
-                merged = dict(existing.preferences or {})
-                merged.update(preferences)
-                preferences = merged
-        user = await self.update_user(user_id, preferences=preferences)
+        # Both historical merge modes ultimately patched the record. Preserve
+        # that contract, but never merge an unlocked pre-read snapshot.
+        if expected_model_selection_revision is None and expected_tenant_id is None:
+            user = await self.update_user(user_id, preferences=preferences)
+        else:
+            user = await self.update_user(
+                user_id, preferences=preferences,
+                expected_tenant_id=expected_tenant_id,
+                expected_model_selection_revision=expected_model_selection_revision,
+                account_preference_context=account_preference_context,
+            )
         await self._emit_audit_event(
             action="auth.user.updated",
             actor_user_id=None,

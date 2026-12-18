@@ -405,12 +405,13 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
     saved_endpoint = None
     runtime_source = None
     response_mode = "auto"
+    workspace_revision = 0
     saved_models = []
     platform_writes = []
     sessions = []
 
     def request(url, *, timeout, cookies=None, method="GET", body=None):
-        nonlocal selected, saved_endpoint, runtime_source, response_mode
+        nonlocal selected, saved_endpoint, runtime_source, response_mode, workspace_revision
         path = urlsplit(url).path
         assert timeout == 120
         if path == "/api/tags":
@@ -440,6 +441,7 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
                             "provider": "ollama", "model": body["model"],
                             "base_url": endpoint, "runtime_source": "host",
                             "chat_response_mode": "non_streaming",
+                            "workspace_mode": "custom", "expected_workspace_revision": workspace_revision,
                         }
                         if fault == "denied_mutates":
                             selected = "unauthorized-model"
@@ -458,7 +460,9 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
                 else:
                     assert cookies == "cookie-jar"
                     assert body == {"provider": "ollama", "model": body["model"],
-                                    "chat_response_mode": "non_streaming"}
+                                    "chat_response_mode": "non_streaming",
+                                    "workspace_mode": "custom", "expected_workspace_revision": workspace_revision}
+                    workspace_revision += 1
                     selected = body["model"]
                     saved_models.append(selected)
                     response_mode = body["chat_response_mode"]
@@ -467,6 +471,11 @@ def test_disposable_switching_proof_uses_unforced_fresh_chat_and_stops_on_failur
             return {
                 "selected_provider": "ollama", "selected_model": selected,
                 "chat_response_mode": response_mode,
+                "workspace_preference": {
+                    "role": "conversation", "revision": workspace_revision, "mode": "custom",
+                    "model_selection": {"provider": "ollama", "model": selected},
+                    "runtime_authorized": False,
+                },
                 "providers": [{"id": "ollama", "enabled": True,
                                "selected_model": selected, "base_url": saved_endpoint,
                                "runtime_source": runtime_source,

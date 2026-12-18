@@ -94,7 +94,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import AdminAnalyticsPanel from "./AdminAnalyticsPanel";
 import AdminDatabasePanel from "./AdminDatabasePanel";
 import AuditLogPanel from "./AuditLogPanel";
-import FallbackModelSettings from "./FallbackModelSettings";
 import ModelSettings from "@/components/settings/ModelSettings";
 import MaintenancePanel from "./MaintenancePanel";
 import SystemConfigPanel from "./SystemConfigPanel";
@@ -794,13 +793,9 @@ export default function AdminSettingsPage() {
               <Users className="mr-1.5 h-4 w-4" />
               Users
             </TabsTrigger>
-            <TabsTrigger value="models">
-              <Bot className="mr-1.5 h-4 w-4" />
-              Fallback Models
-            </TabsTrigger>
             <TabsTrigger value="chat-models">
               <Bot className="mr-1.5 h-4 w-4" />
-              Chat Models
+              Models & Runtime
             </TabsTrigger>
             <TabsTrigger value="training">
               <GraduationCap className="mr-1.5 h-4 w-4" />
@@ -1272,10 +1267,6 @@ export default function AdminSettingsPage() {
                 )}
               </CardContent>
             </Card>
-          </TabsContent>
-
-          <TabsContent value="models" className="mt-6">
-            <FallbackModelSettings />
           </TabsContent>
 
           <TabsContent value="chat-models" className="mt-6">

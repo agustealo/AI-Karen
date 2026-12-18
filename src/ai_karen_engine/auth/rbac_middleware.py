@@ -99,6 +99,10 @@ class Permission(str, Enum):
     CARD_STUDIO_READ = "card_studio:read"
     CARD_STUDIO_WRITE = "card_studio:write"
 
+    # Scoped inert Expression definitions; neither permission grants execution.
+    EXPRESSION_MANAGE_OWN = "expression:manage_own"
+    EXPRESSION_MANAGE_WORKSPACE = "expression:manage_workspace"
+
     # Personal communications attention, never execution or approval.
     COMMUNICATIONS_READ = "communications:read"
     COMMUNICATIONS_WRITE = "communications:write"
@@ -280,6 +284,7 @@ def _default_role_entries() -> Dict[str, Dict[str, Any]]:
                 Permission.TASK_DEFINITION_EXECUTE_OWN.value,
                 Permission.CARD_STUDIO_READ.value,
                 Permission.CARD_STUDIO_WRITE.value,
+                Permission.EXPRESSION_MANAGE_OWN.value,
                 Permission.TIMER_READ.value,
                 Permission.TIMER_WRITE.value,
                 Permission.MEMORY_READ.value,
