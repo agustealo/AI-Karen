@@ -563,10 +563,22 @@ function ScopedExpressionSettings({ initialScope }: { initialScope: ApiPrincipal
     return <p role="alert" className="text-sm">Authentication changed. Reopen Expression settings.</p>;
   }
   return (
-    <div className="space-y-6">
-      <ExpressionRolePreferences principalScope={scope} inventory={modelSettings}
-        inventoryLoading={isLoading} inventoryError={inventoryError} onRefreshInventory={() => void loadData()} />
-      {renderSharedSettings()}
+    <div className="space-y-8">
+      <section aria-labelledby="specialized-expressions-heading">
+        <div className="mb-3">
+          <h2 id="specialized-expressions-heading" className="text-lg font-semibold">Specialized work</h2>
+          <p className="text-sm text-muted-foreground">Personal and workspace preferences for the kind of work Karen should prepare for. These settings do not grant a model, provider, tool, or execution permission.</p>
+        </div>
+        <ExpressionRolePreferences principalScope={scope} inventory={modelSettings}
+          inventoryLoading={isLoading} inventoryError={inventoryError} onRefreshInventory={() => void loadData()} />
+      </section>
+      <section aria-labelledby="advanced-runtime-heading">
+        <div className="mb-3">
+          <h2 id="advanced-runtime-heading" className="text-lg font-semibold">Advanced shared runtime</h2>
+          <p className="text-sm text-muted-foreground">Deployment-wide engine and fallback controls. Availability, policy, qualification, and runtime authorization remain server-owned.</p>
+        </div>
+        {renderSharedSettings()}
+      </section>
     </div>
   );
 }
