@@ -210,4 +210,13 @@ describe('Expression role preference editor', () => {
     expect(screen.queryByText(/Preference saved/)).not.toBeInTheDocument();
     expect(mocks.put).toHaveBeenCalledTimes(1);
   });
+  it('renders a discoverable catalog while keeping execution truth explicit', async () => {
+    mount();
+    const card = await screen.findByRole('button', { name: /Coding/ });
+    expect(card).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getAllByText('Preferences only · specialized execution not authorized').length).toBeGreaterThan(0);
+    expect(screen.getByText('Capabilities registered')).toBeInTheDocument();
+    expect(screen.getByLabelText('Expression')).toBeInTheDocument();
+  });
+
 });
