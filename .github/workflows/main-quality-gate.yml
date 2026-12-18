@@ -337,6 +337,8 @@ jobs:
           pytest tests/core/runtime/test_search_results_capability_routing.py -q
           pytest tests/core/runtime/test_verified_weather_presentation.py -q
           pytest tests/core/runtime/test_ag_ui_event_projection.py -q
+          # Execute the complete canonical chat response vocabulary and terminal schema census.
+          pytest tests/core/runtime/test_chat_response_type_census.py tests/core/runtime/test_chat_terminal_response_census.py -q
           # KCON-770: execute existing fault matrix owners, not documentation alone.
           pytest tests/core/runtime/test_chat_runtime_stream_contract.py -k "test_empty_model_output_is_not_success or test_partial_content_then_error_never_persists_failed_assistant_turn or test_execute_stream_transcript_failure_is_separate_from_memory_truth" -q
           pytest tests/core/runtime/test_chat_sse_error_contract.py -q
