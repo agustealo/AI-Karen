@@ -3,7 +3,8 @@ from dataclasses import dataclass
 from typing import Iterable, Literal
 from uuid import UUID
 
-from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId
+from ai_karen_engine.core.ai_runtime.capability_registry import CapabilityRegistry
+from ai_karen_engine.core.ai_runtime.capability_types import CapabilityId, CapabilityStatus
 
 from .contracts import ExpressionDefinition
 
@@ -92,3 +93,31 @@ def system_expressions() -> tuple[ScopedExpression, ...]:
     return tuple(ScopedExpression(
         ExpressionDefinition(identifier, 1, name, purpose, required, optional), "system",
     ) for identifier, name, purpose, required, optional in items)
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityAssessment:
+    """Registry evidence only; never model readiness or authorization."""
+    state: Literal["definition_disabled", "required_missing", "optional_missing", "registered"]
+    missing_required: tuple[str, ...]
+    missing_optional: tuple[str, ...]
+
+
+def assess_capability_registration(
+    record: ScopedExpression, registry: CapabilityRegistry,
+) -> CapabilityAssessment:
+    """Use one registry snapshot, excluding disabled and deprecated capabilities."""
+    enabled = frozenset(item.id.value for item in registry.list()
+                        if item.status == CapabilityStatus.ENABLED)
+    required = tuple(cid for cid in record.definition.required_capabilities if cid not in enabled)
+    optional = tuple(cid for cid in record.definition.optional_capabilities if cid not in enabled)
+    state: Literal["definition_disabled", "required_missing", "optional_missing", "registered"]
+    if not record.enabled:
+        state = "definition_disabled"
+    elif required:
+        state = "required_missing"
+    elif optional:
+        state = "optional_missing"
+    else:
+        state = "registered"
+    return CapabilityAssessment(state, required, optional)

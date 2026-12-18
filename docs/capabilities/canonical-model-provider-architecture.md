@@ -1148,3 +1148,6 @@ authenticated list path. Definition mutation validation, preference mutation
 validation, original session fencing and runtime admission remain unchanged.
 This does not establish availability or qualify any model. Regression authored
 for an empty registry and unchanged mutation denial; execution pending.
+
+
+KEXPR-01D3 registration assessment: per-definition snapshot of enabled capability IDs, with separate required and optional gaps and definition-disabled precedence. Disabled/deprecated registry entries do not satisfy references. This pure projection is not provider health, model qualification, authorization or runtime wiring. Six regression cases authored; execution pending.
