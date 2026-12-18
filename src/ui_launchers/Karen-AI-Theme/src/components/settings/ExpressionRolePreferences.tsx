@@ -58,7 +58,7 @@ function registrationTone(definition: ExpressionDefinition): 'success' | 'warnin
 
 function registrationCardLabel(definition: ExpressionDefinition): string {
   if (!definition.enabled) return 'Disabled';
-  if (definition.capability_registration.state === 'registered') return 'Registered';
+  if (definition.capability_registration.state === 'registered') return 'Catalog ready';
   if (definition.capability_registration.state === 'required_missing') return 'Required gaps';
   return 'Optional gaps';
 }
