@@ -130,6 +130,33 @@ describe('Expression role preference editor', () => {
     expect(mocks.put).not.toHaveBeenCalled();
   });
 
+  it('rejects a contradictory desired preference rather than showing or editing it', async () => {
+    const contradictory = { ...saved({ mode: 'automatic', provider: null, model: null }),
+      workspace: { revision: 1, definition_version: 1, state: 'current',
+        choice: { mode: 'disabled', provider: null, model: null } } };
+    mocks.get.mockImplementation((url: string) => Promise.resolve(url === endpoint ? catalog : contradictory));
+    mount();
+    await screen.findByText('Preference state could not be verified. Reload Expressions before editing.');
+    expect(screen.queryByLabelText('Preference mode')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save preference' })).not.toBeInTheDocument();
+    expect(mocks.put).not.toHaveBeenCalled();
+  });
+
+  it('does not confirm a committed revision with a contradictory desired-state receipt', async () => {
+    const contradictory = { ...saved({ mode: 'automatic', provider: null, model: null }),
+      workspace: { revision: 1, definition_version: 1, state: 'current',
+        choice: { mode: 'disabled', provider: null, model: null } } };
+    mocks.put.mockResolvedValue(contradictory);
+    mount();
+    await screen.findByLabelText('Preference mode');
+    fireEvent.change(screen.getByLabelText('Preference mode'), { target: { value: 'automatic' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save preference' }));
+    await screen.findByText('Save could not be confirmed. Reload Expressions before trying again.');
+    expect(screen.queryByText('Preference saved. Runtime execution is not authorized by this setting.')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save preference' })).not.toBeInTheDocument();
+    expect(mocks.put).toHaveBeenCalledTimes(1);
+  });
+
   it('makes workspace read-only based on server permission, not inferred roles', async () => {
     mount();
     await screen.findByLabelText('Edit scope');

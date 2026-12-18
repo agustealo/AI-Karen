@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  type ExpressionDefinition, type PreferenceReceipt,
+  type BindingReceipt, type ExpressionDefinition, type PreferenceChoice, type PreferenceReceipt,
   buildPreferenceWrite, confirmPreferenceWrite, definitionKey,
   parseExpressionCatalog, parsePreferenceReceipt, preferencePath,
 } from '@/lib/expression-preferences';
@@ -82,6 +82,73 @@ describe('scoped Expression preference transport', () => {
       ...receipt, definition_scope: 'personal', can_manage_workspace: true,
       workspace: { ...absent, state: 'not_applicable' },
     }, personal)).toThrow();
+  });
+
+  it('validates the backend lifecycle, revision fence, workspace ceiling and desired source', () => {
+    const disabled: PreferenceChoice = { mode: 'disabled', provider: null, model: null };
+    const automatic: PreferenceChoice = { mode: 'automatic', provider: null, model: null };
+    const binding = (choice: PreferenceChoice, state: 'current' | 'stale' = 'current'): BindingReceipt => ({
+      state, revision: 1, definition_version: state === 'current' ? 2 : 1, choice,
+    });
+    const disabledDefinition: ExpressionDefinition = { ...coding, enabled: false,
+      capability_registration: { state: 'definition_disabled', missing_required: [], missing_optional: [] } };
+    const personalDefinition: ExpressionDefinition = { ...coding, scope: 'personal' };
+    const cases: { definition: ExpressionDefinition; personal: BindingReceipt; workspace: BindingReceipt;
+      source: PreferenceReceipt['source']; desired: PreferenceChoice }[] = [
+      { definition: disabledDefinition, personal: binding(custom), workspace: binding(custom, 'stale'),
+        source: 'definition_disabled', desired: disabled },
+      { definition: coding, personal: binding(custom), workspace: binding(disabled, 'stale'),
+        source: 'stale_binding', desired: disabled },
+      { definition: coding, personal: binding(custom, 'stale'), workspace: binding(disabled),
+        source: 'stale_binding', desired: disabled },
+      { definition: coding, personal: binding(custom), workspace: binding(disabled),
+        source: 'workspace', desired: disabled },
+      { definition: coding, personal: binding(disabled), workspace: binding(disabled),
+        source: 'workspace', desired: disabled },
+      { definition: coding, personal: binding(custom), workspace: binding(automatic),
+        source: 'personal', desired: custom },
+      { definition: coding, personal: binding(custom), workspace: binding(custom),
+        source: 'personal', desired: custom },
+      { definition: coding, personal: binding(disabled), workspace: binding(automatic),
+        source: 'personal', desired: disabled },
+      { definition: coding, personal: binding(absent.choice), workspace: binding(automatic),
+        source: 'workspace', desired: automatic },
+      { definition: coding, personal: absent, workspace: binding(custom),
+        source: 'workspace', desired: custom },
+      { definition: coding, personal: binding(absent.choice), workspace: binding(absent.choice),
+        source: 'default', desired: disabled },
+      { definition: personalDefinition, personal: binding(custom), workspace: { ...absent, state: 'not_applicable' },
+        source: 'personal', desired: custom },
+      { definition: personalDefinition, personal: absent, workspace: { ...absent, state: 'not_applicable' },
+        source: 'default', desired: disabled },
+    ];
+    const sources: PreferenceReceipt['source'][] = ['personal', 'workspace', 'default', 'definition_disabled', 'stale_binding'];
+    for (const { definition, ...projection } of cases) {
+      const valid = { ...receipt, definition_scope: definition.scope, ...projection };
+      expect(parsePreferenceReceipt(valid, definition)).toEqual(valid);
+      // Even an equal choice from the wrong scope, or a disabled choice
+      // attributed to a false lifecycle/default, is not the server projection.
+      for (const source of sources.filter(item => item !== valid.source)) {
+        const desired = source === 'personal' || source === 'workspace'
+          ? valid[source].choice : disabled;
+        expect(() => parsePreferenceReceipt({ ...valid, source, desired }, definition)).toThrow();
+      }
+    }
+  });
+
+  it('rejects an advanced binding when the write receipt misstates the workspace ceiling', () => {
+    const submitted = buildPreferenceWrite(receipt, coding, 'personal', custom);
+    const impossible: PreferenceReceipt = { ...receipt,
+      personal: { revision: 1, definition_version: 2, state: 'current', choice: custom },
+      workspace: { revision: 1, definition_version: 2, state: 'current',
+        choice: { mode: 'disabled', provider: null, model: null } },
+      desired: custom, source: 'personal',
+    };
+    expect(() => confirmPreferenceWrite(impossible, coding, 'personal', submitted)).toThrow();
+    // The committed personal desired binding may coexist with a workspace
+    // ceiling. Correct receipts still confirm the write without activation.
+    expect(confirmPreferenceWrite({ ...impossible, desired: impossible.workspace.choice,
+      source: 'workspace' }, coding, 'personal', submitted).personal.choice).toEqual(custom);
   });
 
   it('writes only the observed exact role revision and concrete choice', () => {
