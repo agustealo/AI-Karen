@@ -7,6 +7,7 @@ from typing import Mapping, Optional
 
 
 _SHA256_DIGEST = re.compile(r"(?:sha256:)?[0-9a-f]{64}", re.ASCII)
+_INVENTORY_SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 
 class ModelCapability(str, Enum):
@@ -47,6 +48,7 @@ class ModelCapabilityQualification:
     evidence_version: Optional[str] = None
     passed_cases: int = 0
     total_cases: int = 0
+    evidence_inventory_sha256: Optional[str] = None
 
     def is_eligible(
         self, *, expected_digest: Optional[str] = None,
@@ -54,14 +56,16 @@ class ModelCapabilityQualification:
         expected_capability: Optional[ModelCapability] = None,
         expected_evidence_version: Optional[str] = None,
         expected_total_cases: Optional[int] = None,
+        expected_evidence_inventory_sha256: Optional[str] = None,
     ) -> bool:
         """Match a record to independent, trusted qualification expectations.
 
         The caller must establish the expected values from the admitted model
         and approved evaluation suite, not from the record being checked.
         Matching is necessary but not sufficient: scope, actual execution
-        provenance, case inventory, issuance authority and freshness still
-        require separate proof. This does not grant model execution.
+        provenance, actual per-case execution coverage, issuance authority
+        and freshness still require separate proof. This does not grant model
+        execution.
         """
         if self.status is not CapabilityQualificationStatus.QUALIFIED:
             return False
@@ -77,6 +81,13 @@ class ModelCapabilityQualification:
             or type(expected_total_cases) is not int or expected_total_cases <= 0
             or type(self.total_cases) is not int or type(self.passed_cases) is not int
             or self.total_cases != expected_total_cases or self.passed_cases != self.total_cases
+            # Suite name and count cannot distinguish a substituted inventory
+            # (changed case text, order, or expected label). Require the exact
+            # canonical hash of the approved inventory, supplied independently.
+            or type(expected_evidence_inventory_sha256) is not str
+            or not _INVENTORY_SHA256.fullmatch(expected_evidence_inventory_sha256)
+            or type(self.evidence_inventory_sha256) is not str
+            or self.evidence_inventory_sha256 != expected_evidence_inventory_sha256
         ):
             return False
         # A tag, abbreviated digest, or installed-manifest observation is
@@ -99,6 +110,7 @@ def is_model_qualified_for_capability(
     expected_model_id: Optional[str] = None,
     expected_evidence_version: Optional[str] = None,
     expected_total_cases: Optional[int] = None,
+    expected_evidence_inventory_sha256: Optional[str] = None,
 ) -> bool:
     """Match trusted expectations; missing records or expectations fail closed."""
     record = qualifications.get(capability)
@@ -108,6 +120,7 @@ def is_model_qualified_for_capability(
         expected_digest=expected_digest, expected_model_id=expected_model_id,
         expected_capability=capability, expected_evidence_version=expected_evidence_version,
         expected_total_cases=expected_total_cases,
+        expected_evidence_inventory_sha256=expected_evidence_inventory_sha256,
     )
 
 
