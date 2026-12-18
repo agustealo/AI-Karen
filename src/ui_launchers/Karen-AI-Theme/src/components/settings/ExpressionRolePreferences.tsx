@@ -92,6 +92,12 @@ function providerAvailabilityEvidence(provider: NormalizedRuntimeProvider): {
   return { label: 'Health unverified', detail: 'No completed provider health observation proves readiness.', tone: 'warning' };
 }
 
+function isChatVisibleModel(provider: NormalizedRuntimeProvider, modelId: string | null): boolean {
+  if (!modelId || provider.selectable === false || provider.user_selectable === false) return false;
+  const visibility = provider.chat_model_visibility;
+  return !visibility || visibility[modelId] !== false;
+}
+
 function modelInventoryEvidence(model: RuntimeProviderModel | undefined): {
   label: string;
   detail: string;
@@ -577,7 +583,8 @@ function ExpressionPreferenceEditor({
                   const modelEvidence = modelInventoryEvidence(selectedModel);
                   const observedSelection = Boolean(
                     choice.model && modelPresent && providerEvidence.tone === 'success' &&
-                    modelEvidence.label === 'Live inventory observed',
+                    modelEvidence.label === 'Live inventory observed' &&
+                    isChatVisibleModel(provider, choice.model),
                   );
                   return (
                     <div className="space-y-3 rounded-md border bg-muted/20 p-3" aria-label="Expression runtime evidence">
