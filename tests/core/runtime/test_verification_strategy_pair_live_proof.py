@@ -643,6 +643,95 @@ def test_inference_deadline_diagnostics_are_bounded(stage, case_id, expected_cas
     assert "private-" not in captured.err
 
 
+@pytest.mark.parametrize("calls,exhausted,matches", [
+    (1, False, True), (0, False, False), (2, False, False),
+    (True, False, False), (1, True, False), (1, 0, False),
+])
+def test_calibration_case_diagnostics_share_acceptance_budget(calls, exhausted, matches):
+    from scripts.ci.verification_strategy_pair_live_proof import (
+        _calibration_observation_matches, semantic_calibration_summary,
+    )
+
+    assert _calibration_observation_matches("supported", "supported", calls, exhausted) is matches
+    assert not _calibration_observation_matches("contradicted", "supported", calls, exhausted)
+    rows = _calibration_observations()
+    rows[0] = ("direct_support", "supported", calls, exhausted)
+    summary = semantic_calibration_summary(rows, rows)
+    assert summary["effective"]["correct"] == (12 if matches else 11)
+    assert summary["provider"]["correct"] == (12 if matches else 11)
+    if matches:
+        require_semantic_calibration(rows)
+    else:
+        with pytest.raises(LiveStrategyProofError, match="semantic_calibration_failed"):
+            require_semantic_calibration(rows)
+
+
+@pytest.mark.parametrize("completed", [0, 1, 11])
+def test_calibration_deadline_reports_only_completed_cases(completed, capsys):
+    from ai_karen_engine.core.expression.errors import ExecutionDeadlineExceeded
+    from scripts.ci.verification_strategy_pair_live_proof import _observe_calibration_deadline
+
+    rows = _calibration_observations()
+    case_id = rows[completed][0]
+    observations = rows[:completed]
+    provider = [(row[0], "unavailable", row[2], row[3]) for row in observations]
+    meter = SimpleNamespace(model_calls=1, exhausted=True)
+    manifest = "a" * 64 if completed else None
+    with pytest.raises(LiveStrategyProofError, match="semantic_calibration:execution_deadline_exceeded"):
+        with _observe_calibration_deadline(
+            meter, case_id=case_id, observations=observations,
+            provider_observations=provider, manifest_sha256=manifest,
+        ):
+            raise ExecutionDeadlineExceeded("private-provider-detail")
+    captured = capsys.readouterr().err
+    summary_row, deadline_row = map(json.loads, captured.splitlines())
+    summary = summary_row["semantic_calibration_summary"]
+    assert summary["interrupted_case_id"] == case_id
+    assert summary["manifest_sha256"] == manifest
+    assert summary["executed_model_revision_proven"] is False
+    assert summary["effective"]["correct"] == completed
+    assert summary["provider"]["correct"] == 0
+    for arm in ("effective", "provider"):
+        assert summary[arm]["observed"] == completed
+        assert summary[arm]["missing_cases"] == 12 - completed
+        assert summary[arm]["exact_coverage"] is False
+    assert deadline_row["inference_deadline_diagnostics"]["case_id"] == case_id
+    assert deadline_row["inference_deadline_diagnostics"]["model_calls"] == 1
+    assert observations == rows[:completed]
+    assert "private-" not in captured
+
+
+def test_calibration_observation_success_and_unrelated_error_do_not_emit_partial_summary(capsys):
+    from scripts.ci.verification_strategy_pair_live_proof import _observe_calibration_deadline
+
+    meter = SimpleNamespace(model_calls=0, exhausted=False)
+
+    def observe():
+        return _observe_calibration_deadline(
+            meter, case_id="direct_support", observations=[], provider_observations=[],
+            manifest_sha256=None,
+        )
+
+    with observe():
+        pass
+    with pytest.raises(ValueError, match="unrelated"):
+        with observe():
+            raise ValueError("unrelated")
+    assert capsys.readouterr().err == ""
+
+
+def test_calibration_completed_summary_has_no_interruption_or_executed_revision_claim(capsys):
+    from scripts.ci.verification_strategy_pair_live_proof import _emit_semantic_calibration_summary
+
+    rows = _calibration_observations()
+    _emit_semantic_calibration_summary(rows, rows, manifest_sha256="a" * 64)
+    summary = json.loads(capsys.readouterr().err)["semantic_calibration_summary"]
+    assert summary["interrupted_case_id"] is None
+    assert summary["effective"]["exact_coverage"] is True
+    assert summary["provider"]["exact_coverage"] is True
+    assert summary["executed_model_revision_proven"] is False
+
+
 def test_inference_deadline_diagnostics_preserve_unrelated_failures(capsys):
     from scripts.ci.verification_strategy_pair_live_proof import _observe_inference_deadline
 
