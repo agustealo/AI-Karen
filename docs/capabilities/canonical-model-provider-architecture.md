@@ -1151,3 +1151,5 @@ for an empty registry and unchanged mutation denial; execution pending.
 
 
 KEXPR-01D3 registration assessment: per-definition snapshot of enabled capability IDs, with separate required and optional gaps and definition-disabled precedence. Disabled/deprecated registry entries do not satisfy references. This pure projection is not provider health, model qualification, authorization or runtime wiring. Six regression cases authored; execution pending.
+
+KEXPR-01D3: authenticated definition receipts now include capability_registration (state, required and optional gaps), additive schema v1 metadata only. Existing runtime_authorized remains false. HTTP regression authored; not executed. Consumer rendering and model qualification remain open.

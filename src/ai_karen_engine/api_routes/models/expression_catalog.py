@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.session import get_current_user_with_session_witness
-from ai_karen_engine.core.expression.catalog import Scope, ScopedExpression
+from ai_karen_engine.core.ai_runtime.capability_registry import get_capability_registry
+from ai_karen_engine.core.expression.catalog import Scope, ScopedExpression, assess_capability_registration
 from ai_karen_engine.core.expression.contracts import (
     MAX_EXPRESSION_VERSION, ExpressionPreference, ExpressionPreferenceMode,
 )
@@ -38,6 +39,12 @@ class DefinitionWrite(BaseModel):
     enabled: bool = False
 
 
+class RegistrationReceipt(BaseModel):
+    state: Literal["definition_disabled", "required_missing", "optional_missing", "registered"]
+    missing_required: list[str]
+    missing_optional: list[str]
+
+
 class DefinitionReceipt(BaseModel):
     scope: Literal["system", "workspace", "personal"]
     expression_id: str
@@ -47,6 +54,7 @@ class DefinitionReceipt(BaseModel):
     required_capabilities: list[str]
     optional_capabilities: list[str]
     enabled: bool
+    capability_registration: RegistrationReceipt
     runtime_authorized: Literal[False] = False
 
 
@@ -57,11 +65,16 @@ class DefinitionCatalog(BaseModel):
 
 def _receipt(record: ScopedExpression) -> DefinitionReceipt:
     definition = record.definition
+    assessment = assess_capability_registration(record, get_capability_registry())
     return DefinitionReceipt(
         scope=record.scope, expression_id=definition.expression_id,
         version=definition.version, name=definition.name, purpose=definition.purpose,
         required_capabilities=list(definition.required_capabilities),
         optional_capabilities=list(definition.optional_capabilities), enabled=record.enabled,
+        capability_registration=RegistrationReceipt(
+            state=assessment.state, missing_required=list(assessment.missing_required),
+            missing_optional=list(assessment.missing_optional),
+        ),
     )
 
 

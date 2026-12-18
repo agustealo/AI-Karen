@@ -34,6 +34,9 @@ async def test_definition_http_contract(monkeypatch):
         assert read.status_code == 200
         assert read.headers["cache-control"] == "private, no-store"
         assert read.json()["definitions"][0]["runtime_authorized"] is False
+        assert read.json()["definitions"][0]["capability_registration"] == {
+            "state": "definition_disabled", "missing_required": [], "missing_optional": [],
+        }
         for extra in ({"tenant_id": str(uuid4())}, {"user_id": str(uuid4())},
                       {"expected_version": True}, {"expected_version": -1},
                       {"enabled": "false"}, {"provider": "untrusted"},
@@ -113,3 +116,27 @@ async def test_role_preference_http_contract(monkeypatch):
         failed = await client.get(url)
         assert failed.status_code == 503
         assert "private database details" not in failed.text
+
+
+@pytest.mark.asyncio
+async def test_catalog_reports_required_registration_gap_without_authorization(monkeypatch):
+    from ai_karen_engine.core.ai_runtime.capability_registry import CapabilityRegistry
+    from ai_karen_engine.core.expression.catalog import system_expressions
+
+    tenant, actor = uuid4(), uuid4()
+    user = UserData(user_id=str(actor), tenant_id=str(tenant), roles=["user"])
+    monkeypatch.setattr(routes, "get_capability_registry", CapabilityRegistry)
+    service = SimpleNamespace(list_visible=AsyncMock(return_value=system_expressions()))
+    monkeypatch.setattr(routes, "ExpressionCatalogService", lambda: service)
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[routes.get_current_user_with_session_witness] = lambda: user
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/expression/definitions")
+        assert response.status_code == 200
+        rows = {row["expression_id"]: row for row in response.json()["definitions"]}
+        assert rows["research"]["capability_registration"] == {
+            "state": "required_missing", "missing_required": ["chat.generate"],
+            "missing_optional": ["text.summarize", "evidence.rerank"],
+        }
+        assert all(row["runtime_authorized"] is False for row in rows.values())
