@@ -9,8 +9,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { ApiError, apiClient, isCurrentApiPrincipalScope, type ApiPrincipalScope } from '@/lib/api';
 import {
-  type NormalizedRuntimeInventory, type RuntimeProviderModel,
-  getProviderModelDiscoveryNotice, normalizeDiscoveredProviderModels,
+  type NormalizedRuntimeInventory, type NormalizedRuntimeProvider, type RuntimeProviderModel,
+  getProviderModelDiscoveryNotice, isRuntimeProviderOperational, normalizeDiscoveredProviderModels,
 } from '@/lib/model-runtime-inventory';
 import {
   type ExpressionDefinition, type PreferenceChoice, type PreferenceMode,
@@ -61,6 +61,62 @@ function registrationCardLabel(definition: ExpressionDefinition): string {
   if (definition.capability_registration.state === 'registered') return 'Catalog ready';
   if (definition.capability_registration.state === 'required_missing') return 'Required gaps';
   return 'Optional gaps';
+}
+
+type EvidenceTone = 'success' | 'warning' | 'danger' | 'muted';
+
+function providerAvailabilityEvidence(provider: NormalizedRuntimeProvider): {
+  label: string;
+  detail: string;
+  tone: EvidenceTone;
+} {
+  if (provider.policy_allowed === false) {
+    return { label: 'Policy blocked', detail: 'Runtime policy does not allow this provider.', tone: 'danger' };
+  }
+  if (provider.enabled === false || provider.chat_enabled === false) {
+    return { label: 'Disabled', detail: 'The provider is not published for chat execution.', tone: 'danger' };
+  }
+  if (provider.is_configured === false) {
+    return { label: 'Setup required', detail: 'Required provider configuration is missing.', tone: 'warning' };
+  }
+  const observed = String(provider.health?.status || provider.health_status || 'unknown').toLowerCase();
+  if (isRuntimeProviderOperational(provider) && observed === 'healthy') {
+    return { label: 'Observed healthy', detail: 'The canonical provider health monitor has a healthy observation.', tone: 'success' };
+  }
+  if (observed === 'degraded') {
+    return { label: 'Degraded', detail: 'The canonical provider health monitor reports degraded service.', tone: 'warning' };
+  }
+  if (observed === 'unhealthy' || observed === 'unavailable') {
+    return { label: 'Unavailable', detail: 'The canonical provider health monitor reports no usable service.', tone: 'danger' };
+  }
+  return { label: 'Health unverified', detail: 'No completed provider health observation proves readiness.', tone: 'warning' };
+}
+
+function isChatVisibleModel(provider: NormalizedRuntimeProvider, modelId: string | null): boolean {
+  if (!modelId || provider.selectable === false || provider.user_selectable === false) return false;
+  const visibility = provider.chat_model_visibility;
+  return !visibility || visibility[modelId] !== false;
+}
+
+function modelInventoryEvidence(model: RuntimeProviderModel | undefined): {
+  label: string;
+  detail: string;
+  tone: EvidenceTone;
+} {
+  if (!model) {
+    return { label: 'Model not observed', detail: 'The selected model is not present in the current runtime inventory.', tone: 'warning' };
+  }
+  if (['provider_live', 'local_runtime', 'ollama_native'].includes(String(model.source))) {
+    return { label: 'Live inventory observed', detail: 'The model was returned by the canonical provider/runtime inventory.', tone: 'success' };
+  }
+  return { label: 'Catalog only', detail: 'The model ID is configured, but live provider inventory has not verified it.', tone: 'warning' };
+}
+
+function evidenceClass(tone: EvidenceTone): string {
+  return tone === 'success' ? 'text-emerald-700 dark:text-emerald-300'
+    : tone === 'danger' ? 'text-destructive'
+      : tone === 'warning' ? 'text-amber-700 dark:text-amber-300'
+        : 'text-muted-foreground';
 }
 
 interface InventoryProps {
@@ -521,6 +577,49 @@ function ExpressionPreferenceEditor({
                     {manual && <p className="text-xs text-muted-foreground">Manual model ID; availability is not verified.</p>}
                   </div>
                 </div>
+                {provider && (() => {
+                  const providerEvidence = providerAvailabilityEvidence(provider);
+                  const selectedModel = models.find(model => model.id === choice.model);
+                  const modelEvidence = modelInventoryEvidence(selectedModel);
+                  const observedSelection = Boolean(
+                    choice.model && modelPresent && providerEvidence.tone === 'success' &&
+                    modelEvidence.label === 'Live inventory observed' &&
+                    isChatVisibleModel(provider, choice.model),
+                  );
+                  return (
+                    <div className="space-y-3 rounded-md border bg-muted/20 p-3" aria-label="Expression runtime evidence">
+                      <div>
+                        <p className="text-sm font-medium">Runtime evidence</p>
+                        <p className="text-xs text-muted-foreground">These facts come from Model Runtime. They do not grant specialized Expression execution.</p>
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+                        <div>
+                          <p className="text-muted-foreground">Provider availability</p>
+                          <p className={"font-medium " + evidenceClass(providerEvidence.tone)}>{providerEvidence.label}</p>
+                          <p className="mt-1 text-muted-foreground">{providerEvidence.detail}</p>
+                        </div>
+                        <div>
+                          <p className="text-muted-foreground">Model inventory</p>
+                          <p className={"font-medium " + evidenceClass(modelEvidence.tone)}>{modelEvidence.label}</p>
+                          <p className="mt-1 text-muted-foreground">{modelEvidence.detail}</p>
+                        </div>
+                        <div>
+                          <p className="text-muted-foreground">Selection eligibility</p>
+                          <p className={"font-medium " + evidenceClass(observedSelection ? 'success' : 'warning')}>
+                            {observedSelection ? 'Observed eligible' : 'Not verified'}
+                          </p>
+                          <p className="mt-1 text-muted-foreground">Selection evidence is separate from authorization and qualification.</p>
+                        </div>
+                        <div>
+                          <p className="text-muted-foreground">Qualification</p>
+                          <p className="font-medium text-amber-700 dark:text-amber-300">Unverified</p>
+                          <p className="mt-1 text-muted-foreground">No Model Runtime qualification receipt is available for this Expression.</p>
+                        </div>
+                      </div>
+                      <p className="text-xs text-muted-foreground">Execution authorization: <span className="font-medium">Not authorized by this preference</span>.</p>
+                    </div>
+                  );
+                })()}
                 <div className="flex flex-wrap items-center gap-3">
                   <Button type="button" variant="outline" size="sm"
                     disabled={!editable || !provider || discovering || saving || inventoryLoading}
