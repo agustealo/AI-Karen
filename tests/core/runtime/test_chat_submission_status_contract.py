@@ -96,10 +96,10 @@ def _body(response) -> dict:
     return json.loads(response.body)
 
 
-def _read_route(view, *, submission_id: str = SUBMISSION, settings=None, coordinator):
+async def _read_route(view, *, submission_id: str = SUBMISSION, settings=None, coordinator):
     stack = _route(settings or _settings(), coordinator)
     with stack:
-        return get_ag_ui_chat_submission_status(
+        return await get_ag_ui_chat_submission_status(
             thread_id=CONVERSATION,
             submission_id=submission_id,
             user=USER_PRINCIPAL,
