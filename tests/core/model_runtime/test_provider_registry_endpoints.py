@@ -263,6 +263,12 @@ def personal_provider_without_workspace_key(monkeypatch):
             "api_key_env": "OPENAI_API_KEY",
         },
     }
+    fake.HERMES_PROXY_PROVIDER_ID = "hermes_proxy"
+    fake.HERMES_PROXY_TOKEN_ENV = "HERMES_PROXY_TOKEN"
+    fake.approved_workspace_openai_base_url = lambda provider: (
+        fake.OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.get(provider, {}).get("base_url")
+    )
+    fake.hermes_proxy_configuration_matches = lambda _configuration: False
     fake.AuthenticationType = SimpleNamespace(API_KEY="api_key")
     fake.ProviderType = SimpleNamespace(EXTERNAL="external")
     fake.get_provider_config_manager = lambda: manager
