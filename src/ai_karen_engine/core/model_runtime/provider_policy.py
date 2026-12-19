@@ -33,6 +33,7 @@ CLOUD_PROVIDERS: set[str] = {
     "deepseek",
     "zai",
     "nous",
+    "hermes_proxy",
     "openai_compatible_remote",
 }
 

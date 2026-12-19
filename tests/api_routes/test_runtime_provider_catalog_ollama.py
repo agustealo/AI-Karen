@@ -817,13 +817,14 @@ async def test_selected_ollama_native_probe_is_recorded_before_chat_availability
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verified", [False, True])
-async def test_cloud_inventory_requires_request_scoped_observation(monkeypatch, verified):
+@pytest.mark.parametrize("provider_id", ["openai", "hermes_proxy"])
+async def test_cloud_inventory_requires_request_scoped_observation(monkeypatch, verified, provider_id):
     async def payload():
         return {"providers": [{
-            "id": "openai", "provider_type": "external", "enabled": True,
+            "id": provider_id, "provider_type": "external", "enabled": True,
             "is_configured": True, "healthy": True, "health_status": "healthy",
             "selected_model": "live", "models": [],
-        }], "selected_provider": "openai"}
+        }], "selected_provider": provider_id}
 
     async def inventory(*args, **kwargs):
         return {
@@ -947,3 +948,4 @@ async def test_ollama_catalog_never_promotes_unadmitted_inventory(monkeypatch, s
     assert item.healthy is False
     assert catalog.default_model == "auto"
     assert calls == ([] if scenario in {"disabled", "missing_endpoint"} else [("ollama", actor)])
+

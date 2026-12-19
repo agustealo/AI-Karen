@@ -150,6 +150,8 @@ async def test_nous_chat_uses_settings_stored_key_without_environment_mutation(
     config_package.__path__ = []
     config_module = types.ModuleType("ai_karen_engine.config.llm_provider_config")
     config_module.get_provider_config_manager = lambda: manager
+    # The isolated config owner exposes its approved, distinct gateway URL.
+    config_module.approved_hermes_proxy_base_url = lambda: "http://127.0.0.1:8645/v1"
     monkeypatch.setitem(sys.modules, "ai_karen_engine.config", config_package)
     monkeypatch.setitem(
         sys.modules, "ai_karen_engine.config.llm_provider_config", config_module

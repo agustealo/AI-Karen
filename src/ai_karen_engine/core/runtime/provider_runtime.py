@@ -1702,7 +1702,7 @@ class ProviderRuntime:
             normalized = str(provider_name).strip().lower().replace("-", "_").replace(" ", "_")
             if not evaluate_provider_policy(normalized, local_enabled=True, external_enabled=True).allowed:
                 continue
-            if normalized not in ALLOWED_LIVE_FALLBACK_PROVIDERS:
+            if normalized == "hermes_proxy" or normalized not in ALLOWED_LIVE_FALLBACK_PROVIDERS:
                 continue
             if (
                 provider_name != failed_provider

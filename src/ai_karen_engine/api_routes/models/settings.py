@@ -47,6 +47,10 @@ from ai_karen_engine.config.llm_provider_config import (
     DEFAULT_OLLAMA_BASE_URL,
     MODEL_SETTINGS_PROVIDER_ORDER,
     OPENAI_COMPATIBLE_PROVIDER_DEFAULTS,
+    HERMES_PROXY_PROVIDER_ID,
+    approved_workspace_openai_base_url,
+    is_workspace_openai_compatible_provider,
+    hermes_proxy_configuration_matches,
     ProviderAuthentication,
     ProviderConfig,
     ProviderConfigurationWriteConflict,
@@ -115,6 +119,7 @@ PROVIDER_DOC_URLS = {
     "together": "https://docs.together.ai/docs/chat-overview",
     "fireworks": "https://docs.fireworks.ai/api-reference/post-chatcompletions",
     "nous": "https://portal.nousresearch.com/api-docs",
+    "hermes_proxy": "https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/subscription-proxy.md",
     "deepinfra": "https://deepinfra.com/docs/openai_api",
     "huggingface": "https://huggingface.co/docs/api-inference/index",
     "cohere": "https://docs.cohere.com/docs/chat-api",
@@ -604,7 +609,7 @@ def _eligible_personal_key_provider(provider_name: str) -> tuple[str, ProviderCo
     provider = get_provider_config_manager().get_provider(canonical)
     if (
         canonical not in MODEL_SETTINGS_PROVIDER_ORDER
-        or canonical in {"custom", "fallback"}
+        or canonical in {"custom", "fallback", HERMES_PROXY_PROVIDER_ID}
         or provider is None
         or provider.name != canonical
         or not provider.enabled
@@ -1110,6 +1115,14 @@ async def update_model_settings(
                 detail="Nous Portal API credentials require the approved Nous endpoint",
             )
 
+    if _normalize_provider_id(request.provider) == HERMES_PROXY_PROVIDER_ID and (
+        request.base_url is not None
+        or request.api_key_header is not None
+        or request.api_key_prefix is not None
+        or request.custom_headers is not None
+    ):
+        raise HTTPException(status_code=403, detail="Hermes proxy connection is installation-managed")
+
     # Validate the selected runtime against backend-owned endpoints before
     # persisting any part of this settings update.
     effective_base_url = request.base_url
@@ -1391,12 +1404,18 @@ async def get_provider_models(
     saved_endpoint = override.get("base_url")
     configured_endpoint = provider.endpoint.base_url if provider.endpoint else None
     is_ollama = normalized_id == "ollama"
-    governed_vendor = OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.get(normalized_id)
+    gateway = normalized_id == HERMES_PROXY_PROVIDER_ID
+    governed_vendor = is_workspace_openai_compatible_provider(normalized_id)
     target_url = base_url or configured_endpoint
+    if gateway and (
+        not hermes_proxy_configuration_matches(provider)
+        or not provider_manager.get_api_key(normalized_id)
+    ):
+        raise HTTPException(status_code=409, detail="Hermes proxy connection is unavailable")
     if governed_vendor:
-        approved = governed_vendor["base_url"]
+        approved = approved_workspace_openai_base_url(normalized_id)
         if (
-            not target_url or not configured_endpoint
+            not approved or not target_url or not configured_endpoint
             or _discovery_url_key(target_url) != _discovery_url_key(approved)
             or _discovery_url_key(configured_endpoint) != _discovery_url_key(approved)
             or (
@@ -1437,6 +1456,9 @@ async def get_provider_models(
                 detail="Model discovery requires a configured provider endpoint",
             )
 
+    if gateway:
+        target_url = configured_endpoint
+
     # A configured catalog entry is not evidence of provider discovery.
     live_discovery_failed = False
     workspace_inventory_verified = False
@@ -1448,7 +1470,7 @@ async def get_provider_models(
             capabilities=list(model.capabilities or []),
             is_installed=False,
         )
-        for model in (provider.models or [])
+        for model in (() if gateway else (provider.models or []))
     }
 
     # Ollama's native model inventory is the source of truth. A failure must
@@ -1515,9 +1537,10 @@ async def get_provider_models(
             for name in names
         }
     else:
-        discovery_service = get_model_discovery_service()
         try:
-            discovered = await discovery_service.get_models_async(runtime=normalized_id)
+            discovered = (
+                [] if gateway else await get_model_discovery_service().get_models_async(runtime=normalized_id)
+            )
             for item in discovered:
                 by_id[item.model_id] = ProviderModelPayload(
                     id=item.model_id,
@@ -1536,6 +1559,7 @@ async def get_provider_models(
         if target_url and provider.provider_type in {ProviderType.REMOTE, ProviderType.HYBRID, ProviderType.CUSTOM}:
             from ai_karen_engine.core.model_runtime.provider_execution import (
                 discover_openai_compatible_model_ids,
+                discover_hermes_proxy_model_ids,
             )
             from ai_karen_engine.core.model_runtime.provider_registry_service import (
                 get_provider_registry_service,
@@ -1544,6 +1568,8 @@ async def get_provider_models(
 
             try:
                 api_key = provider_manager.get_api_key(provider.name)
+                if gateway and not api_key:
+                    raise RuntimeError("hermes_proxy_credential_unavailable")
                 registry = None
                 endpoint = None
                 registration = None
@@ -1563,7 +1589,7 @@ async def get_provider_models(
                         raise RuntimeError("workspace_inventory_registration_unverified")
 
                 live_models = await asyncio.to_thread(
-                    discover_openai_compatible_model_ids,
+                    discover_hermes_proxy_model_ids if gateway else discover_openai_compatible_model_ids,
                     target_url, api_key=api_key,
                 )
                 if registry is not None:
@@ -1755,7 +1781,7 @@ async def build_model_settings_payload(
     for provider in all_providers:
         # 1. Start with known models from provider configuration
         p_models = []
-        for m in (provider.models or []):
+        for m in (() if provider.name == HERMES_PROXY_PROVIDER_ID else (provider.models or [])):
              p_models.append(ProviderModelPayload(
                 id=m.id,
                 name=m.name,
@@ -1769,7 +1795,10 @@ async def build_model_settings_payload(
         discovery_models = []
 
         try:
-            discovery_models = await discovery_service.get_models_async(runtime=provider.name)
+            discovery_models = (
+                [] if provider.name == HERMES_PROXY_PROVIDER_ID
+                else await discovery_service.get_models_async(runtime=provider.name)
+            )
         except Exception as e:
             logger.warning(
                 f"Model discovery failed for provider {provider.name}: {e}",

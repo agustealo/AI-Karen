@@ -131,6 +131,7 @@ OPENAI_COMPATIBLE_PROVIDER_IDS = {
     "groq",
     "fireworks",
     "nous",
+    "hermes_proxy",
     "deepinfra",
     "cohere",
     "novita",

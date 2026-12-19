@@ -476,6 +476,7 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
             target
             for target in targets
             if target.enabled
+            and target.provider_id != "hermes_proxy"
             and self._matches_engine_locality(target, is_cloud)
             and matches_capabilities(target)
             and (not task.local_only or not provider_endpoint_requires_external_permission(target))
