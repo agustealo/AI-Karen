@@ -260,7 +260,7 @@ async def test_connection_view_projects_exact_shared_selection_receipt() -> None
             read_submission_model_connection={
                 "binding_source": "admitted",
                 "source_submission_id": SUBMISSION,
-                "model_connection_selection": selection.to_json(),
+                "model_connection_selection": selection,
                 "connection_check": "not_applicable",
             },
         ),
@@ -288,7 +288,7 @@ async def test_connection_view_fail_closed_on_foreign_admission_identity() -> No
                 read_submission_model_connection={
                     "binding_source": "admitted",
                     "source_submission_id": PREDECESSOR,
-                    "model_connection_selection": selection.to_json(),
+                    "model_connection_selection": selection,
                     "connection_check": "not_applicable",
                 },
             ),
