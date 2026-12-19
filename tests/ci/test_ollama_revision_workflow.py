@@ -116,6 +116,10 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
             "src/ai_karen_engine/core/model_runtime/ollama_model_inventory.py",
             "src/ai_karen_engine/core/model_runtime/model_capabilities.py",
             "tests/core/model_runtime/test_model_capability_qualification.py",
+            str(WORKFLOW.relative_to(ROOT)),
+            str(QUALIFICATION.relative_to(ROOT)),
+            str(BETA_RELEASE.relative_to(ROOT)),
+            "tests/ci/test_ollama_revision_workflow.py",
         ):
             self.assertIn(path, paths)
         # The only exclusions are the transport adapter boundaries. The broad

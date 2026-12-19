@@ -37,6 +37,12 @@ on:
       - "tests/core/memory/test_signal_pipeline_async.py"
       - "src/ai_karen_engine/platform/memory/postgres/graph_repository.py"
       - "tests/core/memory/graph/test_postgres_graph_timestamp_contract.py"
+      # Changes to the acceptance wiring itself must run the complete proof
+      # before merge, including changes to this wrapper or its reusable caller.
+      - ".github/workflows/ollama-settings-live-e2e.yml"
+      - ".github/workflows/ollama-model-qualification.yml"
+      - ".github/workflows/beta-release-gate.yml"
+      - "tests/ci/test_ollama_revision_workflow.py"
   push:
     branches:
       - main
