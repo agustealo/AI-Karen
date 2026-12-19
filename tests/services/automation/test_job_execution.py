@@ -192,6 +192,7 @@ async def test_job_rechecks_same_session_and_excludes_parallel_admission(job, mo
     entered = asyncio.Event()
     release = asyncio.Event()
     steps = []
+    payloads = []
 
     async def authorize(context, *, db_session):
         assert db_session is repo
@@ -200,6 +201,7 @@ async def test_job_rechecks_same_session_and_excludes_parallel_admission(job, mo
 
     async def runtime(task, *, user, request_id, correlation_id):
         steps.append(task["id"])
+        payloads.append(task)
         if len(steps) == 1:
             entered.set()
             await release.wait()
@@ -218,6 +220,8 @@ async def test_job_rechecks_same_session_and_excludes_parallel_admission(job, mo
         result = await first
     assert result["status"] == "Success" and result["independently_verified"] is False
     assert steps == ["job-a:step:0", "job-a:step:1"]
+    assert [item["name"] for item in payloads] == ["First", "Second"]
+    assert [item["primaryAgent"] for item in payloads] == ["assistant", "assistant"]
     assert repo.renewals == 2
     assert repo.events == [(0, "dispatch", None), (0, "observed", True),
                            (1, "dispatch", None), (1, "observed", True)]
