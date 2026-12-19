@@ -19,8 +19,21 @@ class Repository:
         self.claim = None
         self.finished = []
         self.renewals = 0
-        self.steps = [{"name": "First", "agent": "assistant"},
-                      {"name": "Second", "agent": "assistant"}]
+        self.steps = [{"task_id": "task-first"},
+                      {"task_id": "task-second"}]
+        self.task_definitions = {
+            "task-first": {
+                "id": "task-first", "name": "First", "description": "First saved task",
+                "primaryAgent": "assistant", "primaryAgentInstructions": "",
+                "taskType": "saved_task", "subAgents": [],
+            },
+            "task-second": {
+                "id": "task-second", "name": "Second", "description": "Second saved task",
+                "primaryAgent": "assistant", "primaryAgentInstructions": "",
+                "taskType": "saved_task", "subAgents": [],
+            },
+        }
+        self.created_job = None
         self.lose = False
         self.consumed = {}
         self.events = []
@@ -32,6 +45,23 @@ class Repository:
 
     async def get_job(self, job_id, tenant_id, *, created_by):
         return {"id": job_id}
+
+    async def get_task(self, task_id, tenant_id, *, created_by):
+        return self.task_definitions.get(task_id)
+
+    async def create_job(self, *, tenant_id, created_by, record):
+        self.created_job = record
+        return {
+            **record,
+            "status": "Pending",
+            "last_results": [],
+            "last_run": None,
+            "last_error": None,
+            "created_at": None,
+            "updated_at": None,
+            "created_by": created_by,
+            "tenant_id": tenant_id,
+        }
 
     async def mark_job_running(self, job_id, tenant_id, *, created_by, claim_token,
                                lease_seconds, authorize_claim, idempotency_key, authorize_source=None):
@@ -86,6 +116,62 @@ def job(monkeypatch):
     service = job_service.JobService(repository=repo)
     user = UserData(user_id=str(uuid.uuid4()), tenant_id=str(uuid.uuid4()), roles=["user"])
     return service, repo, user
+
+
+@pytest.mark.asyncio
+async def test_create_job_persists_owner_scoped_task_references(job, monkeypatch):
+    service, repo, user = job
+    result = await service.create_job(
+        {
+            "name": "Morning sequence",
+            "description": "Run two saved tasks",
+            "tasks": [
+                {
+                    "task_id": "task-first",
+                    "name": "client-forged-name",
+                    "agent": "client-forged-agent",
+                    "instructions": "Use the approved local source",
+                },
+                {"task_id": "task-second"},
+            ],
+        },
+        user_context=user,
+    )
+
+    assert repo.created_job["tasks"] == [
+        {
+            "task_id": "task-first",
+            "instructions": "Use the approved local source",
+        },
+        {"task_id": "task-second", "instructions": ""},
+    ]
+    assert result["tasks"][0]["task_id"] == "task-first"
+    assert result["tasks"][0]["name"] == "First"
+    assert result["tasks"][0]["primaryAgent"] == "assistant"
+
+
+@pytest.mark.asyncio
+async def test_create_job_rejects_missing_or_unknown_task_reference(job):
+    service, repo, user = job
+    with pytest.raises(ValueError, match="must reference a saved task definition"):
+        await service.create_job(
+            {
+                "name": "Invalid sequence",
+                "description": "No task ID",
+                "tasks": [{"name": "not a reference"}],
+            },
+            user_context=user,
+        )
+    with pytest.raises(ValueError, match="not found or unavailable"):
+        await service.create_job(
+            {
+                "name": "Invalid sequence",
+                "description": "Unknown task ID",
+                "tasks": [{"task_id": "task-missing"}],
+            },
+            user_context=user,
+        )
+    assert repo.created_job is None
 
 
 @pytest.mark.asyncio
