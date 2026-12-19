@@ -12,12 +12,14 @@ import json
 import logging
 import os
 import ipaddress
+import re
 import socket
 import time
 from dataclasses import dataclass, field
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID
 
@@ -554,6 +556,47 @@ def discover_openai_compatible_model_ids(
     return list(dict.fromkeys(ids))
 
 
+def discover_hermes_proxy_model_ids(base_url: str, *, api_key: str | None) -> list[str]:
+    """Prove the configured proxy enforces authentication, then read inventory.
+
+    Older Hermes proxies accepted arbitrary bearer tokens or no authentication.
+    A negative control prevents publishing those installations as a verified
+    shared gateway. No prompt or upstream credential is transmitted.
+    """
+    from ai_karen_engine.config.llm_provider_config import approved_hermes_proxy_base_url
+
+    if (
+        not api_key or api_key != api_key.strip()
+        or any(ord(c) <= 32 or ord(c) >= 127 for c in api_key)
+        or base_url != approved_hermes_proxy_base_url()
+    ):
+        raise ProviderExecutionError("hermes_proxy_connection_not_configured")
+    # Reject both missing and arbitrary nonmatching bearer credentials.
+    wrong_key = "karen-proxy-negative-control"
+    if api_key == wrong_key:
+        wrong_key += "-different"
+    for rejected_key in (None, wrong_key):
+        try:
+            read_provider_inventory_json(
+                base_url + "/models", api_key=rejected_key, timeout_seconds=1.0,
+            )
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code not in {401, 403}:
+                raise ProviderExecutionError("hermes_proxy_authentication_unverified") from None
+        else:
+            raise ProviderExecutionError("hermes_proxy_authentication_unverified")
+    ids = discover_openai_compatible_model_ids(base_url, api_key=api_key, timeout_seconds=2.0)
+    if any(
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}", item)
+        or item.casefold() == "auto" or api_key in item
+        for item in ids
+    ):
+        raise ProviderExecutionError("hermes_proxy_inventory_invalid_model")
+    return ids
+
+
 def _inherit_registered_api_path(
     runtime_url: str,
     registered_url: str | None,
@@ -648,8 +691,14 @@ def _resolved_destination_requires_external_permission(
     endpoint: ProviderEndpoint, url: str | None,
 ) -> bool:
     """Classify exactly the URL that will be used by the transport."""
+    from ai_karen_engine.config.llm_provider_config import approved_hermes_proxy_base_url
+
+    approved_gateway = approved_hermes_proxy_base_url()
+    if approved_gateway and isinstance(url, str) and url.rstrip("/") == approved_gateway:
+        return True
     if (
-        endpoint.kind is EndpointKind.CLOUD_PROVIDER
+        endpoint.provider_id.replace("-", "_").lower() == "hermes_proxy"
+        or endpoint.kind is EndpointKind.CLOUD_PROVIDER
         or endpoint.locality is Locality.CLOUD
         or endpoint.runtime_engine is RuntimeEngine.REMOTE_API
     ):
@@ -686,6 +735,35 @@ def _resolve_api_key(endpoint: ProviderEndpoint) -> str | None:
     key caches. Governed endpoints fail closed when their bound credential is
     missing or the current provider configuration no longer authorizes them.
     """
+    if endpoint.provider_id.replace("-", "_").lower() == "hermes_proxy":
+        from ai_karen_engine.config.llm_provider_config import (
+            HERMES_PROXY_PROVIDER_ID, HERMES_PROXY_TOKEN_ENV,
+            get_provider_config_manager, hermes_proxy_configuration_matches,
+        )
+
+        try:
+            manager = get_provider_config_manager()
+            config = manager.read_persisted_provider(HERMES_PROXY_PROVIDER_ID)
+        except Exception:
+            return None
+        if not (
+            endpoint.provider_id == HERMES_PROXY_PROVIDER_ID
+            and endpoint.kind is EndpointKind.CLOUD_PROVIDER
+            and endpoint.locality is Locality.CLOUD
+            and endpoint.runtime_engine is RuntimeEngine.REMOTE_API
+            and endpoint.tenant_scoped is True
+            and endpoint.fallback_eligible is False
+            and endpoint.metadata.get("configuration_owner") == "llm_provider_config"
+            and endpoint.api_key_env == HERMES_PROXY_TOKEN_ENV
+            and config and config.enabled and config.chat_enabled is True
+            and hermes_proxy_configuration_matches(config)
+            and endpoint.base_url == config.endpoint.base_url
+        ):
+            return None
+    elif endpoint.api_key_env == "HERMES_PROXY_TOKEN":
+        # Never attach the gateway token to another provider's URL.
+        return None
+
     if not endpoint.api_key_env:
         return None
 
@@ -748,8 +826,16 @@ def _provider_headers(
 ) -> dict[str, str]:
     require_bound_provider_enablement(endpoint.provider_id)
     headers = {"Accept": accept, "Content-Type": "application/json"}
+    from ai_karen_engine.config.llm_provider_config import approved_hermes_proxy_base_url
+
+    gateway = endpoint.provider_id.replace("-", "_").lower() == "hermes_proxy"
+    approved_gateway = approved_hermes_proxy_base_url()
+    if not gateway and approved_gateway and _resolve_base_url(endpoint) == approved_gateway:
+        raise ProviderExecutionError("hermes_proxy_requires_registered_identity")
+    if gateway and personal_key is not None:
+        raise ProviderExecutionError("personal_model_transport_denied")
     api_key = personal_key if personal_key is not None else _resolve_api_key(endpoint)
-    if endpoint.api_key_env and not api_key:
+    if (endpoint.api_key_env or gateway) and not api_key:
         raise ProviderExecutionError(
             f"provider_credential_unavailable:{endpoint.provider_id}"
         )
@@ -1054,6 +1140,8 @@ async def _request_text_chat(
     request_model = model or endpoint.default_model
     if request_model == "auto":
         request_model = None
+    if endpoint.provider_id == "hermes_proxy" and not request_model:
+        raise ProviderExecutionError("provider_model_selection_required")
 
     payload: dict[str, Any] = {
         "messages": [dict(message) for message in messages],
@@ -1450,6 +1538,8 @@ async def stream_provider_endpoint(
     selected_model = model or endpoint.default_model
     if selected_model == "auto":
         selected_model = None
+    if endpoint.provider_id == "hermes_proxy" and not selected_model:
+        raise ProviderExecutionError("provider_model_selection_required")
     payload: dict[str, Any] = {
         "messages": [dict(message) for message in messages],
         "max_tokens": max_tokens,

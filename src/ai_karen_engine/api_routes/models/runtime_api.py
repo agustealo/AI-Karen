@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
 from ai_karen_engine.auth.session import get_current_user
-from ai_karen_engine.config.llm_provider_config import OPENAI_COMPATIBLE_PROVIDER_DEFAULTS
+from ai_karen_engine.config.llm_provider_config import is_workspace_openai_compatible_provider
 from ai_karen_engine.api_routes.models.settings import (
     _discovery_url_key,
     get_model_settings,
@@ -204,7 +204,7 @@ async def get_runtime_provider_catalog(
             )
             scoped_cloud = (
                 category == "external"
-                and provider_id in OPENAI_COMPATIBLE_PROVIDER_DEFAULTS
+                and is_workspace_openai_compatible_provider(provider_id)
             )
             connection_verified = False
             connection_checked_at = None

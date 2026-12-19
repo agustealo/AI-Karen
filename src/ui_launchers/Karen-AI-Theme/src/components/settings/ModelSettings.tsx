@@ -100,6 +100,7 @@ interface ProviderModelsResponse {
   discovery_status?: 'ready' | 'catalog_only' | 'empty';
   inventory_source?: 'configured_catalog' | 'local_runtime' | 'provider_live' | 'ollama_native' | 'mixed' | 'none';
   live_discovery_failed?: boolean;
+  workspace_inventory_verified?: boolean;
 }
 
 function formatErrorMessage(error: unknown, fallback: string): string {
@@ -286,6 +287,7 @@ export default function ModelSettings() {
   const [availableModels, setAvailableModels] = useState<ProviderModel[]>([]);
   const [modelDiscoveryError, setModelDiscoveryError] = useState('');
   const [modelDiscoveryNotice, setModelDiscoveryNotice] = useState('');
+  const [hermesInventoryReceipt, setHermesInventoryReceipt] = useState<{ provider: string; baseUrl: string; settings: ModelSettingsResponse | null } | null>(null);
   const modelDiscoveryRequestId = useRef(0);
   const [isLoading, setIsLoading] = useState(true);
   const [settingsLoadError, setSettingsLoadError] = useState('');
@@ -314,6 +316,7 @@ export default function ModelSettings() {
   const { toast } = useToast();
   const { user } = useAuth();
   const settingsScopeRef = useRef<ApiPrincipalScope | null>(null);
+  const currentSettingsRef = useRef<ModelSettingsResponse | null>(null);
   const rawWorkspaceReceipt = settings?.workspace_preference;
   const workspaceReceipt = isWorkspacePreferenceReceipt(rawWorkspaceReceipt)
     ? rawWorkspaceReceipt : null;
@@ -389,8 +392,11 @@ export default function ModelSettings() {
     selectedProviderDetails?.enabled === true &&
     selectedProviderDetails?.chat_enabled !== false &&
     selectedProviderDetails?.is_configured === true &&
-    selectedProviderDetails?.healthy === true &&
-    selectedProviderDetails?.health_status === 'healthy' &&
+    (selectedProviderDetails.id === 'hermes_proxy'
+      ? hermesInventoryReceipt?.provider === selectedProviderDetails.id &&
+        hermesInventoryReceipt?.baseUrl === (selectedProviderDetails.base_url || selectedProviderDetails.default_base_url) &&
+        hermesInventoryReceipt?.settings === settings
+      : selectedProviderDetails.healthy === true && selectedProviderDetails.health_status === 'healthy') &&
     verifiedModels.length > 0 &&
     !isLoadingModels &&
     !modelDiscoveryError,
@@ -437,6 +443,8 @@ export default function ModelSettings() {
 
   const applyNormalizedSettings = useCallback((response: ModelSettingsResponse) => {
     const normalized = normalizeModelSettingsResponse(response);
+    currentSettingsRef.current = response;
+    setHermesInventoryReceipt(null);
     setSettings(response);
     setSelectedProvider(normalized.selected_provider);
     setSelectedModel(normalized.selected_model);
@@ -452,6 +460,8 @@ export default function ModelSettings() {
     setIsLoading(true);
     setSettingsLoadError('');
     settingsScopeRef.current = null;
+    currentSettingsRef.current = null;
+    setHermesInventoryReceipt(null);
     modelDiscoveryRequestId.current += 1;
     setIsLoadingModels(false);
     try {
@@ -482,6 +492,8 @@ export default function ModelSettings() {
     const scope = settingsScopeRef.current;
     if (!providerId || !scope || !isCurrentApiPrincipalScope(scope)) return;
     const requestId = ++modelDiscoveryRequestId.current;
+    const settingsSnapshot = currentSettingsRef.current;
+    setHermesInventoryReceipt(null);
     setModelDiscoveryError('');
     setModelDiscoveryNotice('');
     setIsLoadingModels(true);
@@ -489,6 +501,14 @@ export default function ModelSettings() {
       const query = providerBaseUrl?.trim() ? `?base_url=${encodeURIComponent(providerBaseUrl.trim())}` : '';
       const response = await apiClient.get<ProviderModelsResponse>(`/api/settings/model/providers/${encodeURIComponent(providerId)}/models${query}`, scope);
       if (requestId !== modelDiscoveryRequestId.current || !isCurrentApiPrincipalScope(scope)) return;
+      if (providerId === 'hermes_proxy' && (
+        response.provider !== providerId || response.base_url !== providerBaseUrl ||
+        response.workspace_inventory_verified !== true || response.live_discovery_failed === true ||
+        currentSettingsRef.current !== settingsSnapshot
+      )) throw new Error('Hermes proxy authenticated inventory could not be verified.');
+      if (providerId === 'hermes_proxy' && response.base_url) {
+        setHermesInventoryReceipt({ provider: providerId, baseUrl: response.base_url, settings: settingsSnapshot });
+      }
       const discovered = normalizeDiscoveredProviderModels(providerId, response.models || []);
       setModelDiscoveryNotice(getProviderModelDiscoveryNotice(response));
       setAvailableModels(discovered);
@@ -746,6 +766,8 @@ export default function ModelSettings() {
         }
         applyNormalizedSettings(response);
       } else {
+        currentSettingsRef.current = response;
+        setHermesInventoryReceipt(null);
         setSettings(response);
         setApiKey('');
         setIsEditingApiKey(false);
@@ -848,6 +870,8 @@ export default function ModelSettings() {
       if (!isCurrentApiPrincipalScope(scope)) return;
       // The server is the only source of persisted configuration truth.
       // Do not silently change the workspace's selected provider or model.
+      currentSettingsRef.current = confirmed;
+      setHermesInventoryReceipt(null);
       setSettings(confirmed);
       toast({
         title: 'Chat access updated',
@@ -1531,6 +1555,11 @@ export default function ModelSettings() {
                               <KeyRound className="h-4 w-4 text-primary" /> Credentials
                             </Label>
                             <p className="text-[10px] text-muted-foreground uppercase tracking-wider font-bold">Encrypted Backend Storage</p>
+                            {selectedProviderDetails.id === 'hermes_proxy' && (
+                              <p className="text-xs text-muted-foreground">
+                                Use the Hermes proxy token, not a Nous or other upstream API key. Inference is remote.
+                              </p>
+                            )}
                           </div>
 
                           {canManageRuntime && selectedProviderDetails.api_key_configured && (

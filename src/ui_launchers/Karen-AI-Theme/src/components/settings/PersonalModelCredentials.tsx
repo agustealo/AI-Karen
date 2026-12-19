@@ -181,6 +181,7 @@ export default function PersonalModelCredentials({
 
   // This is a presentation hint, not provisioning or execution permission.
   const eligible = Boolean(provider?.enabled === true && provider.chat_enabled === true &&
+    provider.id !== 'hermes_proxy' &&
     provider.authentication_type === 'api_key' &&
     ['external', 'hybrid'].includes(provider.provider_type || ''));
 
@@ -311,7 +312,11 @@ export default function PersonalModelCredentials({
             onClick={() => void mutate('save')}>Verify and save personal key</Button>
         </div>
       ) : (
-        <p className="text-sm text-muted-foreground">Select an enabled API-key provider to add a personal credential.</p>
+        <p className="text-sm text-muted-foreground">
+          {provider?.id === 'hermes_proxy'
+            ? 'Hermes uses the administrator-managed subscription proxy connection; personal upstream keys cannot be stored here.'
+            : 'Select an enabled API-key provider to add a personal credential.'}
+        </p>
       )}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {notice && <p role="status" className="text-sm">{notice}</p>}

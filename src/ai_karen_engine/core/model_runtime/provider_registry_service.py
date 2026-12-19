@@ -706,7 +706,9 @@ class ProviderRegistryService:
         error_type: Optional[str] = None, error_message: Optional[str] = None,
     ) -> bool:
         """Compatibility observations must never certify a canonical endpoint."""
-        from ai_karen_engine.config.llm_provider_config import OPENAI_COMPATIBLE_PROVIDER_DEFAULTS
+        from ai_karen_engine.config.llm_provider_config import (
+            OPENAI_COMPATIBLE_PROVIDER_DEFAULTS, HERMES_PROXY_PROVIDER_ID,
+        )
 
         with self._lock:
             canonical = self.canonicalize_provider_id(provider_id)
@@ -714,7 +716,7 @@ class ProviderRegistryService:
                 not canonical
                 or any(
                     self.canonicalize_provider_id(name) == canonical
-                    for name in OPENAI_COMPATIBLE_PROVIDER_DEFAULTS
+                    for name in (*OPENAI_COMPATIBLE_PROVIDER_DEFAULTS, HERMES_PROXY_PROVIDER_ID)
                 )
                 or any(
                     self.canonicalize_provider_id(name) == canonical
@@ -805,22 +807,36 @@ class ProviderRegistryService:
         """Project a configured provider into the canonical execution registry.
 
         The provider config manager is the sole source for vendor endpoints and
-        credentials. Only registered HTTPS vendor URLs are eligible here; a
-        workspace's custom server belongs to the separately governed custom
-        endpoint path. Never substitute discovery hints for configuration.
+        credentials. Only registered HTTPS vendor URLs or the operator-approved
+        Hermes subscription gateway are eligible here. A workspace's custom
+        server belongs to the separately governed custom endpoint path. Never substitute discovery hints for configuration.
         """
         from ai_karen_engine.config.llm_provider_config import (
             AuthenticationType,
             OPENAI_COMPATIBLE_PROVIDER_DEFAULTS,
+            HERMES_PROXY_PROVIDER_ID,
+            HERMES_PROXY_TOKEN_ENV,
+            approved_workspace_openai_base_url,
+            hermes_proxy_configuration_matches,
             ProviderType,
             get_provider_config_manager,
         )
 
-        registered = OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.get(provider_id)
+        gateway = provider_id == HERMES_PROXY_PROVIDER_ID
+        if gateway and not require_workspace_credential:
+            # A shared subscription token is not a personal vendor API key.
+            return None
+        registered = (
+            {"api_key_env": HERMES_PROXY_TOKEN_ENV} if gateway
+            else OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.get(provider_id)
+        )
         if not registered:
             return None
         manager = get_provider_config_manager()
-        config = manager.get_provider(provider_id)
+        config = (
+            manager.read_persisted_provider(provider_id) if gateway
+            else manager.get_provider(provider_id)
+        )
         if (
             config is None
             or not config.enabled
@@ -841,12 +857,13 @@ class ProviderRegistryService:
         # Prevent saved bearer tokens from being forwarded to user-supplied
         # alternative hosts or paths. The custom provider has its own workflow.
         url = str(config.endpoint.base_url or "").rstrip("/")
-        approved_url = str(registered.get("base_url") or "").rstrip("/")
+        approved_url = str(approved_workspace_openai_base_url(provider_id) or "").rstrip("/")
         parsed = urlsplit(url)
         if (
             not url
             or url != approved_url
-            or parsed.scheme != "https"
+            or (gateway and not hermes_proxy_configuration_matches(config))
+            or (not gateway and parsed.scheme != "https")
             or not parsed.hostname
             or parsed.username
             or parsed.password
@@ -870,7 +887,7 @@ class ProviderRegistryService:
             supports_models_endpoint=bool(config.endpoint.models_endpoint),
             fallback_eligible=False,
             capabilities=("chat_completion", "text_generation", "streaming"),
-            default_model=config.default_model,
+            default_model=None if gateway else config.default_model,
             kind=EndpointKind.CLOUD_PROVIDER,
             protocol=EndpointProtocol.OPENAI_COMPATIBLE,
             runtime_engine=RuntimeEngine.REMOTE_API,
@@ -937,9 +954,11 @@ class ProviderRegistryService:
         """Return registered endpoints with current governed enablement."""
         with self._lock:
             existing = self._provider_endpoints.get(provider_id)
-            if existing is not None and existing.metadata.get(
-                "configuration_owner"
-            ) != "llm_provider_config":
+            if (
+                existing is not None
+                and self.canonicalize_provider_id(provider_id) != "hermes_proxy"
+                and existing.metadata.get("configuration_owner") != "llm_provider_config"
+            ):
                 projected = self._project_bound_local_endpoint(existing)
                 if projected.enabled:
                     self.refresh_endpoint_health_identity(provider_id)
@@ -1131,14 +1150,14 @@ class ProviderRegistryService:
 
     def _check_api_key_availability(self, provider_name: str) -> bool:
         """Check if API key is available for provider"""
-        if provider_name.lower() == "nous":
+        if provider_name.lower() in {"nous", "hermes_proxy"}:
             # Canonical provider config reads encrypted Settings secrets and env.
             # Env-only checks incorrectly label valid saved Portal keys missing.
             from ai_karen_engine.config.llm_provider_config import (
                 get_provider_config_manager,
             )
 
-            return get_provider_config_manager().has_api_key("nous")
+            return get_provider_config_manager().has_api_key(provider_name.lower())
 
 
         # Map provider names to one or more accepted environment variable names
