@@ -1,0 +1,363 @@
+# Task and Job Wiring Handoff
+
+**Audit revision:** `main@22bbff512cc8d32cacedb6a77b3fff491e08cf18`  
+**Audit date:** 2026-12-19  
+**Release status:** `PRODUCTION_HOLD=true`
+
+## Executive finding
+
+Task definitions are substantially wired through the canonical automation authority:
+
+```text
+Task UI / governed chat
+  -> /api/tasks or direct capability executor
+  -> AutomationDefinitionService
+  -> SqlAutomationRepository
+  -> automation_tasks (PostgreSQL)
+  -> execute_saved_task / execute_task_definition
+  -> ChatRuntime
+```
+
+Sequence jobs have durable storage, ownership fencing, idempotency, interruption evidence and a canonical ChatRuntime adapter, but the sequence composition contract is not wired correctly:
+
+```text
+Jobs UI selects saved Task IDs
+  -> UI drops the IDs
+  -> sends { name, agent: "Configured Agent", instructions }
+  -> JobService stores copied JSON steps
+  -> JobService reconstructs inline tasks
+  -> ChatRuntime executes the inline task
+```
+
+Therefore the current Jobs surface claims to “chain existing tasks” but does not execute the selected Task Definitions. The literal `"Configured Agent"` is also not a verified registered-agent selection. This is the primary blocker to declaring Task/Job automation complete.
+
+## Current ownership and verified source paths
+
+| Responsibility | Current owner | Observation |
+|---|---|---|
+| Saved task definitions | `AutomationDefinitionService` + `SqlAutomationRepository` | Tenant/creator-scoped PostgreSQL authority |
+| Task HTTP ingress | `api_routes/automation/tasks.py` | Thin routes for CRUD, execute, review and receipts |
+| Saved task execution | `services/automation/execution.py` | Claims and executes saved tasks through the canonical runtime |
+| Task runtime adapter | `core/runtime/task_execution.py` | Delegates to ChatRuntime |
+| Job definitions | `JobService` + `SqlAutomationRepository` | Durable PostgreSQL job rows, but steps are copied JSON |
+| Job execution | `services/job_service.py` | Serial steps, claim lease, heartbeat, dispatch/observation evidence |
+| Job HTTP ingress | `api_routes/automation/jobs.py` | CRUD, execute and interruption reconciliation |
+| Task UI | `components/automation/TasksPage.tsx` | Live `/api/tasks/`, agent catalog, execution, review and receipts |
+| Job UI | `components/automation/JobsPage.tsx` | Live jobs endpoint and task selector, but incorrect payload mapping |
+| Governed chat task authoring | `core/runtime/direct_capability_executor.py` | Standalone save-only task and recurring daily schedule paths |
+| Chat presentation | `components/chat/KarenAutomationCards.tsx` | Validated proposal and persistence receipts |
+
+## Supported chat paths today
+
+### Standalone task definition
+
+The governed chat path can:
+
+1. Parse an explicit save-only task request.
+2. Validate the requested registered agent.
+3. Stage a typed proposal.
+4. Require confirmation bound to the original user, tenant, conversation and proposal.
+5. Persist the task definition after confirmation.
+6. Return a validated save receipt.
+
+It does **not** schedule or execute the task. This distinction is correctly disclosed in the receipt card.
+
+### Recurring daily task
+
+The governed chat path can:
+
+1. Collect purpose, daily local time, IANA timezone and registered agent.
+2. Refuse to persist while required fields are missing.
+3. Require governed `automation.create` authorization.
+4. Persist the task and cron commitment through the automation definition authority.
+5. Return an owner-bound PostgreSQL schedule receipt.
+6. Disclose that storage is confirmed, not execution or delivery.
+
+### Multi-step sequence/job
+
+No governed chat capability currently creates a durable multi-step Job/Sequence. Existing chat automation tests cover standalone task authoring and recurring daily scheduling, not chat-to-job composition.
+
+The product must make one explicit decision:
+
+- **Required V1:** add a typed, confirmation-bound chat sequence proposal and job creation path; or
+- **Supported-surface restriction:** clearly state that multi-step sequences are created only in the Jobs UI and ensure chat never implies otherwise.
+
+If chat sequence creation is required, it must reuse the same JobDefinitionService/JobService authority as the UI. It must not create a second chat-specific job store or direct SQL path.
+
+## Required implementation
+
+### 1. Replace copied job steps with Task Definition references
+
+Change the job contract from:
+
+```json
+{
+  "name": "Research news",
+  "agent": "Configured Agent",
+  "instructions": "..."
+}
+```
+
+to a server-validated reference contract, for example:
+
+```json
+{
+  "task_definition_id": "task_...",
+  "step_label": "Research news"
+}
+```
+
+The exact shape may use `task_id`, but the invariant is mandatory:
+
+- The client submits the selected task ID.
+- The server resolves the task through the owner- and tenant-scoped repository.
+- The server rejects missing, foreign, deleted or unavailable task definitions.
+- The server resolves the primary agent from the saved task; the client cannot supply or override it.
+- The persisted job contains references, not a second copy of the task definition.
+- Job execution loads the referenced definition under the current owner scope.
+- Runtime execution receives the resolved saved definition and the job-scoped execution context.
+- Step evidence records both the job step identity and referenced task-definition ID.
+- A task definition change must have an explicit policy: pin a definition revision/digest, or make the job use the current definition and disclose that behavior. Do not silently snapshot an unversioned copy.
+
+Do not call `execute_saved_task` from the job for the same task unless the claim/review semantics are deliberately designed for nested execution. The job needs one job claim and one job-owned step evidence stream, while reusing the canonical task-definition/runtime adapter.
+
+### 2. Remove the placeholder agent path
+
+In `JobsPage.tsx`, the current create mapping sends:
+
+```ts
+agent: "Configured Agent"
+```
+
+Remove this. The selected task ID must be sent. No UI or request field should allow the browser to choose an unverified agent for a saved-task step.
+
+Add a regression assertion that the outgoing job request:
+
+- includes every selected task ID in order;
+- contains no placeholder agent;
+- cannot be changed by editing display text;
+- preserves duplicate task selections only if repeated steps are intentionally supported.
+
+### 3. Add backend job-definition validation and authorization
+
+Job creation currently validates name and description but does not enforce the same task-definition creation entitlement used by saved task creation.
+
+Add a canonical job/workflow-definition authorization check, preferably a dedicated permission such as `WORKFLOW_DEFINITION_CREATE_OWN` if product policy distinguishes it. Reuse the existing identity, tenant and RBAC authority; do not create a job-only permission implementation.
+
+Validate at creation time:
+
+- authenticated user and explicit tenant;
+- nonempty name and description;
+- at least one step;
+- valid step schema;
+- every referenced task exists and belongs to the authenticated creator and tenant;
+- referenced agents remain registry-valid;
+- no unbounded step count or payload size;
+- trigger is from an allowed typed set;
+- schedule creation, if added later, goes through the cron authority rather than a job-local scheduler.
+
+### 4. Make job results truthful
+
+A Job must not report overall success merely because each ChatRuntime call returned text.
+
+Define step outcome semantics for:
+
+- runtime success;
+- runtime degraded;
+- machine verification failure;
+- human review required;
+- authorization denial;
+- provider failure;
+- cancellation;
+- lost claim;
+- missing terminal evidence.
+
+If a referenced task has acceptance criteria requiring human review, the job must pause at a governed review state or report a clearly nonterminal outcome. It must not silently convert that state to `Success`.
+
+The job response and UI must expose:
+
+- job status;
+- current step;
+- referenced task name and ID;
+- per-step status;
+- runtime correlation ID;
+- error/degraded state;
+- whether completion is independently verified;
+- interruption/reconciliation evidence when applicable.
+
+### 5. Add the missing read/update surface or remove inert expectations
+
+The current surfaces provide create, list, get, delete and execute, but no edit operation and limited run-history visibility.
+
+Choose and implement the supported V1 contract:
+
+- either add owner-scoped update/versioning and a job detail/run-history view; or
+- explicitly keep definitions immutable after creation and make that clear in the UI.
+
+Do not expose an edit, history, progress or availability control unless the backend can provide real data.
+
+## Test plan
+
+### Backend unit and contract tests
+
+Add or extend tests for:
+
+1. Job creation with valid task references stores IDs, not copied agent/name execution metadata.
+2. Empty steps are rejected.
+3. Unknown task ID is rejected.
+4. Same-tenant foreign creator task is rejected without disclosure.
+5. Cross-tenant task ID is rejected without disclosure.
+6. Deleted task reference is rejected or the job is clearly marked unavailable according to the chosen lifecycle policy.
+7. Job creation requires the intended RBAC entitlement.
+8. Job execution resolves the saved task definition and its registered primary agent.
+9. The browser-supplied agent cannot override the saved task agent.
+10. A two-step job executes in order using two resolved task definitions.
+11. Runtime failure stops the chain and records a truthful failed step.
+12. Degraded result never becomes successful job completion.
+13. Missing observation evidence remains unreconciled.
+14. Claim loss cannot publish success or failure for a stale owner.
+15. Replayed idempotency key never starts a second job attempt.
+16. Job and task request keys remain owner- and tenant-scoped.
+17. Job step evidence includes the referenced task ID and job-scoped correlation identity.
+18. Job completion reflects human-review or machine-verification requirements.
+
+Existing relevant coverage includes:
+
+- `tests/api/test_task_definition_routes.py`
+- `tests/api/test_job_execution_routes.py`
+- `tests/services/automation/test_job_execution.py`
+- `tests/services/automation/test_task_claim_ownership.py`
+- `tests/integration/test_live_automation_task_claims.py`
+- `tests/core/runtime/test_chat_personal_planner_create.py`
+- `tests/core/runtime/test_planner_direct_capability_route.py`
+
+The existing job execution tests primarily prove lease, authorization, idempotency and evidence behavior using mocked step JSON. They do not prove reuse of persisted Task Definitions. Add that missing vertical contract instead of weakening the existing tests.
+
+### Frontend unit/component tests
+
+Add coverage for:
+
+1. Selecting a Task Definition puts its real ID in the job creation payload.
+2. The selected task's registered agent is displayed from backend data and is not replaced with a placeholder.
+3. Job creation success refreshes the canonical job list.
+4. Job creation failure displays a truthful error and does not show a saved job.
+5. Task creation success refreshes the canonical task list.
+6. Task UI execution uses a fresh UUIDv4 and does not duplicate a request after an uncertain response.
+7. Explicit retry reuses the original request key.
+8. Task review and rejection update the canonical task state.
+9. Job execution shows running, failed, abandoned and completed states from backend data.
+10. Interruption evidence blocks unsafe restart and abandonment requires explicit confirmation.
+11. Delayed responses from a previous principal are never rendered.
+12. Signed-out and cross-account data are never shown as verified empty.
+13. Malformed chat proposals/receipts render no success card.
+14. Chat receipts link to the real Task Management/Schedules surfaces.
+
+Existing UI tests cover principal fencing and transport recovery but do not cover successful task/job form submission as a real backend contract.
+
+### Governed chat tests
+
+Retain and extend the existing chat tests for:
+
+- standalone task proposal;
+- confirmation binding;
+- standalone task persistence receipt;
+- daily recurring task clarification;
+- recurring task persistence receipt;
+- missing/ambiguous fields;
+- denial before persistence;
+- replay with stable mutation identity;
+- forged receipt rejection;
+- cross-owner receipt rejection.
+
+If sequence creation is a V1 requirement, add:
+
+1. “Create a sequence with these existing tasks” produces a typed proposal only.
+2. No job is persisted before confirmation.
+3. Confirmation is bound to the exact task IDs, order, owner, tenant and conversation.
+4. A changed task list or stale proposal is rejected.
+5. Successful confirmation calls the canonical JobService/definition authority.
+6. Chat returns a validated job-definition receipt, not a claim that the job ran.
+7. Chat cannot execute or schedule the job without the separate governed action path.
+8. Replay returns the original receipt without duplicating the job.
+
+### Real browser acceptance
+
+Run against a real signed-in build with PostgreSQL, Redis and the actual API. Do not use mocked backend responses for acceptance.
+
+Required journeys:
+
+| Journey | Expected proof |
+|---|---|
+| Task UI: create task | Task appears after refresh from `/api/tasks/` |
+| Task UI: execute task | Real execution request, runtime correlation, truthful status |
+| Task UI: review | Approve/reject changes the durable task state and history |
+| Task UI: receipts | Governed receipts are owner-scoped and independently labeled |
+| Jobs UI: select two tasks | Payload contains the two real task IDs in order |
+| Jobs UI: execute sequence | Each step resolves and executes its selected saved definition |
+| Jobs UI: failure | Chain stops at failed step; no false success |
+| Jobs UI: interruption | Evidence is shown; restart is blocked until explicit reconciliation |
+| Chat: standalone save | Proposal, confirmation, PostgreSQL save receipt; no schedule/run claim |
+| Chat: recurring task | Clarification, confirmation, cron/task receipt; no delivery claim |
+| Chat: sequence, if supported | Typed proposal, confirmation, durable job receipt |
+| Reload/reconnect | Durable definitions and terminal state recover from PostgreSQL |
+| Account A/B | No task, job, receipt or evidence crosses owner/tenant scope |
+| Signed out | Reads and mutations are denied; UI does not render verified empty |
+| Responsive/keyboard | Task and Job surfaces work at 320/390/768/1024/1440 widths |
+
+Existing opt-in browser suites:
+
+- `automation-visual-acceptance.spec.ts`
+- `automation-transport-recovery.spec.ts`
+- `automation-two-account-acceptance.spec.ts`
+
+These are useful foundations but do not close the missing task-reference execution journey by themselves.
+
+## Verification commands
+
+Per `AGENTS.md`, the cloud agent cannot certify the local Docker/PostgreSQL/Redis/browser path. The local team should run the focused tests first:
+
+```bash
+pytest -q \
+  tests/api/test_task_definition_routes.py \
+  tests/api/test_job_execution_routes.py \
+  tests/services/automation/test_job_execution.py \
+  tests/services/automation/test_task_claim_ownership.py \
+  tests/core/runtime/test_chat_personal_planner_create.py \
+  tests/core/runtime/test_planner_direct_capability_route.py
+
+cd src/ui_launchers/Karen-AI-Theme
+npm ci
+npx tsc --noEmit
+npx vitest run \
+  src/components/automation/TasksJobs.principalFence.test.tsx \
+  src/components/automation/CronJobsPage.principalFence.test.tsx \
+  src/components/chat/KarenAutomationCards.test.tsx
+```
+
+Then run the real browser acceptance with the required explicit environment flags and sanitized account fixtures. A green source/CI run is not a consumer-acceptance certificate.
+
+## Exit criteria
+
+Do not mark this slice complete until all are true:
+
+- Jobs persist and execute real Task Definition references.
+- No placeholder agent reaches a job execution request.
+- Job creation is permission-gated and owner/tenant scoped.
+- Job execution remains under one durable claim and one truthful evidence path.
+- Task and Job UI forms are tested for real request payloads and canonical readback.
+- Chat task paths remain confirmation-bound and receipt-truthful.
+- Chat sequence authoring is either implemented and tested or explicitly excluded from the supported surface.
+- Focused backend and frontend tests pass on the exact PR head.
+- Real browser journeys pass on a provisioned local build.
+- Cross-account isolation, signed-out denial, replay, failure, cancellation and interruption recovery are proven.
+- `PRODUCTION_HOLD=true` remains until the broader release gates are independently satisfied.
+
+## Current status
+
+**Source wiring:** partially complete.  
+**Task definitions:** mostly wired, with governed chat and UI paths present.  
+**Jobs/sequences:** durable execution and fencing exist, but task reuse is not wired.  
+**Chat sequence authoring:** absent from the current governed capability set.  
+**Unit/contract evidence:** substantial but incomplete for the real task-reference journey.  
+**Live consumer evidence:** not available from this audit environment.  
+**Next owner priority:** repair the Job Definition contract and UI payload first, then add the vertical tests and real browser journey.
