@@ -19,7 +19,7 @@ run exists.".
 
 Route-level only: the real ``ChatRunCoordinator`` principal fencing and
 the PostgreSQL ledger semantics are separate contracts (no database, no
-gine, no production behavior change here).
+engine, no production behavior change here).
 
 GitHub code search is unreliable on this repository (documented in
 #1605); every claim below was made by reading the live files directly.
