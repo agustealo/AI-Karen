@@ -17,6 +17,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/ollama-settings-live-e2e.yml"
+QUALIFICATION = ROOT / ".github/workflows/ollama-model-qualification.yml"
+BETA_RELEASE = ROOT / ".github/workflows/beta-release-gate.yml"
 SMOKE = ROOT / "scripts/ci/production-first-boot-smoke.sh"
 MODEL = "fixture:latest"
 CONTAINER = "a" * 64
@@ -39,22 +41,29 @@ def workflow_shell():
 
 
 class OllamaRevisionWorkflowTests(unittest.TestCase):
+    @staticmethod
+    def _read_workflow(path):
+        # BaseLoader preserves the GitHub Actions "on" key and boolean tokens.
+        import yaml
+
+        return yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
     def test_reasoning_authority_changes_trigger_live_acceptance(self):
-        workflow = WORKFLOW.read_text(encoding="utf-8")
-        pull_request, push = workflow.split("\n  pull_request:\n", 1)[1].split(
-            "\n  push:\n", 1,
-        )
-        push = push.split("\npermissions:\n", 1)[0]
+        settings = self._read_workflow(WORKFLOW)
+        qualification = self._read_workflow(QUALIFICATION)
         required = (
             "src/ai_karen_engine/core/reasoning/**",
             "tests/core/reasoning/**",
             "tests/core/runtime/test_reasoning_provider_synthesis.py",
         )
-        for event, section in (("pull_request", pull_request), ("push", push)):
-            paths = section.split("    paths:\n", 1)[1].splitlines()
+        for name, paths in (
+            ("integration PR", settings["on"]["pull_request"]["paths"]),
+            ("qualification PR", qualification["on"]["pull_request"]["paths"]),
+            ("qualification main", qualification["on"]["push"]["paths"]),
+        ):
             for path in required:
-                with self.subTest(event=event, path=path):
-                    self.assertEqual(paths.count(f'      - "{path}"'), 1)
+                with self.subTest(event=name, path=path):
+                    self.assertEqual(paths.count(path), 1)
 
     def test_probe_installs_canonical_configuration_dependencies(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
@@ -64,11 +73,106 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
             self.assertIn(requirement, requirements)
         self.assertEqual(workflow.count("python -m pip install -r requirements/ci/ollama-probe.txt"), 2)
         self.assertIn('get_bound_provider_enablement("ollama-local") is True', workflow)
-        pull_request, push = workflow.split("\n  pull_request:\n", 1)[1].split("\n  push:\n", 1)
-        for section in (pull_request, push.split("\npermissions:\n", 1)[0]):
-            self.assertIn('      - "src/ai_karen_engine/config/provider_execution_resolver.py"', section)
-            self.assertIn('      - "src/ai_karen_engine/config/llm_provider_config.py"', section)
-            self.assertIn('      - "requirements/ci/ollama-probe.txt"', section)
+        for paths in (
+            self._read_workflow(WORKFLOW)["on"]["pull_request"]["paths"],
+            self._read_workflow(QUALIFICATION)["on"]["push"]["paths"],
+        ):
+            for path in (
+                "src/ai_karen_engine/config/provider_execution_resolver.py",
+                "src/ai_karen_engine/config/llm_provider_config.py",
+                "requirements/ci/ollama-probe.txt",
+            ):
+                self.assertIn(path, paths)
+
+    def test_integration_and_main_qualification_keep_the_same_broad_triggers(self):
+        settings = self._read_workflow(WORKFLOW)
+        qualification = self._read_workflow(QUALIFICATION)
+        pr = settings["on"]["pull_request"]
+        push = qualification["on"]["push"]
+        self.assertEqual(pr["branches"], ["main"])
+        self.assertEqual(push["branches"], ["main"])
+        self.assertEqual(pr["paths"], push["paths"])
+        self.assertNotIn("push", settings["on"])  # no duplicate full main run
+        self.assertIn("src/ai_karen_engine/core/model_runtime/**", pr["paths"])
+        self.assertIn("src/ai_karen_engine/core/runtime/**", pr["paths"])
+        self.assertIn("src/ai_karen_engine/core/expression/**", pr["paths"])
+        self.assertFalse(any(path.startswith("!") for path in push["paths"]))
+        for path in (WORKFLOW, QUALIFICATION, BETA_RELEASE):
+            self.assertIn(str(path.relative_to(ROOT)), pr["paths"])
+
+    def test_semantic_owner_pr_trigger_preserves_qualification_boundaries(self):
+        qualification = self._read_workflow(QUALIFICATION)
+        paths = qualification["on"]["pull_request"]["paths"]
+        self.assertEqual(qualification["on"]["pull_request"]["branches"], ["main"])
+        for path in (
+            "scripts/ci/verification_strategy_pair_live_proof.py",
+            "scripts/ci/verification_strategy_durable_live_proof.py",
+            "scripts/ci/premise_calibration_inventory.py",
+            "scripts/ci/production-first-boot-smoke.sh",
+            "src/ai_karen_engine/core/reasoning/**",
+            "src/ai_karen_engine/services/response/**",
+            "src/ai_karen_engine/core/runtime/**",
+            "src/ai_karen_engine/core/expression/**",
+            "src/ai_karen_engine/core/model_runtime/ollama_model_inventory.py",
+        ):
+            self.assertIn(path, paths)
+        # The only exclusions are the transport adapter boundaries. The broad
+        # provider and runtime integration triggers above still cover them.
+        self.assertEqual([p for p in paths if p.startswith("!")], [
+            "!src/ai_karen_engine/core/runtime/provider_runtime.py",
+            "!src/ai_karen_engine/core/expression/engines/**",
+        ])
+        self.assertGreater(paths.index("!src/ai_karen_engine/core/runtime/provider_runtime.py"),
+                           paths.index("src/ai_karen_engine/core/runtime/**"))
+        self.assertGreater(paths.index("!src/ai_karen_engine/core/expression/engines/**"),
+                           paths.index("src/ai_karen_engine/core/expression/**"))
+
+    def test_release_and_qualification_call_exact_same_mandatory_harness(self):
+        settings = self._read_workflow(WORKFLOW)
+        qualification = self._read_workflow(QUALIFICATION)
+        release = self._read_workflow(BETA_RELEASE)
+        call_input = settings["on"]["workflow_call"]["inputs"]["model_qualification"]
+        self.assertEqual(call_input["required"], "true")
+        self.assertEqual(call_input["type"], "boolean")
+        expected_call = {
+            "uses": "./.github/workflows/ollama-settings-live-e2e.yml",
+            "with": {"model_qualification": "true"},
+        }
+        self.assertEqual(qualification["jobs"]["model-qualification"], expected_call)
+        self.assertEqual(release["jobs"]["ollama-model-qualification"], expected_call)
+        decision = release["jobs"]["beta-release-approved"]
+        self.assertIn("ollama-model-qualification", decision["needs"])
+        self.assertNotIn("if", decision)
+        self.assertNotIn("continue-on-error", decision)
+        self.assertIn("BETA RELEASE GATE PASSED", decision["steps"][0]["run"])
+
+        job = settings["jobs"]["ollama-settings-live-e2e"]
+        self.assertNotIn("if", job)
+        self.assertNotIn("continue-on-error", job)
+        proof = next(step for step in job["steps"]
+                     if step.get("name") == "Prove production Settings discovery, save and unforced inference")
+        self.assertNotIn("if", proof)
+        self.assertNotIn("continue-on-error", proof)
+        self.assertEqual(proof["env"]["KAREN_SMOKE_ONLY_OLLAMA_SETTINGS"], "true")
+        for flag in ("DUAL_STRATEGY_LIVE_PROOF", "DURABLE_STRATEGY_LIVE_PROOF",
+                     "VERIFIED_DURABLE_STRATEGY_LIVE_PROOF"):
+            self.assertEqual(proof["env"]["KAREN_SMOKE_" + flag],
+                             "${{ env.KAREN_OLLAMA_MODEL_QUALIFICATION }}")
+        self.assertIn('exit "$smoke_status"', proof["run"])
+        mode = job["env"]["KAREN_OLLAMA_MODEL_QUALIFICATION"]
+        self.assertIn("inputs.model_qualification == true", mode)
+        self.assertIn("github.event_name == 'workflow_dispatch'", mode)
+        self.assertIn("github.event_name == 'pull_request' && github.event.action == 'synchronize'", mode)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", mode)
+        self.assertTrue(mode.endswith("&& 'true' || 'false' }}"))
+        # Cancellation, exact checkout and native inventory remain mandatory in both scopes.
+        for name in (
+            "Attest exact checkout and compile smoke proof",
+            "KCHAT-SEC-04 prove installed Ollama cancellation, survival and residency recovery",
+        ):
+            step = next(step for step in job["steps"] if step.get("name") == name)
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
 
     def test_smoke_transport_diagnostics_emit_only_allowlisted_fields(self):
         # Exercise the exact extraction pipeline used on ordinary chat failure.
@@ -123,7 +227,8 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
         self.assertEqual(result.stderr.splitlines(), events[-3:])
 
     def run_capture(self, before, after, *, smoke_status=0,
-                    after_identity=None, before_identity=None, diagnostic_status=0):
+                    after_identity=None, before_identity=None, diagnostic_status=0,
+                    qualification_scope="true", verified_scope=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "src").symlink_to(ROOT / "src", target_is_directory=True)
@@ -168,7 +273,12 @@ exit "$SMOKE_STATUS"
                        OLLAMA_CI_MODEL=MODEL, GITHUB_SHA="d" * 40,
                        BEFORE_IDENTITY=before_identity or f"{CONTAINER} {IMAGE}",
                        AFTER_IDENTITY=after_identity or f"{CONTAINER} {IMAGE}",
-                       SMOKE_STATUS=str(smoke_status), DIAGNOSTIC_STATUS=str(diagnostic_status))
+                       SMOKE_STATUS=str(smoke_status), DIAGNOSTIC_STATUS=str(diagnostic_status),
+                       KAREN_OLLAMA_MODEL_QUALIFICATION=qualification_scope,
+                       KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF=qualification_scope,
+                       KAREN_SMOKE_DURABLE_STRATEGY_LIVE_PROOF=qualification_scope,
+                       KAREN_SMOKE_VERIFIED_DURABLE_STRATEGY_LIVE_PROOF=(
+                           verified_scope if verified_scope is not None else qualification_scope))
             result = subprocess.run(["bash", "-c", workflow_shell()], cwd=root,
                                     env=env, text=True, capture_output=True, timeout=15)
             reports = {}
@@ -209,6 +319,33 @@ exit "$SMOKE_STATUS"
         self.assertEqual(result.returncode, 23)
         self.assertIn("native-diagnostic-executed", result.stdout)
         self.assertEqual(set(reports), {"before", "after"})
+
+    def test_both_proof_scopes_preserve_integration_failure_and_revision_checks(self):
+        for scope in ("true", "false"):
+            with self.subTest(scope=scope):
+                result, reports, executed = self.run_capture(
+                    inventory(), inventory(), smoke_status=23, qualification_scope=scope,
+                )
+                self.assertEqual(result.returncode, 23, result.stderr)
+                self.assertTrue(executed)
+                self.assertEqual(set(reports), {"before", "after"})
+                self.assertIn("model_qualification_required=" + scope, result.stdout)
+                result, reports, executed = self.run_capture(
+                    inventory(), inventory("e" * 64), qualification_scope=scope,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(executed)
+                self.assertNotEqual(reports["before"], reports["after"])
+
+    def test_rejects_invalid_or_partial_proof_scope_before_smoke(self):
+        for scope, verified in (("invalid", None), ("true", "false"), ("false", "true")):
+            with self.subTest(scope=scope, verified=verified):
+                result, reports, executed = self.run_capture(
+                    inventory(), inventory(), qualification_scope=scope, verified_scope=verified,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(executed)
+                self.assertEqual(reports, {})
 
     def test_detects_manifest_image_and_container_changes(self):
         for after, identity in (
@@ -266,7 +403,7 @@ exit "$SMOKE_STATUS"
         expected_gate = (
             "    if: >-\n"
             "      (github.event_name == 'workflow_dispatch' && inputs.native_scheduling_comparison == true)\n"
-            "      || (github.event_name == 'pull_request' && github.event.action == 'synchronize'\n"
+            "      || (inputs.model_qualification != true && github.event_name == 'pull_request' && github.event.action == 'synchronize'\n"
             "          && github.event.pull_request.head.repo.full_name == github.repository\n"
             "          && contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-comparison'))\n"
         )
@@ -1424,7 +1561,8 @@ elif name != "curl":
         smoke = (ROOT / "scripts/ci/production-first-boot-smoke.sh").read_text(encoding="utf-8")
         self.assertIn("formalization_comparison:\n", workflow)
         self.assertIn("type: boolean\n        default: false", workflow)
-        self.assertIn("KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF: \"true\"", workflow)
+        self.assertIn("KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF: ${{ env.KAREN_OLLAMA_MODEL_QUALIFICATION }}", workflow)
+        self.assertIn("inputs.model_qualification == true", workflow)
         self.assertIn("inputs.formalization_comparison == true", workflow)
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.formalization_comparison == true", workflow)
         self.assertIn("github.event_name == 'pull_request' && github.event.action == 'synchronize'", workflow)
