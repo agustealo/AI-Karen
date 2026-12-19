@@ -358,7 +358,7 @@ PR [#1618](https://github.com/agustealo/AI-Karen/pull/1618) implements the first
 
 Implemented:
 
-- Jobs UI submits selected `task_id	s` in order; it no longer sends the placeholder `"Configured Agent"`.
+- Jobs UI submits selected `task_id` values in order; it no longer sends the placeholder `"Configured Agent"`.
 - Job creation requires owner/tenant-scoped saved Task Definitions and rejects missing, unknown, unavailable or unauthorized references.
 - Display names and registered primary agents are server-resolved; forged browser name/agent fields are ignored.
 - Job execution resolves each saved Task Definition at the step boundary, uses a job-scoped runtime identity, and preserves the existing claim, heartbeat, idempotency and evidence path.
