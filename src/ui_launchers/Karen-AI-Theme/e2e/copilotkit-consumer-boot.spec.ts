@@ -883,12 +883,11 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
     await expect.poll(() => draftCas.length, {
       timeout: 30_000,
       intervals: [250, 500, 1000],
-      message: "A first Enter must receive both authenticated CAS save and clear responses",
-    }).toBe(2);
-    expect(draftCas, "Only confirmed save then clear may authorize one model run")
+      message: "Governed first send must record exactly one draft CAS save; the transcript transaction retires the draft server-side",
+    }).toBe(1);
+    expect(draftCas, "The governed path persists the submitted draft once and leaves retirement to the atomic transcript transaction")
       .toEqual([
         { clearing: false, status: 200, revision: 1 },
-        { clearing: true, status: 200, revision: 2 },
       ]);
     const firstReceipt = await expectVerifiedExecutionReceipt(page, id!, persistedAnswer, approvedSpecialist);
     let specialistEvidence: Awaited<ReturnType<typeof readFreshSpecialistEvidence>> | undefined;
@@ -1317,7 +1316,11 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
     // Require the live CopilotKit view to render its verified surface before
     // this test requests the persisted transcript or reloads the thread.
     // This verifies first-send delivery, not subsecond streaming latency.
-    const visibleCard = shell.getByTestId(scenario.testId);
+    // The response-context rail renders its own responsive copy inside a
+    // hidden xl:hidden <details>. Count only the conversation column's card;
+    // the rail duplicate is presentation mirroring, not a second execution.
+    const visibleCard = shell.getByTestId("karen-copilot-conversation-column")
+      .getByTestId(scenario.testId);
     await expect(visibleCard, "The first prompt must render a live card before transcript inspection")
       .toHaveCount(1, { timeout: 30_000 });
     await expect(visibleCard).toBeVisible();
@@ -1511,11 +1514,18 @@ test.describe("canonical consumer chat cold-load acceptance", () => {
     await expect(restored.getByTestId("karen-copilot-controlled-chat"))
       .toBeVisible({ timeout: 30_000 });
     await expectRealCopilotKitStyles(page);
-    await expect(restored.getByTestId("karen-copilot-rail-unverified"))
-      .toHaveCount(0, { timeout: 30_000 });
+    // A direct source observation (for example time.observation) has evidence
+    // but correctly no model execution receipt. In that case the rail's
+    // "no execution receipt" state is honest, not an unverified response.
+    // Require the verified rail only when the saved transcript carries one.
+    if (hasModelExecutionReceipt) {
+      await expect(restored.getByTestId("karen-copilot-rail-unverified"))
+        .toHaveCount(0, { timeout: 30_000 });
+    }
     await expect(restored.getByText(prompt, { exact: true })).toBeVisible();
 
-    const restoredCard = restored.getByTestId(scenario.testId);
+    const restoredCard = restored.getByTestId("karen-copilot-conversation-column")
+      .getByTestId(scenario.testId);
     await expect(restoredCard, "Reload must restore the actual verified UI surface")
       .toHaveCount(1, { timeout: 30_000 });
     expect((await restoredCard.innerText()).trim()).toBe(firstCardText);

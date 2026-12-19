@@ -227,7 +227,7 @@ async def test_native_retirement_unverified_is_terminal_and_not_laundered() -> N
     class Engine:
         async def generate(self, task: ExpressionTask) -> ExpressionResult:
             visited.append("local")
-            raise NativeRetirementUnverified("native weights retired")
+            raise NativeRetirementUnverified()
 
     with patch(
         "ai_karen_engine.core.expression.gateway.get_engine", return_value=Engine()
