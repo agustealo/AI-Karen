@@ -211,3 +211,5 @@ core.*
 backups/
 *.dump
 *.dump.sha256
+src/ui_launchers/Karen-AI-Theme/.eslintignore
+creds.env
