@@ -49,15 +49,17 @@ const getMetadataString = (value: unknown, fallback = 'auto'): string => {
   return asString(value, fallback);
 };
 
-export default function ExpressionSettings() {
+export type ExpressionSettingsMode = 'catalog' | 'runtime' | 'all';
+
+export default function ExpressionSettings({ mode = 'all' }: { mode?: ExpressionSettingsMode } = {}) {
   const { user, isLoading } = useAuth();
   if (isLoading && !user) return <p role="status" className="text-sm">Loading authenticated Expression settings…</p>;
   const scope = user ? captureApiPrincipalScope(user.tenant_id, user.user_id) : null;
   if (!scope) return <p role="alert" className="text-sm">An active authenticated session is required.</p>;
-  return <ScopedExpressionSettings key={scope.tenant_id + ':' + scope.user_id + ':' + scope.revision} initialScope={scope} />;
+  return <ScopedExpressionSettings key={scope.tenant_id + ':' + scope.user_id + ':' + scope.revision + ':' + mode} initialScope={scope} mode={mode} />;
 }
 
-function ScopedExpressionSettings({ initialScope }: { initialScope: ApiPrincipalScope }) {
+function ScopedExpressionSettings({ initialScope, mode }: { initialScope: ApiPrincipalScope; mode: ExpressionSettingsMode }) {
   // The wrapper remounts on identity/revision changes. Never rebind an old
   // response or mutation to a newly signed-in principal.
   const [scope] = useState(initialScope);
@@ -96,8 +98,11 @@ function ScopedExpressionSettings({ initialScope }: { initialScope: ApiPrincipal
     }
     // Both sections share one model inventory request. Shared engine errors
     // must not prevent the independent scoped preference catalog from loading.
+    const expressionRequest = mode === 'catalog'
+      ? Promise.resolve<ExpressionSettingsResponse | null>(null)
+      : apiClient.get<ExpressionSettingsResponse>('/api/settings/model/expression', scope);
     const [exprResult, modelResult] = await Promise.allSettled([
-      apiClient.get<ExpressionSettingsResponse>('/api/settings/model/expression', scope),
+      expressionRequest,
       apiClient.get<RuntimeSettingsResponse>('/api/settings/model', scope),
     ]);
     if (generation.current !== mounted || loadGeneration.current !== request) return;
@@ -107,7 +112,9 @@ function ScopedExpressionSettings({ initialScope }: { initialScope: ApiPrincipal
       setIsLoading(false);
       return;
     }
-    if (exprResult.status === 'fulfilled' && exprResult.value &&
+    if (mode === 'catalog') {
+      setExprSettings(null);
+    } else if (exprResult.status === 'fulfilled' && exprResult.value &&
         typeof exprResult.value.active_engine === 'string' &&
         Array.isArray(exprResult.value.fallback_order) && exprResult.value.engines &&
         typeof exprResult.value.can_manage_runtime === 'boolean') {
@@ -127,7 +134,7 @@ function ScopedExpressionSettings({ initialScope }: { initialScope: ApiPrincipal
       setInventoryError('Karen could not load the registered provider inventory.');
     }
     setIsLoading(false);
-  }, [scope]);
+  }, [mode, scope]);
 
   useEffect(() => {
     generation.current++;
@@ -564,21 +571,25 @@ function ScopedExpressionSettings({ initialScope }: { initialScope: ApiPrincipal
   }
   return (
     <div className="space-y-8">
-      <section aria-labelledby="specialized-expressions-heading">
-        <div className="mb-3">
-          <h2 id="specialized-expressions-heading" className="text-lg font-semibold">Specialized work</h2>
-          <p className="text-sm text-muted-foreground">Personal and workspace preferences for the kind of work Karen should prepare for. These settings do not grant a model, provider, tool, or execution permission.</p>
-        </div>
-        <ExpressionRolePreferences principalScope={scope} inventory={modelSettings}
-          inventoryLoading={isLoading} inventoryError={inventoryError} onRefreshInventory={() => void loadData()} />
-      </section>
-      <section aria-labelledby="advanced-runtime-heading">
-        <div className="mb-3">
-          <h2 id="advanced-runtime-heading" className="text-lg font-semibold">Advanced shared runtime</h2>
-          <p className="text-sm text-muted-foreground">Deployment-wide engine and fallback controls. Availability, policy, qualification, and runtime authorization remain server-owned.</p>
-        </div>
-        {renderSharedSettings()}
-      </section>
+      {mode !== 'runtime' && (
+        <section aria-labelledby="specialized-expressions-heading">
+          <div className="mb-3">
+            <h2 id="specialized-expressions-heading" className="text-lg font-semibold">Expression catalog</h2>
+            <p className="text-sm text-muted-foreground">Choose the kind of work Karen should prepare for. Preferences are personal or workspace-scoped and never grant a model, provider, tool, or execution permission.</p>
+          </div>
+          <ExpressionRolePreferences principalScope={scope} inventory={modelSettings}
+            inventoryLoading={isLoading} inventoryError={inventoryError} onRefreshInventory={() => void loadData()} />
+        </section>
+      )}
+      {mode !== 'catalog' && (
+        <section aria-labelledby="advanced-runtime-heading">
+          <div className="mb-3">
+            <h2 id="advanced-runtime-heading" className="text-lg font-semibold">Advanced shared runtime</h2>
+            <p className="text-sm text-muted-foreground">Deployment-wide engine and fallback controls. Availability, policy, qualification, and runtime authorization remain server-owned.</p>
+          </div>
+          {renderSharedSettings()}
+        </section>
+      )}
     </div>
   );
 }
