@@ -77,6 +77,11 @@ class JobService:
         self, record: Dict[str, Any], *, user: UserData,
     ) -> Dict[str, Any]:
         """Attach owner-scoped display data without creating a second authority."""
+        # Some internal ownership probes intentionally return a minimal identity
+        # record. Preserve that contract; only hydrate real job rows that carry
+        # the persisted task-step collection.
+        if "tasks" not in record:
+            return record
         hydrated_steps: List[Dict[str, Any]] = []
         for raw_step in record.get("tasks") or []:
             step = raw_step if isinstance(raw_step, dict) else {}
