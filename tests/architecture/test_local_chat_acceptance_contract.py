@@ -118,13 +118,23 @@ def test_first_presentation_is_visible_before_history_poll_or_replay() -> None:
     # A history-only UI cannot pass the initial send assertion.
     start = source.index('await composer.fill(prompt);', source.index('// Observe the actual SDK send. A retry'))
     sent = source.index('await composer.press("Enter");', start)
-    visible = source.index('const visibleCard = shell.getByTestId(scenario.testId);', sent)
-    displayed = source.index('await expect(visibleCard).toBeVisible();', visible)
+    # The hidden responsive rail may mirror the card; only the conversation
+    # column establishes first-prompt delivery. Retain the exact-one assertion.
+    selector = (
+        'const visibleCard = shell.getByTestId("karen-copilot-conversation-column")\n'
+        '      .getByTestId(scenario.testId);'
+    )
+    visible = source.index(selector, sent)
+    single = source.index(
+        'await expect(visibleCard, "The first prompt must render a live card before transcript inspection")\n'
+        '      .toHaveCount(1, { timeout: 30_000 });',
+        visible,
+    )
+    displayed = source.index('await expect(visibleCard).toBeVisible();', single)
     history = source.index('/api/copilotkit/threads/${conversationId}/messages', sent)
     reload = source.index('await page.reload();', history)
-    assert sent < visible < displayed < history < reload
-    assert source.count('const visibleCard = shell.getByTestId(scenario.testId);') == 1
-    assert 'The first prompt must render a live card before transcript inspection' in source
+    assert sent < visible < single < displayed < history < reload
+    assert source.count(selector) == 1
 
 
 def test_kcon766_first_prompt_browser_timing_is_observed_before_history() -> None:
