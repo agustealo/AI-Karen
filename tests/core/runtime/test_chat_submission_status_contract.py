@@ -226,7 +226,12 @@ async def test_connection_view_returns_honest_not_admitted_observation() -> None
     response = await _read_route(
         "connection",
         coordinator=_coordinator(
-            read_submission_model_connection=("not_admitted", None, None),
+            read_submission_model_connection={
+                "binding_source": "not_admitted",
+                "source_submission_id": None,
+                "model_connection_selection": None,
+                "connection_check": "not_applicable",
+            },
         ),
     )
     body = _body(response)
@@ -252,7 +257,12 @@ async def test_connection_view_projects_exact_shared_selection_receipt() -> None
     response = await _read_route(
         "connection",
         coordinator=_coordinator(
-            read_submission_model_connection=("admitted", SUBMISSION, selection),
+            read_submission_model_connection={
+                "binding_source": "admitted",
+                "source_submission_id": SUBMISSION,
+                "model_connection_selection": selection.to_json(),
+                "connection_check": "not_applicable",
+            },
         ),
     )
     body = _body(response)
@@ -275,7 +285,12 @@ async def test_connection_view_fail_closed_on_foreign_admission_identity() -> No
         await _read_route(
             "connection",
             coordinator=_coordinator(
-                read_submission_model_connection=("admitted", PREDECESSOR, selection),
+                read_submission_model_connection={
+                    "binding_source": "admitted",
+                    "source_submission_id": PREDECESSOR,
+                    "model_connection_selection": selection.to_json(),
+                    "connection_check": "not_applicable",
+                },
             ),
         )
     assert excinfo.value.status_code == 503
