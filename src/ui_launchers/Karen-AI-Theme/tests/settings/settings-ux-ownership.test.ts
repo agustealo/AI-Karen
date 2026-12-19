@@ -14,8 +14,12 @@ const channels = readFileSync(resolve(process.cwd(), 'src/components/settings/Ch
 describe('settings UX ownership contract', () => {
   it('keeps settings navigation in the shell and persistence in existing panels', () => {
     expect(settings).toContain("render: () => <ModelSettings />");
-    expect(settings).toContain("render: () => <ExpressionSettings />");
-    expect(settings).toContain("render: () => <ModelDownloads adminMode={adminMode} />");
+    expect(settings).toContain("id: 'expressions'");
+    expect(settings).toContain('render: () => <ExpressionSettings mode="catalog" />');
+    expect(settings).toContain("id: 'expression-runtime' as const");
+    expect(settings).toContain('render: () => <ExpressionSettings mode="runtime" />');
+    expect(settings).toContain("...(adminMode ? [{");
+    expect(settings).not.toContain("render: () => <ExpressionSettings />");
     expect(settings).not.toContain('localStorage.setItem');
     expect(settings).not.toContain("apiClient.put");
   });
@@ -175,7 +179,11 @@ describe('settings UX ownership contract', () => {
 
 
 describe('Expression shared settings boundary', () => {
-  it('mounts roles under the existing authenticated Expression settings surface and shares inventory', () => {
+  it('keeps the catalog and runtime modes on one authenticated Expression owner', () => {
+    expect(expression).toContain('ExpressionSettingsMode = \'catalog\' | \'runtime\' | \'all\'');
+    expect(expression).toContain('mode === \'catalog\'');
+    expect(expression).toContain('mode !== \'runtime\'');
+    expect(expression).toContain('mode !== \'catalog\'');
     expect(expression).toContain('<ExpressionRolePreferences principalScope={scope} inventory={modelSettings}');
     expect(expression).toContain('captureApiPrincipalScope(user.tenant_id, user.user_id)');
     expect(expression).toContain("apiClient.get<RuntimeSettingsResponse>('/api/settings/model', scope)");
