@@ -55,7 +55,7 @@ interface SettingsDialogProps {
   inSheet?: boolean;
   adminMode?: boolean;
   /** Optional consumer navigation target; the panel still owns its reads/writes. */
-  initialSection?: 'behavior' | 'model' | 'voice' | 'channels' | 'telegram-bot' | 'whatsapp-cloud';
+  initialSection?: 'behavior' | 'model' | 'expression' | 'expression-runtime' | 'voice' | 'channels' | 'telegram-bot' | 'whatsapp-cloud';
 }
 
 type SettingsSectionId =
@@ -70,12 +70,13 @@ type SettingsSectionId =
   | 'whatsapp-cloud'
   | 'model'
   | 'expression'
+  | 'expression-runtime'
   | 'model-downloads'
   | 'optimization'
   | 'training'
   | 'communications';
 
-type SettingsCategoryId = 'assistant' | 'personal' | 'runtime' | 'admin';
+type SettingsCategoryId = 'assistant' | 'personal' | 'expressions' | 'runtime' | 'admin';
 
 type SettingsSection = {
   id: SettingsSectionId;
@@ -132,14 +133,13 @@ export default function SettingsDialog({
         icon: Server,
         render: () => <ModelSettings />,
       },
-      {
-        id: 'expression',
-        label: 'Expression',
-        description: 'Configure saved Expression preferences for specialized work and review shared engine routing and fallbacks.',
-        icon: Sparkles,
-        render: () => <ExpressionSettings />,
-      },
       ...(adminMode ? [{
+        id: 'expression-runtime' as const,
+        label: 'Expression Runtime',
+        description: 'Review deployment-wide Expression engine routing and fallback policy. Runtime health and authorization remain backend-owned.',
+        icon: Sparkles,
+        render: () => <ExpressionSettings mode="runtime" />,
+      }, {
         id: 'model-downloads' as const,
         label: 'Model Downloads',
         description: 'Administer local model downloads, installed inventory, and download jobs.',
@@ -214,6 +214,19 @@ export default function SettingsDialog({
         ],
       },
       {
+        id: 'expressions',
+        label: 'Expressions',
+        sections: [
+          {
+            id: 'expression',
+            label: 'Catalog',
+            description: 'Choose a kind of work and save personal or workspace preferences without granting execution authority.',
+            icon: Sparkles,
+            render: () => <ExpressionSettings mode="catalog" />,
+          },
+        ],
+      },
+      {
         id: 'runtime',
         label: 'Models & Runtime',
         sections: runtimeSections,
@@ -269,6 +282,14 @@ export default function SettingsDialog({
   ): { categoryId: SettingsCategoryId; sectionId: SettingsSectionId } => {
     if (target === 'model') {
       return { categoryId: 'runtime', sectionId: 'model' };
+    }
+    if (target === 'expression') {
+      return { categoryId: 'expressions', sectionId: 'expression' };
+    }
+    if (target === 'expression-runtime') {
+      return isAdminMode
+        ? { categoryId: 'runtime', sectionId: 'expression-runtime' }
+        : { categoryId: 'expressions', sectionId: 'expression' };
     }
     if (target === 'channels') {
       return { categoryId: 'personal', sectionId: 'channels' };
@@ -417,7 +438,7 @@ export default function SettingsDialog({
                 ? 'grid-cols-1'
                 : adminMode
                   ? 'sm:grid-cols-2 lg:max-w-[780px] lg:grid-cols-4'
-                  : 'sm:grid-cols-3 lg:max-w-[660px]',
+                  : 'sm:grid-cols-2 lg:max-w-[880px]',
             ].join(' ')}
           >
             {categories.map((category) => (
@@ -450,8 +471,10 @@ export default function SettingsDialog({
 
               <p className="px-1 text-sm text-muted-foreground">
                 {activeCategory.id === 'runtime'
-                  ? 'Available providers, routing controls, and saved settings are reported by Karen. Changes are only applied when the backend confirms them.'
-                  : activeCategory.id === 'personal'
+                  ? 'Available providers and administrative runtime controls are reported by Karen. Changes are only applied when the backend confirms them.'
+                  : activeCategory.id === 'expressions'
+                    ? 'Browse the Expression catalog and configure work preferences with clear evidence about registration, availability, and qualification.'
+                    : activeCategory.id === 'personal'
                     ? 'Review personal information, notifications, and privacy controls.'
                     : activeCategory.id === 'assistant'
                       ? 'Customize how Karen behaves, speaks, and presents itself.'
