@@ -114,6 +114,8 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
             "src/ai_karen_engine/core/runtime/**",
             "src/ai_karen_engine/core/expression/**",
             "src/ai_karen_engine/core/model_runtime/ollama_model_inventory.py",
+            "src/ai_karen_engine/core/model_runtime/model_capabilities.py",
+            "tests/core/model_runtime/test_model_capability_qualification.py",
         ):
             self.assertIn(path, paths)
         # The only exclusions are the transport adapter boundaries. The broad
@@ -164,7 +166,20 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
         self.assertIn("github.event_name == 'workflow_dispatch'", mode)
         self.assertIn("github.event_name == 'pull_request' && github.event.action == 'synchronize'", mode)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", mode)
-        self.assertTrue(mode.endswith("&& 'true' || 'false' }}"))
+        # All authorized opt-ins retain the mandatory baseline. The PR
+        # promotion predicate must be the same same-repository synchronization
+        # guard as the diagnostic triggers; a label alone cannot run it.
+        self.assertEqual(" ".join(mode.split()), (
+            "${{ (inputs.model_qualification == true "
+            "|| github.event_name == 'workflow_dispatch' "
+            "|| (github.event_name == 'pull_request' && github.event.action == 'synchronize' "
+            "&& github.event.pull_request.head.repo.full_name == github.repository "
+            "&& (contains(github.event.pull_request.labels.*.name, 'ci:formalization-comparison') "
+            "|| contains(github.event.pull_request.labels.*.name, 'ci:compact-comparison') "
+            "|| contains(github.event.pull_request.labels.*.name, 'ci:reviewed-candidate-elicitation') "
+            "|| contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-comparison')))) "
+            "&& 'true' || 'false' }}"
+        ))
         # Cancellation, exact checkout and native inventory remain mandatory in both scopes.
         for name in (
             "Attest exact checkout and compile smoke proof",
@@ -409,7 +424,10 @@ exit "$SMOKE_STATUS"
         )
         self.assertIn(expected_gate, diagnostic)
         self.assertEqual(diagnostic.count("if: >-"), 1)
-        self.assertNotIn("ci:native-scheduling-comparison", required)
+        self.assertEqual(required.count("ci:native-scheduling-comparison"), 1)
+        mode = self._read_workflow(WORKFLOW)["jobs"]["ollama-settings-live-e2e"]["env"][
+            "KAREN_OLLAMA_MODEL_QUALIFICATION"]
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-comparison')", mode)
         self.assertIn("OLLAMA_NUM_PARALLEL=2", required)
         self.assertIn("exit \"$smoke_status\"", required)
         self.assertNotIn("continue-on-error:", diagnostic)

@@ -58,6 +58,7 @@ on:
       - "src/ai_karen_engine/api_routes/models/settings.py"
       - "src/ai_karen_engine/api_routes/models/runtime_api.py"
       - "src/ai_karen_engine/core/model_runtime/**"
+      - "tests/core/model_runtime/test_model_capability_qualification.py"
       - "src/ai_karen_engine/config/provider_execution_resolver.py"
       - "src/ai_karen_engine/config/llm_provider_config.py"
       - "requirements/ci/ollama-probe.txt"
@@ -102,8 +103,8 @@ jobs:
     timeout-minutes: 45
     env:
       # Direct provider PRs still execute the real Settings, inference and
-      # cancellation proofs. A qualification caller or explicit assessment
-      # diagnostic must additionally execute all three original strategy proofs.
+      # cancellation proofs. A qualification caller or explicit
+      # assessment/native diagnostic must additionally execute all three original strategy proofs.
       KAREN_OLLAMA_MODEL_QUALIFICATION: >-
         ${{ (inputs.model_qualification == true
           || github.event_name == 'workflow_dispatch'
@@ -111,7 +112,8 @@ jobs:
             && github.event.pull_request.head.repo.full_name == github.repository
             && (contains(github.event.pull_request.labels.*.name, 'ci:formalization-comparison')
               || contains(github.event.pull_request.labels.*.name, 'ci:compact-comparison')
-              || contains(github.event.pull_request.labels.*.name, 'ci:reviewed-candidate-elicitation'))))
+              || contains(github.event.pull_request.labels.*.name, 'ci:reviewed-candidate-elicitation')
+              || contains(github.event.pull_request.labels.*.name, 'ci:native-scheduling-comparison'))))
           && 'true' || 'false' }}
 
     steps:
