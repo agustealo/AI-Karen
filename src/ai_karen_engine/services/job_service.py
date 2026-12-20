@@ -9,6 +9,7 @@ tenants.
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import uuid
 from typing import Any, Dict, List, Optional
@@ -17,6 +18,9 @@ from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionStatus
 from ai_karen_engine.core.runtime.task_execution import (
     build_task_execution_context, execute_task_definition,
+)
+from ai_karen_engine.core.runtime.task_output_verification import (
+    assess_structured_output, validate_contract, OutputVerificationContractError,
 )
 from ai_karen_engine.services.automation.execution import (
     AutomationTaskExecutionForbidden, owned_execution_authorizer,
@@ -28,6 +32,7 @@ from ai_karen_engine.services.automation.claim_lease import (
 from ai_karen_engine.persistence.repositories.automation_repository import (
     SqlAutomationRepository,
     get_automation_repository,
+    job_machine_verification_receipt,
 )
 from ai_karen_engine.services.automation.legacy_job_migration import (
     LegacyAutomationMigrationRequired,
@@ -45,6 +50,18 @@ class JobExecutionError(RuntimeError):
 
 class JobBusyError(JobExecutionError):
     """The job has a running or unreconciled claim."""
+
+
+class JobReviewRequired(JobExecutionError):
+    """A saved task requires standalone human review, not unattended execution."""
+
+
+class JobVerificationFailed(JobExecutionError):
+    """A saved task's required machine output contract did not pass."""
+
+
+class JobVerificationContractInvalid(JobExecutionError):
+    """A stored task verification contract cannot be safely evaluated."""
 
 
 class JobClaimLost(ClaimLeaseLost, JobExecutionError):
@@ -72,6 +89,21 @@ class JobService:
     @staticmethod
     def _assert_legacy_cutover() -> None:
         assert_legacy_job_cutover_complete()
+
+    @staticmethod
+    def _validate_unattended_step(task: Dict[str, Any], index: int) -> Dict[str, Any]:
+        # Explicit human acceptance criteria have a standalone governed review
+        # path. Jobs do not yet have a resumable, owner-bound review state.
+        if str(task.get("acceptanceCriteria") or "").strip():
+            raise JobReviewRequired(
+                f"Job step {index + 1} requires human review. Run it in Task Management instead."
+            )
+        try:
+            return copy.deepcopy(validate_contract(task.get("verificationContract")))
+        except OutputVerificationContractError as exc:
+            raise JobVerificationContractInvalid(
+                f"Job step {index + 1} has an invalid verification contract."
+            ) from exc
 
     async def _hydrate_job(
         self, record: Dict[str, Any], *, user: UserData,
@@ -113,8 +145,14 @@ class JobService:
                 "name": task.get("name"),
                 "primaryAgent": task.get("primaryAgent"),
                 "instructions": instructions,
+                **({"review_required": True} if str(task.get("acceptanceCriteria") or "").strip() else {}),
             })
-        return {**record, "tasks": hydrated_steps}
+        acceptance_error = record.get("last_error")
+        return {**record, "tasks": hydrated_steps, "last_acceptance_failure": (
+            acceptance_error if acceptance_error in {
+                "JobReviewRequired", "JobVerificationFailed", "JobVerificationContractInvalid",
+            } else None
+        )}
 
     async def list_jobs(self, user_context: Any) -> List[Dict[str, Any]]:
         self._assert_legacy_cutover()
@@ -221,6 +259,7 @@ class JobService:
                 raise ValueError(
                     f"Job step {index + 1} task is not found or unavailable"
                 )
+            self._validate_unattended_step(task, index)
             instructions = str(raw_step.get("instructions") or "").strip()
             if len(instructions) > 4000:
                 raise ValueError(
@@ -325,23 +364,26 @@ class JobService:
             steps = job.get("tasks") or []
             if not steps:
                 raise JobExecutionError("Job has no executable steps")
+
+            async def resolve_step(index: int, step: Dict[str, Any]) -> tuple[str, Dict[str, Any], Dict[str, Any]]:
+                task_id = str(step.get("task_id") or "").strip()
+                if not task_id:
+                    raise JobExecutionError(f"Job step {index + 1} has no saved task definition reference")
+                saved_task = await self._repository.get_task(task_id, tenant_id, created_by=owner_id)
+                if saved_task is None:
+                    raise JobExecutionError(f"Job step {index + 1} task is unavailable")
+                return task_id, saved_task, self._validate_unattended_step(saved_task, index)
+
+            # Check every step before any AI-bearing dispatch. Then re-resolve
+            # at each step because saved definitions can change during the job.
+            for index, step in enumerate(steps):
+                await resolve_step(index, step)
             for index, step in enumerate(steps):
                 # Check authority again before each AI-bearing step. This is
                 # not a grant of tool permissions or a new session witness.
                 if not await renew():
                     raise JobClaimLost("Job execution lost its durable ownership")
-                task_id = str(step.get("task_id") or "").strip()
-                if not task_id:
-                    raise JobExecutionError(
-                        f"Job step {index + 1} has no saved task definition reference"
-                    )
-                saved_task = await self._repository.get_task(
-                    task_id, tenant_id, created_by=owner_id,
-                )
-                if saved_task is None:
-                    raise JobExecutionError(
-                        f"Job step {index + 1} task is unavailable"
-                    )
+                task_id, saved_task, contract = await resolve_step(index, step)
                 step_name = str(saved_task.get("name") or f"Step {index + 1}")
                 # Preserve the saved Task Definition as the source of truth while
                 # giving this job step a distinct runtime identity.
@@ -349,17 +391,25 @@ class JobService:
                 inline_task["id"] = f"{job_id}:step:{index}"
                 inline_task["tenant_id"] = tenant_id
                 inline_task["created_by"] = owner_id
+                inline_task["verificationContract"] = copy.deepcopy(contract)
                 instructions = str(step.get("instructions") or "").strip()
                 if instructions:
                     inline_task["primaryAgentInstructions"] = instructions
                 correlation_id = f"job:{claim_token}:step:{index}"
+                # Reuse the verifier's canonical contract commitment. This
+                # empty-observation assessment is not an execution result and
+                # only its contract digest is stored at dispatch.
+                contract_hash = assess_structured_output(
+                    contract, None, runtime_status="ok", degraded=False,
+                ).get("contract_sha256")
                 # The dispatch marker commits before execution. If its
                 # commit is uncertain, do not invoke runtime or clear the claim.
                 unresolved_step = True
                 try:
                     dispatched = await self._repository.record_job_step(
                         job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
-                        step_index=index, phase="dispatch", authorize_start=authorize,
+                        step_index=index, phase="dispatch", task_definition_id=task_id, authorize_start=authorize,
+                        verification_contract_sha256=contract_hash,
                     )
                 except AutomationTaskExecutionForbidden:
                     # The transaction guard denied before writing dispatch.
@@ -380,11 +430,18 @@ class JobService:
                     and not runtime_result.metadata.degraded_mode
                     and bool(runtime_result.answer and runtime_result.answer.strip())
                 )
+                verification = job_machine_verification_receipt(assess_structured_output(
+                    contract, runtime_result.structured_content,
+                    runtime_status=runtime_result.status.value,
+                    degraded=bool(runtime_result.metadata.degraded_mode),
+                ))
+                accepted = success and verification["status"] != "failed"
                 try:
                     observed = await self._repository.record_job_step(
                         job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
-                        step_index=index, phase="observed",
+                        step_index=index, phase="observed", task_definition_id=task_id,
                         runtime_status=runtime_result.status.value, runtime_completed=success,
+                        machine_verification=verification,
                     )
                 except Exception as exc:
                     raise JobClaimLost("Job step result evidence unavailable") from exc
@@ -395,12 +452,16 @@ class JobService:
                     "step": step_name,
                     "task_definition_id": task_id,
                     "success": success,
+                    "accepted": accepted,
+                    "machine_verification": verification,
                     "runtime_task_id": runtime_result.metadata.correlation_id,
                     "status": runtime_result.status.value,
                     "response": runtime_result.answer if success else None,
                 })
                 if not success:
                     raise JobExecutionError(f"Job step {index + 1} did not complete")
+                if not accepted:
+                    raise JobVerificationFailed(f"Job step {index + 1} failed its required machine verification.")
 
         async def finish(status: str, error: Optional[str]) -> Optional[Dict[str, Any]]:
             return await self._repository.complete_job(
@@ -465,6 +526,9 @@ def get_job_service() -> JobService:
 
 __all__ = [
     "JobExecutionError",
+    "JobReviewRequired",
+    "JobVerificationFailed",
+    "JobVerificationContractInvalid",
     "JobBusyError",
     "JobClaimLost",
     "JobNotFoundError",

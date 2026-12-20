@@ -11,6 +11,30 @@ from ai_karen_engine.services.automation.execution import TaskExecutionRequestCo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_type,code", [
+    (jobs.JobReviewRequired, "job_review_required"),
+    (jobs.JobVerificationFailed, "job_verification_failed"),
+    (jobs.JobVerificationContractInvalid, "job_verification_contract_invalid"),
+])
+async def test_known_job_acceptance_denial_has_typed_conflict(error_type, code):
+    principal = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+
+    class Service:
+        async def execute_job(self, job_id, *, user_context, idempotency_key):
+            assert user_context is principal
+            raise error_type("Safe acceptance failure")
+
+    app = FastAPI()
+    app.include_router(jobs.router)
+    app.dependency_overrides[jobs.get_current_user_with_session_witness] = lambda: principal
+    app.dependency_overrides[jobs.get_job_service] = Service
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(f"{jobs.router.prefix}/owned/execute", json={"idempotency_key": str(uuid4())})
+    assert response.status_code == 409
+    assert response.json() == {"detail": {"code": code, "message": "Safe acceptance failure"}}
+
+
+@pytest.mark.asyncio
 async def test_job_route_requires_original_witness_and_uuid4(monkeypatch):
     from ai_karen_engine.auth import auth_middleware
     from ai_karen_engine.core.security.auth_config import auth_config

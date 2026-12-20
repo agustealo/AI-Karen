@@ -37,6 +37,8 @@ class Repository:
         self.lose = False
         self.consumed = {}
         self.events = []
+        self.verification_evidence = {}
+        self.dispatched_contracts = {}
         self.fail_observation = False
 
     def in_transaction(self):
@@ -86,14 +88,21 @@ class Repository:
         return self.claim == claim_token and not self.lose
 
     async def record_job_step(self, job_id, tenant_id, *, created_by, claim_token,
-                              step_index, phase, runtime_status=None,
-                              runtime_completed=None, authorize_start=None):
+                              step_index, phase, task_definition_id, runtime_status=None,
+                              runtime_completed=None, authorize_start=None,
+                              verification_contract_sha256=None, machine_verification=None):
         if authorize_start is not None:
             await authorize_start(self)
         if self.claim != claim_token or self.lose:
             return False
+        assert task_definition_id == self.steps[step_index]["task_id"]
         if phase == "observed" and self.fail_observation:
             raise RuntimeError("journal unavailable")
+        if phase == "dispatch":
+            self.dispatched_contracts[step_index] = verification_contract_sha256
+        else:
+            assert machine_verification.get("contract_sha256") == self.dispatched_contracts[step_index]
+            self.verification_evidence[step_index] = machine_verification
         self.events.append((step_index, phase, runtime_completed))
         return True
 
@@ -202,6 +211,129 @@ async def test_create_job_rejects_missing_or_unknown_task_reference(job):
             user_context=user,
         )
     assert repo.created_job is None
+
+
+_VERIFICATION_CONTRACT = {
+    "version": "structured-output.v1",
+    "schema": {"type": "object", "properties": {"approved": {"type": "boolean"}}, "required": ["approved"]},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content,accepted", [(None, False), ({"approved": "yes"}, False), ({"approved": True}, True)])
+async def test_machine_verification_gates_sequence_and_preserves_runtime_truth(job, monkeypatch, content, accepted):
+    service, repo, user = job
+    repo.task_definitions["task-first"]["verificationContract"] = _VERIFICATION_CONTRACT
+    invoked = []
+
+    async def authorize(context, *, db_session):
+        assert db_session is repo
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        invoked.append(task["id"])
+        return ChatExecutionResult(answer="done", status=ChatExecutionStatus.OK,
+            structured_content=content, metadata=ChatRuntimeMetadata(correlation_id=correlation_id))
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    if accepted:
+        result = await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
+        assert result["status"] == "Success" and result["independently_verified"] is False
+        assert len(invoked) == 2
+    else:
+        with pytest.raises(job_service.JobVerificationFailed):
+            await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
+        assert invoked == ["job-a:step:0"]
+    status, results, failure = repo.finished[0]
+    assert status == ("Success" if accepted else "Failed")
+    assert results[0]["success"] is True  # runtime actually completed
+    assert results[0]["accepted"] is accepted
+    assert results[0]["machine_verification"] == repo.verification_evidence[0]
+    assert results[0]["machine_verification"]["status"] == ("passed" if accepted else "failed")
+    assert repo.events[1] == (0, "observed", True)
+    assert failure == (None if accepted else "JobVerificationFailed")
+
+
+@pytest.mark.asyncio
+async def test_review_required_task_rejected_at_create_and_before_any_dispatch(job, monkeypatch):
+    service, repo, user = job
+    repo.task_definitions["task-second"]["acceptanceCriteria"] = "Human acceptance required"
+    with pytest.raises(job_service.JobReviewRequired):
+        await service.create_job({"name": "Review chain", "description": "Two steps", "tasks": repo.steps}, user_context=user)
+    assert repo.created_job is None
+
+    async def authorize(context, *, db_session):
+        assert db_session is repo
+
+    async def runtime(*args, **kwargs):
+        pytest.fail("A review-required chain must not dispatch even its first step")
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    with pytest.raises(job_service.JobReviewRequired):
+        await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
+    assert repo.events == [] and repo.finished == [("Failed", [], "JobReviewRequired")]
+
+
+@pytest.mark.asyncio
+async def test_invalid_stored_verification_contract_blocks_entire_sequence(job, monkeypatch):
+    service, repo, user = job
+    repo.task_definitions["task-second"]["verificationContract"] = {"version": "unknown", "schema": {}}
+
+    async def authorize(context, *, db_session):
+        assert db_session is repo
+
+    async def runtime(*args, **kwargs):
+        pytest.fail("An invalid stored contract must be rejected before any dispatch")
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    with pytest.raises(job_service.JobVerificationContractInvalid):
+        await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
+    assert repo.events == [] and repo.finished == [("Failed", [], "JobVerificationContractInvalid")]
+
+
+@pytest.mark.asyncio
+async def test_saved_verification_snapshot_not_changed_by_runtime_payload_mutation(job, monkeypatch):
+    service, repo, user = job
+    repo.task_definitions["task-first"]["verificationContract"] = _VERIFICATION_CONTRACT
+
+    async def authorize(context, *, db_session):
+        assert db_session is repo
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        assert task["id"] == "job-a:step:0"
+        task["verificationContract"]["schema"]["required"].clear()
+        return ChatExecutionResult(answer="plain success claim", status=ChatExecutionStatus.OK,
+            structured_content={"unrelated": True}, metadata=ChatRuntimeMetadata(correlation_id=correlation_id))
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    with pytest.raises(job_service.JobVerificationFailed):
+        await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
+    assert repo.verification_evidence[0]["reason"] == "schema_mismatch"
+    assert repo.task_definitions["task-first"]["verificationContract"]["schema"]["required"] == ["approved"]
+
+
+@pytest.mark.asyncio
+async def test_task_changed_to_require_review_after_preflight_stops_before_next_step(job, monkeypatch):
+    service, repo, user = job
+
+    async def authorize(context, *, db_session):
+        assert db_session is repo
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        assert task["id"] == "job-a:step:0"
+        repo.task_definitions["task-second"]["acceptanceCriteria"] = "New human review"
+        return ChatExecutionResult(answer="done", status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id))
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    with pytest.raises(job_service.JobReviewRequired):
+        await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
+    assert repo.events == [(0, "dispatch", None), (0, "observed", True)]
+    assert repo.finished[0][0] == "Failed" and repo.finished[0][2] == "JobReviewRequired"
 
 
 @pytest.mark.asyncio

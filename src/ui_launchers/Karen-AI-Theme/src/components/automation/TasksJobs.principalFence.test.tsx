@@ -195,6 +195,38 @@ describe("KARI OS task and job principal isolation", () => {
     expect(screen.queryByRole("button", { name: retryName })).toBeNull();
   });
 
+  it("does not offer an unattended run for a job with a server-reported human review step", async () => {
+    mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"
+      ? Promise.resolve([{ id: "job-review", name: "Review job", description: "Owned", status: "Pending",
+        tasks: [{ task_id: "task-a", name: "Review task", review_required: true }] }])
+      : Promise.resolve([]));
+    render(<JobsPage />);
+    const run = await screen.findByRole("button", { name: "Run job Review job" });
+    expect((run as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/this sequence cannot run unattended/)).toBeTruthy();
+    fireEvent.click(run);
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it("reports a known machine verification failure without offering an uncertain-outcome retry", async () => {
+    let status = "Pending";
+    mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"
+      ? Promise.resolve([{ id: "job-a", name: "Job A", description: "Owned", status,
+        last_acceptance_failure: status === "Failed" ? "JobVerificationFailed" : null }])
+      : Promise.resolve([]));
+    mocks.post.mockReset();
+    mocks.post.mockImplementationOnce(async () => {
+      status = "Failed";
+      throw { status: 409, details: { detail: { code: "job_verification_failed" } } };
+    });
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Run job Job A" }));
+    expect(await screen.findByText(/Sequence stopped: required machine verification failed/)).toBeTruthy();
+    expect(await screen.findByText(/Last run stopped at a failed machine output check/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry same job request" })).toBeNull();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
+
   it("shows recorded interrupted step evidence and blocks restart", async () => {
     mocks.get.mockImplementation((path: string) => {
       if (path === "/api/automation/jobs/") return Promise.resolve([
