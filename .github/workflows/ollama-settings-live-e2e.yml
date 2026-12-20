@@ -76,6 +76,7 @@ on:
       - ".github/workflows/ollama-settings-live-e2e.yml"
       - ".github/workflows/ollama-model-qualification.yml"
       - ".github/workflows/beta-release-gate.yml"
+      - "scripts/ci/ollama_qualification_scope.py"
 
 permissions:
   contents: read

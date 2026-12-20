@@ -64,6 +64,14 @@ layer for earlier development iterations.
 - `Ollama Settings Live E2E` owns the reusable real-model harness. Its
   explicit diagnostic opt-ins still require the baseline proof. Do not change
   proof scope or required checks merely to make an individual PR green.
+- CI-policy-only PRs must prove the real integration path and workflow
+  contracts; model qualification is explicitly not applicable to those PRs.
+  The scope decision is bound to the exact PR checkout and fails closed on
+  unknown, ambiguous, or mixed semantic changes. The workflow-layout assertion
+  belongs in the CI-contract suite, not the semantic test module. The sole
+  migration allowance is an exact deletion of that retired assertion with all
+  other semantic test content byte-identical. No main-push, explicit run, or
+  beta-release qualification is waived, and not-applicable is not a model pass.
 
 ## Layout
 - Backend (Python): `src/ai_karen_engine/`; tests in `tests/`.

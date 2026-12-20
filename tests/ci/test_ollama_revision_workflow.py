@@ -13,6 +13,9 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
+
+from scripts.ci import ollama_qualification_scope as proof_scope
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -93,12 +96,21 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
         self.assertEqual(push["branches"], ["main"])
         self.assertEqual(pr["paths"], push["paths"])
         self.assertNotIn("push", settings["on"])  # no duplicate full main run
-        self.assertIn("src/ai_karen_engine/core/model_runtime/**", pr["paths"])
-        self.assertIn("src/ai_karen_engine/core/runtime/**", pr["paths"])
-        self.assertIn("src/ai_karen_engine/core/expression/**", pr["paths"])
+        self.assertTrue({
+            "src/ai_karen_engine/core/model_runtime/**",
+            "src/ai_karen_engine/core/runtime/**",
+            "src/ai_karen_engine/core/expression/**",
+            "src/ai_karen_engine/services/response/**",
+            "scripts/ci/verification_strategy_pair_live_proof.py",
+            "scripts/ci/verification_strategy_durable_live_proof.py",
+            "tests/core/runtime/test_verification_strategy_pair_live_proof.py",
+            "tests/core/runtime/test_verification_strategy_durable_live_proof.py",
+        } <= set(pr["paths"]))
+        self.assertFalse(any(path.startswith("!") for path in pr["paths"]))
         self.assertFalse(any(path.startswith("!") for path in push["paths"]))
         for path in (WORKFLOW, QUALIFICATION, BETA_RELEASE):
             self.assertIn(str(path.relative_to(ROOT)), pr["paths"])
+        self.assertIn("scripts/ci/ollama_qualification_scope.py", pr["paths"])
 
     def test_semantic_owner_pr_trigger_preserves_qualification_boundaries(self):
         qualification = self._read_workflow(QUALIFICATION)
@@ -107,6 +119,8 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
         for path in (
             "scripts/ci/verification_strategy_pair_live_proof.py",
             "scripts/ci/verification_strategy_durable_live_proof.py",
+            "tests/core/runtime/test_verification_strategy_pair_live_proof.py",
+            "tests/core/runtime/test_verification_strategy_durable_live_proof.py",
             "scripts/ci/premise_calibration_inventory.py",
             "scripts/ci/production-first-boot-smoke.sh",
             "src/ai_karen_engine/core/reasoning/**",
@@ -116,10 +130,13 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
             "src/ai_karen_engine/core/model_runtime/ollama_model_inventory.py",
             "src/ai_karen_engine/core/model_runtime/model_capabilities.py",
             "tests/core/model_runtime/test_model_capability_qualification.py",
+            "src/ai_karen_engine/core/model_runtime/**/*qualification*",
+            "src/ai_karen_engine/core/model_runtime/*qualification*",
             str(WORKFLOW.relative_to(ROOT)),
             str(QUALIFICATION.relative_to(ROOT)),
             str(BETA_RELEASE.relative_to(ROOT)),
             "tests/ci/test_ollama_revision_workflow.py",
+            "scripts/ci/ollama_qualification_scope.py",
         ):
             self.assertIn(path, paths)
         # The only exclusions are the transport adapter boundaries. The broad
@@ -144,7 +161,26 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
             "uses": "./.github/workflows/ollama-settings-live-e2e.yml",
             "with": {"model_qualification": "true"},
         }
-        self.assertEqual(qualification["jobs"]["model-qualification"], expected_call)
+        self.assertEqual(qualification["jobs"]["model-qualification"], {
+            **expected_call,
+            "needs": "qualification-scope",
+            "if": "github.event_name != 'pull_request' || needs.qualification-scope.outputs.required != 'false'",
+        })
+        scope = qualification["jobs"]["qualification-scope"]
+        self.assertNotIn("if", scope)
+        self.assertNotIn("continue-on-error", scope)
+        self.assertEqual(scope["outputs"]["required"], "${{ steps.scope.outputs.required }}")
+        step = next(step for step in scope["steps"] if step.get("id") == "scope")
+        self.assertNotIn("if", step)
+        self.assertIn('required=true', step["run"])
+        self.assertIn('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]', step["run"])
+        self.assertIn('python scripts/ci/ollama_qualification_scope.py', step["run"])
+        self.assertIn('NOT_APPLICABLE:', step["run"])
+        self.assertIn('exit 1', step["run"])
+        self.assertEqual(step["env"]["KAREN_QUALIFICATION_BASE_SHA"],
+                         "${{ github.event.pull_request.base.sha }}")
+        self.assertEqual(step["env"]["KAREN_QUALIFICATION_HEAD_SHA"],
+                         "${{ github.event.pull_request.head.sha }}")
         self.assertEqual(release["jobs"]["ollama-model-qualification"], expected_call)
         decision = release["jobs"]["beta-release-approved"]
         self.assertIn("ollama-model-qualification", decision["needs"])
@@ -192,6 +228,110 @@ class OllamaRevisionWorkflowTests(unittest.TestCase):
             step = next(step for step in job["steps"] if step.get("name") == name)
             self.assertNotIn("if", step)
             self.assertNotIn("continue-on-error", step)
+
+    def test_policy_scope_exact_delta_and_fail_closed_decision(self):
+        base, head, other = "a" * 40, "b" * 40, "c" * 40
+        retired = proof_scope.RETIRED_ASSERTION
+        before = b"def test_semantic():\n    assert True\n\n\n" + (
+            f"def {retired}():\n    assert False\n\n\n".encode()
+        ) + b"def test_other():\n    assert True\n"
+        after = b"def test_semantic():\n    assert True\n\n\ndef test_other():\n    assert True\n"
+        self.assertTrue(proof_scope.only_retired_workflow_assertion_removed(before, after))
+        for bad in (before, after.replace(b"assert True", b"assert False"), after + b"\n"):
+            self.assertFalse(proof_scope.only_retired_workflow_assertion_removed(before, bad))
+        self.assertFalse(proof_scope.only_retired_workflow_assertion_removed(after, after))
+
+        def decide(paths, *, event="pull_request", parents=None, new=after, mode=b"100644 blob "):
+            def git(*args):
+                if args == ("rev-parse", "HEAD"):
+                    return (head + "\n").encode()
+                if args[:2] == ("rev-list", "--parents"):
+                    return (parents or f"{head} {base} {other}").encode()
+                if args[:1] == ("diff",):
+                    return ("\0".join(paths) + "\0").encode()
+                if args[:1] == ("ls-tree",):
+                    return mode + b"1\tpath\n"
+                if args == ("show", f"{base}:{proof_scope.MIXED_TEST}"):
+                    return before
+                if args == ("show", f"{head}:{proof_scope.MIXED_TEST}"):
+                    return new
+                raise AssertionError(args)
+
+            with patch.object(proof_scope, "_git", side_effect=git):
+                return proof_scope.qualification_required(event, base, other, head)
+
+        policy = [proof_scope.WORKFLOW_TEST, str(QUALIFICATION.relative_to(ROOT))]
+        self.assertFalse(decide(policy))
+        self.assertFalse(decide(policy + [proof_scope.MIXED_TEST]))
+        self.assertTrue(decide([proof_scope.MIXED_TEST]))
+        self.assertTrue(decide(policy + [proof_scope.MIXED_TEST], new=before))
+        self.assertTrue(decide(policy + [proof_scope.MIXED_TEST], new=after + b"\n"))
+        for path in (
+            "src/ai_karen_engine/core/reasoning/belief_engine.py",
+            "scripts/ci/premise_calibration_inventory.py",
+            "tests/core/runtime/test_verification_strategy_durable_live_proof.py",
+            "docs/unclassified.md",
+        ):
+            self.assertTrue(decide(policy + [path]))
+        self.assertTrue(decide(policy, parents=f"{head} {other} {base}"))
+        self.assertTrue(decide(policy, parents=f"{head} {base} {base}"))
+        self.assertTrue(decide(policy, mode=b"120000 blob "))
+        self.assertTrue(decide(policy, mode=b""))
+        self.assertTrue(decide(policy, event="push"))
+        self.assertTrue(decide(policy, event="workflow_dispatch"))
+        self.assertTrue(proof_scope.qualification_required("pull_request", "invalid", other, head))
+        with patch.object(proof_scope, "_git", side_effect=OSError):
+            self.assertTrue(proof_scope.qualification_required("pull_request", base, other, head))
+
+    def test_policy_scope_against_real_git_merge_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo,
+                                               stderr=subprocess.DEVNULL, timeout=10)
+
+            git("init", "--initial-branch=main")
+            git("config", "user.name", "CI scope fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            mixed = repo / proof_scope.MIXED_TEST
+            mixed.parent.mkdir(parents=True)
+            canonical = repo / proof_scope.WORKFLOW_TEST
+            canonical.parent.mkdir(parents=True)
+            base_text = "def test_semantic():\n    assert True\n\n\n"
+            tail = "def test_other():\n    assert True\n"
+            retired = f"def {proof_scope.RETIRED_ASSERTION}():\n    assert False\n\n\n"
+            mixed.write_text(base_text + retired + tail)
+            canonical.write_text("# CI contract\n")
+            git("add", ".")
+            git("commit", "-m", "base")
+            base = git("rev-parse", "HEAD").decode().strip()
+            git("switch", "-c", "ci-policy")
+            mixed.write_text(base_text + tail)
+            canonical.write_text("# CI contract ownership migration\n")
+            git("add", ".")
+            git("commit", "-m", "CI only")
+            head = git("rev-parse", "HEAD").decode().strip()
+            git("switch", "main")
+            git("merge", "--no-ff", "--no-edit", "ci-policy")
+            checkout = git("rev-parse", "HEAD").decode().strip()
+            with patch.object(proof_scope, "_git", side_effect=git):
+                self.assertFalse(proof_scope.qualification_required("pull_request", base, head, checkout))
+                self.assertTrue(proof_scope.qualification_required("pull_request", base, checkout, checkout))
+                self.assertTrue(proof_scope.qualification_required("push", base, head, checkout))
+
+            git("switch", "-c", "semantic-change")
+            mixed.write_text((base_text + tail).replace("assert True", "assert False"))
+            git("add", ".")
+            git("commit", "-m", "semantic test change")
+            semantic_head = git("rev-parse", "HEAD").decode().strip()
+            git("switch", "main")
+            git("merge", "--no-ff", "--no-edit", "semantic-change")
+            semantic_checkout = git("rev-parse", "HEAD").decode().strip()
+            with patch.object(proof_scope, "_git", side_effect=git):
+                self.assertTrue(proof_scope.qualification_required(
+                    "pull_request", checkout, semantic_head, semantic_checkout,
+                ))
 
     def test_smoke_transport_diagnostics_emit_only_allowlisted_fields(self):
         # Exercise the exact extraction pipeline used on ordinary chat failure.
