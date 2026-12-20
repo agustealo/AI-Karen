@@ -49,10 +49,17 @@ interface Job {
   id: string;
   name: string;
   description: string;
-  tasks?: Task[];
+  tasks?: JobTask[];
   trigger?: string;
   status?: string;
   created_at?: string;
+}
+
+interface JobTask {
+  task_id?: string | null;
+  name?: string | null;
+  primaryAgent?: string | null;
+  instructions?: string | null;
 }
 
 interface Task {
@@ -60,7 +67,7 @@ interface Task {
   name: string;
   description?: string;
   instructions?: string;
-  agent?: string;
+  primaryAgent?: string;
 }
 import {
   Dialog,
@@ -76,7 +83,8 @@ import {
 type SequenceTask = {
   name: string;
   instructions?: string;
-  id?: string;
+  id: string;
+  primaryAgent?: string;
 };
 
 /**
@@ -195,7 +203,12 @@ export default function SequencesPage() {
 
   const handleAddTaskToJob = (task: Task) => {
     if (!verifiedTasks || formOwner !== principal) return;
-    setNewJobTasks([...newJobTasks, { name: task.name, instructions: task.instructions || '', id: task.id }]);
+    setNewJobTasks([...newJobTasks, {
+      name: task.name,
+      instructions: task.instructions || '',
+      id: task.id,
+      primaryAgent: task.primaryAgent,
+    }]);
   };
 
   const handleRemoveTaskFromJob = (index: number) => {
@@ -355,7 +368,10 @@ export default function SequencesPage() {
       await apiClient.post('/api/automation/jobs/', {
         name: jobName,
         description: jobDescription,
-        tasks: visibleJobTasks.map(t => ({ name: t.name, agent: "Configured Agent", instructions: t.instructions })),
+        tasks: visibleJobTasks.map(t => ({
+          task_id: t.id,
+          instructions: t.instructions,
+        })),
         trigger: jobTrigger
       });
       if (principalRef.current !== actionPrincipal) return;
@@ -474,13 +490,15 @@ export default function SequencesPage() {
                   )}
                   <Label className="text-xs font-semibold">Task & Agent Chain</Label>
                   <div className="relative flex flex-wrap items-start gap-x-2 gap-y-4 mt-3 text-sm">
-                    {job.tasks && job.tasks.map((task: Task, i: number) => (
-                      <React.Fragment key={i}>
+                    {job.tasks && job.tasks.map((task: JobTask, i: number) => (
+                      <React.Fragment key={`${task.task_id || task.name || "task"}-${i}`}>
                         <div className="flex flex-col items-center text-center gap-1.5">
-                          <Badge variant="secondary" className="px-3 py-1 text-xs">{task.name}</Badge>
+                          <Badge variant="secondary" className="px-3 py-1 text-xs">
+                            {task.name || task.task_id || "Unavailable task"}
+                          </Badge>
                           <div className="flex items-center gap-1 text-xs text-muted-foreground">
                               <Bot className="h-3 w-3" />
-                              <span>{task.agent || "Default Agent"}</span>
+                              <span>{task.primaryAgent || "Unavailable agent"}</span>
                           </div>
                         </div>
                         {job.tasks && i < job.tasks.length - 1 && (

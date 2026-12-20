@@ -19,8 +19,21 @@ class Repository:
         self.claim = None
         self.finished = []
         self.renewals = 0
-        self.steps = [{"name": "First", "agent": "assistant"},
-                      {"name": "Second", "agent": "assistant"}]
+        self.steps = [{"task_id": "task-first"},
+                      {"task_id": "task-second"}]
+        self.task_definitions = {
+            "task-first": {
+                "id": "task-first", "name": "First", "description": "First saved task",
+                "primaryAgent": "assistant", "primaryAgentInstructions": "",
+                "taskType": "saved_task", "subAgents": [],
+            },
+            "task-second": {
+                "id": "task-second", "name": "Second", "description": "Second saved task",
+                "primaryAgent": "assistant", "primaryAgentInstructions": "",
+                "taskType": "saved_task", "subAgents": [],
+            },
+        }
+        self.created_job = None
         self.lose = False
         self.consumed = {}
         self.events = []
@@ -32,6 +45,23 @@ class Repository:
 
     async def get_job(self, job_id, tenant_id, *, created_by):
         return {"id": job_id}
+
+    async def get_task(self, task_id, tenant_id, *, created_by):
+        return self.task_definitions.get(task_id)
+
+    async def create_job(self, *, tenant_id, created_by, record):
+        self.created_job = record
+        return {
+            **record,
+            "status": "Pending",
+            "last_results": [],
+            "last_run": None,
+            "last_error": None,
+            "created_at": None,
+            "updated_at": None,
+            "created_by": created_by,
+            "tenant_id": tenant_id,
+        }
 
     async def mark_job_running(self, job_id, tenant_id, *, created_by, claim_token,
                                lease_seconds, authorize_claim, idempotency_key, authorize_source=None):
@@ -89,6 +119,92 @@ def job(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_create_job_persists_owner_scoped_task_references(job, monkeypatch):
+    service, repo, user = job
+    result = await service.create_job(
+        {
+            "name": "Morning sequence",
+            "description": "Run two saved tasks",
+            "tasks": [
+                {
+                    "task_id": "task-first",
+                    "name": "client-forged-name",
+                    "agent": "client-forged-agent",
+                    "instructions": "Use the approved local source",
+                },
+                {"task_id": "task-second"},
+            ],
+        },
+        user_context=user,
+    )
+
+    assert repo.created_job["tasks"] == [
+        {
+            "task_id": "task-first",
+            "instructions": "Use the approved local source",
+        },
+        {"task_id": "task-second", "instructions": ""},
+    ]
+    assert result["tasks"][0]["task_id"] == "task-first"
+    assert result["tasks"][0]["name"] == "First"
+    assert result["tasks"][0]["primaryAgent"] == "assistant"
+
+
+@pytest.mark.asyncio
+async def test_hydrate_job_resolves_saved_definition_instructions_and_not_inline_fallback(job):
+    service, repo, user = job
+    repo.task_definitions["task-first"]["primaryAgentInstructions"] = "Saved instructions"
+    record = {
+        "id": "job-a",
+        "name": "Saved sequence",
+        "description": "Use durable task definitions",
+        "tasks": [{"task_id": "task-first"}, {"task_id": "task-missing", "name": "Forged"}],
+        "trigger": "Manual Run",
+    }
+
+    hydrated = await service._hydrate_job(record, user=user)
+
+    assert hydrated["tasks"] == [
+        {
+            "task_id": "task-first",
+            "name": "First",
+            "primaryAgent": "assistant",
+            "instructions": "Saved instructions",
+        },
+        {
+            "task_id": "task-missing",
+            "name": "Unavailable task",
+            "primaryAgent": None,
+            "instructions": None,
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_job_rejects_missing_or_unknown_task_reference(job):
+    service, repo, user = job
+    with pytest.raises(ValueError, match="must reference a saved task definition"):
+        await service.create_job(
+            {
+                "name": "Invalid sequence",
+                "description": "No task ID",
+                "tasks": [{"name": "not a reference"}],
+            },
+            user_context=user,
+        )
+    with pytest.raises(ValueError, match="not found or unavailable"):
+        await service.create_job(
+            {
+                "name": "Invalid sequence",
+                "description": "Unknown task ID",
+                "tasks": [{"task_id": "task-missing"}],
+            },
+            user_context=user,
+        )
+    assert repo.created_job is None
+
+
+@pytest.mark.asyncio
 async def test_manual_job_requires_witness(job, monkeypatch):
     service, repo, user = job
     async def forbidden(*args, **kwargs):
@@ -106,6 +222,7 @@ async def test_job_rechecks_same_session_and_excludes_parallel_admission(job, mo
     entered = asyncio.Event()
     release = asyncio.Event()
     steps = []
+    payloads = []
 
     async def authorize(context, *, db_session):
         assert db_session is repo
@@ -114,6 +231,7 @@ async def test_job_rechecks_same_session_and_excludes_parallel_admission(job, mo
 
     async def runtime(task, *, user, request_id, correlation_id):
         steps.append(task["id"])
+        payloads.append(task)
         if len(steps) == 1:
             entered.set()
             await release.wait()
@@ -132,6 +250,8 @@ async def test_job_rechecks_same_session_and_excludes_parallel_admission(job, mo
         result = await first
     assert result["status"] == "Success" and result["independently_verified"] is False
     assert steps == ["job-a:step:0", "job-a:step:1"]
+    assert [item["name"] for item in payloads] == ["First", "Second"]
+    assert [item["primaryAgent"] for item in payloads] == ["assistant", "assistant"]
     assert repo.renewals == 2
     assert repo.events == [(0, "dispatch", None), (0, "observed", True),
                            (1, "dispatch", None), (1, "observed", True)]

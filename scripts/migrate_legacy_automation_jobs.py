@@ -14,7 +14,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from ai_karen_engine.services.automation.legacy_job_migration import (  # noqa: E402
+from ai_karen_engine.services.automation.legacy_job_migration import (
     LegacyAutomationMigrationError,
     migrate_legacy_jobs,
 )
@@ -40,7 +40,31 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep the legacy JSON file after verified import.",
     )
+    parser.add_argument(
+        "--agent-map",
+        type=Path,
+        help=(
+            "JSON object mapping each legacy/placeholder agent ID to an active "
+            "registered Medusa agent ID; required when the old ID is unavailable."
+        ),
+    )
     return parser
+
+
+def _read_agent_mapping(path: Path | None) -> dict[str, str] | None:
+    if path is None:
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise LegacyAutomationMigrationError(
+            f"Agent mapping file is unreadable or malformed: {path}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise LegacyAutomationMigrationError(
+            "Agent mapping file must contain a JSON object"
+        )
+    return {str(key): str(value) for key, value in payload.items()}
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -48,6 +72,7 @@ async def _run(args: argparse.Namespace) -> int:
         tenant_id=args.tenant_id,
         user_id=args.user_id,
         source_path=args.source,
+        agent_mapping=_read_agent_mapping(args.agent_map),
         remove_source=not args.keep_source,
     )
     print(
