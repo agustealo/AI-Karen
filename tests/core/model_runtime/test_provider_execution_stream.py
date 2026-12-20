@@ -107,6 +107,67 @@ async def test_real_sse_yields_incremental_deltas_then_verified_terminal(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_repeated_identical_terminal_reason_with_usage_is_accepted(monkeypatch):
+    # A live OpenAI-compatible upstream repeated the same terminal reason on
+    # its usage-only frame after the first terminal frame; that transport
+    # noise must not fail the stream, and the usage must still be recorded.
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = (
+            _chunk("Done.")
+            + _chunk(None, finish="stop")
+            + "data: " + json.dumps({
+                "model": "smollm2:135m",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "", "role": "assistant"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"completion_tokens": 2, "prompt_tokens": 3},
+            }) + "\n\n"
+            + "data: [DONE]\n\n"
+        )
+        return httpx.Response(
+            200, text=body, headers={"content-type": "text/event-stream"},
+        )
+
+    _transport_client(monkeypatch, respond)
+    events = await _events()
+    assert [part.kind for part in events] == ["delta", "complete"]
+    assert events[0].delta == "Done."
+    receipt = events[-1].result
+    assert receipt is not None
+    assert receipt.text == "Done."
+    assert receipt.finish_reason == "stop"
+    assert receipt.usage == {"completion_tokens": 2, "prompt_tokens": 3}
+
+
+@pytest.mark.asyncio
+async def test_new_text_after_terminal_frame_still_fails_closed(monkeypatch):
+    body = _chunk("Done.") + _chunk(None, finish="stop") + _chunk(" extra") + "data: [DONE]\n\n"
+    _transport_client(
+        monkeypatch,
+        lambda _: httpx.Response(
+            200, text=body, headers={"content-type": "text/event-stream"},
+        ),
+    )
+    with pytest.raises(ProviderExecutionError, match="provider_stream_data_after_finish"):
+        await _events()
+
+
+@pytest.mark.asyncio
+async def test_conflicting_terminal_reason_after_finish_fails_closed(monkeypatch):
+    body = _chunk("Done.") + _chunk(None, finish="stop") + _chunk(None, finish="length") + "data: [DONE]\n\n"
+    _transport_client(
+        monkeypatch,
+        lambda _: httpx.Response(
+            200, text=body, headers={"content-type": "text/event-stream"},
+        ),
+    )
+    with pytest.raises(ProviderExecutionError, match="provider_stream_data_after_finish"):
+        await _events()
+
+
+@pytest.mark.asyncio
 async def test_missing_done_never_claims_verified_completion(monkeypatch):
     _transport_client(
         monkeypatch,
