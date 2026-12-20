@@ -2113,6 +2113,7 @@ async def test_live_postgres_legacy_job_reference_recovery():
     import asyncpg
 
     from ai_karen_engine.services.job_service import JobService
+    from ai_karen_engine.persistence.postgres import get_postgres_engine
 
     connection = await asyncpg.connect(os.environ["DATABASE_URL"])
     repo = SqlAutomationRepository()
@@ -2166,6 +2167,11 @@ async def test_live_postgres_legacy_job_reference_recovery():
             "20261220010000_91_automation_job_reference_recovery.sql",
         ):
             await connection.execute((root / migration).read_text(encoding="utf-8"))
+        # The preceding proof dropped/recreated this physical table. Asyncpg's
+        # pooled SELECT * plans can retain the previous result-column shape.
+        # Reconnect the disposable test pool after DDL, as an offline upgrade
+        # also restarts admission before using the migrated schema.
+        await get_postgres_engine().async_engine.dispose()
         await connection.execute("""
             INSERT INTO public.automation_jobs
                 (job_id, tenant_id, created_by, name, description, tasks, status, last_results, last_error, last_run_at)
@@ -2268,7 +2274,10 @@ async def test_live_postgres_legacy_job_reference_recovery():
         assert await connection.fetchrow("SELECT * FROM public.automation_jobs WHERE job_id='legacy'") == after
         assert "legacy_reference_recovery" not in await repo.get_job("legacy", str(tenant), created_by=str(owner))
     finally:
-        # Only ever drop tables created by this disposable CI fixture.
+        # Retire the fixture's pooled prepared statements before dropping the
+        # tables. Only ever drop tables created by this disposable CI fixture.
+        if created:
+            await get_postgres_engine().async_engine.dispose()
         for table in reversed(created):
             await connection.execute(f"DROP TABLE public.{table}")
         await connection.close()

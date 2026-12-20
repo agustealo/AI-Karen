@@ -430,3 +430,21 @@ async def test_postgres_recovery_rechecks_owner_entitlement_in_transaction(monke
         with pytest.raises(LegacyAutomationMigrationError):
             await recover_postgres_job_references(**args)
         assert "planned" not in observed
+
+
+@pytest.mark.asyncio
+async def test_postgres_recovery_driver_details_are_not_exposed():
+    from sqlalchemy.exc import SQLAlchemyError
+    from ai_karen_engine.services.automation.legacy_job_migration import recover_postgres_job_references
+
+    class Repo:
+        async def recover_legacy_job_references(self, *args, **kwargs):
+            raise SQLAlchemyError("driver failure: raw private legacy instructions")
+
+    with pytest.raises(LegacyAutomationMigrationError, match="verify persisted state") as exc:
+        await recover_postgres_job_references(
+            tenant_id=TENANT_ID, user_id=USER_ID, job_id="legacy",
+            step_mapping={"0": {"task_id": "task-a", "keep_instructions": False}}, repository=Repo(),
+        )
+    assert "private" not in str(exc.value)
+    assert exc.value.__suppress_context__

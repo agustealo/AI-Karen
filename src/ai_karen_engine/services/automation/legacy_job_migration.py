@@ -537,6 +537,8 @@ async def recover_postgres_job_references(
     """
     import re
 
+    from sqlalchemy.exc import SQLAlchemyError
+
     from ai_karen_engine.services.automation.definitions import _require_task_creation
     from ai_karen_engine.services.automation.execution import resolve_scheduled_principal
     from ai_karen_engine.services.job_service import JobService, JobExecutionError
@@ -587,3 +589,10 @@ async def recover_postgres_job_references(
         )
     except (ValueError, PermissionError, JobExecutionError) as exc:
         raise LegacyAutomationMigrationError(str(exc)) from exc
+    except SQLAlchemyError:
+        # Driver constraint details can contain whole rows including prompts.
+        # Do not expose them through the maintenance CLI, including on an
+        # ambiguous commit; inspect the durable state before retrying.
+        raise LegacyAutomationMigrationError(
+            "Database recovery operation failed; verify persisted state before retrying"
+        ) from None
