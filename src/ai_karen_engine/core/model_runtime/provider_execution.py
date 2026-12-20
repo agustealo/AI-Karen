@@ -30,6 +30,7 @@ from ai_karen_engine.core.model_runtime.runtime_engine import (
     Locality,
     RuntimeEngine,
 )
+from ai_karen_engine.utils.model_identity import is_valid_model_id
 
 logger = logging.getLogger(__name__)
 
@@ -589,12 +590,17 @@ def discover_hermes_proxy_model_ids(base_url: str, *, api_key: str | None) -> li
             raise ProviderExecutionError("hermes_proxy_authentication_unverified")
     ids = discover_openai_compatible_model_ids(base_url, api_key=api_key, timeout_seconds=2.0)
     if any(
-        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}", item)
-        or item.casefold() == "auto" or api_key in item
+        not is_valid_model_id(item) or item.casefold() == "auto" or api_key in item
         for item in ids
     ):
         raise ProviderExecutionError("hermes_proxy_inventory_invalid_model")
-    return ids
+    # Portal "latest" aliases (leading "~") are provider-side pointers: the
+    # upstream resolves them to another model at response time, so the response
+    # identifier never equals the requested alias. The governed transport
+    # requires exact requested/actual identity (no fabricated model identity),
+    # therefore alias pointers are not publishable chat models. Every live
+    # alias target is listed concretely in the same authenticated inventory.
+    return [item for item in ids if not item.startswith("~")]
 
 
 def _inherit_registered_api_path(

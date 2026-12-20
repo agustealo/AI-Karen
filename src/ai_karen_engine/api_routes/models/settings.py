@@ -65,6 +65,7 @@ from ai_karen_engine.config.llm_provider_config import (
     is_docker,
     resolve_provider_name,
 )
+from ai_karen_engine.utils.model_identity import MODEL_ID_FIELD_PATTERN, is_valid_model_id
 from ai_karen_engine.core.model_runtime.model_discovery_service import (
     get_model_discovery_service,
 )
@@ -256,7 +257,7 @@ class ExpressionEngineMetadataUpdate(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
     preferred_provider: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-    preferred_model: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/@+\-]*$")
+    preferred_model: str = Field(min_length=1, max_length=255, pattern=MODEL_ID_FIELD_PATTERN)
 
 
 class ExpressionEngineUpdate(BaseModel):
@@ -306,7 +307,7 @@ def _project_expression_settings(*, can_manage_runtime: bool) -> Dict[str, Any]:
             key: value for key, limit in (("preferred_provider", 64), ("preferred_model", 255))
             if isinstance((value := metadata.get(key)), str)
             and 0 < len(value) <= limit and value == value.strip()
-            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]*", value)
+            and is_valid_model_id(value)
             and "://" not in value
         }
         engines[engine_id] = {
@@ -884,7 +885,7 @@ async def create_consumer_model_key(
         discovered = list(dict.fromkeys(
             model for model in observed[:200]
             if isinstance(model, str)
-            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}", model)
+            and is_valid_model_id(model)
             and model.casefold() != "auto" and key not in model
             and visibility.get(model, True) is True
         ))

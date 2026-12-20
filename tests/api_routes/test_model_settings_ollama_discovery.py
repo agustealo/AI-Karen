@@ -3029,3 +3029,11 @@ async def test_expression_read_failure_is_not_default_success(
     assert exc.value.status_code == 503
     assert "SECRET" not in str(exc.value.detail)
     assert "SECRET" not in caplog.text
+
+
+def test_expression_metadata_accepts_portal_alias_model():
+    payload = settings_routes.ExpressionEngineMetadataUpdate(
+        preferred_provider="hermes_proxy",
+        preferred_model="~anthropic/claude-sonnet-latest",
+    )
+    assert payload.preferred_model == "~anthropic/claude-sonnet-latest"

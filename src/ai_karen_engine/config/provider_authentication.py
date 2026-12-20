@@ -38,6 +38,7 @@ except ImportError:
     CRYPTOGRAPHY_AVAILABLE = False
     Fernet = None
 
+from ai_karen_engine.utils.model_identity import is_valid_model_id
 from ai_karen_engine.config.llm_provider_config import (
     get_provider_config_manager,
     ProviderConfig,
@@ -700,7 +701,7 @@ class ProviderAuthenticationManager:
             model = row.get("id") if isinstance(row, dict) else None
             if (
                 not isinstance(model, str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}", model)
+                or not is_valid_model_id(model)
                 or model.casefold() == "auto" or key in model or model in seen
             ):
                 continue

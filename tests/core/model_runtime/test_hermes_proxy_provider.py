@@ -194,6 +194,27 @@ class TestHermesProxyProvider(TestCase):
                 with self.assertRaisesRegex(execution.ProviderExecutionError, "inventory_invalid_model"):
                     execution.discover_hermes_proxy_model_ids(self.url, api_key=TOKEN)
 
+    def test_portal_alias_pointers_are_excluded_not_published(self):
+        aliases = [
+            "~anthropic/claude-sonnet-latest",
+            "~google/gemini-helium-latest",
+            "~deepseek/deepseek-flash-latest:tee",
+        ]
+        self.server.models = [MODEL, *aliases]
+        self.assertEqual(
+            execution.discover_hermes_proxy_model_ids(self.url, api_key=TOKEN),
+            [MODEL],
+        )
+
+    def test_alias_shape_preserves_denials(self):
+        # A token echo inside an otherwise valid alias id still fails closed.
+        self.server.models = ["~anthropic/claude-sonnet-latest" + TOKEN]
+        with self.assertRaisesRegex(execution.ProviderExecutionError, "inventory_invalid_model"):
+            execution.discover_hermes_proxy_model_ids(self.url, api_key=TOKEN)
+        self.server.models = ["~malformed model"]
+        with self.assertRaisesRegex(execution.ProviderExecutionError, "inventory_invalid_model"):
+            execution.discover_hermes_proxy_model_ids(self.url, api_key=TOKEN)
+
     def test_real_http_text_and_sse_preserve_observed_identity(self):
         endpoint = self.enable()
         result = self.text(endpoint)
