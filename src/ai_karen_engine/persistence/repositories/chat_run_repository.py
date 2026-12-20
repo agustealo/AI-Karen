@@ -27,6 +27,7 @@ from ai_karen_engine.core.runtime.presentation_contract import (
 )
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 from ai_karen_engine.config.runtime import get_runtime_settings
+from ai_karen_engine.utils.model_identity import is_valid_model_id
 from ai_karen_engine.persistence.repositories.communications_inbox_repository import (
     CommunicationsInboxRepository,
 )
@@ -82,12 +83,11 @@ class ChatRunModelSelection:
     def __post_init__(self) -> None:
         if (
             type(self.scope) is not str or self.scope not in {"shared", "personal"}
-            or any(
-                type(value) is not str
-                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0," + str(limit - 1) + r"}", value) is None
-                or value.casefold() == "auto"
-                for value, limit in ((self.provider, 100), (self.model, 200))
-            )
+            or type(self.provider) is not str
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}", self.provider) is None
+            or self.provider.casefold() == "auto"
+            or not is_valid_model_id(self.model)
+            or self.model.casefold() == "auto"
             or (self.scope == "shared" and self.credential_id is not None)
             or (self.scope == "personal" and (
                 type(self.credential_id) is not uuid.UUID or self.credential_id.int == 0

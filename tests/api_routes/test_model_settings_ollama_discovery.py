@@ -705,6 +705,65 @@ async def test_nous_model_discovery_uses_authorized_portal_endpoint_and_key(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["success", "outage", "credential_changed"])
+async def test_hermes_proxy_inventory_uses_only_shared_authenticated_gateway(
+    monkeypatch, tmp_path, scenario,
+):
+    from ai_karen_engine.config import llm_provider_config as config
+    from ai_karen_engine.core.model_runtime import provider_execution, provider_registry_service
+
+    url = "http://127.0.0.1:8645/v1"
+    token = "synthetic-fixture-token"
+    monkeypatch.setenv("KARI_HERMES_PROXY_BASE_URL", url)
+    monkeypatch.setenv("HERMES_PROXY_TOKEN", token)
+    manager = config.LLMProviderConfigManager(config_dir=tmp_path)
+    manager.set_chat_controls("hermes_proxy", provider_enabled=True, chat_enabled=True)
+    monkeypatch.setattr(config, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(settings_routes, "get_provider_config_manager", lambda: manager)
+    monkeypatch.setattr(settings_routes, "_get_provider_override", lambda name: {})
+    registry = provider_registry_service.ProviderRegistryService()
+    monkeypatch.setattr(provider_registry_service, "get_provider_registry_service", lambda: registry)
+
+    async def forbidden_local_inventory(**kwargs):
+        pytest.fail("Hermes may not obtain models from a local discovery cache")
+
+    monkeypatch.setattr(
+        settings_routes, "get_model_discovery_service",
+        lambda: SimpleNamespace(get_models_async=forbidden_local_inventory),
+    )
+    calls = []
+
+    def inventory(base_url, *, api_key):
+        calls.append((base_url, api_key))
+        if scenario == "outage":
+            raise ConnectionError("unavailable")
+        if scenario == "credential_changed":
+            monkeypatch.setenv("HERMES_PROXY_TOKEN", "replacement-fixture-token")
+        return ["fixture/Hermes"]
+
+    monkeypatch.setattr(provider_execution, "discover_hermes_proxy_model_ids", inventory)
+    user = {"roles": ["admin"]}
+    response = await settings_routes.get_provider_models("hermes_proxy", current_user=user)
+    assert calls == [(url, token)]
+    assert response["workspace_inventory_verified"] is (scenario == "success")
+    assert response["live_discovery_failed"] is (scenario != "success")
+    if scenario == "success":
+        assert [(model.id, model.source) for model in response["models"]] == [
+            ("fixture/Hermes", "provider_live"),
+        ]
+    else:
+        assert response["models"] == []
+    assert token not in repr(response)
+
+    with pytest.raises(HTTPException) as denied:
+        await settings_routes.get_provider_models(
+            "hermes_proxy", base_url="https://example.com/v1", current_user=user,
+        )
+    assert denied.value.status_code == 403
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_remote_outage_returns_honest_catalog_status_not_live_discovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2970,3 +3029,11 @@ async def test_expression_read_failure_is_not_default_success(
     assert exc.value.status_code == 503
     assert "SECRET" not in str(exc.value.detail)
     assert "SECRET" not in caplog.text
+
+
+def test_expression_metadata_accepts_portal_alias_model():
+    payload = settings_routes.ExpressionEngineMetadataUpdate(
+        preferred_provider="hermes_proxy",
+        preferred_model="~anthropic/claude-sonnet-latest",
+    )
+    assert payload.preferred_model == "~anthropic/claude-sonnet-latest"

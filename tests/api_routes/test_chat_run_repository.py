@@ -687,6 +687,14 @@ def test_run_model_selection_rejects_invalid_locators(scope, provider, model, cr
         repository.ChatRunModelSelection(scope, provider, model, credential)
 
 
+def test_chat_run_repository_accepts_hermes_portal_alias_model():
+    selection = repository.ChatRunModelSelection(
+        "shared", "hermes_proxy", "~anthropic/claude-sonnet-latest", None
+    )
+    assert selection.model == "~anthropic/claude-sonnet-latest"
+    assert selection.provider == "hermes_proxy"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compatible", [True, False, None])
 async def test_draft_retry_model_selection_checks_after_exact_draft_lock(monkeypatch, compatible):

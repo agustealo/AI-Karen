@@ -38,11 +38,14 @@ except ImportError:
     CRYPTOGRAPHY_AVAILABLE = False
     Fernet = None
 
+from ai_karen_engine.utils.model_identity import is_valid_model_id
 from ai_karen_engine.config.llm_provider_config import (
     get_provider_config_manager,
     ProviderConfig,
     AuthenticationType,
     FIXED_VENDOR_BASE_URLS,
+    HERMES_PROXY_PROVIDER_ID,
+    hermes_proxy_configuration_matches,
     OPENAI_COMPATIBLE_PROVIDER_DEFAULTS,
     ProviderType,
 )
@@ -524,6 +527,12 @@ class ProviderAuthenticationManager:
     async def _validate_provider_auth(self, config: ProviderConfig) -> AuthenticationResult:
         """Validate authentication for a specific provider"""
         
+        if config.name == HERMES_PROXY_PROVIDER_ID:
+            # Same credential owner and authenticated inventory as the Settings
+            # candidate probe; never invoke the legacy generic HTTP validator.
+            return await self.validate_candidate_api_key(
+                config.name, self.config_manager.get_api_key(config.name) or "",
+            )
         if config.authentication.type == AuthenticationType.NONE:
             return AuthenticationResult(
                 provider_name=config.name,
@@ -570,6 +579,34 @@ class ProviderAuthenticationManager:
                 provider_name=provider_name,
                 status=AuthenticationStatus.INVALID,
                 message="An API key is required for this provider",
+                validated_at=now,
+            )
+
+        if provider_name == HERMES_PROXY_PROVIDER_ID:
+            # This is a local proxy-specific token, never a personal upstream
+            # vendor key. A host-owned destination must match the snapshot.
+            from ai_karen_engine.core.model_runtime.provider_execution import (
+                discover_hermes_proxy_model_ids,
+            )
+
+            if hermes_proxy_configuration_matches(config):
+                try:
+                    await asyncio.to_thread(
+                        discover_hermes_proxy_model_ids, config.endpoint.base_url,
+                        api_key=api_key,
+                    )
+                    return AuthenticationResult(
+                        provider_name=provider_name,
+                        status=AuthenticationStatus.VALID,
+                        message="Hermes proxy authenticated model inventory",
+                        validated_at=now,
+                    )
+                except Exception:
+                    pass
+            return AuthenticationResult(
+                provider_name=provider_name,
+                status=AuthenticationStatus.UNKNOWN,
+                message="Hermes proxy authenticated inventory unavailable",
                 validated_at=now,
             )
 
@@ -664,7 +701,7 @@ class ProviderAuthenticationManager:
             model = row.get("id") if isinstance(row, dict) else None
             if (
                 not isinstance(model, str)
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}", model)
+                or not is_valid_model_id(model)
                 or model.casefold() == "auto" or key in model or model in seen
             ):
                 continue

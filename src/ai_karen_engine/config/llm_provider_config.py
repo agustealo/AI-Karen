@@ -21,6 +21,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Union, Callable
 from datetime import datetime
+from urllib.parse import urlsplit
 
 try:
     import yaml
@@ -93,6 +94,7 @@ MODEL_SETTINGS_PROVIDER_ORDER: List[str] = [
     "groq",
     "fireworks",
     "nous",
+    "hermes_proxy",
     "deepinfra",
     "huggingface",
     "cohere",
@@ -101,6 +103,74 @@ MODEL_SETTINGS_PROVIDER_ORDER: List[str] = [
     "ollama",
     "custom",
 ]
+
+
+# The Hermes subscription proxy is an installation-owned gateway to remote
+# inference, not a local model server or a direct vendor credential endpoint.
+HERMES_PROXY_PROVIDER_ID = "hermes_proxy"
+HERMES_PROXY_TOKEN_ENV = "HERMES_PROXY_TOKEN"
+DEFAULT_HERMES_PROXY_BASE_URL = "http://127.0.0.1:8645/v1"
+
+
+def approved_hermes_proxy_base_url() -> Optional[str]:
+    """Read the operator-owned local transport destination, failing closed.
+
+    Only loopback and the existing trusted container-host aliases are allowed.
+    An operator must arrange a private/secured host bridge; no arbitrary URL
+    saved by a user or admin can redirect the gateway token.
+    """
+    raw = os.getenv("KARI_HERMES_PROXY_BASE_URL", DEFAULT_HERMES_PROXY_BASE_URL)
+    if not raw or not raw.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in raw):
+        return None
+    try:
+        parsed = urlsplit(raw)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or parsed.hostname not in {
+                "127.0.0.1", "::1", "localhost", "host.docker.internal",
+                "gateway.docker.internal", "host.containers.internal",
+            }
+            or parsed.port is None or not 1 <= parsed.port <= 65535
+            or parsed.username is not None or parsed.password is not None
+            or not re.fullmatch(r"(?:[a-zA-Z0-9.-]+|\[::1\]):[0-9]+", parsed.netloc)
+            or parsed.path != "/v1" or parsed.query or parsed.fragment
+            or raw != f"{parsed.scheme}://{parsed.netloc}/v1"
+        ):
+            return None
+    except ValueError:
+        return None
+    return raw
+
+
+def is_workspace_openai_compatible_provider(provider_id: str) -> bool:
+    return (
+        provider_id == HERMES_PROXY_PROVIDER_ID
+        or provider_id in OPENAI_COMPATIBLE_PROVIDER_DEFAULTS
+    )
+
+
+def approved_workspace_openai_base_url(provider_id: str) -> Optional[str]:
+    if provider_id == HERMES_PROXY_PROVIDER_ID:
+        return approved_hermes_proxy_base_url()
+    return OPENAI_COMPATIBLE_PROVIDER_DEFAULTS.get(provider_id, {}).get("base_url")
+
+
+def hermes_proxy_configuration_matches(config: "ProviderConfig") -> bool:
+    """Check the exact connection identity before discovery or credential use."""
+    auth = config.authentication
+    endpoint = config.endpoint
+    approved = approved_hermes_proxy_base_url()
+    return bool(
+        config.name == HERMES_PROXY_PROVIDER_ID
+        and config.provider_type == ProviderType.EXTERNAL
+        and approved and endpoint and endpoint.base_url == approved
+        and endpoint.chat_endpoint == "/chat/completions"
+        and endpoint.models_endpoint == "/models"
+        and auth and auth.type == AuthenticationType.API_KEY
+        and auth.api_key_env_var == HERMES_PROXY_TOKEN_ENV
+        and auth.api_key_header == "Authorization" and auth.api_key_prefix == "Bearer"
+        and auth.validation_endpoint == "/models" and not auth.custom_headers
+    )
 
 
 # OpenAI-compatible providers share the same transport adapter, but their
@@ -559,6 +629,8 @@ class LLMProviderConfigManager:
                 if hasattr(config, key):
                     setattr(config, key, value)
 
+            if name == HERMES_PROXY_PROVIDER_ID and not hermes_proxy_configuration_matches(config):
+                raise ValueError("Hermes proxy connection is installation-managed")
             config.updated_at = datetime.now()
 
             # Re-validate configuration
@@ -890,9 +962,14 @@ class LLMProviderConfigManager:
 
         # Endpoint overrides
         if config.endpoint:
-            base_url = os.getenv(f"{env_prefix}_BASE_URL") or os.getenv(f"{config.name.upper()}_BASE_URL")
-            if base_url:
-                config.endpoint.base_url = base_url
+            if config.name == HERMES_PROXY_PROVIDER_ID:
+                # Only the current installation-owned destination can receive
+                # the proxy token; invalid overrides make the provider unavailable.
+                config.endpoint.base_url = approved_hermes_proxy_base_url() or ""
+            else:
+                base_url = os.getenv(f"{env_prefix}_BASE_URL") or os.getenv(f"{config.name.upper()}_BASE_URL")
+                if base_url:
+                    config.endpoint.base_url = base_url
 
             timeout = os.getenv(f"{env_prefix}_TIMEOUT") or os.getenv(f"{config.name.upper()}_TIMEOUT")
             if timeout:
@@ -931,6 +1008,10 @@ class LLMProviderConfigManager:
             if not auth or auth.type not in {AuthenticationType.API_KEY, AuthenticationType.CUSTOM}:
                 return None
             name = auth.api_key_env_var
+            if provider_name == HERMES_PROXY_PROVIDER_ID and not hermes_proxy_configuration_matches(config):
+                return None
+            if name == HERMES_PROXY_TOKEN_ENV and provider_name != HERMES_PROXY_PROVIDER_ID:
+                return None
             if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,191}", name):
                 return None
             # Include disabled registrations: a disabled owner is still an owner.
@@ -2196,6 +2277,33 @@ class LLMProviderConfigManager:
                     max_context_length=131072,
                     max_output_tokens=8192,
                 ),
+            ),
+            ProviderConfig(
+                name=HERMES_PROXY_PROVIDER_ID,
+                display_name="Hermes Subscription Proxy",
+                description=(
+                    "Opt-in remote inference through an installation-managed Hermes "
+                    "subscription proxy. Use its own proxy token, not an upstream API key."
+                ),
+                provider_type=ProviderType.EXTERNAL,
+                enabled=False,
+                chat_enabled=False,
+                priority=63,
+                endpoint=ProviderEndpoint(
+                    base_url=approved_hermes_proxy_base_url() or "",
+                    chat_endpoint="/chat/completions",
+                    models_endpoint="/models",
+                ),
+                authentication=ProviderAuthentication(
+                    type=AuthenticationType.API_KEY,
+                    api_key_env_var=HERMES_PROXY_TOKEN_ENV,
+                    api_key_header="Authorization",
+                    api_key_prefix="Bearer",
+                    validation_endpoint="/models",
+                ),
+                models=[],
+                default_model=None,
+                capabilities={"streaming", "text_generation"},
             ),
             ProviderConfig(
                 name="nous",
