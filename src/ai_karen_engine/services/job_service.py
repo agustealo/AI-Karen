@@ -92,15 +92,27 @@ class JobService:
                 )
                 if task_id else None
             )
+            if task is None:
+                # A missing saved definition is a durable integrity failure;
+                # never revive untrusted inline fields from an old job row.
+                hydrated_steps.append({
+                    "task_id": task_id or None,
+                    "name": "Unavailable task",
+                    "primaryAgent": None,
+                    "instructions": None,
+                })
+                continue
+            instructions = str(
+                step.get("instructions")
+                or task.get("primaryAgentInstructions")
+                or task.get("description")
+                or ""
+            ).strip() or None
             hydrated_steps.append({
                 "task_id": task_id or None,
-                "name": task.get("name") if task else (
-                    str(step.get("name") or "Unavailable task")
-                ),
-                "primaryAgent": task.get("primaryAgent") if task else (
-                    str(step.get("agent") or "").strip() or None
-                ),
-                "instructions": str(step.get("instructions") or "").strip() or None,
+                "name": task.get("name"),
+                "primaryAgent": task.get("primaryAgent"),
+                "instructions": instructions,
             })
         return {**record, "tasks": hydrated_steps}
 

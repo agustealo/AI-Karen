@@ -151,6 +151,36 @@ async def test_create_job_persists_owner_scoped_task_references(job, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_hydrate_job_resolves_saved_definition_instructions_and_not_inline_fallback(job):
+    service, repo, user = job
+    repo.task_definitions["task-first"]["primaryAgentInstructions"] = "Saved instructions"
+    record = {
+        "id": "job-a",
+        "name": "Saved sequence",
+        "description": "Use durable task definitions",
+        "tasks": [{"task_id": "task-first"}, {"task_id": "task-missing", "name": "Forged"}],
+        "trigger": "Manual Run",
+    }
+
+    hydrated = await service._hydrate_job(record, user=user)
+
+    assert hydrated["tasks"] == [
+        {
+            "task_id": "task-first",
+            "name": "First",
+            "primaryAgent": "assistant",
+            "instructions": "Saved instructions",
+        },
+        {
+            "task_id": "task-missing",
+            "name": "Unavailable task",
+            "primaryAgent": None,
+            "instructions": None,
+        },
+    ]
+
+
+@pytest.mark.asyncio
 async def test_create_job_rejects_missing_or_unknown_task_reference(job):
     service, repo, user = job
     with pytest.raises(ValueError, match="must reference a saved task definition"):

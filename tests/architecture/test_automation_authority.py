@@ -77,12 +77,20 @@ def test_legacy_job_cutover_is_explicit_and_identity_bound():
     migration = _read(
         "src/ai_karen_engine/services/automation/legacy_job_migration.py"
     )
+    repository = _read(
+        "src/ai_karen_engine/persistence/repositories/automation_repository.py"
+    )
     script = _read("scripts/migrate_legacy_automation_jobs.py")
     assert "assert_legacy_job_cutover_complete" in service
     assert "get_fresh_user_by_id" in migration
-    assert "source.unlink()" in migration
+    assert "_legacy_task_id" in migration and "uuid.uuid5" in migration
+    assert "current_digest" in migration and "source.unlink()" in migration
+    assert "create_legacy_job_bundle" in repository
+    assert "async_transaction_scope(tenant_id, user_id=created_by)" in repository
+    assert "FOR UPDATE" in repository
     assert "--tenant-id" in script
     assert "--user-id" in script
+    assert "--agent-map" in script
 
 
 def test_automation_stats_route_is_registered_by_canonical_router_owner():
