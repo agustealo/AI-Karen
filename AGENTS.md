@@ -45,6 +45,26 @@ layer for earlier development iterations.
   required dependency is hidden behind a development environment or remote-only
   workflow. Keep PRODUCTION_HOLD and exact-head CI/review/live-proof gates.
 
+## CI proof scoping (owner-approved qualification separation)
+
+- Provider and shared-runtime integration PRs retain the full existing live
+  Settings, authenticated inference, cancellation/recovery, revision and
+  ordinary CI checks. No model-specific semantic grade is inferred from
+  integration success.
+- Direct semantic/strategy and qualification-owner PRs also require green
+  `Ollama Model Qualification`. Every affected main push runs the original
+  complete real-model qualification (dual, durable and verified-durable
+  proofs, unchanged budgets and thresholds). Every beta release runs that
+  same qualification on its exact checkout SHA, even for unrelated changes.
+- The beta release approval job depends on its own successful qualification;
+  a prior SHA, skipped/failed test, diagnostic or integration-only result
+  cannot substitute. All triggered PR checks plus independent review must
+  pass. A failed qualification keeps the model/release unqualified; production
+  hold and all other release/security/acceptance requirements remain intact.
+- `Ollama Settings Live E2E` owns the reusable real-model harness. Its
+  explicit diagnostic opt-ins still require the baseline proof. Do not change
+  proof scope or required checks merely to make an individual PR green.
+
 ## Layout
 - Backend (Python): `src/ai_karen_engine/`; tests in `tests/`.
 - Frontend (Next.js): `src/ui_launchers/Karen-AI-Theme/`; tests in `tests/` there (Vitest). Typecheck: `tsc --noEmit`.

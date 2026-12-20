@@ -272,6 +272,11 @@ jobs:
           KAREN_SMOKE_LIVE_MODEL_TIMEOUT_SECONDS: "90"
         run: bash scripts/ci/production-first-boot-smoke.sh
 
+  ollama-model-qualification:
+    uses: ./.github/workflows/ollama-settings-live-e2e.yml
+    with:
+      model_qualification: true
+
   beta-release-approved:
     runs-on: ubuntu-latest
     needs:
@@ -279,6 +284,7 @@ jobs:
       - frontend-production-contract
       - auth-postgres-concurrency
       - live-model-proof
+      - ollama-model-qualification
     steps:
       - name: Publish release decision
         run: |
