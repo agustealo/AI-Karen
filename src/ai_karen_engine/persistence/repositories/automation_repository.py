@@ -69,6 +69,44 @@ def _task_insert_values(tenant_id: str, created_by: str, record: Dict[str, Any])
     }
 
 
+_LEGACY_JOB_INSERT_SQL = """
+INSERT INTO public.automation_jobs (
+    job_id, tenant_id, created_by, name, description, tasks,
+    trigger, status, last_results, last_run_at, last_error,
+    created_at, updated_at, claim_token, claim_expires_at,
+    abandoned_execution_id
+) VALUES (
+    :job_id, CAST(:tenant_id AS uuid), CAST(:created_by AS uuid),
+    :name, :description, CAST(:tasks AS jsonb), :trigger,
+    :status, CAST(:last_results AS jsonb), :last_run_at,
+    :last_error, COALESCE(:created_at, now()),
+    COALESCE(:updated_at, now()), CAST(:claim_token AS uuid),
+    :claim_expires_at, CAST(:abandoned_execution_id AS uuid)
+)
+"""
+
+
+def _job_insert_values(tenant_id: str, created_by: str, record: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "job_id": record["id"],
+        "tenant_id": tenant_id,
+        "created_by": created_by,
+        "name": record["name"],
+        "description": record["description"],
+        "tasks": json.dumps(record.get("tasks") or []),
+        "trigger": record.get("trigger", "Manual Run"),
+        "status": record.get("status") or "Pending",
+        "last_results": json.dumps(record.get("last_results") or []),
+        "last_run_at": record.get("last_run"),
+        "last_error": record.get("last_error"),
+        "created_at": record.get("created_at"),
+        "updated_at": record.get("updated_at"),
+        "claim_token": record.get("claim_token"),
+        "claim_expires_at": record.get("claim_expires_at"),
+        "abandoned_execution_id": record.get("abandoned_execution_id"),
+    }
+
+
 def _cron_insert_values(tenant_id: str, created_by: str, record: Dict[str, Any], next_run_at: datetime) -> Dict[str, Any]:
     return {
         "cron_id": record["id"],
@@ -88,6 +126,15 @@ def _cron_insert_values(tenant_id: str, created_by: str, record: Dict[str, Any],
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _normalized_uuid(value: Any) -> Optional[str]:
+    if value in (None, ""):
+        return None
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ValueError("Automation attempt identity must be a UUID") from exc
 
 
 def _task_row(row: Any) -> Dict[str, Any]:
@@ -352,6 +399,139 @@ class SqlAutomationRepository:
                 _task_insert_values(tenant_id, created_by, record),
             )
             return _task_row(result.mappings().one())
+
+    async def create_legacy_job_bundle(
+        self,
+        *,
+        tenant_id: str,
+        created_by: str,
+        task_records: List[Dict[str, Any]],
+        job_record: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Atomically materialize legacy steps and point one job at them.
+
+        This is a migration-only repository operation. It deliberately does
+        not overwrite an existing task or job. A retry is idempotent only when
+        the existing owner-scoped definitions exactly match the deterministic
+        migration payload; any collision or partial mismatch rolls back the
+        whole bundle and leaves the legacy source available for investigation.
+        """
+        if not task_records or not job_record.get("tasks"):
+            raise ValueError("Legacy job migration requires at least one task reference")
+
+        status = str(job_record.get("status") or "Pending")
+        if status not in {"Pending", "Success", "Failed", "Abandoned"}:
+            raise ValueError("Legacy job migration received an unsupported status")
+        abandoned_execution_id = job_record.get("abandoned_execution_id")
+        normalized_abandoned_execution_id = _normalized_uuid(abandoned_execution_id)
+        if status == "Abandoned" and not abandoned_execution_id:
+            raise ValueError("Abandoned legacy jobs require an attempt identity")
+        if status != "Abandoned" and abandoned_execution_id:
+            raise ValueError("Only abandoned legacy jobs may retain an attempt identity")
+
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            task_rows: Dict[str, Dict[str, Any]] = {}
+            for task_record in task_records:
+                task_id = str(task_record.get("id") or "").strip()
+                if not task_id or task_id in task_rows:
+                    raise ValueError("Legacy job migration contains duplicate task identity")
+                existing = (await session.execute(text("""
+                    SELECT * FROM public.automation_tasks
+                    WHERE task_id = :task_id
+                      AND tenant_id = CAST(:tenant_id AS uuid)
+                    FOR UPDATE
+                """), {
+                    "task_id": task_id, "tenant_id": tenant_id,
+                })).mappings().one_or_none()
+                if existing is not None:
+                    if str(existing["created_by"]) != str(created_by):
+                        raise ValueError("Legacy task identity is owned by another principal")
+                    if any((
+                        existing["name"] != task_record["name"],
+                        existing["description"] != task_record["description"],
+                        existing["primary_agent"] != task_record["primaryAgent"],
+                        existing["primary_agent_instructions"] != task_record.get("primaryAgentInstructions", ""),
+                        existing["task_type"] != task_record["taskType"],
+                        list(existing.get("sub_agents") or []) != list(task_record.get("subAgents") or []),
+                        (existing.get("acceptance_criteria") or "")
+                        != (task_record.get("acceptanceCriteria") or ""),
+                        dict(existing.get("verification_contract") or {}) != dict(task_record.get("verificationContract") or {}),
+                    )):
+                        raise ValueError("Existing legacy task definition conflicts with migration payload")
+                    task_rows[task_id] = _task_row(existing)
+                    continue
+                inserted = await session.execute(
+                    text(_TASK_INSERT_SQL + " RETURNING *"),
+                    _task_insert_values(tenant_id, created_by, task_record),
+                )
+                task_rows[task_id] = _task_row(inserted.mappings().one())
+
+            existing_job = (await session.execute(text("""
+                SELECT * FROM public.automation_jobs
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                FOR UPDATE
+            """), {
+                "job_id": job_record["id"], "tenant_id": tenant_id,
+            })).mappings().one_or_none()
+            already_present = existing_job is not None
+            if existing_job is not None:
+                if str(existing_job["created_by"]) != str(created_by):
+                    raise ValueError("Legacy job identity is owned by another principal")
+                if any((
+                    existing_job["name"] != job_record["name"],
+                    existing_job["description"] != job_record["description"],
+                    list(existing_job.get("tasks") or []) != list(job_record["tasks"]),
+                    existing_job["trigger"] != job_record.get("trigger", "Manual Run"),
+                    existing_job["status"] != status,
+                    list(existing_job.get("last_results") or []) != list(job_record.get("last_results") or []),
+                    (existing_job.get("last_error") or None) != (job_record.get("last_error") or None),
+                    _normalized_uuid(existing_job.get("abandoned_execution_id"))
+                    != normalized_abandoned_execution_id,
+                )):
+                    raise ValueError("Existing legacy job conflicts with migration payload")
+                job_row = _job_row(existing_job)
+                job_row_data = existing_job
+            else:
+                await session.execute(
+                    text(_LEGACY_JOB_INSERT_SQL),
+                    _job_insert_values(tenant_id, created_by, job_record),
+                )
+                # The insert is intentionally followed by an owner-scoped read
+                # in the same transaction so a driver cannot report success
+                # without a durable row matching the requested identity.
+                job_row_result = await session.execute(text("""
+                    SELECT * FROM public.automation_jobs
+                    WHERE job_id = :job_id
+                      AND tenant_id = CAST(:tenant_id AS uuid)
+                      AND created_by = CAST(:created_by AS uuid)
+                    FOR UPDATE
+                """), {
+                    "job_id": job_record["id"],
+                    "tenant_id": tenant_id,
+                    "created_by": created_by,
+                })
+                job_row_data = job_row_result.mappings().one()
+                job_row = _job_row(job_row_data)
+
+            if _normalized_uuid(job_row_data.get("abandoned_execution_id")) != (
+                normalized_abandoned_execution_id
+            ):
+                raise ValueError("Legacy job attempt identity verification failed")
+
+            if list(job_row.get("tasks") or []) != list(job_record["tasks"]):
+                raise ValueError("Legacy job reference verification failed")
+            if any(
+                task_id not in task_rows
+                for task_id in (str(step.get("task_id") or "") for step in job_record["tasks"])
+            ):
+                raise ValueError("Legacy job contains an unresolved task reference")
+
+            return {
+                "job": job_row,
+                "task_ids": list(task_rows),
+                "already_present": already_present,
+            }
 
     async def get_task(
         self, task_id: str, tenant_id: str, *, created_by: Optional[str] = None

@@ -73,20 +73,71 @@ class JobService:
     def _assert_legacy_cutover() -> None:
         assert_legacy_job_cutover_complete()
 
+    async def _hydrate_job(
+        self, record: Dict[str, Any], *, user: UserData,
+    ) -> Dict[str, Any]:
+        """Attach owner-scoped display data without creating a second authority."""
+        # Some internal ownership probes intentionally return a minimal identity
+        # record. Preserve that contract; only hydrate real job rows that carry
+        # the persisted task-step collection.
+        if "tasks" not in record:
+            return record
+        hydrated_steps: List[Dict[str, Any]] = []
+        for raw_step in record.get("tasks") or []:
+            step = raw_step if isinstance(raw_step, dict) else {}
+            task_id = str(step.get("task_id") or "").strip()
+            task = (
+                await self._repository.get_task(
+                    task_id, str(user.tenant_id), created_by=str(user.user_id),
+                )
+                if task_id else None
+            )
+            if task is None:
+                # A missing saved definition is a durable integrity failure;
+                # never revive untrusted inline fields from an old job row.
+                hydrated_steps.append({
+                    "task_id": task_id or None,
+                    "name": "Unavailable task",
+                    "primaryAgent": None,
+                    "instructions": None,
+                })
+                continue
+            instructions = str(
+                step.get("instructions")
+                or task.get("primaryAgentInstructions")
+                or task.get("description")
+                or ""
+            ).strip() or None
+            hydrated_steps.append({
+                "task_id": task_id or None,
+                "name": task.get("name"),
+                "primaryAgent": task.get("primaryAgent"),
+                "instructions": instructions,
+            })
+        return {**record, "tasks": hydrated_steps}
+
     async def list_jobs(self, user_context: Any) -> List[Dict[str, Any]]:
         self._assert_legacy_cutover()
         user = self._user(user_context)
-        return await self._repository.list_jobs(
+        records = await self._repository.list_jobs(
             str(user.tenant_id), created_by=str(user.user_id)
         )
+        return [
+            await self._hydrate_job(record, user=user)
+            for record in records
+        ]
 
     async def get_job(
         self, job_id: str, user_context: Any
     ) -> Optional[Dict[str, Any]]:
         self._assert_legacy_cutover()
         user = self._user(user_context)
-        return await self._repository.get_job(
+        record = await self._repository.get_job(
             job_id, str(user.tenant_id), created_by=str(user.user_id)
+        )
+        return (
+            await self._hydrate_job(record, user=user)
+            if record is not None else None
         )
 
     async def get_job_interruption_evidence(
@@ -137,22 +188,62 @@ class JobService:
     ) -> Dict[str, Any]:
         self._assert_legacy_cutover()
         user = self._user(user_context)
+
+        from ai_karen_engine.auth.rbac_middleware import (
+            Permission, get_rbac_manager,
+        )
+        if not get_rbac_manager().has_permission(
+            user, Permission.TASK_DEFINITION_CREATE_OWN,
+        ):
+            raise PermissionError("job_definition_create_not_authorized")
+
         name = str(job_data.get("name") or "").strip()
         description = str(job_data.get("description") or "").strip()
         if not name or not description:
             raise ValueError("Job name and description are required")
+
+        normalized_tasks: List[Dict[str, Any]] = []
+        raw_tasks = list(job_data.get("tasks") or [])
+        if not raw_tasks:
+            raise ValueError("Job must contain at least one saved task step")
+        for index, raw_step in enumerate(raw_tasks):
+            if not isinstance(raw_step, dict):
+                raise ValueError(f"Job step {index + 1} must be an object")
+            task_id = str(raw_step.get("task_id") or "").strip()
+            if not task_id:
+                raise ValueError(
+                    f"Job step {index + 1} must reference a saved task definition"
+                )
+            task = await self._repository.get_task(
+                task_id, str(user.tenant_id), created_by=str(user.user_id),
+            )
+            if task is None:
+                raise ValueError(
+                    f"Job step {index + 1} task is not found or unavailable"
+                )
+            instructions = str(raw_step.get("instructions") or "").strip()
+            if len(instructions) > 4000:
+                raise ValueError(
+                    f"Job step {index + 1} instructions exceed 4000 characters"
+                )
+            normalized_tasks.append({
+                "task_id": task_id,
+                "instructions": instructions,
+            })
+
         record = {
             "id": f"job_{uuid.uuid4().hex[:12]}",
             "name": name,
             "description": description,
-            "tasks": list(job_data.get("tasks") or []),
+            "tasks": normalized_tasks,
             "trigger": str(job_data.get("trigger") or "Manual Run"),
         }
-        return await self._repository.create_job(
+        created = await self._repository.create_job(
             tenant_id=str(user.tenant_id),
             created_by=str(user.user_id),
             record=record,
         )
+        return await self._hydrate_job(created, user=user)
 
     async def delete_job(self, job_id: str, *, user_context: Any) -> bool:
         self._assert_legacy_cutover()
@@ -239,21 +330,28 @@ class JobService:
                 # not a grant of tool permissions or a new session witness.
                 if not await renew():
                     raise JobClaimLost("Job execution lost its durable ownership")
-                step_name = str(step.get("name") or f"Step {index + 1}")
-                agent = str(step.get("agent") or "").strip()
-                if not agent:
-                    raise JobExecutionError(f"Job step {index + 1} has no assigned agent")
-                inline_task = {
-                    "id": f"{job_id}:step:{index}",
-                    "name": step_name,
-                    "description": str(step.get("instructions") or step_name),
-                    "primaryAgent": agent,
-                    "primaryAgentInstructions": str(step.get("instructions") or ""),
-                    "taskType": "automation_step",
-                    "subAgents": [],
-                    "tenant_id": tenant_id,
-                    "created_by": owner_id,
-                }
+                task_id = str(step.get("task_id") or "").strip()
+                if not task_id:
+                    raise JobExecutionError(
+                        f"Job step {index + 1} has no saved task definition reference"
+                    )
+                saved_task = await self._repository.get_task(
+                    task_id, tenant_id, created_by=owner_id,
+                )
+                if saved_task is None:
+                    raise JobExecutionError(
+                        f"Job step {index + 1} task is unavailable"
+                    )
+                step_name = str(saved_task.get("name") or f"Step {index + 1}")
+                # Preserve the saved Task Definition as the source of truth while
+                # giving this job step a distinct runtime identity.
+                inline_task = dict(saved_task)
+                inline_task["id"] = f"{job_id}:step:{index}"
+                inline_task["tenant_id"] = tenant_id
+                inline_task["created_by"] = owner_id
+                instructions = str(step.get("instructions") or "").strip()
+                if instructions:
+                    inline_task["primaryAgentInstructions"] = instructions
                 correlation_id = f"job:{claim_token}:step:{index}"
                 # The dispatch marker commits before execution. If its
                 # commit is uncertain, do not invoke runtime or clear the claim.
@@ -295,6 +393,7 @@ class JobService:
                 unresolved_step = False
                 results.append({
                     "step": step_name,
+                    "task_definition_id": task_id,
                     "success": success,
                     "runtime_task_id": runtime_result.metadata.correlation_id,
                     "status": runtime_result.status.value,
