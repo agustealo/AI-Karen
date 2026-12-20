@@ -343,7 +343,9 @@ export default function SequencesPage() {
       const consumed = response?.status === 409 &&
         response.details?.detail?.code === "execution_request_consumed";
       const acceptanceCode = response?.status === 409 ? response.details?.detail?.code : undefined;
-      const acceptanceMessage = acceptanceCode === "job_review_required"
+      const acceptanceMessage = acceptanceCode === "job_reference_recovery_required"
+        ? "Sequence not started: its saved task references must be recovered."
+        : acceptanceCode === "job_review_required"
         ? "Sequence stopped: a saved task requires human review. Run that task in Task Management. Earlier steps may already have executed."
         : acceptanceCode === "job_verification_failed"
           ? "Sequence stopped: required machine verification failed. Later steps were not executed."

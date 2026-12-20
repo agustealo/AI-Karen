@@ -1724,6 +1724,28 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
                 authorize_success=authorizer,
             )
 
+        # A request against unresolved inline steps must not reset the previous
+        # result or consume the execution key, even with valid authorization.
+        from ai_karen_engine.persistence.repositories.automation_repository import JobReferenceRecoveryRequired
+        inline = '[{"name":"Legacy inline","primaryAgent":"Configured Agent"}]'
+        await connection.execute("""
+            UPDATE public.automation_jobs SET tasks=$2::jsonb, last_results='[{"historic":true}]',
+                last_error='historic error', status='Failed', last_run_at=now()
+            WHERE job_id=$1
+        """, job_id, inline)
+        unresolved_before = await connection.fetchrow("SELECT * FROM public.automation_jobs WHERE job_id=$1", job_id)
+        legacy_key = uuid.uuid4()
+        with pytest.raises(JobReferenceRecoveryRequired):
+            await claim(str(uuid.uuid4()), key=legacy_key)
+        assert await connection.fetchrow("SELECT * FROM public.automation_jobs WHERE job_id=$1", job_id) == unresolved_before
+        assert await connection.fetchval("""
+            SELECT count(*) FROM public.automation_execution_requests WHERE idempotency_key=$1
+        """, legacy_key) == 0
+        await connection.execute("""
+            UPDATE public.automation_jobs SET tasks='[{"task_id":"task-first"},{"task_id":"task-second"}]',
+                last_results='[]', last_error=NULL, status='Pending', last_run_at=NULL
+            WHERE job_id=$1
+        """, job_id)
         with pytest.raises(PermissionError):
             await claim(str(uuid.uuid4()), authorizer=denied)
         assert (await repo.get_job(job_id, str(tenant), created_by=str(owner)))["status"] == "Pending"

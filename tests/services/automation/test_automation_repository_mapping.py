@@ -261,6 +261,48 @@ async def test_job_consumer_sql_fences_authenticated_tenant_and_creator(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("steps", [
+    [],
+    [{"name": "Inline legacy step"}],
+    [{"task_id": "valid"}, {"task_id": None}],
+    [{"task_id": 123}],
+    [{"task_id": " ambiguous "}],
+])
+async def test_unresolved_job_claim_never_updates_history_or_consumes_request(monkeypatch, steps):
+    class CandidateResult(_EmptyResult):
+        def one_or_none(self):
+            return {"tasks": steps}
+
+    class Session(_ScopedCronSession):
+        async def execute(self, statement, parameters):
+            self.executed.append((str(statement), dict(parameters)))
+            if "SELECT tasks FROM public.automation_jobs" in str(statement):
+                assert "FOR UPDATE" in str(statement)
+                return CandidateResult()
+            return _EmptyResult()
+
+    session = Session()
+
+    @asynccontextmanager
+    async def scoped_transaction(tenant_id, *, user_id=None):
+        assert (tenant_id, user_id) == (TENANT, OWNER)
+        yield session
+
+    async def authorize(transaction):
+        assert transaction is session
+
+    monkeypatch.setattr(automation_repository, "async_transaction_scope", scoped_transaction)
+    with pytest.raises(automation_repository.JobReferenceRecoveryRequired):
+        await SqlAutomationRepository().mark_job_running(
+            "job-a", TENANT, created_by=OWNER, claim_token=str(uuid4()),
+            lease_seconds=60, authorize_claim=authorize, idempotency_key=uuid4(),
+        )
+    assert len(session.executed) == 2
+    assert "automation_execution_requests" in session.executed[0][0]
+    assert "SELECT tasks FROM public.automation_jobs" in session.executed[1][0]
+
+
+@pytest.mark.asyncio
 async def test_legacy_migration_explicitly_retains_tenant_wide_job_lookup(monkeypatch):
     """Migration identity is separately validated; its existing ID check remains valid."""
     session = _ScopedCronSession()

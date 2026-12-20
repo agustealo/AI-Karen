@@ -20,6 +20,7 @@ from ai_karen_engine.services.job_service import (
     JobClaimLost,
     JobNotFoundError,
     JobReviewRequired,
+    JobReferenceRecoveryRequired,
     JobVerificationFailed,
     JobVerificationContractInvalid,
     JobService,
@@ -288,6 +289,10 @@ async def execute_job(
         if exc.execution_id is not None:
             detail["execution_id"] = exc.execution_id
         raise HTTPException(status_code=409, detail=detail) from exc
+    except JobReferenceRecoveryRequired as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": "job_reference_recovery_required", "message": str(exc),
+        }) from exc
     except (JobBusyError, JobClaimLost) as exc:
         raise HTTPException(status_code=409, detail="Job has an active or unreconciled execution") from exc
     except (JobReviewRequired, JobVerificationFailed, JobVerificationContractInvalid) as exc:

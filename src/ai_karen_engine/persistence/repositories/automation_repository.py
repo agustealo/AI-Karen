@@ -270,6 +270,10 @@ def _cron_row(row: Any) -> Dict[str, Any]:
     }
 
 
+class JobReferenceRecoveryRequired(RuntimeError):
+    """Unresolved legacy sequence references must be recovered before a new claim."""
+
+
 class TaskExecutionRequestConflict(RuntimeError):
     """A consumed request cannot admit another execution."""
 
@@ -1441,6 +1445,37 @@ class SqlAutomationRepository:
                 session, tenant_id=tenant_id, created_by=created_by,
                 idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
             )
+            # Before resetting historical results or consuming an execution
+            # request, lock and inspect the actual eligible definition. Both
+            # scheduled and manual execution use this single admission fence.
+            candidate = (await session.execute(text("""
+                SELECT tasks FROM public.automation_jobs
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status IN ('Pending', 'Success', 'Failed')
+                FOR UPDATE
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+            })).mappings().one_or_none()
+            if candidate is None:
+                await self._reject_consumed_execution_request(
+                    session, tenant_id=tenant_id, created_by=created_by,
+                    idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
+                )
+                return None
+            steps = candidate["tasks"]
+            if not isinstance(steps, list) or not steps or any(
+                not isinstance(step, dict)
+                or not isinstance(step.get("task_id"), str)
+                or not step["task_id"].strip()
+                or step["task_id"] != step["task_id"].strip()
+                or len(step["task_id"]) > 128
+                for step in steps
+            ):
+                raise JobReferenceRecoveryRequired(
+                    "Sequence has unresolved saved task references; recover its definition before running"
+                )
             result = await session.execute(text("""
                 UPDATE public.automation_jobs
                 SET status = 'Running',

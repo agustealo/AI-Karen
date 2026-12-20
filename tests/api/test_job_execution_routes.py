@@ -13,6 +13,7 @@ from ai_karen_engine.services.automation.execution import TaskExecutionRequestCo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error_type,code", [
     (jobs.JobReviewRequired, "job_review_required"),
+    (jobs.JobReferenceRecoveryRequired, "job_reference_recovery_required"),
     (jobs.JobVerificationFailed, "job_verification_failed"),
     (jobs.JobVerificationContractInvalid, "job_verification_contract_invalid"),
 ])

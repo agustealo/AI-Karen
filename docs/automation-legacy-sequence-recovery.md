@@ -6,7 +6,9 @@ tasks. Old rows containing inline steps cannot identify the Task Definition
 originally selected by the user. Never infer that identity from a name or agent.
 
 The existing maintenance command now supports a separate PostgreSQL recovery
-mode. It is not an API, scheduler, execution or inference path. Ordinary
+mode. The authorized job-claim transaction refuses unresolved step references
+before consuming a request or clearing historical results, for both manual and
+scheduled admission. It is not an API, scheduler, execution or inference path. Ordinary
 file-backed import remains unchanged. Migration 91 adds an archival field only;
 it does not update existing jobs.
 
