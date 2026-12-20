@@ -1623,11 +1623,17 @@ async def stream_provider_endpoint(
                             if finish_reason is not None:
                                 # OpenAI-compatible usage-only terminal chunks may
                                 # follow finish_reason; any new text is rejected.
+                                # Some live upstreams repeat the identical
+                                # terminal reason on that usage frame; an
+                                # unchanged reason with no content is terminal
+                                # transport noise, while new text or a
+                                # conflicting reason remains a protocol
+                                # failure.
                                 chunk, ending, new_usage, actual_model = _decode_stream_event(
                                     raw_data, expected_model=selected_model,
                                     observed_model=actual_model,
                                 )
-                                if chunk or ending is not None:
+                                if chunk or (ending is not None and ending != finish_reason):
                                     raise ProviderExecutionError("provider_stream_data_after_finish")
                             else:
                                 chunk, ending, new_usage, actual_model = _decode_stream_event(
