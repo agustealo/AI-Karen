@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import json
 from datetime import datetime, time as clock_time, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -433,6 +433,260 @@ class _AtomicScheduleSession:
                 row = None
             return _MappedRows(row)
         raise AssertionError(f"Unexpected automation statement: {sql[:80]}")
+
+
+class _LegacyBundleResult:
+    def __init__(self, row=None):
+        self.row = row
+
+    def mappings(self):
+        return self
+
+    def one_or_none(self):
+        return self.row
+
+    def one(self):
+        if self.row is None:
+            raise AssertionError("Expected a persisted automation row")
+        return self.row
+
+
+class _LegacyBundleSession:
+    def __init__(self, records, *, fail_job_insert=False):
+        self.records = records
+        self.fail_job_insert = fail_job_insert
+        self.statements = []
+
+    @staticmethod
+    def _task_row(params):
+        now = datetime.now(timezone.utc)
+        return {
+            "task_id": params["task_id"],
+            "tenant_id": params["tenant_id"],
+            "created_by": params["created_by"],
+            "name": params["name"],
+            "description": params["description"],
+            "primary_agent": params["primary_agent"],
+            "primary_agent_instructions": params["primary_agent_instructions"],
+            "task_type": params["task_type"],
+            "sub_agents": json.loads(params["sub_agents"]),
+            "acceptance_criteria": params["acceptance_criteria"],
+            "verification_contract": json.loads(params["verification_contract"]),
+            "status": "Pending",
+            "last_run_at": None,
+            "last_error": None,
+            "run_count": 0,
+            "runtime_task_id": None,
+            "execution_id": None,
+            "result_receipt": {},
+            "reviewed_at": None,
+            "reviewed_by": None,
+            "review_note": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    @staticmethod
+    def _job_row(params):
+        now = datetime.now(timezone.utc)
+        return {
+            "job_id": params["job_id"],
+            "tenant_id": params["tenant_id"],
+            "created_by": params["created_by"],
+            "name": params["name"],
+            "description": params["description"],
+            "tasks": json.loads(params["tasks"]),
+            "trigger": params["trigger"],
+            "status": params["status"],
+            "last_results": json.loads(params["last_results"]),
+            "last_run_at": params["last_run_at"],
+            "last_error": params["last_error"],
+            "abandoned_execution_id": params.get("abandoned_execution_id"),
+            "created_at": params["created_at"] or now,
+            "updated_at": params["updated_at"] or now,
+        }
+
+    async def execute(self, statement, params):
+        sql, parameters = str(statement), dict(params)
+        self.statements.append((sql, parameters))
+        if "SELECT * FROM public.automation_tasks" in sql:
+            return _LegacyBundleResult(
+                self.records["tasks"].get(parameters["task_id"])
+            )
+        if "INSERT INTO public.automation_tasks" in sql:
+            row = self._task_row(parameters)
+            self.records["tasks"][parameters["task_id"]] = row
+            return _LegacyBundleResult(row)
+        if "SELECT * FROM public.automation_jobs" in sql:
+            return _LegacyBundleResult(
+                self.records["jobs"].get(parameters["job_id"])
+            )
+        if "INSERT INTO public.automation_jobs" in sql:
+            if self.fail_job_insert:
+                raise RuntimeError("job insert unavailable")
+            row = self._job_row(parameters)
+            self.records["jobs"][parameters["job_id"]] = row
+            return _LegacyBundleResult(row)
+        raise AssertionError(f"Unexpected legacy bundle statement: {sql[:80]}")
+
+
+def _legacy_bundle_task(task_id="task-legacy"):
+    return {
+        "id": task_id,
+        "name": "Legacy step",
+        "description": "Do the legacy step",
+        "primaryAgent": "analyst",
+        "primaryAgentInstructions": "Do the legacy step",
+        "taskType": "legacy_job_step",
+        "subAgents": [],
+        "acceptanceCriteria": "",
+        "verificationContract": {},
+    }
+
+
+def _legacy_bundle_job(task_id="task-legacy", job_id="job-legacy"):
+    return {
+        "id": job_id,
+        "name": "Legacy sequence",
+        "description": "Preserve the sequence",
+        "tasks": [{"task_id": task_id}],
+        "trigger": "Manual Run",
+        "status": "Success",
+        "last_results": [{"success": True}],
+        "last_run": datetime(2026, 12, 19, 12, tzinfo=timezone.utc),
+        "last_error": None,
+        "created_at": datetime(2026, 12, 19, 11, tzinfo=timezone.utc),
+        "updated_at": datetime(2026, 12, 19, 12, tzinfo=timezone.utc),
+        "abandoned_execution_id": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_legacy_bundle_repository_is_atomic_idempotent_and_owner_scoped(monkeypatch):
+    storage = {"tasks": {}, "jobs": {}}
+    scopes = []
+    sessions = []
+    commits = []
+    rollbacks = []
+
+    @asynccontextmanager
+    async def transaction(tenant_id, *, user_id=None):
+        scopes.append((tenant_id, user_id))
+        pending = {kind: dict(rows) for kind, rows in storage.items()}
+        session = _LegacyBundleSession(pending)
+        sessions.append(session)
+        try:
+            yield session
+        except Exception:
+            rollbacks.append(True)
+            raise
+        else:
+            storage.update(pending)
+            commits.append(True)
+
+    monkeypatch.setattr(automation_repository, "async_transaction_scope", transaction)
+    repo = SqlAutomationRepository()
+    task = _legacy_bundle_task()
+    job = _legacy_bundle_job()
+
+    first = await repo.create_legacy_job_bundle(
+        tenant_id=TENANT, created_by=OWNER,
+        task_records=[task], job_record=job,
+    )
+    second = await repo.create_legacy_job_bundle(
+        tenant_id=TENANT, created_by=OWNER,
+        task_records=[task], job_record=job,
+    )
+
+    assert first["already_present"] is False
+    assert second["already_present"] is True
+    assert list(storage["jobs"][job["id"]]["tasks"]) == job["tasks"]
+    assert len(storage["tasks"]) == len(storage["jobs"]) == 1
+    assert commits == [True, True]
+    assert rollbacks == []
+    assert scopes == [(TENANT, OWNER), (TENANT, OWNER)]
+    select_statements = [
+        sql for session in sessions for sql, _ in session.statements
+        if sql.lstrip().upper().startswith("SELECT")
+    ]
+    assert select_statements and all("FOR UPDATE" in sql for sql in select_statements)
+    assert all("tenant_id = CAST(:tenant_id AS uuid)" in sql for sql in select_statements)
+
+    # A same-tenant foreign-owner row is visible under tenant RLS but cannot be
+    # adopted. The transaction must roll back any task/job work and keep the
+    # existing definition untouched.
+    foreign_job = _legacy_bundle_job(job_id="job-foreign")
+    foreign_job_row = _LegacyBundleSession._job_row({
+        "job_id": foreign_job["id"], "tenant_id": TENANT,
+        "created_by": OTHER, "name": foreign_job["name"],
+        "description": foreign_job["description"],
+        "tasks": json.dumps(foreign_job["tasks"]),
+        "trigger": foreign_job["trigger"], "status": foreign_job["status"],
+        "last_results": json.dumps(foreign_job["last_results"]),
+        "last_run_at": foreign_job["last_run"], "last_error": None,
+        "created_at": foreign_job["created_at"],
+        "updated_at": foreign_job["updated_at"],
+    })
+    storage["jobs"][foreign_job["id"]] = foreign_job_row
+    before = dict(storage["jobs"])
+    with pytest.raises(ValueError, match="owned by another principal"):
+        await repo.create_legacy_job_bundle(
+            tenant_id=TENANT, created_by=OWNER,
+            task_records=[_legacy_bundle_task("task-foreign")],
+            job_record=foreign_job,
+        )
+    assert storage["jobs"] == before
+    assert len(rollbacks) == 1
+
+    # A failure after task materialization cannot commit a partial bundle.
+    @asynccontextmanager
+    async def failing_transaction(tenant_id, *, user_id=None):
+        pending = {kind: dict(rows) for kind, rows in storage.items()}
+        yield _LegacyBundleSession(pending, fail_job_insert=True)
+        storage.update(pending)
+
+    monkeypatch.setattr(
+        automation_repository, "async_transaction_scope", failing_transaction,
+    )
+    before = {kind: dict(rows) for kind, rows in storage.items()}
+    with pytest.raises(RuntimeError, match="job insert unavailable"):
+        await repo.create_legacy_job_bundle(
+            tenant_id=TENANT, created_by=OWNER,
+            task_records=[_legacy_bundle_task("task-rollback")],
+            job_record=_legacy_bundle_job("task-rollback", "job-rollback"),
+        )
+    assert storage == before
+
+
+@pytest.mark.asyncio
+async def test_legacy_bundle_normalizes_typed_abandoned_attempt_identity(monkeypatch):
+    storage = {"tasks": {}, "jobs": {}}
+
+    @asynccontextmanager
+    async def transaction(tenant_id, *, user_id=None):
+        pending = {kind: dict(rows) for kind, rows in storage.items()}
+        yield _LegacyBundleSession(pending)
+        storage.update(pending)
+
+    monkeypatch.setattr(automation_repository, "async_transaction_scope", transaction)
+    attempt = str(uuid4())
+    task = _legacy_bundle_task("task-abandoned")
+    job = _legacy_bundle_job("task-abandoned", "job-abandoned")
+    job.update({"status": "Abandoned", "abandoned_execution_id": attempt})
+
+    await SqlAutomationRepository().create_legacy_job_bundle(
+        tenant_id=TENANT, created_by=OWNER,
+        task_records=[task], job_record=job,
+    )
+    storage["jobs"][job["id"]]["abandoned_execution_id"] = UUID(attempt)
+
+    replay = await SqlAutomationRepository().create_legacy_job_bundle(
+        tenant_id=TENANT, created_by=OWNER,
+        task_records=[task], job_record=job,
+    )
+
+    assert replay["already_present"] is True
+    assert storage["jobs"][job["id"]]["abandoned_execution_id"] == UUID(attempt)
 
 
 @pytest.mark.asyncio

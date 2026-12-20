@@ -34,10 +34,22 @@ class JobExecutionRequest(BaseModel):
 
 
 class JobTask(BaseModel):
-    name: str = Field(..., description="Name of the task")
-    agent: str = Field(..., description="Agent assigned to the task")
+    # The browser selects an existing owner-scoped Task Definition. The server
+    # resolves its name and registered primary agent; clients cannot choose an
+    # arbitrary execution agent.
+    task_id: Optional[str] = Field(
+        None, min_length=1, max_length=128,
+        description="Saved Task Definition ID selected for this step",
+    )
     instructions: Optional[str] = Field(
-        None, description="Specific instructions for this step"
+        None, max_length=4000,
+        description="Optional step-local instruction override",
+    )
+    name: Optional[str] = Field(
+        None, description="Server-populated task name; ignored on create",
+    )
+    primaryAgent: Optional[str] = Field(
+        None, description="Server-populated registered primary agent",
     )
 
 
@@ -88,6 +100,8 @@ async def create_job(
         return JobDefinitionResponse(**record)
     except LegacyAutomationMigrationRequired as exc:
         raise _migration_required(exc) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Job creation not authorized") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
