@@ -15,7 +15,7 @@ import os
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -116,15 +116,27 @@ def assert_legacy_job_cutover_complete(path: Optional[Path] = None) -> None:
         )
 
 
-def _parse_datetime(value: Any) -> Optional[datetime]:
+def _parse_datetime(
+    value: Any, *, job_id: str = "", field: str = "",
+) -> Optional[datetime]:
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
-        return value
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
+        parsed = value
+    else:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError as exc:
+            if job_id and field:
+                raise LegacyAutomationMigrationError(
+                    f"Legacy job {job_id} has an invalid {field} timestamp"
+                ) from exc
+            return None
+    if parsed.tzinfo is None:
+        # Legacy JSON had no timezone contract. The persisted automation
+        # schema is UTC-oriented, so make the policy explicit before write.
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def _normalize_agent_mapping(
@@ -292,10 +304,16 @@ def _normalize_legacy_job(
         "trigger": str(raw.get("trigger") or "Manual Run"),
         "status": status,
         "last_results": last_results,
-        "last_run": _parse_datetime(raw.get("last_run")),
+        "last_run": _parse_datetime(
+            raw.get("last_run"), job_id=job_id, field="last_run",
+        ),
         "last_error": raw.get("error") or raw.get("last_error"),
-        "created_at": _parse_datetime(raw.get("created_at")),
-        "updated_at": _parse_datetime(raw.get("updated_at")),
+        "created_at": _parse_datetime(
+            raw.get("created_at"), job_id=job_id, field="created_at",
+        ),
+        "updated_at": _parse_datetime(
+            raw.get("updated_at"), job_id=job_id, field="updated_at",
+        ),
         "abandoned_execution_id": abandoned_execution_id,
     }
     return _LegacyJobBundle(job=job, task_records=tuple(task_records))

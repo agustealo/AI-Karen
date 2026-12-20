@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+from datetime import timezone
 from types import SimpleNamespace
 
 import pytest
@@ -173,6 +174,8 @@ async def test_migration_creates_saved_task_references_and_removes_source_after_
         "analyst", "analyst",
     ]
     assert job["last_results"] == [{"step": "old", "success": True}]
+    assert job["created_at"].tzinfo == timezone.utc
+    assert job["updated_at"].tzinfo == timezone.utc
 
 
 @pytest.mark.asyncio
@@ -233,6 +236,25 @@ async def test_placeholder_agent_requires_explicit_mapping(tmp_path):
             auth_service=FakeAuth(),
             agent_resolver=_resolver,
         )
+    assert source.exists()
+
+
+@pytest.mark.asyncio
+async def test_migration_rejects_malformed_timestamp_and_keeps_source(tmp_path):
+    source = tmp_path / "automation_jobs.json"
+    _write_legacy(source, extra={"created_at": "not-a-timestamp"})
+
+    with pytest.raises(LegacyAutomationMigrationError, match="invalid created_at timestamp"):
+        await migrate_legacy_jobs(
+            tenant_id=TENANT_ID,
+            user_id=USER_ID,
+            source_path=source,
+            repository=FakeRepository(),
+            auth_service=FakeAuth(),
+            agent_mapping={"assistant": "analyst"},
+            agent_resolver=_resolver,
+        )
+
     assert source.exists()
 
 

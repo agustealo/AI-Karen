@@ -128,6 +128,15 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _normalized_uuid(value: Any) -> Optional[str]:
+    if value in (None, ""):
+        return None
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ValueError("Automation attempt identity must be a UUID") from exc
+
+
 def _task_row(row: Any) -> Dict[str, Any]:
     data = dict(row)
     last_run = data.get("last_run_at")
@@ -414,6 +423,7 @@ class SqlAutomationRepository:
         if status not in {"Pending", "Success", "Failed", "Abandoned"}:
             raise ValueError("Legacy job migration received an unsupported status")
         abandoned_execution_id = job_record.get("abandoned_execution_id")
+        normalized_abandoned_execution_id = _normalized_uuid(abandoned_execution_id)
         if status == "Abandoned" and not abandoned_execution_id:
             raise ValueError("Abandoned legacy jobs require an attempt identity")
         if status != "Abandoned" and abandoned_execution_id:
@@ -476,8 +486,8 @@ class SqlAutomationRepository:
                     existing_job["status"] != status,
                     list(existing_job.get("last_results") or []) != list(job_record.get("last_results") or []),
                     (existing_job.get("last_error") or None) != (job_record.get("last_error") or None),
-                    (existing_job.get("abandoned_execution_id") or None)
-                    != (job_record.get("abandoned_execution_id") or None),
+                    _normalized_uuid(existing_job.get("abandoned_execution_id"))
+                    != normalized_abandoned_execution_id,
                 )):
                     raise ValueError("Existing legacy job conflicts with migration payload")
                 job_row = _job_row(existing_job)
@@ -504,8 +514,8 @@ class SqlAutomationRepository:
                 job_row_data = job_row_result.mappings().one()
                 job_row = _job_row(job_row_data)
 
-            if (job_row_data.get("abandoned_execution_id") or None) != (
-                job_record.get("abandoned_execution_id") or None
+            if _normalized_uuid(job_row_data.get("abandoned_execution_id")) != (
+                normalized_abandoned_execution_id
             ):
                 raise ValueError("Legacy job attempt identity verification failed")
 

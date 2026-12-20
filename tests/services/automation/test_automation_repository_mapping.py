@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import json
 from datetime import datetime, time as clock_time, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -501,6 +501,7 @@ class _LegacyBundleSession:
             "last_results": json.loads(params["last_results"]),
             "last_run_at": params["last_run_at"],
             "last_error": params["last_error"],
+            "abandoned_execution_id": params.get("abandoned_execution_id"),
             "created_at": params["created_at"] or now,
             "updated_at": params["updated_at"] or now,
         }
@@ -655,6 +656,37 @@ async def test_legacy_bundle_repository_is_atomic_idempotent_and_owner_scoped(mo
             job_record=_legacy_bundle_job("task-rollback", "job-rollback"),
         )
     assert storage == before
+
+
+@pytest.mark.asyncio
+async def test_legacy_bundle_normalizes_typed_abandoned_attempt_identity(monkeypatch):
+    storage = {"tasks": {}, "jobs": {}}
+
+    @asynccontextmanager
+    async def transaction(tenant_id, *, user_id=None):
+        pending = {kind: dict(rows) for kind, rows in storage.items()}
+        yield _LegacyBundleSession(pending)
+        storage.update(pending)
+
+    monkeypatch.setattr(automation_repository, "async_transaction_scope", transaction)
+    attempt = str(uuid4())
+    task = _legacy_bundle_task("task-abandoned")
+    job = _legacy_bundle_job("task-abandoned", "job-abandoned")
+    job.update({"status": "Abandoned", "abandoned_execution_id": attempt})
+
+    await SqlAutomationRepository().create_legacy_job_bundle(
+        tenant_id=TENANT, created_by=OWNER,
+        task_records=[task], job_record=job,
+    )
+    storage["jobs"][job["id"]]["abandoned_execution_id"] = UUID(attempt)
+
+    replay = await SqlAutomationRepository().create_legacy_job_bundle(
+        tenant_id=TENANT, created_by=OWNER,
+        task_records=[task], job_record=job,
+    )
+
+    assert replay["already_present"] is True
+    assert storage["jobs"][job["id"]]["abandoned_execution_id"] == UUID(attempt)
 
 
 @pytest.mark.asyncio
