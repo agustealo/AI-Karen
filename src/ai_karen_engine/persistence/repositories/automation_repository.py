@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, time as clock_time, timezone
 from zoneinfo import ZoneInfo
@@ -27,6 +28,49 @@ from ai_karen_engine.core.runtime.outcome.store import PostgresOutcomeStore
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 
 _CRON_LEASE_SECONDS = 900
+
+
+def job_machine_verification_receipt(receipt: Any) -> Dict[str, Any]:
+    """Retain only the canonical verifier's bounded, non-goal evidence.
+
+    A schema pass is never independent verification of external work. This
+    projection is shared by the job service and the durable step journal.
+    """
+    if not isinstance(receipt, dict) or receipt.get("independently_verified") is not False:
+        raise ValueError("Invalid job machine verification evidence")
+    status = receipt.get("status")
+    if status == "not_configured":
+        if set(receipt) != {"status", "independently_verified"}:
+            raise ValueError("Unexpected unconfigured verification evidence")
+        return dict(receipt)
+    reason = receipt.get("reason")
+    contract_hash, output_hash = receipt.get("contract_sha256"), receipt.get("output_sha256")
+    if (
+        not isinstance(status, str) or status not in {"passed", "failed"}
+        or not isinstance(reason, str)
+        or receipt.get("contract_version") != "structured-output.v1"
+        or receipt.get("scope") != "runtime_structured_content_only"
+        or not isinstance(contract_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", contract_hash)
+        or (output_hash is not None and (
+            not isinstance(output_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", output_hash)
+        ))
+        or (status == "passed" and (
+            reason != "structured_output_conforms_to_schema" or output_hash is None
+        ))
+        or (status == "failed" and reason not in {
+            "runtime_not_healthy", "structured_output_missing", "structured_output_oversized",
+            "structured_output_not_json", "schema_mismatch",
+        })
+    ):
+        raise ValueError("Invalid job machine verification evidence")
+    projected = {
+        "status": status, "reason": reason, "contract_version": "structured-output.v1",
+        "contract_sha256": contract_hash, "scope": "runtime_structured_content_only",
+        "independently_verified": False,
+    }
+    if output_hash is not None:
+        projected["output_sha256"] = output_hash
+    return projected
 
 # The same SQL and parameter normalization are used by the standalone CRUD and
 # the atomic chat task+schedule commit. Avoid a second persistence authority.
@@ -1379,7 +1423,7 @@ class SqlAutomationRepository:
             SELECT j.status, COALESCE(j.claim_token, j.abandoned_execution_id) AS claim_token,
                    j.claim_expires_at, j.updated_at,
                    statement_timestamp() AS observed_at,
-                   jsonb_array_length(j.tasks) AS step_count,
+                   jsonb_array_length(j.tasks) AS step_count, j.tasks AS job_tasks,
                    e.outcome_id, e.correlation_id, e.payload->'metadata' AS metadata
             FROM public.automation_jobs AS j
             LEFT JOIN public.outcome_records AS e
@@ -1435,6 +1479,12 @@ class SqlAutomationRepository:
             item = evidence.setdefault(index, {})
             if suffix in item:
                 raise ValueError("Duplicate persisted job step phase")
+            task_definition_id = metadata.get("task_definition_id")
+            if task_definition_id is not None and (
+                not isinstance(task_definition_id, str) or not task_definition_id.strip()
+                or task_definition_id != first["job_tasks"][index].get("task_id")
+            ):
+                raise ValueError("Invalid persisted job task definition identity")
             if suffix == "observed":
                 completed, runtime_status = metadata.get("runtime_completed"), metadata.get("runtime_status")
                 if (
@@ -1443,11 +1493,27 @@ class SqlAutomationRepository:
                     or (completed and runtime_status != "ok")
                 ):
                     raise ValueError("Invalid persisted job step observation")
-                item[suffix] = {"runtime_completed": completed, "runtime_status": runtime_status}
+                raw_verification = metadata.get("machine_verification")
+                verification = (
+                    job_machine_verification_receipt(raw_verification)
+                    if raw_verification is not None else None
+                )
+                if verification is not None and (task_definition_id is None or (
+                    verification["status"] == "passed" and runtime_status != "ok"
+                )):
+                    raise ValueError("Invalid persisted job machine verification result")
+                item[suffix] = {"runtime_completed": completed, "runtime_status": runtime_status,
+                                "machine_verification": verification, "task_definition_id": task_definition_id}
             else:
-                if metadata.get("runtime_completed") is not None or metadata.get("runtime_status") is not None:
+                if (metadata.get("runtime_completed") is not None or metadata.get("runtime_status") is not None
+                        or metadata.get("machine_verification") is not None):
                     raise ValueError("Invalid persisted job step dispatch")
-                item[suffix] = True
+                contract_hash = metadata.get("verification_contract_sha256")
+                if contract_hash is not None and (
+                    not isinstance(contract_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", contract_hash)
+                ):
+                    raise ValueError("Invalid persisted job verification contract identity")
+                item[suffix] = {"verification_contract_sha256": contract_hash, "task_definition_id": task_definition_id}
 
         steps = []
         for index in range(first["step_count"]):
@@ -1455,10 +1521,19 @@ class SqlAutomationRepository:
             observation = item.get("observed")
             if observation is not None and not item.get("dispatch"):
                 raise ValueError("Observed job step lacks dispatch evidence")
+            verification = observation["machine_verification"] if observation else None
+            if verification is not None and (
+                verification.get("contract_sha256") != item["dispatch"]["verification_contract_sha256"]
+                or observation["task_definition_id"] != item["dispatch"]["task_definition_id"]
+            ):
+                raise ValueError("Persisted job verification contract mismatch")
             if item and index > 0 and not (
                 evidence.get(index - 1, {}).get("observed", {}).get("runtime_completed") is True
             ):
                 raise ValueError("Persisted job step chain is incomplete")
+            previous_verification = evidence.get(index - 1, {}).get("observed", {}).get("machine_verification")
+            if item and index > 0 and previous_verification is not None and previous_verification["status"] == "failed":
+                raise ValueError("Persisted job step followed failed machine verification")
             step_state = (
                 "runtime_completed" if observation and observation["runtime_completed"]
                 else "runtime_unsuccessful" if observation
@@ -1468,6 +1543,12 @@ class SqlAutomationRepository:
             steps.append({
                 "step_index": index, "state": step_state,
                 "runtime_status": observation["runtime_status"] if observation else None,
+                "machine_verification": verification,
+                "task_definition_id": item.get("dispatch", {}).get("task_definition_id"),
+                # Historical v1 observations without verification remain readable,
+                # but cannot establish acceptance for a fresh completion.
+                "step_accepted": (observation["runtime_completed"] and verification["status"] != "failed")
+                if observation and verification is not None else None,
             })
         return {
             "job_id": job_id, "state": state,
@@ -1487,7 +1568,10 @@ class SqlAutomationRepository:
     async def record_job_step(
         self, job_id: str, tenant_id: str, *, created_by: str,
         claim_token: str, step_index: int, phase: str,
+        task_definition_id: str,
         runtime_status: Optional[str] = None, runtime_completed: Optional[bool] = None,
+        verification_contract_sha256: Optional[str] = None,
+        machine_verification: Optional[Dict[str, Any]] = None,
         authorize_start: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
     ) -> bool:
         """Append redacted, attempt-scoped step evidence under the live job fence.
@@ -1497,16 +1581,27 @@ class SqlAutomationRepository:
         """
         if type(step_index) is not int or step_index < 0:
             raise ValueError("Invalid job step index")
+        if not isinstance(task_definition_id, str) or not task_definition_id.strip():
+            raise ValueError("Invalid job step task definition reference")
         if phase == "dispatch":
-            if not callable(authorize_start) or runtime_status is not None or runtime_completed is not None:
+            if (not callable(authorize_start) or runtime_status is not None or runtime_completed is not None
+                    or machine_verification is not None
+                    or (verification_contract_sha256 is not None and (
+                        not isinstance(verification_contract_sha256, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", verification_contract_sha256)
+                    ))):
                 raise ValueError("Job step dispatch requires fresh authorization only")
         elif phase == "observed":
             if (
                 authorize_start is not None or type(runtime_completed) is not bool
                 or runtime_status not in ("ok", "degraded", "error", "gate")
                 or (runtime_completed and runtime_status != "ok")
+                or verification_contract_sha256 is not None
             ):
                 raise ValueError("Invalid observed job runtime result")
+            machine_verification = job_machine_verification_receipt(machine_verification)
+            if machine_verification["status"] == "passed" and runtime_status != "ok":
+                raise ValueError("Unhealthy runtime cannot pass machine verification")
         else:
             raise ValueError("Invalid job step evidence phase")
         token = str(uuid.UUID(claim_token))
@@ -1517,7 +1612,8 @@ class SqlAutomationRepository:
             if authorize_start is not None:
                 await authorize_start(session)
             locked = (await session.execute(text("""
-                SELECT job_id FROM public.automation_jobs
+                SELECT tasks->CAST(:step_index AS integer)->>'task_id' AS task_definition_id
+                FROM public.automation_jobs
                 WHERE job_id = :job_id
                   AND tenant_id = CAST(:tenant_id AS uuid)
                   AND created_by = CAST(:created_by AS uuid)
@@ -1529,13 +1625,15 @@ class SqlAutomationRepository:
             """), {
                 "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
                 "claim_token": token, "step_index": step_index,
-            })).scalar_one_or_none()
+            })).mappings().one_or_none()
             if locked is None:
                 return False
+            if locked["task_definition_id"] != task_definition_id:
+                raise ValueError("Job step task definition reference changed or is missing")
 
-            async def has_evidence(outcome_id: str, required_phase: str, *, completed: bool = False) -> bool:
+            async def step_evidence(outcome_id: str, required_phase: str, *, completed: bool = False) -> Any:
                 return (await session.execute(text("""
-                    SELECT outcome_id FROM public.outcome_records
+                    SELECT payload->'metadata' FROM public.outcome_records
                     WHERE outcome_id = :outcome_id
                       AND tenant_id = CAST(:tenant_id AS uuid)
                       AND user_id = CAST(:created_by AS uuid)
@@ -1544,21 +1642,29 @@ class SqlAutomationRepository:
                       AND payload->>'execution_id' = :execution_id
                       AND payload->'metadata'->>'receipt_version' = 'automation-job-step.v1'
                       AND payload->'metadata'->>'event_type' = :event_type
-                      AND (NOT :completed OR payload->'metadata'->>'runtime_completed' = 'true')
+                      AND (NOT :completed OR (
+                          payload->'metadata'->>'runtime_completed' = 'true'
+                          AND payload->'metadata'->'machine_verification'->>'status' IN ('passed', 'not_configured')
+                      ))
                 """), {
                     "outcome_id": outcome_id, "tenant_id": tenant_id,
                     "created_by": created_by, "trajectory_id": f"job:{job_id}",
                     "execution_id": token, "event_type": f"automation.job.step.{required_phase}",
                     "completed": completed,
-                })).scalar_one_or_none() is not None
+                })).scalar_one_or_none()
 
             if phase == "observed":
-                if not await has_evidence(f"{prefix}_dispatch", "dispatch"):
+                dispatch = await step_evidence(f"{prefix}_dispatch", "dispatch")
+                if dispatch is None:
                     raise ValueError("Job step has no durable dispatch evidence")
+                if machine_verification.get("contract_sha256") != dispatch.get("verification_contract_sha256"):
+                    raise ValueError("Job step verification does not match dispatched contract")
+                if dispatch.get("task_definition_id") != task_definition_id:
+                    raise ValueError("Job step task definition does not match dispatched reference")
             elif step_index > 0:
                 previous = f"out_job_step_{token.replace('-', '')}_{step_index - 1}_observed"
-                if not await has_evidence(previous, "observed", completed=True):
-                    raise ValueError("Previous job step has no completed runtime evidence")
+                if not await step_evidence(previous, "observed", completed=True):
+                    raise ValueError("Previous job step has no accepted runtime and verification evidence")
 
             await PostgresOutcomeStore.append_in_transaction(session, {
                 "outcome_id": f"{prefix}_{phase}",
@@ -1572,8 +1678,11 @@ class SqlAutomationRepository:
                     "event_type": f"automation.job.step.{phase}",
                     "receipt_version": "automation-job-step.v1",
                     "step_index": step_index,
+                    "task_definition_id": task_definition_id,
                     "runtime_status": runtime_status,
                     "runtime_completed": runtime_completed,
+                    "verification_contract_sha256": verification_contract_sha256,
+                    "machine_verification": machine_verification,
                     "independently_verified": False,
                 },
             })
@@ -1624,7 +1733,7 @@ class SqlAutomationRepository:
             }]
             if status == "Success" and (
                 not steps or len(observed) != len(steps)
-                or any(step["state"] != "runtime_completed" for step in steps)
+                or any(step["step_accepted"] is not True for step in steps)
             ):
                 return None
             # A caller's terminal projection must agree with observed evidence.
@@ -1633,6 +1742,9 @@ class SqlAutomationRepository:
                 or result.get("runtime_task_id") != f"job:{token}:step:{step['step_index']}"
                 or result.get("status") != step["runtime_status"]
                 or result.get("success") is not (step["state"] == "runtime_completed")
+                or result.get("machine_verification") != step["machine_verification"]
+                or result.get("accepted") is not step["step_accepted"]
+                or (step["task_definition_id"] is not None and result.get("task_definition_id") != step["task_definition_id"])
                 for result, step in zip(results, observed)
             ):
                 return None

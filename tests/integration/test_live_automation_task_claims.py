@@ -1704,7 +1704,7 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         await connection.execute((migrations / "20261203040000_84_automation_job_abandonment.sql").read_text(encoding="utf-8"))
         await connection.execute("""
             INSERT INTO public.automation_jobs (job_id, tenant_id, created_by, name, description, tasks)
-            VALUES ($1, $2, $3, 'Proof job', 'Proof', '[{"name":"First"},{"name":"Second"}]'::jsonb)
+            VALUES ($1, $2, $3, 'Proof job', 'Proof', '[{"task_id":"task-first"},{"task_id":"task-second"}]'::jsonb)
         """, job_id, tenant, owner)
 
         async def denied(session):
@@ -1777,25 +1777,57 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
         assert await finish(winner) is None
         assert await finish(successor) is None
 
-        async def step(token, index, phase, *, actor=owner, authorizer=_fixture_authorize_claim):
+        no_verification = {"status": "not_configured", "independently_verified": False}
+
+        async def step(token, index, phase, *, actor=owner, authorizer=_fixture_authorize_claim,
+                       contract_hash=None, verification=None, task_id=None):
             return await repo.record_job_step(
                 job_id, str(tenant), created_by=str(actor), claim_token=token,
                 step_index=index, phase=phase,
-                **({"authorize_start": authorizer} if phase == "dispatch" else {
+                task_definition_id=task_id or ("task-first", "task-second")[index],
+                **({"authorize_start": authorizer, "verification_contract_sha256": contract_hash} if phase == "dispatch" else {
                     "runtime_status": "ok", "runtime_completed": True,
+                    "machine_verification": no_verification if verification is None else verification,
                 }),
             )
 
-        assert await step(successor, 0, "dispatch")
+        # A successful runtime result is not necessarily an accepted step.
+        # Bind the actual verifier commitment to the dispatch, reject a forged
+        # absent contract, and enforce advancement inside PostgreSQL fencing.
+        from ai_karen_engine.core.runtime.task_output_verification import assess_structured_output
+        contract = {"version": "structured-output.v1", "schema": {"type": "object", "required": ["approved"]}}
+        failed_verification = assess_structured_output(contract, {}, runtime_status="ok", degraded=False)
+        with pytest.raises(ValueError, match="reference changed"):
+            await step(successor, 0, "dispatch", task_id="task-second")
+        assert await step(successor, 0, "dispatch", contract_hash=failed_verification["contract_sha256"])
+        with pytest.raises(ValueError, match="does not match dispatched contract"):
+            await step(successor, 0, "observed")
+        assert await step(successor, 0, "observed", verification=failed_verification)
+        with pytest.raises(ValueError, match="Previous job step"):
+            await step(successor, 1, "dispatch")
+        rejected_result = {"runtime_task_id": f"job:{successor}:step:0", "status": "ok", "success": True,
+                           "task_definition_id": "task-first", "accepted": False, "machine_verification": failed_verification}
+        assert await finish(successor, results=[rejected_result]) is None
+        assert await finish(successor, status="Failed", results=[{**rejected_result, "accepted": True}]) is None
+        assert await finish(successor, status="Failed", results=[rejected_result])
+        successor = str(uuid.uuid4())
+        assert await claim(successor)
+
+        verified = assess_structured_output(contract, {"approved": True}, runtime_status="ok", degraded=False)
+        assert verified["status"] == "passed"
+        assert await step(successor, 0, "dispatch", contract_hash=verified["contract_sha256"])
         assert await finish(successor, status="Failed") is None
-        assert await step(successor, 0, "observed")
+        assert await step(successor, 0, "observed", verification=verified)
         assert await finish(successor) is None
         assert await step(successor, 1, "dispatch")
         assert await step(successor, 1, "observed")
-        results = [{"runtime_task_id": f"job:{successor}:step:{index}", "status": "ok", "success": True}
-                   for index in range(2)]
+        results = [{"runtime_task_id": f"job:{successor}:step:{index}", "status": "ok", "success": True,
+                    "task_definition_id": task_id, "accepted": True,
+                    "machine_verification": verified if index == 0 else no_verification}
+                   for index, task_id in enumerate(("task-first", "task-second"))]
         assert await finish(successor, results=list(reversed(results))) is None
         assert await finish(successor, results=[{**results[0], "success": False}, results[1]]) is None
+        assert await finish(successor, results=[{**results[0], "task_definition_id": "task-second"}, results[1]]) is None
         await connection.execute("""
             ALTER TABLE public.outcome_records ADD CONSTRAINT reject_job_terminal
             CHECK (payload->'metadata'->>'event_type' <> 'automation.job.execution_terminal') NOT VALID

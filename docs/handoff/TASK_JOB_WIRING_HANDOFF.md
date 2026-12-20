@@ -399,3 +399,60 @@ The following are still intentionally open:
 **Unit/contract evidence:** focused and full exact-head CI passed.  
 **Live consumer evidence:** not yet available; browser/database journey remains required.  
 **Next owner priority:** provision the real signed-in browser journey, then close the chat sequence product decision without adding a competing runtime or store.
+
+## 2026-12-20 integration reconciliation and acceptance-gating candidate
+
+The preceding status is historical. #1618 was merged into `main` at
+`ea86458aeee6d326b2b38b86e57fa05fe5471b0c`; live main at this audit is
+`84fb132f6012fdd6834c6ac0c0760853079b23f2`. The merged #1618 also added
+an owner-bound, atomic legacy **file** import. This is not a conversion of
+previously persisted PostgreSQL inline job steps. Do not infer a task ID from
+the old display name/placeholder agent, delete old definitions, or re-run
+interrupted attempts. The existing database-row conversion remains separate.
+
+The sequence acceptance candidate reuses `JobService`, the canonical task
+adapter and `assess_structured_output`, and extends the existing fenced job
+step journal. It distinguishes observed runtime completion from advancement:
+
+- Preflight all saved tasks under the existing job claim, then re-resolve each
+  step immediately before its dispatch. A step executes the resolved saved
+  definition snapshot; later changes apply at the next resolution, not to an
+  already-dispatched step. Missing definitions and invalid contracts stop the
+  chain. No second runtime or standalone task claim is introduced.
+- A valid configured structured-output contract is committed by its canonical
+  digest at dispatch, and the actual runtime observation is evaluated against
+  that snapshot. The journal binds the task reference, contract digest and
+  redacted verification evidence to the existing step/attempt identity. An
+  OK runtime answer with missing or invalid structured output is a completed
+  runtime observation but a failed acceptance gate: it cannot dispatch the
+  next step or publish successful job completion. A schema pass does not verify
+  external work. Historical observations without verification remain readable
+  but do not confer new step acceptance.
+- Unattended sequences do not yet support a durable, resumable human-review
+  state. Explicit human acceptance criteria therefore reject creation and stop
+  previously saved sequences before such a task runs. Preflight prevents known
+  review-required later steps from causing an unnecessary partial run; the
+  step-boundary recheck handles subsequent edits. Run these tasks in the
+  existing Task Management review path instead. The Jobs UI communicates this
+  restriction and reports known verification failures separately from unknown
+  transport outcomes. Do not claim that resumable review is implemented.
+
+Source tests cover valid/missing/mismatched output, invalid contracts, mutation
+of the runtime payload, review-required steps and edits after preflight. The
+existing disposable PostgreSQL claim/evidence proof additionally requires
+exact task and contract identity, rejects a failed verification before onward
+dispatch, and refuses inconsistent terminal projections. That real DB proof
+and frontend interaction tests require fresh CI; local source/fixture results
+alone do not establish a live installation or signed-in browser acceptance.
+The broader local source suite ran 242 passing tests and two failing legacy
+TasksPage source-string assertions (`test_automation_workflow_ui_contract.py`).
+The exact same two failures reproduce on the unmodified current main tree
+(7 passed, 2 failed in that file); neither TasksPage nor those assertions was
+changed. The API inventory/OpenAPI baseline remains separately checked. Do not
+treat the inherited failures as passes or change their assertions to unblock
+this sequence candidate.
+
+Still open: owner-scoped conversion of existing PostgreSQL inline rows,
+durable resumable human-review steps, governed chat-to-job composition and
+authenticated end-to-end consumer acceptance. Preserve release gates and
+`PRODUCTION_HOLD=true`.

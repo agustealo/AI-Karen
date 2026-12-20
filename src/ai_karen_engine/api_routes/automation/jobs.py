@@ -19,6 +19,9 @@ from ai_karen_engine.services.job_service import (
     JobBusyError,
     JobClaimLost,
     JobNotFoundError,
+    JobReviewRequired,
+    JobVerificationFailed,
+    JobVerificationContractInvalid,
     JobService,
     LegacyAutomationMigrationRequired,
     get_job_service,
@@ -51,6 +54,7 @@ class JobTask(BaseModel):
     primaryAgent: Optional[str] = Field(
         None, description="Server-populated registered primary agent",
     )
+    review_required: Optional[bool] = Field(None, description="Server-populated human review requirement")
 
 
 class JobDefinitionRequest(BaseModel):
@@ -66,12 +70,28 @@ class JobDefinitionResponse(JobDefinitionRequest):
     id: str
     created_at: datetime
     status: str = "Pending"
+    last_acceptance_failure: Optional[Literal[
+        "JobReviewRequired", "JobVerificationFailed", "JobVerificationContractInvalid",
+    ]] = None
+
+
+class JobMachineVerificationResponse(BaseModel):
+    status: Literal["not_configured", "passed", "failed"]
+    independently_verified: Literal[False]
+    reason: Optional[str] = None
+    contract_version: Optional[Literal["structured-output.v1"]] = None
+    contract_sha256: Optional[str] = None
+    scope: Optional[Literal["runtime_structured_content_only"]] = None
+    output_sha256: Optional[str] = None
 
 
 class JobStepEvidenceResponse(BaseModel):
     step_index: int
+    task_definition_id: Optional[str] = None
     state: Literal["runtime_completed", "runtime_unsuccessful", "dispatch_without_result", "no_recorded_dispatch"]
     runtime_status: Optional[Literal["ok", "degraded", "error", "gate"]] = None
+    step_accepted: Optional[bool] = None
+    machine_verification: Optional[JobMachineVerificationResponse] = None
 
 
 class JobInterruptionEvidenceResponse(BaseModel):
@@ -89,6 +109,15 @@ def _migration_required(exc: LegacyAutomationMigrationRequired) -> HTTPException
     return HTTPException(status_code=409, detail=str(exc))
 
 
+def _acceptance_error(exc: JobExecutionError) -> HTTPException:
+    code = {
+        JobReviewRequired: "job_review_required",
+        JobVerificationFailed: "job_verification_failed",
+        JobVerificationContractInvalid: "job_verification_contract_invalid",
+    }[type(exc)]
+    return HTTPException(status_code=409, detail={"code": code, "message": str(exc)})
+
+
 @router.post("/", response_model=JobDefinitionResponse)
 async def create_job(
     request: JobDefinitionRequest,
@@ -100,6 +129,8 @@ async def create_job(
         return JobDefinitionResponse(**record)
     except LegacyAutomationMigrationRequired as exc:
         raise _migration_required(exc) from exc
+    except (JobReviewRequired, JobVerificationContractInvalid) as exc:
+        raise _acceptance_error(exc) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Job creation not authorized") from exc
     except ValueError as exc:
@@ -259,6 +290,8 @@ async def execute_job(
         raise HTTPException(status_code=409, detail=detail) from exc
     except (JobBusyError, JobClaimLost) as exc:
         raise HTTPException(status_code=409, detail="Job has an active or unreconciled execution") from exc
+    except (JobReviewRequired, JobVerificationFailed, JobVerificationContractInvalid) as exc:
+        raise _acceptance_error(exc) from exc
     except JobExecutionError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:

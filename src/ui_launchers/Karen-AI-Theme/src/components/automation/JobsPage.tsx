@@ -26,6 +26,8 @@ type JobEvidence = {
     step_index: number;
     state: "runtime_completed" | "runtime_unsuccessful" | "dispatch_without_result" | "no_recorded_dispatch";
     runtime_status: string | null;
+    step_accepted?: boolean | null;
+    machine_verification?: { status: "not_configured" | "passed" | "failed"; independently_verified: false } | null;
   }>;
   independently_verified: false;
 };
@@ -53,6 +55,7 @@ interface Job {
   trigger?: string;
   status?: string;
   created_at?: string;
+  last_acceptance_failure?: "JobReviewRequired" | "JobVerificationFailed" | "JobVerificationContractInvalid" | null;
 }
 
 interface JobTask {
@@ -60,6 +63,7 @@ interface JobTask {
   name?: string | null;
   primaryAgent?: string | null;
   instructions?: string | null;
+  review_required?: boolean | null;
 }
 
 interface Task {
@@ -68,6 +72,7 @@ interface Task {
   description?: string;
   instructions?: string;
   primaryAgent?: string;
+  acceptanceCriteria?: string;
 }
 import {
   Dialog,
@@ -202,7 +207,7 @@ export default function SequencesPage() {
   const [tempInstructions, setTempInstructions] = React.useState("");
 
   const handleAddTaskToJob = (task: Task) => {
-    if (!verifiedTasks || formOwner !== principal) return;
+    if (!verifiedTasks || formOwner !== principal || task.acceptanceCriteria?.trim()) return;
     setNewJobTasks([...newJobTasks, {
       name: task.name,
       instructions: task.instructions || '',
@@ -245,7 +250,9 @@ export default function SequencesPage() {
       if (!current()) return;
       if (result.job_id !== id || !(result.state in evidenceStates) ||
           !Array.isArray(result.steps) || result.independently_verified !== false ||
-          !result.steps.every(step => step.state in stepEvidenceStates)) {
+          !result.steps.every(step => step.state in stepEvidenceStates &&
+            (!step.machine_verification || (step.machine_verification.independently_verified === false &&
+              ["not_configured", "passed", "failed"].includes(step.machine_verification.status))))) {
         throw new Error("Invalid execution evidence");
       }
       setEvidence({ scope, jobId: id, loading: false, result });
@@ -309,7 +316,9 @@ export default function SequencesPage() {
       setErrorMsg("Sign in to manage jobs.");
       return;
     }
-    if (!user?.tenant_id || !user.user_id || ["Running", "Abandoned"].includes(jobs.find(job => job.id === id)?.status ?? "")) return;
+    const job = jobs.find(item => item.id === id);
+    if (!user?.tenant_id || !user.user_id || !job || ["Running", "Abandoned"].includes(job.status ?? "") ||
+        job.tasks?.some(task => task.review_required)) return;
     const actionPrincipal = principal;
     const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
     if (!scope || !isCurrentApiPrincipalScope(scope)) return;
@@ -333,13 +342,21 @@ export default function SequencesPage() {
       const response = error as { status?: number; details?: { detail?: { code?: string } } } | null;
       const consumed = response?.status === 409 &&
         response.details?.detail?.code === "execution_request_consumed";
+      const acceptanceCode = response?.status === 409 ? response.details?.detail?.code : undefined;
+      const acceptanceMessage = acceptanceCode === "job_review_required"
+        ? "Sequence stopped: a saved task requires human review. Run that task in Task Management. Earlier steps may already have executed."
+        : acceptanceCode === "job_verification_failed"
+          ? "Sequence stopped: required machine verification failed. Later steps were not executed."
+          : acceptanceCode === "job_verification_contract_invalid"
+            ? "Sequence stopped: a saved task's verification contract is invalid. Correct its definition before running again."
+            : undefined;
       setRunNotice({ scope, jobId: id,
-        retryKey: consumed ? undefined : idempotencyKey,
+        retryKey: consumed || acceptanceMessage ? undefined : idempotencyKey,
         message: consumed
           ? "The original job request is already consumed. No additional execution was started."
-          : idempotencyKey
+          : acceptanceMessage ?? (idempotencyKey
             ? "Job execution outcome is unverified. Check the saved job status or retry the same request."
-            : "A secure execution request identity could not be created. No execution request was sent." });
+            : "A secure execution request identity could not be created. No execution request was sent.") });
       await fetchJobs(scope);
     } finally {
       executionRequests.current.delete(key);
@@ -384,6 +401,16 @@ export default function SequencesPage() {
       fetchJobs();
     } catch (err: unknown) {
       if (principalRef.current !== actionPrincipal) return;
+      const response = err as { status?: number; details?: { detail?: { code?: string } } } | null;
+      if (response?.status === 409 && response.details?.detail?.code === "job_review_required") {
+        setErrorMsg("A selected task now requires human review. Refresh the task list and run it in Task Management instead.");
+        await fetchTasks();
+        return;
+      }
+      if (response?.status === 409 && response.details?.detail?.code === "job_verification_contract_invalid") {
+        setErrorMsg("A selected task has an invalid verification contract. Correct it in Task Management before saving the sequence.");
+        return;
+      }
       alert("Failed to create job: " + (err instanceof Error ? err.message : String(err)));
     }
   };
@@ -437,7 +464,7 @@ export default function SequencesPage() {
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
-                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned"}
+                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required)}
                           onClick={() => handleExecuteJob(job.id)}>
                           <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
@@ -450,6 +477,10 @@ export default function SequencesPage() {
                   </div>
                 </CardHeader>
                 <CardContent>
+                  {job.tasks?.some(task => task.review_required) && <p role="status" className="text-xs mb-2">Human review required. Run review-required tasks in Task Management; this sequence cannot run unattended.</p>}
+                  {job.last_acceptance_failure === "JobVerificationFailed" && <p role="status" className="text-xs mb-2">Last run stopped at a failed machine output check; later steps were not executed.</p>}
+                  {job.last_acceptance_failure === "JobVerificationContractInvalid" && <p role="status" className="text-xs mb-2">Last run stopped because a saved task has an invalid verification contract.</p>}
+                  {job.last_acceptance_failure === "JobReviewRequired" && <p role="status" className="text-xs mb-2">Last run stopped because a saved task required human review.</p>}
                   {pendingRuns.has(runKey(job.id)) && <p role="status" className="text-xs mb-2">Execution request in progress. Waiting for the backend response.</p>}
                   {(job.status === "Running" || job.status === "Abandoned") && (
                     <div className="mb-3 space-y-2">
@@ -468,7 +499,10 @@ export default function SequencesPage() {
                               {evidence.result.coverage === "unavailable" &&
                                 <p>No current claim evidence is available.</p>}
                               {evidence.result.steps.map(step => (
-                                <p key={step.step_index}>Step {step.step_index + 1}: {stepEvidenceStates[step.state]}</p>
+                                <p key={step.step_index}>Step {step.step_index + 1}: {stepEvidenceStates[step.state]}
+                                  {step.machine_verification?.status === "failed" && " — machine verification failed"}
+                                  {step.machine_verification?.status === "passed" && " — output schema passed (external work unverified)"}
+                                </p>
                               ))}
                               {evidence.result.state === "expired_unreconciled" &&
                                 evidence.result.reconciliation_revision && (
@@ -604,9 +638,11 @@ export default function SequencesPage() {
                                             <p className="text-sm font-medium">{task.name}</p>
                                         </div>
                                         <p className="text-xs text-muted-foreground mt-1 pl-7 truncate">{task.description}</p>
+                                        {task.acceptanceCriteria?.trim() && <p className="text-xs text-muted-foreground mt-1 pl-7">Requires human review; run in Task Management.</p>}
                                     </div>
                                     <Button 
                                     size="sm"
+                                    disabled={!!task.acceptanceCriteria?.trim()}
                                     onClick={() => handleAddTaskToJob(task)}
                                     variant="secondary"
                                     >

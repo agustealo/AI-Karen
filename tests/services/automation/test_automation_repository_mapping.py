@@ -10,6 +10,7 @@ from ai_karen_engine.persistence.repositories import automation_repository
 from ai_karen_engine.persistence.repositories.automation_repository import (
     SqlAutomationRepository,
     _cron_row,
+    job_machine_verification_receipt,
 )
 from ai_karen_engine.services.automation.definitions import (
     AutomationDefinitionError,
@@ -18,6 +19,34 @@ from ai_karen_engine.services.automation.definitions import (
     AutomationNotFoundError,
 )
 from ai_karen_engine.services.job_service import JobNotFoundError, JobService
+
+
+@pytest.mark.parametrize("receipt", [
+    None,
+    {"status": "passed", "independently_verified": False},
+    {"status": "not_configured", "independently_verified": True},
+    {"status": "not_configured", "independently_verified": False, "contract_sha256": "a" * 64},
+    {"status": "passed", "independently_verified": False, "contract_version": "structured-output.v1",
+     "scope": "runtime_structured_content_only", "reason": "structured_output_conforms_to_schema",
+     "contract_sha256": "a" * 64},
+])
+def test_job_machine_verification_rejects_unbound_or_overclaimed_evidence(receipt):
+    with pytest.raises(ValueError, match="verification evidence"):
+        job_machine_verification_receipt(receipt)
+
+
+def test_job_machine_verification_projection_does_not_retain_model_output_or_schema_paths():
+    from ai_karen_engine.core.runtime.task_output_verification import assess_structured_output
+
+    contract = {"version": "structured-output.v1", "schema": {
+        "type": "object", "properties": {"expected": {"type": "boolean"}}, "required": ["expected"],
+    }}
+    raw = assess_structured_output(contract, {"expected": "untrusted payload"}, runtime_status="ok", degraded=False)
+    projected = job_machine_verification_receipt(raw)
+    assert projected["status"] == "failed" and projected["reason"] == "schema_mismatch"
+    assert projected["contract_sha256"] == raw["contract_sha256"]
+    assert projected["output_sha256"] == raw["output_sha256"]
+    assert "violation_paths" not in projected and "untrusted payload" not in json.dumps(projected)
 
 
 def test_disabled_cron_record_reports_disabled_next_run():
