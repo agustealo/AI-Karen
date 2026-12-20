@@ -352,12 +352,50 @@ Do not mark this slice complete until all are true:
 - Cross-account isolation, signed-out denial, replay, failure, cancellation and interruption recovery are proven.
 - `PRODUCTION_HOLD=true` remains until the broader release gates are independently satisfied.
 
+## First-pass implementation and proof
+
+PR [#1618](https://github.com/agustealo/AI-Karen/pull/1618) implements the first wiring slice on branch `fix/task-job-reference-wiring-20261219`, exact head `c8edc9c4bb099612454caf8b74f1562ef89aed0f`.
+
+Implemented:
+
+- Jobs UI submits selected `task_id` values in order; it no longer sends the placeholder `"Configured Agent"`.
+- Job creation requires owner/tenant-scoped saved Task Definitions and rejects missing, unknown, unavailable or unauthorized references.
+- Display names and registered primary agents are server-resolved; forged browser name/agent fields are ignored.
+- Job execution resolves each saved Task Definition at the step boundary, uses a job-scoped runtime identity, and preserves the existing claim, heartbeat, idempotency and evidence path.
+- Step results carry the referenced Task Definition ID.
+- Backend regression tests cover normalized reference persistence, forged-field rejection, missing/unknown references and runtime resolution.
+
+Exact-head proof:
+
+| Gate | Result |
+|---|---|
+| Automation Authority Gate | Passed |
+| Live PostgreSQL Profile Memory Proof | Passed |
+| DEV_FAST focused validation | Passed |
+| Frontend fast validation | Passed |
+| Main Quality Gate | Passed |
+| Production First-Boot Smoke | Passed |
+| First-Boot Acceptance | Passed |
+
+The first pass is therefore source- and CI-proven for the repaired Task Definition -> Sequence Job wiring. It has not been merged or deployed, and `PRODUCTION_HOLD=true` remains in force.
+
+## Remaining completion gates
+
+The following are still intentionally open:
+
+- Real signed-in browser proof for creating, executing, failing, interrupting and recovering a two-task sequence through the Jobs UI.
+- Cross-account and signed-out browser proof for task/job/receipt isolation.
+- A frontend interaction assertion for the actual create request payload and canonical readback; current source and full frontend CI are green, but the live browser journey remains the stronger proof.
+- A product decision and implementation for chat-created multi-step sequences. Current governed chat supports standalone saved tasks and recurring daily tasks, but does not create multi-step Jobs.
+- Job definition versioning/pinning policy and explicit handling of edits/deleted referenced tasks.
+- A final independent review and merge decision.
+
 ## Current status
 
-**Source wiring:** partially complete.  
-**Task definitions:** mostly wired, with governed chat and UI paths present.  
-**Jobs/sequences:** durable execution and fencing exist, but task reuse is not wired.  
-**Chat sequence authoring:** absent from the current governed capability set.  
-**Unit/contract evidence:** substantial but incomplete for the real task-reference journey.  
-**Live consumer evidence:** not available from this audit environment.  
-**Next owner priority:** repair the Job Definition contract and UI payload first, then add the vertical tests and real browser journey.
+**Source wiring:** first pass complete for Task Definition -> Sequence Job references.  
+**Task definitions:** wired through UI, governed chat, PostgreSQL authority and canonical runtime paths.  
+**Jobs/sequences:** selected saved Task Definitions are now persisted as references and resolved at execution time; fencing, idempotency and evidence remain in the existing job authority.  
+**Chat sequence authoring:** absent from the current governed capability set; either implement it through the same JobService authority or explicitly exclude it from V1.  
+**Unit/contract evidence:** focused and full exact-head CI passed.  
+**Live consumer evidence:** not yet available; browser/database journey remains required.  
+**Next owner priority:** provision the real signed-in browser journey, then close the chat sequence product decision without adding a competing runtime or store.
