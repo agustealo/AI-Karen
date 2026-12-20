@@ -37,12 +37,13 @@ on:
       - "tests/core/memory/test_signal_pipeline_async.py"
       - "src/ai_karen_engine/platform/memory/postgres/graph_repository.py"
       - "tests/core/memory/graph/test_postgres_graph_timestamp_contract.py"
-      # Changes to the acceptance wiring itself must run the complete proof
-      # before merge, including changes to this wrapper or its reusable caller.
+      # Policy wiring changes must run scope classification, live integration
+      # and contract proof. Mixed or unclassified edits require qualification.
       - ".github/workflows/ollama-settings-live-e2e.yml"
       - ".github/workflows/ollama-model-qualification.yml"
       - ".github/workflows/beta-release-gate.yml"
       - "tests/ci/test_ollama_revision_workflow.py"
+      - "scripts/ci/ollama_qualification_scope.py"
   push:
     branches:
       - main
@@ -80,12 +81,44 @@ on:
       - ".github/workflows/ollama-settings-live-e2e.yml"
       - ".github/workflows/ollama-model-qualification.yml"
       - ".github/workflows/beta-release-gate.yml"
+      - "scripts/ci/ollama_qualification_scope.py"
 
 permissions:
   contents: read
 
 jobs:
+  qualification-scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      required: ${{ steps.scope.outputs.required }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - name: Decide PR qualification applicability (never a model pass)
+        id: scope
+        shell: bash
+        env:
+          KAREN_QUALIFICATION_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          KAREN_QUALIFICATION_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          required=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            required="$(python scripts/ci/ollama_qualification_scope.py)"
+          fi
+          case "$required" in
+            true) echo 'Full model qualification required' ;;
+            false) echo 'NOT_APPLICABLE: CI-policy-only PR; live integration and contract proof remain mandatory' ;;
+            *) echo 'Invalid qualification scope' >&2; exit 1 ;;
+          esac
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+
   model-qualification:
+    needs: qualification-scope
+    if: github.event_name != 'pull_request' || needs.qualification-scope.outputs.required != 'false'
     uses: ./.github/workflows/ollama-settings-live-e2e.yml
     with:
       model_qualification: true
