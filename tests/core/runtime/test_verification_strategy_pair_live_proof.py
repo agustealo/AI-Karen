@@ -589,17 +589,25 @@ def test_calibration_requires_loaded_revision_and_observed_wire_identity(monkeyp
 
 
 def test_live_ollama_workflow_triggers_on_assessment_contract_owners() -> None:
-    """Isolated changes to the assessment owners must trigger live proof."""
+    """Assessment owners require qualification; shared adapters require live integration."""
     from pathlib import Path
 
-    workflow = (
-        Path(__file__).resolve().parents[3]
-        / ".github/workflows/ollama-settings-live-e2e.yml"
-    ).read_text(encoding="utf-8")
-    pull, push = workflow.split("  pull_request:\n", 1)[1].split("  push:\n", 1)
-    push = push.split("\npermissions:", 1)[0]
-    required = {
-        "src/ai_karen_engine/core/model_runtime/**",
+    import yaml
+
+    workflows = Path(__file__).resolve().parents[3] / ".github/workflows"
+    # BaseLoader preserves the literal Actions key `on` and boolean tokens.
+    integration = yaml.load(
+        (workflows / "ollama-settings-live-e2e.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    qualification = yaml.load(
+        (workflows / "ollama-model-qualification.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    integration_pr = integration["on"]["pull_request"]
+    qualification_pr = qualification["on"]["pull_request"]
+    qualification_push = qualification["on"]["push"]
+    assessment_owners = {
         "src/ai_karen_engine/core/runtime/**",
         "src/ai_karen_engine/core/expression/**",
         "src/ai_karen_engine/services/response/**",
@@ -608,9 +616,38 @@ def test_live_ollama_workflow_triggers_on_assessment_contract_owners() -> None:
         "tests/core/runtime/test_verification_strategy_pair_live_proof.py",
         "tests/core/runtime/test_verification_strategy_durable_live_proof.py",
     }
-    for event in (pull, push):
-        paths = event.split("    paths:\n", 1)[1]
-        assert all(f'      - "{path}"' in paths.splitlines() for path in required)
+    shared_owners = assessment_owners | {"src/ai_karen_engine/core/model_runtime/**"}
+    for event in (integration_pr, qualification_push):
+        assert event["branches"] == ["main"]
+        assert shared_owners <= set(event["paths"])
+        assert not any(path.startswith("!") for path in event["paths"])
+
+    assert qualification_pr["branches"] == ["main"]
+    paths = qualification_pr["paths"]
+    assert assessment_owners | {
+        "src/ai_karen_engine/core/model_runtime/ollama_model_inventory.py",
+        "src/ai_karen_engine/core/model_runtime/model_capabilities.py",
+        "tests/core/model_runtime/test_model_capability_qualification.py",
+        "src/ai_karen_engine/core/model_runtime/**/*qualification*",
+        "src/ai_karen_engine/core/model_runtime/*qualification*",
+    } <= set(paths)
+    # Only the provider runtime bridge and transport adapters are excluded
+    # from PR model qualification; the broad integration and main rules
+    # above still cover both. GitHub path-negation ordering is significant.
+    exclusions = {
+        "!src/ai_karen_engine/core/runtime/provider_runtime.py":
+            "src/ai_karen_engine/core/runtime/**",
+        "!src/ai_karen_engine/core/expression/engines/**":
+            "src/ai_karen_engine/core/expression/**",
+    }
+    assert {path for path in paths if path.startswith("!")} == set(exclusions)
+    for excluded, included in exclusions.items():
+        assert paths.index(included) < paths.index(excluded)
+
+    assert qualification["jobs"]["model-qualification"] == {
+        "uses": "./.github/workflows/ollama-settings-live-e2e.yml",
+        "with": {"model_qualification": "true"},
+    }
 
 
 @pytest.mark.parametrize(
