@@ -208,6 +208,19 @@ describe("KARI OS task and job principal isolation", () => {
     expect(mocks.post).not.toHaveBeenCalled();
   });
 
+  it("blocks an inline legacy sequence until its saved references are recovered", async () => {
+    mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"
+      ? Promise.resolve([{ id: "job-legacy", name: "Legacy job", description: "Owned", status: "Pending",
+        tasks: [{ task_id: null, name: "Unavailable task" }] }])
+      : Promise.resolve([]));
+    render(<JobsPage />);
+    const run = await screen.findByRole("button", { name: "Run job Legacy job" });
+    expect((run as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/needs its saved task references recovered/)).toBeTruthy();
+    fireEvent.click(run);
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
   it("reports a known machine verification failure without offering an uncertain-outcome retry", async () => {
     let status = "Pending";
     mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"

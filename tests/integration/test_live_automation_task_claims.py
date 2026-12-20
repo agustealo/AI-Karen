@@ -2106,3 +2106,169 @@ async def test_live_postgres_job_claim_authorization_exclusion_and_terminal_fenc
                 await connection.execute(f"DROP TABLE public.{table}")
         finally:
             await connection.close()
+
+
+async def test_live_postgres_legacy_job_reference_recovery():
+    """Recover only an explicit owner-reviewed revision, without changing history."""
+    import asyncpg
+
+    from ai_karen_engine.services.job_service import JobService
+
+    connection = await asyncpg.connect(os.environ["DATABASE_URL"])
+    repo = SqlAutomationRepository()
+    tenant, owner, other = (uuid.uuid4() for _ in range(3))
+    tables = ("automation_jobs", "automation_tasks", "automation_cron_jobs")
+    created = []
+    original = [
+        {"name": "Old step", "primaryAgent": "Configured Agent", "instructions": "Original instructions"},
+        {"task_id": "existing", "instructions": "existing override"},
+    ]
+    mapping = {"0": {"task_id": "selected", "keep_instructions": True}}
+    try:
+        for table in tables:
+            assert await connection.fetchval("SELECT to_regclass($1) IS NULL", f"public.{table}")
+        await connection.execute("""
+            CREATE TABLE public.automation_jobs (
+                job_id text PRIMARY KEY, tenant_id uuid NOT NULL, created_by uuid NOT NULL,
+                name text NOT NULL, description text NOT NULL, tasks jsonb NOT NULL,
+                trigger text NOT NULL DEFAULT 'Manual Run', status varchar(32) NOT NULL,
+                last_results jsonb NOT NULL, last_run_at timestamptz, last_error text,
+                created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(),
+                CONSTRAINT automation_jobs_status_check CHECK (status IN ('Pending', 'Running', 'Success', 'Failed'))
+            )
+        """)
+        created.append("automation_jobs")
+        await connection.execute("""
+            CREATE TABLE public.automation_tasks (
+                task_id text PRIMARY KEY, tenant_id uuid NOT NULL, created_by uuid NOT NULL,
+                name text NOT NULL DEFAULT 'Task', description text NOT NULL DEFAULT 'Description',
+                primary_agent text NOT NULL DEFAULT 'research',
+                primary_agent_instructions text NOT NULL DEFAULT 'Saved instructions',
+                task_type text NOT NULL DEFAULT 'general_task', sub_agents jsonb NOT NULL DEFAULT '[]',
+                acceptance_criteria text NOT NULL DEFAULT '', verification_contract jsonb NOT NULL DEFAULT '{}',
+                status text NOT NULL DEFAULT 'Pending', created_at timestamptz DEFAULT now(),
+                updated_at timestamptz DEFAULT now()
+            )
+        """)
+        created.append("automation_tasks")
+        await connection.execute("""
+            CREATE TABLE public.automation_cron_jobs (
+                cron_id text PRIMARY KEY, tenant_id uuid NOT NULL, created_by uuid NOT NULL,
+                target_id text NOT NULL, job_type text NOT NULL, enabled boolean NOT NULL,
+                claim_token uuid
+            )
+        """)
+        created.append("automation_cron_jobs")
+        root = Path(__file__).resolve().parents[2] / "supabase/migrations"
+        for migration in (
+            "20261203020000_82_automation_job_fenced_claims.sql",
+            "20261203040000_84_automation_job_abandonment.sql",
+            "20261220010000_91_automation_job_reference_recovery.sql",
+        ):
+            await connection.execute((root / migration).read_text(encoding="utf-8"))
+        await connection.execute("""
+            INSERT INTO public.automation_jobs
+                (job_id, tenant_id, created_by, name, description, tasks, status, last_results, last_error, last_run_at)
+            VALUES ('legacy', $1, $2, 'Legacy', 'Owned', $3::jsonb, 'Failed',
+                    '[{"old":"result"}]', 'historic error', now())
+        """, tenant, owner, json.dumps(original))
+        await connection.execute("""
+            INSERT INTO public.automation_tasks (task_id, tenant_id, created_by)
+            VALUES ('selected', $1, $2), ('existing', $1, $2), ('foreign', $1, $3)
+        """, tenant, owner, other)
+
+        async def recover(*, actor=owner, scope=tenant, decisions=mapping, revision=None,
+                          authorizer=_fixture_authorize_claim):
+            return await repo.recover_legacy_job_references(
+                "legacy", str(scope), created_by=str(actor), mapping=decisions,
+                expected_revision=revision, authorize_recovery=authorizer,
+                validate_task=JobService._validate_unattended_step,
+            )
+
+        async def denied(session):
+            assert session.in_transaction()
+            raise PermissionError("revoked")
+
+        before = await connection.fetchrow("SELECT * FROM public.automation_jobs WHERE job_id='legacy'")
+        with pytest.raises(PermissionError):
+            await recover(authorizer=denied)
+        with pytest.raises(ValueError, match="Owned job not found"):
+            await recover(actor=other)
+        with pytest.raises(ValueError, match="Owned job not found"):
+            await recover(scope=uuid.uuid4())
+        with pytest.raises(ValueError, match="Saved task unavailable"):
+            await recover(decisions={"0": {"task_id": "foreign", "keep_instructions": False}})
+        with pytest.raises(ValueError, match="Missing explicit mapping"):
+            await recover(decisions={})
+        with pytest.raises(ValueError, match="exactly the inline"):
+            await recover(decisions={**mapping, "1": mapping["0"]})
+        await connection.execute("""
+            INSERT INTO public.automation_cron_jobs VALUES ('schedule', $1, $2, 'legacy', 'Sequence', true, NULL)
+        """, tenant, owner)
+        with pytest.raises(ValueError, match="Disable and drain"):
+            await recover()
+        await connection.execute("UPDATE public.automation_cron_jobs SET enabled=false, claim_token=$1", uuid.uuid4())
+        with pytest.raises(ValueError, match="Disable and drain"):
+            await recover()
+        await connection.execute("UPDATE public.automation_cron_jobs SET claim_token=NULL")
+        plan = await recover()
+        assert plan["status"] == "planned"
+        assert plan["references"] == [
+            {"index": 0, "task_id": "selected", "has_instruction_override": True},
+            {"index": 1, "task_id": "existing", "has_instruction_override": True},
+        ]
+        assert await connection.fetchrow("SELECT * FROM public.automation_jobs WHERE job_id='legacy'") == before
+        assert "Original instructions" not in json.dumps(plan)
+        await connection.execute("UPDATE public.automation_tasks SET primary_agent_instructions='Edited' WHERE task_id='selected'")
+        with pytest.raises(ValueError, match="plan changed"):
+            await recover(revision=plan["plan_revision"])
+        await connection.execute("UPDATE public.automation_tasks SET acceptance_criteria='Human approval' WHERE task_id='selected'")
+        from ai_karen_engine.services.job_service import JobReviewRequired
+        with pytest.raises(JobReviewRequired):
+            await recover()
+        await connection.execute("UPDATE public.automation_tasks SET acceptance_criteria='' WHERE task_id='selected'")
+        plan = await recover()
+        no_override = await recover(decisions={"0": {"task_id": "selected", "keep_instructions": False}})
+        assert no_override["plan_revision"] != plan["plan_revision"]
+        assert no_override["references"][0]["has_instruction_override"] is False
+        await connection.execute("UPDATE public.automation_jobs SET tasks=$1::jsonb",
+                                 json.dumps([{**original[0], "instructions": "Edited inline"}, original[1]]))
+        with pytest.raises(ValueError, match="plan changed"):
+            await recover(revision=plan["plan_revision"])
+        await connection.execute("UPDATE public.automation_jobs SET tasks=$1::jsonb", json.dumps(original))
+        await connection.execute("UPDATE public.automation_jobs SET status='Abandoned', abandoned_execution_id=$1",
+                                 uuid.uuid4())
+        with pytest.raises(ValueError, match="unreconciled"):
+            await recover(revision=plan["plan_revision"])
+        await connection.execute("UPDATE public.automation_jobs SET abandoned_execution_id=NULL, status='Running'")
+        with pytest.raises(ValueError, match="unreconciled"):
+            await recover(revision=plan["plan_revision"])
+        await connection.execute("UPDATE public.automation_jobs SET status='Failed'")
+        await connection.execute("ALTER TABLE public.automation_jobs ADD CONSTRAINT reject_recovery CHECK (legacy_reference_recovery IS NULL)")
+        with pytest.raises(Exception, match="reject_recovery"):
+            await recover(revision=plan["plan_revision"])
+        assert await connection.fetchrow("SELECT * FROM public.automation_jobs WHERE job_id='legacy'") == before
+        await connection.execute("ALTER TABLE public.automation_jobs DROP CONSTRAINT reject_recovery")
+        applied = await recover(revision=plan["plan_revision"])
+        assert applied["status"] == "recovered"
+        after = await connection.fetchrow("SELECT * FROM public.automation_jobs WHERE job_id='legacy'")
+        expected = [{"task_id": "selected", "instructions": "Original instructions"}, original[1]]
+        assert json.loads(after["tasks"]) == expected
+        archive = json.loads(after["legacy_reference_recovery"])
+        assert archive["source_steps"] == original
+        assert archive["replacement_steps"] == expected
+        assert archive["plan_revision"] == plan["plan_revision"]
+        for key in before.keys():
+            if key not in {"tasks", "legacy_reference_recovery", "updated_at"}:
+                assert before[key] == after[key], key
+        assert (await recover(revision=plan["plan_revision"]))["status"] == "already_recovered"
+        with pytest.raises(ValueError, match="different decision"):
+            await recover(decisions={"0": {"task_id": "selected", "keep_instructions": False}},
+                          revision=plan["plan_revision"])
+        assert await connection.fetchrow("SELECT * FROM public.automation_jobs WHERE job_id='legacy'") == after
+        assert "legacy_reference_recovery" not in await repo.get_job("legacy", str(tenant), created_by=str(owner))
+    finally:
+        # Only ever drop tables created by this disposable CI fixture.
+        for table in reversed(created):
+            await connection.execute(f"DROP TABLE public.{table}")
+        await connection.close()

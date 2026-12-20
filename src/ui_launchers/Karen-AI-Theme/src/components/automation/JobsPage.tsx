@@ -318,7 +318,7 @@ export default function SequencesPage() {
     }
     const job = jobs.find(item => item.id === id);
     if (!user?.tenant_id || !user.user_id || !job || ["Running", "Abandoned"].includes(job.status ?? "") ||
-        job.tasks?.some(task => task.review_required)) return;
+        job.tasks?.some(task => task.review_required || !task.task_id)) return;
     const actionPrincipal = principal;
     const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
     if (!scope || !isCurrentApiPrincipalScope(scope)) return;
@@ -464,7 +464,7 @@ export default function SequencesPage() {
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
-                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required)}
+                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || !task.task_id)}
                           onClick={() => handleExecuteJob(job.id)}>
                           <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
@@ -477,6 +477,7 @@ export default function SequencesPage() {
                   </div>
                 </CardHeader>
                 <CardContent>
+                  {job.tasks?.some(task => !task.task_id) && <p role="status" className="text-xs mb-2">This legacy sequence needs its saved task references recovered by an administrator before it can run.</p>}
                   {job.tasks?.some(task => task.review_required) && <p role="status" className="text-xs mb-2">Human review required. Run review-required tasks in Task Management; this sequence cannot run unattended.</p>}
                   {job.last_acceptance_failure === "JobVerificationFailed" && <p role="status" className="text-xs mb-2">Last run stopped at a failed machine output check; later steps were not executed.</p>}
                   {job.last_acceptance_failure === "JobVerificationContractInvalid" && <p role="status" className="text-xs mb-2">Last run stopped because a saved task has an invalid verification contract.</p>}

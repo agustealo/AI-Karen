@@ -17,6 +17,7 @@ if str(SRC) not in sys.path:
 from ai_karen_engine.services.automation.legacy_job_migration import (
     LegacyAutomationMigrationError,
     migrate_legacy_jobs,
+    recover_postgres_job_references,
 )
 
 
@@ -30,10 +31,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--tenant-id", required=True)
     parser.add_argument("--user-id", required=True)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--postgres-job-id", help="Recover an existing PostgreSQL inline job (dry-run by default)")
+    mode.add_argument(
         "--source",
         type=Path,
-        default=Path("data/automation_jobs.json"),
+        default=None,
     )
     parser.add_argument(
         "--keep-source",
@@ -48,6 +51,9 @@ def _parser() -> argparse.ArgumentParser:
             "registered Medusa agent ID; required when the old ID is unavailable."
         ),
     )
+    parser.add_argument("--step-map", type=Path, help="Explicit zero-based saved-task mapping JSON")
+    parser.add_argument("--apply-plan-revision", help="Apply only the exact inspected recovery plan")
+    parser.add_argument("--confirm-quiesced-and-backed-up", action="store_true")
     return parser
 
 
@@ -68,10 +74,35 @@ def _read_agent_mapping(path: Path | None) -> dict[str, str] | None:
 
 
 async def _run(args: argparse.Namespace) -> int:
+    if args.postgres_job_id is not None:
+        if args.agent_map is not None or args.keep_source or args.step_map is None:
+            raise LegacyAutomationMigrationError(
+                "PostgreSQL recovery requires --step-map and cannot use file-import options"
+            )
+        def unique_object(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("Duplicate mapping key")
+                obj[key] = value
+            return obj
+        try:
+            mapping = json.loads(args.step_map.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise LegacyAutomationMigrationError("Step mapping is unreadable or malformed") from exc
+        result = await recover_postgres_job_references(
+            tenant_id=args.tenant_id, user_id=args.user_id, job_id=args.postgres_job_id,
+            step_mapping=mapping, expected_revision=args.apply_plan_revision,
+            confirm_quiesced_and_backed_up=args.confirm_quiesced_and_backed_up,
+        )
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    if args.step_map is not None or args.apply_plan_revision is not None or args.confirm_quiesced_and_backed_up:
+        raise LegacyAutomationMigrationError("Recovery options require --postgres-job-id")
     result = await migrate_legacy_jobs(
         tenant_id=args.tenant_id,
         user_id=args.user_id,
-        source_path=args.source,
+        source_path=args.source or Path("data/automation_jobs.json"),
         agent_mapping=_read_agent_mapping(args.agent_map),
         remove_source=not args.keep_source,
     )
