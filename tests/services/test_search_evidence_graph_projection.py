@@ -105,3 +105,47 @@ def test_no_claim_or_entity_relationship_inferred_from_text():
     )
     assert {node["kind"] for node in response["nodes"]} == {"source", "passage"}
     assert {edge["type"] for edge in response["edges"]} == {"DERIVED_FROM"}
+
+
+def test_workspace_keeps_ranked_passages_and_only_exact_source_relationships():
+    from ai_karen_engine.services.search.evidence_graph_projection import (
+        project_search_workspace_evidence,
+    )
+
+    url = "https://example.org/article"
+    snippet_url = "https://example.org/discovery"
+    result = project_search_workspace_evidence(
+        [_source(url), _source(snippet_url, "search_snippet")],
+        [
+            {**_passage(url, "First"), "score": 0.9, "metadata": {"unsafe": "ignored"}},
+            {**_passage(url, "Second"), "id": "second", "score": 0.7},
+            {**_passage(snippet_url, "Discovery"), "id": "snippet"},
+            {**_passage("https://unmatched.example/private"), "id": "unmatched"},
+            {**_passage(url, "Discovery-only"), "id": "not-fetched",
+             "metadata": {"evidence_level": "search_snippet"}},
+            {**_passage(url, "Duplicate"), "id": "second"},
+        ],
+    )
+    assert [row["id"] for row in result["results"]] == [
+        "chunk_0", "second", "snippet", "not-fetched",
+    ]
+    assert result["results"][0]["score"] == 0.9
+    assert "metadata" not in result["results"][0]
+    assert len(result["evidenceGraph"]["edges"]) == 2
+    assert all(edge["provenance_url"] == url for edge in result["evidenceGraph"]["edges"])
+
+
+def test_workspace_projection_bounds_passages_and_rejects_malformed_rows():
+    from ai_karen_engine.services.search.evidence_graph_projection import (
+        project_search_workspace_evidence,
+    )
+
+    url = "https://example.org/article"
+    rows = [None, {**_passage(url, " "), "id": "empty"}] + [
+        {**_passage(url, "x" * 5000), "id": str(i), "score": float("inf")}
+        for i in range(MAX_EVIDENCE_PASSAGES)
+    ]
+    result = project_search_workspace_evidence([_source(url)], rows)
+    assert len(result["results"]) == MAX_EVIDENCE_PASSAGES - 2
+    assert result["evidenceGraph"]["truncated"] is True
+    assert all(len(row["content"]) == 1500 and "score" not in row for row in result["results"])

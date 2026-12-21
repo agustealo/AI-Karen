@@ -134,3 +134,6 @@ text remains excluded from the user-role draft. This is a handoff repair,
 **not** a claim that standalone Search now automatically composes an answer.
 Answer-first runtime synthesis and live signed-in browser acceptance at
 390, 768, 1024 and 1440 pixels remain separate release gates.
+
+### KIS-02B.1 — Restore live evidence on the governed General workspace path
+Source candidate: preserve ranked passages and the bounded source/passage graph in a separate synchronous chat result field, outside durable transcript metadata. No synthesized graph claims or new acquisition authority. All three shipped UI mirrors consume the same validated projection. Rich diagnostics, advanced-mode synthesis and automatic mode parity remain follow-up work; local authenticated acceptance is not yet proven.

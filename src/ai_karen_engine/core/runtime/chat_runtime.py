@@ -1321,6 +1321,7 @@ class ChatRuntime:
             )
 
         personal_claim_fence: Dict[str, Any] = {}
+        direct_result = None
         try:
             grounded = self._grounded_personal_response(
                 decision, tenant_id=ctx.tenant_id, user_id=ctx.user_id
@@ -1895,6 +1896,27 @@ class ChatRuntime:
             text,
             latency_ms,
         )
+        # Only the synchronous, explicitly requested search workspace consumes
+        # this live evidence. Keep it outside provider_meta and transcript data.
+        if (
+            request.search_retrieval_options is not None
+            and decision.intent == "search.general"
+            and result.status in {ChatExecutionStatus.OK, ChatExecutionStatus.DEGRADED}
+            and direct_result is not None
+            and direct_result.success
+            and direct_result.source_id in {"web_search", "intelligent-search"}
+            and direct_result.payload.get("mode") == "general"
+            and direct_result.payload.get("status") in {"ok", "degraded"}
+            and provider_meta.get("answer_composition_status") in {
+                "grounded_model", "retrieved_evidence",
+            }
+        ):
+            from ai_karen_engine.services.search.evidence_graph_projection import (
+                project_search_workspace_evidence,
+            )
+            result.search_workspace_evidence = project_search_workspace_evidence(
+                result.sources, direct_result.payload.get("results"),
+            )
         result.metadata.extra["trajectory_id"] = trajectory.trajectory_id
         result.metadata.extra["capability_receipt"] = self._build_capability_receipt(
             decision,

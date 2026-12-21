@@ -8,6 +8,7 @@ already selected by InternetCapabilityService. Never invent semantic edges.
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
@@ -128,3 +129,52 @@ def project_search_evidence_graph(
             or len(passages) > MAX_EVIDENCE_PASSAGES
         ),
     }
+
+
+def project_search_workspace_evidence(
+    sources: Sequence[Mapping[str, Any]],
+    passages: object,
+) -> dict[str, Any]:
+    """Bound the live workspace projection to sources delivered by ChatRuntime.
+
+    Do not copy adapter metadata, crawler bodies, or precomputed edges. Keep
+    ranked passages in the producer's order and reuse the evidence graph owner.
+    This response-only projection is not a persisted presentation envelope.
+    """
+    source_rows = [
+        source for source in sources
+        if isinstance(source, Mapping) and _url(source.get("url"))
+    ]
+    source_urls = {_url(source.get("url")) for source in source_rows}
+    ranked: list[dict[str, Any]] = []
+    fetched_passages: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    rows = passages if isinstance(passages, list) else []
+    for passage in rows[:MAX_EVIDENCE_PASSAGES]:
+        if not isinstance(passage, Mapping):
+            continue
+        url = _url(passage.get("url"))
+        if url is None or url not in source_urls:
+            continue
+        passage_id = passage.get("id")
+        if not isinstance(passage_id, str) or not passage_id or len(passage_id) > 256 or passage_id in seen_ids:
+            continue
+        row: dict[str, Any] = {"id": passage_id, "url": url}
+        for key, limit in (("title", 180), ("snippet", 280), ("content", 1500)):
+            value = passage.get(key)
+            if isinstance(value, str):
+                row[key] = value[:limit]
+        if not any(row.get(key, "").strip() for key in ("snippet", "content")):
+            continue
+        row["title"] = row.get("title") or url
+        score = passage.get("score")
+        if type(score) in (int, float) and -1e9 <= score <= 1e9 and math.isfinite(score):
+            row["score"] = score
+        seen_ids.add(passage_id)
+        ranked.append(row)
+        metadata = passage.get("metadata")
+        if not isinstance(metadata, Mapping) or metadata.get("evidence_level") != "search_snippet":
+            fetched_passages.append(row)
+    graph = project_search_evidence_graph(source_rows, fetched_passages)
+    graph["truncated"] = graph["truncated"] or len(rows) > MAX_EVIDENCE_PASSAGES
+    return {"results": ranked, "evidenceGraph": graph}

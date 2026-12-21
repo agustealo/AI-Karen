@@ -225,3 +225,56 @@ describe('Search request lifecycle', () => {
     });
   });
 });
+
+describe('Live runtime search evidence projection', () => {
+  const url = 'https://example.org/article';
+  const source = { id: 'source', url, snippet: 'Evidence', evidence_level: 'fetched_page' };
+  const graph = {
+    version: 1, kind: 'retrieval_evidence', status: 'available', truncated: false,
+    nodes: [
+      { id: 'source-node', url, kind: 'source', label: 'Source', evidence_level: 'fetched_page' },
+      { id: 'passage-node', url, kind: 'passage', label: 'Passage', evidence_level: 'fetched_page' },
+    ],
+    edges: [{ id: 'edge', from: 'passage-node', to: 'source-node', type: 'DERIVED_FROM', provenance_url: url, verification_state: 'source_matched' }],
+  };
+  const response = {
+    metadata: { answer_composition_status: 'retrieved_evidence', degraded_mode: false },
+    sources: [source],
+    search_workspace_evidence: {
+      results: [
+        { id: 'first', url, content: 'Rank one', score: 0.9 },
+        { id: 'second', url, content: 'Rank two', score: 0.8 },
+        { id: 'unbound', url: 'https://unrelated.example/article', content: 'Unbound' },
+      ],
+      evidenceGraph: graph,
+    },
+  };
+  beforeEach(() => post.mockReset());
+
+  it('preserves the server graph and ranked passages without inventing an answer', async () => {
+    post.mockResolvedValue(response);
+    const result = await IntelligentSearchApi.executeSearch({ mode: 'general', query: 'topic', context: {} });
+    expect(result.results?.map(row => row.id)).toEqual(['first', 'second']);
+    expect(result.evidenceGraph).toEqual(graph);
+    expect(result.runtimeAnswer).toBeUndefined();
+  });
+
+  it('does not display a mismatched provenance edge', async () => {
+    post.mockResolvedValue({
+      ...response,
+      search_workspace_evidence: {
+        ...response.search_workspace_evidence,
+        evidenceGraph: { ...graph, edges: [{ ...graph.edges[0], provenance_url: 'https://unrelated.example/article' }] },
+      },
+    });
+    const result = await IntelligentSearchApi.executeSearch({ mode: 'general', query: 'topic', context: {} });
+    expect(result.results).toHaveLength(2);
+    expect(result.evidenceGraph).toBeUndefined();
+  });
+
+  it('does not promote discovery snippets to fetched graph evidence', async () => {
+    post.mockResolvedValue({ ...response, sources: [{ ...source, evidence_level: 'search_snippet' }] });
+    const result = await IntelligentSearchApi.executeSearch({ mode: 'general', query: 'topic', context: {} });
+    expect(result.evidenceGraph).toBeUndefined();
+  });
+});

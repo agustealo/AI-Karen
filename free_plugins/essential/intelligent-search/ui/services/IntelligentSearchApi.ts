@@ -1,4 +1,4 @@
-import { PluginExecutionEnvelope, IntelligentSearchResponse } from '../types';
+import { PluginExecutionEnvelope, IntelligentSearchResponse, SearchEvidenceGraph, SearchResultItem } from '../types';
 import { apiClient } from '@/lib/api';
 
 function isSearchResponse(value: unknown): value is IntelligentSearchResponse {
@@ -76,6 +76,60 @@ function evidenceUrl(value: unknown): string | null {
   }
 }
 
+// Accept only the runtime's live, bounded evidence projection. The browser
+// never constructs edges or promotes a discovery snippet to a fetched page.
+function normalizeWorkspaceEvidence(value: unknown, sources: NonNullable<IntelligentSearchResponse['sources']>) {
+  const evidence = asRecord(value);
+  const sourceByUrl = new Map(sources.map(source => [source.url, source]));
+  const results: SearchResultItem[] = [];
+  const resultIds = new Set<string>();
+  for (const item of Array.isArray(evidence.results) ? evidence.results.slice(0, 12) : []) {
+    const row = asRecord(item);
+    const url = evidenceUrl(row.url);
+    if (!url || !sourceByUrl.has(url) || typeof row.id !== 'string' || !row.id || resultIds.has(row.id)) continue;
+    if (![row.content, row.snippet].some(text => typeof text === 'string' && text.trim())) continue;
+    resultIds.add(row.id);
+    results.push({
+      id: row.id, url, title: typeof row.title === 'string' ? row.title : url,
+      ...(typeof row.content === 'string' ? { content: row.content } : {}),
+      ...(typeof row.snippet === 'string' ? { snippet: row.snippet } : {}),
+      ...(typeof row.score === 'number' && Number.isFinite(row.score) ? { score: row.score } : {}),
+    });
+  }
+  const graph = asRecord(evidence.evidenceGraph);
+  if (graph.version !== 1 || graph.kind !== 'retrieval_evidence' ||
+      !['available', 'empty'].includes(String(graph.status)) || typeof graph.truncated !== 'boolean' ||
+      !Array.isArray(graph.nodes) || graph.nodes.length > 22 ||
+      !Array.isArray(graph.edges) || graph.edges.length > 12) return { results };
+  const nodes = new Map<string, Record<string, unknown>>();
+  for (const item of graph.nodes) {
+    const node = asRecord(item);
+    const url = evidenceUrl(node.url);
+    const source = url ? sourceByUrl.get(url) : undefined;
+    if (!source || typeof node.id !== 'string' || !node.id || nodes.has(node.id) ||
+        typeof node.label !== 'string' || !['source', 'passage'].includes(String(node.kind)) ||
+        !['fetched_page', 'search_snippet'].includes(String(node.evidence_level)) ||
+        (node.evidence_level === 'fetched_page' && source.evidence_level !== 'fetched_page') ||
+        (node.kind === 'passage' && node.evidence_level !== 'fetched_page') ||
+        (node.article_id != null && node.article_id !== source.article_id)) return { results };
+    nodes.set(node.id, { ...node, url });
+  }
+  const edgeIds = new Set<string>();
+  for (const item of graph.edges) {
+    const edge = asRecord(item);
+    const from = typeof edge.from === 'string' ? nodes.get(edge.from) : undefined;
+    const to = typeof edge.to === 'string' ? nodes.get(edge.to) : undefined;
+    if (typeof edge.id !== 'string' || !edge.id || edgeIds.has(edge.id) ||
+        edge.type !== 'DERIVED_FROM' || edge.verification_state !== 'source_matched' ||
+        from?.kind !== 'passage' || to?.kind !== 'source' ||
+        to.evidence_level !== 'fetched_page' || from.url !== to.url ||
+        evidenceUrl(edge.provenance_url) !== to.url) return { results };
+    edgeIds.add(edge.id);
+  }
+  if ((graph.status === 'empty') !== (nodes.size === 0)) return { results };
+  return { results, evidenceGraph: graph as unknown as SearchEvidenceGraph };
+}
+
 export function normalizeRuntimeSearch(value: unknown, query: string): IntelligentSearchResponse {
   const response = asRecord(value);
   const metadata = asRecord(response.metadata);
@@ -129,6 +183,7 @@ export function normalizeRuntimeSearch(value: unknown, query: string): Intellige
     typeof response.content === 'string' && Boolean(response.content.trim()) &&
     citations.length > 0;
   return {
+    ...normalizeWorkspaceEvidence(response.search_workspace_evidence, sources),
     summary: '',
     query,
     mode: 'general',

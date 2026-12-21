@@ -187,6 +187,7 @@ class ChatResponse(BaseModel):
     sources: List[Dict[str, Any]] = Field(default_factory=list)
     attachments: List[Dict[str, Any]] = Field(default_factory=list)
     artifacts: List[Dict[str, Any]] = Field(default_factory=list)
+    search_workspace_evidence: Optional[Dict[str, Any]] = None
     timestamp: datetime
 
 
@@ -723,6 +724,7 @@ async def create_chat_response(
             sources=result.sources,
             attachments=result.attachments,
             artifacts=result.artifacts,
+            search_workspace_evidence=result.search_workspace_evidence,
             timestamp=datetime.now(timezone.utc),
         )
 

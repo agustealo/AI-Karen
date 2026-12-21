@@ -834,6 +834,8 @@ class ChatExecutionResult:
     sources: List[Dict[str, Any]] = field(default_factory=list)
     attachments: List[Dict[str, Any]] = field(default_factory=list)
     artifacts: List[Dict[str, Any]] = field(default_factory=list)
+    # Live HTTP workspace evidence; never part of persisted rich chat data.
+    search_workspace_evidence: Optional[Dict[str, Any]] = None
 
 
 try:
