@@ -11,7 +11,10 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from ai_karen_engine.core.memory.contracts import GoalState
 
 from sqlalchemy import text
 
