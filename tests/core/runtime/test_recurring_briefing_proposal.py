@@ -13,7 +13,11 @@ from ai_karen_engine.core.runtime.direct_capability_executor import DirectCapabi
 
 
 @pytest.mark.asyncio
-async def test_daily_briefing_stages_proposal_without_scheduling(monkeypatch):
+@pytest.mark.parametrize("query", [
+    "I want a daily update about the latest news in Jamaica",
+    "I want a daily update about the latest news in Jamaica at 07:00 in UTC using agent researcher",
+])
+async def test_daily_briefing_stages_proposal_without_scheduling(monkeypatch, query):
     import ai_karen_engine.core.runtime.direct_capability_executor as executor_module
     from ai_karen_engine.services.automation import definitions
 
@@ -33,7 +37,6 @@ async def test_daily_briefing_stages_proposal_without_scheduling(monkeypatch):
         conversation_id="briefing-conversation",
         authenticated_user=UserData(user_id=user_id, tenant_id=tenant_id),
     )
-    query = "I want a daily update about the latest news in Jamaica"
     request = ChatExecutionRequest(messages=[{"role": "user", "content": query}], context=context)
 
     class Meter:

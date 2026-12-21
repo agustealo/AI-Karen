@@ -11,6 +11,7 @@ class RecurringBriefingExpressionTests(unittest.TestCase):
         for query, purpose in (
             ("I want a daily update about the latest news in Jamaica", "Update about the latest news in Jamaica"),
             ("Send me a briefing on markets every morning", "Briefing about markets"),
+            ("Send me a briefing on the weather in Kingston every morning", "Briefing about the weather in Kingston"),
             ("I'd like a digest of science daily", "Digest about science"),
             ("Give me a daily summary of my appointments", "Summary about my appointments"),
         ):

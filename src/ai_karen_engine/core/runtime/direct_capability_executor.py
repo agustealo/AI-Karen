@@ -925,7 +925,7 @@ class DirectCapabilityExecutor:
             missing.append("timezone_id")
         if not agent:
             missing.append("registered_agent")
-        if missing:
+        if missing or briefing_request is not None:
             eligible_agents: List[str] = []
             if "registered_agent" in missing:
                 eligible_agents = await self._discover_eligible_agents(limit=10)

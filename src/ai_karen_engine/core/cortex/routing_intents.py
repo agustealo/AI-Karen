@@ -1328,6 +1328,20 @@ def resolve_capability_decision(
     # Specialized routes use bounded intent patterns, not substring hits. This
     # keeps deterministic fallback available when Intelligence is offline while
     # avoiding hijacks such as "what time complexity..." or incidental "latest".
+    if handoff_question is None and parse_recurring_briefing_request(query) is not None:
+        return CapabilityDecision(
+            intent="automation.create", confidence=confidence,
+            requires_tool=True, requires_live_data=True,
+            capability="automation.create", allow_llm_only=False,
+            requires_chat_capable_model=False,
+            outcome_evidence=RequestOutcomeEvidence(
+                user_goal="create_recurring_automation",
+                requested_outcome="governed_automation_schedule",
+                freshness_required=True, execution_required=True,
+                mutation_requested=True, llm_only_sufficient=False,
+            ),
+        )
+
     for intent, config in CAPABILITY_ROUTES.items():
         if handoff_question is not None and intent != "search.general":
             continue
@@ -1383,19 +1397,6 @@ def resolve_capability_decision(
         task_outcome = _resolve_task_outcome(query, q, confidence=confidence)
         if task_outcome is not None:
             return task_outcome
-        if parse_recurring_briefing_request(query) is not None:
-            return CapabilityDecision(
-                intent="automation.create", confidence=confidence,
-                requires_tool=True, requires_live_data=True,
-                capability="automation.create", allow_llm_only=False,
-                requires_chat_capable_model=False,
-                outcome_evidence=RequestOutcomeEvidence(
-                    user_goal="create_recurring_automation",
-                    requested_outcome="governed_automation_schedule",
-                    freshness_required=True, execution_required=True,
-                    mutation_requested=True, llm_only_sufficient=False,
-                ),
-            )
         automation_outcome = _resolve_automation_creation_intent(
             query, q, confidence=confidence,
         )
