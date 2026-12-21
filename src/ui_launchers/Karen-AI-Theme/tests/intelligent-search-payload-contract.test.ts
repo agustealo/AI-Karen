@@ -38,6 +38,7 @@ describe('Intelligent Search canonical search option payload', () => {
 
   it('preserves automatic routing and unrelated mode options', () => {
     expect(buildPayload('auto', 'weather in Detroit', { location: 'Detroit' })).toEqual({
+      mode: 'auto',
       query: 'weather in Detroit',
       context: { location: 'Detroit' },
     });

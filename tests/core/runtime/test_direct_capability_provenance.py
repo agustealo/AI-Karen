@@ -138,8 +138,8 @@ def test_workspace_modes_reject_foreign_or_out_of_range_options():
     from ai_karen_engine.core.runtime.chat_runtime_contract import SearchRetrievalOptions
 
     for invalid in (
-        {"mode": "auto"},
-        {"mode": "weather"},
+        {"mode": "structured_extract"},
+        {"mode": "auto", "max_subqueries": 2},
         {"mode": "news", "product": "FastAPI"},
         {"mode": "docs", "target_doc_types": ("",)},
         {"mode": "docs", "target_doc_types": ("a",) * 6},

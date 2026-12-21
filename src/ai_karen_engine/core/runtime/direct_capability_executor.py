@@ -2663,11 +2663,13 @@ class DirectCapabilityExecutor:
                         attempts,
                     )
                 query = continuation
-        retrieval_options = getattr(request, "search_retrieval_options", None)
-        if retrieval_options is not None and (
-            not isinstance(retrieval_options, SearchRetrievalOptions)
-            or decision.intent != "search.general"
-            or tool_name != "web_search"
+        requested_options = getattr(request, "search_retrieval_options", None)
+        retrieval_options = (
+            requested_options.effective_for(decision)
+            if isinstance(requested_options, SearchRetrievalOptions) else None
+        )
+        if requested_options is not None and (
+            retrieval_options is None or tool_name != "web_search"
         ):
             return self._unavailable(
                 started, capability, tool_name or preferred_plugin,
@@ -2675,9 +2677,8 @@ class DirectCapabilityExecutor:
                 attempts,
             )
         if retrieval_options is not None:
-            # The workspace selects an explicit retrieval product, not an
-            # authorization or a new execution topology. CORTEX admitted the
-            # web.search intent before reaching this point.
+            # Effective mode is either explicitly requested or selected by
+            # CORTEX. The original plan and meter still authorize execution.
             mode = retrieval_options.mode
 
         if decision.intent == "search.weather":
@@ -2702,6 +2703,7 @@ class DirectCapabilityExecutor:
                     source_id="weather_location",
                     payload={
                         "status": "needs_input",
+                        **({"mode": "weather"} if retrieval_options is not None else {}),
                         "required_capability": capability,
                         "missing_requirement": "weather_location",
                         "next_action": "ask_location",
@@ -2785,6 +2787,25 @@ class DirectCapabilityExecutor:
                 })
                 return None
             payload = self._normalize_payload(tool_result.result)
+            if (
+                retrieval_options is not None and retrieval_options.mode == "weather"
+                and tool_result.success and payload.get("mode") == "weather"
+                and payload.get("status") == "needs_location"
+                and payload.get("can_execute") is False
+                and payload.get("missing_requirements") == ["location.current"]
+                and payload.get("provider") == "open_meteo"
+                and not payload.get("sources") and not payload.get("extractedData")
+            ):
+                # A provider-reported input requirement is not a completed
+                # observation and must not trigger another acquisition route.
+                return DirectCapabilityResult(
+                    handled=True, success=True, source="missing_context", source_id="weather_location",
+                    text="Which city or location should I check the weather for?",
+                    payload={"mode": "weather", "status": "needs_input", "required_capability": capability,
+                             "missing_requirement": "weather_location", "next_action": "ask_location"},
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    attempts=attempts + [{"type": "tool", "id": tool_name, "status": "needs_input"}],
+                )
             tool_ok = bool(
                 tool_result.success
                 and self._payload_succeeded(decision.intent, payload)
@@ -3025,9 +3046,7 @@ class DirectCapabilityExecutor:
     ) -> Optional[str]:
         """Permit general fallback only on the original governed execution."""
         if intent != "search.general":
-            return "restricted_search_fallback_unverified" if (
-                retrieval_options is not None and retrieval_options.tool_parameters()
-            ) else None
+            return "restricted_search_fallback_unverified" if retrieval_options is not None else None
         if retrieval_options is not None and retrieval_options.mode != "general":
             return "advanced_search_fallback_unverified"
         if (

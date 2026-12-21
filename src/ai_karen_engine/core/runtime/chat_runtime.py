@@ -1035,7 +1035,7 @@ class ChatRuntime:
             return True
         return (
             isinstance(options, SearchRetrievalOptions)
-            and decision.intent == "search.general"
+            and options.effective_for(decision) is not None
             and not decision.is_graph_required
             and bool((decision.policy_constraints or {}).get("direct_capability"))
             and get_direct_capability_executor().can_handle(decision)
@@ -1898,14 +1898,16 @@ class ChatRuntime:
         )
         # Only the synchronous, explicitly requested search workspace consumes
         # this live evidence. Keep it outside provider_meta and transcript data.
+        options = request.search_retrieval_options
+        effective_options = options.effective_for(decision) if isinstance(options, SearchRetrievalOptions) else None
         if (
-            request.search_retrieval_options is not None
+            effective_options is not None
             and decision.intent == "search.general"
             and result.status in {ChatExecutionStatus.OK, ChatExecutionStatus.DEGRADED}
             and direct_result is not None
             and direct_result.success
             and direct_result.source_id in {"web_search", "intelligent-search"}
-            and direct_result.payload.get("mode") == request.search_retrieval_options.mode
+            and direct_result.payload.get("mode") == effective_options.mode
             and direct_result.payload.get("status") in {"ok", "degraded"}
             and provider_meta.get("answer_composition_status") in {
                 "grounded_model", "retrieved_evidence",
@@ -6856,10 +6858,11 @@ class ChatRuntime:
         # the renderer can only summarize what was actually acquired.
         retrieval_scope = {}
         options = getattr(request, "search_retrieval_options", None)
-        if decision.intent == "search.general" and isinstance(options, SearchRetrievalOptions):
-            retrieval_scope = {"mode": options.mode}
-            if options.mode == "docs":
-                retrieval_scope.update(options.tool_parameters().get("docs_hints", {}))
+        effective_options = options.effective_for(decision) if isinstance(options, SearchRetrievalOptions) else None
+        if decision.intent == "search.general" and effective_options is not None:
+            retrieval_scope = {"mode": effective_options.mode}
+            if effective_options.mode == "docs":
+                retrieval_scope.update(effective_options.tool_parameters().get("docs_hints", {}))
         contract = ResponseContract(
             purpose="chat" if is_observation else "tool_synthesis",
             intent=decision.intent,

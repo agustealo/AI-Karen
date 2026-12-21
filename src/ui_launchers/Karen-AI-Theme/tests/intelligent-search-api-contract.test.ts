@@ -184,11 +184,15 @@ describe('Search request lifecycle', () => {
 
   it('uses observed result mode and cancels without losing prior evidence or the draft', async () => {
     const { result } = renderHook(() => useIntelligentSearch());
-    act(() => result.current.setQuery('release notes'));
-    post.mockResolvedValueOnce({ success: true, result: {
-      summary: 'Prior evidence', mode: 'deep_research', status: 'ok',
+    act(() => result.current.setQuery('deep research about release notes'));
+    const prior = {
+      content: 'Prior evidence', structured_content: { mode: 'deep_research', status: 'ok' },
+      metadata: { answer_composition_status: 'grounded_model', response_source: 'grounded_search_model',
+        degraded_mode: false, actual_provider: 'local', actual_model: 'test-model' },
       sources: [{ id: 'old', title: 'Source', url: 'https://example.org/old', snippet: 'Old evidence' }],
-    } });
+      citations: [{ url: 'https://example.org/old' }],
+    };
+    post.mockResolvedValueOnce(prior);
     await act(async () => { await result.current.executeSearch(); });
     expect(result.current.resultModeConfig.label).toBe('Deep Research');
     act(() => result.current.setQuery('new research'));
@@ -201,13 +205,13 @@ describe('Search request lifecycle', () => {
     act(() => result.current.cancelSearch());
     expect(signal.aborted).toBe(true);
     expect(result.current.state.query).toBe('new research');
-    expect(result.current.state.response?.summary).toBe('Prior evidence');
+    expect(result.current.state.response?.runtimeAnswer?.text).toBe('Prior evidence');
     expect(result.current.state.isResultsStale).toBe(true);
     await act(async () => {
-      finish({ success: true, result: { summary: 'Late response', sources: [] } });
+      finish({ ...prior, content: 'Late response' });
       await running;
     });
-    expect(result.current.state.response?.summary).toBe('Prior evidence');
+    expect(result.current.state.response?.runtimeAnswer?.text).toBe('Prior evidence');
   });
 
   it('does not issue two requests when submit is triggered twice before render', async () => {
@@ -223,7 +227,9 @@ describe('Search request lifecycle', () => {
     });
     expect(post).toHaveBeenCalledTimes(1);
     await act(async () => {
-      finish({ success: true, result: { summary: 'Evidence', sources: [] } });
+      finish({ structured_content: { mode: 'general' },
+        metadata: { answer_composition_status: 'retrieved_evidence' },
+        sources: [{ url: 'https://example.org/evidence', snippet: 'Evidence' }] });
       await Promise.all([first, second]);
     });
   });
@@ -347,5 +353,54 @@ describe('Advanced search modes share the governed synthesis path', () => {
     await IntelligentSearchApi.executeSearch(payload);
     expect(post).toHaveBeenCalledExactlyOnceWith('/api/plugins/execute',
       { plugin_name: 'intelligent-search', parameters: payload }, { signal: undefined });
+  });
+});
+
+describe('Automatic mode governed runtime dispatch', () => {
+  beforeEach(() => post.mockReset());
+  const payload = { mode: 'auto', query: 'topic', context: {} };
+  const sources = [{ url: 'https://example.org/source', snippet: 'Observed evidence' }];
+  it.each(['general', 'news', 'docs', 'deep_research', 'stock_market'])('renders observed %s instead of the draft mode', async mode => {
+    post.mockResolvedValue({ structured_content: { mode }, sources,
+      metadata: { answer_composition_status: 'retrieved_evidence', degraded_mode: false } });
+    expect((await IntelligentSearchApi.executeSearch(payload)).mode).toBe(mode);
+    expect(post).toHaveBeenCalledExactlyOnceWith('/api/chat', {
+      messages: [{ content: payload.query, message_type: 'user' }],
+      search_retrieval_options: { mode: 'auto' },
+    }, { signal: undefined });
+  });
+  it.each(['auto', 'structured_extract', undefined])('rejects an unsupported observed mode %s without retry', async mode => {
+    post.mockResolvedValue({ structured_content: { mode }, sources,
+      metadata: { answer_composition_status: 'retrieved_evidence' } });
+    await expect(IntelligentSearchApi.executeSearch(payload)).rejects.toThrow();
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+  it('preserves the verified missing-location clarification without fabricating weather', async () => {
+    post.mockResolvedValue({ structured_content: { mode: 'weather', status: 'needs_input', next_action: 'ask_location' },
+      metadata: { answer_composition_status: 'source_observation', response_source: 'missing_context', capability_executor: 'weather_location' },
+      sources: [] });
+    const result = await IntelligentSearchApi.executeSearch({ ...payload, query: 'weather' });
+    expect(result).toMatchObject({ mode: 'weather', status: 'needs_location', can_execute: false, sources: [] });
+    expect(result.extractedData).toBeUndefined();
+  });
+  it('renders only the timestamped observed weather bound to its actual source', async () => {
+    const url = 'https://api.open-meteo.com/v1/forecast';
+    const observation = { provider: 'open_meteo', temperature_f: 30, location: 'Detroit', observed_at: '2026-12-21T08:00', source_url: url };
+    const response = { structured_content: { mode: 'weather', status: 'ok', provider: 'open_meteo', extractedData: observation },
+      metadata: { answer_composition_status: 'source_observation', response_source: 'tool', capability_executor: 'web_search' },
+      sources: [{ url, snippet: 'Live forecast data for Detroit' }] };
+    post.mockResolvedValue(response);
+    expect(await IntelligentSearchApi.executeSearch(payload)).toMatchObject({ mode: 'weather', extractedData: observation });
+    post.mockResolvedValue({ ...response, sources });
+    await expect(IntelligentSearchApi.executeSearch(payload)).rejects.toThrow('verified weather observation');
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+  it('preserves specialized options on the existing approved plugin ingress', async () => {
+    const specialized = { ...payload, context: { location: 'Detroit' } };
+    post.mockResolvedValue({ success: false, result: clarification });
+    expect((await IntelligentSearchApi.executeSearch(specialized)).status).toBe('needs_location');
+    expect(post).toHaveBeenCalledExactlyOnceWith('/api/plugins/execute', {
+      plugin_name: 'intelligent-search', parameters: specialized,
+    }, { signal: undefined });
   });
 });

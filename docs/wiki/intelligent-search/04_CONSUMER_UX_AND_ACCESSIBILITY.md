@@ -140,3 +140,15 @@ Source candidate: preserve ranked passages and the bounded source/passage graph 
 
 ### KIS-02B.2 — Advanced workspace answer path
 News, Docs and Deep Research with admissible retrieval options now use the same synchronous governed answer/evidence path as General Search. Documentation target hints and bounded subquery count reach existing discovery. Validate the returned mode before presenting results; never retry through a less restricted ingress after runtime denial. Preserve bounded observed retrieval/crawl counters, warnings and acquisition insights alongside graph and ranked passages. Missing diagnostics are not fabricated. Explicit crawl, structured extraction, weather, stock and automatic mode remain on the existing plugin route. Source candidate only; provider freshness, complete research coverage and model/browser acceptance are not inferred from the selected mode.
+
+
+### KIS-03B — Automatic workspace answer path
+
+Automatic submits the same typed runtime request and displays the observed
+mode returned by the server; it does not select a mode in the browser.
+Verified weather observations and missing-location clarification have their own
+response validation. Market context is source-backed web research, not a live
+quote. Specialized crawl, extraction and location/ticker controls retain their
+existing standalone plugin contract. This supersedes the Automatic-mode
+remaining-work status recorded for KIS-02B.2. Source-only candidate; actual
+authenticated provider, model, persistence and browser acceptance remain open.

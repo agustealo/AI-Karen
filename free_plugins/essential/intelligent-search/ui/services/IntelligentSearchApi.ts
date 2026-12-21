@@ -48,7 +48,9 @@ function normalizeSearchResponse(value: unknown): IntelligentSearchResponse {
   throw new Error('Search returned an invalid response. Please check plugin runtime health and try again.');
 }
 
-type WorkspaceSearchMode = 'general' | 'news' | 'docs' | 'deep_research';
+type ObservedSearchMode = 'general' | 'news' | 'docs' | 'deep_research' | 'stock_market' | 'weather';
+type WorkspaceSearchMode = Exclude<ObservedSearchMode, 'stock_market' | 'weather'> | 'auto';
+const OBSERVED_MODES = new Set<string>(['general', 'news', 'docs', 'deep_research', 'stock_market', 'weather']);
 
 const RUNTIME_RETRIEVAL_KEYS = new Set([
   'allowed_domains', 'blocked_domains', 'time_range', 'prefer_recent', 'max_urls',
@@ -59,6 +61,7 @@ const MODE_RETRIEVAL_KEYS: Record<WorkspaceSearchMode, ReadonlySet<string>> = {
   news: RUNTIME_RETRIEVAL_KEYS,
   docs: new Set([...RUNTIME_RETRIEVAL_KEYS, 'product', 'version', 'target_doc_types']),
   deep_research: new Set([...RUNTIME_RETRIEVAL_KEYS, 'max_subqueries']),
+  auto: RUNTIME_RETRIEVAL_KEYS,
 };
 
 export function canUseRuntimeSearch(payload: Record<string, unknown>): boolean {
@@ -88,7 +91,7 @@ function evidenceUrl(value: unknown): string | null {
   }
 }
 
-function normalizeWorkspaceDiagnostics(value: Record<string, unknown>, mode: WorkspaceSearchMode) {
+function normalizeWorkspaceDiagnostics(value: Record<string, unknown>, mode: ObservedSearchMode) {
   const diag = asRecord(value.diagnostics);
   const crawl = asRecord(value.crawl);
   const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
@@ -115,7 +118,7 @@ function normalizeWorkspaceDiagnostics(value: Record<string, unknown>, mode: Wor
 // Accept only the runtime's live, bounded evidence projection. The browser
 // never constructs edges or promotes a discovery snippet to a fetched page.
 function normalizeWorkspaceEvidence(
-  value: unknown, sources: NonNullable<IntelligentSearchResponse['sources']>, mode: WorkspaceSearchMode,
+  value: unknown, sources: NonNullable<IntelligentSearchResponse['sources']>, mode: ObservedSearchMode,
 ) {
   const evidence = asRecord(value);
   const sourceByUrl = new Map(sources.map(source => [source.url, source]));
@@ -174,12 +177,23 @@ export function normalizeRuntimeSearch(
 ): IntelligentSearchResponse {
   const response = asRecord(value);
   const metadata = asRecord(response.metadata);
-  const observedMode = asRecord(response.structured_content).mode;
-  if (observedMode !== requestedMode) {
+  const structured = asRecord(response.structured_content);
+  const observedMode = structured.mode;
+  if (typeof observedMode !== 'string' || !OBSERVED_MODES.has(observedMode) ||
+      (requestedMode !== 'auto' && observedMode !== requestedMode)) {
     throw new Error('Search did not return evidence for the requested mode.');
   }
+  const resolvedMode = observedMode as ObservedSearchMode;
   const composition = metadata.answer_composition_status;
-  if (composition !== 'grounded_model' && composition !== 'retrieved_evidence') {
+  if (resolvedMode === 'weather' && composition === 'source_observation' &&
+      metadata.response_source === 'missing_context' && metadata.capability_executor === 'weather_location' &&
+      structured.status === 'needs_input' && structured.next_action === 'ask_location' &&
+      Array.isArray(response.sources) && response.sources.length === 0) {
+    return { summary: '', query, mode: resolvedMode, status: 'needs_location', can_execute: false,
+      sources: [], results: [], citations: [], metadata };
+  }
+  if (composition !== 'grounded_model' && composition !== 'retrieved_evidence' &&
+      !(resolvedMode === 'weather' && composition === 'source_observation')) {
     throw new Error('The runtime could not complete an authorized search.');
   }
   const sources = (Array.isArray(response.sources) ? response.sources : []).flatMap((item, index) => {
@@ -220,6 +234,22 @@ export function normalizeRuntimeSearch(
     citedUrls.add(url);
     return [{ url, title: source.title, sourceId: source.id }];
   });
+  if (resolvedMode === 'weather') {
+    const observation = asRecord(structured.extractedData);
+    const observationUrl = evidenceUrl(observation.source_url);
+    if (metadata.capability_executor !== 'web_search' ||
+        structured.provider !== 'open_meteo' || observation.provider !== 'open_meteo' ||
+        structured.status !== 'ok' ||
+        (composition === 'source_observation' ? metadata.response_source !== 'tool' : metadata.response_source !== 'grounded_observation_model') ||
+        !observationUrl || !sourceByUrl.has(observationUrl) ||
+        typeof observation.temperature_f !== 'number' || !Number.isFinite(observation.temperature_f) ||
+        typeof observation.location !== 'string' || !observation.location.trim() ||
+        typeof observation.observed_at !== 'string' || !observation.observed_at.trim()) {
+      throw new Error('Search returned no verified weather observation.');
+    }
+    return { summary: '', query, mode: resolvedMode, status: metadata.degraded_mode === true ? 'degraded' : 'success',
+      can_execute: true, sources, citations, results: [], extractedData: observation, provider: 'open_meteo', metadata };
+  }
   const grounded = composition === 'grounded_model' &&
     metadata.response_source === 'grounded_search_model' &&
     metadata.degraded_mode === false &&
@@ -228,10 +258,10 @@ export function normalizeRuntimeSearch(
     typeof response.content === 'string' && Boolean(response.content.trim()) &&
     citations.length > 0;
   return {
-    ...normalizeWorkspaceEvidence(response.search_workspace_evidence, sources, requestedMode),
+    ...normalizeWorkspaceEvidence(response.search_workspace_evidence, sources, resolvedMode),
     summary: '',
     query,
-    mode: requestedMode,
+    mode: resolvedMode,
     status: metadata.degraded_mode === true ? 'degraded' : 'success',
     can_execute: true,
     sources,

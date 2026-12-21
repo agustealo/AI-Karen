@@ -385,6 +385,18 @@ class InternetCapabilityService:
         execution_context = self._normalize_context(context)
 
         mode = self._resolve_mode(request)
+        if mode is None:
+            return {
+                "query": request.query,
+                "mode": None,
+                "status": "error",
+                "success": False,
+                "can_execute": False,
+                "reason": "Search mode is unsupported or the request is not eligible for public search.",
+                "sources": [],
+                "results": [],
+                "citations": [],
+            }
         strategy = self._resolve_strategy(mode, request)
         expanded_queries = self._plan_discovery_queries(request, mode)
 
@@ -1148,20 +1160,11 @@ class InternetCapabilityService:
 
         return response
 
-    def _resolve_mode(self, request: InternetSearchRequest) -> str:
-        requested = request.mode or request.requested_mode
-        if requested and str(requested).strip().lower() != "auto":
-            return str(requested).strip().lower()
+    def _resolve_mode(self, request: InternetSearchRequest) -> Optional[str]:
+        from ai_karen_engine.core.cortex.routing_intents import resolve_search_mode
 
-        # CORTEX owns automatic capability decisions for every entry point.
-        # Calling the InternetCapabilityService directly must not downgrade
-        # a live weather question to the older generic keyword planner.
-        from ai_karen_engine.core.cortex.routing_intents import resolve_capability_decision
-
-        decision = resolve_capability_decision(request.query)
-        if decision.intent == "search.weather":
-            return "weather"
-        return str(self.planner.classify_mode(request.query)).strip().lower()
+        requested = request.mode if request.mode is not None else request.requested_mode
+        return resolve_search_mode(request.query, requested)
 
     def _resolve_strategy(
         self,

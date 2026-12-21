@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, get_args
 
 if TYPE_CHECKING:
     from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
     from ai_karen_engine.core.runtime.automation_receipt_contract import StandaloneTaskProposalBinding
     from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunLease, ChatRunModelSelection
     from ai_karen_engine.services.database.repositories.artifact_store import VerifiedArtifactText
@@ -596,7 +597,7 @@ class PersonaExecutionSnapshot:
         )
 
 
-WorkspaceSearchMode = Literal["general", "news", "docs", "deep_research"]
+WorkspaceSearchMode = Literal["general", "news", "docs", "deep_research", "auto", "weather", "stock_market"]
 
 
 @dataclass(frozen=True)
@@ -654,6 +655,17 @@ class SearchRetrievalOptions:
             type(self.max_urls) is not int or not 1 <= self.max_urls <= 25
         ):
             raise ValueError("Invalid search source limit")
+
+    def effective_for(self, decision: "ExecutionDecision") -> Optional["SearchRetrievalOptions"]:
+        """Consume CORTEX's selected mode without classifying or granting access."""
+        mode = decision.automatic_search_mode if self.mode == "auto" else self.mode
+        if mode == "weather":
+            # Do not silently drop source filters from a structured observation.
+            if decision.intent != "search.weather" or self.tool_parameters():
+                return None
+        elif mode not in {"general", "news", "docs", "deep_research", "stock_market"} or decision.intent != "search.general":
+            return None
+        return replace(self, mode=mode) if mode != self.mode else self
 
     def tool_parameters(self) -> Dict[str, Any]:
         docs_hints = {

@@ -68,6 +68,7 @@ def test_advanced_search_ingress_validation_and_transport_parity():
     from ai_karen_engine.api_routes.chat.runtime import ChatRequest, ChatStreamRequest
 
     for options in (
+        {"mode": "auto"},
         {"mode": "news", "time_range": "w", "prefer_recent": False},
         {"mode": "docs", "product": "FastAPI", "version": "0.115", "target_doc_types": ["reference"]},
         {"mode": "deep_research", "max_subqueries": 3},
@@ -77,7 +78,8 @@ def test_advanced_search_ingress_validation_and_transport_parity():
         assert http.search_retrieval_options.to_runtime() == sse.search_retrieval_options.to_runtime()
         assert http.search_retrieval_options.to_runtime().mode == options["mode"]
     for invalid in (
-        {"mode": "auto"}, {"mode": "news", "product": "FastAPI"},
+        {"mode": "structured_extract"}, {"mode": "auto", "product": "FastAPI"},
+        {"mode": "news", "product": "FastAPI"},
         {"mode": "deep_research", "max_subqueries": True},
         {"mode": "deep_research", "max_subqueries": 6},
     ):

@@ -19,9 +19,9 @@ Content-Type: application/json
 }
 ```
 
-An explicit advanced mode includes `parameters.mode`. Automatic mode intentionally omits the mode property in `useSearchPayload.ts`. Payload builder also places non-crawl options in `parameters.context`, and optional crawl controls in `parameters.crawl`. The canonical plugin dispatcher wraps typed `ExtensionExecutionContext` into `InternetExecutionContext` before calling `InternetCapabilityService.execute()`; never use the arbitrary request `context` object as identity or permission authority.
+The current payload builder explicitly includes the selected mode, including `auto`. Omitted mode remains an automatic request at standalone plugin ingress. With supported retrieval controls, Automatic, General, News, Docs and Deep Research use the typed `/api/chat` request; specialized controls use the existing plugin ingress. CORTEX selects Automatic mode on the server and the runtime validates the matching provider receipt before presentation. Payload builder also places non-crawl options in `parameters.context`, and optional crawl controls in `parameters.crawl`. The canonical plugin dispatcher wraps typed `ExtensionExecutionContext` into `InternetExecutionContext` before calling `InternetCapabilityService.execute()`; never use the arbitrary request `context` object as identity or permission authority.
 
-**Do not use `docs/INTELLIGENT_SEARCH_COMPLETION.md`'s historical dedicated `/api/plugins/intelligent-search/run` examples as current consumer ingress proof.** The UI's active wired path is `/api/plugins/execute`. If a dedicated legacy route still exists elsewhere, its ownership and use must be verified independently.
+**Do not use `docs/INTELLIGENT_SEARCH_COMPLETION.md`'s historical dedicated `/api/plugins/intelligent-search/run` examples as current consumer ingress proof.** The UI uses the governed `/api/chat` workspace contract for supported retrieval requests and `/api/plugins/execute` for standalone specialized modes/options. If a dedicated legacy route still exists elsewhere, its ownership and use must be verified independently.
 
 ### Envelope and normalization
 
@@ -66,7 +66,7 @@ In canonical `_build_sources`, `article_complete`, `article_preview`, `article_c
 
 The seven executable handler classes are `GeneralHandler`, `NewsHandler`, `DocsHandler`, `DeepResearchHandler`, `StructuredExtractHandler`, `WeatherHandler` and `StockMarketHandler`. `auto` is UI/runtime routing behavior, not a distinct eighth handler.
 
-**Source discrepancy to resolve:** The plugin manifest still declares default mode `general` while the consumer hook initializes mode `auto`. Verify which explicit/implicit decision actually reaches CORTEX, the plugin and InternetCapabilityService. Do not add another keyword or LLM router.
+**KIS-01 source candidate:** The Search workspace and acquisition service delegate mode selection to `CORTEX.resolve_search_mode`. Explicit supported modes are preserved; automatic requests use the canonical capability decision, then bounded retrieval-strategy hints for strong News, Docs, Deep Research and Market News intent. General is the default eligible public-search mode; Structured Extract remains explicit. Invalid modes, explicit no-web constraints, and automatic requests for non-search capabilities or private resources stop before acquisition. The manifest default and legacy planner classifier are removed. This is deterministic routing, not qualified semantic planning, model synthesis, or proof of live provider availability.
 
 ## 3. Search execution phases
 
