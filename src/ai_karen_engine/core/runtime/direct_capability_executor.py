@@ -20,6 +20,7 @@ from ai_karen_engine.core.cortex.routing_intents import (
     parse_plugin_inspection_request,
     parse_research_handoff_question,
     parse_standalone_task_proposal_request,
+    parse_recurring_briefing_request,
 )
 from ai_karen_engine.core.runtime.automation_receipt_contract import (
     validate_automation_proposal,
@@ -788,7 +789,12 @@ class DirectCapabilityExecutor:
         )
         is_natural_or_plural_style = False
         prefix_frequency = ""
-        if prefix is not None:
+        briefing_request = parse_recurring_briefing_request(original)
+        if briefing_request is not None:
+            is_natural_or_plural_style = True
+            prefix_frequency = briefing_request.frequency
+            detail = briefing_request.purpose
+        elif prefix is not None:
             prefix_frequency = (prefix.group("frequency") or "").casefold()
             detail = original[prefix.end():].strip().rstrip("?.!")
         else:

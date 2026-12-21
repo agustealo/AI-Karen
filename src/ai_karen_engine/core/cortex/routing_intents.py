@@ -1112,6 +1112,49 @@ _CONVERSATIONAL_AUTOMATION_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class RecurringBriefingRequest:
+    """Inert interpretation of a requested recurring deliverable."""
+
+    purpose: str
+    frequency: str = "daily"
+
+
+def parse_recurring_briefing_request(query: Any) -> Optional[RecurringBriefingRequest]:
+    """Resolve a bounded desire + deliverable + cadence + subject expression.
+
+    This is a proposal selector only. It cannot authorize or schedule an action.
+    Preserve the subject verbatim and reject compound instructions.
+    """
+    if not isinstance(query, str) or not 1 <= len(query) <= 300:
+        return None
+    if _is_quoted_or_attributed_request(query) or _is_educational_or_code_request(query.casefold()):
+        return None
+    if any(ord(char) < 32 for char in query):
+        return None
+    expression = re.fullmatch(
+        r"\s*(?:(?:please\s+)?(?:give|send|provide)\s+me|"
+        r"i\s+(?:want|need|would\s+like)|i(?:'d|’d)\s+like)\s+"
+        r"(?:a\s+|an\s+)?(?P<daily>daily\s+)?"
+        r"(?P<deliverable>briefing|update|digest|summary|report)\s+"
+        r"(?:about|on|of)\s+(?P<subject>.+?)"
+        r"(?P<cadence>\s+(?:every\s+(?:day|morning)|daily))?[?.!]*\s*",
+        query, re.IGNORECASE,
+    )
+    if expression is None or not (expression["daily"] or expression["cadence"]):
+        return None
+    subject = expression["subject"].strip()
+    if not subject or re.search(
+        r"[;\n]|\b(?:do\s+not|don't|never|instead|then|"
+        r"and\s+(?:send|create|run|schedule|delete|execute|publish))\b",
+        subject, re.IGNORECASE,
+    ):
+        return None
+    return RecurringBriefingRequest(
+        purpose=f"{expression['deliverable'].capitalize()} about {subject}",
+    )
+
+
 def _resolve_automation_creation_intent(
     query: str,
     q: str,
@@ -1340,6 +1383,19 @@ def resolve_capability_decision(
         task_outcome = _resolve_task_outcome(query, q, confidence=confidence)
         if task_outcome is not None:
             return task_outcome
+        if parse_recurring_briefing_request(query) is not None:
+            return CapabilityDecision(
+                intent="automation.create", confidence=confidence,
+                requires_tool=True, requires_live_data=True,
+                capability="automation.create", allow_llm_only=False,
+                requires_chat_capable_model=False,
+                outcome_evidence=RequestOutcomeEvidence(
+                    user_goal="create_recurring_automation",
+                    requested_outcome="governed_automation_schedule",
+                    freshness_required=True, execution_required=True,
+                    mutation_requested=True, llm_only_sufficient=False,
+                ),
+            )
         automation_outcome = _resolve_automation_creation_intent(
             query, q, confidence=confidence,
         )
