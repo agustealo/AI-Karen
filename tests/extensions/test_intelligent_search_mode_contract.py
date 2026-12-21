@@ -47,9 +47,10 @@ def _dispatcher_module():
     scope = {"Any": Any, "Dict": Dict}
     exec(compile(minimal_tree, str(path), "exec"), scope)
     scope["MODE_HANDLER_MAP"] = known_modes
-    scope["resolve_capability_decision"] = lambda query: type(
-        "Decision", (), {"intent": "search.weather" if query == "weather in Detroit" else "general.chat"}
-    )()
+    from ai_karen_engine.core.cortex.routing_intents import SEARCH_MODES, resolve_search_mode
+
+    assert set(known_modes) == SEARCH_MODES
+    scope["resolve_search_mode"] = resolve_search_mode
     return scope["Resolver"]()
 
 
@@ -71,7 +72,7 @@ def test_explicit_valid_modes_preserve_requested_selection():
 
 def test_context_mode_cannot_silently_fall_back():
     resolver = _dispatcher_module()
-    assert resolver._resolve_mode({"context": {"mode": "not_supported"}}) == "not_supported"
+    assert resolver._resolve_mode({"context": {"mode": "not_supported"}}) is None
 
 
 def test_auto_selection_uses_cortex_decision_and_explicit_general_is_respected():
@@ -79,6 +80,25 @@ def test_auto_selection_uses_cortex_decision_and_explicit_general_is_respected()
     assert resolver._resolve_mode({"query": "weather in Detroit"}) == "weather"
     assert resolver._resolve_mode({"mode": "auto", "query": "weather in Detroit"}) == "weather"
     assert resolver._resolve_mode({"mode": "general", "query": "weather in Detroit"}) == "general"
+
+
+def test_auto_uses_cortex_retrieval_mode_and_refuses_nonsearch_intents():
+    resolver = _dispatcher_module()
+    for query, expected in (
+        ("latest news about Kenya", "news"),
+        ("Find official documentation for FastAPI", "docs"),
+        ("Deep research about ocean acidification", "deep_research"),
+        ("stock market news", "stock_market"),
+        ("Weather Report jazz albums", "general"),
+        ("What is deep learning?", "general"),
+        ("Research my private notes", None),
+        ("What time is it?", None),
+        ("latest news without web search", None),
+    ):
+        assert resolver._resolve_mode({"query": query}) == expected, query
+    assert resolver._resolve_mode({"query": "latest news without browsing", "mode": "news"}) is None
+    assert resolver._resolve_mode({"query": "latest news", "mode": "general"}) == "general"
+    assert resolver._resolve_mode({"query": "", "mode": "auto"}) == "general"
 
 
 def test_governed_search_handlers_remain_identical():

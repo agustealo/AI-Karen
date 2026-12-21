@@ -7,10 +7,9 @@ from ai_karen_engine.services.tooling.internet_capability_service import (
 )
 
 
-def _resolve(query: str, mode: str | None = None) -> str:
+def _resolve(query: str, mode: str | None = None) -> str | None:
     # Exercise mode routing without initializing networking or persistence.
     service = object.__new__(InternetCapabilityService)
-    service.planner = SearchQueryPlanner()
     return service._resolve_mode(InternetSearchRequest(query=query, mode=mode))
 
 
@@ -28,6 +27,42 @@ def test_conceptual_weather_report_does_not_invoke_observation():
     assert _resolve("Weather Report jazz albums") == "general"
 
 
+@pytest.mark.parametrize(("query", "expected"), [
+    ("latest news about Kenya", "news"),
+    ("Find official documentation for FastAPI", "docs"),
+    ("Deep research about ocean acidification", "deep_research"),
+    ("stock market news", "stock_market"),
+    ("What is deep learning?", "general"),
+    ("Research my private notes", None),
+    ("What time is it?", None),
+    ("latest news without web search", None),
+])
+def test_auto_mode_uses_same_cortex_recommendation(query, expected):
+    assert _resolve(query, "auto") == expected
+
+
+@pytest.mark.asyncio
+async def test_invalid_or_ineligible_mode_stops_before_acquisition():
+    from unittest.mock import AsyncMock
+
+    service = object.__new__(InternetCapabilityService)
+    service._authorize = AsyncMock()
+    service._get_relevant_urls = AsyncMock()
+    service._crawl_many = AsyncMock()
+    for query, mode in (
+        ("public news", "bad_mode"),
+        ("research my private notes", "auto"),
+        ("latest news without browsing", "news"),
+    ):
+        result = await service.execute(query, config_override={"mode": mode})
+        assert result["status"] == "error"
+        assert result["can_execute"] is False
+        assert result["sources"] == []
+    service._authorize.assert_not_awaited()
+    service._get_relevant_urls.assert_not_awaited()
+    service._crawl_many.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_missing_weather_location_is_input_requirement_not_web_fallback(monkeypatch):
     from unittest.mock import AsyncMock
@@ -35,6 +70,7 @@ async def test_missing_weather_location_is_input_requirement_not_web_fallback(mo
 
     service = object.__new__(InternetCapabilityService)
     service.planner = SearchQueryPlanner()
+    service.max_expanded_queries = 2
     service._authorize = AsyncMock(return_value=None)
 
     called = []

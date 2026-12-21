@@ -763,6 +763,9 @@ _NO_WEB_RESTRICTION = re.compile(
     r"(?:online|the\s+web|the\s+internet|web\s+search)|"
     r"don'?t\s+search\s+(?:online|the\s+web|the\s+internet)|"
     r"do\s+not\s+search\s+(?:online|the\s+web|the\s+internet)|"
+    r"without\s+(?:web\s+search|browsing)|"
+    r"(?:don'?t|do\s+not)\s+(?:browse(?:\s+(?:online|the\s+web|the\s+internet))?|"
+    r"use\s+(?:web\s+search|the\s+web|the\s+internet))|"
     r"no\s+web\s+search|offline\s+only|from\s+memory\s+only)\b",
     re.IGNORECASE,
 )
@@ -1386,4 +1389,59 @@ def resolve_capability_decision(
         requires_chat_capable_model=True,
     )
 
+# These are retrieval strategies within web.search. They do not grant a
+# capability, select a provider, authorize inference, or change chat topology.
+SEARCH_MODES = frozenset({
+    "general", "news", "docs", "deep_research", "structured_extract",
+    "weather", "stock_market",
+})
 
+
+def resolve_search_mode(query: str, requested_mode: Any = None) -> Optional[str]:
+    """Resolve an explicit Search workspace request through CORTEX.
+
+    The workspace itself supplies public-search intent. Automatic selection
+    uses the existing capability decision and conservative retrieval hints.
+    Ambiguous product-specific requests retain general search. Structured
+    extraction requires explicit selection and its own extraction options.
+    """
+    q = " ".join(str(query or "").casefold().replace("’", "'").split())
+    if _has_no_web_restriction(q):
+        return None
+
+    if requested_mode is not None:
+        if not isinstance(requested_mode, str):
+            return None
+        normalized = requested_mode.strip().lower().replace("-", "_")
+        if normalized != "auto":
+            return normalized if normalized in SEARCH_MODES else None
+
+    # A blank automatic draft must still reach the existing needs_query
+    # clarification. Do not infer public lookup of a private resource.
+    if not q:
+        return "general"
+    if _is_private_resource_query(q):
+        return None
+
+    decision = resolve_capability_decision(query, has_search_options=True)
+    if decision.intent == "search.weather":
+        return "weather"
+    if decision.intent != "search.general":
+        return None
+
+    # Mode hints describe the requested retrieval product, not arbitrary
+    # occurrences of words like "latest", "price", "deep" or "guide".
+    # Specialized observations still take precedence above.
+    if re.search(r"\b(?:deep|in[- ]depth)\s+research\b", q):
+        return "deep_research"
+    if re.search(r"\b(?:official\s+documentation|api\s+reference|release\s+notes|changelog)\b", q) or re.search(
+        r"\bdocumentation\s+(?:for|of|on)\s+\S", q
+    ):
+        return "docs"
+    if re.search(r"\b(?:stock\s+market\s+news|stock\s+market\s+headlines)\b", q):
+        return "stock_market"
+    if re.search(r"\b(?:latest|recent|breaking|current)\s+(?:news|headlines)\b", q) or re.search(
+        r"\b(?:news|headlines)\s+(?:about|from|on|in|of|for)\s+\S", q
+    ):
+        return "news"
+    return "general"
