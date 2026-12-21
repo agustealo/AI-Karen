@@ -337,7 +337,7 @@ class InternetCapabilityService:
         policy_enforcer: Optional[RuntimePolicyEnforcer] = None,
         action_gate: Optional[ActionExecutionGate] = None,
         default_max_urls: int = 5,
-        max_expanded_queries: int = 2,
+        max_expanded_queries: int = 5,
         article_service: Optional[Any] = None,
     ) -> None:
         self.planner = planner or SearchQueryPlanner()
@@ -411,6 +411,7 @@ class InternetCapabilityService:
         processed_chunks: List[Dict[str, Any]] = []
         search_providers: List[str] = []
         discovered_sources: List[Dict[str, Any]] = []
+        research_hits: List[List[str]] = []
         crawl_attempts: List[str] = []
         crawl_elapsed_ms = 0
         effective_timeout = request.timeout_seconds
@@ -529,6 +530,7 @@ class InternetCapabilityService:
                     discovery_sink=discovered_sources,
                     mode=mode,
                     warning_sink=warnings,
+                    **({"research_hits": research_hits} if mode == "deep_research" else {}),
                     **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                 ),
                 timeout=discovery_timeout,
@@ -551,10 +553,17 @@ class InternetCapabilityService:
                     execution_context=execution_context,
                     search_providers=search_providers,
                     discovered_sources=discovered_sources,
+                    research_hits=research_hits,
                     crawl_attempts=crawl_attempts,
                     crawl_elapsed_ms=crawl_elapsed_ms,
                     status="no_results",
                 )
+
+            page_budget = effective_max_urls
+            if mode == "deep_research" and execution_meter is not None:
+                page_budget = min(page_budget, max(
+                    0, execution_meter.budget.max_external_requests - execution_meter.external_requests,
+                ))
 
             crawl_timeout = await self._remaining_acquisition_timeout(
                 acquisition_deadline, execution_meter,
@@ -563,7 +572,7 @@ class InternetCapabilityService:
             try:
                 crawl_results = await asyncio.wait_for(
                     self._crawl_many(
-                        urls, request, page_budget=effective_max_urls,
+                        urls, request, page_budget=page_budget,
                         attempt_sink=crawl_attempts,
                         **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                     ),
@@ -614,12 +623,16 @@ class InternetCapabilityService:
                 execution_context=execution_context,
                 search_providers=search_providers,
                 discovered_sources=discovered_sources,
+                research_hits=research_hits,
                 crawl_attempts=crawl_attempts,
                 crawl_elapsed_ms=crawl_elapsed_ms,
             )
 
         except asyncio.TimeoutError:
             degraded = True
+            if not urls and discovered_sources:
+                # Only previously selected discovery receipts survived.
+                urls = [source["url"] for source in discovered_sources]
             warnings.append(
                 "Internet acquisition stopped at its original time or execution budget limit."
             )
@@ -646,6 +659,7 @@ class InternetCapabilityService:
                 execution_context=execution_context,
                 search_providers=search_providers,
                 discovered_sources=discovered_sources,
+                research_hits=research_hits,
                 crawl_attempts=crawl_attempts,
                 crawl_elapsed_ms=crawl_elapsed_ms,
             )
@@ -676,6 +690,7 @@ class InternetCapabilityService:
                 execution_context=execution_context,
                 search_providers=search_providers,
                 discovered_sources=discovered_sources,
+                research_hits=research_hits,
                 crawl_attempts=crawl_attempts,
                 crawl_elapsed_ms=crawl_elapsed_ms,
                 status="permission_denied",
@@ -708,6 +723,7 @@ class InternetCapabilityService:
                 execution_context=execution_context,
                 search_providers=search_providers,
                 discovered_sources=discovered_sources,
+                research_hits=research_hits,
                 crawl_attempts=crawl_attempts,
                 crawl_elapsed_ms=crawl_elapsed_ms,
                 status="error",
@@ -725,6 +741,7 @@ class InternetCapabilityService:
         *,
         mode: Optional[str] = None,
         warning_sink: Optional[List[str]] = None,
+        research_hits: Optional[List[List[str]]] = None,
     ) -> Tuple[List[str], List[str]]:
         """Discover bounded, source-diverse URLs through the configured registry.
 
@@ -745,9 +762,36 @@ class InternetCapabilityService:
         providers = provider_sink if provider_sink is not None else []
         selected_urls: List[str] = []
         observed_now = datetime.now(timezone.utc)
+        is_research = effective_mode == "deep_research"
+        hits = research_hits if research_hits is not None else []
+        preserve_for_crawl = 0
+        if is_research and execution_meter is not None:
+            # Scheduling constraint, not a new grant: keep up to two page
+            # requests available while allowing at least one discovery call.
+            remaining = max(0, execution_meter.budget.max_external_requests - execution_meter.external_requests)
+            preserve_for_crawl = min(2, max_urls, max(0, remaining - 1))
 
         query_limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
-        for search_query in list(queries)[:query_limit]:
+        if is_research and execution_meter is None:
+            # Do not widen legacy diagnostic traffic without an issued meter.
+            query_limit = min(query_limit, 2)
+        planned_queries = list(queries)[:query_limit]
+        for index, search_query in enumerate(planned_queries):
+            scheduling_constraint: Dict[str, int] = {}
+            if is_research and execution_meter is not None:
+                remaining = execution_meter.budget.max_external_requests - execution_meter.external_requests
+                available = remaining - preserve_for_crawl
+                if execution_meter.exhausted or available <= 0:
+                    break
+                # Give distinct planned angles an opportunity before one
+                # query monopolizes discovery through provider aggregation.
+                share = max(1, available // (len(planned_queries) - index))
+                scheduling_constraint["preserve_external_requests"] = remaining - share
+            query_hits: List[str] = []
+            if is_research:
+                # Append before awaiting: a timed-out/cancelled query is
+                # attempted but must not be counted as returned evidence.
+                hits.append(query_hits)
             try:
                 async with client as active_client:
                     response = await active_client.search(
@@ -755,6 +799,7 @@ class InternetCapabilityService:
                         max_results=max_urls,
                         time_range=strategy.get("time_range"),
                         **({"category": "news"} if news_category else {}),
+                        **scheduling_constraint,
                         **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                     )
 
@@ -773,6 +818,8 @@ class InternetCapabilityService:
                     except (TypeError, ValueError):
                         continue
                     contributed = True
+                    if is_research and url not in query_hits:
+                        query_hits.append(url)
                     if url in records:
                         continue
                     reported, timestamp = reported_publication_date(
@@ -803,6 +850,8 @@ class InternetCapabilityService:
                     selected_urls = self._select_affinity_tiers(
                         ranked_urls, records, request, effective_mode, max_urls,
                     )
+                elif is_research:
+                    selected_urls = self._select_research_urls(hits, ranked_urls, max_urls)
                 else:
                     selected_urls = self._select_domain_diverse_urls(ranked_urls, max_urls)
                 if discovery_sink is not None:
@@ -829,6 +878,51 @@ class InternetCapabilityService:
             ):
                 warning_sink.append("Selected discovery results do not mention the requested market target; relevance unverified.")
         return selected_urls, list(dict.fromkeys(providers))
+
+    @staticmethod
+    def _select_research_urls(
+        query_hits: Sequence[Sequence[str]], ranked_urls: Sequence[str], limit: int,
+    ) -> List[str]:
+        """Round-robin query coverage, preferring different observed hosts.
+
+        A query returning a shared URL does not create a second source.
+        Provider order remains authoritative within each query bucket.
+        """
+        selected: List[str] = []
+        used: set[str] = set()
+        hosts: set[str] = set()
+
+        def add_one(candidates: Sequence[str], *, distinct_host: bool) -> bool:
+            for url in candidates:
+                host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+                if url in used or not host or (distinct_host and host in hosts):
+                    continue
+                selected.append(url)
+                used.add(url)
+                hosts.add(host)
+                return True
+            return False
+
+        if limit <= 0:
+            return selected
+        # Cover each completed query with a distinct host when possible.
+        # Repeated links from different queries never multiply sources.
+        represented: set[int] = set()
+        for distinct_host in (True, False):
+            for index, candidates in enumerate(query_hits):
+                if len(selected) >= limit:
+                    return selected
+                if index not in represented and add_one(candidates, distinct_host=distinct_host):
+                    represented.add(index)
+
+        # Fill remaining slots in provider order with diversity first.
+        for distinct_host in (True, False):
+            while len(selected) < limit:
+                before = len(selected)
+                add_one(ranked_urls, distinct_host=distinct_host)
+                if len(selected) == before:
+                    break
+        return selected
 
     @staticmethod
     def _matches_retrieval_hint(
@@ -1089,6 +1183,7 @@ class InternetCapabilityService:
         execution_context: ExecutionContext,
         search_providers: Sequence[str] = (),
         discovered_sources: Sequence[Dict[str, Any]] = (),
+        research_hits: Sequence[Sequence[str]] = (),
         status: str = "ok",
         crawl_attempts: Sequence[str] = (),
         crawl_elapsed_ms: int = 0,
@@ -1137,6 +1232,14 @@ class InternetCapabilityService:
 
         evidence_graph = project_search_evidence_graph(sources, results)
         citations = self._generate_citations(crawl_results, processed_chunks)
+        research_insight = None
+        if mode == "deep_research" and status != "permission_denied":
+            research_insight, research_warning = self._research_coverage(
+                expanded_queries, research_hits, sources,
+            )
+            if research_warning:
+                warnings = [*warnings, research_warning]
+
         diagnostics = self._build_diagnostics(
             mode=mode,
             strategy=strategy,
@@ -1195,7 +1298,7 @@ class InternetCapabilityService:
             "citations": citations or [],
             "results": results or [],
             "extractedData": aggregated_extracted_data or None,
-            "insights": self._build_insights(
+            "insights": ([research_insight] if research_insight else []) + self._build_insights(
                 mode=mode,
                 sources=sources,
                 results=results,
@@ -1337,10 +1440,13 @@ class InternetCapabilityService:
             if term and not self._matches_retrieval_hint(query, term, version=version, ticker=ticker):
                 query = f"{query} {term}"
         limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
-        return self._generate_queries(query)[:limit]
+        return self._generate_queries(query, research=mode == "deep_research", limit=limit)[:limit]
 
-    def _generate_queries(self, query: str) -> List[str]:
-        generated = self.planner.generate_queries(query) or [query]
+    def _generate_queries(self, query: str, *, research: bool = False, limit: int = 5) -> List[str]:
+        generated = (
+            self.planner.generate_queries(query, research=True, limit=limit)
+            if research else self.planner.generate_queries(query)
+        ) or [query]
         normalized = []
         for item in generated:
             value = " ".join(str(item or "").split())
@@ -1933,6 +2039,25 @@ class InternetCapabilityService:
             "These links are not a generated or verified answer."
         )
 
+    @staticmethod
+    def _research_coverage(
+        planned: Sequence[str], hits: Sequence[Sequence[str]], sources: Sequence[Mapping[str, Any]],
+    ) -> Tuple[str, Optional[str]]:
+        """Describe observed acquisition, not completeness or claim support."""
+        attempted = len(hits)
+        with_links = sum(bool(urls) for urls in hits)
+        fetched = {str(source.get("url")) for source in sources if source.get("evidence_level") == "fetched_page"}
+        with_fetched = sum(bool(fetched.intersection(urls)) for urls in hits)
+        insight = (
+            f"Research discovery: {attempted}/{len(planned)} planned searches attempted; "
+            f"{with_links} returned eligible links; {with_fetched} linked to at least one fetched source. "
+            "Coverage does not establish complete research or verified claims."
+        )
+        warning = None
+        if attempted < len(planned) or with_links < attempted or with_fetched < len(planned):
+            warning = "Research coverage is partial; some planned angles lack fetched source evidence."
+        return insight, warning
+
     def _build_insights(
         self,
         *,
@@ -1946,7 +2071,7 @@ class InternetCapabilityService:
         insights = [
             f"Mode classified as {mode}.",
             f"Discovered {urls_found} candidate URLs and crawled {pages_crawled} pages.",
-            f"Prepared {len(results)} ranked result cards from live crawl output.",
+            f"Prepared {len(results)} ranked result cards from available search evidence.",
         ]
 
         if sources:

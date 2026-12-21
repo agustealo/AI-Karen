@@ -43,14 +43,52 @@ class SearchQueryPlanner:
                     break
         return cleaned
 
-    def generate_queries(self, query: str) -> List[str]:
-        """Expand a single user query into targeted search queries."""
+    def generate_queries(self, query: str, *, research: bool = False, limit: int = 5) -> List[str]:
+        """Plan bounded retrieval queries, not semantic conclusions.
+
+        The caller supplies the already-selected mode. Deep research uses
+        explicit questions first and distinct evidence lenses for remaining
+        capacity. No model, new intent classifier, or inferred facts.
+        """
         base = query.strip()
         if not base:
             return []
 
         # Keep original query first to preserve all consumer/caller contracts
         expansions = [base]
+
+        if research:
+            cap = max(1, min(limit, 5))
+            seen = {base.casefold()}
+
+            def append_focus(value: str) -> None:
+                value = " ".join(value.split())
+                if value and len(value) <= 1500 and value.casefold() not in seen and len(expansions) < cap:
+                    seen.add(value.casefold())
+                    expansions.append(value)
+
+            # Explicit question boundaries are user-supplied structure, not
+            # an inferred semantic decomposition. Keep the first clause as
+            # context for follow-up clauses with implicit subjects.
+            parts = [part.strip(" ?;") for part in re.split(r"[?;]\s+", base) if part.strip(" ?;")]
+            if len(parts) > 1:
+                anchor = parts[0]
+                append_focus(anchor)
+                for part in parts[1:cap]:
+                    append_focus(f"{anchor} — {part}")
+
+            # The original question remains the leading retrieval objective.
+            # Evidence lenses are bounded search hints, not claims of
+            # primary-source status, independence or comprehensive research.
+            topic = self.normalize_query(base)
+            for lens in (
+                "primary sources original evidence",
+                "independent evaluations comparative evidence",
+                "limitations counterevidence",
+                "research reviews context",
+            ):
+                append_focus(f"{topic} {lens}")
+            return expansions
 
         # Conversational query normalization: if the query contains conversational
         # filler (e.g. "Whats the history of jamaica"), add the concise topic query.

@@ -367,6 +367,210 @@ def test_invalid_product_market_hints_rejected_before_discovery(payload):
         InternetSearchRequest.from_payload("topic", payload)
 
 
+def test_deep_research_expansion_preserves_question_and_distinct_evidence_lenses():
+    from ai_karen_engine.services.search.search_query_planner import SearchQueryPlanner
+    planner = SearchQueryPlanner()
+    question = "Compare storage engines for local workloads; What are their limitations? What are the benchmarks?"
+    queries = planner.generate_queries(question, research=True, limit=5)
+    assert queries[0] == question
+    assert queries[1] == "Compare storage engines for local workloads"
+    assert "What are their limitations" in queries[2]
+    assert "What are the benchmarks" in queries[3]
+    assert "primary sources original evidence" in queries[4]
+    assert len({query.casefold() for query in queries}) == 5
+    assert planner.generate_queries(question, research=True, limit=1) == [question]
+    single = planner.generate_queries("What is PostgreSQL?", research=True, limit=5)
+    assert len(single) == 5
+    assert single[0] == "What is PostgreSQL?"
+    assert "counterevidence" in single[3]
+    assert planner.generate_queries("PostgreSQL") == ["PostgreSQL"]
+    long = "research " * 200
+    assert planner.generate_queries(long, research=True, limit=5) == [long.strip()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("external_limit,expected_searches,expected_crawl", [(5, 3, 2), (1, 1, 0), (7, 5, 2)])
+async def test_deep_research_shares_discovery_budget_and_leaves_page_capacity(external_limit, expected_searches, expected_crawl):
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudget, ExecutionBudgetMeter
+    from ai_karen_engine.services.search.search_query_planner import SearchQueryPlanner
+    from ai_karen_engine.services.search.web_search_client import WebSearchClient
+
+    meter = ExecutionBudgetMeter(ExecutionBudget(max_external_requests=external_limit))
+    service = object.__new__(InternetCapabilityService)
+    service.planner = SearchQueryPlanner()
+    service.max_expanded_queries = 5
+
+    class Client:
+        calls = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def search(self, **kwargs):
+            assert kwargs["execution_meter"] is meter
+            await WebSearchClient._reserve_transport(kwargs)
+            self.calls.append(kwargs)
+            # A provider's aggregation request must not monopolize future
+            # query/crawl capacity (and must not exhaust the hard meter).
+            assert not WebSearchClient._discovery_capacity_available(kwargs)
+            with pytest.raises(PermissionError, match="scheduling capacity"):
+                await WebSearchClient._reserve_transport(kwargs)
+            index = len(self.calls)
+            return SimpleNamespace(provider="searxng", results=[
+                SimpleNamespace(url=f"https://host{index}.example/evidence", title="Evidence",
+                                snippet="Retrieved text", published_date=None),
+                SimpleNamespace(url="https://shared.example/extra", title="Shared",
+                                snippet="Retrieved text", published_date=None),
+            ])
+
+    client = Client()
+    service._resolve_search_client = lambda: client
+    request = InternetSearchRequest.from_payload("PostgreSQL performance", {"mode": "deep_research", "max_subqueries": 5})
+    planned = service._plan_discovery_queries(request, "deep_research")
+    hits, sink = [], []
+    urls, _ = await service._get_relevant_urls(
+        planned, request.strategy_overrides(), request, 5, mode="deep_research",
+        execution_meter=meter, research_hits=hits, discovery_sink=sink,
+    )
+    assert len(planned) == 5
+    assert len(client.calls) == expected_searches
+    assert meter.external_requests == expected_searches and not meter.exhausted
+    assert meter.budget.max_external_requests - meter.external_requests == expected_crawl
+    assert len(hits) == expected_searches
+    assert urls[:expected_searches] == [f"https://host{i}.example/evidence" for i in range(1, expected_searches + 1)]
+    assert len(urls) == len(set(urls))
+    assert [row["url"] for row in sink] == urls
+    for _ in range(expected_crawl):
+        assert await meter.reserve_external_request()
+    assert meter.external_requests == external_limit and not meter.exhausted
+
+
+@pytest.mark.asyncio
+async def test_unmetered_deep_research_does_not_widen_legacy_discovery():
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.services.search.search_query_planner import SearchQueryPlanner
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    client = Client()
+    client.search = AsyncMock(return_value=SimpleNamespace(provider="none", results=[]))
+    service = object.__new__(InternetCapabilityService)
+    service.planner = SearchQueryPlanner()
+    service.max_expanded_queries = 5
+    service._resolve_search_client = lambda: client
+    request = InternetSearchRequest.from_payload("PostgreSQL performance", {"mode": "deep_research"})
+    planned = service._plan_discovery_queries(request, "deep_research")
+    hits = []
+    await service._get_relevant_urls(planned, {}, request, 5, mode="deep_research", research_hits=hits)
+    assert len(planned) == 5
+    assert client.search.await_count == 2
+    assert hits == [[], []]
+
+
+@pytest.mark.asyncio
+async def test_provider_aggregation_stops_at_research_scheduling_constraint():
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudget, ExecutionBudgetMeter
+    from ai_karen_engine.services.search.web_search_client import WebSearchClient, SearchResponse, SearchResult
+
+    meter = ExecutionBudgetMeter(ExecutionBudget(max_external_requests=5))
+    registry = SimpleNamespace(
+        select_provider=lambda **kwargs: "searxng",
+        sorted_enabled=lambda **kwargs: ["searxng", "duckduckgo"],
+        get_descriptor=lambda name: SimpleNamespace(health="healthy"),
+    )
+    client = WebSearchClient(registry=registry, settings={"aggregation": {"max_providers": 2, "min_distinct_hosts": 2}})
+
+    async def transport(provider, query, max_results, time_range, **kwargs):
+        await client._reserve_transport(kwargs)
+        return SearchResponse(query=query, provider=provider, results=[
+            SearchResult(url="https://example.org/item", title="Evidence", snippet="Retrieved passage")
+        ])
+
+    client._search_with_provider = AsyncMock(side_effect=transport)
+    result = await client._execute_search(
+        "research", execution_meter=meter, preserve_external_requests=4,
+    )
+    assert result.provider == "searxng"
+    assert len(result.results) == 1
+    assert client._search_with_provider.await_count == 1
+    assert meter.external_requests == 1 and not meter.exhausted
+
+    # A stage scheduling limit cannot create authority or relax the original quota.
+    with pytest.raises(PermissionError, match="requires an execution meter"):
+        await client._reserve_transport({"preserve_external_requests": 0})
+    with pytest.raises(PermissionError, match="Invalid discovery scheduling"):
+        await client._reserve_transport({"execution_meter": meter, "preserve_external_requests": -1})
+
+
+def test_research_coverage_only_counts_observed_exact_source_links():
+    fetched = "https://one.example/page"
+    snippet = "https://two.example/page"
+    insight, warning = InternetCapabilityService._research_coverage(
+        ["first", "second", "third", "fourth", "fifth"],
+        [[fetched], [fetched, snippet], []],
+        [{"url": fetched, "evidence_level": "fetched_page"}, {"url": snippet, "evidence_level": "search_snippet"}],
+    )
+    assert "3/5 planned searches attempted" in insight
+    assert "2 returned eligible links; 2 linked to at least one fetched source" in insight
+    assert "does not establish complete research or verified claims" in insight
+    assert "partial" in warning
+    insight, warning = InternetCapabilityService._research_coverage(
+        ["first"], [[snippet]], [{"url": snippet, "evidence_level": "search_snippet"}],
+    )
+    assert "0 linked to at least one fetched source" in insight
+    assert "partial" in warning
+
+
+@pytest.mark.asyncio
+async def test_research_cancellation_retains_only_completed_query_links():
+    import asyncio
+
+    pending = asyncio.Event()
+
+    class Client:
+        calls = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def search(self, **kwargs):
+            self.calls += 1
+            if self.calls == 2:
+                pending.set()
+                await asyncio.Event().wait()
+            return SimpleNamespace(provider="searxng", results=[
+                SimpleNamespace(url="https://one.example/article", title="Report", snippet="Evidence", published_date=None),
+            ])
+
+    client = Client()
+    service = object.__new__(InternetCapabilityService)
+    service.max_expanded_queries = 5
+    service._resolve_search_client = lambda: client
+    request = InternetSearchRequest.from_payload("research", {"mode": "deep_research"})
+    hits, sink = [], []
+    task = asyncio.create_task(service._get_relevant_urls(
+        ["initial", "second", "third"], {}, request, 3,
+        research_hits=hits, discovery_sink=sink, mode="deep_research",
+    ))
+    await asyncio.wait_for(pending.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert hits == [["https://one.example/article"], []]
+    assert [source["url"] for source in sink] == ["https://one.example/article"]
+
 
 @pytest.mark.asyncio
 async def test_discovery_timeout_preserves_only_selected_evidence():

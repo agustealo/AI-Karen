@@ -261,6 +261,9 @@ class WebSearchClient:
         hosts: set[str] = set()
         contributing: list[str] = []
         for candidate in candidates:
+            if not self._discovery_capacity_available(kwargs):
+                errors.append("search_discovery_capacity_reached")
+                break
             if time.monotonic() >= deadline:
                 errors.append("search_budget_exhausted")
                 break
@@ -339,10 +342,35 @@ class WebSearchClient:
         return {}
 
     @staticmethod
+    def _discovery_capacity_available(options: Dict[str, Any]) -> bool:
+        """A conservative search-stage scheduling ceiling, never a grant.
+
+        The original meter still atomically authorizes every actual transport.
+        This avoids exhausting the shared meter on intentionally deferred
+        discovery requests. Concurrent external work remains meter-governed.
+        """
+        if "preserve_external_requests" not in options:
+            return True
+        from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+        preserve = options["preserve_external_requests"]
+        meter = options.get("execution_meter")
+        if (
+            not isinstance(meter, ExecutionBudgetMeter)
+            or not meter.retains_initial_budget_limits()
+            or type(preserve) is not int
+            or not 0 <= preserve <= meter.budget.max_external_requests
+        ):
+            raise PermissionError("Invalid discovery scheduling constraint.")
+        return not meter.exhausted and meter.budget.max_external_requests - meter.external_requests > preserve
+
+    @staticmethod
     async def _reserve_transport(options: Dict[str, Any]) -> None:
         """Reserve against the caller's existing meter before outbound I/O."""
         meter = options.get("execution_meter")
         if meter is None:
+            if "preserve_external_requests" in options:
+                raise PermissionError("Discovery scheduling requires an execution meter.")
             return
         from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
 
@@ -350,6 +378,10 @@ class WebSearchClient:
             raise PermissionError("Invalid external execution meter.")
         if not meter.retains_initial_budget_limits():
             raise PermissionError("External execution budget changed.")
+        if not WebSearchClient._discovery_capacity_available(options):
+            # Do not attempt a denied reservation that would exhaust the
+            # shared meter and prevent already-planned crawl work.
+            raise PermissionError("Discovery scheduling capacity reached.")
         if not await meter.reserve_external_request():
             raise PermissionError("External request budget exhausted.")
 
